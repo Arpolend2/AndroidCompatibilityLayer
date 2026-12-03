@@ -439,7 +439,7 @@
     <message><source>Waiting for the Google sign-in screen...</source><translation>Ожидание экрана входа в Google...</translation></message>
     <message><source>Cancel sign-in</source><translation>Отменить вход</translation></message>
     <message><source>What's new in this build</source><translation>Что нового в этой сборке</translation></message>
-    <message><source>- Improved Google Maps rendering and OpenGL compatibility.&#10;- Improved microG integration, WebView rendering and Google sign-in compatibility.&#10;- Added hardware video decoding through Rockchip MPP and improved media support.&#10;- Improved camera preview and front-camera photo capture on Rockchip devices.&#10;- Android apps can use Aurora's system certificates.&#10;- Added a searchable log feed and diagnostic overlay; improved notifications.</source><translation>- Улучшена отрисовка Google Карт и совместимость с OpenGL.&#10;- Улучшены интеграция microG, отрисовка WebView и совместимость входа Google.&#10;- Добавлено аппаратное декодирование видео через Rockchip MPP, улучшена поддержка медиа.&#10;- Улучшены видоискатель и съёмка на фронтальную камеру устройств Rockchip.&#10;- Android-приложения могут использовать системные сертификаты Авроры.&#10;- Добавлены лента журнала с поиском и диагностический оверлей; улучшены уведомления.</translation></message>
+    <message><source>- Added a new GPU scene and improved rendering performance.&#10;- Replaced some Android controls with native Aurora elements and system icons.&#10;- Added a previous-screen preview for the Back gesture.&#10;- Switched Android WebView to Aurora's system WebView.&#10;- Improved text input, menus, navigation and app compatibility.&#10;- Improved diagnostics and standalone log storage.</source><translation>- Добавлена новая GPU-сцена и улучшена производительность отрисовки.&#10;- Часть Android-контролов заменена нативными элементами и системными иконками Авроры.&#10;- Добавлен предпросмотр предыдущего экрана при жесте «Назад».&#10;- Android WebView переведён на системный WebView Авроры.&#10;- Улучшены ввод текста, меню, навигация и совместимость приложений.&#10;- Улучшены диагностика и сохранение журналов отдельных приложений.</translation></message>
     <message><source>Could not open the link.</source><translation>Не удалось открыть ссылку.</translation></message>
     <message><source>Disable and clear logs</source><translation>Выключить и очистить журнал</translation></message>
     <message><source>Detailed logs may contain passwords, tokens, app data, paths and network addresses. Standalone snapshots are stored in a shared organization folder. Turning logging off clears the current and shared logs, but keeps files exported to Documents. Running apps may briefly recreate snapshots. Review logs before sharing.</source><translation>Подробный журнал может содержать пароли, токены, данные приложений, пути и сетевые адреса. Снимки отдельных приложений хранятся в общей папке организации. Выключение записи очищает текущий и общие журналы, но сохраняет файлы, экспортированные в «Документы». Запущенные приложения могут ненадолго создать снимки снова. Проверяйте журнал перед отправкой.</translation></message>
@@ -1872,29 +1872,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message>
         <source>Could not save the signed RPM in app storage.</source>
         <translation>Не удалось сохранить подписанный RPM в хранилище приложения.</translation>
-    </message>
-</context>
-<context>
-    <name>RpmShortcut</name>
-    <message>
-        <source>Unsupported package name.</source>
-        <translation>Неподдерживаемое имя пакета.</translation>
-    </message>
-    <message>
-        <source>Could not create the app icon.</source>
-        <translation>Не удалось создать значок приложения.</translation>
-    </message>
-    <message>
-        <source>Could not create the package folder.</source>
-        <translation>Не удалось создать папку пакета.</translation>
-    </message>
-    <message>
-        <source>Could not write the package.</source>
-        <translation>Не удалось записать пакет.</translation>
-    </message>
-    <message>
-        <source>Could not sign the package: %1</source>
-        <translation>Не удалось подписать пакет: %1</translation>
     </message>
 </context>
 <context>

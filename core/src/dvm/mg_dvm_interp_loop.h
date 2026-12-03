@@ -183,7 +183,7 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
             if (!a) goto exception;
             for (i = 0; i < count; i++) {
                 u32 r = range ? (u32)list + i : (i < 4 ? ((u32)list >> (4 * i)) & 0xF : A4);
-                if (c->elem == 'L') a->u.oarr.v[i] = RL(r);
+                if (c->elem == 'L') mg_dvm_ref_store(&a->u.oarr.v[i], RL(r));
                 else ((i32 *)a->u.arr.data)[i] = RI(r);
             }
             result.j = 0;
@@ -295,7 +295,7 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
                 mg_dvm_array_store_diagnostic(v, mg_dvm_class_of(a)->component, f, pc);
                 THROW("java/lang/ArrayStoreException", "%s cannot be stored in an array of type %s", mg_dvm_class_of(v)->name, mg_dvm_class_of(a)->name);
             }
-            a->u.oarr.v[i] = v;
+            mg_dvm_ref_store(&a->u.oarr.v[i], v);
             NEXT(2);
         }
         case 0x4e: { mg_jobj *a; i32 i; ARRAY(a, i, 1); ((u8 *)a->u.arr.data)[i] = (u8)regs[AA]; NEXT(2); }
@@ -313,7 +313,7 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
         case 0x58: { mg_jvalue *s; IFIELD(s); WI(A4, (i32)s->s); NEXT(2); }
         case 0x59: { mg_jvalue *s; IFIELD(s); s->i = RI(A4); NEXT(2); }
         case 0x5a: { mg_jvalue *s; IFIELD(s); s->j = RJ(A4); NEXT(2); }
-        case 0x5b: { mg_jvalue *s; IFIELD(s); s->l = RL(A4); NEXT(2); }
+        case 0x5b: { mg_jvalue *s; IFIELD(s); mg_dvm_ref_store(&s->l, RL(A4)); NEXT(2); }
         case 0x5c: { mg_jvalue *s; IFIELD(s); s->z = (u8)regs[A4]; NEXT(2); }
         case 0x5d: { mg_jvalue *s; IFIELD(s); s->b = (i8)regs[A4]; NEXT(2); }
         case 0x5e: { mg_jvalue *s; IFIELD(s); s->c = (u16)regs[A4]; NEXT(2); }
@@ -329,7 +329,7 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
         case 0x66: { mg_jvalue *s; SFIELD(s); WI(AA, (i32)s->s); NEXT(2); }
         case 0x67: { mg_jvalue *s; SFIELD(s); s->i = RI(AA); NEXT(2); }
         case 0x68: { mg_jvalue *s; SFIELD(s); s->j = RJ(AA); NEXT(2); }
-        case 0x69: { mg_jvalue *s; SFIELD(s); s->l = RL(AA); NEXT(2); }
+        case 0x69: { mg_jvalue *s; mg_dvm_class *sc; SFIELD_IN(s, sc); mg_dvm_static_ref_store(t, sc, &s->l, RL(AA)); NEXT(2); }
         case 0x6a: { mg_jvalue *s; SFIELD(s); s->z = (u8)regs[AA]; NEXT(2); }
         case 0x6b: { mg_jvalue *s; SFIELD(s); s->b = (i8)regs[AA]; NEXT(2); }
         case 0x6c: { mg_jvalue *s; SFIELD(s); s->c = (u16)regs[AA]; NEXT(2); }

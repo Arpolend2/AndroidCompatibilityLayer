@@ -68,6 +68,8 @@ public abstract class Drawable {
     public void setTint(int c) { setTintList(ColorStateList.valueOf(c)); }
     public void setTintList(ColorStateList t) { mTintList = t; updateTint(); invalidateSelf(); }
     public void setTintMode(PorterDuff.Mode m) { mTintMode = m == null ? PorterDuff.Mode.SRC_IN : m; updateTint(); invalidateSelf(); }
+    public ColorStateList meglerTintList() { return mTintList; }
+    public PorterDuff.Mode meglerTintMode() { return mTintMode; }
     public void setTintBlendMode(BlendMode m) {}
     /** The tint as a colour filter for this state, or the colour filter set; subclasses draw with it. */
     protected ColorFilter meglerTintFilter() {

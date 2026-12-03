@@ -30,6 +30,15 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 pkg_check_modules(AURORA REQUIRED auroraapp)
 pkg_check_modules(RUNTIME_MANAGER REQUIRED runtime-manager-qt5)
 pkg_check_modules(AURORA_WEBVIEW REQUIRED aurorawebview)
+# pkg-config can otherwise inject host Qt headers when a cross build is reconfigured.
+if(CMAKE_CROSSCOMPILING)
+    set(SILICA_ROOT_ONLY ONLY_CMAKE_FIND_ROOT_PATH)
+endif()
+find_path(SILICA_INCLUDE_DIR NAMES silicatheme.h PATH_SUFFIXES libsailfishsilica ${SILICA_ROOT_ONLY})
+find_library(SILICA_LIBRARY NAMES sailfishsilica ${SILICA_ROOT_ONLY})
+if(NOT SILICA_INCLUDE_DIR OR NOT SILICA_LIBRARY)
+    message(FATAL_ERROR "Sailfish Silica headers and library are required")
+endif()
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_C_STANDARD 11)
@@ -41,6 +50,9 @@ add_custom_target(android_compatibility_layer_translations ALL DEPENDS ${ANDROID
 
 file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/core/src/*.c")
+if(NOT WIN32)
+    list(FILTER CORE_SOURCES EXCLUDE REGEX "/host/(win32/|mg_host_win32\\.c$)")
+endif()
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/tests/*.c")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "/mg_tests_main\\.c$")
 file(GLOB ZLIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/core/third_party/zlib/*.c")
@@ -87,6 +99,9 @@ add_library(acl_runtime_objects OBJECT
     aurora/apk_bundle_install.h
     aurora/audio_output.cpp
     aurora/audio_output.h
+    aurora/microphone_host.cpp
+    aurora/microphone_host.h
+    aurora/microphone_format.h
     aurora/audio_queue.h
     aurora/audio_format.h
     aurora/audio_mp3_codec.cpp
@@ -163,8 +178,34 @@ add_library(acl_runtime_objects OBJECT
     aurora/shared_microg_supervisor.h
     aurora/shared_microg_worker.c
     aurora/shared_microg_worker.h
+    aurora/standalone_background.cpp
+    aurora/standalone_background.h
+    aurora/standalone_background_finish.h
+    aurora/standalone_alarm_wake_schedule.h
+    aurora/standalone_alarm_wake_stop.h
+    aurora/standalone_background_natives.c
     aurora/preview.cpp
     aurora/preview.h
+    aurora/native_text_input.cpp aurora/native_text_input.h
+    aurora/preview_scene_transform.cpp
+    aurora/preview_scene_transform.h
+    aurora/preview_scene_command_model.cpp
+    aurora/preview_scene_command_model.h
+    aurora/preview_scene_image_item.cpp
+    aurora/preview_scene_image_item.h
+    aurora/native_gpu_metrics.cpp aurora/native_gpu_metrics.h
+    aurora/preview_scene_path_item.cpp
+    aurora/preview_scene_path_item.h
+    aurora/preview_scene_composition.cpp
+    aurora/preview_scene_composition.h
+    aurora/refresh_offscreen_surface.cpp
+    aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_segment.cpp
+    aurora/preview_scene_segment.h
+    aurora/preview_scene_frame.h
+    aurora/preview_scene_wire.cpp
+    aurora/preview_scene_wire.h
+    aurora/standalone_splash_gate.cpp aurora/standalone_splash_gate.h
     aurora/preview_frame_export.cpp
     aurora/preview_frame_export.h
     aurora/notification_host.cpp aurora/notification_host.h
@@ -177,6 +218,8 @@ add_library(acl_runtime_objects OBJECT
     aurora/preview_text.h
     aurora/preview_image.cpp
     aurora/preview_image.h
+    aurora/preview_theme_icon.cpp
+    aurora/preview_theme_icon.h
     aurora/preview_keyboard.cpp
     aurora/preview_keyboard.h
     aurora/rpm_writer.cpp
@@ -195,6 +238,13 @@ add_library(acl_runtime_objects OBJECT
     ${ZLIB_SOURCES}
 )
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if(UNIX AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    set_property(TARGET acl_runtime_objects PROPERTY C_COMPILER_LAUNCHER
+        "/bin/sh;${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/sqlite-cache-launcher.sh;${Python3_EXECUTABLE};${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/prebuilt-cache.py")
+    set_property(SOURCE core/src/sqlite/mg_sqlite3.c APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/prebuilt-cache.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/sqlite-cache-launcher.sh")
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(FFMPEG8_ARCH aarch64)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(armv7.*|arm)$")
@@ -211,15 +261,26 @@ set(FFMPEG8_SYSROOT_ARG)
 if(CMAKE_SYSROOT)
     set(FFMPEG8_SYSROOT_ARG "--sysroot=${CMAKE_SYSROOT}")
 endif()
-add_custom_command(
-    OUTPUT "${FFMPEG8_OUTPUT}/ACL-FFMPEG8.txt"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare-ffmpeg8.py"
-        "--arch=${FFMPEG8_ARCH}" "--cc=${CMAKE_C_COMPILER}" "--ar=${CMAKE_AR}"
-        "--ranlib=${CMAKE_RANLIB}" "--nm=${CMAKE_NM}" "--strip=${CMAKE_STRIP}"
-        ${FFMPEG8_SYSROOT_ARG} "--output=${FFMPEG8_OUTPUT}"
-    DEPENDS "${FFMPEG8_ARCHIVE}" "${FFMPEG8_PATCH}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare-ffmpeg8.py"
-    VERBATIM)
-add_custom_target(acl_ffmpeg8_build DEPENDS "${FFMPEG8_OUTPUT}/ACL-FFMPEG8.txt")
+set(FFMPEG8_COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare-ffmpeg8.py"
+    "--arch=${FFMPEG8_ARCH}" "--cc=${CMAKE_C_COMPILER}" "--ar=${CMAKE_AR}"
+    "--ranlib=${CMAKE_RANLIB}" "--nm=${CMAKE_NM}" "--strip=${CMAKE_STRIP}"
+    ${FFMPEG8_SYSROOT_ARG} "--output=${FFMPEG8_OUTPUT}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git" AND UNIX AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    add_custom_target(acl_ffmpeg8_build
+        COMMAND ${FFMPEG8_COMMAND}
+        BYPRODUCTS "${FFMPEG8_OUTPUT}/ACL-FFMPEG8.txt"
+        VERBATIM)
+    set_property(SOURCE aurora/codec_audio.cpp aurora/codec_demux.cpp APPEND PROPERTY
+        OBJECT_DEPENDS "${FFMPEG8_OUTPUT}/ACL-FFMPEG8.txt")
+else()
+    add_custom_command(
+        OUTPUT "${FFMPEG8_OUTPUT}/ACL-FFMPEG8.txt"
+        COMMAND ${FFMPEG8_COMMAND}
+        DEPENDS "${FFMPEG8_ARCHIVE}" "${FFMPEG8_PATCH}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare-ffmpeg8.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/prebuilt-cache.py"
+        VERBATIM)
+    add_custom_target(acl_ffmpeg8_build DEPENDS "${FFMPEG8_OUTPUT}/ACL-FFMPEG8.txt")
+endif()
 set(DROIDMEDIA_TEST_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg8-droidmedia-test")
 add_custom_command(
     OUTPUT "${DROIDMEDIA_TEST_OUTPUT}/ACL-DROIDMEDIA-TEST.txt"
@@ -244,13 +305,13 @@ target_link_libraries(acl_droidmedia_probe PRIVATE
 set_target_properties(acl_droidmedia_probe PROPERTIES CXX_STANDARD 11
     BUILD_RPATH "${DROIDMEDIA_TEST_OUTPUT}/lib")
 add_library(acl_ffmpeg8 OBJECT aurora/codec_audio.cpp aurora/codec_demux.cpp)
-set_target_properties(acl_ffmpeg8 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(acl_ffmpeg8 PROPERTIES POSITION_INDEPENDENT_CODE ON AUTOMOC OFF)
 add_dependencies(acl_ffmpeg8 acl_ffmpeg8_build)
 target_include_directories(acl_ffmpeg8 PRIVATE "${FFMPEG8_OUTPUT}/include" ${AURORA_INCLUDE_DIRS})
 target_compile_definitions(acl_ffmpeg8 PRIVATE ACL_FFMPEG_8)
 target_link_libraries(acl_ffmpeg8 PRIVATE Qt5::Core Qt5::Quick)
 target_sources(acl_runtime_objects PRIVATE
-    aurora/codec_audio.h aurora/codec_media_host.cpp aurora/codec_mpp.cpp aurora/codec_mpp_abi.h)
+    aurora/codec_audio.h aurora/codec_media_host.cpp aurora/codec_mpp.cpp aurora/codec_mpp_abi.h aurora/codec_mpp_gpu.h)
 target_compile_definitions(acl_runtime_objects PRIVATE ACL_WITH_FFMPEG7_MEDIA)
 if(ANDROID_COMPATIBILITY_LAYER_FFMPEG7_INCLUDE_DIR)
     foreach(header
@@ -289,13 +350,15 @@ if(ANDROID_COMPATIBILITY_LAYER_FFMPEG7_INCLUDE_DIR)
         endif()
     endif()
     add_library(acl_ffmpeg7 OBJECT aurora/codec_audio.cpp)
-    set_target_properties(acl_ffmpeg7 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set_target_properties(acl_ffmpeg7 PROPERTIES POSITION_INDEPENDENT_CODE ON AUTOMOC OFF)
     target_include_directories(acl_ffmpeg7 PRIVATE "${ANDROID_COMPATIBILITY_LAYER_FFMPEG7_INCLUDE_DIR}")
     target_link_libraries(acl_ffmpeg7 PRIVATE Qt5::Core)
     target_compile_definitions(acl_runtime_objects PRIVATE ACL_WITH_FFMPEG7_BACKEND)
 endif()
-add_executable(${APP_ID} aurora/application_entry.cpp aurora/report_webview.cpp)
+add_executable(${APP_ID} aurora/application_entry.cpp aurora/report_webview.cpp aurora/native_webview_gpu.cpp
+    aurora/native_webview_cookie.cpp aurora/native_webview_cookie.h aurora/cef_cookie_store.cpp aurora/cef_cookie_store.h)
 add_executable(acl-runtime aurora/application_entry.cpp)
+set_target_properties(${APP_ID} acl-runtime PROPERTIES AUTOMOC OFF)
 foreach(target ${APP_ID} acl-runtime)
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:acl_ffmpeg8>)
     if(TARGET acl_ffmpeg7)
@@ -322,8 +385,8 @@ endforeach()
 if(NOT REPORT_WEBVIEW_RPATH)
     message(FATAL_ERROR "Aurora WebView pkg-config metadata did not specify a system CEF library path")
 endif()
-# Aurora's RPM build sets CMAKE_SKIP_RPATH, so pass only these SDK system
-# paths explicitly to the linker for the manager only.
+# Aurora's RPM build sets CMAKE_SKIP_RPATH, so pass these SDK system paths
+# explicitly to the launcher; the runtime-only binary does not load CEF.
 foreach(path IN LISTS REPORT_WEBVIEW_RPATH)
     target_link_options(${APP_ID} PRIVATE "LINKER:-rpath,${path}")
 endforeach()
@@ -331,6 +394,8 @@ target_link_libraries(${APP_ID} PRIVATE ${REPORT_WEBVIEW_LINK_FLAGS})
 target_include_directories(acl_runtime_objects PRIVATE
     ${AURORA_INCLUDE_DIRS}
     ${RUNTIME_MANAGER_INCLUDE_DIRS}
+    ${SILICA_INCLUDE_DIR}
+    ${Qt5Gui_PRIVATE_INCLUDE_DIRS}
     core/third_party/zlib
 )
 target_compile_definitions(acl_runtime_objects PRIVATE _GNU_SOURCE MEGLER_NO_EMBEDDED_TESTS)
@@ -346,9 +411,13 @@ foreach(path IN LISTS Qt5Gui_PRIVATE_INCLUDE_DIRS)
     endif()
 endforeach()
 target_sources(acl_runtime_objects PRIVATE
-    aurora/egl_frame_transport.c aurora/preview_gpu.cpp aurora/preview_gpu.h
+    aurora/egl_frame_transport.c aurora/egl_video_nv12.cpp aurora/egl_video_nv12.h
+    aurora/egl_video_nv12_shader.h aurora/preview_gpu.cpp aurora/preview_gpu.h
     aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h
-    aurora/preview_gpu_canvas.cpp aurora/preview_gpu_canvas.h)
+    aurora/embedded_scene_resources.cpp aurora/embedded_scene_resources.h
+    aurora/embedded_scene_sender.cpp aurora/embedded_scene_sender.h
+    aurora/preview_gpu_canvas.cpp aurora/preview_gpu_canvas.h
+    aurora/preview_scene_egl_texture.h)
 target_compile_definitions(acl_runtime_objects PRIVATE
     MG_EXPERIMENTAL_NATIVE_EGL MG_EXPERIMENTAL_GPU_COMPOSITION MG_EXPERIMENTAL_GPU_CANVAS)
 target_include_directories(acl_runtime_objects PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS})
@@ -360,7 +429,7 @@ if(WAYLAND_EGL_FOUND AND ACL_QT_WAYLAND_NATIVE_HEADERS)
 endif()
 target_link_libraries(acl_runtime_objects PUBLIC
     Qt5::Quick Qt5::Multimedia Qt5::Sensors Qt5::Network Qt5::DBus Qt5::Positioning
-    OpenSSL::Crypto ${AURORA_LDFLAGS} ${RUNTIME_MANAGER_LDFLAGS} m pthread dl
+    OpenSSL::Crypto ${AURORA_LDFLAGS} ${RUNTIME_MANAGER_LDFLAGS} ${SILICA_LIBRARY} m pthread dl
 )
 
 if(ANDROID_COMPATIBILITY_LAYER_BUILD_TEST_TARGETS)
@@ -378,13 +447,25 @@ add_executable(android_compatibility_layer_shared_microg_graphics_test EXCLUDE_F
     ${ZLIB_SOURCES})
 target_compile_options(android_compatibility_layer_shared_microg_graphics_test PRIVATE
     -ffunction-sections -fdata-sections)
+target_include_directories(android_compatibility_layer_shared_microg_graphics_test PRIVATE ${SILICA_INCLUDE_DIR})
 target_link_libraries(android_compatibility_layer_shared_microg_graphics_test PRIVATE
-    Qt5::Gui -Wl,--gc-sections m pthread)
+    Qt5::Gui ${SILICA_LIBRARY} -Wl,--gc-sections m pthread)
 add_subdirectory(aurora/tests/shared_microg_headless EXCLUDE_FROM_ALL)
     add_executable(android_compatibility_layer_webview_native_probe EXCLUDE_FROM_ALL aurora/tests/webview_native_probe.cpp)
     set_property(TARGET android_compatibility_layer_webview_native_probe PROPERTY CXX_STANDARD 17)
     target_include_directories(android_compatibility_layer_webview_native_probe PRIVATE ${AURORA_WEBVIEW_INCLUDE_DIRS})
     target_link_libraries(android_compatibility_layer_webview_native_probe PRIVATE Qt5::Quick ${AURORA_WEBVIEW_LDFLAGS})
+add_executable(android_compatibility_layer_webview_host_test EXCLUDE_FROM_ALL aurora/tests/native_ui_smoke.cpp)
+target_link_libraries(android_compatibility_layer_webview_host_test PRIVATE Qt5::Quick)
+add_executable(android_compatibility_layer_native_webview_cookie_test EXCLUDE_FROM_ALL
+    aurora/tests/native_webview_cookie_test.cpp aurora/native_webview_cookie.cpp aurora/native_webview_cookie.h)
+target_link_libraries(android_compatibility_layer_native_webview_cookie_test PRIVATE Qt5::Core)
+add_executable(android_compatibility_layer_native_webview_input_test EXCLUDE_FROM_ALL
+    aurora/tests/native_webview_input_test.cpp aurora/native_webview_input.h)
+target_link_libraries(android_compatibility_layer_native_webview_input_test PRIVATE Qt5::Quick)
+add_executable(android_compatibility_layer_cef_cookie_store_test EXCLUDE_FROM_ALL
+    aurora/tests/cef_cookie_store_test.cpp aurora/native_webview_cookie.cpp)
+target_link_libraries(android_compatibility_layer_cef_cookie_store_test PRIVATE Qt5::Core)
 add_executable(android_compatibility_layer_rpm_icon_test EXCLUDE_FROM_ALL aurora/tests/rpm_icon_test.cpp aurora/rpm_icon.cpp)
 target_link_libraries(android_compatibility_layer_rpm_icon_test PRIVATE Qt5::Gui)
 add_executable(android_compatibility_layer_log_actions_qml_test EXCLUDE_FROM_ALL
@@ -419,6 +500,9 @@ target_link_libraries(android_compatibility_layer_native_egl_system_test PRIVATE
 add_executable(android_compatibility_layer_native_egl_image_test EXCLUDE_FROM_ALL
     tools/native-egl-image-test.c aurora/egl_frame_transport.c)
 target_link_libraries(android_compatibility_layer_native_egl_image_test PRIVATE EGL GLESv2)
+add_executable(android_compatibility_layer_video_nv12_shader_test EXCLUDE_FROM_ALL
+    aurora/tests/egl_video_nv12_shader_test.c)
+target_link_libraries(android_compatibility_layer_video_nv12_shader_test PRIVATE EGL GLESv2)
 add_executable(android_compatibility_layer_preview_gpu_order_test EXCLUDE_FROM_ALL aurora/tests/preview_gpu_order_test.cpp)
     add_executable(android_compatibility_layer_preview_gpu_state_test EXCLUDE_FROM_ALL
         aurora/tests/preview_gpu_state_test.cpp aurora/preview_gpu.cpp aurora/preview_gpu.h
@@ -430,6 +514,22 @@ add_executable(android_compatibility_layer_preview_gpu_order_test EXCLUDE_FROM_A
         aurora/tests/embedded_gpu_transport_test.cpp aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h)
     target_link_libraries(android_compatibility_layer_embedded_gpu_transport_test PRIVATE
         Qt5::Core ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread)
+    add_executable(android_compatibility_layer_embedded_scene_resources_test EXCLUDE_FROM_ALL
+        aurora/tests/embedded_scene_resources_test.cpp
+        aurora/embedded_scene_resources.cpp aurora/embedded_scene_resources.h
+        aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h
+        aurora/preview_scene_wire.cpp aurora/preview_scene_wire.h
+        aurora/egl_frame_transport.c)
+    target_link_libraries(android_compatibility_layer_embedded_scene_resources_test PRIVATE
+        Qt5::Gui ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread)
+    add_executable(android_compatibility_layer_embedded_scene_sender_test EXCLUDE_FROM_ALL
+        aurora/tests/embedded_scene_sender_test.cpp
+        aurora/embedded_scene_sender.cpp aurora/embedded_scene_sender.h
+        aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h
+        aurora/preview_scene_wire.cpp aurora/preview_scene_wire.h
+        aurora/egl_frame_transport.c)
+    target_link_libraries(android_compatibility_layer_embedded_scene_sender_test PRIVATE
+        Qt5::Gui ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread)
     add_executable(android_compatibility_layer_embedded_gpu_import_test EXCLUDE_FROM_ALL
         aurora/tests/embedded_gpu_import_test.cpp aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h)
     target_link_libraries(android_compatibility_layer_embedded_gpu_import_test PRIVATE
@@ -447,6 +547,7 @@ target_link_libraries(android_compatibility_layer_gfx_native_test PRIVATE m pthr
     add_executable(android_compatibility_layer_gpu_canvas_test EXCLUDE_FROM_ALL
         aurora/tests/preview_gpu_canvas_test.cpp
         aurora/preview_gpu_canvas.cpp
+        aurora/egl_video_nv12.cpp
         aurora/egl_frame_transport.c
         core/tests/mg_gfx_standin.c
         ${CORE_SOURCES}
@@ -507,9 +608,9 @@ add_executable(android_compatibility_layer_preview_text_test EXCLUDE_FROM_ALL
     ${TEST_SOURCES}
     ${ZLIB_SOURCES}
 )
-target_include_directories(android_compatibility_layer_preview_text_test PRIVATE core/third_party/zlib)
+target_include_directories(android_compatibility_layer_preview_text_test PRIVATE core/third_party/zlib ${SILICA_INCLUDE_DIR})
 target_compile_definitions(android_compatibility_layer_preview_text_test PRIVATE _GNU_SOURCE)
-target_link_libraries(android_compatibility_layer_preview_text_test PRIVATE Qt5::Gui m pthread dl)
+target_link_libraries(android_compatibility_layer_preview_text_test PRIVATE Qt5::Quick ${SILICA_LIBRARY} m pthread dl)
 
 add_executable(android_compatibility_layer_preview_image_test EXCLUDE_FROM_ALL
     aurora/tests/preview_image_test.cpp
@@ -533,6 +634,10 @@ add_executable(android_compatibility_layer_preview_keyboard_test EXCLUDE_FROM_AL
 )
 target_link_libraries(android_compatibility_layer_preview_keyboard_test PRIVATE Qt5::Quick pthread)
 
+add_executable(android_compatibility_layer_native_text_input_test EXCLUDE_FROM_ALL
+    aurora/tests/native_text_input_test.cpp aurora/native_text_input.cpp aurora/native_text_input.h)
+target_link_libraries(android_compatibility_layer_native_text_input_test PRIVATE Qt5::Quick)
+
 add_executable(android_compatibility_layer_audio_queue_test EXCLUDE_FROM_ALL aurora/tests/audio_queue_test.cpp)
 target_link_libraries(android_compatibility_layer_audio_queue_test PRIVATE pthread)
 
@@ -542,6 +647,18 @@ target_link_libraries(android_compatibility_layer_camera_qt_frame_test PRIVATE Q
 
 add_executable(android_compatibility_layer_preview_viewport_test EXCLUDE_FROM_ALL aurora/tests/preview_viewport_test.cpp)
 target_link_libraries(android_compatibility_layer_preview_viewport_test PRIVATE Qt5::Core)
+
+add_executable(android_compatibility_layer_preview_scene_wire_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_wire_test.cpp aurora/preview_scene_wire.cpp)
+target_link_libraries(android_compatibility_layer_preview_scene_wire_test PRIVATE Qt5::Gui)
+
+add_executable(android_compatibility_layer_standalone_runtime_error_test EXCLUDE_FROM_ALL
+    aurora/tests/standalone_runtime_error_test.cpp)
+target_link_libraries(android_compatibility_layer_standalone_runtime_error_test PRIVATE Qt5::Quick)
+
+add_executable(android_compatibility_layer_standalone_splash_test EXCLUDE_FROM_ALL
+    aurora/tests/standalone_splash_test.cpp aurora/standalone_splash_gate.cpp aurora/standalone_splash_gate.h)
+target_link_libraries(android_compatibility_layer_standalone_splash_test PRIVATE Qt5::Quick)
 
 add_executable(android_compatibility_layer_runtime_settings_test EXCLUDE_FROM_ALL aurora/tests/runtime_settings_test.cpp)
 add_executable(android_compatibility_layer_translation_test EXCLUDE_FROM_ALL aurora/tests/translation_test.cpp)
@@ -583,6 +700,15 @@ add_executable(android_compatibility_layer_microg_watchdog_test EXCLUDE_FROM_ALL
 target_link_libraries(android_compatibility_layer_microg_watchdog_test PRIVATE Qt5::Core Qt5::DBus)
 add_executable(android_compatibility_layer_microg_watchdog_schedule_test EXCLUDE_FROM_ALL
     aurora/tests/microg_watchdog_schedule_test.cpp)
+add_executable(android_compatibility_layer_standalone_background_natives_test EXCLUDE_FROM_ALL
+    aurora/tests/standalone_background_natives_test.c aurora/standalone_background_natives.c)
+target_link_libraries(android_compatibility_layer_standalone_background_natives_test PRIVATE pthread)
+add_executable(android_compatibility_layer_standalone_background_finish_test EXCLUDE_FROM_ALL
+    aurora/tests/standalone_background_finish_test.cpp)
+target_link_libraries(android_compatibility_layer_standalone_background_finish_test PRIVATE Qt5::Core pthread)
+add_executable(android_compatibility_layer_standalone_alarm_wake_schedule_test EXCLUDE_FROM_ALL
+    aurora/tests/standalone_alarm_wake_schedule_test.cpp)
+target_link_libraries(android_compatibility_layer_standalone_alarm_wake_schedule_test PRIVATE Qt5::Core pthread)
 target_link_libraries(android_compatibility_layer_microg_watchdog_schedule_test PRIVATE Qt5::Core)
 
 add_executable(android_compatibility_layer_shared_microg_startup_client EXCLUDE_FROM_ALL
@@ -687,6 +813,9 @@ set_target_properties(acl_fake_mpp PROPERTIES OUTPUT_NAME rockchip_mpp SOVERSION
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/mpp-test")
 add_executable(android_compatibility_layer_codec_mpp_test EXCLUDE_FROM_ALL
     aurora/tests/codec_mpp_test.cpp aurora/codec_mpp.cpp)
+add_executable(android_compatibility_layer_codec_mpp_timing_test EXCLUDE_FROM_ALL
+    aurora/tests/codec_mpp_timing_test.cpp)
+target_link_libraries(android_compatibility_layer_codec_mpp_timing_test PRIVATE dl)
 add_dependencies(android_compatibility_layer_codec_mpp_test acl_fake_mpp)
 set_target_properties(android_compatibility_layer_codec_mpp_test PROPERTIES
     BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}/mpp-test")
@@ -773,6 +902,24 @@ add_executable(android_compatibility_layer_audio_resampling_test EXCLUDE_FROM_AL
 target_compile_options(android_compatibility_layer_audio_resampling_test PRIVATE -ffunction-sections -fdata-sections)
 target_link_libraries(android_compatibility_layer_audio_resampling_test PRIVATE m -Wl,--gc-sections)
 
+add_executable(android_compatibility_layer_microphone_host_test EXCLUDE_FROM_ALL
+    aurora/tests/microphone_host_test.cpp aurora/microphone_host.cpp)
+target_link_libraries(android_compatibility_layer_microphone_host_test PRIVATE Qt5::Multimedia pthread)
+
+add_executable(android_compatibility_layer_microphone_native_test EXCLUDE_FROM_ALL
+    core/tests/microphone-native/microphone_native_test.c)
+target_compile_definitions(android_compatibility_layer_microphone_native_test PRIVATE _GNU_SOURCE MEGLER_NO_EMBEDDED_TESTS)
+target_compile_options(android_compatibility_layer_microphone_native_test PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(android_compatibility_layer_microphone_native_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(android_compatibility_layer_microphone_native_test PRIVATE pthread)
+
+add_executable(android_compatibility_layer_back_background_test EXCLUDE_FROM_ALL
+    core/tests/back-background/observer_test.c)
+target_compile_definitions(android_compatibility_layer_back_background_test PRIVATE _GNU_SOURCE MEGLER_NO_EMBEDDED_TESTS)
+target_compile_options(android_compatibility_layer_back_background_test PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(android_compatibility_layer_back_background_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(android_compatibility_layer_back_background_test PRIVATE pthread)
+
 add_executable(android_compatibility_layer_audio_mp3_codec_test EXCLUDE_FROM_ALL
     aurora/tests/audio_mp3_codec_test.cpp
     aurora/audio_mp3_codec.cpp
@@ -789,6 +936,7 @@ add_executable(android_compatibility_layer_audio_preview_codec_test EXCLUDE_FROM
     aurora/tests/audio_preview_codec_test.cpp
     aurora/preview.cpp
     aurora/preview.h
+    aurora/native_text_input.cpp aurora/native_text_input.h
     aurora/preview_frame_export.cpp aurora/preview_frame_export.h
     aurora/notification_host.cpp aurora/notification_host.h
     aurora/error_log.cpp aurora/error_log.h
@@ -800,7 +948,70 @@ add_executable(android_compatibility_layer_audio_preview_codec_test EXCLUDE_FROM
     aurora/log_channel.cpp
     aurora/log_channel.h
 )
+target_compile_definitions(android_compatibility_layer_audio_preview_codec_test PRIVATE ACL_TEST_ALLOW_NO_NATIVE_SCENE)
 target_link_libraries(android_compatibility_layer_audio_preview_codec_test PRIVATE Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus pthread)
+
+add_executable(android_compatibility_layer_preview_theme_icon_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_theme_icon_test.cpp
+    aurora/preview_theme_icon.cpp aurora/preview_theme_icon.h)
+target_include_directories(android_compatibility_layer_preview_theme_icon_test PRIVATE ${SILICA_INCLUDE_DIR})
+target_link_libraries(android_compatibility_layer_preview_theme_icon_test PRIVATE Qt5::Gui ${SILICA_LIBRARY} pthread)
+
+add_executable(android_compatibility_layer_preview_theme_icon_names_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_theme_icon_names_test.cpp)
+target_include_directories(android_compatibility_layer_preview_theme_icon_names_test PRIVATE ${SILICA_INCLUDE_DIR})
+target_link_libraries(android_compatibility_layer_preview_theme_icon_names_test PRIVATE Qt5::Gui ${SILICA_LIBRARY} pthread)
+
+add_executable(android_compatibility_layer_preview_theme_icon_cache_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_theme_icon_cache_test.cpp)
+target_include_directories(android_compatibility_layer_preview_theme_icon_cache_test PRIVATE ${SILICA_INCLUDE_DIR})
+target_link_libraries(android_compatibility_layer_preview_theme_icon_cache_test PRIVATE Qt5::Gui ${SILICA_LIBRARY} pthread)
+
+if(UNIX AND NOT APPLE)
+    add_executable(android_compatibility_layer_theme_icon_native_test EXCLUDE_FROM_ALL
+        core/tests/aurora-widget-style/theme_icon_native_test.c)
+    target_compile_definitions(android_compatibility_layer_theme_icon_native_test PRIVATE _GNU_SOURCE MEGLER_NO_EMBEDDED_TESTS)
+    target_compile_options(android_compatibility_layer_theme_icon_native_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(android_compatibility_layer_theme_icon_native_test PRIVATE -Wl,--gc-sections)
+    target_link_libraries(android_compatibility_layer_theme_icon_native_test PRIVATE pthread)
+endif()
+
+get_target_property(AUDIO_PREVIEW_TEST_SOURCES android_compatibility_layer_audio_preview_codec_test SOURCES)
+
+add_executable(android_compatibility_layer_preview_no_scene_test EXCLUDE_FROM_ALL ${AUDIO_PREVIEW_TEST_SOURCES})
+target_link_libraries(android_compatibility_layer_preview_no_scene_test PRIVATE
+    Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus pthread)
+
+add_executable(android_compatibility_layer_preview_cover_media_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_cover_media_test.cpp)
+target_compile_options(android_compatibility_layer_preview_cover_media_test PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(android_compatibility_layer_preview_cover_media_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(android_compatibility_layer_preview_cover_media_test PRIVATE
+    Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus pthread)
+
+set(COVER_RUNTIME_TEST_SOURCES ${AUDIO_PREVIEW_TEST_SOURCES})
+list(REMOVE_ITEM COVER_RUNTIME_TEST_SOURCES aurora/tests/audio_preview_codec_test.cpp)
+add_executable(android_compatibility_layer_preview_cover_runtime_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_cover_runtime_test.cpp ${COVER_RUNTIME_TEST_SOURCES})
+target_link_libraries(android_compatibility_layer_preview_cover_runtime_test PRIVATE
+    Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus pthread)
+
+add_executable(android_compatibility_layer_preview_back_gpu_test EXCLUDE_FROM_ALL
+    ${AUDIO_PREVIEW_TEST_SOURCES}
+    aurora/native_gpu_metrics.cpp
+    aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/preview_gpu.cpp aurora/preview_gpu.h
+    aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h
+    aurora/egl_frame_transport.c)
+target_compile_definitions(android_compatibility_layer_preview_back_gpu_test PRIVATE
+    MG_EXPERIMENTAL_GPU_COMPOSITION MG_EXPERIMENTAL_GPU_CANVAS)
+target_include_directories(android_compatibility_layer_preview_back_gpu_test PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS} ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+target_link_libraries(android_compatibility_layer_preview_back_gpu_test PRIVATE
+    Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread dl)
 
 add_executable(android_compatibility_layer_notification_host_test EXCLUDE_FROM_ALL
     aurora/tests/notification_host_test.cpp
@@ -810,7 +1021,9 @@ target_link_libraries(android_compatibility_layer_notification_host_test PRIVATE
 set(EMBEDDED_PREVIEW_TEST_SOURCES
     aurora/tests/embedded_preview_test.cpp
     aurora/embedded_preview.cpp aurora/embedded_preview.h
+    aurora/preview_scene_wire.cpp aurora/preview_scene_wire.h
     aurora/preview.cpp aurora/preview.h
+    aurora/native_text_input.cpp aurora/native_text_input.h
     aurora/notification_host.cpp aurora/notification_host.h
     aurora/preview_keyboard.cpp aurora/preview_keyboard.h
     aurora/picker_host.cpp aurora/picker_host.h
@@ -825,28 +1038,200 @@ set(EMBEDDED_PREVIEW_TEST_SOURCES
 add_executable(android_compatibility_layer_embedded_preview_test EXCLUDE_FROM_ALL
     ${EMBEDDED_PREVIEW_TEST_SOURCES})
 target_compile_definitions(android_compatibility_layer_embedded_preview_test PRIVATE _GNU_SOURCE)
-target_link_libraries(android_compatibility_layer_embedded_preview_test PRIVATE Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus pthread)
+target_link_libraries(android_compatibility_layer_embedded_preview_test PRIVATE Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus ${RUNTIME_MANAGER_LDFLAGS} pthread)
 
     add_executable(android_compatibility_layer_embedded_preview_gpu_test EXCLUDE_FROM_ALL
         ${EMBEDDED_PREVIEW_TEST_SOURCES}
+        aurora/native_gpu_metrics.cpp
+        aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+        aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+        aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+        aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+        aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
         aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h
+        aurora/embedded_scene_resources.cpp aurora/embedded_scene_resources.h
+        aurora/embedded_scene_sender.cpp aurora/embedded_scene_sender.h
         aurora/preview_gpu.cpp aurora/preview_gpu.h
-        aurora/preview_gpu_canvas.cpp aurora/preview_gpu_canvas.h
+        aurora/preview_gpu_canvas.cpp aurora/preview_gpu_canvas.h aurora/egl_video_nv12.cpp
         aurora/egl_frame_transport.c)
     target_compile_definitions(android_compatibility_layer_embedded_preview_gpu_test PRIVATE
-        _GNU_SOURCE MG_EXPERIMENTAL_GPU_COMPOSITION MG_EXPERIMENTAL_GPU_CANVAS)
-    target_include_directories(android_compatibility_layer_embedded_preview_gpu_test PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS})
+        _GNU_SOURCE MG_EXPERIMENTAL_GPU_COMPOSITION MG_EXPERIMENTAL_GPU_CANVAS ACL_TEST_LEGACY_EMBEDDED_GPU)
+    target_include_directories(android_compatibility_layer_embedded_preview_gpu_test PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS} ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
     target_link_libraries(android_compatibility_layer_embedded_preview_gpu_test PRIVATE
-        Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread)
+        Qt5::Quick Qt5::Multimedia Qt5::Network Qt5::DBus ${RUNTIME_MANAGER_LDFLAGS} ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread dl)
+
+add_executable(android_compatibility_layer_gallery_host_test EXCLUDE_FROM_ALL
+    aurora/tests/gallery_host_test.cpp aurora/picker_host.h)
+target_link_libraries(android_compatibility_layer_gallery_host_test PRIVATE Qt5::Core Qt5::Gui ${RUNTIME_MANAGER_LDFLAGS})
 
 add_executable(android_compatibility_layer_embedded_preview_silica_test EXCLUDE_FROM_ALL
     aurora/tests/embedded_preview_silica_test.cpp
-    aurora/tests/embedded_preview_silica_test.qml)
-target_link_libraries(android_compatibility_layer_embedded_preview_silica_test PRIVATE Qt5::Quick)
+    aurora/tests/embedded_preview_silica_test.qml
+    aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/preview_scene_transform.cpp aurora/preview_scene_transform.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_embedded_preview_silica_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_embedded_preview_silica_test PRIVATE
+    ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_install_request_qml_test EXCLUDE_FROM_ALL
+    aurora/tests/install_request_qml_test.cpp
+    aurora/side_mouse_buttons.cpp aurora/side_mouse_buttons.h
+    aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/preview_scene_transform.cpp aurora/preview_scene_transform.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_install_request_qml_test PRIVATE
+    Qt5::Quick Qt5::Test ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_install_request_qml_test PRIVATE
+    ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
 
 add_executable(android_compatibility_layer_preview_navigation_silica_test EXCLUDE_FROM_ALL
-    aurora/tests/preview_navigation_silica_test.cpp)
-target_link_libraries(android_compatibility_layer_preview_navigation_silica_test PRIVATE Qt5::Quick)
+    aurora/tests/preview_navigation_silica_test.cpp
+    aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_transform.cpp
+    aurora/preview_scene_transform.h
+    aurora/preview_scene_command_model.cpp
+    aurora/preview_scene_command_model.h
+    aurora/egl_frame_transport.c
+    aurora/preview_scene_egl_texture.h
+    aurora/preview_scene_image_item.cpp
+    aurora/preview_scene_image_item.h
+    aurora/preview_scene_path_item.cpp
+    aurora/preview_scene_path_item.h)
+target_link_libraries(android_compatibility_layer_preview_navigation_silica_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_navigation_silica_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_path_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_path_item_test.cpp
+    aurora/preview_scene_path_item.cpp
+    aurora/preview_scene_path_item.h)
+target_link_libraries(android_compatibility_layer_preview_scene_path_test PRIVATE Qt5::Quick)
+target_include_directories(android_compatibility_layer_preview_scene_path_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_gradient_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_gradient_test.cpp
+    aurora/preview_scene_path_item.cpp
+    aurora/preview_scene_path_item.h)
+target_link_libraries(android_compatibility_layer_preview_scene_gradient_test PRIVATE Qt5::Quick)
+target_include_directories(android_compatibility_layer_preview_scene_gradient_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_segment_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_segment_test.cpp
+    aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_composition.cpp
+    aurora/preview_scene_composition.h
+    aurora/preview_scene_segment.cpp
+    aurora/preview_scene_segment.h
+    aurora/preview_scene_frame.h
+    aurora/preview_scene_path_item.cpp
+    aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp
+    aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_segment_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_scene_segment_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_native_pull_refresh_test EXCLUDE_FROM_ALL
+    aurora/tests/native_pull_refresh_test.cpp)
+target_link_libraries(android_compatibility_layer_native_pull_refresh_test PRIVATE Qt5::Quick)
+
+add_executable(android_compatibility_layer_preview_scene_pool_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_pool_test.cpp
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_pool_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_compile_definitions(android_compatibility_layer_preview_scene_pool_test PRIVATE MEGLER_TEST_POOL_THREAD)
+target_include_directories(android_compatibility_layer_preview_scene_pool_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_clip_budget_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_clip_budget_test.cpp
+    aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_clip_budget_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_scene_clip_budget_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_recovery_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_recovery_test.cpp
+    aurora/preview_scene_segment.cpp)
+target_link_libraries(android_compatibility_layer_preview_scene_recovery_test PRIVATE Qt5::Quick)
+target_include_directories(android_compatibility_layer_preview_scene_recovery_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_src_atop_gles_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_src_atop_gles_test.cpp
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_src_atop_gles_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_scene_src_atop_gles_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_native_scene_timings_test EXCLUDE_FROM_ALL
+    aurora/tests/native_scene_timings_test.cpp)
+target_link_libraries(android_compatibility_layer_native_scene_timings_test PRIVATE Qt5::Core)
+
+add_executable(android_compatibility_layer_egl_frame_transport_benchmark EXCLUDE_FROM_ALL
+    aurora/tests/egl_frame_transport_benchmark.c aurora/egl_frame_transport.c)
+set_target_properties(android_compatibility_layer_egl_frame_transport_benchmark PROPERTIES C_STANDARD 11)
+target_link_libraries(android_compatibility_layer_egl_frame_transport_benchmark PRIVATE
+    ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+
+add_executable(android_compatibility_layer_preview_scene_gpu_benchmark EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_gpu_benchmark.cpp aurora/native_gpu_metrics.cpp
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_gpu_benchmark PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS} dl)
+target_include_directories(android_compatibility_layer_preview_scene_gpu_benchmark PRIVATE
+    ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_text_qml_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_text_qml_test.cpp
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_text_qml_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_scene_text_qml_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_image_qml_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_image_qml_test.cpp
+    aurora/tests/preview_scene_image_qml_test.qml
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/egl_frame_transport.c
+    aurora/preview_scene_egl_texture.h
+    aurora/preview_scene_image_item.cpp
+    aurora/preview_scene_image_item.h)
+target_link_libraries(android_compatibility_layer_preview_scene_image_qml_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_scene_image_qml_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_cover_qml_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_cover_qml_test.cpp)
+target_link_libraries(android_compatibility_layer_preview_cover_qml_test PRIVATE Qt5::Quick)
 
 add_executable(android_compatibility_layer_audio_mixer_path_test EXCLUDE_FROM_ALL
     aurora/tests/audio_mixer_path_test.cpp
@@ -1089,6 +1474,25 @@ add_custom_target(project_files SOURCES
     rpm/${APP_ID}.spec
     qml/AndroidCompatibilityLayer.qml
     qml/Preview.qml
+    qml/AuroraOrientation.js
+    qml/BackFallbackGlass.qml
+    qml/BackBlurFade.qml
+    qml/StandaloneSplash.qml
+    qml/NativeSceneLayer.qml
+    qml/NativeSceneComposition.qml
+    qml/AndroidWebViewHost.qml
+    qml/NativeSceneWebView.qml
+    aurora/preview_scene_transform.cpp
+    aurora/preview_scene_transform.h
+    aurora/preview_scene_command_model.cpp
+    aurora/preview_scene_command_model.h
+    aurora/preview_scene_image_item.cpp
+    aurora/preview_scene_image_item.h
+    aurora/preview_scene_path_item.cpp
+    aurora/preview_scene_path_item.h
+    aurora/preview_scene_egl_texture.h
+    aurora/tests/preview_scene_image_qml_test.cpp
+    aurora/tests/preview_scene_image_qml_test.qml
     aurora/icons/86.png
     aurora/icons/108.png
     aurora/icons/128.png

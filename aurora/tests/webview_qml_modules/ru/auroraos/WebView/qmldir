@@ -1,0 +1,11 @@
+module ru.auroraos.WebView
+WebView 1.0 TestBrowser.qml
+singleton PreferenceManager 1.0 TestPreferences.qml
+singleton DownloadHandler 1.0 TestDownloadHandler.qml
+singleton BrowsingDataManager 1.0 TestBrowsingDataManager.qml
+TouchInput 1.0 TestExtension.qml
+KeyboardInput 1.0 TestExtension.qml
+TextSelection 1.0 TestExtension.qml
+LoadRequestExtension 1.0 TestExtension.qml
+JavaScriptString 1.0 TestJavaScriptString.qml
+JavaScriptHandler 1.0 TestExtension.qml

@@ -21,6 +21,9 @@ public final class DecorView extends FrameLayout {
     private FrameLayout mContent;
     private android.widget.Toolbar mTitle;
     private View mActionBar;
+    private AppBarGesture mAppBarGesture;
+    private NativeCompatAppBar mNativeCompatAppBar;
+    private PulleyController mPulley;
     private boolean mCloseOnTouchOutside;
     private int mInsetTop, mInsetBottom, mInsetLeft, mInsetRight;
     private final Paint mBarPaint = new Paint();
@@ -87,6 +90,29 @@ public final class DecorView extends FrameLayout {
     }
     public void setTitle(CharSequence t) { if (mTitle != null) mTitle.setTitle(t); }
     public View actionBarView() { return mActionBar; }
+    private PulleyController pulley() {
+        if (mPulley == null) mPulley = new PulleyController(this, mWindow);
+        return mPulley;
+    }
+    public void meglerInitPulley() { pulley().scheduleUpdate(); }
+    public void meglerSetRegisteredActionBar(boolean present) { pulley().setRegisteredBar(present); }
+    public void meglerInvalidatePulleyMenu() { pulley().invalidateMenu(); }
+    public boolean meglerOpenPulleyMenu() { return pulley().open(); }
+    public boolean meglerClosePulleyMenu() { return mPulley != null && mPulley.close(); }
+    @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (mPulley != null) {
+            mPulley.setInsets(mInsetLeft, mInsetTop, mInsetRight, mInsetBottom);
+            mPulley.afterLayout();
+        }
+    }
+    @Override public boolean onInterceptTouchEvent(MotionEvent e) {
+        if (mActionBar != null && mAppBarGesture == null) mAppBarGesture = new AppBarGesture(this, mWindow);
+        return (mAppBarGesture != null && mAppBarGesture.intercept(e)) || (mPulley != null && mPulley.intercept(e));
+    }
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        return (mAppBarGesture != null && mAppBarGesture.touch(e)) || (mPulley != null && mPulley.touch(e)) || super.onTouchEvent(e);
+    }
     private View mTabStrip;
     /** The action bar's navigation tabs, in a row under it (null takes the row away). */
     public void setTabStrip(View strip) {
@@ -164,12 +190,16 @@ public final class DecorView extends FrameLayout {
     }
     public boolean superDispatchTouchEvent(MotionEvent e) { return super.dispatchTouchEvent(e); }
     public boolean superDispatchKeyEvent(KeyEvent e) {
+        if (mPulley != null && e.getKeyCode() == KeyEvent.KEYCODE_BACK && mPulley.isShowing()) {
+            if (e.getAction() == KeyEvent.ACTION_UP) mPulley.close();
+            return true;
+        }
         if (super.dispatchKeyEvent(e)) return true;
         return false;
     }
     public boolean superDispatchGenericMotionEvent(MotionEvent e) { return super.dispatchGenericMotionEvent(e); }
-    @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onWindowFocusChanged(f); }
-    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onAttachedToWindow(); }
-    @Override protected void onDetachedFromWindow() { super.onDetachedFromWindow(); Window.Callback cb = mWindow.getCallback(); if (cb != null) cb.onDetachedFromWindow(); }
+    @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (mNativeCompatAppBar != null) mNativeCompatAppBar.focusChanged(f); Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onWindowFocusChanged(f); }
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); if (mWindow.meglerIsActivityWindow()) { if (mNativeCompatAppBar == null) mNativeCompatAppBar = new NativeCompatAppBar(this, mWindow); mNativeCompatAppBar.attach(); } Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onAttachedToWindow(); }
+    @Override protected void onDetachedFromWindow() { if (mNativeCompatAppBar != null) mNativeCompatAppBar.detach(); if (mAppBarGesture != null) mAppBarGesture.cancel(); if (mPulley != null) mPulley.close(); super.onDetachedFromWindow(); Window.Callback cb = mWindow.getCallback(); if (cb != null) cb.onDetachedFromWindow(); }
     public Window getWindowMegler() { return mWindow; }
 }

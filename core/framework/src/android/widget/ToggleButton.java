@@ -1,10 +1,33 @@
 package android.widget;
 public class ToggleButton extends CompoundButton {
     private CharSequence mOn = "ON", mOff = "OFF";
+    private static boolean sAuroraPlatformLogged;
+    private static boolean sAuroraSubclassLogged;
     public ToggleButton(android.content.Context c) { this(c, null); }
     public ToggleButton(android.content.Context c, android.util.AttributeSet a) { this(c, a, android.R.attr.buttonStyleToggle); }
     public ToggleButton(android.content.Context c, android.util.AttributeSet a, int s) { this(c, a, s, 0); }
-    public ToggleButton(android.content.Context c, android.util.AttributeSet a, int s, int r) { super(c, a, s, r); syncText(); }
+    public ToggleButton(android.content.Context c, android.util.AttributeSet a, int s, int r) {
+        super(c, a, s, r);
+        syncText();
+    }
+    @Override protected boolean meglerDrawBackground(android.graphics.Canvas c, android.graphics.drawable.Drawable background) {
+        boolean subclass = getClass() != ToggleButton.class;
+        if (!AuroraControlStyle.drawButton(c, background, getWidth(), getHeight(),
+                isEnabled(), isChecked() || isPressed() || isFocused(),
+                AuroraControlStyle.accent(getContext()))) return false;
+        if (subclass && !sAuroraSubclassLogged) {
+            sAuroraSubclassLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: togglebutton subclass override");
+        } else if (!subclass && !sAuroraPlatformLogged) {
+            sAuroraPlatformLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: togglebutton platform drawn");
+        }
+        return true;
+    }
+    @Override protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        invalidate();
+    }
     @Override public void setChecked(boolean c) { super.setChecked(c); syncText(); }
     private void syncText() { if (mOn != null) setText(isChecked() ? mOn : mOff); }
     public CharSequence getTextOn() { return mOn; } public void setTextOn(CharSequence t) { mOn = t; syncText(); }

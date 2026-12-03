@@ -141,6 +141,18 @@ public final class Broadcasts {
         return b;
     }
     public static void unregister(BroadcastReceiver r) { synchronized (sReceivers) { for (int i = sReceivers.size() - 1; i >= 0; i--) if (sReceivers.get(i)[0] == r) sReceivers.remove(i); } }
+    private static int sPendingDeliveries;
+    public static boolean hasBackgroundWork() {
+        synchronized (sReceivers) { return sPendingDeliveries != 0; }
+    }
+    private static void deliveryStarted() {
+        synchronized (sReceivers) { sPendingDeliveries++; }
+        AppRunner.backgroundWorkChanged();
+    }
+    private static void deliveryFinished() {
+        synchronized (sReceivers) { sPendingDeliveries--; }
+        AppRunner.backgroundWorkChanged();
+    }
     public static void send(Context from, Intent i) { send(from, i, null, null, false, null); }
     /** To the receivers that hold `permission`. */
     public static void send(Context from, Intent i, String permission) { send(from, i, permission, null, false, null); }
@@ -164,18 +176,67 @@ public final class Broadcasts {
         // And one of the implicit broadcasts Google's system configuration lets through (CHECKIN_COMPLETE) to its receivers too.
         MicroG.sendImplicit(from, i);
         ArrayList<Object[]> targets = targets(from, i, permission, also, holdsAlso);
-        Handler main = new Handler(Looper.getMainLooper());
         final Object[] sender = sharedSender(from, options);
+        deliverTargets(i, targets, sender, null);
+    }
+
+    public interface DeliveryCompletion { void finished(boolean success); }
+
+    public static void sendForBackgroundDelivery(Context from, Intent intent, DeliveryCompletion completion) {
+        if (intent == null || completion == null || intent.getComponent() == null ||
+                !Native.packageName().equals(intent.getComponent().getPackageName()) ||
+                (intent.getPackage() != null && !Native.packageName().equals(intent.getPackage())))
+            throw new IllegalArgumentException("Background broadcast must target this application");
+        deliverTargets(intent, targets(from, intent, null, null, false), null, completion);
+    }
+
+    private static void deliverTargets(Intent i, ArrayList<Object[]> targets, Object[] sender,
+                                       DeliveryCompletion completion) {
+        Handler main = new Handler(Looper.getMainLooper());
+        java.util.concurrent.atomic.AtomicInteger pending =
+            new java.util.concurrent.atomic.AtomicInteger(targets.size());
+        java.util.concurrent.atomic.AtomicBoolean success = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Runnable completed = () -> {
+            if (pending.decrementAndGet() == 0 && completion != null) completion.finished(success.get());
+        };
+        if (targets.isEmpty() && completion != null) { completion.finished(false); return; }
         // (Each receiver has the intent as a Parcel between processes would make it for it: the objects of another class scope
         // among its extras made again by its own classes, megler.Processes.forLoader.) Each hears it with a PendingResult of
         // its own, as on Android: what goAsync takes, and who sent the broadcast (getSentFromUid) where the sender shared it.
-        for (Object[] target : targets) (target[3] != null ? (Handler) target[3] : main).post(() -> {
-            if (gone(target)) return;
-            BroadcastReceiver r = (BroadcastReceiver) target[0];
-            BroadcastReceiver.PendingResult p = r.meglerBegin(false, 0, null, null, null);
-            if (sender != null) p.meglerSentFrom((Integer) sender[0], (String) sender[1]);
-            try { r.onReceive((Context) target[2], Processes.forLoader(i, r.getClass().getClassLoader())); } finally { r.meglerEnd(p); }
-        });
+        for (Object[] target : targets) {
+            deliveryStarted();
+            if (!(target[3] != null ? (Handler) target[3] : main).post(() -> {
+                if (gone(target)) {
+                    success.set(false);
+                    deliveryFinished();
+                    completed.run();
+                    return;
+                }
+                BroadcastReceiver r = (BroadcastReceiver) target[0];
+                java.util.concurrent.atomic.AtomicInteger unfinished = new java.util.concurrent.atomic.AtomicInteger(2);
+                Runnable done = () -> {
+                    if (unfinished.decrementAndGet() == 0) {
+                        deliveryFinished();
+                        completed.run();
+                    }
+                };
+                BroadcastReceiver.PendingResult p = r.meglerBegin(false, 0, null, null, done);
+                try {
+                    if (sender != null) p.meglerSentFrom((Integer) sender[0], (String) sender[1]);
+                    r.onReceive((Context) target[2], Processes.forLoader(i, r.getClass().getClassLoader()));
+                } catch (RuntimeException | Error failure) {
+                    success.set(false);
+                    throw failure;
+                } finally {
+                    try { r.meglerEnd(p); } finally { done.run(); }
+                }
+            })) {
+                success.set(false);
+                android.util.Log.w("Megler", "Broadcast receiver handler rejected delivery");
+                deliveryFinished();
+                completed.run();
+            }
+        }
     }
 
     /*
@@ -451,6 +512,10 @@ public final class Broadcasts {
 
     static void sendFromSharedWorker(Intent intent, String permission, String also, boolean holdsAlso,
                                      int uid, String packageName) {
+        sendFromSharedWorker(intent, permission, also, holdsAlso, uid, packageName, null);
+    }
+    static void sendFromSharedWorker(Intent intent, String permission, String also, boolean holdsAlso,
+                                     int uid, String packageName, DeliveryCompletion completion) {
         if (!SharedMicrogIdentity.isClient() || !SharedMicrogClientRouter.canTransfer(intent) ||
                 permission != null && permission.length() > 4096 ||
                 also != null && also.length() > 4096 ||
@@ -458,20 +523,15 @@ public final class Broadcasts {
                 (uid != -1 && (uid <= 0 || !"com.google.android.gms".equals(packageName))))
             throw new SecurityException("Invalid shared microG worker broadcast.");
         String ownPackage = Native.packageName();
-        if (intent.getPackage() != null && !ownPackage.equals(intent.getPackage())) return;
-        if (intent.getComponent() != null && !ownPackage.equals(intent.getComponent().getPackageName())) return;
+        if (intent.getPackage() != null && !ownPackage.equals(intent.getPackage()) ||
+                intent.getComponent() != null && !ownPackage.equals(intent.getComponent().getPackageName())) {
+            if (completion != null) throw new SecurityException("Pending FCM target does not match this application");
+            return;
+        }
         Context context = AppRunner.application();
         if (context == null) throw new IllegalStateException("Shared microG client Application is unavailable.");
         ArrayList<Object[]> targets = targets(context, intent, permission, also, holdsAlso, true, true);
-        Handler main = new Handler(Looper.getMainLooper());
         final Object[] sender = uid == -1 ? null : new Object[] { uid, packageName };
-        for (Object[] target : targets) (target[3] != null ? (Handler) target[3] : main).post(() -> {
-            if (gone(target)) return;
-            BroadcastReceiver receiver = (BroadcastReceiver) target[0];
-            BroadcastReceiver.PendingResult result = receiver.meglerBegin(false, 0, null, null, null);
-            if (sender != null) result.meglerSentFrom((Integer) sender[0], (String) sender[1]);
-            try { receiver.onReceive((Context) target[2], Processes.forLoader(intent, receiver.getClass().getClassLoader())); }
-            finally { receiver.meglerEnd(result); }
-        });
+        deliverTargets(intent, targets, sender, completion);
     }
 }

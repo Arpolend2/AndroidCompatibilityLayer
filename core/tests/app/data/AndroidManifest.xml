@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission-sdk-23 android:name="android.permission.READ_CALL_LOG" />
     <!-- Main's step "permissions", which requests them and the four above at run time: the storage, which the user lets the app
          have, and the camera, which the user refuses twice, the second time for good; the contacts, which the shell would grant

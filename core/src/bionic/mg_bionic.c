@@ -1340,6 +1340,8 @@ bool mg_app_threads_give_way(void)
     return give_way != 0;
 }
 
+void mg_gblocking(void (*fn)(void *arg), void *arg) { mg_dvm_gc_blocking(mg_dvm_self_existing(), fn, arg); }
+
 mg_gthread *mg_gthread_self(void)
 {
     void **tp = mg_tls_thread_pointer();

@@ -93,6 +93,8 @@ bool mg_dvm_libcore_natives(void);
  * not be loaded, or on a host that cannot run it.
  */
 bool mg_dvm_load_library(const char *name_or_path);
+/* As above, with the failure reason returned for a native-only JNI caller. */
+bool mg_dvm_load_app_library(const char *name_or_path, char *why, size_t why_size);
 bool mg_dvm_running(void);
 
 /*
@@ -158,6 +160,8 @@ bool mg_dvm_set_static(const char *cls, const char *name, mg_jvalue v);
 /* An instance field's value, looked for by name in the object's class and above. */
 bool mg_dvm_get_field(mg_jobj *o, const char *name, mg_jvalue *out);
 bool mg_dvm_set_field(mg_jobj *o, const char *name, mg_jvalue v);
+/* Store an object reference through the collector's concurrent-mark barrier. */
+void mg_dvm_ref_store(mg_jobj **slot, mg_jobj *value);
 
 /* ------------------------------------------------------------- exceptions */
 
@@ -192,9 +196,10 @@ typedef struct mg_dvm_gc_result {
     u64 conservative, conservative_bytes;    /* reached first through a conservative root: a stack or a frame's register */
     u64 freed_objects, freed_bytes;
     u32 cleared, enqueued, to_finalize;      /* references cleared, of them enqueued; objects found to finalize */
-    u32 threads_stopped;
+    u32 threads_stopped, threads_held;       /* of them, held where they waited in a safe region, no signal sent (mg_dvm_gc_blocking) */
     u32 markers, sweepers;                   /* threads that marked at once, at the most; that swept */
     u64 stop_ns, mark_ns, sweep_ns;
+    u64 to_stop_ns, resume_ns;               /* of stop_ns: from the first ask to the last thread stopped; of mark_ns: the resume */
     u64 roots_ns, stacks_ns;                 /* of the mark: the exact roots, and the conservative scan of the stacks */
     u64 classes_ns, strings_ns, jni_ns;      /* of the exact roots: the classes', the interned strings', the JNI layer's */
     u32 classes, strings, jni_roots;         /* how many of each were read */

@@ -224,7 +224,7 @@ void *mg_mem_alloc(size_t size)
     return p == MAP_FAILED ? NULL : p;
 }
 
-/* (No write watch here: a caller takes every page for written.) */
+/* No protection-based write watch: callers use their existing conservative collection path. */
 void *mg_mem_alloc_watched(size_t size)
 {
     (void)size;
@@ -309,6 +309,22 @@ u64 mg_process_cpu_ns(void)
     struct timespec ts;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
     return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+bool mg_thread_sched_read(mg_thread_sched *out)
+{
+#ifdef RUSAGE_THREAD
+    struct rusage u;
+    if (!out || getrusage(RUSAGE_THREAD, &u) != 0) return false;
+    out->voluntary = (u64)u.ru_nvcsw;
+    out->involuntary = (u64)u.ru_nivcsw;
+    out->minor_faults = (u64)u.ru_minflt;
+    out->major_faults = (u64)u.ru_majflt;
+    return true;
+#else
+    (void)out;
+    return false;
+#endif
 }
 
 mg_thread *mg_thread_current(void)
@@ -439,6 +455,8 @@ static void on_suspend(int sig, siginfo_t *si, void *ctx)
 #endif
     sigfillset(&wait_for);
     sigdelset(&wait_for, RESUME_SIGNAL);
+    /* (clock_gettime may be called from a handler.) */
+    t->regs.stopped_ns = mg_time_monotonic_ns();
     mg_atomic_xchg(&t->stopped, 1);
     while (!t->go_on) sigsuspend(&wait_for);
     mg_atomic_xchg(&t->stopped, 0);
@@ -460,25 +478,43 @@ static void suspend_setup(void)
     sigaction(RESUME_SIGNAL, &sa, NULL);
 }
 
-bool mg_thread_suspend(mg_thread *t, mg_thread_regs *out)
+bool mg_thread_suspend_ask(mg_thread *t)
 {
-    memset(out, 0, sizeof(*out));
     if (!t || pthread_equal(t->t, pthread_self())) return false;
     pthread_once(&g_suspend_once, suspend_setup);
     t->go_on = 0;
-    if (pthread_kill(t->t, SUSPEND_SIGNAL) != 0) return false;
+    return pthread_kill(t->t, SUSPEND_SIGNAL) == 0;
+}
+
+bool mg_thread_suspend_wait(mg_thread *t, mg_thread_regs *out)
+{
     /* (An interlocked read: the registers were saved before the flag was set.) */
     while (mg_atomic_cas(&t->stopped, 1, 1) != 1) sched_yield();
     *out = t->regs;
     return true;
 }
 
+bool mg_thread_suspend(mg_thread *t, mg_thread_regs *out)
+{
+    memset(out, 0, sizeof(*out));
+    return mg_thread_suspend_ask(t) && mg_thread_suspend_wait(t, out);
+}
+
+bool mg_thread_resume_ask(mg_thread *t)
+{
+    if (!t) return false;
+    mg_atomic_xchg(&t->go_on, 1);
+    return pthread_kill(t->t, RESUME_SIGNAL) == 0;
+}
+
+void mg_thread_resume_wait(mg_thread *t)
+{
+    while (mg_atomic_cas(&t->stopped, 0, 0) != 0) sched_yield();
+}
+
 void mg_thread_resume(mg_thread *t)
 {
-    if (!t) return;
-    mg_atomic_xchg(&t->go_on, 1);
-    if (pthread_kill(t->t, RESUME_SIGNAL) != 0) return;
-    while (mg_atomic_cas(&t->stopped, 0, 0) != 0) sched_yield();
+    if (mg_thread_resume_ask(t)) mg_thread_resume_wait(t);
 }
 
 void mg_thread_suspend_report(char *out, size_t size) { snprintf(out, size, "registers as the signal's handler found them"); }
@@ -611,6 +647,7 @@ void mg_cond_broadcast(mg_cond *c) { pthread_cond_broadcast(&c->c); }
 i32 mg_atomic_cas(volatile i32 *p, i32 expect, i32 value) { return __sync_val_compare_and_swap(p, expect, value); }
 i32 mg_atomic_add(volatile i32 *p, i32 delta) { return __sync_add_and_fetch(p, delta); }
 i32 mg_atomic_xchg(volatile i32 *p, i32 value) { return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST); }
+void mg_atomic_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 void *mg_atomic_cas_ptr(void *volatile *p, void *expect, void *value) { return __sync_val_compare_and_swap(p, expect, value); }
 i64 mg_atomic_cas64(volatile i64 *p, i64 expect, i64 value) { return __sync_val_compare_and_swap(p, expect, value); }
 

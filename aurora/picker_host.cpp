@@ -10,8 +10,95 @@
 #include <QMutexLocker>
 #include <QThread>
 #include <QTemporaryDir>
+#include <QDateTime>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QUuid>
+#include <QUrl>
+#include <RuntimeManager/IntentsInvoker>
 
 namespace {
+QString publishImage(const QString &path, const QString &requestedMime, const QString &pictures, QString *error)
+{
+    const qint64 maxImage = 64LL * 1024 * 1024;
+    const qint64 maxCache = 256LL * 1024 * 1024;
+    const QFileInfo source(path);
+    if (!source.isAbsolute() || !source.isFile() || source.isSymLink() ||
+        source.size() <= 0 || source.size() > maxImage) {
+        *error = QStringLiteral("Invalid or oversized image");
+        return QString();
+    }
+    QMimeDatabase database;
+    const QMimeType mime = database.mimeTypeForFile(path, QMimeDatabase::MatchContent);
+    const QMimeType requested = database.mimeTypeForName(requestedMime);
+    if (!mime.name().startsWith(QStringLiteral("image/")) || mime.preferredSuffix().isEmpty() ||
+        (requestedMime != QLatin1String("image/*") && (!requested.isValid() || !mime.inherits(requested.name())))) {
+        *error = QStringLiteral("Image contents do not match the requested MIME type");
+        return QString();
+    }
+    const QString root = QFileInfo(pictures).canonicalFilePath();
+    if (root.isEmpty() || !QFileInfo(root).isDir()) {
+        *error = QStringLiteral("Pictures directory is unavailable");
+        return QString();
+    }
+    const QString directory = QDir(root).filePath(QStringLiteral(".androidcompatibilitylayer-viewer"));
+    if (QFileInfo(directory).isSymLink() || !QDir().mkpath(directory) ||
+        QFileInfo(directory).canonicalFilePath() != directory ||
+        !QFile::setPermissions(directory, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) {
+        *error = QStringLiteral("Cannot create a private image sharing directory");
+        return QString();
+    }
+    qint64 bytes = 0;
+    int count = 0;
+    const QDateTime expires = QDateTime::currentDateTimeUtc().addDays(-1);
+    const QRegularExpression managed(QStringLiteral("^image-[0-9a-f-]{36}\\.[a-z0-9]+$"));
+    for (const QFileInfo &file : QDir(directory).entryInfoList(QDir::Files | QDir::Hidden)) {
+        if (!managed.match(file.fileName()).hasMatch() || file.isSymLink()) continue;
+        if (file.lastModified().toUTC() < expires) {
+            if (!QFile::remove(file.absoluteFilePath())) {
+                *error = QStringLiteral("Cannot remove an expired shared image");
+                return QString();
+            }
+        } else {
+            bytes += file.size();
+            ++count;
+        }
+    }
+    if (count >= 64 || bytes > maxCache - source.size()) {
+        *error = QStringLiteral("Native image viewer cache is full");
+        return QString();
+    }
+    QString unique = QUuid::createUuid().toString();
+    unique.remove(QLatin1Char('{'));
+    unique.remove(QLatin1Char('}'));
+    const QString destination = QDir(directory).filePath(
+        QStringLiteral("image-") + unique + QLatin1Char('.') + mime.preferredSuffix());
+    QFile input(path);
+    QSaveFile output(destination);
+    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly) ||
+        !output.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
+        *error = QStringLiteral("Cannot read or publish the selected image");
+        return QString();
+    }
+    qint64 total = 0;
+    while (!input.atEnd()) {
+        const QByteArray data = input.read(64 * 1024);
+        if (data.isEmpty() || (total += data.size()) > maxImage || bytes + total > maxCache ||
+            output.write(data) != data.size()) {
+            *error = QStringLiteral("Cannot copy the selected image");
+            return QString();
+        }
+    }
+    if (!total || !output.commit()) {
+        *error = QStringLiteral("Cannot commit the shared image");
+        return QString();
+    }
+    return destination;
+}
+
 bool matchesType(const QString &name, const QStringList &types)
 {
     if (types.isEmpty() || types.contains(QStringLiteral("*/*"))) return true;
@@ -130,6 +217,7 @@ megler_system_host AuroraPickerHost::host()
     result.user = this;
     result.pick = pick;
     result.permission = permission;
+    result.open_image = openImage;
     return result;
 }
 
@@ -139,6 +227,85 @@ int MEGLER_CB AuroraPickerHost::permission(void *user, const char *group, bool)
     if (!self || !group) return MEGLER_PERMISSION_DENIED_FIXED;
     return self->m_deniedPermissions.contains(QString::fromUtf8(group))
         ? MEGLER_PERMISSION_DENIED_FIXED : MEGLER_PERMISSION_GRANTED;
+}
+
+bool MEGLER_CB AuroraPickerHost::openImage(void *user, unsigned id, const char *path, const char *mime)
+{
+    AuroraPickerHost *self = static_cast<AuroraPickerHost *>(user);
+    if (!self || !path || !mime) return false;
+    QMutexLocker lock(&self->m_mutex);
+    if (!self->m_ready || self->m_imageActive) {
+        qWarning() << "Gallery: unavailable or busy";
+        return false;
+    }
+    QString error;
+    const QString image = publishImage(QString::fromUtf8(path), QString::fromUtf8(mime),
+        QStandardPaths::writableLocation(QStandardPaths::PicturesLocation), &error);
+    if (image.isEmpty()) {
+        qWarning().noquote() << "Gallery: cannot share image:" << error;
+        return false;
+    }
+    self->m_imageActive = true;
+    self->m_imageId = id;
+    self->m_imagePath = image;
+    const QString token = QString::number(++self->m_imageSerial);
+    if (!QMetaObject::invokeMethod(self, "openImageOnUi", Qt::QueuedConnection, Q_ARG(QString, token))) {
+        self->m_imageActive = false;
+        if (!QFile::remove(image)) qWarning() << "Gallery: cannot remove rejected shared image";
+        qWarning() << "Gallery: cannot dispatch image request";
+        return false;
+    }
+    return true;
+}
+
+void AuroraPickerHost::openImageOnUi(const QString &token)
+{
+    QString path;
+    {
+        QMutexLocker lock(&m_mutex);
+        if (!m_imageActive || token != QString::number(m_imageSerial)) return;
+        path = m_imagePath;
+    }
+    m_imageInvoker = new RuntimeManager::IntentsInvoker(this);
+    connect(m_imageInvoker, &RuntimeManager::IntentsInvoker::replyReceived, this,
+            [this, token](const QJsonObject &, const RuntimeManager::Error &error) {
+        {
+            QMutexLocker lock(&m_mutex);
+            if (!m_imageActive || token != QString::number(m_imageSerial)) return;
+        }
+        if (error.isError()) qWarning() << "Gallery: open failed:" << int(error.code());
+        finishImage(token, error.isError() ? MEGLER_PICK_FAILED : MEGLER_PICK_OK);
+    });
+    QTimer::singleShot(15000, this, [this, token] {
+        {
+            QMutexLocker lock(&m_mutex);
+            if (!m_imageActive || token != QString::number(m_imageSerial)) return;
+        }
+        qWarning() << "Gallery: open timed out";
+        finishImage(token, MEGLER_PICK_FAILED);
+    });
+    QJsonObject parameters;
+    parameters.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded));
+    m_imageInvoker->invoke(QStringLiteral("OpenURI"), QJsonObject(), parameters);
+}
+
+void AuroraPickerHost::finishImage(const QString &token, int status)
+{
+    unsigned id;
+    {
+        QMutexLocker lock(&m_mutex);
+        if (!m_imageActive || token != QString::number(m_imageSerial)) return;
+        m_imageActive = false;
+        id = m_imageId;
+        m_imagePath.clear();
+    }
+    if (m_imageInvoker) {
+        m_imageInvoker->disconnect(this);
+        m_imageInvoker->deleteLater();
+        m_imageInvoker = nullptr;
+    }
+    // A timeout or app shutdown does not prove the external gallery stopped reading the copy.
+    megler_pick_done(id, status, 0, nullptr);
 }
 
 bool MEGLER_CB AuroraPickerHost::pick(void *user, const megler_pick_request *request)
@@ -346,12 +513,15 @@ void AuroraPickerHost::finish(int status, const QList<QByteArray> &names)
 void AuroraPickerHost::stop()
 {
     QString photoToken;
+    QString imageToken;
     {
         QMutexLocker lock(&m_mutex);
         m_ready = false;
         if (m_active && m_kind == MEGLER_PICK_PHOTO)
             photoToken = QString::number(m_serial);
+        if (m_imageActive) imageToken = QString::number(m_imageSerial);
     }
+    if (!imageToken.isEmpty()) finishImage(imageToken, MEGLER_PICK_CANCELED);
     if (!photoToken.isEmpty()) emit closePhoto(photoToken);
     if (m_copy) {
         m_copy->wait();

@@ -16,6 +16,7 @@ public final class MotionEvent extends InputEvent {
     private int[] ids;
     private float[] xs, ys;             /* in the receiving view's coordinates */
     private float[] rxs, rys;           /* on the screen */
+    private boolean sharedRaw;
     private long downTime, eventTime;
     private float[] axisScroll;
     /*
@@ -65,9 +66,16 @@ public final class MotionEvent extends InputEvent {
     }
     public static MotionEvent obtainNoHistory(MotionEvent o) {
         MotionEvent e = new MotionEvent();
-        e.downTime = o.downTime; e.eventTime = o.eventTime; e.action = o.action; e.count = o.count; e.ids = o.ids.clone(); e.xs = o.xs.clone(); e.ys = o.ys.clone();
-        e.rxs = o.rxs.clone(); e.rys = o.rys.clone(); e.source = o.source; e.buttonState = o.buttonState; e.flags = o.flags; e.metaState = o.metaState;
+        e.copyState(o);
+        e.count = o.count; e.ids = o.ids.clone(); e.xs = o.xs.clone(); e.ys = o.ys.clone();
+        e.rxs = o.rxs.clone(); e.rys = o.rys.clone();
         return e;
+    }
+    private void copyState(MotionEvent o) {
+        downTime = o.downTime; eventTime = o.eventTime; action = o.action;
+        source = o.source; buttonState = o.buttonState; flags = o.flags; metaState = o.metaState;
+        edgeFlags = o.edgeFlags;
+        axisScroll = o.axisScroll == null ? null : o.axisScroll.clone();
     }
     public final MotionEvent copy() { return obtain(this); }
     public final void recycle() {}
@@ -146,16 +154,22 @@ public final class MotionEvent extends InputEvent {
 
     /** Android's: the current sample into the history, and pointer 0 at (x, y) of this event's coordinates the current. */
     public final void addBatch(long eventTime, float x, float y, float pressure, float size, int metaState) {
-        float[] nx = xs.clone(), ny = ys.clone();
-        nx[0] = x; ny[0] = y;
-        addSample(eventTime, nx, ny, false);
+        saveSample();
+        detachRaw();
+        float dx = rxs[0] - xs[0], dy = rys[0] - ys[0];
+        xs[0] = x; ys[0] = y; rxs[0] = x + dx; rys[0] = y + dy;
+        this.eventTime = eventTime;
         this.metaState = metaState;
     }
     /** Android's: the current sample into the history, and every pointer where `coords` says the current. */
     public final void addBatch(long eventTime, PointerCoords[] coords, int metaState) {
-        float[] nx = xs.clone(), ny = ys.clone();
-        for (int i = 0; i < count && i < coords.length; i++) { nx[i] = coords[i].x; ny[i] = coords[i].y; }
-        addSample(eventTime, nx, ny, false);
+        saveSample();
+        detachRaw();
+        for (int i = 0; i < count && i < coords.length; i++) {
+            float dx = rxs[i] - xs[i], dy = rys[i] - ys[i];
+            xs[i] = coords[i].x; ys[i] = coords[i].y; rxs[i] = xs[i] + dx; rys[i] = ys[i] + dy;
+        }
+        this.eventTime = eventTime;
         this.metaState = metaState;
     }
     /** Android's: another move of the same pointers, its samples after this one's; false (nothing added) for anything else. */
@@ -163,15 +177,13 @@ public final class MotionEvent extends InputEvent {
         if (e == null || getActionMasked() != ACTION_MOVE || e.getActionMasked() != ACTION_MOVE || e.count != count || e.source != source) return false;
         for (int i = 0; i < count; i++) if (e.ids[i] != ids[i]) return false;
         for (int h = 0; h < e.hcount; h++) {
-            float[] nx = new float[count], ny = new float[count];
-            System.arraycopy(e.hrxs, h * count, nx, 0, count); System.arraycopy(e.hrys, h * count, ny, 0, count);
-            addSample(e.htimes[h], nx, ny, true);
+            addSample(e.htimes[h], e.hrxs, e.hrys, h * count);
         }
-        addSample(e.eventTime, e.rxs.clone(), e.rys.clone(), true);
+        addSample(e.eventTime, e.rxs, e.rys, 0);
         return true;
     }
     /** Megler's driver: one more sample of a batched move, its pointers -- the same ones, in the same order -- at (sx, sy) on the screen. */
-    public final void meglerAddSample(long eventTime, float[] sx, float[] sy) { addSample(eventTime, sx, sy, true); }
+    public final void meglerAddSample(long eventTime, float[] sx, float[] sy) { addSample(eventTime, sx, sy, 0); }
     /** Megler's driver: whether this event's pointers are the first n of `pointerIds`, in that order. */
     public final boolean meglerSamePointers(int[] pointerIds, int n) {
         if (n != count) return false;
@@ -179,10 +191,9 @@ public final class MotionEvent extends InputEvent {
         return true;
     }
     /*
-     * The current sample into the history and (nx, ny) the current one, at `t`: in this event's coordinates, or on the
-     * screen (`screen`), the other of the two kept as far from them as the current sample's are.
+     * Save the current sample before updating coordinates, without temporary pointer arrays.
      */
-    private void addSample(long t, float[] nx, float[] ny, boolean screen) {
+    private void saveSample() {
         int n = count;
         if (hcount == MAX_HISTORY) {
             System.arraycopy(htimes, 1, htimes, 0, hcount - 1);
@@ -203,12 +214,22 @@ public final class MotionEvent extends InputEvent {
         System.arraycopy(xs, 0, hxs, at, n); System.arraycopy(ys, 0, hys, at, n);
         System.arraycopy(rxs, 0, hrxs, at, n); System.arraycopy(rys, 0, hrys, at, n);
         hcount++;
+    }
+    private void addSample(long t, float[] nx, float[] ny, int offset) {
+        saveSample();
+        detachRaw();
+        int n = count;
         for (int i = 0; i < n; i++) {
             float dx = rxs[i] - xs[i], dy = rys[i] - ys[i];
-            if (screen) { rxs[i] = nx[i]; rys[i] = ny[i]; xs[i] = nx[i] - dx; ys[i] = ny[i] - dy; }
-            else { xs[i] = nx[i]; ys[i] = ny[i]; rxs[i] = nx[i] + dx; rys[i] = ny[i] + dy; }
+            rxs[i] = nx[offset + i]; rys[i] = ny[offset + i]; xs[i] = nx[offset + i] - dx; ys[i] = ny[offset + i] - dy;
         }
         eventTime = t;
+    }
+    private void detachRaw() {
+        if (sharedRaw) {
+            rxs = rxs.clone(); rys = rys.clone();
+            sharedRaw = false;
+        }
     }
     public final long getDownTime() { return downTime; }
     public final void setDownTime(long t) { downTime = t; }
@@ -246,12 +267,20 @@ public final class MotionEvent extends InputEvent {
     public final MotionEvent split(int idBits) {
         int n = 0;
         for (int i = 0; i < count; i++) if ((idBits & (1 << ids[i])) != 0) n++;
-        MotionEvent e = obtainNoHistory(this);
-        e.count = n; e.ids = new int[n]; e.xs = new float[n]; e.ys = new float[n]; e.rxs = new float[n]; e.rys = new float[n];
+        MotionEvent e = new MotionEvent();
+        e.copyState(this);
+        e.count = n; e.ids = new int[n]; e.xs = new float[n]; e.ys = new float[n];
+        boolean all = n == count && n > 0;
+        if (all) {
+            // Screen coordinates are unchanged by dispatch; detach if either event later batches input.
+            e.rxs = rxs; e.rys = rys; e.sharedRaw = sharedRaw = true;
+        } else { e.rxs = new float[n]; e.rys = new float[n]; }
         int k = 0, newIndex = -1, am = getActionMasked(), ai = getActionIndex();
         for (int i = 0; i < count; i++) if ((idBits & (1 << ids[i])) != 0) {
             if (i == ai) newIndex = k;
-            e.ids[k] = ids[i]; e.xs[k] = xs[i]; e.ys[k] = ys[i]; e.rxs[k] = rxs[i]; e.rys[k] = rys[i]; k++;
+            e.ids[k] = ids[i]; e.xs[k] = xs[i]; e.ys[k] = ys[i];
+            if (!all) { e.rxs[k] = rxs[i]; e.rys[k] = rys[i]; }
+            k++;
         }
         if (hcount > 0 && n > 0) {
             e.hcount = hcount;

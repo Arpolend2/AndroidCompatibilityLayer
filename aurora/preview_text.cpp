@@ -6,9 +6,9 @@
 #endif
 
 #include <QFont>
-#include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QDebug>
+#include <QHash>
 #include <QImage>
 #include <QMutex>
 #include <QMutexLocker>
@@ -19,8 +19,11 @@
 #include <QTransform>
 #include <QVector>
 #include <QtMath>
+#include <silicatheme.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #include "../core/tests/mg_gfx_standin.h"
@@ -28,6 +31,7 @@
 namespace {
 
 const int fontSize = 128;
+QString systemFontFamily;
 
 QMutex &fontMutex()
 {
@@ -47,12 +51,121 @@ int fontWeight(int weight)
     return qMin(99, int(QFont::Bold) + (weight - 700) * (99 - int(QFont::Bold)) / 299);
 }
 
+/*
+ * What fontFor makes a font of. The fonts, their metrics and the widths of short strings are kept by it under fontMutex, as
+ * Android's minikin keeps laid-out words: a layout measures the same labels in the same font many times (every
+ * LinearLayout weight pass, every TextView makeLayout), and making the QFont, finding its engine and shaping the string
+ * again each time was the shell's part of those frames. Everything kept follows from the key and systemFontFamily alone.
+ */
+struct FontKey {
+    int pixelSize;
+    int weight;
+    quint32 spacing;
+};
+
+bool operator==(const FontKey &a, const FontKey &b)
+{
+    return a.pixelSize == b.pixelSize && a.weight == b.weight && a.spacing == b.spacing;
+}
+
+uint qHash(const FontKey &key, uint seed = 0)
+{
+    return qHash(qMakePair(key.pixelSize, qMakePair(key.weight, key.spacing)), seed);
+}
+
+struct WidthKey {
+    FontKey font;
+    QString text;
+};
+
+bool operator==(const WidthKey &a, const WidthKey &b)
+{
+    return a.font == b.font && a.text == b.text;
+}
+
+uint qHash(const WidthKey &key, uint seed = 0)
+{
+    return qHash(key.font, seed) ^ qHash(key.text, seed);
+}
+
+struct FontMetricsValues {
+    qreal ascent, descent, leading;
+};
+
+// Bounded like minikin's LayoutCache: widths live two generations of maxCachedWidths strings, longer strings are not kept.
+const int maxCachedFonts = 256;
+const int maxCachedWidths = 2048;
+const int maxCachedTextLength = 96;
+
+struct TextCache {
+    QHash<FontKey, QFont> fonts;
+    QHash<FontKey, FontMetricsValues> metrics;
+    QHash<WidthKey, qreal> widths, olderWidths;
+
+    void clear()
+    {
+        fonts.clear();
+        metrics.clear();
+        widths.clear();
+        olderWidths.clear();
+    }
+};
+
+TextCache &textCache()
+{
+    static TextCache *cache = new TextCache; // never destroyed: guest threads may still measure while the process exits
+    return *cache;
+}
+
+FontKey fontKey(const megler_gfx_paint *paint)
+{
+    const float spacing = paint->letter_spacing * paint->text_size;
+    FontKey key;
+    key.pixelSize = qMax(1, qRound(paint->text_size));
+    key.weight = (paint->flags & MEGLER_GFX_FAKE_BOLD) ? QFont::Bold : QFont::Normal;
+    std::memcpy(&key.spacing, &spacing, sizeof key.spacing);
+    return key;
+}
+
+QFont fontFor(const FontKey &key)
+{
+    TextCache &cache = textCache();
+    const auto found = cache.fonts.constFind(key);
+    if (found != cache.fonts.constEnd()) return found.value();
+    float spacing;
+    std::memcpy(&spacing, &key.spacing, sizeof spacing);
+    QFont font(systemFontFamily);
+    font.setPixelSize(key.pixelSize);
+    font.setWeight(key.weight);
+    font.setLetterSpacing(QFont::AbsoluteSpacing, spacing);
+    if (cache.fonts.size() >= maxCachedFonts) cache.fonts.clear();
+    cache.fonts.insert(key, font);
+    return font;
+}
+
 QFont fontFor(const megler_gfx_paint *paint, void *typeface)
 {
-    QFont font = typeface ? static_cast<Face *>(typeface)->font : QFont();
-    font.setPixelSize(fontSize);
-    font.setLetterSpacing(QFont::AbsoluteSpacing, paint->letter_spacing * fontSize);
-    return font;
+    Q_UNUSED(typeface);
+    return fontFor(fontKey(paint));
+}
+
+qreal textWidth(const FontKey &key, const QString &text, const QFontMetricsF *metrics = nullptr)
+{
+    if (text.size() > maxCachedTextLength)
+        return metrics ? metrics->width(text) : QFontMetricsF(fontFor(key)).width(text);
+    TextCache &cache = textCache();
+    const WidthKey widthKey = { key, text };
+    const auto found = cache.widths.constFind(widthKey);
+    if (found != cache.widths.constEnd()) return found.value();
+    const auto older = cache.olderWidths.constFind(widthKey);
+    const qreal width = older != cache.olderWidths.constEnd() ? older.value()
+        : metrics ? metrics->width(text) : QFontMetricsF(fontFor(key)).width(text);
+    if (cache.widths.size() >= maxCachedWidths) {
+        cache.olderWidths.swap(cache.widths);
+        cache.widths.clear();
+    }
+    cache.widths.insert(widthKey, width);
+    return width;
 }
 
 QString printable(const uint16_t *text, int count)
@@ -68,12 +181,19 @@ QString printable(const uint16_t *text, int count)
 
 qreal scale(const megler_gfx_paint *paint)
 {
-    return qreal(paint->text_size) / fontSize;
+    Q_UNUSED(paint);
+    return 1;
 }
 
 float measure(const QString &text, const megler_gfx_paint *paint, void *face)
 {
-    return QFontMetricsF(fontFor(paint, face)).width(text) * scale(paint) * paint->text_scale_x;
+    Q_UNUSED(face);
+    return textWidth(fontKey(paint), text) * scale(paint) * paint->text_scale_x;
+}
+
+float measure(const QString &text, const megler_gfx_paint *paint, const FontKey &key, const QFontMetricsF &metrics)
+{
+    return textWidth(key, text, &metrics) * scale(paint) * paint->text_scale_x;
 }
 
 float MEGLER_CB textMeasure(void *, const uint16_t *text, int count, const megler_gfx_paint *paint, void *face)
@@ -85,14 +205,26 @@ float MEGLER_CB textMeasure(void *, const uint16_t *text, int count, const megle
 float MEGLER_CB textMetrics(void *, const megler_gfx_paint *paint, void *face, float *out)
 {
     QMutexLocker lock(&fontMutex());
-    const QFontMetricsF metrics(fontFor(paint, face));
+    Q_UNUSED(face);
+    const FontKey key = fontKey(paint);
+    TextCache &cache = textCache();
+    FontMetricsValues metrics;
+    const auto found = cache.metrics.constFind(key);
+    if (found != cache.metrics.constEnd()) {
+        metrics = found.value();
+    } else {
+        const QFontMetricsF fontMetrics(fontFor(key));
+        metrics = { fontMetrics.ascent(), fontMetrics.descent(), fontMetrics.leading() };
+        if (cache.metrics.size() >= maxCachedFonts) cache.metrics.clear();
+        cache.metrics.insert(key, metrics);
+    }
     const qreal s = scale(paint);
     if (out) {
-        out[0] = out[1] = -metrics.ascent() * s;
-        out[2] = out[3] = metrics.descent() * s;
-        out[4] = qMax(qreal(0), metrics.leading() * s);
+        out[0] = out[1] = -metrics.ascent * s;
+        out[2] = out[3] = metrics.descent * s;
+        out[4] = qMax(qreal(0), metrics.leading * s);
     }
-    return (metrics.ascent() + metrics.descent() + qMax(qreal(0), metrics.leading())) * s;
+    return (metrics.ascent + metrics.descent + qMax(qreal(0), metrics.leading)) * s;
 }
 
 QPainterPath textOutline(const uint16_t *text, int count, float x, float y,
@@ -154,13 +286,17 @@ void MEGLER_CB textWidths(void *, const uint16_t *text, int count, const megler_
     QMutexLocker lock(&fontMutex());
     const QString string = printable(text, count);
     for (int i = 0; i < count; ++i) out[i] = 0;
+    if (count <= 0) return;
+    Q_UNUSED(face);
+    const FontKey key = fontKey(paint);
+    const QFontMetricsF metrics(fontFor(key));
     QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, string);
     int start = 0;
     float previous = 0;
     while (start < count) {
         const int end = finder.toNextBoundary();
         if (end < 0) break;
-        const float width = measure(string.left(end), paint, face);
+        const float width = measure(string.left(end), paint, key, metrics);
         out[start] = width - previous;
         previous = width;
         start = end;
@@ -174,22 +310,32 @@ int MEGLER_CB textBreak(void *, const uint16_t *text, int count, float maxWidth,
     int line = count;
     for (int i = 0; i < count; ++i) if (text[i] == '\n') { line = i + 1; break; }
     const QString string = printable(text, line);
+    if (line == 0) return 0;
+    Q_UNUSED(face);
+    const FontKey key = fontKey(paint);
+    const QFontMetricsF metrics(fontFor(key));
+    if (words) {
+        /*
+         * Each measurement shapes a whole prefix, so only word ends are measured: the grapheme fit is needed only when no
+         * word fits. A word end is a grapheme boundary, so when every grapheme prefix fits the last word end does too.
+         */
+        QTextBoundaryFinder boundaries(QTextBoundaryFinder::Line, string);
+        int best = 0;
+        for (int end = boundaries.toNextBoundary(); end >= 0; end = boundaries.toNextBoundary()) {
+            int trimmed = end;
+            while (trimmed > 0 && string.at(trimmed - 1).isSpace()) --trimmed;
+            if (measure(string.left(trimmed), paint, key, metrics) > maxWidth) break;
+            best = end;
+        }
+        if (best) return best;
+    }
     QTextBoundaryFinder graphemes(QTextBoundaryFinder::Grapheme, string);
     int fit = 0;
     for (int end = graphemes.toNextBoundary(); end >= 0; end = graphemes.toNextBoundary()) {
-        if (measure(string.left(end), paint, face) > maxWidth) break;
+        if (measure(string.left(end), paint, key, metrics) > maxWidth) break;
         fit = end;
     }
-    if (!words || fit == line) return fit;
-    QTextBoundaryFinder boundaries(QTextBoundaryFinder::Line, string);
-    int best = 0;
-    for (int end = boundaries.toNextBoundary(); end >= 0; end = boundaries.toNextBoundary()) {
-        int trimmed = end;
-        while (trimmed > 0 && string.at(trimmed - 1).isSpace()) --trimmed;
-        if (measure(string.left(trimmed), paint, face) > maxWidth) break;
-        best = end;
-    }
-    return best ? best : fit;
+    return fit;
 }
 
 bool MEGLER_CB textPath(void *, const uint16_t *text, int count, float x, float y,
@@ -308,20 +454,7 @@ void *MEGLER_CB faceFromData(void *, const void *data, size_t size)
         qWarning() << "Could not read embedded font data.";
         return nullptr;
     }
-    const int id = QFontDatabase::addApplicationFontFromData(bytes);
-    if (id < 0) {
-        qWarning() << "Could not register embedded font with Qt.";
-        return nullptr;
-    }
-    const QStringList families = QFontDatabase::applicationFontFamilies(id);
-    if (families.isEmpty()) {
-        QFontDatabase::removeApplicationFont(id);
-        qWarning() << "Embedded font has no registered family.";
-        return nullptr;
-    }
-    // The host API has no typeface release; Qt retains its copy until process exit.
     Face *face = new Face;
-    face->font.setFamily(families.first());
     face->font.setWeight(raw.weight());
     face->font.setStyle(raw.style());
     face->font.setStyleName(raw.styleName());
@@ -332,6 +465,15 @@ void *MEGLER_CB faceFromData(void *, const void *data, size_t size)
 
 megler_gfx_host previewGraphics()
 {
+    {
+        QMutexLocker lock(&fontMutex());
+        Silica::Theme *theme = Silica::Theme::instance();
+        if (!theme || theme->fontFamily().isEmpty())
+            qFatal("ACL native-font: Aurora theme font unavailable");
+        if (systemFontFamily != theme->fontFamily()) textCache().clear();
+        systemFontFamily = theme->fontFamily();
+    }
+    qInfo("ACL native-font: Aurora font active");
     megler_gfx_host host = *mg_gfx_standin();
     previewInstallImageCallbacks(&host);
     host.draw_text = drawText;

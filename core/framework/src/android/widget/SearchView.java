@@ -14,6 +14,7 @@ public class SearchView extends LinearLayout {
     public interface OnCloseListener { boolean onClose(); }
     public interface OnSuggestionListener { boolean onSuggestionSelect(int position); boolean onSuggestionClick(int position); }
     private final EditText mQuery;
+    private final ImageView mSearchIcon;
     private final ImageButton mClose;
     private OnQueryTextListener mOnQuery;
     private OnCloseListener mOnClose;
@@ -22,6 +23,7 @@ public class SearchView extends LinearLayout {
     private boolean mIconified = true, mIconifiedByDefault = true, mSubmitEnabled;
     private CharSequence mQueryHint;
     private int mMaxWidth;
+    private static boolean sAuroraSearchFocusLogged;
     public SearchView(Context c) { this(c, null); }
     public SearchView(Context c, AttributeSet a) { this(c, a, android.R.attr.searchViewStyle); }
     public SearchView(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
@@ -29,21 +31,33 @@ public class SearchView extends LinearLayout {
         super(c, a, s, r);
         setOrientation(HORIZONTAL);
         setGravity(android.view.Gravity.CENTER_VERTICAL);
+        mSearchIcon = new ImageView(c);
+        mSearchIcon.setImageResource(android.R.drawable.ic_menu_search);
+        mSearchIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        mSearchIcon.setClickable(false);
+        mSearchIcon.setFocusable(false);
         mQuery = new EditText(c);
         mQuery.setSingleLine(true);
         mQuery.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        mQuery.setBackground(null);
         mQuery.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) { if (mOnQuery != null) mOnQuery.onQueryTextChange(s.toString()); mClose.setVisibility(s.length() > 0 || !mIconifiedByDefault ? VISIBLE : GONE); }
             public void afterTextChanged(Editable s) {}
         });
         mQuery.setOnEditorActionListener((v, actionId, e) -> { if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE || (e != null && e.getKeyCode() == KeyEvent.KEYCODE_ENTER)) { submit(); return true; } return false; });
-        mQuery.setOnFocusChangeListener((v, f) -> { if (mOnQueryFocus != null) mOnQueryFocus.onFocusChange(this, f); });
+        mQuery.setOnFocusChangeListener((v, f) -> {
+            if (f && !sAuroraSearchFocusLogged) {
+                sAuroraSearchFocusLogged = true;
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: search field focused");
+            }
+            if (mOnQueryFocus != null) mOnQueryFocus.onFocusChange(this, f);
+        });
         mClose = new ImageButton(c, null, 0);
         mClose.setBackground(null);
-        mClose.setImageDrawable(new CloseDrawable(c.getResources().getDisplayMetrics().density));
+        mClose.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
         mClose.setOnClickListener(v -> { if (mQuery.getText().length() > 0) mQuery.setText(""); else if (mIconifiedByDefault) { if (mOnClose == null || !mOnClose.onClose()) setIconified(true); } });
+        int iconSize = (int) (48 * c.getResources().getDisplayMetrics().density);
+        addView(mSearchIcon, new LayoutParams(iconSize, LayoutParams.MATCH_PARENT));
         addView(mQuery, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
         addView(mClose, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         mClose.setVisibility(GONE);
@@ -64,6 +78,7 @@ public class SearchView extends LinearLayout {
     public void setIconifiedByDefault(boolean i) { mIconifiedByDefault = i; setIconified(i); } public boolean isIconfiedByDefault() { return mIconifiedByDefault; } public boolean isIconifiedByDefault() { return mIconifiedByDefault; }
     public void setIconified(boolean i) {
         mIconified = i;
+        mSearchIcon.setVisibility(i ? VISIBLE : GONE);
         mQuery.setVisibility(i ? GONE : VISIBLE);
         mClose.setVisibility(i ? GONE : (mQuery.getText().length() > 0 || !mIconifiedByDefault ? VISIBLE : VISIBLE));
         if (i) setOnClickListener(v -> { setIconified(false); if (mOnSearchClick != null) mOnSearchClick.onClick(this); mQuery.requestFocus(); }); else setOnClickListener(null);
@@ -79,17 +94,6 @@ public class SearchView extends LinearLayout {
     public void onActionViewExpanded() { setIconified(false); mQuery.requestFocus(); }
     public void onActionViewCollapsed() { setQuery("", false); clearFocus(); setIconified(true); }
     @Override protected void onMeasure(int ws, int hs) { if (mMaxWidth > 0 && MeasureSpec.getSize(ws) > mMaxWidth) ws = MeasureSpec.makeMeasureSpec(mMaxWidth, MeasureSpec.getMode(ws)); super.onMeasure(ws, hs); }
-    @Override protected void onDraw(android.graphics.Canvas c) {
-        super.onDraw(c);
-        if (mIconified) { float d = getResources().getDisplayMetrics().density; android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG); p.setStyle(android.graphics.Paint.Style.STROKE); p.setStrokeWidth(2 * d); p.setColor(0x8A000000); float cx = getWidth() / 2f - 2 * d, cy = getHeight() / 2f - 2 * d; c.drawCircle(cx, cy, 6 * d, p); c.drawLine(cx + 4.5f * d, cy + 4.5f * d, cx + 10 * d, cy + 10 * d, p); }
-    }
-    private static final class CloseDrawable extends android.graphics.drawable.Drawable {
-        private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG); private final float d;
-        CloseDrawable(float d) { this.d = d; p.setStrokeWidth(2 * d); p.setColor(0x8A000000); }
-        public void draw(android.graphics.Canvas c) { android.graphics.Rect b = getBounds(); float cx = b.exactCenterX(), cy = b.exactCenterY(), r = 6 * d; c.drawLine(cx - r, cy - r, cx + r, cy + r, p); c.drawLine(cx - r, cy + r, cx + r, cy - r, p); }
-        public int getIntrinsicWidth() { return (int) (24 * d); } public int getIntrinsicHeight() { return (int) (24 * d); }
-        public void setAlpha(int a) {} public void setColorFilter(android.graphics.ColorFilter f) {} public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
-    }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public void setAppSearchData(android.os.Bundle p0) {}
     // ---- end of generated members

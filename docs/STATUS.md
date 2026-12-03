@@ -112,11 +112,40 @@ What it has answered is in the table above. What is left:
 
 ## Unity
 
-The native-only JNI bridge implements `System.load` using the shared native
+The native-only JNI bridge implements `System.load` and `System.loadLibrary` using the shared native
 library loader, including `JNI_OnLoad` and its `JavaVM`. Concurrent loads wait
 for initialization, and a failed `JNI_OnLoad` is reported as an error. This
 addresses a possible cause of Crossy Road's Firebase crash; it has not yet
 been verified in the game on a device.
+
+For the Aurora port, the JNI loading changes follow upstream commits `adf5eb42`
+and `d36ca977`; the synthetic Unity driver fixture follows `fafba788` and
+`bbccf12d`. Its Linux x86_64 host run passes in both landscape and portrait,
+but uses a stand-in engine and EGL, not a Unity build.
+
+An open test candidate is the MIT-licensed
+[Chrome-Dino-Android](https://github.com/leander-dsouza/Chrome-Dino-Android)
+APK in its `Build` folder (SHA-256
+`0e078934a8e32207e767b8912ef33bccaf4304130e7f7bcd57d770cd2aa80a9c`):
+its manifest specifies `UnityPlayerActivity` and landscape; it includes
+arm64-v8a `libmain.so`, `libunity.so` and `libil2cpp.so`. Static symbol
+comparison identified `tcflush`, now exported with the same no-terminal
+behavior as the other terminal functions, and `eglGetCurrentContext`, resolved
+through the EGL provider rather than the static symbol tables. An ARM64 probe
+built with the Aurora SDK cross-compiler and run under QEMU 10.2.3 loads and
+initializes all three libraries with zero unresolved ELF imports when given
+the test EGL provider. The real Unity 2019.4.4f1 build reaches `JNI_OnLoad`,
+`NativeLoader.load`, `initJni`, surface setup, resume and focus, loads IL2CPP,
+and makes an EGL context. It then faults on the test provider's missing
+`glBlendFuncSeparate`: Unity resolves the name at `0xa54bf0` through
+`dlsym(libGLESv2.so, ...)`, stores its result at table offset 40
+(`libunity.so+0x30ce7c`), and calls that slot at `+0x32b190`. No game frame was
+produced; the stand-in's successful shader replies are not evidence of
+rendering. The SDK's real ARM64 Mesa EGL was also tried under QEMU with a
+surfaceless display, but `eglInitialize` fails with `EGL_NOT_INITIALIZED`
+because `swrast_dri.so` is absent. This is not an Aurora device compatibility
+result: the actual EGL/GLES provider and gameplay still need verification.
+Unity's soft keyboard remains unimplemented; GameActivity is deferred.
 
 Begun, on a real game: an unofficial Android build of Hollow Knight (Unity 2020.2,
 IL2CPP, with armeabi-v7a libraries). Under qemu, with the stand-in for OpenGL ES:

@@ -28,11 +28,12 @@ public class BitmapFactory {
         public boolean mCancel;
         public void requestCancelDecode() { mCancel = true; }
     }
-    private static String mime(byte[] d, int o) {
-        if (d.length - o > 4 && (d[o] & 255) == 0x89 && d[o + 1] == 'P') return "image/png";
-        if (d.length - o > 3 && (d[o] & 255) == 0xFF && (d[o + 1] & 255) == 0xD8) return "image/jpeg";
-        if (d.length - o > 12 && d[o] == 'R' && d[o + 8] == 'W') return "image/webp";
-        if (d.length - o > 3 && d[o] == 'G' && d[o + 1] == 'I') return "image/gif";
+    private static String mime(byte[] d, int o, int length) {
+        int available = Math.min(length, d.length - o);
+        if (available > 4 && (d[o] & 255) == 0x89 && d[o + 1] == 'P') return "image/png";
+        if (available > 3 && (d[o] & 255) == 0xFF && (d[o + 1] & 255) == 0xD8) return "image/jpeg";
+        if (available > 12 && d[o] == 'R' && d[o + 8] == 'W') return "image/webp";
+        if (available > 3 && d[o] == 'G' && d[o + 1] == 'I') return "image/gif";
         return "image/png";
     }
     /* The config a decoded picture has: ARGB_8888 (the pixels are kept so whatever the config), but RGB_565 for a JPEG -- which
@@ -57,7 +58,7 @@ public class BitmapFactory {
         if (data == null) return null;
         int[] wh = new int[2];
         int sample = o != null && o.inSampleSize > 1 ? Integer.highestOneBit(o.inSampleSize) : 1;
-        String mime = mime(data, offset);
+        String mime = mime(data, offset, length);
         if (o != null && o.inJustDecodeBounds) {
             megler.Gfx.bmDecode(data, offset, length, sample, wh, true);
             o.outWidth = wh[0]; o.outHeight = wh[1]; o.outMimeType = mime; o.outConfig = configOf(o, mime);
@@ -97,14 +98,27 @@ public class BitmapFactory {
         return b;
     }
     public static Bitmap decodeByteArray(byte[] data, int offset, int length) { return decodeByteArray(data, offset, length, null); }
+    private static final class StreamBuffer extends ByteArrayOutputStream {
+        StreamBuffer(int capacity) { super(capacity); }
+        Bitmap decode(Options options) { return decodeByteArray(buf, 0, count, options); }
+    }
     public static Bitmap decodeStream(InputStream in, Rect pad, Options o) {
         if (in == null) return null;
         try {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[16384];
-            for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
-            byte[] d = out.toByteArray();
-            return decodeByteArray(d, 0, d.length, o);
+            int r = in.read(buf), capacity = 32;
+            if (r == buf.length) {
+                try {
+                    int remaining = in.available();
+                    // This is only a hint, bounded because a stream can overestimate it.
+                    if (remaining > 0) capacity = (int) Math.min(65536L, (long) r + remaining);
+                } catch (java.io.IOException | UnsupportedOperationException e) {
+                    android.util.Log.w("BitmapFactory", "Unable to estimate stream size", e);
+                }
+            }
+            StreamBuffer out = new StreamBuffer(capacity);
+            while (r > 0) { out.write(buf, 0, r); r = in.read(buf); }
+            return out.decode(o);
         } catch (java.io.IOException e) { return null; }
     }
     public static Bitmap decodeStream(InputStream in) { return decodeStream(in, null, null); }

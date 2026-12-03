@@ -17,4 +17,5 @@ final class Hooks {
      * method could not be hooked (the log says why).
      */
     static native Method hook0(Object context, Member original, Method callback);
+    static native boolean unhook0(Member original);
 }

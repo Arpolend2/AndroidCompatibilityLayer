@@ -202,6 +202,7 @@ int main(int argc, char **argv)
     }
     emit host.showPicker("1", {"*.txt"}, true);
     if (!stack.current) return 3;
+    if (stack.current->property("page").value<QObject *>() != stack.current) return 23;
     stack.current->model.paths = QStringList() << "/one.txt" << "/two.txt";
     emit stack.current->accepted();
     emit stack.current->rejected();

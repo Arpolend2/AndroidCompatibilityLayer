@@ -6243,9 +6243,30 @@ public class Main extends Activity {
             fixed.inBitmap = android.graphics.Bitmap.createBitmap(new int[6], 3, 2, argb);
             android.graphics.Bitmap fresh = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, fixed);
             boolean passedOver = fresh != null && fresh != fixed.inBitmap && fresh.getWidth() == 3;
+            android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            java.io.InputStream partial = new java.io.ByteArrayInputStream(bytes) {
+                @Override public synchronized int read(byte[] b, int off, int len) {
+                    return super.read(b, off, Math.min(len, 2));
+                }
+            };
+            android.graphics.Bitmap boundsResult = android.graphics.BitmapFactory.decodeStream(partial, null, bounds);
+            boolean streamBounds = boundsResult == null && bounds.outWidth == 3 && bounds.outHeight == 2
+                    && "image/png".equals(bounds.outMimeType);
+            byte[] truncated = new byte[] { 'R', 0, 0, 0, 0, 0, 0, 0, 'W', 0, 0, 0, 0 };
+            android.graphics.BitmapFactory.decodeByteArray(truncated, 0, 2, bounds);
+            boolean mimeLength = "image/png".equals(bounds.outMimeType);
+            android.graphics.ImageDecoder.Source imageSource = android.graphics.ImageDecoder.createSource(
+                    getResources(), new java.io.ByteArrayInputStream(bytes));
+            android.graphics.ImageDecoder.ImageInfo info = android.graphics.ImageDecoder.decodeHeader(imageSource);
+            android.graphics.Bitmap image = android.graphics.ImageDecoder.decodeBitmap(imageSource);
+            boolean imageStream = info.getSize().getWidth() == 3 && info.getSize().getHeight() == 2
+                    && "image/png".equals(info.getMimeType()) && image.getPixel(2, 1) == 0xFF00FF00;
             detail = "same=" + same + " shaped=" + shaped + " pixels=" + Integer.toHexString(first) + "," + Integer.toHexString(corner) + " allocation=" + allocation
-                    + " reshaped=" + reshaped + " tooBig=" + tooBig + " refused=" + refused + " passedOver=" + passedOver;
-            return same && shaped && first == 0xFF0000FF && corner == 0xFF00FF00 && allocation == 24 && reshaped && tooBig && refused && passedOver;
+                    + " reshaped=" + reshaped + " tooBig=" + tooBig + " refused=" + refused + " passedOver=" + passedOver
+                    + " streamBounds=" + streamBounds + " mimeLength=" + mimeLength + " imageStream=" + imageStream;
+            return same && shaped && first == 0xFF0000FF && corner == 0xFF00FF00 && allocation == 24 && reshaped && tooBig && refused && passedOver
+                    && streamBounds && mimeLength && imageStream;
         });
     }
 
@@ -9062,9 +9083,8 @@ public class Main extends Activity {
     }
 
     /**
-     * The phone's look as an app sees it (the test tells megler_set_theme a cobalt accent, #0063B1, and a light theme): the
-     * platform's DeviceDefault theme gives it as colorAccent, Material You's system_accent1_600 (number 0x0106003f, tone 40
-     * of the first accent palette, in HCT) is made of it, and the configuration is not night.
+     * DeviceDefault uses its packaged accent resource, not the host's accent. The test selects a light host theme,
+     * so the configuration is not night.
      */
     private void themeAccent() {
         step("theme-accent", () -> {
@@ -9072,10 +9092,11 @@ public class Main extends Activity {
                     .obtainStyledAttributes(new int[] { android.R.attr.colorAccent });
             int accent = a.getColor(0, 0);
             a.recycle();
-            int material = getResources().getColor(0x0106003f, null);
+            int accentId = getResources().getIdentifier("accent_device_default_light", "color", "android");
+            int expected = getResources().getColor(accentId, null);
             int mode = getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-            detail = String.format("accent=%08x material=%08x night=%d", accent, material, mode);
-            return accent == 0xFF0063B1 && Math.abs((material & 0xFF) - 0xAD) <= 1 && (material & 0xFFFFFF00) == 0xFF005F00 && mode == android.content.res.Configuration.UI_MODE_NIGHT_NO;
+            detail = String.format("accent=%08x resource=%08x night=%d", accent, expected, mode);
+            return accent == expected && mode == android.content.res.Configuration.UI_MODE_NIGHT_NO;
         });
     }
 

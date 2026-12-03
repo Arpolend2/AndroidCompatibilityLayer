@@ -110,10 +110,41 @@ public:
             m_filterDrawErrors.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void recordCanvasCopy()
+    void recordCanvasCopy(bool direct = false)
+    {
+        if (updateEnabled()) {
+            m_canvasCopies.fetch_add(1, std::memory_order_relaxed);
+            if (direct)
+                m_canvasCopiesDirect.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void recordFenceGpuOrder()
     {
         if (updateEnabled())
-            m_canvasCopies.fetch_add(1, std::memory_order_relaxed);
+            m_fenceGpuOrders.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    Sample beginFenceWait()
+    {
+        if (!updateEnabled())
+            return {};
+        Sample result;
+        result.enabled = true;
+        result.epoch = m_epoch.load();
+        result.sampled = (m_fenceWaits.fetch_add(1, std::memory_order_relaxed) & 31u) == 0;
+        return result;
+    }
+
+    void finishFenceWait(const Sample &sample, quint64 elapsedUs)
+    {
+        if (sample.enabled && sample.sampled && updateEnabled() && sample.epoch == m_epoch.load() && m_mutex.tryLock()) {
+            resetSamplesFor(sample.epoch);
+            ++m_fenceSamples;
+            m_fenceUs += elapsedUs;
+            m_fenceMaxUs = qMax(m_fenceMaxUs, elapsedUs);
+            m_mutex.unlock();
+        }
     }
 
     void finishReadback(const Sample &sample, quint64 elapsedUs, quint64 glUs, quint64 convertUs)
@@ -152,6 +183,9 @@ public:
         const quint64 filterFallbackInvalid = m_filterFallbackInvalid.exchange(0);
         const quint64 filterDrawErrors = m_filterDrawErrors.exchange(0);
         const quint64 canvasCopies = m_canvasCopies.exchange(0);
+        const quint64 canvasCopiesDirect = m_canvasCopiesDirect.exchange(0);
+        const quint64 fenceWaits = m_fenceWaits.exchange(0);
+        const quint64 fenceGpuOrders = m_fenceGpuOrders.exchange(0);
         QMutexLocker lock(&m_mutex);
         resetSamplesFor(m_epoch.load());
         const QString result = QStringLiteral(
@@ -162,18 +196,21 @@ public:
             "filter_fallback_mode=%22 filter_fallback_blend=%23 filter_fallback_self=%24 filter_fallback_gles=%25 "
             "filter_fallback_invalid=%26 filter_draw_errors=%27 "
             "readback_cache_flush=%28 readback_cache_filter=%29 readback_cache_self=%30 readback_cache_present=%31 "
-            "canvas_copies_gpu=%32")
+            "canvas_copies_gpu=%32 canvas_copies_direct=%33 "
+            "fence_waits=%34 fence_samples=%35 fence_us=%36 fence_max_us=%37 fence_gpu_orders=%38")
             .arg(interval).arg(frames).arg(failed).arg(m_samples).arg(m_producerUs).arg(m_producerMaxUs)
             .arg(m_qtWaitUs).arg(m_qtWaitMaxUs).arg(readbacks).arg(m_readbackSamples).arg(m_readbackUs).arg(m_readbackMaxUs)
             .arg(readbackFlush).arg(readbackFilter).arg(readbackSelf).arg(m_readbackGlUs).arg(m_readbackConvertUs)
             .arg(readbackPresent).arg(m_pixelSubmitSamples).arg(m_pixelSubmitUs).arg(m_pixelSubmitMaxUs)
             .arg(filterFallbackMode).arg(filterFallbackBlend).arg(filterFallbackSelf).arg(filterFallbackGpu)
             .arg(filterFallbackInvalid).arg(filterDrawErrors)
-            .arg(cacheFlush).arg(cacheFilter).arg(cacheSelf).arg(cachePresent).arg(canvasCopies);
+            .arg(cacheFlush).arg(cacheFilter).arg(cacheSelf).arg(cachePresent).arg(canvasCopies).arg(canvasCopiesDirect)
+            .arg(fenceWaits).arg(m_fenceSamples).arg(m_fenceUs).arg(m_fenceMaxUs).arg(fenceGpuOrders);
         m_samples = m_producerUs = m_producerMaxUs = m_qtWaitUs = m_qtWaitMaxUs = 0;
         m_readbackSamples = m_readbackUs = m_readbackMaxUs = 0;
         m_readbackGlUs = m_readbackConvertUs = 0;
         m_pixelSubmitSamples = m_pixelSubmitUs = m_pixelSubmitMaxUs = 0;
+        m_fenceSamples = m_fenceUs = m_fenceMaxUs = 0;
         return result;
     }
 
@@ -219,6 +256,9 @@ private:
             m_filterFallbackInvalid.exchange(0);
             m_filterDrawErrors.exchange(0);
             m_canvasCopies.exchange(0);
+            m_canvasCopiesDirect.exchange(0);
+            m_fenceWaits.exchange(0);
+            m_fenceGpuOrders.exchange(0);
             m_lastReportMs.store(m_clock.elapsed());
         }
         return enabled;
@@ -232,6 +272,7 @@ private:
         m_readbackSamples = m_readbackUs = m_readbackMaxUs = 0;
         m_readbackGlUs = m_readbackConvertUs = 0;
         m_pixelSubmitSamples = m_pixelSubmitUs = m_pixelSubmitMaxUs = 0;
+        m_fenceSamples = m_fenceUs = m_fenceMaxUs = 0;
         m_sampleEpoch = epoch;
     }
 
@@ -264,13 +305,16 @@ private:
     std::atomic<quint64> m_cacheFlush{0}, m_cacheFilter{0}, m_cacheSelf{0}, m_cachePresent{0};
     std::atomic<quint64> m_filterFallbackMode{0}, m_filterFallbackBlend{0}, m_filterFallbackSelf{0};
     std::atomic<quint64> m_filterFallbackGpu{0}, m_filterFallbackInvalid{0}, m_filterDrawErrors{0};
-    std::atomic<quint64> m_canvasCopies{0};
+    std::atomic<quint64> m_canvasCopies{0}, m_canvasCopiesDirect{0};
+    std::atomic<quint64> m_fenceWaits{0};
+    std::atomic<quint64> m_fenceGpuOrders{0};
     QMutex m_mutex;
     quint64 m_sampleEpoch = 0;
     quint64 m_samples = 0, m_producerUs = 0, m_producerMaxUs = 0, m_qtWaitUs = 0, m_qtWaitMaxUs = 0;
     quint64 m_readbackSamples = 0, m_readbackUs = 0, m_readbackMaxUs = 0;
     quint64 m_readbackGlUs = 0, m_readbackConvertUs = 0;
     quint64 m_pixelSubmitSamples = 0, m_pixelSubmitUs = 0, m_pixelSubmitMaxUs = 0;
+    quint64 m_fenceSamples = 0, m_fenceUs = 0, m_fenceMaxUs = 0;
 };
 
 #endif

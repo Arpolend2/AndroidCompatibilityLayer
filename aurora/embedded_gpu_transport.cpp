@@ -35,7 +35,8 @@ const quint64 invalidModifier = 0x00ffffffffffffffULL;
 enum WireType {
     FramePacket = 1,
     ResultPacket = 2,
-    ProbePacket = 3
+    ProbePacket = 3,
+    SceneResourcePacket = 4
 };
 
 quint64 nextFrameId()
@@ -243,7 +244,8 @@ bool receivePacket(int fd, WirePacket *packet, int *fds, int *fdCount)
 bool validFrameMetadata(const WirePacket &packet, int fdCount)
 {
     if (packet.magic != wireMagic || packet.version != wireVersion ||
-        (packet.type != FramePacket && packet.type != ProbePacket) || !packet.id || packet.width <= 0 ||
+        (packet.type != FramePacket && packet.type != ProbePacket && packet.type != SceneResourcePacket) ||
+        !packet.id || packet.width <= 0 ||
         packet.height <= 0 || packet.width > maxDimension || packet.height > maxDimension ||
         quint64(packet.width) * quint64(packet.height) > maxFramePixels ||
         packet.fourcc <= 0 || !packet.planeCount || packet.planeCount > maxPlanes ||
@@ -334,6 +336,7 @@ AuroraDmaBufFrame &AuroraDmaBufFrame::operator=(AuroraDmaBufFrame &&other) noexc
     channel = other.channel;
     generation = other.generation;
     probeOnly = other.probeOnly;
+    sceneResource = other.sceneResource;
     width = other.width;
     height = other.height;
     fourcc = other.fourcc;
@@ -347,6 +350,7 @@ AuroraDmaBufFrame &AuroraDmaBufFrame::operator=(AuroraDmaBufFrame &&other) noexc
     }
     other.id = 0;
     other.channel = other.generation = 0;
+    other.sceneResource = false;
     other.planeCount = 0;
     return *this;
 }
@@ -557,7 +561,10 @@ void EmbeddedGpuTransport::closePeerLocked()
         m_peerNotifier->deleteLater();
         m_peerNotifier = nullptr;
     }
-    if (m_peer >= 0) ::close(m_peer);
+    if (m_peer >= 0) {
+        ::shutdown(m_peer, SHUT_RDWR);
+        ::close(m_peer);
+    }
     m_peer = -1;
 }
 
@@ -604,12 +611,12 @@ bool EmbeddedGpuTransport::sendFramePacket(int socket, const AuroraDmaBufFrame &
         frame.width > maxDimension || frame.height > maxDimension ||
         quint64(frame.width) * quint64(frame.height) > maxFramePixels ||
         frame.fourcc <= 0 || frame.planeCount <= 0 || frame.planeCount > maxPlanes ||
-        bool(frame.channel) != bool(frame.generation))
+        bool(frame.channel) != bool(frame.generation) || (frame.probeOnly && frame.sceneResource))
         return false;
     WirePacket packet = {};
     packet.magic = wireMagic;
     packet.version = wireVersion;
-    packet.type = frame.probeOnly ? ProbePacket : FramePacket;
+    packet.type = frame.probeOnly ? ProbePacket : frame.sceneResource ? SceneResourcePacket : FramePacket;
     packet.id = frame.id;
     packet.channel = frame.channel;
     packet.generation = frame.generation;
@@ -644,6 +651,7 @@ bool EmbeddedGpuTransport::receiveFramePacket(int socket, AuroraDmaBufFrame *fra
     incoming.channel = packet.channel;
     incoming.generation = packet.generation;
     incoming.probeOnly = packet.type == ProbePacket;
+    incoming.sceneResource = packet.type == SceneResourcePacket;
     incoming.width = packet.width;
     incoming.height = packet.height;
     incoming.fourcc = packet.fourcc;
@@ -714,12 +722,14 @@ bool EmbeddedGpuTransport::sendFrame(const AuroraDmaBufFrame &frame, QString *er
         return false;
     }
     if (!waitFd(fd, POLLIN, 1200)) {
+        ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
-        setError(error, tr("Qt did not consume the GPU frame before the deadline."));
+        setError(error, tr("GPU frame delivery was cancelled or timed out."));
         return false;
     }
     bool accepted = false;
     const bool received = receiveReplyPacket(fd, frame.id, &accepted);
+    if (!received) ::shutdown(fd, SHUT_RDWR);
     ::close(fd);
     if (!received || !accepted) {
         setError(error, tr("Qt rejected the GPU frame; using CPU presentation."));
@@ -747,6 +757,69 @@ bool EmbeddedGpuTransport::canExportDmaBuf(QString *error)
         setError(error, tr("GPU producer lacks an EGL DMA-BUF export entry point."));
         return false;
     }
+    return true;
+}
+
+bool EmbeddedGpuTransport::exportSceneFrame(const AuroraEglFrame &source,
+                                            AuroraDmaBufFrame *frame, QString *error)
+{
+    if (!frame || source.display == EGL_NO_DISPLAY || source.image == EGL_NO_IMAGE_KHR ||
+        source.fence == EGL_NO_SYNC_KHR || source.width <= 0 || source.height <= 0 ||
+        source.width > maxDimension || source.height > maxDimension ||
+        quint64(source.width) * quint64(source.height) > maxFramePixels) {
+        setError(error, tr("The native scene EGL resource is invalid."));
+        return false;
+    }
+    const char *extensions = eglQueryString(source.display, EGL_EXTENSIONS);
+    const ExportQuery query = reinterpret_cast<ExportQuery>(eglGetProcAddress("eglExportDMABUFImageQueryMESA"));
+    const ExportImage exportImage = reinterpret_cast<ExportImage>(eglGetProcAddress("eglExportDMABUFImageMESA"));
+    const PFNEGLCLIENTWAITSYNCKHRPROC wait =
+        reinterpret_cast<PFNEGLCLIENTWAITSYNCKHRPROC>(eglGetProcAddress("eglClientWaitSyncKHR"));
+    if (!hasExtension(extensions, "EGL_MESA_image_dma_buf_export") ||
+        !hasExtension(extensions, "EGL_KHR_fence_sync") || !query || !exportImage || !wait) {
+        setError(error, tr("The native scene EGL resource cannot be exported on this GPU."));
+        return false;
+    }
+    if (wait(source.display, source.fence, 0, EGLTimeKHR(500000000)) != EGL_CONDITION_SATISFIED_KHR) {
+        setError(error, tr("The native scene EGL resource did not become ready."));
+        return false;
+    }
+    EGLint fourcc = 0, planeCount = 0;
+    EGLuint64KHR modifier = EGLuint64KHR(invalidModifier);
+    if (!query(source.display, source.image, &fourcc, &planeCount, &modifier) ||
+        fourcc <= 0 || planeCount <= 0 || planeCount > maxPlanes) {
+        setError(error, tr("The native scene EGL resource has invalid DMA-BUF metadata."));
+        return false;
+    }
+    EGLint fds[maxPlanes] = {-1, -1, -1, -1};
+    EGLint strides[maxPlanes] = {};
+    EGLint offsets[maxPlanes] = {};
+    const bool exported = exportImage(source.display, source.image, fds, strides, offsets);
+    AuroraDmaBufFrame result;
+    result.id = nextFrameId();
+    result.sceneResource = true;
+    result.width = source.width;
+    result.height = source.height;
+    result.fourcc = fourcc;
+    result.planeCount = planeCount;
+    result.modifier = quint64(modifier);
+    bool valid = exported;
+    for (int i = 0; i < maxPlanes; ++i) {
+        if (i < planeCount) {
+            result.fds[i] = fds[i];
+            result.strides[i] = strides[i];
+            result.offsets[i] = offsets[i];
+            if (fds[i] < 0 || strides[i] <= 0 || offsets[i] < 0) valid = false;
+        } else if (fds[i] >= 0) {
+            ::close(fds[i]);
+            valid = false;
+        }
+    }
+    if (!valid) {
+        setError(error, tr("The native scene EGL resource could not be exported."));
+        return false;
+    }
+    *frame = std::move(result);
     return true;
 }
 

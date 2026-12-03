@@ -183,6 +183,10 @@ public final class AppRunner {
         CronetNetLog.install(classLoader());
         MapsNetworkDiagnostics.install(classLoader());
         installComponentFactory();
+        if (!sHeadless) ComposeNavigation.install(classLoader());
+        if (!sHeadless) AuroraStoreIcons.install(classLoader());
+        if (!sHeadless) SwitchCompatStyle.install(classLoader());
+        if (!sHeadless) ProgressIndicatorStyle.install(classLoader());
         ContextImpl base = ContextImpl.app();
         // As Android's handleBindApplication, before the app's code can make anything of TLS: its network security configuration.
         android.security.net.config.NetworkSecurityConfigProvider.install(base);
@@ -203,10 +207,13 @@ public final class AppRunner {
         applyInsets();
         app.onCreate();
         SharedMicrogWorker.startIfEnabled(app);
+        PersistentAlarms.restore();
+        SharedMicrogClientStartup.applicationReady();
         Syncs.started();
         Installs.sweep(app);
         if (sHeadless) {
             android.util.Log.i("Megler", "headless application started");
+            StandaloneBackgroundDelivery.started();
             Looper.loop();
             return;
         }
@@ -766,8 +773,9 @@ public final class AppRunner {
         if (sStack.isEmpty()) sHandler.post(() -> { if (sStack.isEmpty()) { endPending(); Native.exit(); } });
     }
     /** Reports process-local Android work so the host can keep a standalone app alive without its window. */
-    public static void backgroundWorkChanged() {
+    public static synchronized void backgroundWorkChanged() {
         boolean active = Services.hasBackgroundWork()
+            || Broadcasts.hasBackgroundWork()
             || android.app.job.JobScheduler.Impl.hasPendingJobs()
             || android.app.AlarmManager.hasPendingAlarms();
         Native.backgroundWorkChanged(active);
@@ -906,6 +914,8 @@ public final class AppRunner {
                 if (phase == 10) { Phone.deliver(); continue; }
                 if (phase == 11) { Screen.changed(); continue; }
                 if (phase == 12) { Pickers.answered(id); continue; }
+                if (phase == 13) { UiActions.deliver(id, ev[3 + 4 * k], ev[4 + 4 * k]); continue; }
+                if (phase == 14) { UiActions.deliverText(id, Native.pollUiText(ev[3 + 4 * k])); continue; }
                 if (phase == 4) {
                     long t = SystemClock.uptimeMillis();
                     KeyEvent ke = new KeyEvent(t, t, ev[3 + 4 * k] != 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, id, 0);

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
@@ -17,6 +18,12 @@ public abstract class CompoundButton extends Button implements Checkable {
     private Drawable mButtonDrawable;
     private ColorStateList mButtonTint;
     private PorterDuff.Mode mButtonTintMode;
+    private boolean mAuroraPlatformButton;
+    private final Paint mAuroraPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static boolean sAuroraCheckboxLogged, sAuroraRadioLogged;
+    private static boolean sAuroraSubclassLogged;
+    private static boolean sAuroraGeometryLogged;
+    private static boolean sAuroraSwitchCompatLogged;
     private OnCheckedChangeListener mOnChecked, mOnCheckedInternal;
     public CompoundButton(Context c) { this(c, null); }
     public CompoundButton(Context c, AttributeSet a) { this(c, a, 0); }
@@ -26,6 +33,11 @@ public abstract class CompoundButton extends Button implements Checkable {
         TypedArray a = c.obtainStyledAttributes(attrs, megler.S.CompoundButton, defStyleAttr, defStyleRes);
         Drawable d = a.getDrawable(megler.S.CompoundButton_button);
         if (d != null) setButtonDrawable(d);
+        mAuroraPlatformButton = d != null
+                && (getClass() == CheckBox.class && defStyleAttr == android.R.attr.checkboxStyle
+                    || getClass() == RadioButton.class && defStyleAttr == android.R.attr.radioButtonStyle)
+                && a.meglerIsPlatformDefault(megler.S.CompoundButton_button)
+                && !a.hasValue(megler.S.CompoundButton_buttonTintMode);
         if (a.hasValue(megler.S.CompoundButton_buttonTint)) mButtonTint = a.getColorStateList(megler.S.CompoundButton_buttonTint);
         boolean checked = a.getBoolean(megler.S.CompoundButton_checked, false);
         a.recycle();
@@ -50,6 +62,7 @@ public abstract class CompoundButton extends Button implements Checkable {
     void setOnCheckedChangeWidgetListener(OnCheckedChangeListener l) { mOnCheckedInternal = l; }
     public void setButtonDrawable(int resId) { setButtonDrawable(resId != 0 ? getContext().getDrawable(resId) : null); }
     public void setButtonDrawable(Drawable d) {
+        stopAuroraPlatformDrawing();
         if (mButtonDrawable != d) {
             if (mButtonDrawable != null) { mButtonDrawable.setCallback(null); unscheduleDrawable(mButtonDrawable); }
             mButtonDrawable = d;
@@ -58,10 +71,13 @@ public abstract class CompoundButton extends Button implements Checkable {
         }
     }
     public void setButtonIcon(android.graphics.drawable.Icon i) { setButtonDrawable(i == null ? null : i.loadDrawable(getContext())); }
-    public Drawable getButtonDrawable() { return mButtonDrawable; }
-    public void setButtonTintList(ColorStateList t) { mButtonTint = t; applyButtonTint(); }
+    private void stopAuroraPlatformDrawing() {
+        if (mAuroraPlatformButton) { mAuroraPlatformButton = false; requestLayout(); invalidate(); }
+    }
+    public Drawable getButtonDrawable() { stopAuroraPlatformDrawing(); return mButtonDrawable; }
+    public void setButtonTintList(ColorStateList t) { stopAuroraPlatformDrawing(); mButtonTint = t; applyButtonTint(); }
     public ColorStateList getButtonTintList() { return mButtonTint; }
-    public void setButtonTintMode(PorterDuff.Mode m) { mButtonTintMode = m; applyButtonTint(); }
+    public void setButtonTintMode(PorterDuff.Mode m) { stopAuroraPlatformDrawing(); mButtonTintMode = m; applyButtonTint(); }
     public PorterDuff.Mode getButtonTintMode() { return mButtonTintMode; }
     private void applyButtonTint() {
         if (mButtonDrawable != null && (mButtonTint != null || mButtonTintMode != null)) {
@@ -71,21 +87,115 @@ public abstract class CompoundButton extends Button implements Checkable {
             if (mButtonDrawable.isStateful()) mButtonDrawable.setState(getDrawableState());
         }
     }
-    @Override public int getCompoundPaddingLeft() { int p = super.getCompoundPaddingLeft(); Drawable d = mButtonDrawable; if (d != null) p += d.getIntrinsicWidth(); return p; }
-    @Override protected void onDraw(Canvas c) {
+    private boolean auroraChoiceEligible() {
+        Drawable d = mButtonDrawable;
+        if (d == null) return false;
+        boolean checkbox = this instanceof CheckBox, radio = this instanceof RadioButton;
+        boolean subclass = checkbox && getClass() != CheckBox.class || radio && getClass() != RadioButton.class;
+        return (checkbox || radio) && (subclass || mAuroraPlatformButton && mButtonTint == null
+                && mButtonTintMode == null && d.getColorFilter() == null
+                && d.meglerTintList() == null && d.getAlpha() == 255);
+    }
+    private int choiceSlotWidth() {
+        if (mButtonDrawable == null) return 0;
+        int width = Math.max(0, mButtonDrawable.getIntrinsicWidth());
+        return auroraChoiceEligible()
+                ? Math.max(width, (int) Math.ceil(32 * getResources().getDisplayMetrics().density)) : width;
+    }
+    @Override public int getCompoundPaddingLeft() {
+        return super.getCompoundPaddingLeft()
+                + (auroraChoiceEligible() && getLayoutDirection() == LAYOUT_DIRECTION_RTL ? 0 : choiceSlotWidth());
+    }
+    @Override public int getCompoundPaddingRight() {
+        return super.getCompoundPaddingRight()
+                + (auroraChoiceEligible() && getLayoutDirection() == LAYOUT_DIRECTION_RTL ? choiceSlotWidth() : 0);
+    }
+    @Override protected void onDraw(Canvas c) { drawCompound(c); }
+    /**
+     * Megler: an AppCompat or Material switch (a subclass drawing its own track and thumb after this class's onDraw, as
+     * SwitchCompat does) drawn as Aurora's Switch over the drawables' place, the text and button by this class. The
+     * position comes from where the subclass put its thumb in its track (a drag or an animation included), else from
+     * the checked state. False, with nothing drawn, when the drawables do not give the switch a place.
+     */
+    public final boolean meglerDrawNativeSwitch(Canvas c, Drawable first, Drawable second) {
+        android.graphics.Rect a = first != null && !first.getBounds().isEmpty() ? first.getBounds() : null;
+        android.graphics.Rect b = second != null && !second.getBounds().isEmpty() ? second.getBounds() : null;
+        if (a == null && b == null) return false;
+        int left = Math.max(0, Math.min(a != null ? a.left : b.left, b != null ? b.left : a.left));
+        int right = Math.min(getWidth(), Math.max(a != null ? a.right : b.right, b != null ? b.right : a.right));
+        float density = getResources().getDisplayMetrics().density;
+        if (right <= left || getHeight() <= 0 || !(density > 0)) return false;
+        float position = isChecked() ? 1 : 0;
+        if (a != null && b != null && a.width() != b.width()) {
+            android.graphics.Rect track = a.width() > b.width() ? a : b, thumb = track == a ? b : a;
+            float fraction = (thumb.left - track.left) / (float) (track.width() - thumb.width());
+            fraction = Math.max(0, Math.min(1, fraction));
+            position = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? 1 - fraction : fraction;
+        }
+        drawCompound(c);
+        AuroraControlStyle.drawSwitch(c, mAuroraPaint, left, 0, right - left, getHeight(), density, position,
+                isEnabled(), isPressed() || isFocused(), AuroraControlStyle.accent(getContext()), getCurrentTextColor());
+        if (!sAuroraSwitchCompatLogged) {
+            sAuroraSwitchCompatLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: switchcompat native");
+        }
+        return true;
+    }
+    private void drawCompound(Canvas c) {
         Drawable d = mButtonDrawable;
         if (d != null) {
             int vg = getGravity() & Gravity.VERTICAL_GRAVITY_MASK, h = d.getIntrinsicHeight(), w = d.getIntrinsicWidth();
-            int top = vg == Gravity.BOTTOM ? getHeight() - h : vg == Gravity.CENTER_VERTICAL ? (getHeight() - h) / 2 : 0;
-            int left = getPaddingLeft();
+            boolean eligible = auroraChoiceEligible();
+            if (eligible) {
+                w = Math.min(choiceSlotWidth(), Math.max(0, getWidth() - getPaddingLeft() - getPaddingRight()));
+                h = Math.min(choiceSlotWidth(), Math.max(0, getHeight() - getPaddingTop() - getPaddingBottom()));
+            }
+            int top = vg == Gravity.BOTTOM ? getHeight() - h - (eligible ? getPaddingBottom() : 0)
+                    : vg == Gravity.CENTER_VERTICAL ? (getHeight() + (eligible ? getPaddingTop() - getPaddingBottom() : 0) - h) / 2
+                    : eligible ? getPaddingTop() : 0;
+            int left = eligible && getLayoutDirection() == LAYOUT_DIRECTION_RTL
+                    ? getWidth() - getPaddingRight() - w : getPaddingLeft();
             d.setBounds(left, top, left + w, top + h);
-            if (getScrollX() == 0 && getScrollY() == 0) d.draw(c);
-            else { c.translate(getScrollX(), getScrollY()); d.draw(c); c.translate(-getScrollX(), -getScrollY()); }
+            int sx = getScrollX(), sy = getScrollY();
+            if (sx != 0 || sy != 0) c.translate(sx, sy);
+            boolean styled = false;
+            boolean checkbox = this instanceof CheckBox, radio = this instanceof RadioButton;
+            boolean subclass = checkbox && getClass() != CheckBox.class || radio && getClass() != RadioButton.class;
+            if (eligible) {
+                int accent = AuroraControlStyle.accent(getContext());
+                float density = getResources().getDisplayMetrics().density;
+                styled = checkbox
+                        ? AuroraControlStyle.drawSwitch(c, mAuroraPaint, left, top, w, h, density, isChecked() ? 1 : 0,
+                                isEnabled(), isPressed() || isFocused(), accent, getCurrentTextColor())
+                        : AuroraControlStyle.drawRadio(c, mAuroraPaint, left, top, w, h, density, isChecked(),
+                                isEnabled(), isPressed() || isFocused(), accent, getCurrentTextColor());
+                if (styled && !sAuroraGeometryLogged) {
+                    sAuroraGeometryLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: choice silica geometry");
+                }
+                if (styled && subclass && !sAuroraSubclassLogged) {
+                    sAuroraSubclassLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: compound button subclass override");
+                } else if (styled && !subclass && checkbox && !sAuroraCheckboxLogged) {
+                    sAuroraCheckboxLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: checkbox platform drawn");
+                } else if (styled && !subclass && radio && !sAuroraRadioLogged) {
+                    sAuroraRadioLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: radio platform drawn");
+                }
+            }
+            if (!styled) d.draw(c);
+            if (sx != 0 || sy != 0) c.translate(-sx, -sy);
         }
         super.onDraw(c);
     }
     @Override protected int[] onCreateDrawableState(int extra) { int[] s = super.onCreateDrawableState(extra + 1); if (isChecked()) mergeDrawableStates(s, CHECKED_STATE_SET); return s; }
-    @Override protected void drawableStateChanged() { super.drawableStateChanged(); if (mButtonDrawable != null && mButtonDrawable.isStateful() && mButtonDrawable.setState(getDrawableState())) invalidate(); }
+    @Override protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        if (mButtonDrawable != null && mButtonDrawable.isStateful() && mButtonDrawable.setState(getDrawableState())) invalidate();
+        if (this instanceof CheckBox && getClass() != CheckBox.class
+                || this instanceof RadioButton && getClass() != RadioButton.class) invalidate();
+    }
     @Override protected boolean verifyDrawable(android.graphics.drawable.Drawable who) { return super.verifyDrawable(who) || who == mButtonDrawable; }
     @Override public void jumpDrawablesToCurrentState() { super.jumpDrawablesToCurrentState(); if (mButtonDrawable != null) mButtonDrawable.jumpToCurrentState(); }
     @Override public CharSequence getAccessibilityClassName() { return CompoundButton.class.getName(); }
@@ -102,7 +212,7 @@ public abstract class CompoundButton extends Button implements Checkable {
     public void onResolveDrawables(int p0) {}
     public java.lang.Runnable setButtonDrawableAsync(int p0) { return null; }
     public java.lang.Runnable setButtonIconAsync(android.graphics.drawable.Icon p0) { return null; }
-    public void setButtonTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "ButtonTintBlendMode", p0); }
+    public void setButtonTintBlendMode(android.graphics.BlendMode p0) { stopAuroraPlatformDrawing(); meglerFill = megler.Fill.put(meglerFill, "ButtonTintBlendMode", p0); }
     protected void setDefaultStateDescription() {}
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write

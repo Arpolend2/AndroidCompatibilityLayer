@@ -21,6 +21,7 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
     private final Context mPopupContext;
     private final Paint mArrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean mHasBackgroundArrow;
+    private static boolean sAuroraPlatformLogged, sAuroraSubclassLogged, sAuroraGeometryLogged;
     public Spinner(Context c) { this(c, null); }
     public Spinner(Context c, int mode) { this(c, null, android.R.attr.spinnerStyle, mode); }
     public Spinner(Context c, AttributeSet a) { this(c, a, android.R.attr.spinnerStyle); }
@@ -38,7 +39,41 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
         try { mPopupBackground = a.getDrawable(megler.S.Spinner_popupBackground); } catch (RuntimeException e) {}
         a.recycle();
         mHasBackgroundArrow = getBackground() != null && !(getBackground() instanceof android.graphics.drawable.ColorDrawable);
+        if (getClass() == Spinner.class && s == android.R.attr.spinnerStyle && mHasBackgroundArrow)
+            meglerInitPlatformBackground(attrs, s, r);
         setClickable(true);
+    }
+    @Override protected boolean meglerDrawBackground(Canvas c, Drawable background) {
+        boolean subclass = getClass() != Spinner.class && mHasBackgroundArrow;
+        if (!(subclass || meglerCanDrawPlatformBackground(background))) return false;
+        boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        int indicatorSpace = (rtl ? getPaddingLeft() : getPaddingRight()) + arrowSpace();
+        if (mSelectedView != null && (rtl ? mSelectedView.getLeft() < indicatorSpace
+                : mSelectedView.getRight() > getWidth() - indicatorSpace)) return false;
+        TypedArray colors = getContext().obtainStyledAttributes(new int[] { android.R.attr.textColorPrimary });
+        int fallback = (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES ? 0xffffffff : 0xff000000;
+        int foreground;
+        try { foreground = colors.getColor(0, fallback); } finally { colors.recycle(); }
+        if (!AuroraControlStyle.drawSpinner(c, mArrowPaint, getWidth(), getHeight(), indicatorSpace,
+                getResources().getDisplayMetrics().density, rtl, isEnabled(), isPressed() || isFocused(),
+                foreground, AuroraControlStyle.accent(getContext()))) return false;
+        if (!sAuroraGeometryLogged) {
+            sAuroraGeometryLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: spinner silica geometry");
+        }
+        if (subclass && !sAuroraSubclassLogged) {
+            sAuroraSubclassLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: spinner subclass override");
+        } else if (!subclass && !sAuroraPlatformLogged) {
+            sAuroraPlatformLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: spinner platform drawn");
+        }
+        return true;
+    }
+    @Override protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        if (getClass() != Spinner.class) invalidate();
     }
     public void setPopupBackgroundDrawable(Drawable d) { mPopupBackground = d; }
     public void setPopupBackgroundResource(int r) { setPopupBackgroundDrawable(getContext().getDrawable(r)); }
@@ -65,10 +100,16 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
         v.setEnabled(isEnabled());
     }
     @Override protected ViewGroup.LayoutParams generateDefaultLayoutParams() { return new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); }
-    private int arrowSpace() { return mHasBackgroundArrow ? 0 : (int) (24 * getResources().getDisplayMetrics().density); }
+    private int arrowSpace() {
+        int size = (int) Math.ceil(24 * getResources().getDisplayMetrics().density);
+        int padding = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? getPaddingLeft() : getPaddingRight();
+        return mHasBackgroundArrow ? Math.max(0, size - padding) : size;
+    }
     @Override protected void onMeasure(int ws, int hs) {
         syncSelectedView();
-        int pl = getPaddingLeft(), pr = getPaddingRight() + arrowSpace(), pt = getPaddingTop(), pb = getPaddingBottom();
+        boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        int pl = getPaddingLeft() + (rtl ? arrowSpace() : 0), pr = getPaddingRight() + (rtl ? 0 : arrowSpace());
+        int pt = getPaddingTop(), pb = getPaddingBottom();
         int w = 0, h = 0;
         if (mSelectedView != null) {
             ViewGroup.LayoutParams lp = mSelectedView.getLayoutParams();
@@ -76,7 +117,8 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
             w = mSelectedView.getMeasuredWidth(); h = mSelectedView.getMeasuredHeight();
         }
         if (mMode == MODE_DROPDOWN && MeasureSpec.getMode(ws) == MeasureSpec.AT_MOST && mAdapter != null) w = Math.max(w, Math.min(MeasureSpec.getSize(ws) - pl - pr, measureContentWidth()));
-        w = Math.max(w + pl + pr, getSuggestedMinimumWidth()); h = Math.max(h + pt + pb, getSuggestedMinimumHeight());
+        w = Math.max(w + pl + pr, getSuggestedMinimumWidth());
+        h = AuroraControlStyle.minimumControlSize(getContext(), Math.max(h + pt + pb, getSuggestedMinimumHeight()));
         setMeasuredDimension(resolveSizeAndState(w, ws, 0), resolveSizeAndState(h, hs, 0));
     }
     int measureContentWidth() {
@@ -99,7 +141,8 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
         mInLayout = true;
         syncSelectedView();
         if (mSelectedView != null) {
-            int pl = getPaddingLeft(), pr = getPaddingRight() + arrowSpace();
+            boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+            int pl = getPaddingLeft() + (rtl ? arrowSpace() : 0), pr = getPaddingRight() + (rtl ? 0 : arrowSpace());
             int w = mSelectedView.getMeasuredWidth(), h = mSelectedView.getMeasuredHeight();
             int avail = r - l - pl - pr;
             int left;
@@ -119,7 +162,8 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
         super.onDraw(c);
         if (mHasBackgroundArrow) return;
         float d = getResources().getDisplayMetrics().density;
-        float cx = getWidth() - getPaddingRight() - 12 * d, cy = getHeight() / 2f;
+        float cx = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? getPaddingLeft() + 12 * d
+                : getWidth() - getPaddingRight() - 12 * d, cy = getHeight() / 2f;
         mArrowPaint.setColor(0x8A000000);
         android.util.TypedValue v = new android.util.TypedValue();
         if (getContext().getTheme().resolveAttribute(android.R.attr.colorControlNormal, v, true) && v.type >= android.util.TypedValue.TYPE_FIRST_COLOR_INT && v.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT) mArrowPaint.setColor(v.data);
@@ -138,6 +182,7 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
     @Override public boolean onTouchEvent(MotionEvent e) { return super.onTouchEvent(e); }
     private void showDropDown() {
         mPopup = new ListPopupWindow(mPopupContext);
+        mPopup.meglerSetNativeChoice();
         if (mPopupBackground != null) mPopup.setBackgroundDrawable(mPopupBackground);
         final SpinnerAdapter sa = mAdapter;
         mPopup.setAdapter(new DropDownAdapter(sa));

@@ -1,12 +1,12 @@
 package android.text;
 
 import java.lang.reflect.Array;
-import java.util.ArrayList;
 
 /** Text with spans: the base of SpannableStringBuilder, SpannableString and SpannedString. */
 abstract class SpannableStringInternal implements Spanned, GetChars {
     char[] mText = new char[16];
     int mLen;
+    private String mString;
     Object[] mSpans = new Object[4];
     int[] mStarts = new int[4], mEnds = new int[4], mFlags = new int[4];
     int mSpanCount;
@@ -29,7 +29,11 @@ abstract class SpannableStringInternal implements Spanned, GetChars {
     }
     public final int length() { return mLen; }
     public final char charAt(int i) { if (i < 0 || i >= mLen) throw new IndexOutOfBoundsException("charAt: " + i + " of " + mLen); return mText[i]; }
-    @Override public final String toString() { return new String(mText, 0, mLen); }
+    @Override public final String toString() {
+        if (mString == null) mString = new String(mText, 0, mLen);
+        return mString;
+    }
+    final void invalidateTextSnapshot() { mString = null; }
     public final void getChars(int start, int end, char[] dest, int off) { System.arraycopy(mText, start, dest, off, end - start); }
     public CharSequence subSequence(int start, int end) { return new SpannableString(this, start, end); }
     int indexOfSpan(Object what) { for (int i = 0; i < mSpanCount; i++) if (mSpans[i] == what) return i; return -1; }
@@ -53,20 +57,38 @@ abstract class SpannableStringInternal implements Spanned, GetChars {
     @SuppressWarnings("unchecked")
     public <T> T[] getSpans(int qs, int qe, Class<T> kind) {
         if (kind == null) kind = (Class<T>) Object.class;
-        ArrayList<Object> out = new ArrayList<>();
-        ArrayList<Integer> prio = new ArrayList<>();
+        int count = 0;
+        boolean prioritized = false;
+        for (int i = 0; i < mSpanCount; i++) {
+            int s = mStarts[i], e = mEnds[i];
+            if (s > qe || e < qs) continue;
+            if (s != e && qs != qe) { if (s == qe || e == qs) continue; }
+            if (!kind.isInstance(mSpans[i])) continue;
+            count++;
+            if ((mFlags[i] & SPAN_PRIORITY) != 0) prioritized = true;
+        }
+        T[] out = (T[]) Array.newInstance(kind, count);
+        if (count == 0) return out;
+        int[] prio = prioritized ? new int[count] : null;
+        int used = 0;
         for (int i = 0; i < mSpanCount; i++) {
             int s = mStarts[i], e = mEnds[i];
             if (s > qe || e < qs) continue;
             if (s != e && qs != qe) { if (s == qe || e == qs) continue; }
             if (!kind.isInstance(mSpans[i])) continue;
             int p = mFlags[i] & SPAN_PRIORITY;
-            int k = out.size();
-            if (p != 0) { k = 0; while (k < out.size() && prio.get(k) >= p) k++; }
-            out.add(k, mSpans[i]); prio.add(k, p);
+            int k = used;
+            if (p != 0) {
+                k = 0;
+                while (k < used && prio[k] >= p) k++;
+                System.arraycopy(out, k, out, k + 1, used - k);
+                System.arraycopy(prio, k, prio, k + 1, used - k);
+            }
+            out[k] = (T) mSpans[i];
+            if (prio != null) prio[k] = p;
+            used++;
         }
-        T[] r = (T[]) Array.newInstance(kind, out.size());
-        return out.toArray(r);
+        return out;
     }
     public int nextSpanTransition(int start, int limit, Class kind) {
         if (kind == null) kind = Object.class;

@@ -36,6 +36,19 @@ void mg_dvm_lock(void)
     g_big_count = 1;
 }
 
+bool mg_dvm_try_lock(void)
+{
+    u32 me = mg_thread_self_id();
+    if (g_big_owner == me) {
+        g_big_count++;
+        return true;
+    }
+    if (!mg_lock_try(&g_big)) return false;
+    g_big_owner = me;
+    g_big_count = 1;
+    return true;
+}
+
 void mg_dvm_unlock(void)
 {
     if (--g_big_count == 0) {
@@ -473,6 +486,7 @@ static void publish(mg_dvm_class *c)
     if (!c->jc && g_dvm.jni.class_for) c->jc = g_dvm.jni.class_for(c->name, c->super ? c->super->name : NULL, c);
     c->next = g_classes[h];
     g_classes[h] = c;
+    mg_dvm_gc_class_changed(c);
     mg_atomic_add(&g_dvm.n_linked, 1);
     if (!strcmp(c->name, "java/lang/Object")) g_dvm.c_object = c;
     else if (!strcmp(c->name, "java/lang/Class")) g_dvm.c_class = c;
@@ -1446,8 +1460,13 @@ static bool init_statics(mg_dvm_class *c)
     p = d->b + off;
     end = d->b + d->size;
     n = mg_dvm_uleb(&p);
-    for (i = 0; i < n && (int)i < c->nsfields; i++)
-        if (!read_static_value(d, &p, end, &c->statics[c->sfields[i].slot])) return false;
+    for (i = 0; i < n && (int)i < c->nsfields; i++) {
+        mg_jvalue *slot = &c->statics[c->sfields[i].slot], v = *slot;
+        if (!read_static_value(d, &p, end, &v)) return false;
+        /* (A string's, through the collector's barrier: it may be marking alongside.) */
+        if ((int)c->sfields[i].slot < c->nsrefs) mg_dvm_static_ref_store(NULL, c, &slot->l, v.l);
+        else *slot = v;
+    }
     return true;
 }
 
@@ -1483,7 +1502,7 @@ static void failed_first(mg_dvm_class *c)
     char what[700], where[1600];
     mg_jobj *e = mg_dvm_pending(), *shown = e;
     mg_jvalue inner;
-    c->init_error = e;
+    mg_dvm_static_ref_store(NULL, c, &c->init_error, e);
     if (!e) {
         mg_warn("dvm: the initialisation of %s failed, and the class cannot be used from now on", c->name);
         return;

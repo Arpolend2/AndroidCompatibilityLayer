@@ -26,6 +26,8 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
     private OnKeyListener mOnKeyListener;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Runnable mDismissAction = this::dismissDialog;
+    private MeglerNativeAlert mMeglerNative;
+    private MeglerComposeAlert mMeglerCompose;
     public Dialog(Context c) { this(c, 0, true); }
     public Dialog(Context c, int themeResId) { this(c, themeResId, true); }
     Dialog(Context c, int themeResId, boolean createContextThemeWrapper) {
@@ -50,7 +52,7 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
     public boolean isShowing() { return mDecor != null && mDecor.getVisibility() == View.VISIBLE && mShowing; }
     public void create() { if (!mCreated) dispatchOnCreate(null); }
     public void show() {
-        if (mShowing) { if (mDecor != null) mDecor.setVisibility(View.VISIBLE); return; }
+        if (mShowing) { if (mDecor != null) mDecor.setVisibility(View.VISIBLE); meglerOpenNative(); return; }
         mCanceled = false;
         if (!mCreated) dispatchOnCreate(null);
         onStart();
@@ -60,12 +62,28 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
         try { mWindowManager.addView(mDecor, l); } catch (RuntimeException e) { android.util.Log.w("Dialog", "could not show", e); return; }
         mShowing = true;
         if (mOnShow != null) mOnShow.onShow(this);
+        meglerOpenNative();
     }
-    public void hide() { if (mDecor != null) mDecor.setVisibility(View.GONE); }
+    /** Supported AndroidX AppCompat, Material and Compose dialogs use the native Aurora dialog page. */
+    private void meglerOpenNative() {
+        if (this instanceof AlertDialog) return;
+        if (mMeglerNative == null) mMeglerNative = new MeglerNativeAlert(this);
+        mMeglerNative.open();
+        if (!mMeglerNative.active()) {
+            if (mMeglerCompose == null) mMeglerCompose = new MeglerComposeAlert(this);
+            mMeglerCompose.open();
+        }
+    }
+    private void meglerCloseNative() {
+        if (mMeglerNative != null) mMeglerNative.close();
+        if (mMeglerCompose != null) mMeglerCompose.close();
+    }
+    public void hide() { meglerCloseNative(); if (mDecor != null) mDecor.setVisibility(View.GONE); }
     public void dismiss() { if (Looper.myLooper() == Looper.getMainLooper()) dismissDialog(); else mHandler.post(mDismissAction); }
     void dismissDialog() {
         if (mDecor == null || !mShowing) return;
         if (mWindow.isDestroyed()) return;
+        meglerCloseNative();
         try { mWindowManager.removeViewImmediate(mDecor); } catch (RuntimeException e) {}
         mDecor = null;
         mShowing = false;
@@ -121,8 +139,8 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
     public boolean onCreatePanelMenu(int f, Menu m) { return f == Window.FEATURE_OPTIONS_PANEL && onCreateOptionsMenu(m); }
     public boolean onPreparePanel(int f, View v, Menu m) { return f == Window.FEATURE_OPTIONS_PANEL && onPrepareOptionsMenu(m) && m.hasVisibleItems(); }
     public boolean onMenuOpened(int f, Menu m) { return true; }
-    public boolean onMenuItemSelected(int f, MenuItem i) { return false; }
-    public void onPanelClosed(int f, Menu m) {}
+    public boolean onMenuItemSelected(int f, MenuItem i) { return f == Window.FEATURE_CONTEXT_MENU && onContextItemSelected(i); }
+    public void onPanelClosed(int f, Menu m) { if (f == Window.FEATURE_CONTEXT_MENU) onContextMenuClosed(m); }
     public boolean onCreateOptionsMenu(Menu m) { return true; }
     public boolean onPrepareOptionsMenu(Menu m) { return true; }
     public boolean onOptionsItemSelected(MenuItem i) { return false; }
@@ -145,8 +163,17 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
     public final boolean requestWindowFeature(int f) { return mWindow.requestFeature(f); }
     public final void setFeatureDrawableResource(int f, int r) {} public final void setFeatureDrawableUri(int f, android.net.Uri u) {} public final void setFeatureDrawable(int f, Drawable d) {} public final void setFeatureDrawableAlpha(int f, int a) {}
     public LayoutInflater getLayoutInflater() { return mWindow.getLayoutInflater(); }
-    public void setCancelable(boolean c) { mCancelable = c; }
-    public void setCanceledOnTouchOutside(boolean c) { if (c && !mCancelable) mCancelable = true; mCanceledOnTouchOutside = c; }
+    public void setCancelable(boolean c) {
+        mCancelable = c;
+        if (mMeglerNative != null) mMeglerNative.update();
+        if (mMeglerCompose != null) mMeglerCompose.update();
+    }
+    public void setCanceledOnTouchOutside(boolean c) {
+        if (c && !mCancelable) mCancelable = true;
+        mCanceledOnTouchOutside = c;
+        if (mMeglerNative != null) mMeglerNative.update();
+        if (mMeglerCompose != null) mMeglerCompose.update();
+    }
     public void cancel() { if (!mCanceled && mOnCancel != null) { mCanceled = true; mOnCancel.onCancel(this); } dismiss(); }
     public void setOnCancelListener(OnCancelListener l) { mOnCancel = l; }
     public void setCancelMessage(android.os.Message m) {}
@@ -155,7 +182,8 @@ public class Dialog implements DialogInterface, Window.Callback, KeyEvent.Callba
     public void setDismissMessage(android.os.Message m) {}
     public final void setVolumeControlStream(int s) {}
     public final int getVolumeControlStream() { return 3; }
-    public void setOnKeyListener(OnKeyListener l) { mOnKeyListener = l; }
+    public void setOnKeyListener(OnKeyListener l) { if (l != null) meglerCloseNative(); mOnKeyListener = l; }
+    protected final boolean meglerHasOnKeyListener() { return mOnKeyListener != null; }
     public void onProvideKeyboardShortcuts(java.util.List<KeyboardShortcutGroup> d, Menu m, int id) {}
     public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() { return mWindow.getOnBackInvokedDispatcher(); }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)

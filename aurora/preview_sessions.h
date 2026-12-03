@@ -5,6 +5,8 @@
 #include <QString>
 #include <QList>
 #include <QPointer>
+#include <QStringList>
+#include <functional>
 
 class PreviewSession;
 class DiagnosticLog;
@@ -17,6 +19,18 @@ public:
     virtual bool listen(QProcess *process, QString *error) = 0;
     virtual QString endpoint() const = 0;
     virtual bool stopping() const = 0;
+};
+
+class EmbeddedStoreEndpoint
+{
+public:
+    virtual ~EmbeddedStoreEndpoint() {}
+    virtual bool start(const QStringList &arguments, DiagnosticLog *log,
+                       const std::function<void(int, bool)> &finished,
+                       const std::function<void(const QString &)> &logChanged,
+                       const std::function<void()> &logUnavailable, QString *error) = 0;
+    virtual bool stopping() const = 0;
+    virtual void stop() = 0;
 };
 
 // The owner must remain alive until all children have exited.

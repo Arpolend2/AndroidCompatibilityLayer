@@ -168,7 +168,10 @@ public class ValueAnimator extends Animator {
         float f = mInterpolator.getInterpolation(local);
         mFraction = f;
         if (mValues != null) for (PropertyValuesHolder h : mValues) h.calculate(f);
-        if (mUpdate != null) for (AnimatorUpdateListener l : new ArrayList<>(mUpdate)) l.onAnimationUpdate(this);
+        if (mUpdate != null) {
+            if (mUpdate.size() == 1) mUpdate.get(0).onAnimationUpdate(this);
+            else if (!mUpdate.isEmpty()) for (AnimatorUpdateListener l : new ArrayList<>(mUpdate)) l.onAnimationUpdate(this);
+        }
     }
     void frameDone() { finish(); }
 

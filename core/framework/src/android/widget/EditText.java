@@ -8,10 +8,50 @@ import android.text.method.MovementMethod;
 import android.util.AttributeSet;
 
 public class EditText extends TextView {
+    private final android.graphics.Paint mAuroraPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    private static boolean sAuroraPlatformLogged, sAuroraAutocompleteLogged, sAuroraSubclassLogged, sAuroraGeometryLogged;
     public EditText(Context c) { this(c, null); }
     public EditText(Context c, AttributeSet a) { this(c, a, android.R.attr.editTextStyle); }
     public EditText(Context c, AttributeSet a, int defStyleAttr) { this(c, a, defStyleAttr, 0); }
-    public EditText(Context c, AttributeSet a, int defStyleAttr, int defStyleRes) { super(c, a, defStyleAttr, defStyleRes); }
+    public EditText(Context c, AttributeSet a, int defStyleAttr, int defStyleRes) {
+        super(c, a, defStyleAttr, defStyleRes);
+        if (defStyleAttr == android.R.attr.editTextStyle
+                || this instanceof AutoCompleteTextView && defStyleAttr == android.R.attr.autoCompleteTextViewStyle)
+            meglerInitPlatformBackground(a, defStyleAttr, defStyleRes);
+    }
+    @Override protected boolean meglerDrawBackground(android.graphics.Canvas c, android.graphics.drawable.Drawable background) {
+        boolean subclass = getClass() != EditText.class && getClass() != AutoCompleteTextView.class
+                && getClass() != MultiAutoCompleteTextView.class;
+        if (getError() == null && (subclass && !(this instanceof AutoCompleteTextView)
+                || meglerCanDrawPlatformBackground(background))
+                && AuroraControlStyle.drawTextField(c, mAuroraPaint, getWidth(), getHeight(),
+                    getResources().getDisplayMetrics().density, isEnabled(), isFocused(),
+                    getCurrentTextColor(), AuroraControlStyle.accent(getContext()))) {
+            if (!sAuroraGeometryLogged) {
+                sAuroraGeometryLogged = true;
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: text field silica geometry");
+            }
+            if (subclass && !sAuroraSubclassLogged) {
+                sAuroraSubclassLogged = true;
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: text field subclass override");
+            } else if (!subclass && this instanceof AutoCompleteTextView && !sAuroraAutocompleteLogged) {
+                sAuroraAutocompleteLogged = true;
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: autocomplete platform drawn");
+            } else if (getClass() == EditText.class && !sAuroraPlatformLogged) {
+                sAuroraPlatformLogged = true;
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: edittext platform drawn");
+            }
+            return true;
+        }
+        return false;
+    }
+    @Override protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        invalidate();
+    }
+    @Override protected int getSuggestedMinimumHeight() {
+        return AuroraControlStyle.minimumControlSize(getContext(), super.getSuggestedMinimumHeight());
+    }
     @Override public boolean getFreezesText() { return true; }
     @Override protected boolean getDefaultEditable() { return true; }
     @Override protected MovementMethod getDefaultMovementMethod() { return ArrowKeyMovementMethod.getInstance(); }

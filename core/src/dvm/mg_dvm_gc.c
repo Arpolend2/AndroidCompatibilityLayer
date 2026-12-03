@@ -151,12 +151,40 @@ void mg_dvm_gc_born(mg_jobj *o)
 /* ---------------------------------------------------------------- marking */
 
 /* One thread's marking: its stack of objects whose references are still to be followed, and what it marked. */
+typedef struct gc_work_time {
+    u64 wall_ns, cpu_ns;
+    u32 segments;
+    bool cpu_available;
+} gc_work_time;
+
+typedef struct gc_work_clock {
+    u64 wall, cpu;
+} gc_work_clock;
+
+static gc_work_clock gc_work_now(void)
+{
+    gc_work_clock clock;
+    clock.wall = mg_time_monotonic_ns();
+    clock.cpu = mg_thread_cpu_ns(NULL);
+    return clock;
+}
+
+static void gc_work_add(gc_work_time *time, gc_work_clock start)
+{
+    gc_work_clock end = gc_work_now();
+    time->segments++;
+    if (end.wall >= start.wall) time->wall_ns += end.wall - start.wall;
+    if (!start.cpu || end.cpu < start.cpu) time->cpu_available = false;
+    else time->cpu_ns += end.cpu - start.cpu;
+}
+
 typedef struct marker {
     void **stack;
     u32 n, cap;
     u64 marked, marked_bytes, conservative, conservative_bytes;   /* objects marked; their bytes; marked first by a conservative root */
     bool counting_conservative;
     u32 classes, strings;              /* exact roots read: classes, interned strings */
+    gc_work_time root_work, graph_work;
 } marker;
 
 typedef struct gc_state {
@@ -167,15 +195,19 @@ typedef struct gc_state {
     mg_jobj **found;                   /* reference objects whose referent was not followed, to decide about after marking */
     volatile i32 nfound;
     u32 cap_found;
+    bool soft_kept;                    /* soft references kept: each one's referent followed while marking, as a strong one's */
     u32 cleared, enqueued, finalizable;
     u32 markers;                       /* threads that marked at once, at the most */
     u64 roots_ns, stacks_ns;           /* the mark's time on the exact roots and on the conservative scan, the rest following */
     u64 classes_ns, strings_ns, jni_ns;
     u32 classes, strings, jni_roots;
     bool roots_shared;                 /* the classes and the interned strings read by all the threads (classes_ns their time with what they hold) */
+    gc_work_time root_work, graph_work;
 } gc_state;
 
 static gc_state G;
+static bool g_breakdown_active;
+static MG_THREAD_LOCAL bool t_main;
 
 /*
  * The collector's own memory, had once and kept from one collection to the next: the mark stack (the pool while the mark
@@ -228,6 +260,8 @@ static volatile bool g_parallel;       /* the mark shared with the helpers right
  * every object that has them is followed again (they are C memory the layer may move as it adds one).
  */
 static volatile bool g_alongside;
+/* On hosts without page write-watch, mutators record changed objects for the second stop. */
+static volatile i32 g_barrier_active;
 /*
  * The machine near the end of its memory: Play Store's heap on a Lumia 650 grew from 133 to 270 MB while a marking that
  * gave way to the app took 8.7 s, until Windows ended it with the phone's 927 MB gone. Then the markers keep their usual
@@ -338,8 +372,12 @@ static void follow(marker *k, void *p)
             reach(k, slots[o->cls->ref_slots[i]].l);
         }
         if (reference && slots[g_referent].l) {
-            /* One already waiting to be enqueued (pendingNext set) keeps its referent as it is; so does one the list has no room for. */
-            if (slots[g_pending_next].l || !found_add(j)) reach(k, slots[g_referent].l);
+            /*
+             * A soft one, when soft ones are kept, is followed as it is (alongside the app, not at the second stop, and the
+             * soft ones its referent reaches with it); one already waiting to be enqueued (pendingNext set) keeps its
+             * referent as it is; so does one the list has no room for.
+             */
+            if ((o->cls->gc_ref == 1 && G.soft_kept) || slots[g_pending_next].l || !found_add(j)) reach(k, slots[g_referent].l);
         }
     }
     if (j->fields && !g_alongside)
@@ -596,8 +634,11 @@ int mg_dvm_gc_share(void (*fn)(void *arg, int worker), void *arg)
 
 static void mark_round(void *arg, int worker)
 {
+    gc_work_clock start;
     (void)arg;
+    if (g_breakdown_active) start = gc_work_now();
     mark_shared(&g_markers[worker]);
+    if (g_breakdown_active) gc_work_add(&g_markers[worker].graph_work, start);
 }
 
 /*
@@ -616,6 +657,12 @@ static void string_root(mg_jobj *s, void *user);
 
 /* The round pushes the roots and follows nothing (class_roots_pushed): each thread's stack goes to the pool. */
 static bool g_roots_only;
+/*
+ * The round runs alongside the app (classes_alongside): each part read under the runtime's lock, which guards both tables,
+ * and the parts smaller, so that an app's thread waits for the lock no more than a part's time.
+ */
+static bool g_roots_locked;
+static u32 g_root_buckets = ROOT_BUCKETS, g_root_slots = ROOT_SLOTS;
 
 /* What a thread pushed, nothing followed, to the pool (the rounds that push roots alone). */
 static void pool_put(marker *k)
@@ -635,23 +682,37 @@ static void pool_put(marker *k)
 static void roots_round(void *arg, int worker)
 {
     marker *k = &g_markers[worker];
+    gc_work_clock start;
     (void)arg;
+    if (g_breakdown_active) start = gc_work_now();
     for (;;) {
         u32 p = (u32)(mg_atomic_add(&g_root_next, 1) - 1);
+        if (p >= g_root_class_parts + g_root_string_parts) break;
+        if (g_roots_locked) mg_dvm_lock();
         if (p < g_root_class_parts) {
-            mg_dvm_each_linked_part(p * ROOT_BUCKETS, (p + 1) * ROOT_BUCKETS, class_roots, k);
-        } else if (p < g_root_class_parts + g_root_string_parts) {
-            p -= g_root_class_parts;
-            mg_dvm_interned_part(p * ROOT_SLOTS, (p + 1) * ROOT_SLOTS, string_root, k);
+            mg_dvm_each_linked_part(p * g_root_buckets, (p + 1) * g_root_buckets, class_roots, k);
         } else {
-            break;
+            p -= g_root_class_parts;
+            mg_dvm_interned_part(p * g_root_slots, (p + 1) * g_root_slots, string_root, k);
         }
+        if (g_roots_locked) mg_dvm_unlock();
     }
+    if (g_breakdown_active) gc_work_add(&k->root_work, start);
     if (g_roots_only) {
         pool_put(k);
         return;
     }
+    if (g_breakdown_active) start = gc_work_now();
     mark_shared(k);
+    if (g_breakdown_active) gc_work_add(&k->graph_work, start);
+}
+
+static void gc_work_merge(gc_work_time *to, const gc_work_time *from)
+{
+    to->wall_ns += from->wall_ns;
+    to->cpu_ns += from->cpu_ns;
+    to->segments += from->segments;
+    if (from->segments && !from->cpu_available) to->cpu_available = false;
 }
 
 /* A round (mark_round, roots_round) by the collecting thread and the helpers, the collecting thread's stack their pool. */
@@ -668,6 +729,11 @@ static void shared(void (*round)(void *arg, int worker))
         k->marked = k->marked_bytes = k->conservative = k->conservative_bytes = 0;
         k->classes = k->strings = 0;
         k->counting_conservative = G.main.counting_conservative;
+        if (g_breakdown_active) {
+            memset(&k->root_work, 0, sizeof(k->root_work));
+            memset(&k->graph_work, 0, sizeof(k->graph_work));
+            k->root_work.cpu_available = k->graph_work.cpu_available = true;
+        }
     }
     g_parallel = true;
     mg_lock_acquire(&g_mark_lock);
@@ -686,6 +752,10 @@ static void shared(void (*round)(void *arg, int worker))
         G.main.conservative_bytes += k->conservative_bytes;
         G.main.classes += k->classes;
         G.main.strings += k->strings;
+        if (g_breakdown_active) {
+            gc_work_merge(&G.root_work, &k->root_work);
+            gc_work_merge(&G.graph_work, &k->graph_work);
+        }
     }
     G.markers = (u32)g_nhelpers + 1;
 }
@@ -695,8 +765,12 @@ static void drain_shared(void) { shared(mark_round); }
 
 static void drain(void)
 {
+    gc_work_clock start;
     if (g_nhelpers && G.main.n >= PARALLEL_MIN) drain_shared();
+    if (g_breakdown_active && G.main.n) start = gc_work_now();
+    else start.wall = 0;
     while (G.main.n) follow(&G.main, G.main.stack[--G.main.n]);
+    if (start.wall) gc_work_add(&G.graph_work, start);
 }
 
 static void heap_rescan_marked(void);
@@ -734,25 +808,45 @@ static void exact_thread_roots(mg_dvm_thread *t, void *user)
     reach_ref(t->pending, NULL);
     reach_ref(t->peer, NULL);
     reach_ref(t->waiting_monitor, NULL);
+    reach_ref(t->waiting_on, NULL);
     reach_word(&G.main, (mg_addr)t->scratch.l);
 }
 
 /*
  * The threads stopped for this collection, with their registers. They are listed first, then stopped -- and resumed after
- * -- by the collecting thread and its helpers at once, each taking the next one: stopping Yandex Maps' 250 threads one
- * after another took 10 to 50 ms of every pause (package 526), a wait for each to be stopped.
+ * -- by the collecting thread and its helpers at once: stopping Yandex Maps' 250 threads one after another took 10 to 50 ms
+ * of every pause (package 526), a wait for each to be stopped. And each in two halves (mg_thread_suspend_ask, then _wait):
+ * every thread asked first, then each waited for, so that they stop at once rather than eight at a time, each worker
+ * waiting for one before it asked the next -- the 180 threads of a standalone app took 2.9 ms to stop, at most 75.6, on
+ * KVADRA_T (Release 19); 200 on the PC 3.6 ms, with as much again to resume (tools/gc-watch-test.c, stops).
  */
 #define MAX_STOPPED 1024
 static struct {
     mg_dvm_thread *t;
     mg_thread_regs regs;
+    u32 safe_epoch;
+    bool safe_frames_stable;
+    /* 0 not asked yet; 1 asked (stop or resume); 2 held in its safe region, nothing to wait for; -1 not: gone, or (a resume)
+       nothing to wait for. */
+    volatile i32 asked;
+    /* Held in a safe region rather than stopped (mg_dvm_gc_blocking): let go, not resumed. */
+    bool held;
 } g_stopped[MAX_STOPPED];
-static int g_nstopped;
-static volatile i32 g_stop_next;
+static int g_nstopped, g_nheld;
+static volatile i32 g_stop_next, g_wait_next;
 static mg_dvm_thread *g_collector;
 static bool g_stop_failed;
+static bool g_skip_unchanged_frames;
+static u32 g_dvm_stacks_skipped;
 
 static char g_stop_failed_why[120];
+/*
+ * The last stop's: from the first ask to the last thread stopped (its handler's clock, mg_thread_regs), and the last
+ * resume's; and the slowest thread when it took over SLOW_TO_STOP_NS, said once the threads go on (slow_stop_said).
+ */
+#define SLOW_TO_STOP_NS 10000000ull
+static u64 g_to_stop_ns, g_resume_ns;
+static char g_slow_stop[160];
 
 static void list_thread(mg_dvm_thread *t, void *user)
 {
@@ -772,15 +866,110 @@ static void list_thread(mg_dvm_thread *t, void *user)
     g_stopped[g_nstopped++].t = t;
 }
 
+/*
+ * A thread in a safe region (mg_dvm_gc_blocking) held where it waits: its registers are in its frames, from safe_sp up, and
+ * it neither stops nor is resumed by a signal. Most of an app's threads wait so -- its pools', its loopers' -- and each
+ * stopped by a signal is woken, scheduled, stopped, then woken and scheduled again to go back to its wait.
+ */
+static bool safe_taken(mg_dvm_thread *t, mg_thread_regs *regs, u32 *safe_epoch, bool *frames_stable)
+{
+    mg_addr sp;
+    *safe_epoch = 0;
+    *frames_stable = false;
+    if (mg_atomic_cas(&t->safe, 1, 2) != 1) return false;
+    sp = t->safe_sp;
+    if (sp < t->stack_lo || sp >= t->stack_hi) {
+        /* (Not in the stack the collector knows: stopped as any other.) */
+        if (mg_atomic_xchg(&t->safe, 1) == 3) mg_futex_wake(&t->safe, true);
+        return false;
+    }
+    *safe_epoch = t->safe_epoch;
+    *frames_stable = t->safe_frames_stable;
+    regs->sp = sp;
+    regs->pc = 0;
+    regs->n = 0;
+    regs->n_was = 0;
+    regs->stopped_ns = mg_time_monotonic_ns();
+    return true;
+}
+
+static void safe_let_go(mg_dvm_thread *t)
+{
+    if (mg_atomic_xchg(&t->safe, 1) == 3) mg_futex_wake(&t->safe, true);
+}
+
+/*
+ * Every register the callers keep anything in is saved in this function's frame first (__builtin_unwind_init; setjmp where
+ * there is none), and the frame below it publishes where its own begins: the scan from there up has the callers' frames
+ * and those registers -- what Boehm's collector does around a blocking call (GC_do_blocking).
+ */
+static MG_NOINLINE void blocking_below(mg_dvm_thread *t, void (*fn)(void *), void *arg, bool frames_stable)
+{
+    volatile mg_addr here = 0;
+    u32 epoch = t->safe_epoch + 1;
+    if (!epoch) epoch++;
+    t->safe_sp = (mg_addr)&here;
+    t->safe_epoch = epoch;
+    t->safe_frames_stable = frames_stable;
+    mg_atomic_xchg(&t->safe, 1);
+    fn(arg);
+    for (;;) {
+        i32 s = mg_atomic_cas(&t->safe, 1, 0);
+        if (s == 1) break;
+        /* Held: told it waits (3), then waits until the collection lets it go (1). */
+        if (s == 2 && mg_atomic_cas(&t->safe, 2, 3) != 2) continue;
+        mg_futex_wait(&t->safe, 3, 0);
+    }
+    here = 1;
+}
+
+static MG_NOINLINE void mg_dvm_gc_blocking_impl(mg_dvm_thread *t, void (*fn)(void *), void *arg, bool frames_stable)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_unwind_init();
+#else
+    jmp_buf registers;
+    (void)setjmp(registers);
+#endif
+    if (!t || t->safe || !t->stack_hi) {
+        fn(arg);
+        return;
+    }
+    blocking_below(t, fn, arg, frames_stable);
+    /* (Not a tail call: this frame, with the registers in it, stays under the scan while the wait lasts.) */
+    t->safe_sp = 0;
+    t->safe_frames_stable = false;
+}
+
+MG_NOINLINE void mg_dvm_gc_blocking(mg_dvm_thread *t, void (*fn)(void *), void *arg)
+{
+    mg_dvm_gc_blocking_impl(t, fn, arg, false);
+}
+
+MG_NOINLINE void mg_dvm_gc_blocking_frames_stable(mg_dvm_thread *t, void (*fn)(void *), void *arg)
+{
+    mg_dvm_gc_blocking_impl(t, fn, arg, true);
+}
+
 static void stop_some(void *arg, int worker)
 {
     (void)arg;
     (void)worker;
     for (;;) {
         i32 i = mg_atomic_add(&g_stop_next, 1) - 1;
+        if (i >= g_nstopped) break;
+        g_stopped[i].held = safe_taken(g_stopped[i].t, &g_stopped[i].regs, &g_stopped[i].safe_epoch,
+                                       &g_stopped[i].safe_frames_stable);
+        mg_atomic_xchg(&g_stopped[i].asked, g_stopped[i].held ? 2 : mg_thread_suspend_ask(g_stopped[i].t->host) ? 1 : -1);
+    }
+    for (;;) {
+        i32 i = mg_atomic_add(&g_wait_next, 1) - 1, asked;
         if (i >= g_nstopped) return;
+        /* (Asked by another worker, maybe not yet.) */
+        while (!(asked = mg_atomic_cas(&g_stopped[i].asked, 0, 0))) mg_thread_yield();
+        if (asked == 2) continue;
         /* Gone: a thread that ended without the host's hook (one the host did not start). Nothing of it is scanned. */
-        if (!mg_thread_suspend(g_stopped[i].t->host, &g_stopped[i].regs)) g_stopped[i].t = NULL;
+        if (asked < 0 || !mg_thread_suspend_wait(g_stopped[i].t->host, &g_stopped[i].regs)) g_stopped[i].t = NULL;
     }
 }
 
@@ -790,34 +979,110 @@ static void resume_some(void *arg, int worker)
     (void)worker;
     for (;;) {
         i32 i = mg_atomic_add(&g_stop_next, 1) - 1;
-        if (i >= g_nstopped) return;
-        mg_thread_resume(g_stopped[i].t->host);
+        if (i >= g_nstopped) break;
+        if (g_stopped[i].held) {
+            safe_let_go(g_stopped[i].t);
+            mg_atomic_xchg(&g_stopped[i].asked, -1);
+            continue;
+        }
+        mg_atomic_xchg(&g_stopped[i].asked, mg_thread_resume_ask(g_stopped[i].t->host) ? 1 : -1);
     }
+    for (;;) {
+        i32 i = mg_atomic_add(&g_wait_next, 1) - 1, asked;
+        if (i >= g_nstopped) return;
+        while (!(asked = mg_atomic_cas(&g_stopped[i].asked, 0, 0))) mg_thread_yield();
+        if (asked > 0) mg_thread_resume_wait(g_stopped[i].t->host);
+    }
+}
+
+static void round_ready(void)
+{
+    int i;
+    for (i = 0; i < g_nstopped; i++) g_stopped[i].asked = 0;
+    g_stop_next = 0;
+    g_wait_next = 0;
 }
 
 /* Every thread of the runtime's but this one stopped, those gone left out; none when one of them cannot be. */
 static void stop_threads(void)
 {
-    int i, kept = 0;
+    int i, kept = 0, slowest = -1;
+    u64 asked;
+    if (g_collector) g_collector->gc_skip_frames = false;
     g_nstopped = 0;
+    g_nheld = 0;
     g_stop_failed = false;
     g_stop_failed_why[0] = 0;
+    g_to_stop_ns = 0;
     mg_dvm_threads_each(list_thread, NULL);
     if (g_stop_failed) {
         g_nstopped = 0;
         return;
     }
-    g_stop_next = 0;
+    round_ready();
+    asked = mg_time_monotonic_ns();
     mg_dvm_gc_share(stop_some, NULL);
-    for (i = 0; i < g_nstopped; i++)
-        if (g_stopped[i].t) g_stopped[kept++] = g_stopped[i];
+    for (i = 0; i < g_nstopped; i++) {
+        if (!g_stopped[i].t) continue;
+        g_stopped[kept] = g_stopped[i];
+        if (g_stopped[kept].held) g_nheld++;
+        if (g_stopped[kept].regs.stopped_ns > asked && g_stopped[kept].regs.stopped_ns - asked > g_to_stop_ns) {
+            g_to_stop_ns = g_stopped[kept].regs.stopped_ns - asked;
+            slowest = kept;
+        }
+        kept++;
+    }
     g_nstopped = kept;
+    g_dvm_stacks_skipped = 0;
+    for (i = 0; i < g_nstopped; i++) {
+        mg_dvm_thread *t = g_stopped[i].t;
+        t->gc_skip_frames = g_skip_unchanged_frames && g_stopped[i].held && g_stopped[i].safe_frames_stable &&
+                            t->gc_safe_epoch && t->gc_safe_epoch == g_stopped[i].safe_epoch;
+        if (t->gc_skip_frames && t->stack) g_dvm_stacks_skipped++;
+    }
+    /* (Named now, the threads stopped: its name is a Java string of its peer's. Said once they go on.) */
+    if (slowest >= 0 && g_to_stop_ns > SLOW_TO_STOP_NS && !g_slow_stop[0]) {
+        char name[48];
+        mg_dvm_thread_label(g_stopped[slowest].t, name, sizeof(name));
+        snprintf(g_slow_stop, sizeof(g_slow_stop), "gc: slow to stop: %s, %.1f ms after the stop was asked, the last of %d threads%s",
+                 name, (double)g_to_stop_ns / 1e6, g_nstopped, g_stopped[slowest].t->waiting_monitor ? " (waiting on a monitor)" : "");
+    }
+}
+
+/* The slowest thread of the last stops, when one took over SLOW_TO_STOP_NS: said with no thread stopped (the log's lock). */
+static void slow_stop_said(void)
+{
+    if (!g_slow_stop[0]) return;
+    mg_warn("%s", g_slow_stop);
+    g_slow_stop[0] = 0;
+}
+
+/*
+ * A mutator in a reference barrier may hold an arena or large-object index lock needed by the stopped-world scan.
+ */
+static void stop_threads_for_gc(void)
+{
+    mg_dvm_heap_index_lock();
+    stop_threads();
+    mg_dvm_heap_index_unlock();
+}
+
+/* Remember only DVM regions that were held at the first stop; a new wait or a bionic wait is never eligible. */
+static void remember_safe_frames(void)
+{
+    int i;
+    for (i = 0; i < g_nstopped; i++) g_stopped[i].t->gc_safe_epoch = 0;
+    for (i = 0; i < g_nstopped; i++)
+        if (g_stopped[i].held && g_stopped[i].safe_frames_stable)
+            g_stopped[i].t->gc_safe_epoch = g_stopped[i].safe_epoch;
 }
 
 static void resume_threads(void)
 {
-    g_stop_next = 0;
+    u64 t0 = mg_time_monotonic_ns();
+    round_ready();
     mg_dvm_gc_share(resume_some, NULL);
+    g_resume_ns = mg_time_monotonic_ns() - t0;
 }
 
 /*
@@ -830,7 +1095,7 @@ static void scan_frames(mg_dvm_thread *t, void *user)
     marker *k = user ? (marker *)user : &G.main;
     mg_dvm_reg *top;
     int i;
-    if (!t->stack) return;
+    if (!t->stack || t->gc_skip_frames) return;
     for (i = 0; i < t->nsegs && i < DVM_STACK_SEGS; i++) {
         mg_dvm_reg *base = t->segs[i].base, *end = t->segs[i].sp;
         if (base && end > base && end <= base + t->segs[i].committed) scan_words(k, (mg_addr)base, (mg_addr)end);
@@ -939,19 +1204,14 @@ static void enqueue(mg_jobj *r)
 }
 
 /*
- * After the strong marking: soft references keep their referents unless soft ones are being cleared; weak (and cleared soft)
- * references whose referent nothing else reached are cleared and enqueued; objects to finalize that nothing reached are
- * kept for their finalize(), with everything they reach; then phantom references whose referent is still not reached are
- * cleared and enqueued -- Java's order.
+ * After the strong marking: soft references' referents were followed with it unless soft ones are being cleared
+ * (G.soft_kept); weak (and cleared soft) references whose referent nothing else reached are cleared and enqueued; objects
+ * to finalize that nothing reached are kept for their finalize(), with everything they reach; then phantom references
+ * whose referent is still not reached are cleared and enqueued -- Java's order.
  */
-static void process_references(bool clear_soft)
+static void process_references(void)
 {
     u32 i;
-    if (!clear_soft) {
-        for (i = 0; i < (u32)G.nfound; i++)
-            if (mg_dvm_class_of(G.found[i])->gc_ref == 1) reach_ref(mg_dvm_slots(G.found[i])[g_referent].l, NULL);
-        drain_all();
-    }
     for (i = 0; i < (u32)G.nfound; i++) {
         mg_jobj *r = G.found[i];
         mg_jvalue *slots = mg_dvm_slots(r);
@@ -1004,6 +1264,7 @@ static void mark(void)
 {
     u32 i;
     u64 t0 = mg_time_monotonic_ns(), t1, t2;
+    gc_work_clock roots_start;
     /*
      * The classes and the interned strings, among them every DEX file's string constants resolved (mg_dvm_const_string keeps
      * the interned copy: those files' tables of them, a word for every string they have, are not walked). With helpers
@@ -1011,12 +1272,14 @@ static void mark(void)
      */
     G.roots_shared = g_nhelpers > 0;
     if (!G.roots_shared) {
+        if (g_breakdown_active) roots_start = gc_work_now();
         mg_dvm_each_linked_locked(class_roots, NULL);
         t1 = mg_time_monotonic_ns();
         G.classes_ns = t1 - t0;
         mg_dvm_interned_each(string_root, NULL);
         t2 = mg_time_monotonic_ns();
         G.strings_ns = t2 - t1;
+        if (g_breakdown_active) gc_work_add(&G.root_work, roots_start);
     }
     mg_dvm_threads_each(exact_thread_roots, NULL);
     mg_dvm_proxy_roots(reach_ref, NULL);
@@ -1293,6 +1556,7 @@ static void marking_ready(u32 objects, u32 refs)
         }
     }
     memset(&G, 0, sizeof(G));
+    G.root_work.cpu_available = G.graph_work.cpu_available = true;
     G.main.stack = g_mark;
     G.main.cap = g_mark_cap;
     G.markers = 1;
@@ -1306,12 +1570,21 @@ static void stop_failed_said(const char *reason)
     mg_warn("gc: %s: not collected: %s", reason, g_stop_failed_why[0] ? g_stop_failed_why : "a thread of the runtime's could not be stopped");
 }
 
+static void pause_interval(const char *mode, u64 request, u64 stop, u64 stopped, u64 resumed, u64 unlocked, bool ok)
+{
+    mg_info("gc interval: mode=%s request_ns=%llu stop_begin_ns=%llu stopped_ns=%llu resumed_ns=%llu heap_unlocked_ns=%llu ok=%u",
+            mode, (unsigned long long)request, (unsigned long long)stop, (unsigned long long)stopped,
+            (unsigned long long)resumed, (unsigned long long)unlocked, (unsigned)ok);
+}
+
 static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
 {
     char large[600], classes[900];
-    u64 t0, t1 = 0, t2 = 0, t3;
+    u64 t0, t1 = 0, t2 = 0, t3, stop_begin, heap_unlocked;
     u32 objects;
     bool ok, clear_soft = !strcmp(reason, "out of memory");
+    u32 collector_id;
+    bool collector_main = t_main;
     large[0] = classes[0] = 0;
     memset(out, 0, sizeof(*out));
     if (!g_dvm.running || t_collecting) {
@@ -1340,12 +1613,15 @@ static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
     g_counting = true;
     t0 = mg_time_monotonic_ns();
     g_collector = mg_dvm_self();
+    collector_id = g_collector ? g_collector->id : 0;
     mg_dvm_lock();
     mg_jni_gc_lock(true);
     mg_lock_acquire(&g_final_lock);
     mg_dvm_heap_lock();
     objects = mg_dvm_heap_objects();
     marking_ready(objects, references_now());
+    G.soft_kept = sweep && !clear_soft;
+    stop_begin = mg_time_monotonic_ns();
     stop_threads();
     t1 = mg_time_monotonic_ns();
     ok = !g_stop_failed;
@@ -1353,9 +1629,11 @@ static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
     if (ok) {
         if (sweep) say_makers(out->makers, sizeof(out->makers));
         mg_dvm_heap_clear_marks();
+        g_breakdown_active = sweep;
         mark();
+        g_breakdown_active = false;
         /* A census decides nothing: what it found stays as it is. */
-        if (sweep && g_referent >= 0) process_references(clear_soft);
+        if (sweep && g_referent >= 0) process_references();
     }
     resume_threads();
     t2 = mg_time_monotonic_ns();
@@ -1375,8 +1653,11 @@ static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
     out->jni_roots = G.jni_roots;
     out->roots_shared = G.roots_shared;
     out->threads_stopped = (u32)g_nstopped;
+    out->threads_held = (u32)g_nheld;
     out->stop_ns = t1 - t0;
     out->mark_ns = t2 - t1;
+    out->to_stop_ns = g_to_stop_ns;
+    out->resume_ns = g_resume_ns;
     out->mark_peak = G.peak;
     out->mark_room = G.main.cap;
     out->mark_overflowed = G.rescans > 0;
@@ -1400,7 +1681,22 @@ static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
         classes_report(classes, sizeof(classes), t3, out->live_bytes);
     }
     mg_dvm_heap_unlock();
+    heap_unlocked = mg_time_monotonic_ns();
     g_busy = 0;
+    slow_stop_said();
+    if (sweep) pause_interval("stw", t0, stop_begin, t1, t2, heap_unlocked, ok);
+    if (ok && sweep) {
+        u64 other_roots = G.roots_ns;
+        if (!G.roots_shared && other_roots >= G.classes_ns + G.strings_ns)
+            other_roots -= G.classes_ns + G.strings_ns;
+        mg_info("gc breakdown: request_ns=%llu collector_id=%u main=%u root_segments=%u root_wall_sum_ms=%.3f root_cpu_sum_ms=%.3f"
+                " graph_segments=%u graph_wall_sum_ms=%.3f graph_cpu_sum_ms=%.3f other_roots_ms=%.3f stacks_ms=%.3f cpu_available=%u wait_available=0",
+                (unsigned long long)t0, (unsigned)collector_id, (unsigned)collector_main,
+                (unsigned)G.root_work.segments, (double)G.root_work.wall_ns / 1e6, (double)G.root_work.cpu_ns / 1e6,
+                (unsigned)G.graph_work.segments, (double)G.graph_work.wall_ns / 1e6, (double)G.graph_work.cpu_ns / 1e6,
+                (double)other_roots / 1e6, (double)G.stacks_ns / 1e6,
+                (unsigned)(G.root_work.cpu_available && G.graph_work.cpu_available));
+    }
     if (large[0]) mg_info("gc: the large objects (over 2 KB each) by class: %s", large);
     if (classes[0]) mg_info("gc: the live objects by class: %s", classes);
     if (ok) {
@@ -1442,16 +1738,16 @@ bool mg_dvm_gc_census(mg_dvm_gc_result *out)
  *    layer's, C's, the frames and C stacks scanned conservatively -- nothing followed yet.
  *  - Alongside: everything they reach marked, by the helpers too, while the app's threads run and make objects.
  *  - The second stop: every root pushed again (the interned strings excepted: roots_pushed), and every marked object on a
- *    page of the heap written since the first stop followed again -- an app's thread that stored a reference into an object
- *    already followed wrote that page -- with every
- *    marked large object and object with fields by name (memory nothing watches), then everything that reaches marked; the
+ *    page of the heap written since the first stop followed again where page write-watch is available. Without it, the
+ *    software barrier follows objects with changed references and objects allocated during marking. Marked large objects and
+ *    objects with fields by name (memory nothing watches) are followed too, then everything that reaches marked; the
  *    references decided about, as in a stopped collection. Then the sweep, the heap locked, as before.
  *
- * Where the host does not watch pages for writes the second stop takes every page for written: correct, and a stop as long
- * as a stopped collection's (the tests turn it on so). A collection that cannot stop every thread at its second stop is
- * given up, nothing freed.
+ * Where the host does not watch pages for writes, the software barrier records objects whose references changed; the second
+ * stop follows those objects instead of rescanning every page. A collection that cannot stop every thread at its second stop
+ * is given up, nothing freed.
  */
-static volatile i32 g_alongside_on = -1;     /* -1: not decided yet (the heap's watch, the flag no-concurrent-gc) */
+static volatile i32 g_alongside_on = -1;     /* -1: not decided yet (environment and the flag no-concurrent-gc) */
 static mg_lock g_cycle_lock = MG_LOCK_INIT;
 static mg_cond g_cycle_wake = MG_COND_INIT, g_cycle_done = MG_COND_INIT;
 static volatile bool g_cycle_asked, g_cycle_running;
@@ -1465,7 +1761,7 @@ static bool alongside_on(void)
     /* (MEGLER_GC_ALONGSIDE=1 turns it on where nothing is watched: the tests' whole runs so.) */
     if (g_alongside_on < 0) {
         const char *forced = getenv("MEGLER_GC_ALONGSIDE");
-        mg_atomic_xchg(&g_alongside_on, (forced && forced[0] == '1') || (mg_dvm_heap_watched() && !mg_flag("no-concurrent-gc")) ? 1 : 0);
+        mg_atomic_xchg(&g_alongside_on, (forced && forced[0] == '1') || !mg_flag("no-concurrent-gc") ? 1 : 0);
     }
     return g_alongside_on > 0;
 }
@@ -1475,15 +1771,16 @@ static bool alongside_on(void)
  * The classes' statics and the interned strings pushed by the collecting thread and the helpers at once, nothing followed,
  * into the collecting thread's stack. One thread pushing them took some 40 ms of each stop of Yandex Maps' (package 539).
  */
-static void class_roots_pushed(bool strings)
+static void class_roots_pushed(bool classes, bool strings)
 {
+    if (!classes && !strings) return;
     if (!g_nhelpers) {
-        mg_dvm_each_linked_locked(class_roots, NULL);
+        if (classes) mg_dvm_each_linked_locked(class_roots, NULL);
         if (strings) mg_dvm_interned_each(string_root, NULL);
         return;
     }
     g_root_next = 0;
-    g_root_class_parts = (mg_dvm_class_buckets() + ROOT_BUCKETS - 1) / ROOT_BUCKETS;
+    g_root_class_parts = classes ? (mg_dvm_class_buckets() + ROOT_BUCKETS - 1) / ROOT_BUCKETS : 0;
     g_root_string_parts = strings ? (mg_dvm_interned_slots() + ROOT_SLOTS - 1) / ROOT_SLOTS : 0;
     g_roots_only = true;
     shared(roots_round);
@@ -1494,18 +1791,32 @@ static void class_roots_pushed(bool strings)
 /* What a stop's roots took, for the line of a collection alongside the app. */
 typedef struct roots_took {
     u64 classes_ns, exact_ns, jni_ns, stacks_ns;
+    u32 dirty_classes;                 /* the classes read again at the second stop (ROOTS_DIRTY_CLASSES) */
 } roots_took;
 
+/* Which classes' statics a stop's roots take: none (the first stop's, classes_alongside), every class's, or those changed. */
+enum { ROOTS_NO_CLASSES, ROOTS_ALL_CLASSES, ROOTS_DIRTY_CLASSES };
+
+static void class_stopped_in(mg_dvm_thread *t, void *user);
+static u32 dirty_classes_take(void (*fn)(mg_dvm_class *c, void *user));
+
 /*
- * Every root pushed, nothing followed. `strings`: the interned strings too -- at the first stop; at the second every string
- * the table holds is marked already (one put in meanwhile is marked as it is put, mg_dvm_intern_string), and reading the
- * table again went over Spotify's 60,000 strings and the slots between them for nothing (package 664).
+ * Every root pushed, nothing followed. `classes`: the classes' statics too (ROOTS_ALL_CLASSES, at the second stop where
+ * the heap's write watch found the changes; ROOTS_DIRTY_CLASSES, those of the classes the barrier noted and of the static
+ * store each thread was stopped in), and `strings` the interned strings -- at the second stop; the first leaves both to
+ * classes_alongside. At the second every string the table holds is marked already (one put in meanwhile is marked as it
+ * is put, mg_dvm_intern_string), and reading the table again went over Spotify's 60,000 strings and the slots between
+ * them for nothing (package 664).
  */
-static void roots_pushed(roots_took *took, bool strings)
+static void roots_pushed(roots_took *took, int classes, bool strings)
 {
     u64 t0 = mg_time_monotonic_ns(), t1, t2;
     u32 i;
-    class_roots_pushed(strings);
+    if (classes == ROOTS_DIRTY_CLASSES) {
+        mg_dvm_threads_each(class_stopped_in, NULL);
+        took->dirty_classes = dirty_classes_take(class_roots);
+    }
+    class_roots_pushed(classes == ROOTS_ALL_CLASSES, strings);
     t1 = mg_time_monotonic_ns();
     mg_dvm_threads_each(exact_thread_roots, NULL);
     mg_dvm_proxy_roots(reach_ref, NULL);
@@ -1575,15 +1886,306 @@ static void follow_with_fields(void)
     mg_lock_release(&g_fields_lock);
 }
 
+static void follow_pending(void *o, void *user)
+{
+    marker *k = (marker *)user;
+    if (mg_dvm_heap_is_marked(o)) follow(k, o);
+}
+
+/*
+ * The second stop's changed objects shared, as the written pages are: each thread takes the next part -- the large objects
+ * first, then an arena at a time -- follows the objects the barrier noted there into its own stack, and then marks with the
+ * others from there (mark_shared). On the collecting thread alone, Aurora Store's 17,000 (up to 140,000) changed objects
+ * took 6.5 ms (up to 28) of its second stops on a KVADRA_T (package 18).
+ */
+static volatile i32 g_changed_next, g_changed_count, g_changed_fresh;
+
+static void pending_round(void *arg, int worker)
+{
+    marker *k = &g_markers[worker];
+    (void)arg;
+    for (;;) {
+        u32 at = (u32)(mg_atomic_add(&g_changed_next, 1) - 1), fresh = 0, n;
+        if (at > g_written_arenas) break;
+        n = at ? mg_dvm_heap_pending_in(at - 1, follow_pending, k, &fresh) : mg_dvm_heap_pending_large(follow_pending, k, &fresh);
+        if (n) mg_atomic_add(&g_changed_count, (i32)n);
+        if (fresh) mg_atomic_add(&g_changed_fresh, (i32)fresh);
+    }
+    mark_shared(k);
+}
+
+/*
+ * A reference store's barrier while a collection marks alongside the app, in two halves around the store. Before it, the
+ * thread's slot is kept in it (gc_slot): stopped between the store and the end, its object is noted at the second stop.
+ * After it, a full fence and the object noted (pending): noted after the store, not before, because the collector may
+ * take the note (mg_dvm_heap_preclean) and read the object between the two, and would read the old reference. The
+ * fence: the note's fast path reads the bit, and that read must not come before the store. A thread the runtime does not
+ * know notes it before as well.
+ */
+void mg_dvm_gc_ref_barrier(void *slot)
+{
+    mg_dvm_thread *t;
+    if (!g_barrier_active) return;
+    t = mg_dvm_self_existing();
+    if (t) t->gc_slot = slot;
+    else mg_dvm_heap_note_pending(slot);
+}
+
+void mg_dvm_gc_ref_barrier_end(void *slot)
+{
+    mg_dvm_thread *t;
+    if (!g_barrier_active) return;
+    mg_atomic_fence();
+    mg_dvm_heap_note_pending(slot);
+    t = mg_dvm_self_existing();
+    if (t) t->gc_slot = NULL;
+}
+
+/*
+ * Made while it marks: followed at the second stop only, since the runtime fills what it makes without a barrier. Not
+ * noted when it can hold no reference (a string, an array of primitives, an object of a class without reference slots):
+ * following it does nothing (follow), and fields by name are followed again anyway (follow_with_fields).
+ */
+void mg_dvm_gc_alloc_barrier(mg_jobj *o)
+{
+    mg_dvm_class *c;
+    if (!g_barrier_active || o->kind == MG_J_STRING || o->kind == MG_J_PRIM_ARRAY) return;
+    c = MG_DVM_OBJ(o)->cls;
+    if (o->kind != MG_J_OBJ_ARRAY && c && c->ref_slots_ready && c->nref_slots == 0) return;
+    mg_dvm_heap_note_fresh(o);
+}
+
+/*
+ * The classes whose statics, Class object or initialisation's error were stored while it marks: the second stop reads
+ * these again, not every class's (3 to 4 ms of it on a KVADRA_T for Aurora Store's and Bandcamp's 10,000 classes, package
+ * 18). Each is in it once (gc_dirty), pushed with a compare-and-swap; the first stop empties it.
+ */
+static mg_dvm_class *volatile g_dirty_classes;
+
+static void class_dirty(mg_dvm_class *c)
+{
+    mg_dvm_class *head;
+    if (c->gc_dirty || mg_atomic_cas(&c->gc_dirty, 0, 1) != 0) return;
+    do {
+        head = g_dirty_classes;
+        c->gc_dirty_next = head;
+    } while (mg_atomic_cas_ptr((void *volatile *)(void *)&g_dirty_classes, head, c) != head);
+}
+
+/* The list taken whole, and its classes' marks cleared (`fn` given each first, as it is taken). */
+static u32 dirty_classes_take(void (*fn)(mg_dvm_class *c, void *user))
+{
+    mg_dvm_class *c, *next;
+    u32 n = 0;
+    do c = g_dirty_classes;
+    while (mg_atomic_cas_ptr((void *volatile *)(void *)&g_dirty_classes, c, NULL) != c);
+    for (; c; c = next) {
+        next = c->gc_dirty_next;
+        if (fn) fn(c, NULL);
+        c->gc_dirty_next = NULL;
+        mg_atomic_xchg(&c->gc_dirty, 0);
+        n++;
+    }
+    return n;
+}
+
+/*
+ * A static reference store. The thread keeps the class in it (gc_class) around the store, as the heap's barrier keeps the
+ * slot: stopped between the store and the class's note, the class is read again at the second stop all the same. Noted
+ * after the store, so that a class read again before it is noted again. A thread the runtime does not know notes it before
+ * and after.
+ */
+void mg_dvm_static_ref_store(mg_dvm_thread *t, mg_dvm_class *c, mg_jobj **slot, mg_jobj *value)
+{
+    if (!t) t = mg_dvm_self_existing();
+    if (!t) {
+        if (g_barrier_active) class_dirty(c);
+        *(mg_jobj *volatile *)slot = value;
+        if (g_barrier_active) class_dirty(c);
+        return;
+    }
+    t->gc_class = c;
+    *(mg_jobj *volatile *)slot = value;
+    if (g_barrier_active) class_dirty(c);
+    t->gc_class = NULL;
+}
+
+void mg_dvm_gc_class_changed(mg_dvm_class *c)
+{
+    if (g_barrier_active) class_dirty(c);
+}
+
+/* At the second stop: the class of the static store each thread was stopped in, read again. */
+static void class_stopped_in(mg_dvm_thread *t, void *user)
+{
+    mg_dvm_class *c = t->gc_class;
+    (void)user;
+    if (c) class_roots(c, NULL);
+}
+
+static void slot_forgotten(mg_dvm_thread *t, void *user)
+{
+    (void)user;
+    t->gc_slot = NULL;
+}
+
+/* At the second stop: the object of each store a thread was stopped in noted. */
+static void slot_noted(mg_dvm_thread *t, void *user)
+{
+    void *slot = t->gc_slot;
+    (void)user;
+    if (slot) mg_dvm_heap_note_pending(slot);
+    t->gc_slot = NULL;
+}
+
+/* Rounds of following what the app changed while it marked, before the second stop, so that stop has less to follow. */
+#define PRECLEAN_ROUNDS 3
+#define PRECLEAN_ENOUGH 1024
+
+/*
+ * The classes' statics and the interned strings, read alongside the app instead of at the first stop (7.6 ms of its 13 on a
+ * KVADRA_T, package 17), and followed. What changes meanwhile is still found: the second stop reads again the statics of
+ * each class the barrier noted (mg_dvm_static_ref_store; every class's where the write watch finds the changes instead), a
+ * string interned meanwhile is marked as it is put in, and where the strings' table grew meanwhile (its strings moved, some
+ * to slots already read) the second stop reads the table again (returned: its slots when read). A class linked meanwhile
+ * is noted as it is published. Each part is read under the runtime's lock, which links classes and grows the table.
+ */
+static u32 classes_alongside(u32 *followed)
+{
+    u32 slots, p, parts;
+    g_root_next = 0;
+    g_root_buckets = 64;
+    g_root_slots = 512;
+    mg_dvm_lock();
+    slots = mg_dvm_interned_slots();
+    g_root_class_parts = (mg_dvm_class_buckets() + g_root_buckets - 1) / g_root_buckets;
+    g_root_string_parts = (slots + g_root_slots - 1) / g_root_slots;
+    mg_dvm_unlock();
+    if (g_nhelpers) {
+        g_roots_locked = true;
+        shared(roots_round);
+        g_roots_locked = false;
+    } else {
+        parts = g_root_class_parts + g_root_string_parts;
+        for (p = 0; p < parts; p++) {
+            mg_dvm_lock();
+            if (p < g_root_class_parts)
+                mg_dvm_each_linked_part(p * g_root_buckets, (p + 1) * g_root_buckets, class_roots, NULL);
+            else
+                mg_dvm_interned_part((p - g_root_class_parts) * g_root_slots, (p - g_root_class_parts + 1) * g_root_slots,
+                                     string_root, NULL);
+            mg_dvm_unlock();
+            while (G.main.n) {
+                follow(&G.main, G.main.stack[--G.main.n]);
+                marker_priority_now(*followed);
+            }
+        }
+    }
+    g_root_buckets = ROOT_BUCKETS;
+    g_root_slots = ROOT_SLOTS;
+    return slots;
+}
+
+/*
+ * A test's check of the classes the barrier noted (MEGLER_GC_VERIFY_STATICS=1): after the second stop has marked, every
+ * class's statics, Class object and error read again, and an object of the heap among them left unmarked -- a store the
+ * barrier missed -- said, and marked (the caller follows it).
+ */
+static int g_verify_statics = -1;
+static u32 g_statics_missed;
+
+static void static_verified(mg_dvm_class *c, mg_jobj *o)
+{
+    if (!o || mg_dvm_heap_find((mg_addr)o) != o || mg_dvm_heap_is_marked(o)) return;
+    if (g_statics_missed++ < 8) mg_warn("gc: statics missed: %s holds %p, not marked", c->name, (void *)o);
+    reach(&G.main, o);
+}
+
+static void class_verified(mg_dvm_class *c, void *user)
+{
+    int i;
+    (void)user;
+    static_verified(c, c->mirror);
+    static_verified(c, c->init_error);
+    if (!c->statics) return;
+    for (i = 0; i < c->nsrefs; i++) static_verified(c, c->statics[i].l);
+}
+
+static void statics_verify(void)
+{
+    if (g_verify_statics < 0) {
+        const char *on = getenv("MEGLER_GC_VERIFY_STATICS");
+        g_verify_statics = on && on[0] == '1';
+    }
+    if (!g_verify_statics) return;
+    g_statics_missed = 0;
+    mg_dvm_each_linked_locked(class_verified, NULL);
+    mg_info("gc: statics verified: %u missed", (unsigned)g_statics_missed);
+    drain();
+    while (G.overflow) heap_rescan_marked();
+}
+
+/*
+ * A test's check of the large objects the barrier noted (MEGLER_GC_VERIFY_LARGE=1): after the second stop has marked, the
+ * references of every marked large object read again, and an object of the heap among them left unmarked -- a store the
+ * barrier missed -- said, and marked (and followed).
+ */
+static int g_verify_large = -1;
+static u32 g_large_missed;
+
+static void large_child_verified(mg_dvm_obj *holder, mg_jobj *o)
+{
+    if (!o || mg_dvm_heap_find((mg_addr)o) != o || mg_dvm_heap_is_marked(o)) return;
+    if (g_large_missed++ < 8)
+        mg_warn("gc: large missed: a %s at %p holds %p, not marked", holder->cls ? holder->cls->name : "?", (void *)holder, (void *)o);
+    reach(&G.main, o);
+}
+
+static void large_verified(void *p)
+{
+    mg_dvm_obj *o = (mg_dvm_obj *)p;
+    mg_jobj *j = &o->j;
+    u32 i;
+    if (j->kind == MG_J_OBJ_ARRAY) {
+        if (j->u.oarr.v)
+            for (i = 0; i < j->u.oarr.len; i++) large_child_verified(o, j->u.oarr.v[i]);
+    } else if (j->kind != MG_J_PRIM_ARRAY && j->kind != MG_J_STRING && o->cls && o->cls->ref_slots_ready) {
+        mg_jvalue *slots = mg_dvm_slots(j);
+        bool reference = o->cls->gc_ref && g_referent >= 0;
+        for (i = 0; i < o->cls->nref_slots; i++)
+            if (!reference || o->cls->ref_slots[i] != (u32)g_referent) large_child_verified(o, slots[o->cls->ref_slots[i]].l);
+    }
+}
+
+static void large_verify(void)
+{
+    if (g_verify_large < 0) {
+        const char *on = getenv("MEGLER_GC_VERIFY_LARGE");
+        g_verify_large = on && on[0] == '1';
+    }
+    if (!g_verify_large) return;
+    g_large_missed = 0;
+    mg_dvm_heap_each_marked_large(large_verified);
+    mg_info("gc: large verified: %u missed", (unsigned)g_large_missed);
+    drain();
+    while (G.overflow) heap_rescan_marked();
+}
+
 static void collect_alongside(void)
 {
     /* (tw the write watch started again, tm the marks cleared, tp the written pages' objects followed, td what they reach, tq the references.) */
     u64 t0, t1, t2, t3, t4, t5, t7, tw, tm = 0, tp = 0, td = 0, tq = 0;
     u64 faults0, faults1 = 0, faults2 = 0, faults3 = 0;   /* the process's page faults at each stop's start and end */
-    u32 objects, written = 0, released = 0, since0 = 0, native0 = 0, followed = 0;
+    u64 first_stop_begin, stop_begin, heap_unlocked = 0;
+    u64 first_to_stop = 0, second_to_stop = 0, first_resume = 0, second_resume = 0;
+    /* (t8 the sweep alongside the app done, t9 the heap unlocked after it; locked_ns the heap's lock held after the second stop.) */
+    u64 t8 = 0, t9, locked_ns;
+    u32 objects, written = 0, pending = 0, released = 0, since0 = 0, native0 = 0, followed = 0, decommitted = 0;
+    u32 precleaned = 0, preclean_rounds = 0, fresh_objects = 0, string_slots = 0;
+    u64 preclean_ns = 0, classes_alongside_ns = 0, tc0;
     u64 held = 0, black = 0, traced = 0;
     char makers[200], large[600], classes[900];
-    bool ok, hurried;
+    bool ok, hurried, barrier_was = false, swept_alongside = false;
     mg_dvm_gc_result r;
     mg_dvm_heap_info hi;
     roots_took first, second;
@@ -1610,26 +2212,41 @@ static void collect_alongside(void)
     objects = mg_dvm_heap_objects();
     /* (References made alongside are found when their page is looked at again: room for them too.) */
     marking_ready(objects, 2 * references_now());
+    /* (Alongside the app soft references are never cleared: that is the collection before an OutOfMemoryError's, a stopped one.) */
+    G.soft_kept = true;
     g_busy = 1;
-    stop_threads();
+    first_stop_begin = stop_begin = mg_time_monotonic_ns();
+    g_skip_unchanged_frames = false;
+    stop_threads_for_gc();
     t1 = mg_time_monotonic_ns();
     ok = !g_stop_failed;
     if (ok) {
+        remember_safe_frames();
         say_makers(makers, sizeof(makers));
         tm = mg_time_monotonic_ns();
         mg_dvm_heap_clear_marks();
+        mg_dvm_heap_clear_pending();
         tm = mg_time_monotonic_ns() - tm;
         mg_dvm_heap_alloc_black(true);
+        mg_dvm_threads_each(slot_forgotten, NULL);
+        /* (Classes noted by an earlier collection's barrier after its second stop took the list, or one that gave up.) */
+        dirty_classes_take(NULL);
+        mg_atomic_xchg(&g_barrier_active, !mg_dvm_heap_watched());
         /* (What was made before it: what was made while it marks is the difference at its end.) */
         since0 = (u32)g_since;
         native0 = (u32)g_native_since;
-        roots_pushed(&first, true);
+        roots_pushed(&first, ROOTS_NO_CLASSES, false);
     }
     faults1 = mg_mem_page_faults();
     resume_threads();
     g_busy = 0;
     t2 = mg_time_monotonic_ns();
+    first_to_stop = g_to_stop_ns;
+    first_resume = g_resume_ns;
     locks_give(true);
+    heap_unlocked = mg_time_monotonic_ns();
+    slow_stop_said();
+    pause_interval("alongside-first", t0, stop_begin, t1, t2, heap_unlocked, ok);
     if (!ok) {
         t_collecting = false;
         mg_lock_release(&g_gc_lock);
@@ -1641,10 +2258,29 @@ static void collect_alongside(void)
     g_pressed = memory_pressed();
     g_alongside = true;
     if (t_cycle) marker_priority();
+    tc0 = mg_time_monotonic_ns();
+    string_slots = classes_alongside(&followed);
+    classes_alongside_ns = mg_time_monotonic_ns() - tc0;
     if (g_nhelpers && G.main.n >= PARALLEL_MIN) drain_shared();
     while (G.main.n) {
         follow(&G.main, G.main.stack[--G.main.n]);
         marker_priority_now(followed);
+    }
+    /* What the app changed meanwhile, followed while it still runs (only the barrier's notes; the write watch has none). */
+    if (g_barrier_active) {
+        u64 tc = mg_time_monotonic_ns();
+        u32 n;
+        do {
+            n = mg_dvm_heap_preclean(follow_pending, &G.main);
+            precleaned += n;
+            preclean_rounds++;
+            if (g_nhelpers && G.main.n >= PARALLEL_MIN) drain_shared();
+            while (G.main.n) {
+                follow(&G.main, G.main.stack[--G.main.n]);
+                marker_priority_now(followed);
+            }
+        } while (n >= PRECLEAN_ENOUGH && preclean_rounds < PRECLEAN_ROUNDS);
+        preclean_ns = mg_time_monotonic_ns() - tc;
     }
     g_alongside = false;
     hurried = g_hurry != 0;
@@ -1655,13 +2291,18 @@ static void collect_alongside(void)
     t4 = mg_time_monotonic_ns();
     g_busy = 1;
     faults2 = mg_mem_page_faults();
-    stop_threads();
+    stop_begin = mg_time_monotonic_ns();
+    g_skip_unchanged_frames = true;
+    stop_threads_for_gc();
+    g_skip_unchanged_frames = false;
     t5 = mg_time_monotonic_ns();
+    /* (With the barrier, its notes say which classes changed; with the write watch, every class's statics are read again.) */
+    barrier_was = mg_atomic_xchg(&g_barrier_active, 0) != 0;
     ok = !g_stop_failed;
     if (ok) {
-        roots_pushed(&second, false);
+        roots_pushed(&second, barrier_was ? ROOTS_DIRTY_CLASSES : ROOTS_ALL_CLASSES, mg_dvm_interned_slots() != string_slots);
         tp = mg_time_monotonic_ns();
-        if (g_nhelpers) {
+        if (mg_dvm_heap_watched() && g_nhelpers) {
             /* The marked large objects and the objects with fields by name on this thread, into the pool; the arenas shared. */
             mg_dvm_heap_each_marked_large(follow_main);
             follow_with_fields();
@@ -1670,45 +2311,107 @@ static void collect_alongside(void)
             g_written_pages = 0;
             shared(written_round);
             written = (u32)g_written_pages;
-        } else {
-            written = mg_dvm_heap_each_written(follow_main);
+        } else if (!mg_dvm_heap_watched() && g_nhelpers) {
+            /* The barrier's notes: the objects with fields by name and those of stopped stores on this thread, into the pool; the parts shared. */
             follow_with_fields();
+            mg_dvm_threads_each(slot_noted, NULL);
+            g_written_arenas = mg_dvm_heap_arenas();
+            g_changed_next = 0;
+            g_changed_count = 0;
+            g_changed_fresh = 0;
+            shared(pending_round);
+            pending = (u32)g_changed_count;
+            fresh_objects = (u32)g_changed_fresh;
+        } else {
+            /*
+             * The write watch has no notes: what it found written, and every marked large object. The barrier notes a large
+             * object as it does a small one (mg_dvm_heap_note_pending): only those noted are followed again, with the
+             * others pending, not every marked one.
+             */
+            if (mg_dvm_heap_watched()) written = mg_dvm_heap_each_written(follow_main);
+            follow_with_fields();
+            mg_dvm_threads_each(slot_noted, NULL);
+            pending = mg_dvm_heap_each_pending(follow_pending, &G.main, &fresh_objects);
         }
         td = mg_time_monotonic_ns();
         tp = td - tp;
         drain();
         while (G.overflow) heap_rescan_marked();
+        if (barrier_was) {
+            statics_verify();
+            large_verify();
+        }
         tq = mg_time_monotonic_ns();
         td = tq - td;
-        if (g_referent >= 0) process_references(false);
+        if (g_referent >= 0) process_references();
         tq = mg_time_monotonic_ns() - tq;
     }
     faults3 = mg_mem_page_faults();
     resume_threads();
     t7 = mg_time_monotonic_ns();
+    second_to_stop = g_to_stop_ns;
+    second_resume = g_resume_ns;
     locks_give(false);
     /* The heap still locked: nothing is being made, and what is made from now on is made unmarked. */
     mg_dvm_heap_alloc_black(false);
     if (ok) {
-        u64 t8;
-        r.sweepers = mg_dvm_heap_sweep(mg_dvm_object_dying, g_poison, &r.freed_objects, &r.freed_bytes);
-        t8 = mg_time_monotonic_ns();
-        r.sweep_ns = t8 - t7;
         /*
-         * What lives is what the heap holds now less what was made while it marked: that was made marked and kept, not traced
-         * (budget_set). And that, made since the first stop, counts toward the next collection: g_since less what it was then.
+         * What lives is what the heap holds after the sweep less what was made while it marked: that was made marked and kept,
+         * not traced (budget_set). And that, made since the first stop, counts toward the next collection: g_since less what
+         * it was then -- before the heap is unlocked, so that what the app makes while the sweep goes on beside it is not taken
+         * for the next one's due (mg_dvm_gc).
          */
         held = mg_dvm_live_bytes();
         black = mg_dvm_heap_black_made();
-        traced = held > black ? held - black : 0;
-        released = budget_set(traced);
         mg_atomic_add(&g_since, -(i32)since0);
         mg_atomic_add(&g_native_since, -(i32)native0);
-        if (t8 - g_large_said_ns > 30000000000ull && mg_dvm_heap_large_report(large, sizeof(large), 6)) g_large_said_ns = t8;
-        classes_report(classes, sizeof(classes), t8, traced);
+        /* The sweep alongside the app, the heap locked at its start and end only (mg_dvm_heap_sweep_begin). */
+        swept_alongside = mg_dvm_heap_sweep_begin(mg_dvm_object_dying, g_poison, &r.freed_objects, &r.freed_bytes);
+        if (swept_alongside) {
+            mg_dvm_heap_unlock();
+            heap_unlocked = mg_time_monotonic_ns();
+            g_busy = 0;
+            r.sweepers = mg_dvm_heap_sweep_alongside(&r.freed_objects, &r.freed_bytes);
+            t8 = mg_time_monotonic_ns();
+            mg_dvm_heap_lock();
+            mg_dvm_heap_sweep_end();
+        } else {
+            r.sweepers = mg_dvm_heap_sweep(mg_dvm_object_dying, g_poison, &r.freed_objects, &r.freed_bytes);
+        }
+        held = held > r.freed_bytes ? held - r.freed_bytes : 0;
+        traced = held > black ? held - black : 0;
+        released = budget_set(traced);
+        t9 = mg_time_monotonic_ns();
+        if (t9 - g_large_said_ns > 30000000000ull && mg_dvm_heap_large_report(large, sizeof(large), 6)) g_large_said_ns = t9;
+        classes_report(classes, sizeof(classes), t9, traced);
     }
     mg_dvm_heap_unlock();
-    g_busy = 0;
+    t9 = mg_time_monotonic_ns();
+    if (swept_alongside) {
+        r.sweep_ns = t9 - t7;
+        locked_ns = (heap_unlocked - t7) + (t9 - t8);
+        decommitted = mg_dvm_heap_spare_decommit();
+    } else {
+        heap_unlocked = t9;
+        g_busy = 0;
+        locked_ns = t9 - t7;
+        if (ok) r.sweep_ns = locked_ns;
+    }
+    slow_stop_said();
+    pause_interval("alongside-second", t3, stop_begin, t5, t7, heap_unlocked, ok);
+    if (ok && !mg_dvm_heap_watched())
+        mg_info("gc barrier: request_ns=%llu first_stop_ms=%.3f second_stop_ms=%.3f post_resume_heap_ms=%.3f pending_objects=%u "
+                "fresh_objects=%u precleaned_objects=%u preclean_rounds=%u preclean_ms=%.3f classes_alongside_ms=%.3f dirty_classes=%u "
+                "marked_alongside_ms=%.3f sweep_alongside_ms=%.3f sweep_end_locked_ms=%.3f decommitted_blocks=%u "
+                "first_to_stop_ms=%.3f second_to_stop_ms=%.3f first_resume_ms=%.3f second_resume_ms=%.3f threads_stopped=%u "
+                "threads_held=%u dvm_stacks_skipped=%u",
+                (unsigned long long)t0, (double)(t2 - first_stop_begin) / 1e6, (double)(t7 - stop_begin) / 1e6,
+                (double)(heap_unlocked - t7) / 1e6, (unsigned)pending, (unsigned)fresh_objects, (unsigned)precleaned,
+                (unsigned)preclean_rounds, (double)preclean_ns / 1e6, (double)classes_alongside_ns / 1e6,
+                (unsigned)second.dirty_classes, (double)(t3 - t2) / 1e6, swept_alongside ? (double)(t8 - heap_unlocked) / 1e6 : 0.0,
+                swept_alongside ? (double)(t9 - t8) / 1e6 : 0.0, (unsigned)decommitted, (double)first_to_stop / 1e6,
+                (double)second_to_stop / 1e6, (double)first_resume / 1e6, (double)second_resume / 1e6, (unsigned)g_nstopped,
+                (unsigned)g_nheld, (unsigned)g_dvm_stacks_skipped);
     if (!ok) {
         /* Given up: the marks mean nothing now; the next collection clears them. */
         stop_failed_said("alongside, at the second stop");
@@ -1717,26 +2420,27 @@ static void collect_alongside(void)
     if (classes[0]) mg_info("gc: the live objects by class: %s", classes);
     if (ok) {
         mg_atomic_add(&g_collections, 1);
-        g_pause_ns += (t2 - t0) + (t7 - t4) + r.sweep_ns;
+        g_pause_ns += (t2 - t0) + (t7 - t4) + locked_ns;
         mg_dvm_heap_stats(&hi);
         /* (What each stop's time went to, part by part: the stops of Spotify's on a Lumia 650 were 85 to 180 ms, package 664.) */
         mg_info("gc: alongside the app: stopped %.1f ms and %.1f ms (to stop %.1f and %.1f; at the first the marks %.1f, the classes and "
                 "strings %.1f, the other exact roots %.1f -- the JNI layer's %.1f --, the stacks %.1f; at the second the classes and strings "
-                "%.1f, the other exact roots %.1f -- the JNI layer's %.1f --, the stacks %.1f, %u written pages' objects %.1f, what they reach "
+                "%.1f, the other exact roots %.1f -- the JNI layer's %.1f --, the stacks %.1f, %u written pages' objects + %u changed objects %.1f, what they reach "
                 "%.1f, the references %.1f; page faults %u and %u); the write watch started again before in %.1f; marked alongside in %.1f ms "
-                "by %u threads%s; sweep %.1f by %u; freed %.1f MB (%u objects), live %.1f MB as traced, the heap %.1f MB with %.1f MB made "
+                "by %u threads%s; sweep %.1f by %u%s, the heap locked %.1f of it; freed %.1f MB (%u objects), live %.1f MB as traced, the heap %.1f MB with %.1f MB made "
                 "while it marked (%u objects in all); the budget %.1f MB; the heap's blocks %u MB in %u arenas, %u given back; the mark "
-                "stack's most %u of %u%s; %u threads stopped%s%s",
+                "stack's most %u of %u%s; %u threads stopped (%u held where they waited)%s%s",
                 (double)(t2 - t0) / 1e6, (double)(t7 - t4) / 1e6, (double)(t1 - t0) / 1e6, (double)(t5 - t4) / 1e6, (double)tm / 1e6,
                 (double)first.classes_ns / 1e6, (double)first.exact_ns / 1e6, (double)first.jni_ns / 1e6, (double)first.stacks_ns / 1e6,
                 (double)second.classes_ns / 1e6, (double)second.exact_ns / 1e6, (double)second.jni_ns / 1e6, (double)second.stacks_ns / 1e6,
-                (unsigned)written, (double)tp / 1e6, (double)td / 1e6, (double)tq / 1e6, (unsigned)(faults1 - faults0),
+                (unsigned)written, (unsigned)pending, (double)tp / 1e6, (double)td / 1e6, (double)tq / 1e6, (unsigned)(faults1 - faults0),
                 (unsigned)(faults3 - faults2), (double)tw / 1e6, (double)(t3 - t2) / 1e6, (unsigned)G.markers,
-                hurried ? ", behind and hurried" : "", (double)r.sweep_ns / 1e6, (unsigned)r.sweepers, (double)r.freed_bytes / 1048576.0,
+                hurried ? ", behind and hurried" : "", (double)r.sweep_ns / 1e6, (unsigned)r.sweepers,
+                swept_alongside ? " alongside the app" : "", (double)locked_ns / 1e6, (double)r.freed_bytes / 1048576.0,
                 (unsigned)r.freed_objects, (double)traced / 1048576.0, (double)held / 1048576.0, (double)black / 1048576.0,
                 (unsigned)mg_dvm_heap_objects(), (double)g_budget / 1048576.0, (unsigned)(hi.reserved >> 20), (unsigned)hi.arenas,
                 (unsigned)released, (unsigned)G.peak, (unsigned)G.main.cap, G.rescans ? ", overflowed" : "", (unsigned)g_nstopped,
-                makers[0] ? "; made since the last by " : "", makers);
+                (unsigned)g_nheld, makers[0] ? "; made since the last by " : "", makers);
     }
     t_collecting = false;
     if (ok) {
@@ -1792,8 +2496,6 @@ static bool cycle_ask(void)
 static bool cycle_busy(void) { return g_cycle_running || g_cycle_asked; }
 
 /* The app's main thread, which waits for a collection alongside the app a budget later than the others (mg_dvm_gc). */
-static MG_THREAD_LOCAL bool t_main;
-
 void mg_dvm_gc_main_thread(void) { t_main = true; }
 
 void mg_dvm_gc_alongside_wait(void)
@@ -1930,13 +2632,16 @@ bool mg_dvm_gc(const char *reason, mg_dvm_gc_result *out)
         mg_dvm_heap_stats(&hi);
         mg_info("gc: %s: %.1f ms (stop %.1f, mark %.1f by %u threads: %s, the stacks %.1f, the rest following references; sweep %.1f by %u); freed "
                 "%.1f MB (%u objects), live %.1f MB (%u objects); the budget %.1f MB; the heap's blocks %u MB in %u arenas, %u given back; the "
-                "mark stack's most %u of %u%s; %u threads stopped; %.2f MB (%u objects) found only through a conservative root%s%s",
+                "mark stack's most %u of %u%s; %u threads stopped (%u held where they waited); %.2f MB (%u objects) found only through a conservative root%s%s",
                 reason, (double)(r.stop_ns + r.mark_ns + r.sweep_ns) / 1e6, (double)r.stop_ns / 1e6, (double)r.mark_ns / 1e6, (unsigned)r.markers,
                 roots, (double)r.stacks_ns / 1e6, (double)r.sweep_ns / 1e6, (unsigned)r.sweepers,
                 (double)r.freed_bytes / 1048576.0, (unsigned)r.freed_objects, (double)r.live_bytes / 1048576.0, (unsigned)r.live_objects,
                 (double)g_budget / 1048576.0, (unsigned)(hi.reserved >> 20), (unsigned)hi.arenas, (unsigned)r.arenas_released,
                 (unsigned)r.mark_peak, (unsigned)r.mark_room, r.mark_overflowed ? ", overflowed" : "", (unsigned)r.threads_stopped,
-                (double)r.conservative_bytes / 1048576.0, (unsigned)r.conservative, r.makers[0] ? "; made since the last by " : "", r.makers);
+                (unsigned)r.threads_held, (double)r.conservative_bytes / 1048576.0, (unsigned)r.conservative, r.makers[0] ? "; made since the last by " : "", r.makers);
+        mg_info("gc pause: mode=stw duration=%.3f ms stop=%.3f ms mark=%.3f ms heap-lock-sweep=%.3f ms markers=%u",
+                (double)(r.stop_ns + r.mark_ns) / 1e6, (double)r.stop_ns / 1e6,
+                (double)r.mark_ns / 1e6, (double)r.sweep_ns / 1e6, (unsigned)r.markers);
     }
     }
     return true;

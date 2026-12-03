@@ -1,12 +1,16 @@
 // Overlay of core/framework/src/android/graphics/Canvas.java (tools/build-framework.sh).
-// It differs in saying, with the flag trace-readbacks, who made a canvas on a large bitmap or drew one
-// (Bitmap.meglerTraceRead): the core reads back what other canvases drew there first (bm_settle); and with the flag
-// trace-colors, who fills with a translucent colour or with opaque black (meglerTraceColor). Everything else is the
-// original's.
+// It reports color preservation, and says, with the flag trace-readbacks, who made
+// a canvas on a large bitmap or drew one (Bitmap.meglerTraceRead): the core reads back what other canvases drew there
+// first (bm_settle); and with trace-colors, who fills with a translucent colour or with opaque black (meglerTraceColor).
 package android.graphics;
 
 /** Drawing into a Bitmap through megler.Gfx. The view system draws the window through one of these each frame. */
 public class Canvas {
+    static {
+        int accent = megler.Native.accentColor();
+        megler.Gfx.auroraSeed(accent != 0 ? accent | 0xFF000000 : 0xFF1B6EF3);
+    }
+
     public static final int ALL_SAVE_FLAG = 0x1F, MATRIX_SAVE_FLAG = 1, CLIP_SAVE_FLAG = 2, HAS_ALPHA_LAYER_SAVE_FLAG = 4, FULL_COLOR_LAYER_SAVE_FLAG = 8,
         CLIP_TO_LAYER_SAVE_FLAG = 16;
     public enum EdgeType { BW, AA }
@@ -22,6 +26,19 @@ public class Canvas {
     public Canvas() {}
     public Canvas(Bitmap b) { setBitmap(b); }
     public long meglerNative() { return mNative; }
+    public boolean drawAuroraNativeControl(int kind, float left, float top, float width, float height,
+                                            float value, float secondary, int flags, int color) {
+        return mNative != 0 && megler.Gfx.cvNativeControl(mNative, kind, left, top, width, height,
+                                                           value, secondary, flags, color);
+    }
+    public boolean beginAuroraNativeFallback(int kind, float left, float top, float width, float height,
+                                              float value, float secondary, int flags, int color) {
+        return mNative != 0 && megler.Gfx.cvBeginNativeFallback(mNative, kind, left, top, width, height,
+                                                                 value, secondary, flags, color);
+    }
+    public void endAuroraNativeFallback() {
+        if (mNative != 0) megler.Gfx.cvEndNativeFallback(mNative);
+    }
 
     public void setBitmap(Bitmap b) {
         if (mNative != 0) { megler.Gfx.cvFree(mNative); mNative = 0; }

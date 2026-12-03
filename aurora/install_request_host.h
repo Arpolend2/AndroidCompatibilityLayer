@@ -24,6 +24,7 @@ private:
     static bool MEGLER_CB uninstall(void *, const char *);
     static int MEGLER_CB permission(void *, const char *, bool);
     static bool MEGLER_CB pick(void *, const megler_pick_request *);
+    static bool MEGLER_CB openImage(void *, unsigned, const char *, const char *);
     void completed(const QString &outcome, const QString &message,
                    const QString &package, const QString &label, quint32 version);
 

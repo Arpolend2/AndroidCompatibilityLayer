@@ -17,7 +17,10 @@
 // Overlay: AOSP's android/webkit/WebViewFactory.java at android-15.0.0_r36 (frameworks/base/core/java), in the
 // place of the original's generated signature (tools/build-framework.sh; docs/JAVA.md, "The WebView").
 //
-// It differs from AOSP's in where the WebView package comes from and how it is loaded. On Android the system's
+// Production uses AuroraWebViewFactoryProvider and the host's shared CEF profile. The Android Chromium loader below is
+// retained for reference but is not selected or used as an automatic fallback. The following notes describe that loader.
+//
+// The retained loader differs from AOSP's in where the WebView package comes from and how it is loaded. On Android the system's
 // WebViewUpdateService names the package, the package manager describes it, the zygote has reserved address space for its
 // library and a separate process has written the library's relocated RELRO, and the app's LoadedApk makes a Context and a
 // class loader for it. None of those exist here. The WebView package is the APK the Android root carries where Android's
@@ -194,13 +197,9 @@ public final class WebViewFactory {
         public MissingWebViewPackageException(Exception e) { super(e); }
     }
 
-    /** Megler: a WebView is supported when the Android root has the WebView package. */
+    /** The CEF-linked host advertises availability before starting the Android runtime. */
     static boolean isWebViewSupported() {
-        // No lock; this is a benign race as Boolean's state is final.
-        if (sWebViewSupported == null) {
-            sWebViewSupported = new File(WEBVIEW_APK).isFile();
-        }
-        return sWebViewSupported;
+        return megler.Native.webViewAvailable();
     }
 
     /**
@@ -269,12 +268,14 @@ public final class WebViewFactory {
         synchronized (sProviderLock) {
             if (sPackageInfo != null) return sPackageInfo;
             if (!isWebViewSupported()) return null;
-            try {
-                return readPackageInfo(AppGlobals.getInitialApplication().getAssets());
-            } catch (MissingWebViewPackageException e) {
-                Log.e(LOGTAG, "the WebView package cannot be read", e);
-                return null;
-            }
+            PackageInfo info = new PackageInfo();
+            info.packageName = "ru.auroraos.webview";
+            info.versionName = megler.Native.webViewEngineVersion();
+            info.applicationInfo = new ApplicationInfo();
+            info.applicationInfo.packageName = info.packageName;
+            info.applicationInfo.targetSdkVersion = android.os.Build.VERSION.SDK_INT;
+            info.applicationInfo.enabled = true;
+            return info;
         }
     }
 
@@ -286,15 +287,12 @@ public final class WebViewFactory {
      * the WebView package's version; once the WebView is loaded it is asked, as on Android.
      */
     static String meglerDefaultUserAgent(android.content.Context context) {
-        WebViewFactoryProvider loaded;
-        synchronized (sProviderLock) {
-            loaded = sProviderInstance;
-        }
-        if (loaded != null) return loaded.getStatics().getDefaultUserAgent(context);
-        PackageInfo pi = getCurrentWebViewPackage();
-        if (pi == null || pi.versionName == null || pi.versionName.isEmpty()) return getProvider().getStatics().getDefaultUserAgent(context);
+        return AuroraWebSettings.defaultUserAgent();
+    }
+
+    static String meglerAndroidUserAgent(String engineVersion) {
         return "Mozilla/5.0 (Linux; Android " + android.os.Build.VERSION.RELEASE + "; " + android.os.Build.MODEL + " Build/" + android.os.Build.ID
-               + "; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/" + pi.versionName + " Mobile Safari/537.36";
+               + "; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/" + engineVersion + " Mobile Safari/537.36";
     }
 
     /**
@@ -329,6 +327,12 @@ public final class WebViewFactory {
      */
     public static int loadWebViewNativeLibraryFromPackage(String packageName,
                                                           ClassLoader clazzLoader) {
+        PackageInfo nativePackage = getCurrentWebViewPackage();
+        return nativePackage != null && nativePackage.packageName.equals(packageName)
+                ? LIBLOAD_SUCCESS : LIBLOAD_WRONG_PACKAGE_NAME;
+    }
+
+    private static int loadChromiumNativeLibraryFromPackage(String packageName, ClassLoader clazzLoader) {
         if (!isWebViewSupported()) {
             return LIBLOAD_WRONG_PACKAGE_NAME;
         }
@@ -344,6 +348,20 @@ public final class WebViewFactory {
     }
 
     static WebViewFactoryProvider getProvider() {
+        synchronized (sProviderLock) {
+            if (sProviderInstance != null) return sProviderInstance;
+            if (!isWebViewSupported())
+                throw new UnsupportedOperationException("Native Aurora WebView host is unavailable");
+            sTimestamps.mWebViewLoadStart = SystemClock.uptimeMillis();
+            sPackageInfo = getCurrentWebViewPackage();
+            sProviderInstance = new AuroraWebViewFactoryProvider();
+            Log.i(LOGTAG, "Native WebView: Aurora provider selected; Android Chromium is not loaded");
+            return sProviderInstance;
+        }
+    }
+
+    // Kept for the legacy implementation, not used as a fallback for a failed native browser.
+    private static WebViewFactoryProvider getChromiumProvider() {
         synchronized (sProviderLock) {
             // For now the main purpose of this function (and the factory abstraction) is to keep
             // us honest and minimize usage of WebView internals when binding the proxy.

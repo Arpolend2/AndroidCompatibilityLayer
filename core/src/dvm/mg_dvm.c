@@ -404,45 +404,60 @@ bool mg_dvm_instance_of(mg_jobj *o, const char *cls)
     return mg_dvm_is_instance(o, c);
 }
 
-static mg_jvalue *static_slot(const char *cls, const char *name)
+static mg_dvm_field *static_field(const char *cls, const char *name)
 {
     mg_dvm_class *c = mg_dvm_find_class(cls);
     mg_dvm_field *f = c ? mg_dvm_find_field(c, name, true) : NULL;
     if (!f || !mg_dvm_ensure_init(f->cls)) return NULL;
-    return &f->cls->statics[f->slot];
+    return f;
 }
 
 bool mg_dvm_get_static(const char *cls, const char *name, mg_jvalue *out)
 {
-    mg_jvalue *slot = static_slot(cls, name);
-    if (slot) *out = *slot;
-    return slot != NULL;
+    mg_dvm_field *f = static_field(cls, name);
+    if (f) *out = f->cls->statics[f->slot];
+    return f != NULL;
 }
 
 bool mg_dvm_set_static(const char *cls, const char *name, mg_jvalue v)
 {
-    mg_jvalue *slot = static_slot(cls, name);
-    if (slot) *slot = v;
-    return slot != NULL;
+    mg_dvm_field *f = static_field(cls, name);
+    if (!f) return false;
+    /* (A reference through the collector's barrier for statics: it may be marking alongside.) */
+    if ((int)f->slot < f->cls->nsrefs) mg_dvm_static_ref_store(NULL, f->cls, &f->cls->statics[f->slot].l, v.l);
+    else f->cls->statics[f->slot] = v;
+    return true;
 }
 
-static mg_jvalue *instance_slot(mg_jobj *o, const char *name)
+static mg_jvalue *instance_slot(mg_jobj *o, const char *name, mg_dvm_field **field)
 {
     mg_dvm_field *f = o && o->dvm ? mg_dvm_find_field(mg_dvm_class_of(o), name, false) : NULL;
+    if (field) *field = f;
     if (!f || f->slot >= mg_dvm_class_of(o)->nslots) return NULL;
     return &mg_dvm_slots(o)[f->slot];
 }
 
 bool mg_dvm_get_field(mg_jobj *o, const char *name, mg_jvalue *out)
 {
-    mg_jvalue *slot = instance_slot(o, name);
+    mg_jvalue *slot = instance_slot(o, name, NULL);
     if (slot) *out = *slot;
     return slot != NULL;
 }
 
 bool mg_dvm_set_field(mg_jobj *o, const char *name, mg_jvalue v)
 {
-    mg_jvalue *slot = instance_slot(o, name);
-    if (slot) *slot = v;
+    mg_dvm_field *field;
+    mg_jvalue *slot = instance_slot(o, name, &field);
+    if (slot && field->type && (field->type[0] == 'L' || field->type[0] == '['))
+        mg_dvm_ref_store(&slot->l, v.l);
+    else if (slot)
+        *slot = v;
     return slot != NULL;
+}
+
+void mg_dvm_ref_store(mg_jobj **slot, mg_jobj *value)
+{
+    mg_dvm_gc_ref_barrier(slot);
+    *slot = value;
+    mg_dvm_gc_ref_barrier_end(slot);
 }

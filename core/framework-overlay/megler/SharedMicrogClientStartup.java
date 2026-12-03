@@ -18,6 +18,23 @@ final class SharedMicrogClientStartup {
     private SharedMicrogClientStartup() {}
 
     static boolean required() { return required; }
+    static int pullPendingDeliveries() {
+        if (!enabled()) return 0;
+        if (session == null) throw new IllegalStateException("Pending FCM session unavailable");
+        return session.pullPendingDeliveries();
+    }
+    static boolean pendingDeliveryFailed() { return session != null && session.pendingDeliveryFailed(); }
+    static void applicationReady() {
+        if (!enabled()) return;
+        Thread replay = new Thread(() -> {
+            try { pullPendingDeliveries(); }
+            catch (RuntimeException failure) {
+                android.util.Log.e("ACL", "ACL background: FCM replay failed", failure);
+            }
+        }, "acl-fcm-replay");
+        replay.setDaemon(true);
+        replay.start();
+    }
 
     static void prepareIfEnabled() throws IOException {
         if (!enabled()) return;

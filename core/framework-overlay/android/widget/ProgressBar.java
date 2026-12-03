@@ -10,7 +10,7 @@
 // Material's progress indicators override it to cast what it gives to their own drawable, and Organic Maps'
 // LinearProgressIndicator ended on "ClassCastException: ProgressBar$Spinner" as it was made. And a drawable the app gives
 // that animates itself (Animatable: Material's) is drawn as it is, not turned as the original turns one that does not.
-// Everything else is the original's, unchanged.
+// The platform ProgressBar's own fallback drawing also follows AuroraControlStyle.
 package android.widget;
 
 import android.content.Context;
@@ -23,16 +23,22 @@ import android.view.View;
 
 /**
  * Determinate bars draw the app's progressDrawable (a layer list whose progress layer is clipped by level) when it gives one,
- * else a plain Material track; indeterminate ones spin a Material arc (or a horizontal sweep) unless the app supplied a drawable.
+ * else a styled track; indeterminate ones draw a spinner (or a horizontal sweep) unless the app supplied a drawable.
  */
 public class ProgressBar extends View {
     private static final int MAX_LEVEL = 10000;
     int mMinWidth = 24, mMaxWidth = 48, mMinHeight = 24, mMaxHeight = 48;
     private int mProgress, mSecondaryProgress, mMax = 100, mMin;
     private boolean mIndeterminate, mOnlyIndeterminate, mHorizontal, mAppDrawable, mAppIndeterminate;
+    private boolean mAuroraPlatformProgress, mNativeCustomIndeterminate;
+    private final boolean mAuroraSubclassLinear;
     private Drawable mProgressDrawable, mIndeterminateDrawable, mCurrentDrawable;
     private ColorStateList mProgressTint, mProgressBgTint, mIndeterminateTint;
     private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static boolean sAuroraFallbackLogged;
+    private static boolean sAuroraPlatformLogged;
+    private static boolean sAuroraSubclassLogged;
+    private static boolean sAuroraBusyLogged, sAuroraIndeterminateLogged;
     private long mStart = android.os.SystemClock.uptimeMillis();
     private boolean mAnimating;
     private final Spinner mSpinner = new Spinner();
@@ -41,6 +47,8 @@ public class ProgressBar extends View {
     public ProgressBar(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
     public ProgressBar(Context c, AttributeSet attrs, int s, int r) {
         super(c, attrs, s, r);
+        mAuroraSubclassLinear = getClass() != ProgressBar.class && !(this instanceof AbsSeekBar)
+                && s == android.R.attr.progressBarStyleHorizontal;
         float d = c.getResources().getDisplayMetrics().density;
         mMinWidth = mMinHeight = (int) (24 * d); mMaxWidth = mMaxHeight = (int) (48 * d);
         mHorizontal = s == android.R.attr.progressBarStyleHorizontal;
@@ -49,8 +57,13 @@ public class ProgressBar extends View {
         Drawable pd = null;
         try { pd = a.getDrawable(megler.S.ProgressBar_progressDrawable); } catch (RuntimeException e) {}
         if (pd != null) { mHorizontal = true; setProgressDrawable(pd); }
+        mAuroraPlatformProgress = pd != null
+                && (s == android.R.attr.progressBarStyle || s == android.R.attr.progressBarStyleHorizontal
+                    || s == android.R.attr.seekBarStyle && getClass() == SeekBar.class)
+                && a.meglerIsPlatformDefault(megler.S.ProgressBar_progressDrawable);
         Drawable id = null;
         try { id = a.getDrawable(megler.S.ProgressBar_indeterminateDrawable); } catch (RuntimeException e) {}
+        mNativeCustomIndeterminate = id != null && !a.meglerIsPlatformDefault(megler.S.ProgressBar_indeterminateDrawable);
         // the platform's own indeterminate drawables are animated vectors Megler draws itself; take the app's
         if (id != null && !(id instanceof Animatable) || id instanceof AnimationDrawable) { mIndeterminateDrawable = id; mAppIndeterminate = true; id.setCallback(this); }
         else { mIndeterminateDrawable = mSpinner; mSpinner.setCallback(this); }
@@ -69,6 +82,17 @@ public class ProgressBar extends View {
         mProgressBgTint = a.getColorStateList(megler.S.ProgressBar_progressBackgroundTint);
         mIndeterminateTint = a.getColorStateList(megler.S.ProgressBar_indeterminateTint);
         a.recycle();
+        if (mAuroraPlatformProgress) {
+            TypedArray tints = c.obtainStyledAttributes(attrs, new int[] {
+                    android.R.attr.progressTint, android.R.attr.progressTintMode,
+                    android.R.attr.progressBackgroundTint, android.R.attr.progressBackgroundTintMode,
+                    android.R.attr.secondaryProgressTint, android.R.attr.secondaryProgressTintMode
+            }, s, r);
+            try {
+                for (int i = 0; i < tints.length(); i++)
+                    if (tints.hasValue(i)) { mAuroraPlatformProgress = false; break; }
+            } finally { tints.recycle(); }
+        }
         if (!mHorizontal) mIndeterminate = true;
         refreshProgress();
     }
@@ -92,13 +116,23 @@ public class ProgressBar extends View {
         }
         return o;
     }
-    public void setIndeterminateDrawable(Drawable d) { if (mIndeterminateDrawable != null) mIndeterminateDrawable.setCallback(null); mAppIndeterminate = d != null && d != mSpinner; mIndeterminateDrawable = d != null ? d : mSpinner; mIndeterminateDrawable.setCallback(this); requestLayout(); invalidate(); }
+    public void setIndeterminateDrawable(Drawable d) { if (mIndeterminateDrawable != null) mIndeterminateDrawable.setCallback(null); mAppIndeterminate = d != null && d != mSpinner; mNativeCustomIndeterminate = mAppIndeterminate; mIndeterminateDrawable = d != null ? d : mSpinner; mIndeterminateDrawable.setCallback(this); requestLayout(); invalidate(); }
     public void setIndeterminateDrawableTiled(Drawable d) { setIndeterminateDrawable(d); }
     public void setIndeterminateTintList(ColorStateList t) { mIndeterminateTint = t; invalidate(); }
     public ColorStateList getIndeterminateTintList() { return mIndeterminateTint; }
     public void setIndeterminateTintMode(PorterDuff.Mode m) {}
-    public Drawable getProgressDrawable() { return mProgressDrawable; }
+    private void stopAuroraPlatformProgress() {
+        if (mAuroraPlatformProgress) { mAuroraPlatformProgress = false; invalidate(); }
+    }
+    boolean meglerPlatformProgressUsable() {
+        return mAuroraPlatformProgress && mProgressDrawable != null
+                && mProgressTint == null && mProgressBgTint == null
+                && mProgressDrawable.getColorFilter() == null && mProgressDrawable.meglerTintList() == null
+                && mProgressDrawable.getAlpha() == 255;
+    }
+    public Drawable getProgressDrawable() { stopAuroraPlatformProgress(); return mProgressDrawable; }
     public void setProgressDrawable(Drawable d) {
+        stopAuroraPlatformProgress();
         if (mProgressDrawable == d) return;
         if (mProgressDrawable != null) mProgressDrawable.setCallback(null);
         mProgressDrawable = d; mAppDrawable = d != null;
@@ -107,15 +141,15 @@ public class ProgressBar extends View {
         refreshProgress();
     }
     public void setProgressDrawableTiled(Drawable d) { setProgressDrawable(d); }
-    public Drawable getCurrentDrawable() { return mIndeterminate ? mIndeterminateDrawable : mProgressDrawable; }
-    public void setProgressTintList(ColorStateList t) { mProgressTint = t; if (mProgressDrawable != null) { Drawable l = layer(android.R.id.progress); if (l != null) l.setTintList(t); } invalidate(); }
+    public Drawable getCurrentDrawable() { if (!mIndeterminate) stopAuroraPlatformProgress(); return mIndeterminate ? mIndeterminateDrawable : mProgressDrawable; }
+    public void setProgressTintList(ColorStateList t) { stopAuroraPlatformProgress(); mProgressTint = t; if (mProgressDrawable != null) { Drawable l = layer(android.R.id.progress); if (l != null) l.setTintList(t); } invalidate(); }
     public ColorStateList getProgressTintList() { return mProgressTint; }
-    public void setProgressTintMode(PorterDuff.Mode m) {}
-    public void setProgressBackgroundTintList(ColorStateList t) { mProgressBgTint = t; if (mProgressDrawable != null) { Drawable l = layer(android.R.id.background); if (l != null) l.setTintList(t); } invalidate(); }
+    public void setProgressTintMode(PorterDuff.Mode m) { stopAuroraPlatformProgress(); }
+    public void setProgressBackgroundTintList(ColorStateList t) { stopAuroraPlatformProgress(); mProgressBgTint = t; if (mProgressDrawable != null) { Drawable l = layer(android.R.id.background); if (l != null) l.setTintList(t); } invalidate(); }
     public ColorStateList getProgressBackgroundTintList() { return mProgressBgTint; }
-    public void setProgressBackgroundTintMode(PorterDuff.Mode m) {}
-    public void setSecondaryProgressTintList(ColorStateList t) {}
-    public void setSecondaryProgressTintMode(PorterDuff.Mode m) {}
+    public void setProgressBackgroundTintMode(PorterDuff.Mode m) { stopAuroraPlatformProgress(); }
+    public void setSecondaryProgressTintList(ColorStateList t) { stopAuroraPlatformProgress(); }
+    public void setSecondaryProgressTintMode(PorterDuff.Mode m) { stopAuroraPlatformProgress(); }
     public void setInterpolator(Context c, int r) {}
     public void setInterpolator(android.view.animation.Interpolator i) {}
     public android.view.animation.Interpolator getInterpolator() { return null; }
@@ -162,7 +196,7 @@ public class ProgressBar extends View {
     @Override protected void onVisibilityChanged(View v, int vis) { super.onVisibilityChanged(v, vis); if (mIndeterminate) { if (vis == VISIBLE && getVisibility() == VISIBLE) startAnimation(); else stopAnimation(); } }
     @Override protected boolean verifyDrawable(Drawable who) { return who == mProgressDrawable || who == mIndeterminateDrawable || super.verifyDrawable(who); }
     @Override public void invalidateDrawable(Drawable d) { if (verifyDrawable(d)) { Rect b = d.getBounds(); invalidate(b.left, b.top, b.right, b.bottom); } else super.invalidateDrawable(d); }
-    @Override protected void drawableStateChanged() { super.drawableStateChanged(); int[] s = getDrawableState(); if (mProgressDrawable != null && mProgressDrawable.isStateful()) mProgressDrawable.setState(s); if (mIndeterminateDrawable != null && mIndeterminateDrawable.isStateful()) mIndeterminateDrawable.setState(s); }
+    @Override protected void drawableStateChanged() { super.drawableStateChanged(); int[] s = getDrawableState(); if (mProgressDrawable != null && mProgressDrawable.isStateful()) mProgressDrawable.setState(s); if (mIndeterminateDrawable != null && mIndeterminateDrawable.isStateful()) mIndeterminateDrawable.setState(s); if (mAuroraSubclassLinear) invalidate(); }
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) { updateDrawableBounds(w, h); }
     private void updateDrawableBounds(int w, int h) {
         w -= getPaddingLeft() + getPaddingRight(); h -= getPaddingTop() + getPaddingBottom();
@@ -184,11 +218,44 @@ public class ProgressBar extends View {
         return 0xFF6750A4;
     }
     private int tint(ColorStateList t, int def) { return t != null ? t.getColorForState(getDrawableState(), def) : def; }
+    private boolean drawAuroraProgress(Canvas c, int w, int h, boolean nativeControl) {
+        TypedArray colors = getContext().obtainStyledAttributes(new int[] { android.R.attr.textColorPrimary });
+        int fallback = (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES ? 0xffffffff : 0xff000000;
+        int foreground;
+        try { foreground = colors.getColor(0, fallback); } finally { colors.recycle(); }
+        int range = mMax - mMin;
+        float secondary = range > 0 ? (mSecondaryProgress - mMin) / (float) range : 0;
+        return AuroraControlStyle.drawProgress(c, mPaint, w, h, getResources().getDisplayMetrics().density,
+                getScale(), secondary, isEnabled(), accent(), foreground, nativeControl);
+    }
     @Override protected synchronized void onDraw(Canvas c) {
         super.onDraw(c);
         int save = c.save();
         c.translate(getPaddingLeft(), getPaddingTop());
         int w = getWidth() - getPaddingLeft() - getPaddingRight(), h = getHeight() - getPaddingTop() - getPaddingBottom();
+        boolean eligible = getClass() == ProgressBar.class && w > 0 && h > 0 && (mHorizontal || mIndeterminate)
+                && getLayoutDirection() != View.LAYOUT_DIRECTION_RTL
+                && (mIndeterminate
+                    ? !mAppIndeterminate && !mNativeCustomIndeterminate && mIndeterminateTint == null && mSpinner.filter() == null
+                    : (mProgressDrawable == null || meglerPlatformProgressUsable())
+                        && mProgressTint == null && mProgressBgTint == null);
+        int kind = mHorizontal ? megler.Gfx.CONTROL_WIDGET_PROGRESS : megler.Gfx.CONTROL_WIDGET_BUSY;
+        int flags = (isEnabled() ? megler.Gfx.CONTROL_ENABLED : 0)
+                | (mIndeterminate ? megler.Gfx.CONTROL_ACTIVE : 0);
+        int range = mMax - mMin;
+        float secondary = range > 0 ? (mSecondaryProgress - mMin) / (float) range : 0;
+        float size = Math.min(w, h) / getResources().getDisplayMetrics().density;
+        boolean nativeFallback = eligible && c.beginAuroraNativeFallback(kind, 0, 0, w, h,
+                mHorizontal ? getScale() : size, mHorizontal ? secondary : 1, flags, 0);
+        try {
+            drawProgressContent(c, w, h, nativeFallback);
+        } finally {
+            if (nativeFallback) c.endAuroraNativeFallback();
+            c.restoreToCount(save);
+        }
+    }
+    private void drawProgressContent(Canvas c, int w, int h, boolean nativeFallback) {
         long t = android.os.SystemClock.uptimeMillis() - mStart;
         if (mIndeterminate) {
             if (mIndeterminateDrawable != null && mAppIndeterminate) {
@@ -197,8 +264,35 @@ public class ProgressBar extends View {
             } else drawSpinner(c, w, h, t);
             if (mAnimating) postInvalidateOnAnimation();
         } else if (mProgressDrawable != null) {
-            mProgressDrawable.draw(c);
+            boolean styled = (mAuroraSubclassLinear || getClass() == ProgressBar.class && mAuroraPlatformProgress
+                    && mProgressTint == null && mProgressBgTint == null
+                    && mProgressDrawable.getColorFilter() == null && mProgressDrawable.meglerTintList() == null
+                    && mProgressDrawable.getAlpha() == 255)
+                    && getLayoutDirection() != View.LAYOUT_DIRECTION_RTL
+                    && drawAuroraProgress(c, w, h, !nativeFallback);
+            if (styled) {
+                if (mAuroraSubclassLinear && !sAuroraSubclassLogged) {
+                    sAuroraSubclassLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: linear progress subclass override");
+                } else if (!mAuroraSubclassLinear && !sAuroraPlatformLogged) {
+                    sAuroraPlatformLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: progress platform drawn");
+                }
+            } else mProgressDrawable.draw(c);
         } else {
+            if ((mAuroraSubclassLinear && getLayoutDirection() != View.LAYOUT_DIRECTION_RTL)
+                    || (getClass() == ProgressBar.class && mProgressTint == null && mProgressBgTint == null)) {
+                if (drawAuroraProgress(c, w, h, !nativeFallback)) {
+                    if (mAuroraSubclassLinear && !sAuroraSubclassLogged) {
+                        sAuroraSubclassLogged = true;
+                        android.util.Log.i("AuroraStyle", "ACL aurora-style: linear progress subclass override");
+                    } else if (!mAuroraSubclassLinear && !sAuroraFallbackLogged) {
+                        sAuroraFallbackLogged = true;
+                        android.util.Log.i("AuroraStyle", "ACL aurora-style: progress fallback drawn");
+                    }
+                    return;
+                }
+            }
             int col = tint(mProgressTint, accent());
             int bg = tint(mProgressBgTint, (col & 0xFFFFFF) | 0x40000000);
             float th = Math.min(h, dp(4)), top = (h - th) / 2;
@@ -209,12 +303,27 @@ public class ProgressBar extends View {
             mPaint.setColor(col);
             c.drawRect(0, top, w * getScale(), top + th, mPaint);
         }
-        c.restoreToCount(save);
     }
-    /* The original's own spinner, w by h: a Material arc, or a sweep for a horizontal bar; in the colour filter or tint set on Spinner, if any. */
+    /* The fallback spinner, in the colour filter or tint set on Spinner, if any. */
     private void drawSpinner(Canvas c, int w, int h, long t) {
         int col = tint(mIndeterminateTint, accent());
         mPaint.setColorFilter(mSpinner.filter());
+        if (getClass() == ProgressBar.class) {
+            boolean drawn = mHorizontal
+                    ? AuroraControlStyle.drawIndeterminate(c, mPaint, w, h, getResources().getDisplayMetrics().density, t, isEnabled(), col)
+                    : AuroraControlStyle.drawBusy(c, mPaint, w, h, t, isEnabled(), col);
+            if (drawn) {
+                if (mHorizontal && !sAuroraIndeterminateLogged) {
+                    sAuroraIndeterminateLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: indeterminate fallback drawn");
+                } else if (!mHorizontal && !sAuroraBusyLogged) {
+                    sAuroraBusyLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: busy fallback drawn");
+                }
+                mPaint.setColorFilter(null);
+                return;
+            }
+        }
         if (mHorizontal) {
             mPaint.setStyle(Paint.Style.FILL);
             mPaint.setColor((col & 0xFFFFFF) | 0x40000000);
@@ -276,9 +385,9 @@ public class ProgressBar extends View {
     public void onInitializeAccessibilityNodeInfoInternal(android.view.accessibility.AccessibilityNodeInfo p0) {}
     public void onResolveDrawables(int p0) {}
     public void setIndeterminateTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "IndeterminateTintBlendMode", p0); }
-    public void setProgressBackgroundTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "ProgressBackgroundTintBlendMode", p0); }
-    public void setProgressTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "ProgressTintBlendMode", p0); }
-    public void setSecondaryProgressTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "SecondaryProgressTintBlendMode", p0); }
+    public void setProgressBackgroundTintBlendMode(android.graphics.BlendMode p0) { stopAuroraPlatformProgress(); meglerFill = megler.Fill.put(meglerFill, "ProgressBackgroundTintBlendMode", p0); }
+    public void setProgressTintBlendMode(android.graphics.BlendMode p0) { stopAuroraPlatformProgress(); meglerFill = megler.Fill.put(meglerFill, "ProgressTintBlendMode", p0); }
+    public void setSecondaryProgressTintBlendMode(android.graphics.BlendMode p0) { stopAuroraPlatformProgress(); meglerFill = megler.Fill.put(meglerFill, "SecondaryProgressTintBlendMode", p0); }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public static final class InspectionCompanion implements android.view.inspector.InspectionCompanion {

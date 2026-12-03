@@ -33,6 +33,12 @@ extern "C" char *megler_apk_report_splits(const char *path, const char *) {
 extern "C" bool megler_apk_icon(const char *, uint8_t **, size_t *) { return false; }
 extern "C" bool megler_apk_icon_splits(const char *, const char *, uint8_t **, size_t *) { return false; }
 extern "C" void megler_free(void *ptr) { std::free(ptr); }
+static int apkUsesWebView;
+static QByteArray webViewScanSplits;
+extern "C" int megler_apk_uses_webview(const char *, const char *splits) {
+    webViewScanSplits = splits ? QByteArray(splits) : QByteArray();
+    return apkUsesWebView;
+}
 
 static bool write(const QString &path, const QByteArray &bytes)
 {
@@ -70,6 +76,7 @@ int main(int argc, char **argv)
         !write(qml + QStringLiteral("/androidcompatibilitylayer_ru.qm"), "translation catalog content") ||
         !write(root.filePath(QStringLiteral("qml-source.qml")), "linked qml content") ||
         !write(root.filePath(QStringLiteral("binary-source")), "binary content") ||
+        !write(root.filePath(QStringLiteral("webview-binary")), "cef launcher content") ||
         !QFile::link(root.filePath(QStringLiteral("binary-source")), root.filePath(QStringLiteral("binary")))) return 1;
     if (!QDir().mkpath(runtime + QStringLiteral("/etc")) ||
         !write(root.filePath(QStringLiteral("font-source.xml")), "linked runtime font data") ||
@@ -100,12 +107,13 @@ int main(int argc, char **argv)
         requested.at(1).toMap().value(QStringLiteral("allowed")).toBool()) return 1;
     const QString out = root.filePath(QStringLiteral("out"));
     const QString binary = root.filePath(QStringLiteral("binary"));
+    const QString webViewBinary = root.filePath(QStringLiteral("webview-binary"));
     const QString runtimeLink = root.filePath(QStringLiteral("runtime-link"));
     const QString qmlLink = root.filePath(QStringLiteral("qml-link"));
     if (fingerprintOnly) {
         const auto fingerprint = [&]() {
             return RpmStandalone::cacheFingerprint(QStringLiteral("org.example.app"), QStringLiteral("Example"),
-                icon, store, runtimeLink, qmlLink, binary, false, QStringLiteral("1.2.3-1"));
+                icon, store, runtimeLink, qmlLink, binary, webViewBinary, false, QStringLiteral("1.2.3-1"));
         };
         const QByteArray local = fingerprint();
         settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("microg"));
@@ -113,17 +121,18 @@ int main(int argc, char **argv)
         const QByteArray shared = fingerprint();
         settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("none"));
         settings.sync();
-        return local.isEmpty() || shared.isEmpty() || local == shared || fingerprint() != local ? 1 : 0;
+        if (local.isEmpty() || shared.isEmpty() || local == shared || fingerprint() != local) return 1;
+        return write(root.filePath(QStringLiteral("fingerprint.txt")), local + '\n') ? 0 : 1;
     }
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) || output.isEmpty()) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || output.isEmpty()) return 1;
     const QString cacheDir = appDir + QStringLiteral("/standalone-rpm");
     if (!QDir().mkpath(cacheDir)) return 1;
     const QString cached = QDir(cacheDir).filePath(QFileInfo(output).fileName());
     if (!QFile::copy(output, cached) || !StandaloneAppMapping::save(cacheDir, cached)) return 1;
     const auto fingerprintForVersion = [&](const QString &version) {
         return RpmStandalone::cacheFingerprint(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-                                                store, runtimeLink, qmlLink, binary, false, version);
+                                                store, runtimeLink, qmlLink, binary, webViewBinary, false, version);
     };
     const auto fingerprint = [&]() { return fingerprintForVersion(QStringLiteral("1.2.3-1")); };
     const QByteArray original = fingerprint();
@@ -187,6 +196,10 @@ int main(int argc, char **argv)
         !write(root.filePath(QStringLiteral("binary-source")), "binary contenT") ||
         RpmStandalone::cachedRpm(cacheDir, fingerprint()) == cached ||
         !write(root.filePath(QStringLiteral("binary-source")), "binary content") ||
+        !write(webViewBinary, "cef launcher contenT") ||
+        RpmStandalone::cachedRpm(cacheDir, fingerprint()) == cached ||
+        !write(webViewBinary, "cef launcher content") ||
+        RpmStandalone::cachedRpm(cacheDir, fingerprint()) != cached ||
         !write(appDir + QStringLiteral("/splits/config.apk"), "split contenT") ||
         RpmStandalone::cachedRpm(cacheDir, fingerprint()) == cached ||
         !write(appDir + QStringLiteral("/splits/config.apk"), "split content") ||
@@ -208,22 +221,30 @@ int main(int argc, char **argv)
         !contents.contains("translation catalog content") ||
         !contents.contains("\"standaloneSnapshots\":true") ||
         !contents.contains("\"fileDiagnostics\":false") ||
-        !contents.contains("Intents=Start\n") ||
-        contents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;Documents\n") ||
+        !contents.contains("\"webView\":false") || !webViewScanSplits.endsWith("/splits") ||
+        !contents.contains("binary content") || contents.contains("cef launcher content") ||
+        contents.contains("ru.auroraos.webview") || contents.contains("DeviceInfo") ||
+        !contents.contains("[X-Aurora-Application]\nIconMode=Crop\n") ||
+        contents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;Documents\n") ||
         !contents.contains("OrganizationName=ru.androidcompatibilitylayer\nApplicationName=Android") ||
         !contents.contains("\"deniedPermissions\":[\"camera\",\"location\"]") ||
-        !contents.contains("Permissions=Internet;Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;Bluetooth\n")) return 1;
+        !contents.contains("Permissions=Internet;Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;Bluetooth\n")) return 1;
+    if (!contents.contains("[X-Task BackgroundDelivery]\nType=periodic\nExec=") ||
+        !contents.contains("[X-Task BackgroundAlarm]\nType=worker\nExec=") ||
+        !contents.contains("--standalone-background\nPermissions=org.freedesktop.Notifications@org.freedesktop.Notifications;Internet;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
     const QString first = output;
     apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":34,"permissions":["android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.RECORD_AUDIO","android.permission.BODY_SENSORS","android.permission.READ_MEDIA_IMAGES","android.permission.READ_MEDIA_AUDIO","android.permission.CALL_PHONE","android.permission.INTERNET"],"permissionMaxSdk":[0,0,0,0,0,0,0,28]})";
     if (!PermissionSettings::save(appDir, QStringList(), &error) ||
         !RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile selectedRpm(output);
-    if (!selectedRpm.open(QIODevice::ReadOnly) ||
-        !selectedRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;Camera;Location;Microphone;Call;Sensors;Pictures;Music\n")) return 1;
+    if (!selectedRpm.open(QIODevice::ReadOnly)) return 1;
+    const QByteArray selectedContents = selectedRpm.readAll();
+    if (!selectedContents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;Camera;Location;Microphone;Call;Sensors;Pictures;Music\n") ||
+        !selectedContents.contains("--standalone-background\nPermissions=org.freedesktop.Notifications@org.freedesktop.Notifications;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":34,"permissions":["android.permission.CAMERA"],"permissionMaxSdk":[0]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile cameraRpm(output);
     if (!cameraRpm.open(QIODevice::ReadOnly) ||
         !cameraRpm.readAll().contains(";Camera;Pictures\n")) return 1;
@@ -232,90 +253,102 @@ int main(int argc, char **argv)
     const int previousSplitReportCalls = splitReportCalls;
     if (!QDir().mkpath(singleApp) || !write(singleApp + QStringLiteral("/base.apk"), "single-camera-fixture") ||
         !RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            singleStore, runtimeLink, qmlLink, binary, out, &output, &error) ||
+            singleStore, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         splitReportCalls != previousSplitReportCalls) return 1;
     if (!PermissionSettings::save(appDir, QStringList() << QStringLiteral("camera"), &error) ||
         !RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile deniedCameraRpm(output);
     if (!deniedCameraRpm.open(QIODevice::ReadOnly) ||
         deniedCameraRpm.readAll().contains(";Pictures\n")) return 1;
     if (!PermissionSettings::save(appDir, QStringList(), &error)) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","permissions":["android.permission.CAMERA"],"permissionMaxSdk":[0]})";
     if (RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) || error.isEmpty()) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":34.5,"permissions":["android.permission.CAMERA"],"permissionMaxSdk":[0]})";
     if (RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) || error.isEmpty()) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":0,"minSdk":34,"permissions":["android.permission.CAMERA"],"permissionMaxSdk":[0]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile implicitTargetRpm(output);
     if (!implicitTargetRpm.open(QIODevice::ReadOnly) ||
         !implicitTargetRpm.readAll().contains(";Camera;Pictures\n")) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","permissions":[],"permissionMaxSdk":[]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile minimalRpm(output);
     if (!minimalRpm.open(QIODevice::ReadOnly) ||
-        !minimalRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager\n")) return 1;
+        !minimalRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
+    apkUsesWebView = 1;
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error, true)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error, true)) return 1;
     QFile diagnosticRpm(output);
     if (!diagnosticRpm.open(QIODevice::ReadOnly)) return 1;
     const QByteArray diagnosticContents = diagnosticRpm.readAll();
     if (!diagnosticContents.contains("\"fileDiagnostics\":true") ||
+        !diagnosticContents.contains("\"webView\":true") ||
+        !diagnosticContents.contains("cef launcher content") || diagnosticContents.contains("binary content") ||
+        !diagnosticContents.contains("ru.auroraos.webview") ||
+        !diagnosticContents.contains("ru.omp.am.Identify@ru.omp.am;DeviceInfo\n") ||
         !diagnosticContents.contains("\"standaloneSnapshots\":true") ||
         diagnosticContents.contains("Documents\n")) return 1;
+    if (RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, root.filePath(QStringLiteral("missing")), out, &output, &error) ||
+        error.isEmpty()) return 1;
+    apkUsesWebView = -1;
+    if (RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
+    apkUsesWebView = 0;
     apkReport = R"({"ok":true,"package":"org.example.app","permissions":["android.permission.NEARBY_WIFI_DEVICES","android.permission.UWB_RANGING"],"permissionMaxSdk":[0,0]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile nearbyRpm(output);
     if (!nearbyRpm.open(QIODevice::ReadOnly) ||
-        !nearbyRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager\n")) return 1;
+        !nearbyRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","permissions":["android.permission.READ_EXTERNAL_STORAGE","android.permission.READ_MEDIA_IMAGES","android.permission.READ_MEDIA_VIDEO","android.permission.READ_MEDIA_AUDIO"],"permissionMaxSdk":[0,0,0,0]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error)) return 1;
     QFile storageRpm(output);
     if (!storageRpm.open(QIODevice::ReadOnly)) return 1;
     const QByteArray storageContents = storageRpm.readAll();
     if (!storageContents.contains("\"standaloneSnapshots\":true") ||
-        !storageContents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;UserDirs\n")) return 1;
+        !storageContents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;UserDirs\n")) return 1;
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error, true)) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error, true)) return 1;
     QFile diagnosticStorageRpm(output);
     if (!diagnosticStorageRpm.open(QIODevice::ReadOnly) ||
-        !diagnosticStorageRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;UserDirs\n")) return 1;
+        !diagnosticStorageRpm.readAll().contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;UserDirs\n")) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app"})";
     if (RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) || error.isEmpty()) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","permissions":[],"permissionMaxSdk":[]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) || output == first) return 1;
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || output == first) return 1;
     const QString cycle = qml + QStringLiteral("/cycle");
     if (!QFile::link(qml, cycle) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) ||
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         !error.contains(QStringLiteral("cycle")) || !QFile::remove(cycle)) return 1;
     const QString dataLink = qml + QStringLiteral("/private");
     if (!QFile::link(appDir + QStringLiteral("/data"), dataLink) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) ||
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         !error.contains(QStringLiteral("private app data")) || !QFile::remove(dataLink)) return 1;
     if (!QFile::remove(runtime + QStringLiteral("/.standalone-abi")) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) ||
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         error.isEmpty()) return 1;
     if (!write(runtime + QStringLiteral("/.standalone-abi"),
                QByteArray(STANDALONE_RUNTIME_ABI) == "1" ? "2\n" : "1\n") ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) ||
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         !error.contains(QStringLiteral("incompatible"))) return 1;
 #ifdef Q_OS_UNIX
     const QString broken = qml + QStringLiteral("/broken");
     if (::symlink("missing-target", QFile::encodeName(broken).constData()) != 0 ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, out, &output, &error) ||
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         error.isEmpty() || !QFile::remove(broken)) return 1;
 #endif
     ApkStore appStore(store);
@@ -323,6 +356,6 @@ int main(int argc, char **argv)
     lock.setStaleLockTime(0);
     if (!lock.tryLock(0) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtime, qml, binary, out, &output, &error) || error.isEmpty()) return 1;
+            store, runtime, qml, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
     return 0;
 }

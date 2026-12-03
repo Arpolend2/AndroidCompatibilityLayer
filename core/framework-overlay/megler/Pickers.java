@@ -81,7 +81,7 @@ public final class Pickers {
 
     /* What an intent asks for: files (Windows' picker), a photo or a video (its camera), or the camera app itself. The first
        three are Native.pick's kinds. */
-    static final int NONE = -1, FILES = 0, PHOTO = 1, VIDEO = 2, CAMERA_APP = 3;
+    static final int NONE = -1, FILES = 0, PHOTO = 1, VIDEO = 2, CAMERA_APP = 3, IMAGE_VIEW = 4;
     /* The shell's answers (megler.h, MEGLER_PICK_*). */
     private static final int OK = 0, CANCELED = 1;
     static final String ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES",
@@ -123,7 +123,7 @@ public final class Pickers {
         case ACTION_STILL_IMAGE_CAMERA: case ACTION_STILL_IMAGE_CAMERA_SECURE: case ACTION_VIDEO_CAMERA:
             return CAMERA_APP;
         default:
-            return NONE;
+            return ImageViewer.mimeType(i) != null ? IMAGE_VIEW : NONE;
         }
     }
 
@@ -147,6 +147,8 @@ public final class Pickers {
         if (k == NONE) return NONE;
         String pkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
         if (pkg != null && !GooglePackages.GMS.equals(pkg) && (pkg.equals(Native.packageName()) || PhoneApps.find(pkg) != null)) return NONE;
+        if (k == IMAGE_VIEW && (!Native.imageViewerAvailable() ||
+                (pkg == null && Manifest.resolve(i) != null))) return NONE;
         return k;
     }
 
@@ -156,6 +158,11 @@ public final class Pickers {
         ArrayList<String> l = new ArrayList<>();
         if (kind == PHOTO) { l.add("image/jpeg"); return l; }
         if (kind == VIDEO) { l.add("video/mp4"); return l; }
+        if (kind == IMAGE_VIEW) {
+            String mime = ImageViewer.mimeType(i);
+            if (mime != null) l.add(mime);
+            return l;
+        }
         String[] extra = null;
         try { extra = i.getStringArrayExtra(Intent.EXTRA_MIME_TYPES); } catch (RuntimeException e) {}
         if (extra != null) for (String t : extra) addType(l, t);
@@ -217,11 +224,11 @@ public final class Pickers {
     public static ResolveInfo resolveInfo(Intent i) {
         int k = request(i);
         if (k == NONE) return null;
-        if (k != FILES && (CameraNative.features() & CameraNative.FEATURE_ANY) == 0) return null;
-        String pkg = k == FILES ? "com.android.documentsui" : "com.android.camera2";
-        String cls = k == FILES ? "com.android.documentsui.picker.PickActivity" : k == PHOTO ? "com.android.camera.CaptureActivity"
+        if (k != FILES && k != IMAGE_VIEW && (CameraNative.features() & CameraNative.FEATURE_ANY) == 0) return null;
+        String pkg = k == IMAGE_VIEW ? "com.android.gallery3d" : k == FILES ? "com.android.documentsui" : "com.android.camera2";
+        String cls = k == IMAGE_VIEW ? "com.android.gallery3d.app.GalleryActivity" : k == FILES ? "com.android.documentsui.picker.PickActivity" : k == PHOTO ? "com.android.camera.CaptureActivity"
             : k == VIDEO ? "com.android.camera.VideoCamera" : "com.android.camera.CameraActivity";
-        String label = k == FILES ? "Files" : "Camera";
+        String label = k == IMAGE_VIEW ? "Gallery" : k == FILES ? "Files" : "Camera";
         ApplicationInfo app = new ApplicationInfo();
         app.packageName = pkg;
         app.processName = pkg;
@@ -255,6 +262,7 @@ public final class Pickers {
         boolean multiple;
         int max, durationS, quality = -1;
         Uri output;
+        Uri image;
         ValueCallback<Uri[]> web;
         File folder;
         int status = -1;
@@ -295,7 +303,9 @@ public final class Pickers {
         p.caller = caller;
         p.request = request;
         p.types = types(i, kind);
-        if (kind == FILES) {
+        if (kind == IMAGE_VIEW) {
+            p.image = i.getData();
+        } else if (kind == FILES) {
             int max = 0;
             try { max = i.getIntExtra(EXTRA_PICK_IMAGES_MAX, 0); } catch (RuntimeException e) {}
             boolean multiple = false;
@@ -352,6 +362,33 @@ public final class Pickers {
         sweep(root);
         p.folder = new File(root, Integer.toString(p.id));
         boolean ok = p.folder.mkdirs() || p.folder.isDirectory();
+        if (p.kind == IMAGE_VIEW && p.types.isEmpty()) {
+            Log.w("MeglerGallery", "Gallery: image MIME type is no longer available");
+            ok = false;
+        }
+        if (ok && p.kind == IMAGE_VIEW) {
+            sAsked.put(p.id, p);
+            new Thread(() -> {
+                String extension = MediaFiles.extensionOf(p.types.get(0));
+                File image = new File(p.folder, "image." + (extension != null ? extension : "jpg"));
+                boolean accepted = false;
+                try {
+                    ImageViewer.copy(p.image, image);
+                    accepted = Native.openImage(p.id, image.getPath(), p.types.get(0));
+                } catch (java.io.IOException | SecurityException | IllegalArgumentException e) {
+                    Log.w("MeglerGallery", "Gallery: image could not be read", e);
+                }
+                final boolean launched = accepted;
+                handler().post(() -> {
+                    if (!launched && sAsked.remove(p.id) != null) {
+                        p.status = 2;
+                        sAnswered.add(p);
+                        deliverReady();
+                    }
+                });
+            }, "megler-gallery-copy").start();
+            return;
+        }
         StringBuilder types = new StringBuilder();
         for (String t : p.types) types.append(t).append('\n');
         if (ok) ok = Native.pick(p.id, p.kind, types.toString(), p.multiple, p.max, p.folder.getPath(), p.durationS, p.quality, startIn(p.types));
@@ -422,6 +459,18 @@ public final class Pickers {
 
     /* The answer made the app's: URIs, a photo where the app said or a thumbnail, RESULT_OK; or RESULT_CANCELED. */
     private static void finish(final Pending p) {
+        if (p.kind == IMAGE_VIEW) {
+            removeTree(p.folder);
+            if (p.status == OK) {
+                AppRunner.awaitWindowsPage(p.caller, p.request);
+            } else {
+                Log.w("MeglerGallery", "Gallery: open failed");
+                if (p.caller != null && !p.caller.isDestroyed())
+                    android.widget.Toast.makeText(p.caller, "Could not open the native gallery.", android.widget.Toast.LENGTH_LONG).show();
+                result(p, Activity.RESULT_CANCELED, null, "native image viewer did not open");
+            }
+            return;
+        }
         if (p.status != OK || p.names.length == 0) {
             removeTree(p.folder);
             if (p.web != null) { Log.i(TAG, p.what() + ": the page's file input hears none"); p.web.onReceiveValue(null); return; }

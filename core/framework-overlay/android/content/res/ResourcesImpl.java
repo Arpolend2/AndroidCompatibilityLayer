@@ -55,6 +55,8 @@ public class ResourcesImpl {
     final HashMap<Integer, Drawable.ConstantState> mDrawableCache = new HashMap<>();
     final HashMap<Integer, ColorStateList> mColorCache = new HashMap<>();
     final HashMap<Integer, Typeface> mFontCache = new HashMap<>();
+    volatile long mCacheGeneration;
+    private long mMaterialColorRevision;
     /** Styles' bags by id, made once (Resources.meglerBag). */
     HashMap<Integer, Resources.Bag> mBags;
     static final ResourcesLoader[] NO_LOADERS = new ResourcesLoader[0];
@@ -98,25 +100,46 @@ public class ResourcesImpl {
         if (config != null) mConfiguration.updateFrom(config);
         if (metrics != null) mMetrics.setTo(metrics);
         updateCfg();
-        mDrawableCache.clear();
-        mColorCache.clear();
+        synchronized (this) {
+            mCacheGeneration++;
+            mDrawableCache.clear();
+            mColorCache.clear();
+        }
     }
     private void updateCfg() {
         Configuration c = mConfiguration;
         String lang = c.locale != null ? c.locale.getLanguage() : "en", country = c.locale != null ? c.locale.getCountry() : "US";
-        mCfg = new ResTable.Config(lang, country, c.screenWidthDp, c.screenHeightDp, mMetrics.densityDpi,
+        ResTable.Config cfg = new ResTable.Config(lang, country, c.screenWidthDp, c.screenHeightDp, mMetrics.densityDpi,
                                    (c.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES, Resources.PLATFORM_RESOURCES_SDK);
+        // Megler: the same configuration again keeps its object, and with it the tables' choices made for it (ResTable.Type).
+        ResTable.Config old = mCfg;
+        mCfg = old != null && java.util.Arrays.equals(old.d, cfg.d) ? old : cfg;
     }
+    /** A selector inflated against a previous native palette must be inflated again after the palette changes. */
+    long meglerSyncMaterialColors() {
+        long revision = megler.MaterialYouColors.revision();
+        synchronized (this) {
+            if (mMaterialColorRevision != revision) {
+                mMaterialColorRevision = revision;
+                mCacheGeneration++;
+                mColorCache.clear();
+            }
+            return mCacheGeneration;
+        }
+    }
+
     /** What was made of these resources is let go (their loaders changed). */
     void meglerFlush() {
+        flushLayoutCache();
         synchronized (this) {
+            mCacheGeneration++;
             mDrawableCache.clear();
             mColorCache.clear();
             mFontCache.clear();
             mBags = null;
         }
     }
-    public void flushLayoutCache() {}
+    public void flushLayoutCache() { Resources.clearXmlBlocks(); }
     public void startPreloading() {}
     public void finishPreloading() {}
 

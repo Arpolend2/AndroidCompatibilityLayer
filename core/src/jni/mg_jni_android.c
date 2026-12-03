@@ -106,6 +106,19 @@ static void ret_false(mg_jcall *c) { c->ret.z = 0; }
 static void ret_void(mg_jcall *c) { (void)c; }
 static void ret_zero(mg_jcall *c) { c->ret.j = 0; }
 
+static bool load_app_library(const char *path)
+{
+    char why[700];
+    if (!mg_dvm_load_app_library(path, why, sizeof(why))) {
+        mg_jni_exception_clear();
+        mg_jni_throw("java/lang/UnsatisfiedLinkError", why[0] ? why : path);
+        mg_warn("unity: Java library load failed: %s", path);
+        return false;
+    }
+    mg_info("unity: Java library load completed: %s", path);
+    return true;
+}
+
 static void system_load(mg_jcall *c)
 {
     const char *path = mg_jni_string(c->args[0].l);
@@ -113,13 +126,43 @@ static void system_load(mg_jcall *c)
         mg_jni_throw("java/lang/NullPointerException", "System.load: null path");
     } else if (path[0] != '/') {
         mg_jni_throw("java/lang/UnsatisfiedLinkError", "System.load requires an absolute path");
-    } else if (!mg_dvm_load_library(path)) {
-        mg_jni_exception_clear();
-        mg_jni_throw("java/lang/UnsatisfiedLinkError", path);
     } else {
-        mg_info("jni: System.load(%s) completed", path);
+        load_app_library(path);
     }
 }
+
+bool mg_jni_android_load_library(const char *name)
+{
+    char *file, *path;
+    bool loaded;
+    if (!name) {
+        mg_jni_throw("java/lang/NullPointerException", "libname == null");
+        return false;
+    }
+    if (strchr(name, '/')) {
+        mg_jni_throw("java/lang/UnsatisfiedLinkError", "Directory separator in library name");
+        return false;
+    }
+    file = mg_sprintf("lib%s.so", name);
+    if (mg_ld_has_lib(file))
+        path = mg_sprintf("%s/%s", g_lib_dir, file);
+    else if (mg_bionic_is_system_lib(file))
+        path = mg_strdup(file);
+    else {
+        char *why = mg_sprintf("couldn't find \"%s\"", file);
+        mg_jni_throw("java/lang/UnsatisfiedLinkError", why);
+        mg_warn("unity: Java library load failed: %s", file);
+        free(why);
+        free(file);
+        return false;
+    }
+    loaded = load_app_library(path);
+    free(path);
+    free(file);
+    return loaded;
+}
+
+static void system_loadLibrary(mg_jcall *c) { mg_jni_android_load_library(mg_jni_string(c->args[0].l)); }
 
 /* ------------------------------------------------------------------ files */
 
@@ -493,7 +536,7 @@ static const mg_jhle g_android[] = {
     { "java/lang/System", "nanoTime", NULL, system_nanoTime },
     { "java/lang/System", "getProperty", NULL, system_getProperty },
     { "java/lang/System", "load", "(Ljava/lang/String;)V", system_load },
-    { "java/lang/System", "loadLibrary", NULL, ret_void },
+    { "java/lang/System", "loadLibrary", "(Ljava/lang/String;)V", system_loadLibrary },
     { "java/lang/String", "length", NULL, string_length },
     { "java/lang/String", "getBytes", NULL, string_getBytes },
     { "java/lang/String", "<init>", NULL, string_init },
@@ -715,7 +758,8 @@ mg_jobj *mg_jni_android_setup(const char *activity_class, const char *package, c
     mg_jni_init();
     mg_strlcpy(g_package, package, sizeof(g_package));
     snprintf(g_apk_guest, sizeof(g_apk_guest), "/data/app/%s-1/base.apk", package);
-    snprintf(g_lib_dir, sizeof(g_lib_dir), "/data/app/%s-1/lib/arm", package);
+    snprintf(g_lib_dir, sizeof(g_lib_dir), "/data/app/%s-1/lib/%s", package,
+             MG_ARCH_ARM32 ? "arm" : MG_ARCH_ARM64 ? "arm64" : MG_ARCH_X86_64 ? "x86_64" : "x86");
     g_width = width;
     g_height = height;
     g_density = density_dpi > 0 ? density_dpi : 320;

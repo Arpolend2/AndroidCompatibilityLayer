@@ -220,18 +220,26 @@ static bool instance_field(emitter *e, const mg_dvm_method *m, u32 pc, u32 op, u
     bool store = op >= 0x59;
     u32 off;
     if (!fld || (fld->flags & DVM_ACC_STATIC)) return false;
+    if (store && k_field_type[op - 0x59] == T_OBJECT) return false;
     off = (u32)MG_DVM_HEADER + fld->slot * (u32)sizeof(mg_jvalue);
     if (off + 4 >= 4096 || fld->slot > 0xFFFF) return false;
     emit_instance_field(e, pc, store, k_field_type[op - (store ? 0x59 : 0x52)], a4, b4, fld->slot, off);
     return true;
 }
 
-/* sget and sput of a field of a class initialised by now: its slot's address is the code's own constant. */
-static bool static_field(emitter *e, const mg_dvm_method *m, u32 op, u32 aa, u32 idx)
+/*
+ * sget and sput of a field of a class initialised by now: its slot's address is the code's own constant. sput-object is
+ * the runtime's (mg_dvm_jit_op), through the collector's barrier for statics.
+ */
+static bool static_field(emitter *e, const mg_dvm_method *m, u32 pc, u32 op, u32 aa, u32 idx)
 {
     mg_dvm_dex *d = m->cls->dex;
     mg_dvm_field *fld = idx < d->nfield ? d->fcache[idx] : NULL;
     bool store = op >= 0x67;
+    if (op == 0x69) {
+        emit_runtime(e, pc);
+        return true;
+    }
     if (!fld || !(fld->flags & DVM_ACC_STATIC) || fld->cls->state != DVM_CS_INITIALIZED || !fld->cls->statics) return false;
     emit_static_field(e, store, k_field_type[op - (store ? 0x67 : 0x60)], aa, &fld->cls->statics[fld->slot]);
     return true;
@@ -438,6 +446,7 @@ static bool inline_call(emitter *e, const mg_dvm_method *m, u32 pc)
         p.off = (u32)MG_DVM_HEADER + p.fld->slot * (u32)sizeof(mg_jvalue);
         if (p.off + 4 >= 4096) return false;
         p.type = k_field_type[sop - (SHAPE_OF(p.shape) == SHAPE_SETTER ? 0x59 : 0x52)];
+        if (SHAPE_OF(p.shape) == SHAPE_SETTER && p.type == T_OBJECT) return false;
         break;
     default: return false;
     }
@@ -560,7 +569,7 @@ static bool compile_insn(emitter *e, const mg_dvm_method *m, u32 pc)
         return instance_field(e, m, pc, op, a4, b4, F(1));
     case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66:     /* sget, and the same */
     case 0x67: case 0x68: case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d:     /* sput, and the same */
-        return static_field(e, m, op, aa, F(1));
+        return static_field(e, m, pc, op, aa, F(1));
     default:
         break;
     }

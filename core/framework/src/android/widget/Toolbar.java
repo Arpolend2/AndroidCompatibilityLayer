@@ -32,13 +32,30 @@ public class Toolbar extends ViewGroup {
     private TextView mTitleTextView, mSubtitleTextView;
     private CharSequence mTitleText, mSubtitleText;
     private int mTitleTextColor = 0, mSubtitleTextColor = 0, mTitleAppearance, mSubtitleAppearance, mContentInsetStart, mContentInsetEnd, mTitleMargin;
-    private boolean mTitleColorSet, mSubtitleColorSet;
+    private boolean mTitleColorSet, mSubtitleColorSet, mAuroraBarStyle;
     private final LinearLayout mMenuView;
     private ImageButton mOverflow;
     private megler.MenuImpl mMenu;
     private OnMenuItemClickListener mOnMenuItemClickListener;
     private Drawable mOverflowIcon;
     private int mPopupTheme;
+    private ListPopupWindow mOverflowPopup;
+    private megler.MenuImpl mOverflowMenu;
+    private final ArrayList<MenuItem> mOverflowItems = new ArrayList<>();
+    private java.util.function.BooleanSupplier mPrepareMenu;
+    private Runnable mMenuOpened, mMenuClosed;
+    private boolean mMenuUpdatePosted;
+    private View mGestureAction;
+    private int mNativeAppBarRequest, mNativeAppBarRevision;
+    private boolean mNativeAppBarReady, mNativeAppBarOwnerStopped;
+    private long mNativeAppBarRetryAt;
+    private String mNativeAppBarModel;
+    private final ArrayList<View> mNativeAppBarButtons = new ArrayList<>();
+    private final java.util.IdentityHashMap<View, megler.NativeUiIcon.Cache> mNativeAppBarIcons = new java.util.IdentityHashMap<>();
+    private final ViewTreeObserver.OnPreDrawListener mNativeAppBarPreDraw = () -> {
+        meglerSyncNativeAppBar();
+        return true;
+    };
     private final ArrayList<View> mTemp = new ArrayList<>();
     private final float mD;
     public Toolbar(Context c) { this(c, null); }
@@ -99,6 +116,7 @@ public class Toolbar extends ViewGroup {
     public Drawable getLogo() { return mLogoView != null ? mLogoView.getDrawable() : null; }
     public void setLogoDescription(int r) {} public void setLogoDescription(CharSequence d) {} public CharSequence getLogoDescription() { return null; }
     public CharSequence getTitle() { return mTitleText; }
+    public View meglerTitleView() { return mTitleTextView; }
     public void setTitle(int r) { setTitle(getContext().getText(r)); }
     public void setTitle(CharSequence t) {
         if (t != null && t.length() > 0) {
@@ -137,6 +155,10 @@ public class Toolbar extends ViewGroup {
     public void setTitleTextColor(int c) { mTitleTextColor = c; mTitleColorSet = true; if (mTitleTextView != null) mTitleTextView.setTextColor(c); }
     /** Megler: the title's color, for icons drawn to match it (the decor action bar's up arrow). */
     public int getTitleTextColorMegler() { return mTitleColorSet ? mTitleTextColor : foreground(); }
+    /** Mark the platform-owned action bar for native routing without overriding its app theme. */
+    public void meglerApplyAuroraActionBarStyle() {
+        mAuroraBarStyle = true;
+    }
     public void setTitleTextColor(ColorStateList c) { setTitleTextColor(c.getDefaultColor()); }
     public void setSubtitleTextColor(int c) { mSubtitleTextColor = c; mSubtitleColorSet = true; if (mSubtitleTextView != null) mSubtitleTextView.setTextColor(c); }
     public void setSubtitleTextColor(ColorStateList c) { setSubtitleTextColor(c.getDefaultColor()); }
@@ -163,14 +185,27 @@ public class Toolbar extends ViewGroup {
         return b;
     }
     private void ensureNavButton() { if (mNavButton == null) { mNavButton = iconButton(); mNavButton.clearColorFilter(); addSystemView(mNavButton); } }
-    public Menu getMenu() { if (mMenu == null) mMenu = new megler.MenuImpl(getContext()); return mMenu; }
+    public Menu getMenu() {
+        if (mMenu == null) {
+            mMenu = new megler.MenuImpl(getContext());
+            mMenu.meglerSetChangedListener(() -> {
+                if (mMenuUpdatePosted) return;
+                mMenuUpdatePosted = true;
+                post(() -> {
+                    mMenuUpdatePosted = false;
+                    meglerMenuChanged();
+                });
+            });
+        }
+        return mMenu;
+    }
     public void setOverflowIcon(Drawable d) { mOverflowIcon = d; if (mOverflow != null) mOverflow.setImageDrawable(d); }
     public Drawable getOverflowIcon() { return mOverflowIcon; }
     public void inflateMenu(int r) { new MenuInflater(getContext()).inflate(r, getMenu()); meglerMenuChanged(); }
     public void setOnMenuItemClickListener(OnMenuItemClickListener l) { mOnMenuItemClickListener = l; }
-    public boolean showOverflowMenu() { if (mMenu == null) return false; showOverflow(); return true; }
+    public boolean showOverflowMenu() { return showOverflow(); }
     public boolean isOverflowMenuShowing() { return mOverflowPopup != null && mOverflowPopup.isShowing(); }
-    public boolean hideOverflowMenu() { if (mOverflowPopup != null) mOverflowPopup.dismiss(); return true; }
+    public boolean hideOverflowMenu() { if (!isOverflowMenuShowing()) return false; mOverflowPopup.dismiss(); return true; }
     public void dismissPopupMenus() { hideOverflowMenu(); }
     public boolean hasExpandedActionView() { return false; }
     public void collapseActionView() {}
@@ -182,18 +217,25 @@ public class Toolbar extends ViewGroup {
     public int getContentInsetEndWithActions() { return mContentInsetEnd; } public void setContentInsetEndWithActions(int i) {}
     public int getCurrentContentInsetStart() { return mContentInsetStart; } public int getCurrentContentInsetEnd() { return mContentInsetEnd; }
     public int getCurrentContentInsetLeft() { return mContentInsetStart; } public int getCurrentContentInsetRight() { return mContentInsetEnd; }
-    private ListPopupWindow mOverflowPopup;
+    public void meglerSetMenuLifecycle(java.util.function.BooleanSupplier prepare, Runnable opened, Runnable closed) {
+        mPrepareMenu = prepare;
+        mMenuOpened = opened;
+        mMenuClosed = closed;
+    }
     private boolean onItem(MenuItem it) {
         if (mOnMenuItemClickListener != null && mOnMenuItemClickListener.onMenuItemClick(it)) return true;
         return false;
     }
     /** Megler: the menu's items changed; rebuild the action buttons and the overflow. */
     public void meglerMenuChanged() {
+        meglerClearGestureAction();
+        ImageButton overflow = mOverflow;
         mMenuView.removeAllViews();
         mOverflow = null;
         if (mMenu == null) return;
-        boolean overflow = false;
-        int actions = 0, maxActions = Math.max(2, (int) (megler.Native.screenWidth() / mD / 120));
+        mOverflowItems.clear();
+        int width = getWidth() > 0 ? getWidth() : megler.Native.screenWidth();
+        int actions = 0, maxActions = Math.max(0, (int) ((width / mD - 160) / 96));
         for (int i = 0; i < mMenu.size(); i++) {
             final MenuItem it = mMenu.getItem(i);
             if (!it.isVisible()) continue;
@@ -203,38 +245,360 @@ public class Toolbar extends ViewGroup {
                 actions++;
                 View v;
                 if (it.getActionView() != null) { v = it.getActionView(); if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v); }
-                else if (it.getIcon() != null && (show & MenuItem.SHOW_AS_ACTION_WITH_TEXT) == 0) { ImageButton b = iconButton(); b.setImageDrawable(it.getIcon()); if (it.getIconTintList() != null) b.setImageTintList(it.getIconTintList()); else b.clearColorFilter(); b.setContentDescription(it.getTitle()); v = b; }
+                else if (it.getIcon() != null && (show & MenuItem.SHOW_AS_ACTION_WITH_TEXT) == 0) {
+                    ImageButton b = iconButton();
+                    Drawable icon = it.getIcon();
+                    if (icon.getConstantState() != null) icon = icon.getConstantState().newDrawable();
+                    b.setImageDrawable(icon);
+                    b.clearColorFilter();
+                    if (it.getIconTintList() != null) b.setImageTintList(it.getIconTintList());
+                    if (it.getIconTintMode() != null) b.setImageTintMode(it.getIconTintMode());
+                    b.setContentDescription(it.getTitle());
+                    v = b;
+                }
                 else { Button b = new Button(getContext(), null, 0); b.setText(it.getTitle()); b.setBackground(null); b.setTextColor(foreground()); b.setAllCaps(true); b.setPadding((int) (12 * mD), 0, (int) (12 * mD), 0); b.setMinHeight((int) (48 * mD)); b.setMinimumHeight((int) (48 * mD)); b.setGravity(Gravity.CENTER); v = b; }
                 v.setEnabled(it.isEnabled());
-                if (it.getActionView() == null) v.setOnClickListener(x -> { if (!onItem(it)) ((megler.MenuImpl.Item) it).meglerInvoke(); });
+                if (it.getActionView() == null) v.setOnClickListener(x -> {
+                    if (it.hasSubMenu()) PopupMenu.showMenu(getContext(), v, (megler.MenuImpl) it.getSubMenu(), Gravity.END, this::onItem, null);
+                    else if (!onItem(it)) ((megler.MenuImpl.Item) it).meglerInvoke();
+                });
                 mMenuView.addView(v, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            } else overflow = true;
+            } else mOverflowItems.add(it);
         }
-        if (overflow) {
-            mOverflow = iconButton();
+        if (mOverflowMenu != null) {
+            mOverflowMenu.meglerReplaceViewItems(mOverflowItems);
+        }
+        if (!mOverflowItems.isEmpty()) {
+            mOverflow = overflow != null ? overflow : iconButton();
             mOverflow.setImageDrawable(mOverflowIcon != null ? mOverflowIcon : new OverflowDrawable(foreground(), mD));
             mOverflow.clearColorFilter();
-            mOverflow.setContentDescription("More options");
+            mOverflow.setContentDescription(getResources().getText(megler.IR.string.action_menu_overflow_description, "More options"));
             mOverflow.setOnClickListener(v -> showOverflow());
             mMenuView.addView(mOverflow);
         }
+        if (isOverflowMenuShowing()) {
+            if (mOverflowItems.isEmpty()) hideOverflowMenu();
+            else if (mOverflowPopup.getListView() != null && mOverflowPopup.getListView().getAdapter() instanceof BaseAdapter)
+                ((BaseAdapter) mOverflowPopup.getListView().getAdapter()).notifyDataSetChanged();
+        }
         requestLayout();
     }
-    private void showOverflow() {
-        megler.MenuImpl rest = new megler.MenuImpl(getContext());
-        final ArrayList<MenuItem> hidden = new ArrayList<>();
-        int actions = 0, maxActions = Math.max(2, (int) (megler.Native.screenWidth() / mD / 120));
-        for (int i = 0; i < mMenu.size(); i++) {
-            MenuItem it = mMenu.getItem(i);
-            if (!it.isVisible()) continue;
-            int show = ((megler.MenuImpl.Item) it).meglerShowAs();
-            boolean always = (show & MenuItem.SHOW_AS_ACTION_ALWAYS) != 0, ifRoom = (show & MenuItem.SHOW_AS_ACTION_IF_ROOM) != 0;
-            if (always || (ifRoom && actions < maxActions)) { actions++; continue; }
-            hidden.add(it);
+    private boolean showOverflow() { return showOverflow(null); }
+    private boolean showOverflow(android.graphics.Point gesturePosition) {
+        if (mMenu == null || isOverflowMenuShowing()) return false;
+        if (mPrepareMenu != null && !mPrepareMenu.getAsBoolean()) return false;
+        meglerMenuChanged();
+        if (mOverflowItems.isEmpty()) return false;
+        mOverflowMenu = megler.MenuImpl.viewOf(getContext(), mOverflowItems);
+        Context popupContext = mPopupTheme != 0 ? new ContextThemeWrapper(getContext(), mPopupTheme) : getContext();
+        mOverflowPopup = PopupMenu.showMenu(popupContext, mOverflow != null ? mOverflow : this,
+                mOverflowMenu, Gravity.END, this::onItem, mMenuClosed, gesturePosition);
+        boolean shown = isOverflowMenuShowing();
+        if (shown && mMenuOpened != null) mMenuOpened.run();
+        return shown;
+    }
+    private boolean gestureActionEligible(View v) {
+        return v != null && v.getVisibility() == VISIBLE && v.isEnabled() && v.isClickable()
+                && v.getWidth() > 0 && v.getHeight() > 0;
+    }
+    public boolean meglerNativeAppBarReady() { return mNativeAppBarReady; }
+
+    private boolean meglerSupportedCustomAction(View view) {
+        String name = view.getClass().getName();
+        return ("android.widget.Button".equals(name) || "android.widget.ImageButton".equals(name)
+                || "androidx.appcompat.widget.AppCompatButton".equals(name)
+                || "androidx.appcompat.widget.AppCompatImageButton".equals(name)
+                || "android.support.v7.widget.AppCompatButton".equals(name)
+                || "android.support.v7.widget.AppCompatImageButton".equals(name))
+                && view.isClickable();
+    }
+
+    private boolean meglerCanUseNativeAppBar() {
+        if (mNativeAppBarOwnerStopped || !isAttachedToWindow() || !isShown() || !hasWindowFocus()
+                || getWidth() <= 0 || getHeight() <= 0
+                || (isOverflowMenuShowing() && !PopupMenu.meglerIsNativeMenu(mOverflowPopup))) return false;
+        for (View current = this; current != null;) {
+            if (current.getAlpha() != 1f || !current.hasIdentityMatrix()
+                    || current.getAnimation() != null) return false;
+            android.view.ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
         }
-        megler.MenuImpl view = megler.MenuImpl.viewOf(getContext(), hidden);
-        Context pc = mPopupTheme != 0 ? new ContextThemeWrapper(getContext(), mPopupTheme) : getContext();
-        mOverflowPopup = PopupMenu.showMenu(pc, mOverflow != null ? mOverflow : this, view, Gravity.END, this::onItem, null);
+        android.graphics.Rect visible = new android.graphics.Rect();
+        if (!getGlobalVisibleRect(visible) || visible.width() != getWidth() || visible.height() != getHeight()
+                || megler.Native.screenWidth() <= 0 || megler.Native.screenHeight() <= 0) return false;
+        if (!mAuroraBarStyle) {
+            View root = getRootView();
+            if (!(root instanceof megler.DecorView)) return false;
+            Window window = ((megler.DecorView) root).getWindowMegler();
+            int[] location = new int[2];
+            getLocationInWindow(location);
+            if (!window.meglerIsActivityWindow() || window.isFloating() || window.isDestroyed()
+                    || location[1] < 0 || location[1] > 150 * mD
+                    || getHeight() > 150 * mD || getWidth() < root.getWidth() / 2) return false;
+        }
+        for (int i = 0; i < getChildCount(); i++)
+            if (!isSystem(getChildAt(i)) && getChildAt(i).getVisibility() == VISIBLE
+                    && !meglerSupportedCustomAction(getChildAt(i))) return false;
+        if (mMenu != null) {
+            for (int i = 0; i < mMenu.size(); i++) {
+                View custom = mMenu.getItem(i).getActionView();
+                if (custom != null && custom.getParent() == mMenuView && custom.getVisibility() == VISIBLE
+                        && !meglerSupportedCustomAction(custom))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private void meglerCloseNativeAppBar() {
+        int request = mNativeAppBarRequest;
+        mNativeAppBarRequest = 0;
+        mNativeAppBarReady = false;
+        mNativeAppBarModel = null;
+        mNativeAppBarButtons.clear();
+        for (megler.NativeUiIcon.Cache cache : mNativeAppBarIcons.values()) cache.clear();
+        mNativeAppBarIcons.clear();
+        if (request != 0) {
+            megler.UiActions.close(request);
+            android.util.Log.i("AuroraStyle", "ACL aurora-appbar: native closed");
+            megler.NativeCompatAppBar.invalidateDrawing(this);
+        }
+    }
+
+    private void meglerRetryNativeAppBar(long delay) {
+        mNativeAppBarRetryAt = android.os.SystemClock.uptimeMillis() + delay;
+        postDelayed(this::meglerSyncNativeAppBar, delay);
+    }
+
+    private void meglerNativeAppBarOwnerStopped() {
+        mNativeAppBarOwnerStopped = true;
+        meglerCloseNativeAppBar();
+    }
+
+    private void meglerNativeAppBarAction(int action, int value) {
+        if (mNativeAppBarRequest == 0) return;
+        if (action == megler.UiActions.SELECT && value == -1) {
+            if (!meglerCanUseNativeAppBar()) { meglerCloseNativeAppBar(); return; }
+            mNativeAppBarReady = true;
+            meglerClearGestureAction();
+            android.util.Log.i("AuroraStyle", "ACL aurora-appbar: native ready, Android drawing suppressed");
+            megler.NativeCompatAppBar.invalidateDrawing(this);
+            return;
+        }
+        if (action != megler.UiActions.SELECT) {
+            android.util.Log.w("AuroraStyle", "ACL aurora-appbar: native failed, Android fallback");
+            meglerCloseNativeAppBar();
+            meglerRetryNativeAppBar(5000);
+            return;
+        }
+        int revision = value >>> 16, index = value & 0xffff;
+        if (!mNativeAppBarReady || revision != mNativeAppBarRevision
+                || index >= mNativeAppBarButtons.size() || !meglerCanUseNativeAppBar()) return;
+        View target = mNativeAppBarButtons.get(index);
+        if ((target == mNavButton || target.getParent() == mMenuView
+                || (target.getParent() == this && !isSystem(target) && meglerSupportedCustomAction(target)))
+                && target.getVisibility() == VISIBLE
+                && target.isEnabled() && target.isClickable()) {
+            android.util.Log.i("AuroraStyle", "ACL aurora-appbar: native action");
+            megler.UiActions.noteAppBarTouch();
+            target.performClick();
+        }
+    }
+
+    private void meglerSyncNativeAppBar() {
+        if (!meglerCanUseNativeAppBar()) {
+            if (mNativeAppBarRequest != 0 || !mNativeAppBarIcons.isEmpty()) meglerCloseNativeAppBar();
+            return;
+        }
+        if (mNativeAppBarRequest == 0 && android.os.SystemClock.uptimeMillis() < mNativeAppBarRetryAt) return;
+        ArrayList<View> buttons = new ArrayList<>();
+        if (mNavButton != null && mNavButton.getVisibility() == VISIBLE) buttons.add(mNavButton);
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (!isSystem(child) && child.getVisibility() == VISIBLE) buttons.add(child);
+        }
+        for (int i = 0; i < mMenuView.getChildCount(); i++) {
+            View child = mMenuView.getChildAt(i);
+            if (child.getVisibility() == VISIBLE) buttons.add(child);
+        }
+        if (buttons.isEmpty() || buttons.size() > 64) {
+            if (mNativeAppBarRequest != 0 || !mNativeAppBarIcons.isEmpty()) meglerCloseNativeAppBar();
+            return;
+        }
+        try {
+            org.json.JSONArray items = new org.json.JSONArray();
+            boolean mappedIcon = false;
+            for (View button : buttons) {
+                String icon = "";
+                CharSequence label = button instanceof TextView ? ((TextView) button).getText() : null;
+                String text = label == null ? "" : label.toString();
+                boolean mirrored = false;
+                int alpha = 255;
+                if (button instanceof ImageView) {
+                    Drawable drawable = ((ImageView) button).getDrawable();
+                    if (drawable != null) {
+                        icon = megler.NativeUiIcon.appBarThemeSource(drawable);
+                        if (icon != null) {
+                            mappedIcon = true;
+                            mirrored = drawable.isAutoMirrored() && drawable.getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+                            alpha = drawable.getAlpha();
+                        } else {
+                            megler.NativeUiIcon.Cache cache = mNativeAppBarIcons.get(button);
+                            if (cache == null) {
+                                cache = new megler.NativeUiIcon.Cache();
+                                mNativeAppBarIcons.put(button, cache);
+                            }
+                            icon = cache.encode(drawable, Math.min(128, Math.max(1, (int) (48 * mD))));
+                        }
+                        if (icon == null) {
+                            android.util.Log.w("AuroraStyle", "ACL aurora-appbar: icon unavailable, Android fallback");
+                            meglerCloseNativeAppBar();
+                            meglerRetryNativeAppBar(5000);
+                            return;
+                        }
+                    }
+                } else if (!(button instanceof TextView)) {
+                    meglerCloseNativeAppBar();
+                    return;
+                }
+                CharSequence description = button.getContentDescription();
+                items.put(new org.json.JSONObject().put("text", text).put("icon", icon)
+                        .put("iconMirrored", mirrored).put("iconAlpha", alpha)
+                        .put("description", description == null ? "" : description.toString())
+                        .put("enabled", button.isEnabled() && button.isClickable()));
+            }
+            String logo = "";
+            if (mLogoView != null && mLogoView.getVisibility() == VISIBLE && mLogoView.getDrawable() != null) {
+                megler.NativeUiIcon.Cache cache = mNativeAppBarIcons.get(mLogoView);
+                if (cache == null) {
+                    cache = new megler.NativeUiIcon.Cache();
+                    mNativeAppBarIcons.put(mLogoView, cache);
+                }
+                logo = cache.encode(mLogoView.getDrawable(), Math.min(128, Math.max(1, (int) (48 * mD))));
+                if (logo == null) {
+                    android.util.Log.w("AuroraStyle", "ACL aurora-appbar: icon unavailable, Android fallback");
+                    meglerCloseNativeAppBar();
+                    meglerRetryNativeAppBar(5000);
+                    return;
+                }
+            }
+            for (View old : new ArrayList<>(mNativeAppBarIcons.keySet())) {
+                if (!buttons.contains(old) && (old != mLogoView || logo.isEmpty())) mNativeAppBarIcons.remove(old).clear();
+            }
+            int[] location = new int[2];
+            getLocationOnScreen(location);
+            org.json.JSONObject anchor = new org.json.JSONObject()
+                    .put("x", location[0]).put("y", location[1])
+                    .put("width", getWidth()).put("height", getHeight())
+                    .put("screenWidth", megler.Native.screenWidth()).put("screenHeight", megler.Native.screenHeight());
+            org.json.JSONObject data = new org.json.JSONObject().put("anchor", anchor)
+                    .put("title", mTitleText == null ? "" : mTitleText.toString())
+                    .put("subtitle", mSubtitleText == null ? "" : mSubtitleText.toString())
+                    .put("logo", logo).put("items", items);
+            String model = data.toString();
+            if (model.length() > 262144) {
+                android.util.Log.w("AuroraStyle", "ACL aurora-appbar: native model too large, Android fallback");
+                meglerCloseNativeAppBar();
+                meglerRetryNativeAppBar(5000);
+                return;
+            }
+            if (model.equals(mNativeAppBarModel) && buttons.equals(mNativeAppBarButtons)) return;
+            int revision = mNativeAppBarRevision == 32767 ? 1 : mNativeAppBarRevision + 1;
+            data.put("revision", revision);
+            if (mNativeAppBarRequest == 0) {
+                int request = megler.UiActions.openAppBar(data.toString(), this::meglerNativeAppBarAction,
+                        megler.UiActions.ownerOf(getContext()), this::meglerNativeAppBarOwnerStopped);
+                if (request == 0) {
+                    meglerCloseNativeAppBar();
+                    meglerRetryNativeAppBar(2000);
+                    return;
+                }
+                mNativeAppBarRequest = request;
+                postDelayed(() -> {
+                    if (mNativeAppBarRequest == request && !mNativeAppBarReady) {
+                        android.util.Log.w("AuroraStyle", "ACL aurora-appbar: native timed out, Android fallback");
+                        meglerCloseNativeAppBar();
+                        meglerRetryNativeAppBar(5000);
+                    }
+                }, 2000);
+            } else if (!megler.UiActions.updateAppBar(mNativeAppBarRequest, data.toString())) {
+                android.util.Log.w("AuroraStyle", "ACL aurora-appbar: native update failed, Android fallback");
+                meglerCloseNativeAppBar();
+                meglerRetryNativeAppBar(5000);
+                return;
+            }
+            mNativeAppBarRevision = revision;
+            mNativeAppBarModel = model;
+            mNativeAppBarButtons.clear();
+            mNativeAppBarButtons.addAll(buttons);
+            if (mappedIcon) android.util.Log.i("AuroraStyle", "ACL aurora-appbar: mapped theme icon");
+        } catch (org.json.JSONException failure) {
+            android.util.Log.w("AuroraStyle", "ACL aurora-appbar: invalid native model, Android fallback", failure);
+            meglerCloseNativeAppBar();
+        }
+    }
+    public boolean meglerHasGestureActions() {
+        if (isOverflowMenuShowing()) return false;
+        if (gestureActionEligible(mNavButton)) return true;
+        for (int i = 0; i < mMenuView.getChildCount(); i++)
+            if (gestureActionEligible(mMenuView.getChildAt(i))) return true;
+        return false;
+    }
+    public void meglerSelectGestureAction(float windowX) {
+        View closest = null;
+        float distance = Float.MAX_VALUE;
+        if (!Float.isNaN(windowX)) {
+            int[] location = new int[2];
+            if (gestureActionEligible(mNavButton)) {
+                mNavButton.getLocationInWindow(location);
+                distance = Math.abs(windowX - (location[0] + mNavButton.getWidth() / 2f));
+                closest = mNavButton;
+            }
+            for (int i = 0; i < mMenuView.getChildCount(); i++) {
+                View child = mMenuView.getChildAt(i);
+                if (!gestureActionEligible(child)) continue;
+                child.getLocationInWindow(location);
+                float d = Math.abs(windowX - (location[0] + child.getWidth() / 2f));
+                if (d < distance) { distance = d; closest = child; }
+            }
+        }
+        if (mGestureAction == closest) return;
+        meglerClearGestureAction();
+        mGestureAction = closest;
+        if (closest != null) closest.setPressed(true);
+        invalidate();
+    }
+    public void meglerClearGestureAction() {
+        if (mGestureAction != null) {
+            mGestureAction.setPressed(false);
+            mGestureAction = null;
+            invalidate();
+        }
+    }
+    public boolean meglerActivateGestureAction(float x, float y) {
+        View selected = mGestureAction;
+        boolean eligible = gestureActionEligible(selected)
+                && (selected == mNavButton || selected.getParent() == mMenuView);
+        meglerClearGestureAction();
+        if (!eligible) return false;
+        if (selected == mOverflow) return showOverflow(new android.graphics.Point(Math.round(x), Math.round(y)));
+        return selected.performClick();
+    }
+    @Override public void draw(Canvas canvas) {
+        if (!mNativeAppBarReady) super.draw(canvas);
+    }
+
+    @Override protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        View selected = mGestureAction;
+        if (!gestureActionEligible(selected)) return;
+        int[] pos = new int[2], bar = new int[2];
+        selected.getLocationInWindow(pos);
+        getLocationInWindow(bar);
+        Paint highlight = new Paint(Paint.ANTI_ALIAS_FLAG);
+        highlight.setColor(0x440063b1);
+        canvas.drawRect(pos[0] - bar[0], pos[1] - bar[1],
+                pos[0] - bar[0] + selected.getWidth(), pos[1] - bar[1] + selected.getHeight(), highlight);
     }
     /** Three dots. */
     static final class OverflowDrawable extends Drawable {
@@ -288,7 +652,11 @@ public class Toolbar extends ViewGroup {
             LayoutParams lp = c.getLayoutParams() instanceof LayoutParams ? (LayoutParams) c.getLayoutParams() : null;
             int cw = c.getMeasuredWidth(), ch = c.getMeasuredHeight();
             int g = lp != null ? lp.gravity : Gravity.NO_GRAVITY;
-            int hg = Gravity.getAbsoluteGravity(g, getLayoutDirection()) & Gravity.HORIZONTAL_GRAVITY_MASK, vg = g & Gravity.VERTICAL_GRAVITY_MASK;
+            int hg = Gravity.getAbsoluteGravity(g, LAYOUT_DIRECTION_LTR) & Gravity.HORIZONTAL_GRAVITY_MASK, vg = g & Gravity.VERTICAL_GRAVITY_MASK;
+            if (getLayoutDirection() == LAYOUT_DIRECTION_RTL && (g & Gravity.RELATIVE_LAYOUT_DIRECTION) == 0) {
+                if (hg == Gravity.LEFT) hg = Gravity.RIGHT;
+                else if (hg == Gravity.RIGHT) hg = Gravity.LEFT;
+            }
             int ml = lp != null ? lp.leftMargin : 0, mr = lp != null ? lp.rightMargin : 0, mt = lp != null ? lp.topMargin : 0, mb = lp != null ? lp.bottomMargin : 0;
             int x;
             if (hg == Gravity.CENTER_HORIZONTAL) x = Math.max(left, (w - cw) / 2);
@@ -297,14 +665,48 @@ public class Toolbar extends ViewGroup {
             int y = vg == Gravity.TOP ? pt + mt : vg == Gravity.BOTTOM ? h - pb - mb - ch : pt + (h - pt - pb - ch) / 2;
             c.layout(x, y, x + Math.min(cw, Math.max(0, w - x)), y + ch);
         }
+        if (getLayoutDirection() == LAYOUT_DIRECTION_RTL) {
+            for (int i = 0; i < getChildCount(); i++) {
+                View c = getChildAt(i);
+                if (c.getVisibility() == GONE) continue;
+                int oldLeft = c.getLeft(), oldRight = c.getRight();
+                c.layout(w - oldRight, c.getTop(), w - oldLeft, c.getBottom());
+            }
+        }
     }
     private int placeV(View v, int x, int h, int pt, int pb) { int cw = v.getMeasuredWidth(), ch = v.getMeasuredHeight(), y = pt + (h - pt - pb - ch) / 2; v.layout(x, y, x + cw, y + ch); return x + cw; }
     private void placeAt(View v, int x, int h, int pt, int pb) { placeV(v, x, h, pt, pb); }
     @Override protected boolean checkLayoutParams(ViewGroup.LayoutParams p) { return p instanceof LayoutParams; }
+    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w != oldw && mMenu != null) post(this::meglerMenuChanged);
+    }
     @Override public LayoutParams generateLayoutParams(AttributeSet a) { return new LayoutParams(getContext(), a); }
     @Override protected LayoutParams generateLayoutParams(ViewGroup.LayoutParams p) { if (p instanceof LayoutParams) return new LayoutParams((LayoutParams) p); if (p instanceof MarginLayoutParams) return new LayoutParams((MarginLayoutParams) p); return new LayoutParams(p); }
     @Override protected LayoutParams generateDefaultLayoutParams() { return new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); }
     @Override public boolean onTouchEvent(MotionEvent e) { return true; }
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        getViewTreeObserver().addOnPreDrawListener(mNativeAppBarPreDraw);
+    }
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) {
+            mNativeAppBarOwnerStopped = false;
+            post(this::meglerSyncNativeAppBar);
+        } else meglerCloseNativeAppBar();
+    }
+    @Override protected void onVisibilityChanged(View changed, int visibility) {
+        super.onVisibilityChanged(changed, visibility);
+        if (visibility != VISIBLE) meglerCloseNativeAppBar();
+        else if (isAttachedToWindow()) post(this::meglerSyncNativeAppBar);
+    }
+    @Override protected void onDetachedFromWindow() {
+        getViewTreeObserver().removeOnPreDrawListener(mNativeAppBarPreDraw);
+        meglerCloseNativeAppBar();
+        hideOverflowMenu();
+        super.onDetachedFromWindow();
+    }
     @Override public CharSequence getAccessibilityClassName() { return Toolbar.class.getName(); }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     private java.util.HashMap<String, Object> meglerFill; /* made at the first set (megler.Fill) */

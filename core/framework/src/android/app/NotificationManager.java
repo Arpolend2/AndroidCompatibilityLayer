@@ -31,6 +31,8 @@ import java.util.Objects;
 public class NotificationManager {
     private final boolean mOwnPackage;
     private static volatile boolean sClassifiedNotificationUnavailable;
+    private static volatile boolean sVisibleNotificationUnavailable;
+    private static final int INVALIDATE_COVER = 4; // MEGLER_NOTIFICATION_INVALIDATE_COVER
     private static final Object sNotificationLock = new Object();
     private static final java.util.HashMap<Integer, Integer> sForegroundIds = new java.util.HashMap<>();
     private static final java.util.HashSet<NotificationKey> sPosted = new java.util.HashSet<>();
@@ -54,14 +56,14 @@ public class NotificationManager {
     }
     private void notifyLocked(String tag, int id, Notification n) {
         if (n == null) throw new IllegalArgumentException("notification is null");
-        if (!areNotificationsEnabled()) return;
+        if (!areNotificationsEnabled()) { invalidateCover(tag, id); return; }
         megler.Manifest.read();
         NotificationChannel channel = getNotificationChannel(n.getChannelId());
-        if (channel == null && megler.Manifest.usesSdk && megler.Manifest.targetSdk >= 26) return;
+        if (channel == null && megler.Manifest.usesSdk && megler.Manifest.targetSdk >= 26) { invalidateCover(tag, id); return; }
         if (channel != null) {
-            if (channel.getImportance() == IMPORTANCE_NONE) return;
+            if (channel.getImportance() == IMPORTANCE_NONE) { invalidateCover(tag, id); return; }
             NotificationChannelGroup group = getNotificationChannelGroup(channel.getGroup());
-            if (group != null && group.isBlocked()) return;
+            if (group != null && group.isBlocked()) { invalidateCover(tag, id); return; }
         }
         CharSequence title = n.extras == null ? null : n.extras.getCharSequence(Notification.EXTRA_TITLE);
         CharSequence text = n.extras == null ? null : n.extras.getCharSequence(Notification.EXTRA_TEXT);
@@ -73,12 +75,29 @@ public class NotificationManager {
         if (importance == IMPORTANCE_UNSPECIFIED) importance = IMPORTANCE_DEFAULT;
         boolean silent = channel != null ? channel.getSound() == null
                 : n.sound == null && (n.defaults & Notification.DEFAULT_SOUND) == 0;
+        int visibility = n.visibility;
+        if (visibility != Notification.VISIBILITY_PUBLIC && visibility != Notification.VISIBILITY_SECRET)
+            visibility = Notification.VISIBILITY_PRIVATE;
+        if (channel != null && channel.getLockscreenVisibility() != VISIBILITY_NO_OVERRIDE)
+            visibility = Math.min(visibility, channel.getLockscreenVisibility());
         int flags = n.flags;
         if (tag == null && sForegroundIds.containsKey(id))
             flags |= Notification.FLAG_FOREGROUND_SERVICE | Notification.FLAG_ONGOING_EVENT;
         String titleText = title == null ? "" : title.toString();
         String bodyText = text == null ? "" : text.toString();
         boolean delivered;
+        if (!sVisibleNotificationUnavailable) {
+            try {
+                delivered = megler.Native.notificationVisible(tag, id, titleText, bodyText,
+                        flags, max, progress, indeterminate, importance, silent, visibility);
+                if (delivered) sPosted.add(new NotificationKey(tag, id));
+                else android.util.Log.w("Megler", "notification delivery failed");
+                return;
+            } catch (UnsatisfiedLinkError e) {
+                sVisibleNotificationUnavailable = true;
+                android.util.Log.w("Megler", "notification cover metadata is unavailable in this runtime");
+            }
+        }
         if (sClassifiedNotificationUnavailable) {
             delivered = megler.Native.notificationDetailed(tag, id, titleText, bodyText,
                     flags, max, progress, indeterminate);
@@ -96,6 +115,11 @@ public class NotificationManager {
         if (delivered) sPosted.add(new NotificationKey(tag, id));
         else
             android.util.Log.w("Megler", "notification delivery failed");
+    }
+    private void invalidateCover(String tag, int id) {
+        if (!mOwnPackage || sVisibleNotificationUnavailable) return;
+        if (!megler.Native.notification(INVALIDATE_COVER, tag, id, null, null))
+            android.util.Log.w("Megler", "notification cover invalidation is unavailable in this runtime");
     }
     public void cancel(int id) { cancel(null, id); }
     public void cancel(String tag, int id) {

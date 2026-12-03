@@ -104,6 +104,7 @@ class Probe : public QObject
 public:
     void setSharedMicrogModuleRoot(const QString &root) { m_sharedMicrogModuleRoot = root; }
     void setEmbeddedMicrog(EmbeddedEndpoint *embedded) { m_embeddedMicrog = embedded; }
+    void setEmbeddedStore(EmbeddedStoreEndpoint *embedded) { m_embeddedStore = embedded; }
     void offerStandaloneInstall(const QString &package, const QString &message)
     {
         emit standaloneInstallOffered(package, message);
@@ -362,17 +363,7 @@ public:
         });
         connect(&m_sessions, &PreviewSessions::logChanged, this,
                 [this](const QString &instance, const QString &key, const QString &text) {
-            if (!m_logTexts.contains(instance)) {
-                if (m_logOrder.size() >= 16) {
-                    const QString oldest = m_logOrder.takeFirst();
-                    m_logTexts.remove(oldest);
-                    m_logKeys.remove(oldest);
-                }
-                m_logOrder.append(instance);
-                m_logKeys.insert(instance, key);
-            }
-            m_logTexts.insert(instance, text);
-            emit coreLogChanged();
+            recordPreviewLog(instance, key, text);
         });
         connect(&m_sessions, &PreviewSessions::confirmationRequested, this,
                 [this](const QString &token, const QString &, const QString &, quint32) {
@@ -414,8 +405,11 @@ public:
     }
     QString result() const { return m_result; }
     QString appResult() const { return m_appResult; }
-    bool previewRunning() const { return m_sessions.count() != 0; }
-    Q_INVOKABLE bool isAppRunning(const QString &package) const { return m_sessions.running(package); }
+    bool previewRunning() const { return m_sessions.count() != 0 || m_embeddedStoreRunning; }
+    Q_INVOKABLE bool isAppRunning(const QString &package) const {
+        return m_sessions.running(package) ||
+                (package == QLatin1String("com.aurora.store") && m_embeddedStoreRunning);
+    }
     bool externalInstallBusy() const { return m_externalInstall.busy() || m_bundleInstall.busy(); }
     QVariantList installedApps() const {
         if (!m_installedAppsValid) {
@@ -501,7 +495,7 @@ public:
         m_standaloneErrorBuffer.clear();
         m_standaloneDiagnostic.clear();
         bool preflightFailed = true;
-        if (m_sessions.running(package)) {
+        if (isAppRunning(package)) {
             m_standaloneRpmStatus = tr("Close the Android app before creating its RPM.");
         } else if (m_store.apkPath(package).isEmpty() || !QFileInfo(m_store.apkPath(package)).isFile()) {
             m_standaloneRpmStatus = tr("The installed APK was not found.");
@@ -942,7 +936,7 @@ public:
             emit appResultChanged();
             return false;
         }
-        if (m_sessions.running(package)) {
+        if (isAppRunning(package)) {
             m_appResult = tr("Close the app before removing it.");
             emit appResultChanged();
             return false;
@@ -957,7 +951,10 @@ public:
     {
         m_forcedClosing.insert(package);
         m_appResult = tr("Stopping %1...").arg(package);
-        if (!m_sessions.kill(package)) {
+        if (package == QLatin1String("com.aurora.store") && m_embeddedStoreRunning && m_embeddedStore) {
+            m_embeddedStore->stop();
+            m_forcedClosing.remove(package);
+        } else if (!m_sessions.kill(package)) {
             m_forcedClosing.remove(package);
             m_appResult = tr("%1 is not running.").arg(package);
         }
@@ -989,6 +986,7 @@ signals:
     void libraryAppAddedNotice(const QString &appPackage);
     void microgChanged();
     void microgPreviewRequested();
+    void officialStorePreviewRequested();
     void officialStoreChanged();
     void managerUpdateChanged();
     void managerUpdateAvailable(const QString &message);
@@ -1102,9 +1100,29 @@ private:
                 m_standaloneRpmStatus = stage;
                 emit standaloneRpmChanged();
             } else {
-                m_standaloneDiagnostic += line + '\n';
-                if (m_standaloneDiagnostic.size() > 65536)
-                    m_standaloneDiagnostic = m_standaloneDiagnostic.right(65536);
+                static const struct { const char *message; bool warning; } iconMessages[] = {
+                    {"RPM icon style: translucent white artwork rendered", false},
+                    {"RPM icon style: opacity levels applied", false},
+                    {"RPM icon style: white elements removed", false},
+                    {"RPM icon style: white backing zoomed", false},
+                    {"RPM icon style: gradient grouped", false},
+                    {"RPM icon style: independent components", false},
+                    {"RPM icon style: render failed", true}
+                };
+                bool forwarded = false;
+                for (const auto &icon : iconMessages) {
+                    if (line == QByteArray("ANDROID_COMPATIBILITY_LAYER_RPM_ICON:") + icon.message) {
+                        if (icon.warning) qWarning("%s", icon.message);
+                        else qInfo("%s", icon.message);
+                        forwarded = true;
+                        break;
+                    }
+                }
+                if (!forwarded) {
+                    m_standaloneDiagnostic += line + '\n';
+                    if (m_standaloneDiagnostic.size() > 65536)
+                        m_standaloneDiagnostic = m_standaloneDiagnostic.right(65536);
+                }
             }
         }
         if (m_standaloneErrorBuffer.size() > 65536) {
@@ -1131,6 +1149,52 @@ private:
     void launchOfficialStore()
     {
         const QString package = QStringLiteral("com.aurora.store");
+        if (m_embeddedStore) {
+            if (m_embeddedStoreRunning) {
+                if (m_embeddedStore->stopping()) {
+                    m_officialStoreStatus = tr("Aurora Store is still closing.");
+                    emit officialStoreLaunchFailed(m_officialStoreStatus);
+                } else {
+                    emit officialStorePreviewRequested();
+                }
+                return;
+            }
+            QStringList args;
+            args << QStringLiteral("--preview") << m_androidRoot << m_store.dataPath(package)
+                 << m_store.apkPath(package) << QString() << QString() << QString();
+            m_embeddedStoreRunning = true;
+            QString error;
+            QPointer<Probe> self(this);
+            const QString instance = QUuid::createUuid().toString();
+            if (!m_embeddedStore->start(args, m_diagnosticLog, [self](int code, bool crashed) {
+                if (!self) return;
+                Probe *probe = self.data();
+                probe->m_embeddedStoreRunning = false;
+                probe->m_officialStoreStatus = crashed || code != 0
+                        ? probe->tr("Aurora Store failed. See the app log.")
+                        : probe->tr("Aurora Store closed.");
+                if (crashed || code != 0) emit probe->officialStoreLaunchFailed(probe->m_officialStoreStatus);
+                emit probe->officialStoreChanged();
+                emit probe->previewRunningChanged();
+            }, [self, instance, package](const QString &text) {
+                if (self) self->recordPreviewLog(instance, package, text);
+            }, [self, package]() {
+                if (!self) return;
+                self->m_logFailed = true;
+                qWarning().noquote() << self->tr("In-app log unavailable for %1; output remains in the IDE.").arg(package);
+                emit self->coreLogChanged();
+            }, &error)) {
+                m_embeddedStoreRunning = false;
+                m_officialStoreStatus = tr("Could not start Aurora Store: %1").arg(error);
+                qWarning().noquote() << m_officialStoreStatus;
+                emit officialStoreLaunchFailed(m_officialStoreStatus);
+                return;
+            }
+            m_officialStoreStatus = tr("Starting Aurora Store...");
+            emit previewRunningChanged();
+            emit officialStorePreviewRequested();
+            return;
+        }
         if (m_sessions.running(package)) {
             QString error;
             if (!m_sessions.activate(package, 3000, &error)) {
@@ -1151,8 +1215,27 @@ private:
         }
         m_officialStoreStatus = tr("Starting Aurora Store...");
     }
+    void recordPreviewLog(const QString &instance, const QString &key, const QString &text)
+    {
+        if (!m_logTexts.contains(instance)) {
+            if (m_logOrder.size() >= 16) {
+                const QString oldest = m_logOrder.takeFirst();
+                m_logTexts.remove(oldest);
+                m_logKeys.remove(oldest);
+            }
+            m_logOrder.append(instance);
+            m_logKeys.insert(instance, key);
+        }
+        m_logTexts.insert(instance, text);
+        emit coreLogChanged();
+    }
     void startOfficialStore(const QString &path, bool openAfter)
     {
+        if (isAppRunning(QStringLiteral("com.aurora.store"))) {
+            m_officialStoreStatus = tr("Close Aurora Store before updating it.");
+            emit officialStoreChanged();
+            return;
+        }
         if (officialStoreBusy() || m_externalInstall.busy()) {
             m_officialStoreStatus = tr("Another installation is in progress.");
             emit officialStoreChanged();
@@ -1327,6 +1410,8 @@ private:
     }
     QString m_androidRoot;
     EmbeddedEndpoint *m_embeddedMicrog = nullptr;
+    EmbeddedStoreEndpoint *m_embeddedStore = nullptr;
+    bool m_embeddedStoreRunning = false;
     QProcess m_standaloneRpm;
     quint64 m_standaloneRequest = 0;
     QQueue<QString> m_automaticRpmQueue;

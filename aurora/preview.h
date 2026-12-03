@@ -4,13 +4,22 @@
 #include <QByteArray>
 #include <QAtomicInt>
 #include <QColor>
+#include <QElapsedTimer>
+#include <QHash>
 #include <QImage>
+#include <QMap>
 #include <QMutex>
 #include <QObject>
 #include <QPointer>
+#include <QQueue>
+#include <QSet>
 #include <QQuickPaintedItem>
+#include <QSharedPointer>
 #include <QString>
 #include <QStringList>
+#include <QWaitCondition>
+#include <QVariantList>
+#include <QVariantMap>
 #include <memory>
 #include "shared_microg_client.h"
 
@@ -30,6 +39,8 @@ class EmbeddedGpuTransport;
 #include "notification_host.h"
 
 class PreviewKeyboard;
+class NativeTextInput;
+class NativeWebViewInput;
 class PreviewSurface;
 class QQuickItem;
 class AuroraAudioOutput;
@@ -37,24 +48,51 @@ class AuroraPickerHost;
 class InstallRequestHost;
 class QTimer;
 class QWheelEvent;
+class QQuickItemGrabResult;
+class QQuickWindow;
+class PreviewBackRequest;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+class PreviewSceneComposition;
+#endif
 
 class PreviewPlayer : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool showStatus READ showStatus NOTIFY statusChanged)
+    Q_PROPERTY(bool startupFailed READ startupFailed NOTIFY statusChanged)
     Q_PROPERTY(QString frameCaptureStatus READ frameCaptureStatus NOTIFY frameCaptureStatusChanged)
     Q_PROPERTY(bool frameCapturePending READ frameCapturePending NOTIFY frameCaptureStatusChanged)
     Q_PROPERTY(bool frameCaptureEnabled READ frameCaptureEnabled NOTIFY frameCaptureEnabledChanged)
     Q_PROPERTY(int backGestureEdgeDp READ backGestureEdgeDp CONSTANT)
     Q_PROPERTY(bool closeOnBackGesture READ closeOnBackGesture CONSTANT)
+    Q_PROPERTY(bool backLeaveToManager READ backLeaveToManager CONSTANT)
     Q_PROPERTY(int orientationMask READ orientationMask NOTIFY orientationMaskChanged)
+    Q_PROPERTY(bool hasBackPreview READ hasBackPreview NOTIFY backPreviewChanged)
+    Q_PROPERTY(bool hasBlurredCurrentFrame READ hasBlurredCurrentFrame NOTIFY backPreviewChanged)
+    Q_PROPERTY(QString coverAppName READ coverAppName NOTIFY coverIdentityChanged)
+    Q_PROPERTY(QString coverAppIcon READ coverAppIcon NOTIFY coverIdentityChanged)
+    Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaArtist READ mediaArtist NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaArt READ mediaArt NOTIFY mediaChanged)
+    Q_PROPERTY(int mediaState READ mediaState NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaCanToggle READ mediaCanToggle NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaCanNext READ mediaCanNext NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaCanPrevious READ mediaCanPrevious NOTIFY mediaChanged)
+    Q_PROPERTY(QVariantList coverNotifications READ coverNotifications NOTIFY coverNotificationsChanged)
+    Q_PROPERTY(QStringList coverShortcuts READ coverShortcuts NOTIFY coverShortcutsChanged)
+    Q_PROPERTY(QVariantList nativeSceneCommands READ nativeSceneCommands NOTIFY nativeSceneChanged)
+    Q_PROPERTY(int nativeSceneWidth READ nativeSceneWidth NOTIFY nativeSceneChanged)
+    Q_PROPERTY(int nativeSceneHeight READ nativeSceneHeight NOTIFY nativeSceneChanged)
+    Q_PROPERTY(bool nativeSceneAvailable READ nativeSceneAvailable NOTIFY nativeSceneChanged)
 
 public:
     PreviewPlayer(const QString &root, const QString &data, const QString &apk = QString(), QObject *parent = nullptr);
+    ~PreviewPlayer() override;
     void enableStoreWorkerTeardownTrace();
     QString status() const { return m_status; }
-    bool showStatus() const { return !m_running || m_closing || frame().isNull(); }
+    bool showStatus() const { return !m_running || m_closing || (!m_nativeSceneAvailable && frame().isNull()); }
+    bool startupFailed() const { return m_startupFailed; }
     QString frameCaptureStatus() const { return m_frameCaptureStatus; }
     bool frameCapturePending() const { return m_frameCapturePending; }
     bool frameCaptureEnabled() const { return m_frameCaptureEnabled; }
@@ -62,9 +100,11 @@ public:
     int backGestureEdgeDp() const { return m_backGestureEdgeDp; }
     void setBackGestureEdgeDp(int width) { m_backGestureEdgeDp = width; }
     bool closeOnBackGesture() const { return m_closeOnBackGesture; }
+    bool backLeaveToManager() const { return m_backLeaveToManager; }
     int orientationMask() const { return m_orientationMask; }
     int exitStatus() const { return m_exitStatus; }
     void setCloseOnBackGesture(bool enabled) { m_closeOnBackGesture = enabled; }
+    void setBackLeaveToManager(bool enabled) { m_backLeaveToManager = enabled; }
     void setCloseOnExit(bool enabled) { m_closeOnExit = enabled; }
     void setCloseToBackground(bool enabled) { m_closeToBackground = enabled; }
     void resumeFromBackground();
@@ -74,6 +114,36 @@ public:
     void setDeniedPermissions(const QStringList &denied) { m_deniedPermissions = denied; }
     void setSystemTheme(bool dark, const QColor &accent);
     virtual QImage frame() const;
+    virtual QImage backPreview() const;
+    bool hasActivityFrameFor(int generation, bool gpu) const;
+    virtual bool hasBackPreview() const;
+    bool hasBlurredCurrentFrame() const;
+    QString coverAppName() const;
+    QString coverAppIcon() const;
+    QString mediaTitle() const { return m_mediaState ? m_mediaTitle : QString(); }
+    QString mediaArtist() const { return m_mediaState ? m_mediaArtist : QString(); }
+    QString mediaArt() const { return m_mediaState ? m_mediaArt : QString(); }
+    int mediaState() const { return m_mediaState; }
+    QVariantList coverNotifications() const;
+    QStringList coverShortcuts() const;
+    QVariantList nativeSceneCommands() const { return m_nativeSceneCommands; }
+    int nativeSceneWidth() const { return m_nativeSceneWidth; }
+    int nativeSceneHeight() const { return m_nativeSceneHeight; }
+    bool nativeSceneAvailable() const { return m_nativeSceneAvailable; }
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    void holdNativeScene(int generation);
+    void releaseNativeSceneHold();
+#endif
+    bool nativeSceneReadyForSynchronization() const;
+    bool mediaCanToggle() const;
+    bool mediaCanNext() const;
+    bool mediaCanPrevious() const;
+    QImage blurredCurrentFrame() const;
+    QImage backBlurFadeFrame(QSize *size = nullptr) const;
+    Q_INVOKABLE bool hasBackBlurFade() const;
+    Q_INVOKABLE bool captureBackBlurFade();
+    Q_INVOKABLE void clearBackBlurFade();
+    void reportBlurredCurrentFrame();
     void start();
     void setAudio(AuroraAudioOutput *audio);
     void setPicker(AuroraPickerHost *picker);
@@ -83,6 +153,10 @@ public:
     void setRemoteKeyboard(const megler_keyboard_host &keyboard);
     void setCpuPresentationOnly(bool enabled) { m_cpuPresentationOnly = enabled; }
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    void setRemoteNativeSceneRequested(bool enabled) { m_remoteNativeSceneRequested = enabled; }
+    PreviewSceneFrame nativeTypedSceneFrame() const { return m_nativeTypedSceneCommands; }
+    void setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height);
+    void clearNativeTypedSceneFrame();
     void setRemoteGpuCanvasPresentation(PreviewRemoteGpuCanvasPresent present, void *user,
                                         EmbeddedGpuTransport *transport)
     {
@@ -92,23 +166,59 @@ public:
         m_remoteGpuCanvasFailed.storeRelease(0);
     }
 #endif
-    void setSurface(PreviewSurface *surface);
+    virtual void setSurface(PreviewSurface *surface);
     virtual void setViewport(qreal width, qreal height, qreal pixelRatio, int rotation = -1);
     virtual void setDisplayRotation(int rotation);
     void setScreenOrientations(int natural, int actual);
     int displayRotation() const { return m_displayRotation; }
     virtual bool usesGpuSurface() const { return true; }
+    virtual bool usesNativeSceneRenderer() const { return m_nativeSceneRendererActive; }
+    virtual bool nativeSceneRendererRequested() const
+    {
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        return !m_cpuPresentationOnly || m_remoteNativeSceneRequested;
+#else
+        return !m_cpuPresentationOnly;
+#endif
+    }
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     std::shared_ptr<PreviewGpuState> gpuState() const { return m_gpuState; }
 #endif
-    virtual bool touch(int phase, float x, float y);
+    virtual bool touch(int phase, float x, float y, int pointer = 1);
     Q_INVOKABLE virtual void close();
     Q_INVOKABLE virtual void closeToManager();
     Q_INVOKABLE virtual void back();
     Q_INVOKABLE bool gestureBack();
-    Q_INVOKABLE bool hasFrameAfterGestureBack() const;
-    Q_INVOKABLE void endGestureFrameWait();
+    Q_INVOKABLE virtual bool requestGestureBack();
+    Q_INVOKABLE bool minimizeAfterBack();
+    Q_INVOKABLE virtual bool hasFrameAfterGestureBack() const;
+    Q_INVOKABLE virtual void endGestureFrameWait();
     Q_INVOKABLE void captureFramePair();
+    Q_INVOKABLE void mediaToggle();
+    Q_INVOKABLE void mediaNext();
+    Q_INVOKABLE void mediaPrevious();
+    Q_INVOKABLE void activateCoverShortcut(int index);
+    Q_INVOKABLE QString coverShortcutIcon(int index) const;
+    Q_INVOKABLE void reportCoverShortcutCount(int count);
+    Q_INVOKABLE virtual void setNativeUiReady(bool ready);
+    Q_INVOKABLE virtual bool nativeUiAction(int id, int action, int value);
+    Q_INVOKABLE virtual bool nativeUiTextAction(int id, const QString &payload);
+    Q_INVOKABLE bool setNativeWebViewItem(int id, QQuickItem *browser);
+    Q_INVOKABLE virtual QString nativeWebViewCall(int id, const QString &request);
+    Q_INVOKABLE bool nativeWebViewProfileRequest(int id, const QString &request);
+    Q_INVOKABLE virtual bool nativeWebViewProfileResult(int id, const QString &reply);
+    Q_INVOKABLE QObject *nativeWebViewInputSourceFor(int id);
+    Q_INVOKABLE bool nativeWebViewInput(int id, const QVariantMap &command);
+    Q_INVOKABLE bool nativeWebViewTouch(int id, const QString &phase, int pointer, qreal x, qreal y);
+    Q_INVOKABLE void nativeWebViewInputState(int id, bool visible);
+    Q_INVOKABLE void nativeWebViewInputRefresh(int id);
+    Q_INVOKABLE bool attachNativeTextInput(QObject *editor, int id, const QVariantMap &state);
+    Q_INVOKABLE void nativeTextImeAction(int id);
+    Q_INVOKABLE virtual void nativeUiClosed(int id);
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    Q_INVOKABLE void attachNativeSceneComposition(QObject *item);
+    Q_INVOKABLE void detachNativeSceneComposition(QObject *item);
+#endif
 
 signals:
     void statusChanged();
@@ -116,21 +226,68 @@ signals:
     void frameCaptureEnabledChanged();
     void orientationMaskChanged();
     void frameChanged();
+    void gestureBackResult(int result);
+    void appBackgrounded();
+    void windowDeactivationRequested();
+    void backPreviewChanged();
+    void mediaChanged();
+    void coverIdentityChanged();
+    void coverNotificationsChanged();
+    void coverShortcutsChanged();
+    void nativeSceneChanged();
+    void nativeUiRequest(int operation, int id, const QString &payload);
+    void nativeUiHostLost();
     void finished();
     void returnToManagerRequested();
 
+protected:
+    void resetNativeWebViewProfileRequests();
+    bool deferNativeTextAction(int id, int action, int value);
+    void updateNativeTextInput(int operation, int id, const QString &payload);
+    PreviewSurface *previewSurface() const { return m_surface; }
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    QQuickItem *nativeSceneCaptureItem() const;
+#endif
+    void mirrorNativeSceneTouch(int phase, float x, float y, int pointer);
+
 private slots:
+    void deliverNativeWebViewProfileResult(int id, int epoch, const QString &reply);
     void publishFrame();
+    void publishBackPreview();
+    void requestBackPreviewCapture(qulonglong request);
+    void requestBlurredCurrentFrameCapture();
+    void cancelBackPreviewCapture(qulonglong request);
     void setRequestedOrientation(int requested);
     void finishFrameCapture();
     void updateFrameCaptureEnabled();
+    void publishMedia();
+    void dispatchNativeUiRequest(int operation, int id, const QString &payload);
+    void updateCoverShortcuts();
+    void advanceCoverShortcut();
+    bool queueNativeSceneFrame(const QVariantList &commands, int width, int height);
+    void setNativeSceneFrame(const QVariantList &commands, int width, int height);
+    void publishNativeSceneFrame();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    bool queueNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height);
+    void publishNativeTypedSceneFrame();
+#endif
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     void requestGpuFrame();
 #endif
     void ended(int status, const QString &reason);
 
 private:
+    virtual bool setBackWindowPaused(bool paused);
     static void MEGLER_CB presentPixels(void *user, const void *pixels, int width, int height, int stride);
+    static void MEGLER_CB activityFrame(void *user, int generation, int transition);
+    void activityFrameChanged(int generation, int transition);
+    void invalidateBackPreview();
+    void finishAsyncBackPreviewCapture(quint64 request, const QImage &image, const char *failure);
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    void releaseGpuCanvasFrameHold();
+#endif
+    void beginExternalFrame();
+    void endExternalFrame();
     bool submitPixels(const void *pixels, int width, int height, int stride);
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     static int MEGLER_CB presentEglWindow(void *user, void *display, void *surface, int width, int height);
@@ -147,9 +304,14 @@ private:
 #endif
     static void MEGLER_CB appExited(void *user, int status, const char *reason);
     static void MEGLER_CB orientationRequested(void *user, int requested);
+    static bool MEGLER_CB requestNativeUi(void *user, int operation, int id, const char *payload);
+    static void MEGLER_CB mediaStateReceived(void *user, int state, long long actions);
+    static void MEGLER_CB mediaMetadataReceived(void *user, const char *title, const char *artist,
+                                                const char *album, const uint32_t *art, int width, int height);
     void updateOrientationMask();
     void setStatus(const QString &status);
     void setFrameCaptureStatus(const QString &status);
+    void cancelCoverShortcut();
 
     QString m_data;
     int m_renderCap;
@@ -164,6 +326,53 @@ private:
     QByteArray m_sharedMicrogApkUtf8;
     QByteArray m_splitsUtf8;
     QString m_status;
+    QString m_coverAppName;
+    QString m_mediaTitle;
+    QString m_mediaArtist;
+    QString m_mediaArt;
+    int m_mediaState = 0;
+    long long m_mediaActions = 0;
+    QStringList m_coverShortcuts;
+    QHash<int, QPointer<QQuickItem>> m_nativeWebViews;
+    QHash<int, QPointer<NativeWebViewInput>> m_nativeWebViewInputs;
+    int m_nativeWebViewProfileEpoch = 0;
+    QSet<int> m_nativeWebViewIds;
+    QVariantList m_nativeSceneCommands;
+    int m_nativeSceneWidth = 0;
+    int m_nativeSceneHeight = 0;
+    QVariantList m_pendingNativeSceneCommands;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    PreviewSceneFrame m_nativeTypedSceneCommands;
+    PreviewSceneFrame m_pendingNativeTypedSceneCommands;
+    PreviewSceneFrame m_heldNativeTypedSceneCommands;
+    QPointer<PreviewSceneComposition> m_nativeSceneComposition;
+    int m_pendingNativeSceneGeneration = 0;
+    quint64 m_pendingNativeSceneExternalRevision = 0;
+    quint64 m_heldNativeSceneExternalRevision = 0;
+    quint64 m_nativeSceneRevision = 0;
+    quint64 m_backCaptureSceneRevision = 0;
+    QSize m_sceneBackSize;
+#endif
+    int m_pendingNativeSceneWidth = 0;
+    int m_pendingNativeSceneHeight = 0;
+    int m_heldNativeSceneWidth = 0;
+    int m_heldNativeSceneHeight = 0;
+    int m_heldNativeSceneGeneration = 0;
+    QMutex m_nativeSceneMutex;
+    bool m_nativeSceneUpdateQueued = false;
+    bool m_nativeSceneHoldPending = false;
+    int m_nativeSceneHoldGeneration = 0;
+    int m_nativeSceneHoldCount = 0;
+    int m_reportedCoverShortcutCount = -1;
+    quint64 m_shortcutsGeneration = 0;
+    quint64 m_shortcutGeneration = 0;
+    quint64 m_shortcutToken = 0;
+    int m_shortcutIndex = -1;
+    QPointer<QQuickWindow> m_shortcutWindow;
+    QMetaObject::Connection m_shortcutWindowConnection;
+    QTimer *m_shortcutTimer = nullptr;
+    QElapsedTimer m_shortcutWait;
+    bool m_shortcutWindowAvailable = false;
     QString m_frameCaptureStatus;
     quint64 m_frameCaptureSequence = 0;
     bool m_frameCapturePending = false;
@@ -171,12 +380,50 @@ private:
     QAtomicInt m_frameCaptureResultQueued = 0;
     mutable QMutex m_frameMutex;
     QImage m_frame;
+    QImage m_backPreview;
+    QImage m_backBlurFadeFrame;
+    QSize m_backBlurFadeSize;
+    QVector<QImage> m_backHistory;
+    QVector<quint64> m_backHistoryRequestIds;
+    QImage m_blurredFrame;
+    QElapsedTimer m_blurredGpuCaptureTimer;
+    QSharedPointer<QQuickItemGrabResult> m_blurredGpuGrab;
+    quint64 m_blurredCaptureSequence = 0;
+    QAtomicInt m_blurredFrameReported = 0;
+    QSize m_backPreviewViewport = QSize(480, 800);
+    int m_activityFrameGeneration = 0;
+    int m_presentedActivityGeneration = 0;
+    enum BackPreviewSource { NoBackPreviewSource, CpuBackPreviewSource, GpuBackPreviewSource, SceneBackPreviewSource };
+    BackPreviewSource m_backPreviewSource = NoBackPreviewSource;
+    BackPreviewSource m_backCaptureSource = NoBackPreviewSource;
+    bool m_backPreviewIsCanvas = false;
+    bool m_backCaptureCanvasHold = false;
+    quint64 m_backCaptureRequest = 0;
+    quint64 m_backCaptureCompleted = 0;
+    const char *m_backCaptureFailure = nullptr;
+    quint64 m_backCaptureRevision = 0;
+    int m_backCaptureGeneration = 0;
+    int m_backCaptureHistorySlot = -1;
+    bool m_backCaptureAsync = false;
+    QElapsedTimer m_backCaptureTimer;
+    quint64 m_externalFrameRevision = 0;
+    int m_externalFramesPending = 0;
+    QWaitCondition m_backCaptureWait;
+    QSharedPointer<QQuickItemGrabResult> m_backGrab;
+    quint64 m_backGrabRequest = 0;
+    bool m_activityFrameRegistered = false;
     QImage m_gestureFrame;
     bool m_framePending = false;
     bool m_awaitingGestureFrame = false;
     bool m_gestureFrameChanged = false;
+    PreviewBackRequest *m_backRequest = nullptr;
+    QMetaObject::Connection m_backVisibilityConnection;
+    QMetaObject::Connection m_backActivationConnection;
+    quint64 m_backMinimizeSerial = 0;
+    bool m_backWindowPaused = false;
     bool m_running = false;
     bool m_starting = false;
+    bool m_startupFailed = false;
     bool m_sharedMicrogEnabled = false;
     std::unique_ptr<SharedMicrogClientChannel> m_sharedMicrog;
     int m_exitStatus = 0;
@@ -186,7 +433,28 @@ private:
     bool m_closeOnExit = false;
     bool m_closeToBackground = false;
     bool m_closeOnBackGesture = false;
+    bool m_backLeaveToManager = false;
     bool m_cpuPresentationOnly = false;
+    bool m_remoteNativeSceneRequested = false;
+    bool m_nativeSceneRendererActive = false;
+    bool m_nativeSceneAvailable = false;
+    bool m_nativeSceneTouchLogged = false;
+    QMutex m_nativeUiMutex;
+    QAtomicInt m_nativeUiReady = 0;
+    QAtomicInt m_nativeUiId = 0;
+    QAtomicInt m_nativeAppBarId = 0;
+    QSet<int> m_nativeToastIds;
+    bool m_nativeUiHostRegistered = false;
+    struct NativeUiAction {
+        int id;
+        int action;
+        int value;
+        QString payload;
+    };
+    std::unique_ptr<NativeTextInput> m_nativeTextInput;
+    QQueue<NativeUiAction> m_nativeUiActions;
+    QTimer *m_nativeUiActionTimer = nullptr;
+    void drainNativeUiActions();
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     PreviewRemoteGpuCanvasPresent m_remoteGpuCanvasPresent = nullptr;
     EmbeddedGpuTransport *m_remoteGpuTransport = nullptr;
@@ -230,6 +498,8 @@ class PreviewSurface : public QQuickPaintedItem
     Q_PROPERTY(QObject *player READ player WRITE setPlayer NOTIFY playerChanged)
     Q_PROPERTY(qreal edgeZoneWidth MEMBER m_edgeZoneWidth)
     Q_PROPERTY(int pageOrientation READ pageOrientation WRITE setPageOrientation)
+    Q_PROPERTY(bool backPreview READ isBackPreview WRITE setBackPreview)
+    Q_PROPERTY(bool frozenBackBlur READ frozenBackBlur WRITE setFrozenBackBlur)
 
 public:
     explicit PreviewSurface(QQuickItem *parent = nullptr);
@@ -238,6 +508,10 @@ public:
     void setPlayer(QObject *player);
     int pageOrientation() const { return m_pageOrientation; }
     void setPageOrientation(int orientation);
+    bool isBackPreview() const { return m_backPreview; }
+    void setBackPreview(bool enabled);
+    bool frozenBackBlur() const { return m_frozenBackBlur; }
+    void setFrozenBackBlur(bool enabled);
     void paint(QPainter *painter) override;
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     void requestGpuFrame();
@@ -247,6 +521,8 @@ signals:
     void playerChanged();
 
 protected:
+    void touchEvent(QTouchEvent *event) override;
+    void touchUngrabEvent() override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -255,8 +531,10 @@ protected:
     void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 
 private:
-    bool sendTouch(int phase, const QPointF &point);
+    bool sendTouch(int phase, const QPointF &point, int pointer = 1);
+    void cancelTouches();
     QRectF imageTarget(const QImage &image) const;
+    QRectF imageTarget(const QSize &size) const;
     void startWheelGesture();
     void advanceWheelGesture();
     void cancelWheelGesture();
@@ -264,12 +542,15 @@ private:
     void updateViewport();
     int displayRotation();
     QPointer<PreviewPlayer> m_player;
+    bool m_backPreview = false;
+    bool m_frozenBackBlur = false;
     int m_pageOrientation = 0;
     int m_loggedNative = -2;
     int m_loggedActual = -2;
     int m_loggedPrimary = -2;
     int m_loggedRotation = -2;
     bool m_pressed = false;
+    QMap<int, int> m_fingers;
     bool m_backPressed = false;
     qreal m_edgeZoneWidth = 32;
     QPointF m_lastPoint;

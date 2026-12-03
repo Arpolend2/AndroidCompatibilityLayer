@@ -14,7 +14,9 @@ public class PopupWindow {
     private Context mContext;
     private WindowManager mWindowManager;
     private View mContentView, mDecorView;
+    private ListPopupWindow mNativeMenu;
     private boolean mIsShowing, mFocusable, mTouchable = true, mOutsideTouchable, mClippingEnabled = true, mOverlapAnchor, mAttachedInDecor = true, mSplitTouchEnabled = true;
+    private boolean mMenuSurface;
     private int mWidth = ViewGroup.LayoutParams.WRAP_CONTENT, mHeight = ViewGroup.LayoutParams.WRAP_CONTENT, mInputMethodMode, mSoftInputMode, mAnimationStyle = -1, mWindowLayoutType = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL;
     private Drawable mBackground;
     private float mElevation;
@@ -44,6 +46,7 @@ public class PopupWindow {
         setContentView(contentView); setWidth(width); setHeight(height); setFocusable(focusable);
     }
     public Drawable getBackground() { return mBackground; }
+    void meglerSetMenuSurface() { mMenuSurface = true; }
     public void setBackgroundDrawable(Drawable b) { mBackground = b; }
     public float getElevation() { return mElevation; }
     public void setElevation(float e) { mElevation = e; }
@@ -129,7 +132,8 @@ public class PopupWindow {
         int cw = mWidth == ViewGroup.LayoutParams.WRAP_CONTENT || clp == null ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT;
         int ch = mHeight == ViewGroup.LayoutParams.WRAP_CONTENT || clp == null ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT;
         d.addView(mContentView, new FrameLayout.LayoutParams(mWidth == ViewGroup.LayoutParams.WRAP_CONTENT ? cw : ViewGroup.LayoutParams.MATCH_PARENT, mHeight == ViewGroup.LayoutParams.WRAP_CONTENT ? ch : ViewGroup.LayoutParams.MATCH_PARENT));
-        if (mBackground != null) d.setBackground(mBackground);
+        d.setBackground(mMenuSurface ? AuroraSurfaceStyle.menu(mContext, mBackground)
+                : AuroraSurfaceStyle.popup(mContext, mBackground));
         d.setElevation(mElevation);
         mDecorView = d;
     }
@@ -151,6 +155,11 @@ public class PopupWindow {
         if (isShowing() || mContentView == null) return;
         mIsShowing = true;
         mAnchor = anchor; mAnchorXoff = xoff; mAnchorYoff = yoff; mAnchorGravity = gravity;
+        if (mContentView instanceof ListView) {
+            mNativeMenu = PopupMenu.meglerShowAdapterMenu(mContext, anchor,
+                    (ListView) mContentView, this::onNativeMenuDismissed);
+            if (mNativeMenu != null) return;
+        }
         WindowManager.LayoutParams p = createParams();
         p.token = anchor.getWindowToken();
         preparePopup();
@@ -181,12 +190,13 @@ public class PopupWindow {
     }
     private static int insetLeft() { int[] i = megler.ViewRoot.screenInsetsMegler(); return i[0]; }
     private static int insetTop() { int[] i = megler.ViewRoot.screenInsetsMegler(); return i[1]; }
-    public void update() { if (isShowing()) { WindowManager.LayoutParams p = (WindowManager.LayoutParams) mDecorView.getLayoutParams(); p.width = mWidth; p.height = mHeight; mWindowManager.updateViewLayout(mDecorView, p); } }
+    public void update() { if (isShowing() && mNativeMenu == null) { WindowManager.LayoutParams p = (WindowManager.LayoutParams) mDecorView.getLayoutParams(); p.width = mWidth; p.height = mHeight; mWindowManager.updateViewLayout(mDecorView, p); } }
     public void update(int width, int height) { mWidth = width; mHeight = height; update(); }
     public void update(int x, int y, int width, int height) { update(x, y, width, height, false); }
     public void update(int x, int y, int width, int height, boolean force) {
         if (width >= 0) mWidth = width; if (height >= 0) mHeight = height;
         if (!isShowing()) return;
+        if (mNativeMenu != null) return;
         WindowManager.LayoutParams p = (WindowManager.LayoutParams) mDecorView.getLayoutParams();
         if (width != -1) p.width = width; if (height != -1) p.height = height;
         p.x = x; p.y = y;
@@ -196,6 +206,7 @@ public class PopupWindow {
     public void update(View anchor, int xoff, int yoff, int width, int height) {
         if (!isShowing()) return;
         if (width >= 0) mWidth = width; if (height >= 0) mHeight = height;
+        if (mNativeMenu != null) return;
         WindowManager.LayoutParams p = (WindowManager.LayoutParams) mDecorView.getLayoutParams();
         p.width = mWidth; p.height = mHeight;
         findDropDownPosition(anchor, p, xoff, yoff, mAnchorGravity);
@@ -213,10 +224,21 @@ public class PopupWindow {
     }
     public void dismiss() {
         if (!isShowing()) return;
+        if (mNativeMenu != null) {
+            mNativeMenu.dismiss();
+            return;
+        }
         mIsShowing = false;
         try { mWindowManager.removeViewImmediate(mDecorView); } catch (RuntimeException e) {}
         if (mDecorView instanceof ViewGroup) ((ViewGroup) mDecorView).removeView(mContentView);
         mDecorView = null;
+        if (mOnDismissListener != null) mOnDismissListener.onDismiss();
+    }
+    private void onNativeMenuDismissed() {
+        mNativeMenu = null;
+        if (!mIsShowing) return;
+        mIsShowing = false;
+        mAnchor = null;
         if (mOnDismissListener != null) mOnDismissListener.onDismiss();
     }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)

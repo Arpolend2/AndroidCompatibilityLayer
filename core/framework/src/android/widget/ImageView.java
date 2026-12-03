@@ -7,9 +7,11 @@ import android.graphics.*;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Animatable;
 import android.net.Uri;
 import android.util.AttributeSet;
 import android.view.View;
+import android.view.ViewGroup;
 
 public class ImageView extends View {
     public enum ScaleType { MATRIX(0), FIT_XY(1), FIT_START(2), FIT_CENTER(3), FIT_END(4), CENTER(5), CENTER_CROP(6), CENTER_INSIDE(7); final int nativeInt; ScaleType(int n) { nativeInt = n; } }
@@ -26,6 +28,17 @@ public class ImageView extends View {
     private ColorFilter mColorFilter;
     private int[] mState;
     private boolean mMergeState;
+
+    private boolean isSwipeRefreshIndicator(Drawable drawable) {
+        if (!(drawable instanceof Animatable) || !(getParent() instanceof ViewGroup)) return false;
+        return megler.SwipeRefreshTarget.findIndicator((ViewGroup) getParent()) == this;
+    }
+
+    @Override public void draw(Canvas canvas) {
+        Drawable drawable = getDrawable();
+        if (isSwipeRefreshIndicator(drawable)) return;
+        super.draw(canvas);
+    }
 
     public ImageView(Context c) { this(c, null); }
     public ImageView(Context c, AttributeSet a) { this(c, a, 0); }
@@ -53,6 +66,10 @@ public class ImageView extends View {
     @Override public void jumpDrawablesToCurrentState() { super.jumpDrawablesToCurrentState(); if (mDrawable != null) mDrawable.jumpToCurrentState(); }
     @Override public void invalidateDrawable(Drawable dr) { if (dr == mDrawable) { if (dr != null) { int w = dr.getIntrinsicWidth(), h = dr.getIntrinsicHeight(); if (w != mDrawableWidth || h != mDrawableHeight) { mDrawableWidth = w; mDrawableHeight = h; configureBounds(); } } invalidate(); } else super.invalidateDrawable(dr); }
     @Override public boolean hasOverlappingRendering() { return getBackground() != null && getBackground().getCurrent() != null; }
+    @Override public void setLayoutDirection(int direction) {
+        super.setLayoutDirection(direction);
+        if (mDrawable != null && mDrawable.setLayoutDirection(getLayoutDirection())) invalidate();
+    }
     public boolean getAdjustViewBounds() { return mAdjustViewBounds; }
     public void setAdjustViewBounds(boolean a) { mAdjustViewBounds = a; if (a) setScaleType(ScaleType.FIT_CENTER); }
     public int getMaxWidth() { return mMaxWidth; }
@@ -117,6 +134,7 @@ public class ImageView extends View {
         if (mDrawable != null) { mDrawable.setCallback(null); unscheduleDrawable(mDrawable); }
         mDrawable = d;
         if (d != null) {
+            d.setLayoutDirection(getLayoutDirection());
             d.setCallback(this);
             if (d.isStateful()) d.setState(getDrawableState());
             d.setVisible(getVisibility() == VISIBLE, true);
@@ -227,14 +245,24 @@ public class ImageView extends View {
     @Override protected void onDraw(Canvas c) {
         super.onDraw(c);
         if (mDrawable == null || mDrawableWidth == 0 || mDrawableHeight == 0) return;
-        int pl = getPaddingLeft(), pt = getPaddingTop();
-        if (mDrawMatrix == null && pt == 0 && pl == 0) { mDrawable.draw(c); return; }
-        int save = c.save();
-        if (mCropToPadding) { int sx = getScrollX(), sy = getScrollY(); c.clipRect(sx + pl, sy + pt, sx + getRight() - getLeft() - getPaddingRight(), sy + getBottom() - getTop() - getPaddingBottom()); }
-        c.translate(pl, pt);
-        if (mDrawMatrix != null) c.concat(mDrawMatrix);
-        mDrawable.draw(c);
-        c.restoreToCount(save);
+        int role = megler.NativeSceneSemantics.panelIconRole(this, mDrawable);
+        boolean semantic = role != 0 && getWidth() > 0 && getHeight() > 0 &&
+                c.drawAuroraNativeControl(megler.Gfx.SEMANTIC_BEGIN, 0, 0, getWidth(), getHeight(),
+                        0, 0, role, getAccessibilityViewId());
+        try {
+            int pl = getPaddingLeft(), pt = getPaddingTop();
+            if (mDrawMatrix == null && pt == 0 && pl == 0) { mDrawable.draw(c); return; }
+            int save = c.save();
+            try {
+                if (mCropToPadding) { int sx = getScrollX(), sy = getScrollY(); c.clipRect(sx + pl, sy + pt, sx + getRight() - getLeft() - getPaddingRight(), sy + getBottom() - getTop() - getPaddingBottom()); }
+                c.translate(pl, pt);
+                if (mDrawMatrix != null) c.concat(mDrawMatrix);
+                mDrawable.draw(c);
+            } finally { c.restoreToCount(save); }
+        } finally {
+            if (semantic) c.drawAuroraNativeControl(megler.Gfx.SEMANTIC_END, 0, 0, getWidth(), getHeight(),
+                    0, 0, role, getAccessibilityViewId());
+        }
     }
     @Override public void setVisibility(int v) { super.setVisibility(v); if (mDrawable != null) mDrawable.setVisible(v == VISIBLE, false); }
     @Override public void onVisibilityAggregated(boolean v) { super.onVisibilityAggregated(v); if (mDrawable != null) mDrawable.setVisible(v, false); }

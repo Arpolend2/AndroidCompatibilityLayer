@@ -1,6 +1,7 @@
 #include "../error_log.h"
 #include "../diagnostic_log.h"
 #include "../memory_log_bus.h"
+#include "../preview_gpu_metrics.h"
 #include "../../core/include/megler.h"
 
 #include <QCoreApplication>
@@ -29,6 +30,7 @@
 #include <thread>
 #include <sys/file.h>
 #include <unistd.h>
+#include <utime.h>
 
 static void check(bool value, const char *description)
 {
@@ -80,6 +82,713 @@ public:
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && QByteArray(argv[1]) == "--embedded-overlay-rules") {
+        QCoreApplication app(argc, argv);
+        QString error;
+        check(ErrorLog::initialize(QStringLiteral("Android App Manager"), &error) &&
+              ErrorLog::setDetailedEnabled(true, &error), "initialize overlay rules");
+        const char *events[][2] = {
+            {"Native WebView: Android User-Agent selected", "Android WebView: Android User-Agent"},
+            {"Native WebView: waiting for browser startup", "Android WebView: waiting for browser"},
+            {"Native WebView: startup ready", "Android WebView: browser ready"},
+            {"Native WebView: startup timed out", "Android WebView: startup failed"},
+            {"Native WebView: per-view setting ignored: JavaScriptEnabled", "Android WebView: system profile retained"},
+            {"Native WebView: system profile unavailable", "Android WebView: system profile unavailable"},
+            {"Native WebView: Aurora provider selected; Android Chromium is not loaded", "Android WebView: Aurora provider active"},
+            {"Native cookie operation completed", "Android WebView: cookie operation completed"},
+            {"Native cookie operation failed", "Android WebView: cookie/profile operation failed"},
+            {"Native WebView: unsupported CEF cookie ABI 126.0.1, Chromium 126.0.6478", "Android WebView: cookie/profile operation failed"},
+            {"Native WebView: CEF cookie store not ready after 4000 ms", "Android WebView: cookie/profile operation failed"},
+            {"Native WebView: waiting for CEF cookie store", "Android WebView: waiting for CEF cookie store"},
+            {"Native WebView: CEF cookie store ready after 300 ms", "Android WebView: waiting for CEF cookie store"},
+            {"Native WebView: native IME editor connected", "Android WebView: native keyboard connected"},
+            {"Native WebView: editor input rejected", "Android WebView: input rejected"},
+            {"Native WebView: navigation callback failed or timed out", "Android WebView: navigation callback failed"},
+            {"ACL native-ime: native dialog editor opened", "Native IME: dialog editor opened"},
+            {"ACL native-ime: app editor opened", "Native IME: app field open"},
+            {"ACL native-ime: Aurora field icon shown", "Native IME: Aurora field icon"},
+            {"ACL native-ime: unmapped field icon hidden", "Native IME: unmapped field icon hidden"},
+            {"ACL native-ime: app editor closed", "Native IME: app field closed"},
+            {"ACL native-ime: Android closed editor with pending input", "Native IME: closed with pending input"},
+            {"ACL native-ime: Compose text overlay opened", "Native IME: Compose field open"},
+            {"ACL native-ime: Compose text overlay closed", "Native IME: Compose field closed"},
+            {"ACL native-ime: text acknowledged", "Native IME: text acknowledged"},
+            {"ACL native-ime: concurrent edit rebased", "Native IME: concurrent edit rebased"},
+            {"ACL native-ime: Compose text acknowledged", "Native IME: Compose text acknowledged"},
+            {"ACL native-ime: Compose concurrent edit rebased", "Native IME: Compose edit rebased"},
+            {"ACL native-ime: Compose overlay fallback: focused editor semantics unavailable", "Native IME: Compose fallback"},
+            {"ACL native-ime: Compose editor action failed", "Native IME: Compose action failed"},
+            {"ACL native-ime: Compose overlay update failed", "Native IME: Compose update failed"},
+            {"ACL native-ime: editor action failed", "Native IME: editor action failed"},
+            {"ACL text selection: fallback preserves requested range", "Text selection: fallback range preserved"},
+            {"ACL text selection: fallback classification has no actions", "Text selection: fallback classification"},
+            {"ACL ime: Android key dispatch active", "IME: Android key dispatch active"},
+            {"ACL ime: Android cursor update received", "IME: Android cursor update received"},
+            {"ACL ime: Android selection update received", "IME: Android selection update received"},
+            {"ACL ime: Android composition update received", "IME: Android composition update received"},
+            {"ACL store: embedded frame received", "Store: embedded frame received"},
+            {"I/MeglerResources: ACL resources: entry choice cache hit", "Resources: entry choice cache hit"},
+            {"Standalone splash: waiting for the first scene frame", "Splash: waiting for scene"},
+            {"Standalone splash: first scene frame presented", "Splash: scene presented"},
+            {"Splash icon: APK icon rendered", "Splash icon: APK rendered"},
+            {"Splash icon: APK rendering failed; using installed icon", "Splash icon: installed fallback"},
+            {"Embedded native scene: ordered commands received", "Embedded scene: commands received"},
+            {"gfx: scene snapshots and bitmap copy-on-write active", "Scene: frame snapshots and bitmap COW active"},
+            {"Embedded native scene texture omitted:", "Embedded scene: texture omitted"},
+            {"Embedded scene resource rejected:", "Embedded scene: resource rejected"},
+            {"Native scene could not import a texture into the current GLES context:", "Embedded scene: texture import failed"},
+            {"Native scene semantics: View metadata available", nullptr},
+            {"Native scene: semantic PageHeader ready", nullptr},
+            {"Native scene: control text ownership linked", "Native scene: control text ownership linked"},
+            {"Native scene: Silica widget BusyIndicator active", "Native scene: Silica widget BusyIndicator active"},
+            {"Native scene: Silica widget ProgressBar active", "Native scene: Silica widget ProgressBar active"},
+            {"Native scene: Silica widget ProgressCircle active", "Native scene: Silica widget ProgressCircle active"},
+            {"Native scene: Aurora AppBar panel active", nullptr},
+            {"Native scene: panel text themed", nullptr},
+            {"Native scene: panel icon themed", nullptr},
+            {"Native scene: panel press highlight active", nullptr},
+            {"PullToRefresh: Android target recognized", nullptr},
+            {"PullToRefresh: touch mirrored", nullptr},
+            {"PullToRefresh: Aurora offscreen ready", nullptr},
+            {"PullToRefresh: offscreen render failed", "PullToRefresh: render failed"},
+            {"PullToRefresh: Aurora offscreen unavailable", "PullToRefresh: Aurora unavailable"},
+            {"PullToRefresh: target lost or ambiguous", "PullToRefresh: target lost or ambiguous"},
+            {"PullToRefresh: Android busy on", nullptr},
+            {"PullToRefresh: Android busy off", nullptr},
+            {"Bandcamp refresh: native indicator recorded with Android fallback", nullptr},
+            {"Bandcamp refresh: Silica BusyIndicator active", nullptr},
+            {"Cover media: state received", nullptr},
+            {"Cover media: metadata received", nullptr},
+            {"Cover media: key sent", nullptr},
+            {"Cover media: previous key sent", nullptr},
+            {"Cover: system preview requested", "Cover: system preview requested"},
+            {"Cover media: key queued", nullptr},
+            {"ACL notification cover: public data updated", "Notification cover: public data updated"},
+            {"ACL notification cover: public data removed", "Notification cover: public data removed"},
+            {"SHORTCUTS launch dispatched", "SHORTCUTS launch dispatched"},
+            {"SHORTCUTS launch rejected", "SHORTCUTS launch rejected"},
+            {"SHORTCUTS launch failed", "SHORTCUTS launch failed"},
+            {"SHORTCUTS main looper unavailable", "SHORTCUTS main looper unavailable"},
+            {"SHORTCUTS polling stopped", "SHORTCUTS polling stopped"},
+            {"ACL aurora-menu: opened", "Aurora menu: opened"},
+            {"ACL aurora-menu: command selected", "Aurora menu: command selected"},
+            {"ACL aurora-menu: closed", "Aurora menu: closed"},
+            {"ACL aurora-menu: app bar styled", "Aurora menu: app bar styled"},
+            {"ACL aurora-appbar: gesture started", "Aurora app bar: gesture started"},
+            {"ACL aurora-appbar: action selected", "Aurora app bar: action selected"},
+            {"ACL aurora-appbar: gesture cancelled", "Aurora app bar: gesture cancelled"},
+            {"ACL aurora-compose-appbar: native ready", "Compose app bar: native ready"},
+            {"ACL aurora-compose-appbar: native action", "Compose app bar: native action"},
+            {"ACL aurora-compose-appbar: native failed", "Compose app bar: Android fallback"},
+            {"ACL aurora-compose-appbar: native timed out", "Compose app bar: native timeout; Android fallback"},
+            {"ACL aurora-compose-appbar: native update failed", "Compose app bar: native update failed; Android fallback"},
+            {"ACL aurora-compose-appbar: native model too large", "Compose app bar: model too large; Android fallback"},
+            {"ACL aurora-appbar: native ready", "Aurora app bar: native ready"},
+            {"ACL aurora-appbar: native ready, Android drawing suppressed", "Aurora app bar: Android drawing suppressed"},
+            {"ACL aurora-appbar: native ready (AppCompat), Android drawing suppressed", "Aurora app bar: AppCompat drawing suppressed"},
+            {"ACL aurora-appbar: native action", "Aurora app bar: native action"},
+            {"ACL aurora-appbar: native action touch point recorded", "Aurora app bar: popup touch point recorded"},
+            {"ACL aurora-appbar: mapped theme icon", "Aurora app bar: mapped native icon"},
+            {"Native UI: Aurora AppBar restored after popup", "Aurora app bar: restored after popup"},
+            {"Native UI: Aurora AppBar restored on return", "Aurora app bar: restored on return"},
+            {"Native UI: Aurora AppBar gesture coordinates mapped", "Aurora app bar: rotated gesture mapped"},
+            {"Native UI: Aurora AppBar gesture coordinate space unavailable", "Aurora app bar: gesture space unavailable"},
+            {"ACL aurora-appbar: native failed", "Aurora app bar: native failed; Android fallback"},
+            {"ACL aurora-appbar: native timed out", "Aurora app bar: native timeout; Android fallback"},
+            {"ACL aurora-appbar: native update failed", "Aurora app bar: native update failed; Android fallback"},
+            {"ACL aurora-appbar: icon unavailable", "Aurora app bar: icon unavailable; Android fallback"},
+            {"ACL aurora-appbar: native model too large", "Aurora app bar: native model too large; Android fallback"},
+            {"ACL aurora-appbar: overflow bottom", "Aurora app bar: overflow near finger"},
+            {"Embedded GPU DMA-BUF frame imported and acknowledged; frame readback is disabled", "Embedded GPU: frame imported"},
+            {"Embedded GPU transport unavailable; CPU fallback remains active:", "Embedded GPU: CPU fallback"},
+            {"Embedded GPU channel unavailable; using CPU presentation:", "Embedded GPU: CPU fallback"},
+            {"Embedded GPU DMA-BUF presentation unavailable; using CPU Canvas:", "Embedded GPU: CPU fallback"},
+            {"Embedded GPU presentation unavailable; using CPU fallback:", "Embedded GPU: CPU fallback"},
+            {"Embedded GPU frame import failed; using CPU fallback:", "Embedded GPU: CPU fallback"},
+            {"Embedded GPU frame rejected; using CPU fallback:", "Embedded GPU: CPU fallback"},
+            {"RPM icon style: render failed", "RPM icon style: render failed"},
+            {"RPM icon style: translucent white artwork rendered", "RPM icon style: translucent white artwork rendered"},
+            {"RPM icon style: opacity levels applied", "RPM icon style: opacity levels applied"},
+            {"RPM icon style: white elements removed", "RPM icon style: white elements removed"},
+            {"RPM icon style: white backing zoomed", "RPM icon style: white backing zoomed"},
+            {"RPM icon style: gradient grouped", "RPM icon style: gradient grouped"},
+            {"RPM icon style: independent components", "RPM icon style: independent components"},
+            {"I/Megler: Store icon style: ready", "Store icon style: ready"},
+            {"I/Megler: Store icon style: rendered", "Store icon style: rendered"},
+            {"I/Megler: Store icon style: opacity levels applied", "Store icon style: opacity levels applied"},
+            {"I/Megler: Store icon style: white elements removed", "Store icon style: white elements removed"},
+            {"I/Megler: Store icon style: white backing zoomed", "Store icon style: white backing zoomed"},
+            {"I/Megler: Store icon style: gradient grouped", "Store icon style: gradient grouped"},
+            {"I/Megler: Store icon style: independent components", "Store icon style: independent components"},
+            {"W/Megler: Store icon style: unavailable (PRIVATE)", "Store icon style: unavailable"},
+            {"W/Megler: Store icon style: original retained (PRIVATE https://PRIVATE/icon)", "Store icon style: original retained"},
+            {"Compose graphics-layer tint filters use Aurora accent; alpha and blend mode preserved", "Aurora Compose: graphics-layer tint"},
+            {"ACL aurora-style: list selector native recorded", "Aurora style: list selector native recorded"},
+            {"ACL aurora-style: activated imagebutton native recorded", "Aurora style: activated imagebutton native recorded"},
+            {"ACL aurora-style: native menu requested", "Aurora style: native menu requested"},
+            {"ACL aurora-style: native menu anchored at touch point", "Aurora style: native menu at touch point"},
+            {"ACL aurora-style: native menu anchored", "Aurora style: native popup menu anchored"},
+            {"ACL aurora-style: native gesture menu requested", "Aurora style: native gesture menu requested"},
+            {"ACL aurora-style: native compose menu requested", "Aurora style: native Compose menu requested"},
+            {"ACL aurora-style: compose menu model: nodes=8 panes=1 containers=2 rejected=0 rows=2",
+             "Aurora style: Compose menu model updated"},
+            {"ACL aurora-style: compose menu waiting for actions", "Aurora style: Compose menu waiting for actions"},
+            {"ACL aurora-style: popup menu opened id=37 rows=2", "Aurora style: popup menu opened"},
+            {"ACL aurora-style: native compose menu anchored at touch point", "Aurora style: Compose menu at touch point"},
+            {"ACL aurora-style: compose menu scroll requested", "Aurora style: Compose menu scrolled"},
+            {"ACL aurora-style: compose menu scroll refused", "Aurora style: Compose menu scroll refused"},
+            {"ACL aurora-style: compose menu kept Android: scrollable menu", "Aurora style: Compose menu kept Android"},
+            {"ACL aurora-style: native menu icons requested", "Aurora style: native menu icons requested"},
+            {"ACL aurora-style: native context menu requested", "Aurora style: native context menu requested"},
+            {"ACL aurora-style: native dialog requested", "Aurora style: native dialog requested"},
+            {"ACL aurora-style: native dialog icon requested", "Aurora style: native dialog icon requested"},
+            {"ACL aurora-style: native time picker requested", "Aurora style: native time picker requested"},
+            {"ACL aurora-style: native time picker close requested", "Aurora style: native time picker close requested"},
+            {"ACL aurora-style: native date picker requested", "Aurora style: native date picker requested"},
+            {"ACL aurora-style: native date picker close requested", "Aurora style: native date picker close requested"},
+            {"ACL aurora-style: native toast requested", "Aurora style: native toast requested"},
+            {"ACL aurora-style: native toast close requested", "Aurora style: native toast close requested"},
+            {"ACL aurora-style: native progress dialog requested", "Aurora style: native progress dialog requested"},
+            {"ACL aurora-style: native progress dialog close requested", "Aurora style: native progress dialog close requested"},
+            {"ACL aurora-style: native dialog choices requested", "Aurora style: native dialog choices requested"},
+            {"ACL aurora-style: native menu close requested", "Aurora style: native menu close requested"},
+            {"ACL aurora-style: native context menu close requested", "Aurora style: native context menu close requested"},
+            {"ACL aurora-style: native dialog close requested", "Aurora style: native dialog close requested"},
+            {"ACL aurora-style: native appcompat dialog requested", "Aurora style: native AppCompat dialog requested"},
+            {"ACL aurora-style: native appcompat dialog icon requested", "Aurora style: native AppCompat dialog icon"},
+            {"ACL aurora-style: native appcompat dialog choices requested", "Aurora style: native AppCompat dialog choices"},
+            {"ACL aurora-style: native appcompat dialog close requested", "Aurora style: native AppCompat dialog closed"},
+            {"ACL aurora-style: native appcompat dialog unavailable", "Aurora style: native AppCompat dialog unavailable"},
+            {"ACL aurora-style: appcompat dialog kept Android: links", "Aurora style: AppCompat dialog kept Android"},
+            {"ACL aurora-style: native compose dialog requested", "Aurora style: native Compose dialog requested"},
+            {"ACL aurora-style: native compose dialog choices requested", "Aurora style: native Compose dialog choices"},
+            {"ACL aurora-style: native compose dialog close requested", "Aurora style: native Compose dialog closed"},
+            {"ACL aurora-style: native compose dialog unavailable", "Aurora style: native Compose dialog unavailable"},
+            {"ACL aurora-style: compose dialog kept Android: editor", "Aurora style: Compose dialog kept Android"},
+            {"ACL aurora-style: switchcompat hook ready", "Aurora style: SwitchCompat hook ready"},
+            {"ACL aurora-style: switchcompat native", "Aurora style: SwitchCompat native"},
+            {"ACL aurora-style: switchcompat kept Android: on/off text", "Aurora style: SwitchCompat kept Android"},
+            {"ACL aurora-style: material progress hook ready", "Aurora style: Material progress hook ready"},
+            {"ACL aurora-style: material progress native requested: circle", "Aurora style: Material progress native requested"},
+            {"ACL aurora-style: material progress kept Android: right-to-left track", "Aurora style: Material progress kept Android"},
+            {"ACL aurora-style: button subclass override", nullptr},
+            {"ACL aurora-style: text field subclass override", "Aurora style: text field subclass override"},
+            {"ACL aurora-style: compound button subclass override", "Aurora style: compound button subclass override"},
+            {"ACL aurora-style: seekbar subclass override", "Aurora style: seekbar subclass override"},
+            {"ACL aurora-style: seekbar silica geometry", "Aurora style: seekbar silica geometry"},
+            {"ACL aurora-style: controls silica geometry", "Aurora style: controls silica geometry"},
+            {"ACL aurora-style: choice silica geometry", "Aurora style: choice silica geometry"},
+            {"ACL aurora-style: switch silica geometry", "Aurora style: switch silica geometry"},
+            {"ACL aurora-style: spinner silica geometry", "Aurora style: spinner silica geometry"},
+            {"ACL aurora-style: text field silica geometry", "Aurora style: text field silica geometry"},
+            {"ACL aurora-style: spinner subclass override", "Aurora style: spinner subclass override"},
+            {"ACL aurora-style: imagebutton subclass override", "Aurora style: imagebutton subclass override"},
+            {"ACL aurora-style: togglebutton subclass override", "Aurora style: togglebutton subclass override"},
+            {"ACL aurora-style: checked text subclass override", "Aurora style: checked text subclass override"},
+            {"ACL aurora-style: switch subclass override", "Aurora style: switch subclass override"},
+            {"ACL aurora-style: linear progress subclass override", "Aurora style: linear progress subclass override"},
+            {"ACL aurora-style: popup surface drawn", "Aurora style: popup surface drawn"},
+            {"ACL aurora-style: popup item highlight drawn", "Aurora style: popup item highlight"},
+            {"ACL aurora-style: toast surface drawn", "Aurora style: toast surface drawn"},
+            {"ACL aurora-style: vector rtl mirrored", "Aurora style: vector RTL mirrored"},
+            {"gfx: Aurora Canvas preserves application colors", "Aurora Canvas: original colors"},
+            {"ACL native-font: Aurora font active", "Aurora font: active"},
+            {"Overscroll edge visuals suppressed", "Aurora: overscroll visuals off"},
+            {"System foreground and control roles use neutral palettes", "Aurora style: neutral system roles"},
+            {"Back preview: frosted glass active", "Back preview: frosted glass active"},
+            {"Back preview: history push", "Back preview: history push"},
+            {"Back preview: history pop", "Back preview: history pop"},
+            {"Back preview: Compose navigation observer ready", "Back preview: Compose observer ready"},
+            {"Back preview: Compose navigation not identified", "Back preview: Compose stack unavailable"},
+            {"Back preview: Compose navigation hook unavailable", "Back preview: Compose hook unavailable"},
+            {"Back preview: Compose navigation unavailable", "Back preview: Compose observer unavailable"},
+            {"Back preview: Compose navigation observer stopped", "Back preview: Compose observer stopped"},
+            {"Back preview: Compose navigation ambiguous", "Back preview: multiple Compose stacks"},
+            {"Back preview: synthetic glass fallback", "Back preview: synthetic glass fallback"},
+            {"Back preview: synthetic glass fade started", "Back preview: glass fade started"},
+            {"Back preview: blur fade started", "Back preview: blur fade started"},
+            {"Back gesture: app requested background", "Back gesture: app requested background"},
+            {"Back gesture: minimize requested", "Back gesture: minimize requested"},
+            {"Back gesture: window deactivated", "Back gesture: window deactivated"},
+            {"Back gesture: window reactivated", "Back gesture: window reactivated"},
+            {"Back gesture: window is still active after minimize request", "Back gesture: window still active"},
+            {"Embedded preview: returning to manager after Android Back.", nullptr},
+            {"ACL microphone: started", "Microphone: started"},
+            {"ACL microphone: first PCM", "Microphone: first PCM"},
+            {"ACL microphone: start failed", "Microphone: start failed"},
+            {"ACL microphone: input stopped", "Microphone: input stopped"},
+            {"ACL microphone: stopped", "Microphone: stopped"},
+            {"ACL microphone: permission denied", "Microphone: permission denied"},
+            {"ACL aurora-style: dialog choice platform drawn", "Aurora style: dialog choice platform"},
+            {"ACL aurora-style: checked list item platform drawn", "Aurora style: checked list item platform"},
+            {"ACL aurora-style: spinner list item platform drawn", "Aurora style: spinner list item platform"},
+            {"ACL aurora-style: button platform drawn", nullptr},
+            {"ACL background: nearest alarm wake armed", nullptr},
+            {"ACL background: alarm wake started without window", nullptr},
+            {"ACL background: alarm wake registration failed; periodic fallback", nullptr},
+            {"ACL background: alarm wake cancellation failed; periodic fallback", nullptr},
+            {"ACL background: alarm wake close timed out; periodic fallback", nullptr},
+            {"ACL background: future alarm wake deferred; periodic fallback", nullptr},
+        };
+        for (const auto &event : events) {
+            check(ErrorLog::clearCurrentLog(&error), "clear overlay between events");
+            ErrorLog::record(QStringLiteral("Qt"), QString::fromLatin1(event[0]) + QStringLiteral(" PRIVATE"), false);
+            if (!event[1]) {
+                check(ErrorLog::overlayText().isEmpty(), "retired events do not enter test overlay");
+                continue;
+            }
+            if (!ErrorLog::overlayText().contains(QString::fromLatin1(event[1])))
+                std::fprintf(stderr, "Missing overlay event: %s\n", event[0]);
+            check(ErrorLog::overlayText().contains(QString::fromLatin1(event[1])) &&
+                  !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+                  "overlay reports fixed events without raw details");
+        }
+        check(ErrorLog::clearCurrentLog(&error), "clear slow frame trace");
+        const QString slowFrame = QStringLiteral(
+            "slow frame: run_ns=1000000000 id=17 start_ns=2000000000 draw_ns=2070000000 end_ns=2090000000"
+            " wall_ms=90.000 cpu_ms=15.000 cpu_available=1 layout_ms=70.000 draw_ms=20.000"
+            " layout_cpu_ms=5.000 draw_cpu_ms=10.000 wait_ms=30.000 monitor_ms=3.000"
+            " host_ms=4.000 present_ms=2.000 samples=1 missed=0 suppressed=2 probe_ms=0.021");
+        ErrorLog::record(QStringLiteral("Qt"), slowFrame + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(slowFrame),
+              "reject slow-frame suffix in overlay and safe report");
+        ErrorLog::record(QStringLiteral("controller stderr"), slowFrame.left(80), false);
+        check(ErrorLog::overlayText().isEmpty(), "wait for complete slow-frame summary");
+        ErrorLog::record(QStringLiteral("controller stderr"), slowFrame.mid(80) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("UI #17: 90.000 ms, CPU 15.000 ms; layout 70.000, draw 20.000")) &&
+              ErrorLog::report().contains(slowFrame), "retain numeric slow frame summary");
+        check(ErrorLog::clearCurrentLog(&error), "clear raw stack probe");
+        ErrorLog::record(QStringLiteral("controller stderr"),
+                         QStringLiteral("slow frame stack: run_ns=1 id=17 at_ns=2050000000 phase=layout frames=1: PRIVATE.method\n"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(QStringLiteral("PRIVATE.method")),
+              "raw slow frame stacks stay out of overlay and safe report");
+        ErrorLog::record(QStringLiteral("Qt"), QString(slowFrame).replace(
+                         QStringLiteral("cpu_available=1"), QStringLiteral("cpu_available=0")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("CPU unavailable")), "do not present missing CPU clock as zero cost");
+        check(ErrorLog::clearCurrentLog(&error), "clear frame text-call counter");
+        ErrorLog::record(QStringLiteral("Qt"), slowFrame + QStringLiteral(" text_calls=17"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("UI #17: 90.000 ms, CPU 15.000 ms; layout 70.000, draw 20.000; text calls 17")),
+              "show optional text-call counter in the slow-frame overlay");
+        const QString sched = QStringLiteral(
+            "slow frame sched: run_ns=1000000000 id=17 voluntary=12 involuntary=3 minor_faults=40 major_faults=2");
+        ErrorLog::record(QStringLiteral("Qt"), sched + QStringLiteral(" PRIVATE"), false);
+        check(!ErrorLog::overlayText().contains(QStringLiteral("waits")) && !ErrorLog::report().contains(sched),
+              "reject slow-frame scheduling suffix");
+        ErrorLog::record(QStringLiteral("Qt"), sched, false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "UI #17: 90.000 ms, CPU 15.000 ms; layout 70.000, draw 20.000; text calls 17;"
+                  " waits 12, preempted 3, faults 40/2")) &&
+              ErrorLog::report().contains(sched),
+              "append slow-frame scheduling counts to the frame's overlay line");
+        check(ErrorLog::clearCurrentLog(&error), "clear frame deadline counters");
+        const QString budget = QStringLiteral(
+            "frame budget: run_ns=1 start_ns=100 end_ns=5000000100 frames=240 over33ms=7 over50ms=2"
+            " max_wall_ms=78.000 max_layout_ms=33.001 max_draw_ms=60.000 max_host_ms=50.000");
+        ErrorLog::record(QStringLiteral("Qt"), budget + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(budget),
+              "reject frame deadline suffix");
+        ErrorLog::record(QStringLiteral("controller stderr"), budget.left(70), false);
+        check(ErrorLog::overlayText().isEmpty(), "wait for complete frame deadline report");
+        ErrorLog::record(QStringLiteral("controller stderr"), budget.mid(70) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "UI budget: >33 ms 7/240, max 78.000 ms; layout 33.001, draw 60.000, host 50.000")) &&
+              ErrorLog::report().contains(budget), "retain all-frame deadline counts in overlay and safe report");
+        check(ErrorLog::clearCurrentLog(&error), "clear Back capture timing");
+        ErrorLog::record(QStringLiteral("Qt"), QStringLiteral("Back preview: snapshot_ms=12"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("Back capture: 12 ms")),
+              "show Back capture time in the test overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear graphics frame probe");
+        const QString gfxProbe = QStringLiteral(
+            "gfx: frame-probe v=1 seq=17 status=queued start_ns=2000000000 end_ns=2090000000"
+            " total_ns=90000000 cpu_ns=72000000 cpu_ok=1"
+            " setup_ns=1000000 end_record_ns=2000000 prepare_ns=3000000 snapshot_ns=50000000"
+            " lock_ns=4000000 busy_ns=20000000 validate_ns=3000000 publish_ns=7000000 inline_ns=0"
+            " nodes=256 bitmaps=4 bitmap_bytes=4096 outline_bytes=64 root_bytes=320 prev_seq=16"
+            " capacity=16 dropped=2 threshold_ns=50000000");
+        ErrorLog::record(QStringLiteral("Qt"), gfxProbe + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(gfxProbe),
+              "reject graphics probe with private suffix");
+        ErrorLog::record(QStringLiteral("controller stderr"), gfxProbe.left(100), false);
+        check(ErrorLog::overlayText().isEmpty(), "wait for complete graphics probe");
+        ErrorLog::record(QStringLiteral("controller stderr"), gfxProbe.mid(100) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "Gfx #17 queued: 90.00 ms, CPU 72.00 ms; snapshot 50.00 ms; lost 2")) &&
+              ErrorLog::report().contains(gfxProbe), "retain phase timings and expose largest exclusive phase");
+        check(ErrorLog::clearCurrentLog(&error), "clear graphics snapshot detail");
+        const QString gfxSnapshot = gfxProbe + QStringLiteral(
+            " snapshot_lock_ns=1000000 snapshot_writer_ns=2000000 snapshot_settle_ns=3000000");
+        ErrorLog::record(QStringLiteral("Qt"), gfxSnapshot, false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("snap lock/writer/settle 1.00/2.00/3.00 ms")) &&
+              ErrorLog::report().contains(gfxSnapshot), "snapshot detail reaches overlay and safe report");
+        check(ErrorLog::clearCurrentLog(&error), "clear invalid snapshot detail");
+        ErrorLog::record(QStringLiteral("Qt"), gfxSnapshot + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(gfxSnapshot),
+              "snapshot detail rejects private suffix");
+        check(ErrorLog::clearCurrentLog(&error), "clear GPU capture detail");
+        const QString gfxCapture = gfxSnapshot + QStringLiteral(" snapshot_gpu_capture_ns=4000000");
+        ErrorLog::record(QStringLiteral("Qt"), gfxCapture, false);
+        check(ErrorLog::overlayText().contains(
+                  QStringLiteral("snap lock/writer/settle 1.00/2.00/3.00 ms, GPU capture 4.00 ms")) &&
+              ErrorLog::report().contains(gfxCapture), "current core probe with GPU capture reaches overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear graphics CPU availability");
+        ErrorLog::record(QStringLiteral("Qt"), QString(gfxProbe).replace(
+                         QStringLiteral("cpu_ok=1"), QStringLiteral("cpu_ok=0")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("CPU unavailable")),
+              "missing graphics CPU time is not presented as zero cost");
+        check(ErrorLog::clearCurrentLog(&error), "clear graphics wait attribution");
+        ErrorLog::record(QStringLiteral("Qt"), QString(gfxProbe).replace(
+                         QStringLiteral("snapshot_ns=50000000"), QStringLiteral("snapshot_ns=0")).replace(
+                         QStringLiteral("busy_ns=20000000"), QStringLiteral("busy_ns=70000000")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("wait 70.00 ms")),
+              "previous-renderer wait is not attributed to snapshot work");
+        for (const QString &invalid : {
+                 QString(gfxProbe).replace(QStringLiteral("v=1"), QStringLiteral("v=2")),
+                 QString(gfxProbe).replace(QStringLiteral("status=queued"), QStringLiteral("status=PRIVATE")),
+                 QString(gfxProbe).replace(QStringLiteral("cpu_ok=1"), QStringLiteral("cpu_ok=2")),
+                 QString(gfxProbe).replace(QStringLiteral("snapshot_ns=50000000"), QStringLiteral("snapshot_ns=-1")),
+                 QString(gfxProbe).replace(QStringLiteral("capacity=16"), QStringLiteral("capacity=17")),
+                 gfxProbe + QString(4096, QLatin1Char('0'))}) {
+            check(ErrorLog::clearCurrentLog(&error), "clear invalid graphics probe");
+            ErrorLog::record(QStringLiteral("Qt"), invalid, false);
+            check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(invalid),
+                  "reject unknown or malformed graphics wire data");
+        }
+        check(ErrorLog::clearCurrentLog(&error), "clear renderer frame probe");
+        const QString gfxRender = QStringLiteral(
+            "gfx: frame-render v=1 parent_seq=17 role=current seq=17 status=scene-submitted"
+            " producer_end_ns=2090000000 start_ns=2092000000 replay_end_ns=2112000000 end_ns=2117000000"
+            " total_ns=25000000 replay_ns=20000000 present_ns=5000000 cpu_ns=18000000 cpu_ok=1"
+            " dispatch_ns=2000000 log_start_ns=2090000000 log_end_ns=2091000000 log_overlap_ns=1000000");
+        ErrorLog::record(QStringLiteral("Qt"), gfxRender + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(gfxRender),
+              "reject renderer probe with private suffix");
+        ErrorLog::record(QStringLiteral("controller stderr"), gfxRender.left(90), false);
+        check(ErrorLog::overlayText().isEmpty(), "wait for complete renderer probe");
+        ErrorLog::record(QStringLiteral("controller stderr"), gfxRender.mid(90) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "Render #17 current/Gfx #17 scene-submitted: queue 2.00, replay 20.00, present 5.00 ms; log overlap 1.00 ms")) &&
+              ErrorLog::report().contains(gfxRender), "distinguish dispatch, execution and logger overlap");
+        check(ErrorLog::clearCurrentLog(&error), "clear previous renderer probe");
+        ErrorLog::record(QStringLiteral("Qt"), QString(gfxRender).replace(
+                         QStringLiteral("role=current seq=17"), QStringLiteral("role=previous seq=16")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("Render #16 previous/Gfx #17")),
+              "previous renderer retains its own sequence and parent correlation");
+        for (const QString &invalid : {
+                 QString(gfxRender).replace(QStringLiteral("role=current"), QStringLiteral("role=PRIVATE")),
+                 QString(gfxRender).replace(QStringLiteral("status=scene-submitted"), QStringLiteral("status=PRIVATE")),
+                 QString(gfxRender).replace(QStringLiteral("dispatch_ns=2000000"), QStringLiteral("dispatch_ns=2.0")),
+                 QString(gfxRender).replace(QStringLiteral("cpu_ok=1"), QStringLiteral("cpu_ok=2"))}) {
+            check(ErrorLog::clearCurrentLog(&error), "clear invalid renderer probe");
+            ErrorLog::record(QStringLiteral("Qt"), invalid, false);
+            check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(invalid),
+                  "reject unknown or malformed renderer wire data");
+        }
+        check(ErrorLog::clearCurrentLog(&error), "clear core graphics probes");
+        check(ErrorLog::startCoreChannel(&error), "start core graphics probe channel");
+        const QByteArray coreProbe = gfxProbe.toLatin1(), coreRender = gfxRender.toLatin1();
+        std::thread probeSender([&]() {
+            ErrorLog::sendCoreLine(MEGLER_LOG_INFO, coreProbe.constData());
+            ErrorLog::sendCoreLine(MEGLER_LOG_INFO, coreRender.constData());
+        });
+        probeSender.join();
+        QElapsedTimer probeTimer;
+        probeTimer.start();
+        while (probeTimer.elapsed() < 1000 && !ErrorLog::report().contains(gfxRender)) {
+            app.processEvents();
+            QThread::msleep(1);
+        }
+        check(ErrorLog::report().contains(gfxProbe) && ErrorLog::report().contains(gfxRender) &&
+              ErrorLog::overlayText().contains(QStringLiteral("snapshot 50.00 ms")) &&
+              ErrorLog::overlayText().contains(QStringLiteral("log overlap 1.00")),
+              "worker probes reach overlay and safe report through the real core channel");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC breakdown");
+        const QString gcBreakdown = QStringLiteral(
+            "gc breakdown: request_ns=1000000000 collector_id=3 main=0"
+            " root_segments=4 root_wall_sum_ms=20.000 root_cpu_sum_ms=18.000"
+            " graph_segments=4 graph_wall_sum_ms=100.000 graph_cpu_sum_ms=80.000"
+            " other_roots_ms=1.000 stacks_ms=2.000 cpu_available=1 wait_available=0");
+        ErrorLog::record(QStringLiteral("Qt"), gcBreakdown + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(gcBreakdown),
+              "reject GC breakdown with private suffix");
+        ErrorLog::record(QStringLiteral("controller stderr"), gcBreakdown.left(70), false);
+        check(ErrorLog::overlayText().isEmpty(), "wait for complete GC breakdown");
+        ErrorLog::record(QStringLiteral("controller stderr"), gcBreakdown.mid(70) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(
+                  QStringLiteral("GC worker sums: roots 20.000 ms, graph 100.000 ms; CPU 18.000/80.000 ms")) &&
+              ErrorLog::report().contains(gcBreakdown), "report numeric GC worker sums");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC breakdown with missing CPU");
+        ErrorLog::record(QStringLiteral("Qt"), QString(gcBreakdown).replace(
+                         QStringLiteral("cpu_available=1"), QStringLiteral("cpu_available=0")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("CPU unavailable")),
+              "do not report partial GC CPU sums as complete");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC timing records");
+        const QString gcInterval = QStringLiteral(
+            "gc interval: mode=alongside-first request_ns=1000000000 stop_begin_ns=1001000000"
+            " stopped_ns=1002000000 resumed_ns=1003000000 heap_unlocked_ns=1004000000 ok=1");
+        const QString gcBarrier = QStringLiteral(
+            "gc barrier: request_ns=1000000000 first_stop_ms=2.000 second_stop_ms=3.500"
+            " post_resume_heap_ms=0.600 pending_objects=42 fresh_objects=30 precleaned_objects=900"
+            " preclean_rounds=2 preclean_ms=1.250 classes_alongside_ms=6.750");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" PRIVATE"), false);
+        check(!ErrorLog::report().contains(gcBarrier), "reject malformed GC barrier record");
+        ErrorLog::record(QStringLiteral("Qt"), gcInterval, false);
+        ErrorLog::record(QStringLiteral("controller stderr"), gcBarrier.left(28), false);
+        ErrorLog::record(QStringLiteral("controller stderr"), gcBarrier.mid(28) + QLatin1Char('\n'), false);
+        check(ErrorLog::report().contains(gcInterval) && ErrorLog::report().contains(gcBarrier)
+              && ErrorLog::overlayText().contains(QStringLiteral(
+                  "GC stops 2.000/3.500 ms; changed 42, new 30; precleaned 900 in 2 rounds, 1.250 ms; classes alongside 6.750 ms"))
+              && !ErrorLog::overlayText().contains(QStringLiteral("gc interval")),
+              "GC barrier summary reaches the overlay, the interval the report only");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier record");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" dirty_classes=17"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("classes alongside 6.750 ms; dirty classes 17")),
+              "GC barrier dirty classes reach the overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier dirty classes");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" dirty_classes=17 marked_alongside_ms=21.400"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("dirty classes 17; marked alongside 21.400 ms")),
+              "GC barrier marking time reaches the overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier marking time");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" dirty_classes=17 marked_alongside_ms=21.400"
+                                                                          " sweep_alongside_ms=4.300 sweep_end_locked_ms=0.200"
+                                                                          " decommitted_blocks=12"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "marked alongside 21.400 ms; heap locked after resume 0.600 ms, swept alongside 4.300 ms, end locked 0.200 ms")),
+              "GC barrier sweep alongside reaches the overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier sweep alongside");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" marked_alongside_ms=21.400 sweep_alongside_ms=4.300"), false);
+        check(!ErrorLog::overlayText().contains(QStringLiteral("swept alongside")),
+              "reject a GC barrier record with a partial sweep");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier partial sweep");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" dirty_classes=17 marked_alongside_ms=21.400"
+                                                                          " sweep_alongside_ms=4.300 sweep_end_locked_ms=0.200"
+                                                                          " decommitted_blocks=12 first_to_stop_ms=0.750"
+                                                                          " second_to_stop_ms=1.100 first_resume_ms=0.300"
+                                                                          " second_resume_ms=0.420"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "end locked 0.200 ms; to stop 0.750/1.100 ms, resume 0.300/0.420 ms")),
+              "GC barrier stop and resume times reach the overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier stop times");
+        ErrorLog::record(QStringLiteral("Qt"), gcBarrier + QStringLiteral(" dirty_classes=17 marked_alongside_ms=21.400"
+                                                                          " sweep_alongside_ms=4.300 sweep_end_locked_ms=0.200"
+                                                                          " decommitted_blocks=12 first_to_stop_ms=0.750"
+                                                                          " second_to_stop_ms=1.100 first_resume_ms=0.300"
+                                                                          " second_resume_ms=0.420 threads_stopped=41"
+                                                                          " threads_held=37 dvm_stacks_skipped=9"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "resume 0.300/0.420 ms; held without a signal 37 of 41 threads; unchanged DVM stacks skipped 9")),
+              "GC barrier held threads and unchanged DVM stacks reach the overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear GC barrier held threads");
+        ErrorLog::record(QStringLiteral("Qt"), QStringLiteral(
+                             "gc: slow to stop: \"OkHttp https://example.com/private\", 12.5 ms after the stop was asked,"
+                             " the last of 41 threads (waiting on a monitor)"), true);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "GC slow to stop: 12.5 ms, the last of 41 threads, waiting on a monitor"))
+              && !ErrorLog::overlayText().contains(QStringLiteral("example.com")),
+              "GC slow stop reaches the overlay without the thread's name");
+        check(ErrorLog::clearCurrentLog(&error), "clear frame timings");
+        ErrorLog::record(QStringLiteral("Qt"), QStringLiteral(
+            "Native WebView frames: textures=80 elapsed_ms=2500 target=60"), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("WebView: 32.0 textures/s; target 60")),
+              "WebView texture cadence uses actual elapsed time, not scene swaps");
+        check(ErrorLog::clearCurrentLog(&error), "clear WebView timings");
+        const QString timing = QStringLiteral(
+            "Native scene frame timing: elapsed_s=5.002 swaps=120 fps=23.99 interval_samples=119"
+            " p50_ms=20.00 p95_ms=38.00 p99_ms=90.00 max_ms=120.00"
+            " max_utc=2026-01-01T10:20:30.123Z over33=9 over50=3 dropped=0 min_ms=10.00 mean_ms=25.00");
+        ErrorLog::record(QStringLiteral("Qt"), timing + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty(), "reject malformed frame timing");
+        ErrorLog::record(QStringLiteral("Qt"), timing, false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("Scene: 23.99 FPS, max 120.00 ms, >33 9, >50 3")),
+              "frame timing appears in overlay");
+        check(ErrorLog::clearCurrentLog(&error), "clear GPU counters");
+        const QString gpu = QStringLiteral(
+            "Native scene GPU: frames=10 hooked=10 draws=30 draw_max=4 state_calls=50"
+            " uploads=2 upload_bytes=640 upload_max_bytes=512"
+            " transports=10 transport_failed=0 transport_us=12300 transport_max_us=2000 transport_bytes=6144000"
+            " upload_unknown=0");
+        ErrorLog::record(QStringLiteral("Qt"), gpu + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty(), "reject malformed GPU counter suffix");
+        ErrorLog::record(QStringLiteral("controller stderr"), gpu.left(40), false);
+        check(ErrorLog::overlayText().isEmpty(), "wait for complete GPU counters");
+        ErrorLog::record(QStringLiteral("controller stderr"), gpu.mid(40) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(
+                  QStringLiteral("GPU/frame: draws 3.0 max 4, upload 64 B; EGL 1.23 ms max 2.00, failed 0")) &&
+              ErrorLog::report().contains(gpu),
+              "GPU counters reach the overlay and safe report through fragmented worker logs");
+        check(ErrorLog::clearCurrentLog(&error), "clear partial upload counters");
+        ErrorLog::record(QStringLiteral("Qt"), QString(gpu).replace(
+            QStringLiteral("upload_unknown=0"), QStringLiteral("upload_unknown=2")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("partial: 2 unknown")),
+              "unsupported upload formats are not presented as complete byte counts");
+        check(ErrorLog::clearCurrentLog(&error), "clear unavailable GPU counters");
+        ErrorLog::record(QStringLiteral("Qt"), QString(gpu).replace(
+            QStringLiteral("hooked=10"), QStringLiteral("hooked=0")), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral("GL counters unavailable")),
+              "uninstrumented frames do not claim zero GPU work");
+        check(ErrorLog::clearCurrentLog(&error), "clear scene wire counters");
+        const QString wire = QStringLiteral(
+            "Native scene wire: frames=4 failed=0 bytes=409600 bytes_max=307200 inline=2 inline_bytes=262144"
+            " reused=6 reused_bytes=786432 evicted=1 decode_us=8000 decode_max_us=5000");
+        ErrorLog::record(QStringLiteral("Qt"), wire + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(wire),
+              "reject malformed scene wire counters");
+        ErrorLog::record(QStringLiteral("controller stderr"), wire + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(QStringLiteral(
+                  "Wire/frame: 100.0 KB (max 300 KB); bitmaps sent 0.50, reused 1.50; decode 2.00 ms (max 5.00), failed 0")) &&
+              ErrorLog::report().contains(wire),
+              "scene wire counters reach the overlay and safe report");
+        for (const QString &kind : {QStringLiteral("dynamic"), QStringLiteral("cover-available")}) {
+            for (const QString &invalid : {QStringLiteral("-1"), QStringLiteral("abc"),
+                                           QStringLiteral("12345678901"), QStringLiteral("2 PRIVATE")}) {
+                check(ErrorLog::clearCurrentLog(&error), "clear invalid shortcut count");
+                const QString line = QStringLiteral("SHORTCUTS %1=%2").arg(kind, invalid);
+                ErrorLog::record(QStringLiteral("Android"), line, false);
+                ErrorLog::record(QStringLiteral("Android"), QStringLiteral("I/Megler: ") + line, false);
+                ErrorLog::record(QStringLiteral("controller stderr"), line + QLatin1Char('\n'), false);
+                check(ErrorLog::overlayText().isEmpty() && !ErrorLog::report().contains(line),
+                      "reject malformed shortcut counts and private suffixes");
+            }
+            for (const QString &count : {QStringLiteral("0"), QStringLiteral("2")}) {
+                check(ErrorLog::clearCurrentLog(&error), "clear shortcut counts");
+                const QString line = QStringLiteral("SHORTCUTS %1=%2").arg(kind, count);
+                const QString android = QStringLiteral("I/Megler: ") + line;
+                ErrorLog::record(QStringLiteral("Android"), android, false);
+                check(ErrorLog::overlayText().contains(line) && ErrorLog::report().contains(android),
+                      "report Android shortcut counts without labels or ids");
+                check(ErrorLog::clearCurrentLog(&error), "clear fragmented shortcut count");
+                ErrorLog::record(QStringLiteral("controller stderr"), line.left(10), false);
+                check(ErrorLog::overlayText().isEmpty(), "wait for complete shortcut count");
+                ErrorLog::record(QStringLiteral("controller stderr"), line.mid(10) + QLatin1Char('\n'), false);
+                check(ErrorLog::overlayText().contains(line) && ErrorLog::report().contains(line),
+                      "reassemble native shortcut counts");
+            }
+        }
+        const QString bitmapLine = QStringLiteral(
+            "ACL video bitmap: interval_ms=3000 frames=30 gpu=20 cpu=7 other=3 slow=4"
+            " total_us=100000 max_us=20000 prep_us=100 setup_us=200 draw_us=300"
+            " end_us=400 fence_us=500 cleanup_us=600");
+        const QString bitmapCounts = QStringLiteral("Video bitmap: frames 30, GPU 20, CPU 7, other 3");
+        const QString bitmapSlow = QStringLiteral("Video bitmap: >10ms 4, max us 20000");
+        const QString bitmapStages = QStringLiteral(
+            "GPU bitmap sum us: prep 100, setup 200, draw 300, end 400, fence 500, cleanup 600");
+        QStringList malformedBitmap;
+        malformedBitmap << bitmapLine + QStringLiteral(" PRIVATE")
+                        << QStringLiteral("PRIVATE ") + bitmapLine
+                        << bitmapLine + QString(4100, QLatin1Char(' '));
+        for (const QString &invalid : {QStringLiteral("-1"), QStringLiteral("abc"),
+                                       QStringLiteral("123456789012345678901")}) {
+            QString malformed = bitmapLine;
+            malformed.replace(QStringLiteral("interval_ms=3000"), QStringLiteral("interval_ms=") + invalid);
+            malformedBitmap << malformed;
+        }
+        QString reordered = bitmapLine;
+        reordered.replace(QStringLiteral("gpu=20 cpu=7"), QStringLiteral("cpu=7 gpu=20"));
+        malformedBitmap << reordered;
+        for (const QString &invalid : malformedBitmap) {
+            check(ErrorLog::clearCurrentLog(&error), "clear malformed bitmap metric");
+            ErrorLog::record(QStringLiteral("Android"), invalid, false);
+            ErrorLog::record(QStringLiteral("controller stderr"), invalid + QLatin1Char('\n'), false);
+            check(!ErrorLog::overlayText().contains(bitmapCounts) && !ErrorLog::report().contains(bitmapLine),
+                  "reject malformed or private bitmap metrics");
+        }
+        check(ErrorLog::clearCurrentLog(&error), "clear bitmap metric");
+        ErrorLog::record(QStringLiteral("controller stderr"), bitmapLine.left(40), false);
+        check(!ErrorLog::overlayText().contains(bitmapCounts) && !ErrorLog::report().contains(bitmapLine),
+              "do not report incomplete bitmap metrics");
+        ErrorLog::record(QStringLiteral("controller stderr"), bitmapLine.mid(40) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(bitmapCounts) &&
+              ErrorLog::overlayText().contains(bitmapSlow) &&
+              ErrorLog::overlayText().contains(bitmapStages) &&
+              ErrorLog::report().contains(bitmapLine), "reassemble and report bitmap metric");
+        check(ErrorLog::clearCurrentLog(&error), "clear bitmap metric for direct source");
+        ErrorLog::record(QStringLiteral("Android"), bitmapLine, false);
+        check(ErrorLog::overlayText().contains(bitmapCounts) &&
+              ErrorLog::overlayText().contains(bitmapStages) && ErrorLog::report().contains(bitmapLine),
+              "report direct bitmap metric");
+        const QString gpuLine = QStringLiteral(
+            "ACL video gpu: interval_ms=3000 frames=30 gpu=20 fallback=10");
+        const QString gpuCounts = QStringLiteral("Video NV12: GPU 20, CPU fallback 10");
+        QStringList malformedGpu;
+        malformedGpu << gpuLine + QStringLiteral(" PRIVATE")
+                     << QStringLiteral("PRIVATE ") + gpuLine
+                     << gpuLine + QString(4100, QLatin1Char(' '));
+        for (const QString &invalid : {QStringLiteral("-1"), QStringLiteral("abc"),
+                                       QStringLiteral("123456789012345678901")}) {
+            QString malformed = gpuLine;
+            malformed.replace(QStringLiteral("gpu=20"), QStringLiteral("gpu=") + invalid);
+            malformedGpu << malformed;
+        }
+        QString reorderedGpu = gpuLine;
+        reorderedGpu.replace(QStringLiteral("gpu=20 fallback=10"),
+                             QStringLiteral("fallback=10 gpu=20"));
+        malformedGpu << reorderedGpu;
+        for (const QString &invalid : malformedGpu) {
+            check(ErrorLog::clearCurrentLog(&error), "clear malformed GPU metric");
+            ErrorLog::record(QStringLiteral("Android"), invalid, false);
+            ErrorLog::record(QStringLiteral("controller stderr"), invalid + QLatin1Char('\n'), false);
+            check(!ErrorLog::overlayText().contains(gpuCounts) && !ErrorLog::report().contains(gpuLine),
+                  "reject malformed or private GPU metrics");
+        }
+        check(ErrorLog::clearCurrentLog(&error), "clear GPU metric");
+        ErrorLog::record(QStringLiteral("controller stderr"), gpuLine.left(30), false);
+        check(!ErrorLog::overlayText().contains(gpuCounts) && !ErrorLog::report().contains(gpuLine),
+              "do not report incomplete GPU metrics");
+        ErrorLog::record(QStringLiteral("controller stderr"), gpuLine.mid(30) + QLatin1Char('\n'), false);
+        check(ErrorLog::overlayText().contains(gpuCounts) && ErrorLog::report().contains(gpuLine),
+              "reassemble and report GPU metric");
+        check(ErrorLog::clearCurrentLog(&error), "clear GPU metric for direct source");
+        ErrorLog::record(QStringLiteral("Android"), gpuLine, false);
+        check(ErrorLog::overlayText().contains(gpuCounts) && ErrorLog::report().contains(gpuLine),
+              "report direct GPU metric");
+        const char *metrics[][2] = {
+            {"ACL codec: nv12 performance: interval_ms=3000 frames=30 width=1920 height=1080 convert_us=2400 convert_max_us=300",
+             "NV12 max us: 300"},
+            {"I/ACLVideo: ACL codec: video post: path=surface interval_ms=3000 frames=30 post_us=900 post_max_us=80",
+             "Video surface post max us: 80"},
+            {"I/ACLVideo: ACL codec: video post: path=texture interval_ms=3000 frames=30 post_us=900 post_max_us=81",
+             "Video texture post max us: 81"},
+            {"I/ACLVideo: ACL codec: video stages: interval_ms=3000 frames=30 lock_us=900 lock_max_us=80 clear_us=600 clear_max_us=50 draw_us=1200 draw_max_us=100 post_us=300 post_max_us=20",
+             "Video max us: lock 80, clear 50, draw 100, post 20"},
+            {"ACL codec: nv12 slow: interval_ms=3000 frames=30 slow=2", "NV12 >10ms: 2"},
+            {"I/ACLVideo: ACL codec: video slow: path=surface interval_ms=3000 attempts=30 slow=3",
+             "Video surface >10ms: 3"},
+            {"I/ACLVideo: ACL codec: video slow: path=texture interval_ms=3000 attempts=30 slow=4",
+             "Video texture >10ms: 4"},
+            {"I/ACLVideo: ACL codec: video stages slow: interval_ms=3000 frames=30 lock=1 clear=2 draw=3 post=4",
+             "Video >10ms: lock 1, clear 2, draw 3, post 4"},
+            {"ACL codec: mpp slow: interval_ms=3000 push=30 pull=60 get=90 empty=60 copy=30 put=31 put_us=12000 put_max_us=11000 push_slow=1 pull_slow=2 get_slow=3 empty_slow=2 copy_slow=4 put_slow=5",
+             "MPP >10ms: push 1, pull 2, get 3, empty 2, copy 4, put 5"},
+        };
+        for (const auto &metric : metrics) {
+            const QString line = QString::fromLatin1(metric[0]);
+            check(ErrorLog::clearCurrentLog(&error), "clear metrics");
+            ErrorLog::record(QStringLiteral("Android"), line + QStringLiteral(" PRIVATE"), false);
+            for (const QString &invalid : {QStringLiteral("-1"), QStringLiteral("abc"),
+                                           QStringLiteral("123456789012345678901")}) {
+                QString malformed = line;
+                malformed.replace(QStringLiteral("interval_ms=3000"),
+                                  QStringLiteral("interval_ms=") + invalid);
+                ErrorLog::record(QStringLiteral("Android"), malformed, false);
+            }
+            ErrorLog::record(QStringLiteral("controller stderr"), line.left(20), false);
+            ErrorLog::record(QStringLiteral("controller stderr"), line.mid(20) + QStringLiteral(" PRIVATE\n"), false);
+            ErrorLog::record(QStringLiteral("controller stderr"), QStringLiteral("PRIVATE "), false);
+            ErrorLog::record(QStringLiteral("controller stderr"), line + QLatin1Char('\n'), false);
+            ErrorLog::record(QStringLiteral("controller stderr"), line + QString(4100, QLatin1Char(' ')), false);
+            ErrorLog::record(QStringLiteral("controller stderr"), QStringLiteral(" PRIVATE\n"), false);
+            check(!ErrorLog::overlayText().contains(QString::fromLatin1(metric[1])) &&
+                  !ErrorLog::report().contains(line), "reject metrics with extra fields");
+            ErrorLog::record(QStringLiteral("controller stderr"), line.left(20), false);
+            ErrorLog::record(QStringLiteral("controller stderr"), line.mid(20) + QLatin1Char('\n'), false);
+            check(ErrorLog::overlayText().contains(QString::fromLatin1(metric[1])) &&
+                  ErrorLog::report().contains(line), "reassemble safe stream metrics");
+            check(ErrorLog::clearCurrentLog(&error), "clear stream metrics");
+            ErrorLog::record(QStringLiteral("Android"), line, false);
+            check(ErrorLog::overlayText().contains(QString::fromLatin1(metric[1])) &&
+                  ErrorLog::report().contains(line), "report direct safe metrics");
+        }
+        return 0;
+    }
     if (argc == 3 && (QByteArray(argv[1]) == "--standalone-snapshot" ||
                       QByteArray(argv[1]) == "--standalone-snapshot-stress" ||
                       QByteArray(argv[1]) == "--standalone-snapshot-overflow" ||
@@ -170,14 +879,115 @@ int main(int argc, char **argv)
               ErrorLog::setDetailedEnabled(true, &error), "initialize local GPU diagnostic reporting");
         const QString old = QString::fromLatin1(FullGpuSummary);
         const QString current = old + QStringLiteral(" canvas_copies_gpu=3");
+        const QString direct = current + QStringLiteral(" canvas_copies_direct=2");
+        const QString fence = direct + QStringLiteral(" fence_waits=1 fence_samples=1 fence_us=123 fence_max_us=123");
+        const QString gpuFence = fence + QStringLiteral(" fence_gpu_orders=7");
+        const QString bitmap = QStringLiteral("gfx bitmap performance: stage=record samples=1 succeeded=1 "
+                                              "lock_us=100 other_us=20 host_us=0 max_lock_us=100");
+        const QString nativeRecord = QStringLiteral("gfx bitmap performance: stage=native_record samples=1 succeeded=1 "
+                                                    "lock_us=0 other_us=200 host_us=0 max_lock_us=0");
+        const QString nativeDraw = QStringLiteral("gfx bitmap performance: stage=native_draw samples=1 succeeded=1 "
+                                                  "lock_us=0 other_us=300 host_us=0 max_lock_us=0");
+        const QString fallback = QStringLiteral("gfx bitmap performance: stage=fallback samples=1 succeeded=1 "
+                                                "lock_us=0 other_us=100 host_us=400 max_lock_us=0");
+        const QString copyProfile = QStringLiteral("GPU direct copy profile: samples=1 prepare_us=10 setup_us=20 "
+                                                   "draw_us=30 restore_us=40 sync_us=50");
+        const QString copyRestore = QStringLiteral("GPU direct copy restore: samples=1 vertex_us=10 bindings_us=20 "
+                                                   "raster_us=30 enables_us=40 framebuffer_us=50");
+        const QString copyTargets = QStringLiteral("GPU direct copy targets: samples=10 consecutive=6 "
+                                                   "already_bound=2 default_fb=8");
         ErrorLog::record(QStringLiteral("Qt"), current + QStringLiteral(" PRIVATE-GPU"), false);
         ErrorLog::record(QStringLiteral("Qt"), old + QStringLiteral(" canvas_copies_gpu="), false);
+        ErrorLog::record(QStringLiteral("Qt"), current + QStringLiteral(" canvas_copies_direct=2 PRIVATE-GPU"), false);
+        ErrorLog::record(QStringLiteral("Qt"), current + QStringLiteral(" canvas_copies_direct="), false);
+        ErrorLog::record(QStringLiteral("Qt"), fence + QStringLiteral(" PRIVATE-GPU"), false);
+        ErrorLog::record(QStringLiteral("Android"), bitmap + QStringLiteral(" PRIVATE-GPU"), false);
+        ErrorLog::record(QStringLiteral("Android"), fallback + QStringLiteral(" PRIVATE-GPU"), false);
+        ErrorLog::record(QStringLiteral("Qt"), copyProfile + QStringLiteral(" PRIVATE-GPU"), false);
+        ErrorLog::record(QStringLiteral("Qt"), copyRestore + QStringLiteral(" PRIVATE-GPU"), false);
+        ErrorLog::record(QStringLiteral("Qt"), copyTargets + QStringLiteral(" PRIVATE-GPU"), false);
         check(!ErrorLog::report().contains(old), "malformed GPU summaries are not accepted");
         ErrorLog::record(QStringLiteral("Qt"), old, false);
         ErrorLog::record(QStringLiteral("Qt"), current, false);
+        ErrorLog::record(QStringLiteral("Qt"), direct, false);
+        ErrorLog::record(QStringLiteral("Qt"), fence, false);
+        ErrorLog::record(QStringLiteral("Android"), bitmap, false);
+        ErrorLog::record(QStringLiteral("Android"), nativeRecord, false);
+        ErrorLog::record(QStringLiteral("Android"), nativeDraw, false);
+        ErrorLog::record(QStringLiteral("Android"), fallback, false);
         const QString report = ErrorLog::report();
-        check(report.contains(old + QLatin1Char('\n')) && report.contains(current + QLatin1Char('\n')),
-              "old and new GPU counters are visible in safe diagnostics");
+        check(report.contains(old + QLatin1Char('\n')), "legacy GPU counters are visible");
+        check(report.contains(current + QLatin1Char('\n')), "GPU copy counters are visible");
+        check(report.contains(direct + QLatin1Char('\n')), "direct copy counters are visible");
+        check(report.contains(fence + QLatin1Char('\n')), "fence counters are visible");
+        check(report.contains(bitmap + QLatin1Char('\n')), "bitmap profile is visible");
+        check(report.contains(nativeRecord + QLatin1Char('\n')) && report.contains(nativeDraw + QLatin1Char('\n')) &&
+              report.contains(fallback + QLatin1Char('\n')) && !report.contains(QStringLiteral("PRIVATE-GPU")),
+              "new bitmap profiles are visible and malformed profiles are rejected");
+        check(ErrorLog::overlayText().contains(QStringLiteral("Bitmap record: samples 1, lock us 100")),
+              "bitmap profile reaches the overlay");
+        check(ErrorLog::overlayText().contains(QStringLiteral("Bitmap fallback: samples 1, lock us 0, other 100, host 400")),
+              "bitmap fallback profile reaches the overlay");
+        check(ErrorLog::overlayText().contains(QStringLiteral("Bitmap GPU fence: waits 1, samples 1, us 123, max 123")),
+              "fence counters reach the overlay");
+        ErrorLog::record(QStringLiteral("Qt"), gpuFence + QStringLiteral(" PRIVATE-GPU"), false);
+        check(!ErrorLog::report().contains(gpuFence), "reject GPU fence ordering suffix");
+        ErrorLog::record(QStringLiteral("Qt"), gpuFence, false);
+        check(ErrorLog::report().contains(gpuFence + QLatin1Char('\n')) &&
+              ErrorLog::overlayText().contains(QStringLiteral("; GPU queued 7")),
+              "distinguish GPU ordering from blocking CPU fence waits");
+        ErrorLog::record(QStringLiteral("Qt"), copyProfile, false);
+        check(ErrorLog::report().contains(copyProfile + QLatin1Char('\n')) &&
+              !ErrorLog::report().contains(QStringLiteral("PRIVATE-GPU")),
+              "direct-copy profile is accepted without private suffixes");
+        check(ErrorLog::overlayText().contains(QStringLiteral("GPU copy samples 1: prep 10, setup 20, draw 30, restore 40, sync 50 us")),
+              "direct-copy profile reaches the overlay");
+        ErrorLog::record(QStringLiteral("Qt"), copyRestore, false);
+        check(ErrorLog::report().contains(copyRestore + QLatin1Char('\n')) &&
+              !ErrorLog::report().contains(QStringLiteral("PRIVATE-GPU")),
+              "direct-copy restore profile is accepted without private suffixes");
+        check(ErrorLog::overlayText().contains(QStringLiteral("GPU restore samples 1: vertex 10, bindings 20, raster 30, enables 40, framebuffer 50 us")),
+              "direct-copy restore profile reaches the overlay");
+        ErrorLog::record(QStringLiteral("Qt"), copyTargets, false);
+        check(ErrorLog::report().contains(copyTargets + QLatin1Char('\n')) &&
+              !ErrorLog::report().contains(QStringLiteral("PRIVATE-GPU")),
+              "direct-copy target profile is accepted without private suffixes");
+        check(ErrorLog::overlayText().contains(QStringLiteral("GPU copy targets 10: consecutive 6, bound 2, default 8")),
+              "direct-copy target profile reaches the overlay");
+        PreviewGpuMetrics metrics([]() { return true; });
+        const PreviewGpuMetrics::Sample sample = metrics.beginFenceWait();
+        check(sample.enabled && sample.sampled, "fence wait sampling starts with the first wait");
+        metrics.finishFenceWait(sample, 123);
+        metrics.recordFenceGpuOrder();
+        check(metrics.takeReport().contains(QStringLiteral("fence_waits=1 fence_samples=1 fence_us=123 fence_max_us=123 fence_gpu_orders=1")),
+              "fence wait timing is reported");
+        check(metrics.takeReport().contains(QStringLiteral("fence_waits=0 fence_samples=0 fence_us=0 fence_max_us=0 fence_gpu_orders=0")),
+              "fence wait timing resets between reports");
+        check(ErrorLog::clearCurrentLog(&error), "clear copy profile before stream test");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyProfile + QStringLiteral(" PRIVATE-GPU\n"), false);
+        check(!ErrorLog::report().contains(copyProfile) && !ErrorLog::overlayText().contains(QStringLiteral("GPU copy samples")),
+              "reject copy profile stream with an extra field");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyProfile.left(20), false);
+        check(!ErrorLog::report().contains(copyProfile), "wait for complete copy profile");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyProfile.mid(20) + QLatin1Char('\n'), false);
+        check(ErrorLog::report().contains(copyProfile) && ErrorLog::overlayText().contains(QStringLiteral("GPU copy samples 1")),
+              "reassemble copy profile stream");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyRestore + QStringLiteral(" PRIVATE-GPU\n"), false);
+        check(!ErrorLog::report().contains(copyRestore) && !ErrorLog::overlayText().contains(QStringLiteral("GPU restore samples")),
+              "reject restore profile stream with an extra field");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyRestore.left(20), false);
+        check(!ErrorLog::report().contains(copyRestore), "wait for complete restore profile");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyRestore.mid(20) + QLatin1Char('\n'), false);
+        check(ErrorLog::report().contains(copyRestore) && ErrorLog::overlayText().contains(QStringLiteral("GPU restore samples 1")),
+              "reassemble restore profile stream");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyTargets + QStringLiteral(" PRIVATE-GPU\n"), false);
+        check(!ErrorLog::report().contains(copyTargets) && !ErrorLog::overlayText().contains(QStringLiteral("GPU copy targets")),
+              "reject target profile stream with an extra field");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyTargets.left(20), false);
+        check(!ErrorLog::report().contains(copyTargets), "wait for complete target profile");
+        ErrorLog::record(QStringLiteral("controller stderr"), copyTargets.mid(20) + QLatin1Char('\n'), false);
+        check(ErrorLog::report().contains(copyTargets) && ErrorLog::overlayText().contains(QStringLiteral("GPU copy targets 10")),
+              "reassemble target profile stream");
         return 0;
     }
     if (argc == 3) {
@@ -255,7 +1065,9 @@ int main(int argc, char **argv)
         QCoreApplication app(argc, argv);
         QString error;
         check(ErrorLog::initialize(QStringLiteral("standalone"), &error), "initialize standalone");
-        if (QByteArray(argv[1]) == "--standalone-file" || QByteArray(argv[1]) == "--standalone-file-error") {
+        if (QByteArray(argv[1]) == "--standalone-file" ||
+            QByteArray(argv[1]) == "--standalone-file-error" ||
+            QByteArray(argv[1]) == "--standalone-file-allocate") {
             QString path;
             const bool started = ErrorLog::startStandaloneDiagnosticFile(&path, &error);
             if (QByteArray(argv[1]) == "--standalone-file-error") {
@@ -264,6 +1076,8 @@ int main(int argc, char **argv)
                 return 0;
             }
             check(started && !path.isEmpty(), "start standalone diagnostic file");
+            if (QByteArray(argv[1]) == "--standalone-file-allocate")
+                return 0;
             bool locallyEnabled = true;
             check(ErrorLog::detailedEnabled(&locallyEnabled, &error) && !locallyEnabled,
                   "standalone file permission does not enable logging by itself");
@@ -376,17 +1190,27 @@ int main(int argc, char **argv)
     check(standaloneContents.contains("private event after second re-enable") &&
           !standaloneContents.contains("private event while disabled"),
           "periodic legacy diagnostic file follows confirmed off/on state");
-    check(standaloneFile.waitForFinished(5000) && standaloneFile.exitCode() == 0 &&
+    // The child keeps running for 6.5 s after its final record to verify the exit flush.
+    check(standaloneFile.waitForFinished(15000) && standaloneFile.exitCode() == 0 &&
           outputDirectory.entryList(QStringList() << QStringLiteral("*.txt"), QDir::Files).size() == 1,
           "standalone uses one file and flushes on exit");
     for (int i = 0; i < 7; ++i) {
         QFile oldFile(outputDirectory.filePath(QStringLiteral("StandaloneDiagnostic-existing-%1.txt").arg(i)));
         check(oldFile.open(QIODevice::WriteOnly) && oldFile.write("old") == 3, "create old diagnostic file");
     }
-    standaloneFile.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-file-error"));
+    standaloneFile.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-file-allocate"));
     check(standaloneFile.waitForFinished(5000) && standaloneFile.exitCode() == 0 &&
-          outputDirectory.entryList(QStringList() << QStringLiteral("StandaloneDiagnostic-*.txt"), QDir::Files).size() == 8,
-          "file limit is reported without deleting previous diagnostics");
+          outputDirectory.entryList(QStringList() << QStringLiteral("StandaloneDiagnostic-*.txt"), QDir::Files).size() == 9,
+          "new diagnostic is created without deleting previous diagnostics");
+    QProcess simultaneousFile;
+    simultaneousFile.setProcessEnvironment(standaloneEnvironment);
+    simultaneousFile.setProcessChannelMode(QProcess::ForwardedChannels);
+    standaloneFile.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-file-allocate"));
+    simultaneousFile.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-file-allocate"));
+    check(standaloneFile.waitForFinished(5000) && standaloneFile.exitCode() == 0 &&
+          simultaneousFile.waitForFinished(5000) && simultaneousFile.exitCode() == 0 &&
+          outputDirectory.entryList(QStringList() << QStringLiteral("StandaloneDiagnostic-*.txt"), QDir::Files).size() == 11,
+          "concurrent diagnostics receive separate files");
     const QString oldDir = home.path() + QStringLiteral("/old");
     check(QDir().mkpath(oldDir), "create old log directory");
     const QStringList names = {QStringLiteral("activity.log"), QStringLiteral("detailed.log")};
@@ -427,6 +1251,15 @@ int main(int argc, char **argv)
     check(!ErrorLog::report().contains(gpuSummary), "GPU summary omitted while detailed capture is disabled");
     check(ErrorLog::setDetailedEnabled(true, &error), "enable detailed capture");
     check(ErrorLog::detailedCaptureEnabled(), "detailed capture state is visible");
+    ErrorLog::record(QStringLiteral("Standalone"), QStringLiteral("Standalone API: incompatible"), false);
+    check(ErrorLog::overlayText().contains(QStringLiteral("Standalone API: incompatible")),
+          "standalone API mismatch appears in diagnostic overlay");
+    ErrorLog::record(QStringLiteral("Standalone"), QStringLiteral("Standalone splash: waiting for the first scene frame"), false);
+    check(ErrorLog::overlayText().contains(QStringLiteral("Splash: waiting for scene")),
+          "splash waiting state appears in diagnostic overlay");
+    ErrorLog::record(QStringLiteral("Standalone"), QStringLiteral("Standalone splash: first scene frame presented"), false);
+    check(ErrorLog::overlayText().contains(QStringLiteral("Splash: scene presented")),
+          "splash completion appears in diagnostic overlay");
     ErrorLog::record(QStringLiteral("Android"), QStringLiteral("droidmedia started: PRIVATE-DETAIL"), false);
     ErrorLog::record(QStringLiteral("Android"), QStringLiteral("uninteresting output"), false);
     ErrorLog::record(QStringLiteral("worker stderr"), QStringLiteral("Shared microG client ordered broad"), false);
@@ -445,17 +1278,142 @@ int main(int argc, char **argv)
           ErrorLog::overlayText().contains(QStringLiteral("first hardware picture")) &&
           ErrorLog::overlayText().contains(QStringLiteral("video software decoder selected")),
           "overlay distinguishes account, broadcast and decoder outcomes");
+    const QString mppSummary = QStringLiteral("ACL codec: mpp performance: interval_ms=3000 push=30 push_us=3000 push_max_us=400 "
+        "pull=60 pull_us=2000 pull_max_us=300 get=90 empty=60 get_us=1000 get_max_us=200 copy=30 copy_us=500 copy_max_us=100");
+    ErrorLog::record(QStringLiteral("controller stderr"), mppSummary + QStringLiteral(" PRIVATE-MPP\n"), false);
+    check(!ErrorLog::overlayText().contains(QStringLiteral("MPP max us:")) &&
+          !ErrorLog::report().contains(QStringLiteral("PRIVATE-MPP")), "malformed MPP summary is not exposed");
+    ErrorLog::record(QStringLiteral("controller stderr"), mppSummary + QLatin1Char('\n'), false);
+    check(ErrorLog::overlayText().contains(QStringLiteral("MPP max us: push 400, get 200, copy 100")) &&
+          ErrorLog::report().contains(mppSummary), "MPP summary reports bounded timings");
     const char *cameraStills[][2] = {
-        {"camera: Rockchip front stills use viewfinder JPEG at QSize(2592, 1944)", "Camera: front viewfinder still enabled"},
-        {"camera: viewfinder still JPEG captured", "Camera: front JPEG captured"},
-        {"camera: viewfinder still could not be encoded", "Camera: front JPEG failed"},
-        {"camera: Rockchip front viewfinder JPEG unavailable", "Camera: front JPEG unavailable"},
+        {"camera: still capture is not ready after applying encoding settings", "Camera: still not ready after settings"},
+        {"camera: still capture failed: backend error", "Camera: native still failed"},
     };
     for (const auto &event : cameraStills) {
         ErrorLog::record(QStringLiteral("Qt"), QString::fromLatin1(event[0]) + QStringLiteral(" PRIVATE"), false);
         check(ErrorLog::overlayText().contains(QString::fromLatin1(event[1])) &&
               !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
               "camera still overlay reports fixed events without raw details");
+    }
+    const char *galleryEvents[][2] = {
+        {"Gallery: open failed: error_code", "Gallery: open failed"},
+        {"Gallery: cannot share image: reason", "Gallery: cannot share image"},
+        {"Gallery: image could not be read", "Gallery: image could not be read"},
+    };
+    for (const auto &event : galleryEvents) {
+        ErrorLog::record(QStringLiteral("Qt"), QString::fromLatin1(event[0]) + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().contains(QString::fromLatin1(event[1])) &&
+              !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+              "gallery overlay reports fixed events without raw details");
+    }
+    ErrorLog::record(QStringLiteral("Qt"), QStringLiteral("ACL store: embedded frame received PRIVATE"), false);
+    check(ErrorLog::overlayText().contains(QStringLiteral("Store: embedded frame received")) &&
+          !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+          "embedded store overlay excludes raw details");
+    const char *auroraStyles[][2] = {
+        {"ACL aurora-style: switch fallback drawn", "Aurora style: switch fallback"},
+        {"ACL aurora-style: switch platform drawn", "Aurora style: switch platform"},
+        {"ACL aurora-style: checkbox platform drawn", "Aurora style: checkbox platform"},
+        {"ACL aurora-style: radio platform drawn", "Aurora style: radio platform"},
+        {"ACL aurora-style: list choice platform drawn", "Aurora style: list choice platform"},
+        {"ACL aurora-style: dialog choice platform drawn", "Aurora style: dialog choice platform"},
+        {"ACL aurora-style: checked list item platform drawn", "Aurora style: checked list item platform"},
+        {"ACL aurora-style: spinner list item platform drawn", "Aurora style: spinner list item platform"},
+        {"ACL aurora-style: edittext platform drawn", "Aurora style: edittext platform"},
+        {"ACL aurora-style: autocomplete platform drawn", "Aurora style: autocomplete platform"},
+        {"ACL aurora-style: spinner platform drawn", "Aurora style: spinner platform"},
+        {"ACL aurora-style: imagebutton platform drawn", "Aurora style: imagebutton platform"},
+        {"ACL aurora-style: togglebutton platform drawn", "Aurora style: togglebutton platform"},
+        {"ACL aurora-style: progress fallback drawn", "Aurora style: progress fallback"},
+        {"ACL aurora-style: progress platform drawn", "Aurora style: progress platform"},
+        {"ACL aurora-style: seekbar platform drawn", "Aurora style: seekbar platform"},
+        {"ACL aurora-style: busy fallback drawn", "Aurora style: busy fallback"},
+        {"ACL aurora-style: indeterminate fallback drawn", "Aurora style: indeterminate fallback"},
+        {"ACL aurora-style: system icon drawn", "Aurora style: system icon drawn"},
+        {"ACL aurora-style: system icon unavailable", "Aurora style: system icon unavailable"},
+        {"ACL aurora-style: unmapped icon recorded", "Aurora style: unmapped icon recorded"},
+        {"ACL aurora-style: unmapped icon file unavailable", "Aurora style: unmapped icon file unavailable"},
+        {"ACL aurora-style: background icon name recognized", "Aurora style: background icon name recognized"},
+        {"ACL aurora-style: background icon contour recognized", "Aurora style: background icon contour recognized"},
+        {"ACL aurora-style: background icon queue full", "Aurora style: background icon queue full"},
+        {"ACL aurora-style: background icon recognition unavailable", "Aurora style: background icon recognition unavailable"},
+        {"ACL aurora-style: background icon priority unavailable", "Aurora style: background icon priority unavailable"},
+    };
+    for (const auto &event : auroraStyles) {
+        ErrorLog::record(QStringLiteral("Android"), QString::fromLatin1(event[0]) + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().contains(QString::fromLatin1(event[1])) &&
+              !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+              "Aurora style overlay reports drawn controls without raw details");
+    }
+    const char *backPreviews[] = {
+        "Back preview: previous CPU frame saved",
+        "Back preview: previous GPU frame saved",
+        "Back preview: previous native scene saved",
+        "Back preview: native scene frame after Back",
+        "Back preview: previous frame unavailable",
+        "Back preview: blurred current CPU frame",
+        "Back preview: blurred current GPU frame",
+        "Back preview: unable to capture current GPU frame",
+        "Back preview reason: frame not current",
+        "Back preview reason: external frame pending",
+        "Back preview reason: frame size invalid",
+        "Back preview reason: surface unavailable",
+        "Back preview reason: capture busy",
+        "Back preview reason: GPU canvas unavailable",
+        "Back preview reason: GPU composition pending",
+        "Back preview reason: GPU layers present",
+        "Back preview reason: grab request failed",
+        "Back preview reason: capture stale or invalid",
+        "Back preview reason: capture timeout",
+        "Back preview reason: capture scheduling failed",
+    };
+    for (const char *event : backPreviews) {
+        ErrorLog::record(QStringLiteral("Qt"), QString::fromLatin1(event) + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().contains(QString::fromLatin1(event)) &&
+              !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+              "back preview overlay reports fixed events without raw details");
+    }
+    const char *backgroundTasks[][2] = {
+        {"FCM persisted", "FCM: persisted"},
+        {"FCM receiver completed", "FCM: receiver completed"},
+        {"FCM receiver failed; retained", "FCM: receiver failed, retained"},
+        {"FCM acknowledgement failed", "FCM: acknowledgement failed"},
+        {"task registered", "Background task: registered"},
+        {"task registration failed", "Background task: registration failed"},
+        {"native task started without window", "Background task: started without window"},
+        {"task deferred; app data locked, pending retained", "Background task: app data locked, pending retained"},
+        {"task timed out; pending retained", "Background task: timed out, pending retained"},
+        {"task delivery completed", "Background task: delivery completed"},
+        {"task delivery failed; pending retained", "Background task: delivery failed, pending retained"},
+        {"FCM channel unavailable; local alarms only", "Background task: FCM unavailable, local alarms only"},
+        {"foreground handoff completed; unacknowledged deliveries retained", "Background task: foreground handoff completed, pending retained"},
+        {"foreground handoff failed", "Background task: foreground handoff failed"},
+    };
+    for (const auto &event : backgroundTasks) {
+        ErrorLog::record(QStringLiteral("Qt"), QStringLiteral("ACL background: ") + QString::fromLatin1(event[0]) + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().contains(QString::fromLatin1(event[1])) &&
+              !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+              "background task overlay reports fixed events without raw details");
+    }
+    const char *backgroundAlarms[][2] = {
+        {"ACL background: alarm persisted", "Alarm: persisted"},
+        {"ACL background: alarms restored", "Alarm: restored"},
+        {"ACL background: alarm receiver completed", "Alarm: receiver completed"},
+        {"ACL background: alarm persistence failed", "Alarm: persistence failed"},
+        {"ACL background: alarm cancellation failed", "Alarm: cancellation failed"},
+        {"ACL background: alarm update failed", "Alarm: update failed"},
+        {"ACL background: alarm acknowledgement failed", "Alarm: acknowledgement failed"},
+        {"ACL background: alarm receiver failed; retained", "Alarm: receiver failed, retained"},
+        {"ACL background: alarm scheduling failed; retained", "Alarm: scheduling failed, retained"},
+        {"ACL background: alarm is process-local (unsupported target)", "Alarm: unsupported target, process-local"},
+        {"ACL background: alarm is process-local (unsupported payload)", "Alarm: unsupported payload, process-local"},
+    };
+    for (const auto &event : backgroundAlarms) {
+        ErrorLog::record(QStringLiteral("Android"), QString::fromLatin1(event[0]) + QStringLiteral(" PRIVATE"), false);
+        check(ErrorLog::overlayText().contains(QString::fromLatin1(event[1])) &&
+              !ErrorLog::overlayText().contains(QStringLiteral("PRIVATE")),
+              "background alarm overlay reports fixed events without raw details");
     }
     const char *codecFailures[][2] = {
         {"ACL codec: rockchip mpp decoder initialized", "Codec HW: rockchip mpp decoder initialized"},
@@ -678,6 +1636,76 @@ int main(int argc, char **argv)
     QObject::connect(&child, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
                      &loop, &QEventLoop::quit);
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    {
+        QTemporaryDir rotationRoot;
+        const QString directory = rotationRoot.path() +
+            QStringLiteral("/AndroidCompatibilityLayer-Standalone-Logs");
+        check(rotationRoot.isValid() && QDir().mkdir(directory), "create snapshot rotation directory");
+        QStringList paths;
+        for (int i = 0; i < 32; ++i) {
+            const QString instance = QStringLiteral("%1").arg(i, 32, 16, QLatin1Char('0'));
+            const QString path = QDir(directory).filePath(QStringLiteral("standalone-%1.log").arg(instance));
+            QFile file(path);
+            const QByteArray header = "ACL-STANDALONE-LOG\t2\t" + instance.toLatin1() +
+                "\tru.androidcompatibilitylayer.Android0123456789abcdef01234567\n";
+            check(file.open(QIODevice::WriteOnly) && file.write(header) == header.size(),
+                  "create rotation fixture");
+            file.close();
+            const struct utimbuf times = { 1000000000 + i, 1000000000 + i };
+            check(::utime(QFile::encodeName(path).constData(), &times) == 0, "set fixture age");
+            paths.append(path);
+        }
+        QFile unrelated(QDir(directory).filePath(QStringLiteral("keep.txt")));
+        check(unrelated.open(QIODevice::WriteOnly) && unrelated.write("keep") == 4,
+              "create unrelated file");
+        unrelated.close();
+        child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-snapshot")
+                    << rotationRoot.path());
+        timeout.start(5000);
+        loop.exec();
+        check(child.state() == QProcess::NotRunning && child.exitCode() == 0 &&
+              !QFileInfo::exists(paths.at(0)) && QFileInfo::exists(paths.at(1)) &&
+              QFileInfo::exists(unrelated.fileName()) &&
+              QDir(directory).entryList(QStringList() << QStringLiteral("standalone-*.log"),
+                                        QDir::Files).size() == 32,
+              "rotation removes oldest snapshot and keeps other files");
+
+        const QString lockName = QDir(directory).filePath(
+            QStringLiteral("standalone-%1.lock").arg(QStringLiteral("%1").arg(1, 32, 16, QLatin1Char('0'))));
+        const int locked = ::open(QFile::encodeName(lockName).constData(), O_RDWR | O_CREAT, 0644);
+        check(locked >= 0 && ::flock(locked, LOCK_EX | LOCK_NB) == 0, "lock oldest snapshot");
+        child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-snapshot")
+                    << rotationRoot.path());
+        timeout.start(5000);
+        loop.exec();
+        check(child.state() == QProcess::NotRunning && child.exitCode() == 0 &&
+              QFileInfo::exists(paths.at(1)) && !QFileInfo::exists(paths.at(2)) &&
+              QDir(directory).entryList(QStringList() << QStringLiteral("standalone-*.log"),
+                                        QDir::Files).size() == 32,
+              "rotation skips a locked snapshot");
+        ::flock(locked, LOCK_UN);
+        ::close(locked);
+
+        check(QFile::remove(paths.at(1)) &&
+              ::symlink(QFile::encodeName(unrelated.fileName()).constData(),
+                        QFile::encodeName(paths.at(1)).constData()) == 0,
+              "create snapshot symlink fixture");
+        QFile invalid(paths.at(3));
+        check(invalid.open(QIODevice::WriteOnly | QIODevice::Truncate) && invalid.write("invalid\n") == 8,
+              "create invalid snapshot fixture");
+        invalid.close();
+        const struct utimbuf invalidTimes = { 1000000003, 1000000003 };
+        check(::utime(QFile::encodeName(paths.at(3)).constData(), &invalidTimes) == 0,
+              "set invalid fixture age");
+        child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-snapshot")
+                    << rotationRoot.path());
+        timeout.start(5000);
+        loop.exec();
+        check(child.state() == QProcess::NotRunning && child.exitCode() == 0 &&
+              QFileInfo(paths.at(1)).isSymLink() && QFileInfo::exists(paths.at(3)) &&
+              !QFileInfo::exists(paths.at(4)) && QFileInfo::exists(unrelated.fileName()),
+              "rotation preserves symlinks and invalid snapshot files");
+    }
     child.start(app.applicationFilePath(), QStringList() << QStringLiteral("child"));
     timeout.start(5000);
     loop.exec();
@@ -986,8 +2014,8 @@ int main(int argc, char **argv)
           "create organization snapshot cleanup fixture");
     int removed = 0;
     check(ErrorLog::clearSavedLogs(removed) && removed == 7 &&
-          !QFileInfo::exists(path) && !exported.exists() && !standalone.exists() &&
-          !clearSnapshot.exists() &&
+          !QFileInfo::exists(path) && !QFileInfo::exists(exported.fileName()) &&
+          !QFileInfo::exists(standalone.fileName()) && !QFileInfo::exists(clearSnapshot.fileName()) &&
           unrelated.exists() && QFileInfo(link).isSymLink(), "clear only saved regular log files");
     check(ErrorLog::clearSavedLogs(removed) && removed == 0 &&
           ErrorLog::detailedReport(&detailed, &error) && detailed.contains(largeManagerEntry),
@@ -1003,7 +2031,8 @@ int main(int argc, char **argv)
           "recreate shared snapshot");
     clearSnapshot.close();
     check(ErrorLog::clearSavedLogs(removed, false) && removed == 1 &&
-          !clearSnapshot.exists() && exported.exists(), "clear shared snapshots without deleting exported files");
+          !QFileInfo::exists(clearSnapshot.fileName()) &&
+          QFileInfo::exists(exported.fileName()), "clear shared snapshots without deleting exported files");
     check(ErrorLog::setDetailedEnabled(false, &error), "disable detailed capture");
     check(!ErrorLog::detailedCaptureEnabled(), "disabled detailed capture state is visible");
     child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--gpu-after-disable"));

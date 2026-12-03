@@ -3,6 +3,8 @@
     // would drawn whole: done in Java it would be two arrays of a screen's pixels a frame in a runtime that collects nothing.
     /** How many pixels differ between two bitmaps of one size (-1: they are not) outside the rectangles box[0..3] and box[4..7] (left, top, right, bottom), and then the box round them in box[0..3]. */
     public static native int bmDiffer(long a, long b, int[] box);
+    /** The phone's accent seed for the temporary Aurora Canvas color preview. */
+    public static native void auroraSeed(int seed);
 
     // Display lists, for RenderNode and Picture (the overlay's android/graphics): what a RenderNode's or a Picture's canvas
     // is given is recorded, with its arguments as they are then, and drawn again wherever the node or the picture is drawn,

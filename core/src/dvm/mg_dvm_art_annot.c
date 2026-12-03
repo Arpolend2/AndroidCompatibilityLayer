@@ -300,7 +300,7 @@ static mg_jobj *types_of(mg_dvm_dex *d, const u8 *value)
         u32 idx = index_of(p, 0x18);
         mg_dvm_class *k = idx != 0xFFFFFFFFu ? mg_dvm_resolve_type(d, idx) : NULL;
         if (!k) mg_dvm_clear_pending();
-        out->u.oarr.v[i] = k ? mg_dvm_mirror(k) : NULL;
+        mg_dvm_ref_store(&out->u.oarr.v[i], k ? mg_dvm_mirror(k) : NULL);
         skip_value(&p);
     }
     return out;
@@ -326,7 +326,8 @@ static mg_jobj *signature_of(const aset *s)
     out = mg_dvm_new_array("[Ljava/lang/String;", (i32)n);
     for (i = 0; out && i < n; i++) {
         u32 idx = index_of(p, 0x17);
-        out->u.oarr.v[i] = idx != 0xFFFFFFFFu ? mg_dvm_new_string(mg_dvm_dex_string(s->d, idx, NULL)) : NULL;
+        mg_dvm_ref_store(&out->u.oarr.v[i],
+                         idx != 0xFFFFFFFFu ? mg_dvm_new_string(mg_dvm_dex_string(s->d, idx, NULL)) : NULL);
         skip_value(&p);
     }
     return out;
@@ -447,7 +448,7 @@ static bool value_object(mg_dvm_dex *d, const u8 **pp, mg_dvm_class *want, mg_jo
             } else {
                 mg_jobj *e = NULL;
                 if (!value_object(d, pp, elem, &e)) return false;
-                a->u.oarr.v[i] = e;
+                mg_dvm_ref_store(&a->u.oarr.v[i], e);
             }
         }
         *out = a;
@@ -505,14 +506,18 @@ static mg_jobj *make_annotation(mg_dvm_dex *d, const u8 **pp)
         args[1].l = value;
         args[2].l = want ? mg_dvm_mirror(want) : NULL;
         args[3].l = mg_dvm_reflect_method(m);
-        members->u.oarr.v[made] = mg_dvm_new("libcore/reflect/AnnotationMember", "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/reflect/Method;)V", args);
-        if (!members->u.oarr.v[made++]) return NULL;
+        mg_dvm_ref_store(&members->u.oarr.v[made],
+                         mg_dvm_new("libcore/reflect/AnnotationMember", "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/reflect/Method;)V", args));
+        if (!members->u.oarr.v[made]) return NULL;
+        made++;
     }
     if (made < n) {
         /* The factory wants an array with no gaps. */
         mg_jobj *exact = mg_dvm_new_array("[Llibcore/reflect/AnnotationMember;", (i32)made);
         if (!exact) return NULL;
+        mg_dvm_gc_ref_barrier(exact->u.oarr.v);
         memcpy(exact->u.oarr.v, members->u.oarr.v, sizeof(mg_jobj *) * made);
+        mg_dvm_gc_ref_barrier_end(exact->u.oarr.v);
         members = exact;
     }
     memset(args, 0, sizeof(args));
@@ -540,7 +545,11 @@ static mg_jobj *all_of(const aset *s)
         else if (mg_dvm_pending()) return NULL;
     }
     out = mg_dvm_new_array("[Ljava/lang/annotation/Annotation;", (i32)n);
-    if (out && n) memcpy(out->u.oarr.v, found, sizeof(mg_jobj *) * n);
+    if (out && n) {
+        mg_dvm_gc_ref_barrier(out->u.oarr.v);
+        memcpy(out->u.oarr.v, found, sizeof(mg_jobj *) * n);
+        mg_dvm_gc_ref_barrier_end(out->u.oarr.v);
+    }
     return out;
 }
 
@@ -645,7 +654,7 @@ N(Executable_getParameterAnnotationsNative)
     for (i = 0; out && i < count; i++) {
         aset s;
         set_at(d, mg_dvm_rd32(d->b + off + 4 + 4 * (size_t)i), &s);
-        out->u.oarr.v[i] = all_of(&s);
+        mg_dvm_ref_store(&out->u.oarr.v[i], all_of(&s));
         if (!out->u.oarr.v[i]) return;
     }
     c->ret.l = out;

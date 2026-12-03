@@ -1700,6 +1700,24 @@ static void timer_catch_up(gobj *o)
 }
 
 /*
+ * The condition's wait of io_wait_as, as the collector's safe region (mg_gblocking): it lets go of the lock after it, so that
+ * a thread held there as it comes out keeps no one else from I/O, and the lock is taken again past the region.
+ */
+typedef struct io_cond_waiting {
+    mg_cond *cond;
+    u64 ns;
+    bool ok;
+} io_cond_waiting;
+
+static void io_cond_waited(void *arg)
+{
+    io_cond_waiting *c = (io_cond_waiting *)arg;
+    if (c->ns) c->ok = mg_cond_wait_ns(c->cond, &g_io_lock, c->ns);
+    else mg_cond_wait(c->cond, &g_io_lock);
+    mg_lock_release(&g_io_lock);
+}
+
+/*
  * Waits, with the lock held, for a change of what `w` waits on (who waits for what, above), on the thread's own
  * condition. A signal sent to the thread ends the wait, and its handler runs -- with the lock let go of -- before this
  * returns. Returns MG_FD_* (mg_fd.h): woken, the time (0: none) ran out, or a handler ran, and whether that one asked for
@@ -1721,8 +1739,13 @@ static int io_wait_as(io_waiter *w, u64 ns)
     g_waiters = w;
     t->sig_wait_cond = w->cond;
     if (!mg_signals_ready(t)) {
-        if (ns) ok = mg_cond_wait_ns(w->cond, &g_io_lock, ns);
-        else mg_cond_wait(w->cond, &g_io_lock);
+        io_cond_waiting c;
+        c.cond = w->cond;
+        c.ns = ns;
+        c.ok = true;
+        mg_gblocking(io_cond_waited, &c);
+        mg_lock_acquire(&g_io_lock);
+        ok = c.ok;
     }
     t->sig_wait_cond = NULL;
     if (w->prev) w->prev->next = w->next;
@@ -4857,7 +4880,7 @@ const mg_sym mg_tab_io[] = {
     IO("inotify_rm_watch", g_inotify_rm_watch),
     /* (close_range is for a child about to exec, and no child is started here.) */
     IO("close_range", g_io_nosys),
-    IO("tcgetattr", g_io_notty), IO("tcsetattr", g_io_notty), IO("tcdrain", g_io_notty), IO("tcsendbreak", g_io_notty),
+    IO("tcgetattr", g_io_notty), IO("tcsetattr", g_io_notty), IO("tcdrain", g_io_notty), IO("tcflush", g_io_notty), IO("tcsendbreak", g_io_notty),
     IO("readv", g_readv), IO("writev", g_writev), IO("lseek", g_lseek), IO("lseek64", g_lseek64),
     IO("ftruncate", g_ftruncate), IO("ftruncate64", g_ftruncate64), IO("truncate", g_truncate),
     IO("posix_fadvise", g_posix_fadvise), IO("posix_fadvise64", g_posix_fadvise64), IO("posix_fallocate", g_posix_fallocate), IO("fallocate", g_fallocate), IO("fallocate64", g_fallocate64),

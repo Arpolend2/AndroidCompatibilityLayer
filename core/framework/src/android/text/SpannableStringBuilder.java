@@ -33,10 +33,15 @@ public class SpannableStringBuilder extends SpannableStringInternal implements C
         for (TextWatcher w : watchers) w.beforeTextChanged(this, start, origLen, newLen);
         // the text
         int delta = newLen - origLen;
-        if (mLen + delta > mText.length) mText = java.util.Arrays.copyOf(mText, Math.max(mText.length * 2, mLen + delta + 16));
-        System.arraycopy(mText, end, mText, end + delta, mLen - end);
-        for (int i = 0; i < newLen; i++) mText[start + i] = tb.charAt(tbstart + i);
-        mLen += delta;
+        invalidateTextSnapshot();
+        try {
+            if (mLen + delta > mText.length) mText = java.util.Arrays.copyOf(mText, Math.max(mText.length * 2, mLen + delta + 16));
+            System.arraycopy(mText, end, mText, end + delta, mLen - end);
+            for (int i = 0; i < newLen; i++) mText[start + i] = tb.charAt(tbstart + i);
+            mLen += delta;
+        } finally {
+            invalidateTextSnapshot();
+        }
         // the spans: those after move, those inside shrink, points and marks at the edges follow their flags
         for (int i = 0; i < mSpanCount; i++) {
             mStarts[i] = adjust(mStarts[i], start, end, delta, (mFlags[i] & 0xf0) >> 4, true, origLen);

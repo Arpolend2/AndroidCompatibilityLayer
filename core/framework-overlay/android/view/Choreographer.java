@@ -1,12 +1,11 @@
 // Overlay of core/framework/src/android/view/Choreographer.java (tools/build-framework.sh).
 // It differs in postVsyncCallback and removeVsyncCallback, which were signatures alone, the frame data they give,
 // getLooper and the frame times (getLastFrameTimeNanos and the like), which were nulls and zeros.
-// Everything else is the original's.
+// Callback records are pooled and frame data uses typed fields, without per-post boxing or maps.
 package android.view;
 
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import java.util.ArrayList;
 
 /** Frames at 60 Hz on the main looper: input is already in, then animations, then the window's traversal (ViewRoot). */
@@ -18,13 +17,25 @@ public final class Choreographer {
     private static Choreographer sMain;
     private final Handler mHandler;
     @SuppressWarnings("unchecked")
-    private final ArrayList<Object[]>[] mQueues = new ArrayList[5];   /* {callback (Runnable or FrameCallback), token, dueNanos} */
-    private final ArrayList<Object[]> mReady = new ArrayList<>();
+    private final ArrayList<CallbackRecord>[] mQueues = new ArrayList[5];
+    private final ArrayList<CallbackRecord> mReady = new ArrayList<>();
+    private static final int MAX_POOL = 64;
+    private CallbackRecord mPool;
+    private int mPoolSize;
+    private static final class CallbackRecord {
+        Object action, token;
+        long dueNanos;
+        CallbackRecord next;
+    }
     private boolean mScheduled, mInFrame;
     private long mLastFrame;
     private final Runnable mDoFrame = this::doFrame;
 
-    private Choreographer(Looper l) { mHandler = new Handler(l); for (int i = 0; i < 5; i++) mQueues[i] = new ArrayList<>(); }
+    private Choreographer(Looper l) {
+        mHandler = new Handler(l);
+        for (int i = 0; i < 5; i++) mQueues[i] = new ArrayList<>();
+        android.util.Log.i("Megler", "frame allocations: callback pool=64, typed vsync, reusable child snapshots, input batching without temporary arrays");
+    }
     public static Choreographer getInstance() {
         Choreographer c = sThread.get();
         if (c == null) {
@@ -43,8 +54,24 @@ public final class Choreographer {
     public long getFrameIntervalNanos() { return FRAME_NS; }
 
     private synchronized void add(int type, Object cb, Object token, long delayMs) {
-        mQueues[type].add(new Object[] { cb, token, System.nanoTime() + delayMs * 1_000_000L });
+        ArrayList<CallbackRecord> queue = mQueues[type];
+        CallbackRecord entry = mPool;
+        if (entry == null) entry = new CallbackRecord();
+        else { mPool = entry.next; entry.next = null; mPoolSize--; }
+        entry.action = cb;
+        entry.token = token;
+        entry.dueNanos = System.nanoTime() + delayMs * 1_000_000L;
+        queue.add(entry);
         schedule();
+    }
+    /* Only under this choreographer's lock; ready records stay owned until their callbacks finish. */
+    private void recycle(CallbackRecord entry) {
+        entry.action = entry.token = null;
+        if (mPoolSize < MAX_POOL) { entry.next = mPool; mPool = entry; mPoolSize++; }
+    }
+    private synchronized void recycleReady() {
+        for (int i = 0; i < mReady.size(); i++) recycle(mReady.get(i));
+        mReady.clear();
     }
     private void schedule() {
         if (mScheduled || mInFrame) return;
@@ -61,8 +88,11 @@ public final class Choreographer {
     public void postFrameCallbackDelayed(FrameCallback cb, long delayMs) { add(CALLBACK_ANIMATION, cb, null, delayMs); }
     public void removeFrameCallback(FrameCallback cb) { remove(CALLBACK_ANIMATION, cb, null); }
     private synchronized void remove(int type, Object cb, Object token) {
-        ArrayList<Object[]> q = mQueues[type];
-        for (int i = q.size() - 1; i >= 0; i--) { Object[] e = q.get(i); if ((cb == null || e[0] == cb) && (token == null || e[1] == token)) q.remove(i); }
+        ArrayList<CallbackRecord> q = mQueues[type];
+        for (int i = q.size() - 1; i >= 0; i--) {
+            CallbackRecord e = q.get(i);
+            if ((cb == null || e.action == cb) && (token == null || e.token == token)) { q.remove(i); recycle(e); }
+        }
     }
 
     private void doFrame() {
@@ -75,30 +105,30 @@ public final class Choreographer {
         try {
             for (int type = 0; type < mQueues.length; type++) {
                 synchronized (this) {
-                    ArrayList<Object[]> queue = mQueues[type];
+                    ArrayList<CallbackRecord> queue = mQueues[type];
                     int keep = 0;
                     int count = queue.size();
                     long due = System.nanoTime();
                     for (int i = 0; i < count; i++) {
-                        Object[] entry = queue.get(i);
-                        if ((Long) entry[2] <= due) mReady.add(entry);
+                        CallbackRecord entry = queue.get(i);
+                        if (entry.dueNanos <= due) mReady.add(entry);
                         else queue.set(keep++, entry);
                     }
                     while (queue.size() > keep) queue.remove(queue.size() - 1);
                 }
                 for (int i = 0; i < mReady.size(); i++) {
-                    Object callback = mReady.get(i)[0];
+                    Object callback = mReady.get(i).action;
                     if (callback instanceof FrameCallback) ((FrameCallback) callback).doFrame(now);
                     else if (callback instanceof VsyncCallback) ((VsyncCallback) callback).onVsync(frameData(now));
                     else ((Runnable) callback).run();
                 }
-                mReady.clear();
+                recycleReady();
             }
         } finally {
-            mReady.clear();
+            recycleReady();
             synchronized (this) {
                 mInFrame = false;
-                for (ArrayList<Object[]> queue : mQueues) {
+                for (ArrayList<CallbackRecord> queue : mQueues) {
                     if (!queue.isEmpty()) {
                         schedule();
                         break;
@@ -137,15 +167,16 @@ public final class Choreographer {
         StringBuilder b = new StringBuilder();
         b.append("frame scheduled ").append(mScheduled).append(", in a frame ").append(mInFrame)
          .append(", its frame's message queued ").append(mHandler.hasCallbacks(mDoFrame))
-         .append(", the last frame ").append(mLastFrame == 0 ? "never" : (now - mLastFrame) / 1_000_000L + " ms ago");
+         .append(", the last frame ").append(mLastFrame == 0 ? "never" : (now - mLastFrame) / 1_000_000L + " ms ago")
+         .append(", pooled callbacks ").append(mPoolSize);
         final String[] names = { "input", "animation", "insets animation", "traversal", "commit" };
         for (int t = 0; t < mQueues.length; t++) {
-            ArrayList<Object[]> q = mQueues[t];
+            ArrayList<CallbackRecord> q = mQueues[t];
             if (q.isEmpty()) continue;
             b.append("; ").append(names[t]).append(' ').append(q.size()).append(':');
             for (int i = 0; i < Math.min(3, q.size()); i++) {
-                Object[] e = q.get(i);
-                b.append(' ').append(e[0] == null ? "null" : e[0].getClass().getName()).append(" due in ").append(((Long) e[2] - now) / 1_000_000L).append(" ms");
+                CallbackRecord e = q.get(i);
+                b.append(' ').append(e.action == null ? "null" : e.action.getClass().getName()).append(" due in ").append((e.dueNanos - now) / 1_000_000L).append(" ms");
             }
         }
         return b.toString();
@@ -153,29 +184,31 @@ public final class Choreographer {
     private long mVsyncId;
     private FrameData frameData(long frameTimeNanos) {
         FrameTimeline t = new FrameTimeline();
-        t.meglerProps.put("VsyncId", ++mVsyncId);
-        t.meglerProps.put("ExpectedPresentationTimeNanos", frameTimeNanos + FRAME_NS);
-        t.meglerProps.put("DeadlineNanos", frameTimeNanos + FRAME_NS);
+        t.vsyncId = ++mVsyncId;
+        t.expectedPresentationTimeNanos = frameTimeNanos + FRAME_NS;
+        t.deadlineNanos = frameTimeNanos + FRAME_NS;
         FrameData d = new FrameData();
-        d.meglerProps.put("FrameTimeNanos", frameTimeNanos);
-        d.meglerProps.put("FrameTimelines", new FrameTimeline[] { t });
-        d.meglerProps.put("PreferredFrameTimeline", t);
+        d.frameTimeNanos = frameTimeNanos;
+        d.frameTimelines = new FrameTimeline[] { t };
+        d.preferredFrameTimeline = t;
         return d;
     }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public static class FrameData {
-        private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public long getFrameTimeNanos() { return (meglerProps.get("FrameTimeNanos") instanceof Long ? (Long) meglerProps.get("FrameTimeNanos") : 0L); }
-        public android.view.Choreographer.FrameTimeline[] getFrameTimelines() { return (android.view.Choreographer.FrameTimeline[]) meglerProps.get("FrameTimelines"); }
-        public android.view.Choreographer.FrameTimeline getPreferredFrameTimeline() { return (android.view.Choreographer.FrameTimeline) meglerProps.get("PreferredFrameTimeline"); }
+        private long frameTimeNanos;
+        private FrameTimeline[] frameTimelines;
+        private FrameTimeline preferredFrameTimeline;
+        public long getFrameTimeNanos() { return frameTimeNanos; }
+        public android.view.Choreographer.FrameTimeline[] getFrameTimelines() { return frameTimelines; }
+        public android.view.Choreographer.FrameTimeline getPreferredFrameTimeline() { return preferredFrameTimeline; }
         protected FrameData() {}
     }
     public static class FrameTimeline {
-        private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public long getDeadlineNanos() { return (meglerProps.get("DeadlineNanos") instanceof Long ? (Long) meglerProps.get("DeadlineNanos") : 0L); }
-        public long getExpectedPresentationTimeNanos() { return (meglerProps.get("ExpectedPresentationTimeNanos") instanceof Long ? (Long) meglerProps.get("ExpectedPresentationTimeNanos") : 0L); }
-        public long getVsyncId() { return (meglerProps.get("VsyncId") instanceof Long ? (Long) meglerProps.get("VsyncId") : 0L); }
+        private long deadlineNanos, expectedPresentationTimeNanos, vsyncId;
+        public long getDeadlineNanos() { return deadlineNanos; }
+        public long getExpectedPresentationTimeNanos() { return expectedPresentationTimeNanos; }
+        public long getVsyncId() { return vsyncId; }
         protected FrameTimeline() {}
     }
     public interface VsyncCallback {

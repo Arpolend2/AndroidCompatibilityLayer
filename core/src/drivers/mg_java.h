@@ -64,6 +64,8 @@ void mg_java_phone_sms(const char *from, const char *body, i64 time_ms);
 void mg_java_phone_call(const char *number, i64 time_ms, int type, int duration_s);
 /* megler_pick_done: the answer of the phone's picker or camera, queued for the app's main thread (megler.Pickers, Native.pickAnswer). */
 void mg_java_picked(unsigned id, int status, int count, const char *const *names);
+bool mg_java_ui_action(int id, int action, int value);
+bool mg_java_ui_text_action(int id, const char *payload);
 void mg_java_text_key(int key);
 void mg_java_keyboard_closed(void);
 /* An activity of the app another app asks for (megler_start_activity): started from the main loop. */
@@ -73,6 +75,8 @@ void mg_java_keyboard_height(int pixels);
 void mg_java_set_insets(int left, int top, int right, int bottom);
 /* The phone's accent colour and night (megler.h, megler_set_theme), for the next app to read as it starts. */
 void mg_java_set_theme(uint32_t accent_argb, bool night);
+/* The active Aurora theme's background, for the next app to read as it starts. */
+void mg_java_set_theme_background(uint32_t background_argb);
 bool mg_java_background_work_active(void);
 
 /* mg_java_sqlite.c: megler.Sqlite's native methods, on the SQLite compiled into the core -- or, in a build without it, their refusal. */
@@ -111,6 +115,9 @@ bool mg_mcodec_frame_on_gpu(const mg_mframe *f);
 int mg_mcodec_frame_show(mg_mframe *f, i32 texture_id);
 /* A picture into memory of the core's bitmaps (B, G, R, A, top row first), as much of it as fits. */
 bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 height, i32 stride);
+void mg_java_media_video_draw_begin(void);
+void mg_java_media_video_draw_end(void);
+bool mg_java_media_video_draw_active(void);
 void mg_mcodec_free_frame(mg_mframe *f);
 void mg_mcodec_flush(mg_mcodec *c);
 void mg_mcodec_destroy(mg_mcodec *c);

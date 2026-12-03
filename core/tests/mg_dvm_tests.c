@@ -588,7 +588,9 @@ static void test_jit(void)
         mg_jobj *points = jit_array("[Lt/JitPoint;", 6);
         CHECK(points != NULL);
         if (points) {
-            for (i = 0; i < 6; i++) points->u.oarr.v[i] = i == 4 ? NULL : mg_dvm_new("t/JitPoint", "()V", NULL);
+            for (i = 0; i < 6; i++)
+                mg_dvm_ref_store(&points->u.oarr.v[i],
+                                 i == 4 ? NULL : mg_dvm_new("t/JitPoint", "()V", NULL));
             A[0].l = points;
             call("t/Jit", "fieldOfNull", "([Lt/JitPoint;)I");
             CHECK_STR(thrown(), "java.lang.NullPointerException: Attempt to read from field 't/JitPoint.i' on a null object reference");

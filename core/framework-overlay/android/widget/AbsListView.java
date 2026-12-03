@@ -75,6 +75,8 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
     final RecycleBin mRecycler = new RecycleBin();
     final Rect mListPadding = new Rect();
     Drawable mSelector;
+    private boolean mAuroraPlatformSelector;
+    private static boolean sAuroraListSelectorLogged;
     /** Android's, for AppCompat's DropDownListView, which reaches it by reflection (see the head of this file). */
     boolean mIsChildViewEnabled;
     final Rect mSelectorRect = new Rect();
@@ -99,6 +101,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
     private static final int TOUCH_MODE_REST = -1, TOUCH_MODE_DOWN = 0, TOUCH_MODE_TAP = 1, TOUCH_MODE_DONE_WAITING = 2, TOUCH_MODE_SCROLL = 3, TOUCH_MODE_FLING = 4;
     private Runnable mPendingCheckForTap, mPendingCheckForLongPress;
     private boolean mLongPressed;
+    private ContextMenu.ContextMenuInfo mContextMenuInfo;
     private final EdgeEffect mEdgeGlowTop, mEdgeGlowBottom;
 
     public AbsListView(Context c) { this(c, null); }
@@ -115,6 +118,8 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
         Drawable sel = null;
         try { sel = a.getDrawable(megler.S.AbsListView_listSelector); } catch (RuntimeException e) {}
         if (sel != null) setSelector(sel);
+        mAuroraPlatformSelector = sel != null && this instanceof ListView
+                && s == android.R.attr.listViewStyle && a.meglerIsPlatformDefault(megler.S.AbsListView_listSelector);
         mDrawSelectorOnTop = a.getBoolean(megler.S.AbsListView_drawSelectorOnTop, false);
         setStackFromBottom(a.getBoolean(megler.S.AbsListView_stackFromBottom, false));
         setTranscriptMode(a.getInt(megler.S.AbsListView_transcriptMode, TRANSCRIPT_MODE_DISABLED));
@@ -153,8 +158,8 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
     }
     // ---- attributes
     public void setSelector(int resID) { setSelector(getContext().getDrawable(resID)); }
-    public void setSelector(Drawable sel) { if (mSelector != null) { mSelector.setCallback(null); unscheduleDrawable(mSelector); } mSelector = sel; if (sel != null) sel.setCallback(this); invalidate(); }
-    public Drawable getSelector() { return mSelector; }
+    public void setSelector(Drawable sel) { mAuroraPlatformSelector = false; if (mSelector != null) { mSelector.setCallback(null); unscheduleDrawable(mSelector); } mSelector = sel; if (sel != null) sel.setCallback(this); invalidate(); }
+    public Drawable getSelector() { if (mAuroraPlatformSelector) { mAuroraPlatformSelector = false; invalidate(); } return mSelector; }
     public void setDrawSelectorOnTop(boolean t) { mDrawSelectorOnTop = t; }
     public boolean isDrawSelectorOnTop() { return mDrawSelectorOnTop; }
     public void setStackFromBottom(boolean s) { if (mStackFromBottom != s) { mStackFromBottom = s; requestLayout(); } }
@@ -245,11 +250,56 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
         return handled;
     }
     boolean performLongPress(final View child, final int longPressPosition, final long longPressId) {
+        return performLongPress(child, longPressPosition, longPressId, Float.NaN, Float.NaN);
+    }
+    /* x, y: where the row was pressed, in the list's coordinates (Android's CheckForLongPress), for the menu to open there. */
+    boolean performLongPress(final View child, final int longPressPosition, final long longPressId, float x, float y) {
         boolean handled = false;
         if (mOnItemLongClickListener != null) handled = mOnItemLongClickListener.onItemLongClick(this, child, longPressPosition, longPressId);
-        if (!handled) { handled = super.showContextMenuForChild(this); }
+        if (!handled) {
+            mContextMenuInfo = createContextMenuInfo(child, longPressPosition, longPressId);
+            handled = Float.isNaN(x) || Float.isNaN(y) ? super.showContextMenuForChild(this) : super.showContextMenuForChild(this, x, y);
+        }
         if (handled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         return handled;
+    }
+    protected ContextMenu.ContextMenuInfo createContextMenuInfo(View child, int position, long id) {
+        return new AdapterContextMenuInfo(child, position, id);
+    }
+    @Override public boolean showContextMenuForChild(View original) {
+        return showContextMenuForChildInternal(original, 0, 0, false);
+    }
+    @Override public boolean showContextMenuForChild(View original, float x, float y) {
+        return showContextMenuForChildInternal(original, x, y, true);
+    }
+    private boolean showContextMenuForChildInternal(View original, float x, float y, boolean anchored) {
+        int position = getPositionForView(original);
+        if (mAdapter == null || position < 0 || position >= mAdapter.getCount()) return false;
+        long id = mAdapter.getItemId(position);
+        if (mOnItemLongClickListener != null && mOnItemLongClickListener.onItemLongClick(this, original, position, id))
+            return true;
+        View child = getChildAt(position - mFirstPosition);
+        if (child == null) return false;
+        mContextMenuInfo = createContextMenuInfo(child, position, id);
+        return anchored ? super.showContextMenuForChild(original, x, y) : super.showContextMenuForChild(original);
+    }
+    @Override public boolean showContextMenu() {
+        return showContextMenuInternal(0, 0, false);
+    }
+    @Override public boolean showContextMenu(float x, float y) {
+        return showContextMenuInternal(x, y, true);
+    }
+    private boolean showContextMenuInternal(float x, float y, boolean anchored) {
+        int position = pointToPosition((int) x, (int) y);
+        if (mAdapter != null && position >= 0 && position < mAdapter.getCount()) {
+            View child = getChildAt(position - mFirstPosition);
+            if (child != null) {
+                mContextMenuInfo = createContextMenuInfo(child, position, mAdapter.getItemId(position));
+                return anchored ? super.showContextMenuForChild(this, x, y) : super.showContextMenuForChild(this);
+            }
+        }
+        mContextMenuInfo = null;
+        return anchored ? super.showContextMenu(x, y) : super.showContextMenu();
     }
     // ---- layout
     @Override protected void onMeasure(int ws, int hs) {
@@ -587,10 +637,11 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
             showPressed(child, mMotionPosition);
             if (isLongClickable() || mOnItemLongClickListener != null) {
                 final int pos = mMotionPosition;
+                final float pressX = mMotionX, pressY = mMotionY;
                 mPendingCheckForLongPress = () -> {
                     View c = getChildAt(pos - mFirstPosition);
                     if (c != null && mTouchMode == TOUCH_MODE_TAP && !mDataChanged && mAdapter != null) {
-                        if (performLongPress(c, pos, mAdapter.getItemId(pos))) { mLongPressed = true; mTouchMode = TOUCH_MODE_REST; clearPressed(); }
+                        if (performLongPress(c, pos, mAdapter.getItemId(pos), pressX, pressY)) { mLongPressed = true; mTouchMode = TOUCH_MODE_REST; clearPressed(); }
                         else mTouchMode = TOUCH_MODE_DONE_WAITING;
                     }
                 };
@@ -599,11 +650,38 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
         }
     }
     // ---- drawing
+    private boolean isNativeSelector() {
+        return mAuroraPlatformSelector && mSelector.isVisible()
+                && mSelector.getAlpha() == 255 && mSelector.getColorFilter() == null
+                && mSelector.meglerTintList() == null;
+    }
+    private boolean canDrawNativeSelector() {
+        boolean active = false, enabled = false;
+        for (int state : mSelector.getState()) {
+            if (state == android.R.attr.state_pressed || state == android.R.attr.state_focused ||
+                    state == android.R.attr.state_selected) active = true;
+            else if (state == android.R.attr.state_enabled) enabled = true;
+        }
+        return isEnabled() && active && enabled;
+    }
+    private void drawSelector(Canvas c) {
+        mSelector.setBounds(mSelectorRect);
+        if (!isNativeSelector()) {
+            mSelector.draw(c);
+        } else if (canDrawNativeSelector() && AuroraControlStyle.drawNativeHighlight(c, mSelectorRect.left,
+                    mSelectorRect.top, mSelectorRect.right, mSelectorRect.bottom, AuroraControlStyle.accent(getContext()))) {
+            if (!sAuroraListSelectorLogged) {
+                sAuroraListSelectorLogged = true;
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: list selector native recorded");
+            }
+        }
+    }
     @Override protected void dispatchDraw(Canvas c) {
         boolean drawSel = mSelector != null && !mSelectorRect.isEmpty();
-        if (drawSel && !mDrawSelectorOnTop) { mSelector.setBounds(mSelectorRect); mSelector.draw(c); }
+        boolean nativeSelector = drawSel && isNativeSelector();
+        if (drawSel && !mDrawSelectorOnTop && !nativeSelector) drawSelector(c);
         super.dispatchDraw(c);
-        if (drawSel && mDrawSelectorOnTop) { mSelector.setBounds(mSelectorRect); mSelector.draw(c); }
+        if (drawSel && (mDrawSelectorOnTop || nativeSelector)) drawSelector(c);
     }
     @Override public void draw(Canvas c) {
         super.draw(c);
@@ -668,7 +746,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
     public void beforeTextChanged(java.lang.CharSequence p0, int p1, int p2, int p3) {}
     public int getBottomEdgeEffectColor() { return 0; }
     protected int getBottomPaddingOffset() { return 0; }
-    protected android.view.ContextMenu.ContextMenuInfo getContextMenuInfo() { return null; }
+    @Override protected android.view.ContextMenu.ContextMenuInfo getContextMenuInfo() { return mContextMenuInfo; }
     public void getFocusedRect(android.graphics.Rect p0) {}
     protected int getLeftPaddingOffset() { return 0; }
     protected int getRightPaddingOffset() { return 0; }
@@ -692,8 +770,18 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
     public void onTextChanged(java.lang.CharSequence p0, int p1, int p2, int p3) {}
     public void onTouchModeChanged(boolean p0) {}
     public boolean performAccessibilityActionInternal(int p0, android.os.Bundle p1) { return false; }
-    public int pointToPosition(int p0, int p1) { return 0; }
-    public long pointToRowId(int p0, int p1) { return 0L; }
+    public int pointToPosition(int x, int y) {
+        for (int i = getChildCount() - 1; i >= 0; i--) {
+            View child = getChildAt(i);
+            if (x >= child.getLeft() && x < child.getRight() && y >= child.getTop() && y < child.getBottom())
+                return mFirstPosition + i;
+        }
+        return INVALID_POSITION;
+    }
+    public long pointToRowId(int x, int y) {
+        int position = pointToPosition(x, y);
+        return position == INVALID_POSITION || mAdapter == null ? INVALID_ROW_ID : mAdapter.getItemId(position);
+    }
     protected void setOnScrollStateChangeListener(android.widget.AbsListView.OnScrollListener p0) {}
     public void setRemoteViewsAdapter(android.content.Intent p0, boolean p1) {}
     public java.lang.Runnable setRemoteViewsAdapterAsync(android.content.Intent p0) { return null; }

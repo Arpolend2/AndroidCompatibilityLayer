@@ -7,6 +7,7 @@
  * collector's design, and everything here goes through alloc_raw.
  */
 #include "mg_dvm_internal.h"
+#include "mg_dvm_frame_trace.h"
 
 #include <stdio.h>
 
@@ -368,6 +369,7 @@ static mg_jobj *alloc_raw(mg_dvm_class *c, int kind, u64 body)
     o->j.cls = c->jc;
     o->cls = c;
     o->size = (u32)size;
+    mg_dvm_gc_alloc_barrier(&o->j);
     self->made_objects++;
     self->made_bytes += size;
     self->made_sample += (u32)size;
@@ -857,19 +859,25 @@ bool mg_dvm_arraycopy(mg_jobj *src, i32 sp, mg_jobj *dst, i32 dp, i32 n)
         memmove((u8 *)dst->u.arr.data + (size_t)dp * dst->u.arr.esz, (const u8 *)src->u.arr.data + (size_t)sp * src->u.arr.esz, (size_t)n * src->u.arr.esz);
         return true;
     }
+    if (n) mg_dvm_gc_ref_barrier(dst->u.oarr.v + dp);
     /* References into an array of a narrower class are checked one by one, and what was stored before the first that does not fit stays. */
     if (!mg_dvm_assignable(mg_dvm_class_of(src)->component, mg_dvm_class_of(dst)->component)) {
         for (i = 0; i < n; i++) {
             mg_jobj *o = src->u.oarr.v[sp + i];
             if (o && !mg_dvm_is_instance(o, mg_dvm_class_of(dst)->component)) {
+                mg_dvm_gc_ref_barrier_end(dst->u.oarr.v + dp);
                 mg_dvm_array_store_diagnostic(o, mg_dvm_class_of(dst)->component, NULL, 0);
                 return mg_dvm_throw("java/lang/ArrayStoreException", "%s cannot be stored in an array of type %s", mg_dvm_class_of(o)->name, mg_dvm_class_of(dst)->name);
             }
             dst->u.oarr.v[dp + i] = o;
         }
+        if (n) mg_dvm_gc_ref_barrier_end(dst->u.oarr.v + dp);
         return true;
     }
-    memmove(dst->u.oarr.v + dp, src->u.oarr.v + sp, sizeof(mg_jobj *) * (size_t)n);
+    if (n) {
+        memmove(dst->u.oarr.v + dp, src->u.oarr.v + sp, sizeof(mg_jobj *) * (size_t)n);
+        mg_dvm_gc_ref_barrier_end(dst->u.oarr.v + dp);
+    }
     return true;
 }
 
@@ -894,7 +902,7 @@ mg_jobj *mg_dvm_mirror(mg_dvm_class *c)
      * stack, which the collector scans.)
      */
     if (g_dvm.fill_mirror) g_dvm.fill_mirror(m, c);
-    mg_atomic_cas_ptr((void *volatile *)(void *)&c->mirror, NULL, m);
+    if (mg_atomic_cas_ptr((void *volatile *)(void *)&c->mirror, NULL, m) == NULL) mg_dvm_gc_class_changed(c);
     return c->mirror;
 }
 
@@ -1029,6 +1037,32 @@ static void monitor_sample_copy(mg_dvm_thread *t, monitor_sample *s)
         s->methods[s->frames] = f->m;
         s->pcs[s->frames++] = f->pc;
     }
+}
+
+bool mg_dvm_frame_stack_sample(const mg_dvm_thread *target, mg_frame_stack *out)
+{
+    mg_dvm_thread *t;
+    mg_thread_regs regs;
+    bool copied = false;
+    memset(out, 0, sizeof(*out));
+    if (!mg_dvm_try_lock()) return false;
+    for (t = g_threads; t && t != target; t = t->next) {}
+    if (t && t->host && t->id != mg_thread_self_id() && mg_thread_suspend(t->host, &regs)) {
+        mg_dvm_frame *f;
+        out->at = mg_time_monotonic_ns();
+        if (t->running && (t->running->flags & DVM_ACC_NATIVE) && (!t->top || t->top->m != t->running))
+            out->methods[out->count++] = t->running;
+        for (f = t->top; f && out->count < MG_FRAME_STACK_DEPTH; f = f->prev) {
+            if (!mg_dvm_in_frames(t, f, sizeof(*f)) || !f->m) break;
+            out->methods[out->count] = f->m;
+            out->pcs[out->count++] = f->pc;
+        }
+        mg_thread_resume(t->host);
+        out->resumed = mg_time_monotonic_ns();
+        copied = true;
+    }
+    mg_dvm_unlock();
+    return copied;
 }
 
 static MG_HOSTCB void monitor_observer(void *unused)
@@ -1430,6 +1464,35 @@ static monitor *monitor_of(mg_jobj *o)
     return (monitor *)d->monitor;
 }
 
+/* The waits below touch no object, only the monitor (the host's lock and condition) and the thread: in a safe region. */
+static void monitor_acquired(void *m)
+{
+    mg_lock_acquire(&((monitor *)m)->mu);
+}
+
+typedef struct monitor_waiting {
+    monitor *m;
+    mg_dvm_thread *self;
+    u32 seen;
+    u64 deadline;
+} monitor_waiting;
+
+static void monitor_waited(void *arg)
+{
+    monitor_waiting *w = (monitor_waiting *)arg;
+    monitor *m = w->m;
+    while (m->notified == w->seen && !w->self->interrupted) {
+        u64 now;
+        if (!w->deadline) {
+            mg_cond_wait(&m->cv, &m->mu);
+            continue;
+        }
+        now = mg_time_monotonic_ns();
+        if (now >= w->deadline) break;
+        mg_cond_wait_ns(&m->cv, &m->mu, w->deadline - now);
+    }
+}
+
 void mg_dvm_monitor_enter(mg_jobj *o)
 {
     monitor *m = monitor_of(o);
@@ -1447,7 +1510,7 @@ void mg_dvm_monitor_enter(mg_jobj *o)
            waiting to enter a monitor, mg_dvm_stuck_say.) */
         self->monitor_wait_ns = mg_time_monotonic_ns();
         self->waiting_monitor = o;
-        mg_lock_acquire(&m->mu);
+        mg_dvm_gc_blocking_frames_stable(self, monitor_acquired, m);
         self->waiting_monitor = NULL;
         if (g_monitor_trace && me == g_monitor_trace_main)
             monitor_count_wait(o, observed_owner, mg_time_monotonic_ns() - self->monitor_wait_ns, self);
@@ -1494,6 +1557,7 @@ bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms)
         u32 seen = m->notified;
         u64 started = mg_time_monotonic_ns(), deadline = ms > 0 ? started + (u64)ms * 1000000ull : 0;
         mg_dvm_thread *self = mg_dvm_self();
+        monitor_waiting w;
         /*
          * Or until the thread is interrupted (Thread.interrupt), which Object.wait and Thread.sleep then throw for: at once
          * when it already was, as Java's do. The object is told before the flag is looked at, and Thread.interrupt sets the
@@ -1502,16 +1566,12 @@ bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms)
          */
         self->waiting_on = o;
         mg_atomic_xchg(&self->wait_sync, 1);
-        while (m->notified == seen && !self->interrupted) {
-            u64 now;
-            if (!deadline) {
-                mg_cond_wait(&m->cv, &m->mu);
-                continue;
-            }
-            now = mg_time_monotonic_ns();
-            if (now >= deadline) break;
-            mg_cond_wait_ns(&m->cv, &m->mu, deadline - now);
-        }
+        w.m = m;
+        w.self = self;
+        w.seen = seen;
+        w.deadline = deadline;
+        /* (A collection meanwhile takes the thread as it waits, unstopped: mg_dvm_gc_blocking.) */
+        mg_dvm_gc_blocking_frames_stable(self, monitor_waited, &w);
         self->waiting_on = NULL;
         self->waited_ns += mg_time_monotonic_ns() - started;
     }
@@ -1624,7 +1684,8 @@ bool mg_dvm_throw_class(mg_dvm_class *c, const char *msg)
     } else {
         ctor = mg_dvm_find_method(c, "<init>", "()V", false);
         if (ctor && !mg_dvm_invoke(ctor, e, NULL, &ignored) && t->pending) return false;
-        if (msg && g_dvm.f_message && mg_dvm_is_instance(e, g_dvm.c_throwable)) mg_dvm_slots(e)[g_dvm.f_message->slot].l = mg_dvm_new_string(msg);
+        if (msg && g_dvm.f_message && mg_dvm_is_instance(e, g_dvm.c_throwable))
+            mg_dvm_ref_store(&mg_dvm_slots(e)[g_dvm.f_message->slot].l, mg_dvm_new_string(msg));
     }
     t->pending = e;
     return false;

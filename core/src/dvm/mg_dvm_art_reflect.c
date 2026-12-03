@@ -170,7 +170,7 @@ static mg_jobj *fields_of(mg_dvm_class *k, bool public_only)
         int count = group ? k->nsfields : k->nifields;
         for (i = 0; i < count; i++) {
             if (public_only && !(list[i].flags & DVM_ACC_PUBLIC)) continue;
-            a->u.oarr.v[at] = make_field(&list[i]);
+            mg_dvm_ref_store(&a->u.oarr.v[at], make_field(&list[i]));
             if (!a->u.oarr.v[at++]) return NULL;
         }
     }
@@ -248,7 +248,8 @@ static void field_set(mg_jcall *c, char given)
             mg_dvm_throw("java/lang/IllegalArgumentException", "field %s.%s has type %s, got %s", f->cls->name, f->name, f->type, mg_dvm_class_of(v.l)->name);
             return;
         }
-        place->l = v.l;
+        if (f->flags & DVM_ACC_STATIC) mg_dvm_static_ref_store(NULL, f->cls, &place->l, v.l);
+        else mg_dvm_ref_store(&place->l, v.l);
         return;
     }
     if (given == 'L') given = unbox(v.l, &v);                    /* set(Object, Object) on a primitive field: the box's value */
@@ -369,7 +370,7 @@ static mg_jobj *executables_of(mg_dvm_class *k, bool constructors, bool public_o
                 if (m->name[0] == '<' && !ctor) continue;       /* the static initialiser is nobody's to see */
                 if (ctor != constructors || (public_only && !(m->flags & DVM_ACC_PUBLIC))) continue;
                 if (pass) {
-                    a->u.oarr.v[at] = make_executable(m);
+                    mg_dvm_ref_store(&a->u.oarr.v[at], make_executable(m));
                     if (!a->u.oarr.v[at]) return NULL;
                 }
                 at++;
@@ -412,7 +413,7 @@ N(Executable_getParameterTypesInternal)
         p = next_param(p, desc, sizeof(desc));
         k = p ? mg_dvm_find_desc_scope(desc, m->cls->scope) : NULL;
         if (!k) return;
-        a->u.oarr.v[i] = mg_dvm_mirror(k);
+        mg_dvm_ref_store(&a->u.oarr.v[i], mg_dvm_mirror(k));
     }
     c->ret.l = a;
 }
@@ -630,7 +631,7 @@ static void proxy_invoke(mg_jcall *c)
         args = mg_dvm_new_array("[Ljava/lang/Object;", m->nparams);
         if (!args) return;
         for (i = 0; i < m->nparams; i++) {
-            args->u.oarr.v[i] = box(m->shorty[1 + i], c->args[i]);
+            mg_dvm_ref_store(&args->u.oarr.v[i], box(m->shorty[1 + i], c->args[i]));
             if (mg_dvm_pending()) return;
         }
     }

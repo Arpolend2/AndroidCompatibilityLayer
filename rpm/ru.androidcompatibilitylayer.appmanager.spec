@@ -1,7 +1,7 @@
 Name:       ru.androidcompatibilitylayer.appmanager
 Summary:    AndroidCompatibilityLayer for Aurora OS
-Version:    0.3.6
-Release:    8
+Version:    0.4.0
+Release:    23
 License:    GPL-3.0-only AND LGPL-2.1-or-later
 URL:        https://github.com/Arpolend2/AndroidCompatibilityLayer
 Source0:    %{name}-%{version}.tar.bz2
@@ -23,6 +23,7 @@ BuildRequires:  python3
 BuildRequires:  pkgconfig(auroraapp)
 BuildRequires:  pkgconfig(aurorawebview)
 BuildRequires:  pkgconfig(runtime-manager-qt5)
+BuildRequires:  pkgconfig(sailfishsilica)
 BuildRequires:  pkgconfig(Qt5Core)
 BuildRequires:  pkgconfig(Qt5DBus)
 BuildRequires:  pkgconfig(Qt5Qml)

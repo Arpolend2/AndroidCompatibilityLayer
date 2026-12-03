@@ -21,6 +21,9 @@ static std::vector<Touch> touches;
 static std::vector<int> keys;
 
 extern "C" bool megler_init(const megler_config *) { return true; }
+extern "C" bool megler_ui_action(int, int, int) { return true; }
+extern "C" bool megler_ui_text_action(int, const char *) { return true; }
+extern "C" bool megler_set_ui_host(void *, megler_ui_request) { return true; }
 extern "C" bool megler_run(const megler_run_config *config)
 {
     std::vector<unsigned> pixels(size_t(config->width) * size_t(config->height));

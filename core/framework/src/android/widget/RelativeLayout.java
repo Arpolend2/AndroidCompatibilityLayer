@@ -87,6 +87,9 @@ public class RelativeLayout extends ViewGroup {
     private final Rect mContentBounds = new Rect(), mSelfBounds = new Rect();
     private int mIgnoreGravity;
     private View[] mSortedHorizontal, mSortedVertical;
+    private View[] mDependencyChildren;
+    private int[] mDependencyRules;
+    private boolean mDependenciesValid;
     private boolean mDirtyHierarchy = true;
     public RelativeLayout(Context c) { super(c); }
     public RelativeLayout(Context c, AttributeSet a) { this(c, a, 0); }
@@ -120,9 +123,40 @@ public class RelativeLayout extends ViewGroup {
 
     private void sortChildren() {
         int count = getChildCount();
+        int stride = 1 + RULES_VERTICAL.length + RULES_HORIZONTAL.length;
+        if (mDependenciesValid && mDependencyChildren.length == count) {
+            boolean unchanged = true;
+            for (int i = 0; i < count && unchanged; i++) {
+                View child = getChildAt(i);
+                if (mDependencyChildren[i] != child || mDependencyRules[i * stride] != child.getId()) {
+                    unchanged = false;
+                    break;
+                }
+                int[] rules = ((LayoutParams) child.getLayoutParams()).mRules;
+                int at = i * stride + 1;
+                for (int rule : RULES_VERTICAL) if (mDependencyRules[at++] != rules[rule]) unchanged = false;
+                for (int rule : RULES_HORIZONTAL) if (mDependencyRules[at++] != rules[rule]) unchanged = false;
+            }
+            if (unchanged) return;
+        }
+        mDependenciesValid = false;
         if (mSortedVertical == null || mSortedVertical.length != count) { mSortedVertical = new View[count]; mSortedHorizontal = new View[count]; }
         sort(mSortedVertical, RULES_VERTICAL);
         sort(mSortedHorizontal, RULES_HORIZONTAL);
+        if (mDependencyChildren == null || mDependencyChildren.length != count) {
+            mDependencyChildren = new View[count];
+            mDependencyRules = new int[count * stride];
+        }
+        for (int i = 0; i < count; i++) {
+            View child = getChildAt(i);
+            mDependencyChildren[i] = child;
+            mDependencyRules[i * stride] = child.getId();
+            int[] rules = ((LayoutParams) child.getLayoutParams()).mRules;
+            int at = i * stride + 1;
+            for (int rule : RULES_VERTICAL) mDependencyRules[at++] = rules[rule];
+            for (int rule : RULES_HORIZONTAL) mDependencyRules[at++] = rules[rule];
+        }
+        mDependenciesValid = true;
     }
     /** Children in an order where each comes after the ones its rules (of these kinds) name. */
     private void sort(View[] out, int[] rules) {

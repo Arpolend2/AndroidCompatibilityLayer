@@ -17,6 +17,7 @@
 #include "../src/dvm/mg_dvm.h"
 #include "../src/host/mg_host.h"
 #include "../src/webp/mg_webp.h"
+#include "../include/megler.h"
 #include "mg_gfx_standin.h"
 #include "mg_gfx_tests.h"
 #include "mg_webp_fixtures.inc"
@@ -459,6 +460,371 @@ static void test_bitmaps(void)
     CHECK_INT(bytes1, bytes0);
     CHECK_INT(count1, count0);
     CHECK(thrown()[0] == 0);
+}
+
+static unsigned scene_canvas_created, scene_canvas_freed, scene_frames_begun, scene_frames_presented;
+static int scene_frame_width, scene_frame_height;
+
+static void *MEGLER_CB test_scene_canvas_new(void *user, int width, int height)
+{
+    (void)user;
+    if (width <= 0 || height <= 0) return NULL;
+    scene_canvas_created++;
+    return malloc(1);
+}
+
+static void MEGLER_CB test_scene_canvas_free(void *user, void *canvas)
+{
+    (void)user;
+    ++scene_canvas_freed;
+    free(canvas);
+}
+
+static void MEGLER_CB test_scene_frame_begin(void *user, void *canvas, int width, int height)
+{
+    (void)user;
+    if (canvas) {
+        ++scene_frames_begun;
+        scene_frame_width = width;
+        scene_frame_height = height;
+    }
+}
+
+static int scene_present_scope, scene_present_observed, scene_present_ends;
+static void test_scene_present_part(const i32 part[4])
+{
+    if (part)
+        scene_present_scope = 1;
+    else {
+        scene_present_scope = 0;
+        ++scene_present_ends;
+    }
+}
+
+static bool MEGLER_CB test_scene_frame_present(void *user, void *canvas, int width, int height)
+{
+    (void)user;
+    if (!canvas) return false;
+    if (scene_present_scope) ++scene_present_observed;
+    ++scene_frames_presented;
+    return width == scene_frame_width && height == scene_frame_height;
+}
+
+static unsigned scene_copy_calls, scene_readbacks, scene_bitmap_draws;
+static u32 scene_bitmap_pixel;
+static bool scene_readback_succeeds;
+
+static void *MEGLER_CB test_scene_bitmap_canvas_new(void *user, void *pixels, int width, int height,
+                                                   int stride, uint32_t id)
+{
+    (void)user; (void)pixels; (void)width; (void)height; (void)stride; (void)id;
+    return malloc(1);
+}
+
+static bool MEGLER_CB test_scene_bitmap_readback(void *user, uint32_t id, void *pixels,
+                                                 int width, int height, int stride)
+{
+    (void)user; (void)id; (void)width; (void)height; (void)stride;
+    ++scene_readbacks;
+    if (!scene_readback_succeeds) return false;
+    *(u32 *)pixels = 0xff123456u;
+    return true;
+}
+
+static bool MEGLER_CB test_scene_copy(void *user, void *canvas, void *source,
+                                      const float *src, const float *dst, const megler_gfx_paint *paint)
+{
+    (void)user; (void)canvas; (void)source; (void)src; (void)dst; (void)paint;
+    ++scene_copy_calls;
+    return true;
+}
+
+static void MEGLER_CB test_scene_bitmap_draw(void *user, void *canvas, const megler_gfx_image *image,
+                                             const float *src, const float *dst, const megler_gfx_paint *paint)
+{
+    (void)user; (void)canvas; (void)src; (void)dst; (void)paint;
+    ++scene_bitmap_draws;
+    scene_bitmap_pixel = *(const u32 *)image->pixels;
+}
+
+static void test_scene_bitmap_source(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 bitmap, canvas, source, source_canvas;
+    say("  scene bitmap: canvas-backed source is materialized before submission");
+    host.canvas_new_scene = test_scene_canvas_new;
+    host.canvas_new_bitmap = test_scene_bitmap_canvas_new;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = test_scene_frame_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.bitmap_readback = test_scene_bitmap_readback;
+    host.draw_canvas = test_scene_copy;
+    host.draw_bitmap = test_scene_bitmap_draw;
+    mg_java_gfx_set_host(&host);
+    scene_copy_calls = scene_readbacks = scene_bitmap_draws = 0;
+    scene_readback_succeeds = true;
+    bitmap = call("bmNewScene", 2, I(8), I(8)).j;
+    canvas = call("cvNew", 1, J(bitmap)).j;
+    source = call("bmNew", 2, I(2), I(2)).j;
+    source_canvas = call("cvNew", 1, J(source)).j;
+    CHECK(canvas && source_canvas);
+    call("cvDrawBitmap", 11, J(canvas), J(source), F(0), F(0), F(2), F(2),
+         F(0), F(0), F(2), F(2), L(NULL));
+    CHECK_INT(scene_copy_calls, 0);
+    CHECK_INT(scene_readbacks, 1);
+    CHECK_INT(scene_bitmap_draws, 1);
+    CHECK_HEX(scene_bitmap_pixel, 0xff123456u);
+    scene_readback_succeeds = false;
+    call("cvDrawBitmap", 11, J(canvas), J(source), F(0), F(0), F(2), F(2),
+         F(0), F(0), F(2), F(2), L(NULL));
+    CHECK_INT(scene_readbacks, 2);
+    CHECK_INT(scene_bitmap_draws, 1);
+    call("cvFree", 1, J(source_canvas));
+    call("bmFree", 1, J(source));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(bitmap));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static int native_fallback_rects, native_fallback_controls, native_fallback_kind;
+static bool native_fallback_accept;
+static u32 native_fallback_color;
+static int native_fallback_begins, native_fallback_ends, native_fallback_inside;
+static int native_fallback_paths, native_fallback_expected_rects = 1;
+static bool native_fallback_capture_accept;
+
+static void MEGLER_CB native_fallback_rect(void *user, void *canvas, float l, float t, float r, float b,
+                                          const megler_gfx_paint *paint, void *shader)
+{
+    (void)user; (void)canvas; (void)l; (void)t; (void)r; (void)b; (void)shader;
+    if (!native_fallback_rects) native_fallback_color = paint->color;
+    if (native_fallback_inside) CHECK_INT(native_fallback_ends, 0);
+    native_fallback_rects++;
+}
+
+static void MEGLER_CB native_fallback_path(void *user, void *canvas, const float *path, int count,
+                                           int fill, const megler_gfx_paint *paint, void *shader)
+{
+    (void)user; (void)canvas; (void)path; (void)fill; (void)paint; (void)shader;
+    CHECK(count > 0);
+    ++native_fallback_paths;
+}
+
+static bool MEGLER_CB native_fallback_begin(void *user, void *canvas, int kind, float l, float t,
+                                            float w, float h, float value, float secondary,
+                                            int flags, uint32_t color)
+{
+    (void)user; (void)canvas; (void)l; (void)t; (void)w; (void)h;
+    (void)value; (void)secondary; (void)flags; (void)color;
+    CHECK_INT(kind, native_fallback_kind);
+    ++native_fallback_begins;
+    if (native_fallback_capture_accept) native_fallback_inside = 1;
+    return native_fallback_capture_accept;
+}
+
+static void MEGLER_CB native_fallback_end_capture(void *user, void *canvas)
+{
+    (void)user; (void)canvas;
+    CHECK_INT(native_fallback_inside, 1);
+    CHECK_INT(native_fallback_rects, native_fallback_expected_rects);
+    native_fallback_inside = 0;
+    ++native_fallback_ends;
+}
+
+static bool MEGLER_CB native_fallback_control(void *user, void *canvas, int kind, float l, float t,
+                                              float w, float h, float value, float secondary,
+                                              int flags, uint32_t color)
+{
+    (void)user; (void)canvas; (void)l; (void)t; (void)w; (void)h;
+    (void)value; (void)secondary; (void)flags; (void)color;
+    CHECK_INT(kind, native_fallback_kind);
+    if (flags & MEGLER_GFX_CONTROL_FALLBACK_COLOR) {
+        CHECK_INT(((u32)value << 16) | (u32)secondary, native_fallback_color);
+    }
+    if (flags & (MEGLER_GFX_CONTROL_FALLBACK_SHAPE | MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE))
+        CHECK_INT(color, native_fallback_color);
+    native_fallback_controls++;
+    return native_fallback_accept;
+}
+
+static void test_native_control_fallback(int kind, int fallback)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, canvas, bitmap, offscreen, recording, list, frame;
+    int accepted;
+    say("  native control: replay preserves bitmap fallback and scene ordering");
+    host.canvas_new_scene = test_scene_canvas_new;
+    host.canvas_new_bitmap = test_scene_bitmap_canvas_new;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = test_scene_frame_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.draw_rect = native_fallback_rect;
+    host.draw_path = native_fallback_path;
+    host.try_draw_native_control = native_fallback_control;
+    mg_java_gfx_set_host(&host);
+    native_fallback_kind = kind;
+    if (fallback)
+        call("auroraSeed", 1, I((i32)0xff225588u));
+    screen = call("bmNewScene", 2, I(64), I(64)).j;
+    canvas = call("cvNew", 1, J(screen)).j;
+    bitmap = call("bmNew", 2, I(64), I(64)).j;
+    offscreen = call("cvNew", 1, J(bitmap)).j;
+    recording = call("cvRecord", 2, I(64), I(64)).j;
+    CHECK(screen && canvas && bitmap && offscreen && recording);
+    CHECK(!call("cvBeginNativeFallback", 10, J(offscreen), I(kind),
+                F(0), F(0), F(20), F(20), F(0), F(0), I(3), I(0)).z);
+    CHECK(call("cvBeginNativeFallback", 10, J(recording), I(kind),
+               F(0), F(0), F(20), F(20), F(fallback == MEGLER_GFX_CONTROL_FALLBACK_COLOR ? 0x8044 : 2),
+               F(fallback == MEGLER_GFX_CONTROL_FALLBACK_COLOR ? 0x5566 : 1),
+               I(3 | fallback), I((i32)0x80445566u)).z);
+    call("cvDrawRect", 7, J(recording), F(0), F(0), F(20), F(20),
+         L(paint(fallback ? 0x80445566u : 0xffff0000u)), J(0));
+    if (kind == MEGLER_GFX_CONTROL_BUSY)
+        call("cvDrawArc", 10, J(recording), F(2), F(2), F(18), F(18), F(30), F(120),
+             Z(false), L(paint(0xffff0000u)), J(0));
+    call("cvEndNativeFallback", 1, J(recording));
+    call("cvDrawRect", 7, J(recording), F(20), F(0), F(30), F(10), L(paint(0xFF00FF00u)), J(0));
+    list = call("cvEndRecord", 1, J(recording)).j;
+    call("cvFree", 1, J(recording));
+
+    native_fallback_rects = native_fallback_controls = 0;
+    native_fallback_paths = 0;
+    native_fallback_accept = true;
+    call("cvDrawList", 2, J(offscreen), J(list));
+    CHECK_INT(native_fallback_controls, 0);
+    CHECK_INT(native_fallback_rects, 2);
+
+    for (accepted = 0; accepted <= 1; ++accepted) {
+        native_fallback_accept = accepted != 0;
+        native_fallback_rects = native_fallback_controls = 0;
+        native_fallback_paths = 0;
+        frame = call("cvRecord", 2, I(64), I(64)).j;
+        call("cvDrawList", 2, J(frame), J(list));
+        call("frame", 7, J(canvas), J(screen), J(frame), I(0), I(0), I(0), I(0));
+        call("frameWait", 0);
+        call("cvFree", 1, J(frame));
+        CHECK_INT(native_fallback_controls, 1);
+        CHECK_INT(native_fallback_rects, accepted ? 1 : 2);
+        if (kind == MEGLER_GFX_CONTROL_BUSY) CHECK_INT(native_fallback_paths, accepted ? 0 : 1);
+    }
+    if (kind == MEGLER_GFX_CONTROL_BUSY || kind == MEGLER_GFX_CONTROL_WIDGET_BUSY ||
+        kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS || kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE) {
+        host.begin_native_control_fallback = native_fallback_begin;
+        host.end_native_control_fallback = native_fallback_end_capture;
+        mg_java_gfx_set_host(&host);
+        for (accepted = 0; accepted <= 1; ++accepted) {
+            native_fallback_capture_accept = accepted != 0;
+            native_fallback_accept = false;
+            native_fallback_rects = native_fallback_controls = 0;
+            native_fallback_paths = 0;
+            native_fallback_begins = native_fallback_ends = native_fallback_inside = 0;
+            frame = call("cvRecord", 2, I(64), I(64)).j;
+            call("cvDrawList", 2, J(frame), J(list));
+            call("frame", 7, J(canvas), J(screen), J(frame), I(0), I(0), I(0), I(0));
+            call("frameWait", 0);
+            call("cvFree", 1, J(frame));
+            CHECK_INT(native_fallback_begins, 1);
+            CHECK_INT(native_fallback_ends, accepted ? 1 : 0);
+            CHECK_INT(native_fallback_controls, accepted ? 0 : 1);
+            CHECK_INT(native_fallback_rects, 2);
+            CHECK_INT(native_fallback_paths, kind == MEGLER_GFX_CONTROL_BUSY ? 1 : 0);
+            CHECK_INT(native_fallback_inside, 0);
+        }
+        if (kind == MEGLER_GFX_CONTROL_BUSY) {
+            recording = call("cvRecord", 2, I(64), I(64)).j;
+            CHECK(call("cvBeginNativeFallback", 10, J(recording), I(MEGLER_GFX_CONTROL_BUSY),
+                       F(0), F(0), F(20), F(20), F(0), F(1), I(3), I(0)).z);
+            call("cvDrawRect", 7, J(recording), F(0), F(0), F(10), F(10), L(paint(0xffff0000u)), J(0));
+            CHECK(call("cvBeginNativeFallback", 10, J(recording), I(MEGLER_GFX_CONTROL_BUTTON),
+                       F(0), F(0), F(10), F(10), F(0), F(0), I(3), I(0)).z);
+            call("cvDrawRect", 7, J(recording), F(2), F(2), F(8), F(8), L(paint(0xff00ff00u)), J(0));
+            call("cvEndNativeFallback", 1, J(recording));
+            call("cvEndNativeFallback", 1, J(recording));
+            frame = call("cvRecord", 2, I(64), I(64)).j;
+            {
+                i64 nested = call("cvEndRecord", 1, J(recording)).j;
+                call("cvDrawList", 2, J(frame), J(nested));
+                native_fallback_rects = native_fallback_controls = native_fallback_begins = native_fallback_ends = 0;
+                native_fallback_inside = 0;
+                native_fallback_expected_rects = 2;
+                native_fallback_capture_accept = true;
+                native_fallback_accept = true;
+                call("frame", 7, J(canvas), J(screen), J(frame), I(0), I(0), I(0), I(0));
+                call("frameWait", 0);
+                CHECK_INT(native_fallback_begins, 1);
+                CHECK_INT(native_fallback_ends, 1);
+                CHECK_INT(native_fallback_controls, 0);
+                CHECK_INT(native_fallback_rects, 2);
+                native_fallback_expected_rects = 1;
+                call("dlFree", 1, J(nested));
+            }
+            call("cvFree", 1, J(frame));
+            call("cvFree", 1, J(recording));
+        }
+    }
+
+    call("dlFree", 1, J(list));
+    call("cvFree", 1, J(offscreen));
+    call("bmFree", 1, J(bitmap));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(screen));
+    if (fallback)
+        call("auroraSeed", 1, I(0));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void test_scene_backing(void)
+{
+    megler_gfx_host host = { 0 };
+    mg_java_gfx_bitmap info;
+    uint64_t bytes0 = 0, bytes1 = 0;
+    u64 record_ns = 0, record_count = 0;
+    uint32_t count0 = 0, count1 = 0;
+    i64 bitmap, canvas, recording;
+    say("  scene backing: ordered screen frames without a pixel allocation");
+    host.canvas_new_scene = test_scene_canvas_new;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = test_scene_frame_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    scene_canvas_created = scene_canvas_freed = 0;
+    scene_frames_begun = scene_frames_presented = 0;
+    scene_frame_width = scene_frame_height = 0;
+    mg_java_gfx_set_host(&host);
+    mg_java_gfx_take_scene_record_timing(&record_ns, &record_count);
+    mg_java_gfx_stats(&bytes0, &count0);
+    bitmap = call("bmNewScene", 2, I(640), I(360)).j;
+    CHECK(bitmap != 0);
+    mg_java_gfx_stats(&bytes1, &count1);
+    CHECK_INT(bytes1, bytes0);
+    CHECK_INT(count1, count0 + 1);
+    CHECK(mg_java_gfx_bitmap_info(bitmap, &info));
+    CHECK_INT(info.width, 640);
+    CHECK_INT(info.height, 360);
+    CHECK_INT(info.stride, 0);
+    CHECK(info.pixels == NULL);
+    canvas = call("cvNew", 1, J(bitmap)).j;
+    recording = call("cvRecord", 2, I(640), I(360)).j;
+    CHECK(canvas != 0 && recording != 0);
+    call("frame", 7, J(canvas), J(bitmap), J(recording), I(0), I(0), I(0), I(0));
+    call("frameWait", 0);
+    mg_java_gfx_take_scene_record_timing(&record_ns, &record_count);
+    CHECK_INT(record_count, 1);
+    CHECK(record_ns > 0);
+    mg_java_gfx_take_scene_record_timing(&record_ns, &record_count);
+    CHECK_INT(record_count, 0);
+    CHECK_INT(scene_canvas_created, 1);
+    CHECK_INT(scene_frames_begun, 1);
+    CHECK_INT(scene_frames_presented, 1);
+    CHECK_INT(scene_frame_width, 640);
+    CHECK_INT(scene_frame_height, 360);
+    call("cvFree", 1, J(recording));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(bitmap));
+    CHECK_INT(scene_canvas_freed, 1);
+    mg_java_gfx_stats(&bytes1, &count1);
+    CHECK_INT(bytes1, bytes0);
+    CHECK_INT(count1, count0);
+    mg_java_gfx_set_host(mg_gfx_standin());
 }
 
 /* ------------------------------------------------------------------- canvases */
@@ -1010,19 +1376,49 @@ static void test_drawing(void)
 static megler_gfx_paint g_seen;
 static void *g_seen_shader;
 static int g_seen_calls;
+static float g_seen_rect[4];
+static float g_seen_radii[2];
+static u32 g_seen_color;
+static int g_seen_blend;
+
+static u32 expected_aurora_color(u32 color)
+{
+    return color;
+}
+
+static void set_aurora_test_seed(u32 seed)
+{
+    call("auroraSeed", 1, I((i32)seed));
+}
 
 /* A shell that only notes the paint it is handed. */
 static MEGLER_CB void spy_rect(void *user, void *canvas, float left, float top, float right, float bottom, const megler_gfx_paint *paint, void *shader)
 {
     (void)user;
     (void)canvas;
-    (void)left;
-    (void)top;
-    (void)right;
-    (void)bottom;
     g_seen = *paint;
     g_seen_shader = shader;
+    g_seen_rect[0] = left;
+    g_seen_rect[1] = top;
+    g_seen_rect[2] = right;
+    g_seen_rect[3] = bottom;
     g_seen_calls++;
+}
+
+static MEGLER_CB void spy_color(void *user, void *canvas, u32 color, int blend)
+{
+    (void)user;
+    (void)canvas;
+    g_seen_color = color;
+    g_seen_blend = blend;
+}
+
+static MEGLER_CB void spy_round_rect(void *user, void *canvas, float left, float top, float right, float bottom,
+                                     float rx, float ry, const megler_gfx_paint *paint, void *shader)
+{
+    spy_rect(user, canvas, left, top, right, bottom, paint, shader);
+    g_seen_radii[0] = rx;
+    g_seen_radii[1] = ry;
 }
 
 static void test_paint(void)
@@ -1033,7 +1429,30 @@ static void test_paint(void)
     i64 bm = call("bmNew", 2, I(8), I(8)).j, cv = call("cvNew", 1, J(bm)).j, sh;
     say("  the paint the shell is handed, slot by slot");
     spy.draw_rect = spy_rect;
+    spy.draw_round_rect = spy_round_rect;
+    spy.draw_color = spy_color;
     mg_java_gfx_set_host(&spy);
+    {
+        static const u32 seeds[] = { 0xFF123456u, 0xFFAACCEEu, 0, 0xFF123456u };
+        static const u32 colors[] = { 0x00123456u, 0x80123456u, 0xFF123456u, 0xFF000000u, 0xFFFFFFFFu };
+        int i, j;
+        for (i = 0; i < (int)(sizeof(seeds) / sizeof(seeds[0])); ++i) {
+            set_aurora_test_seed(seeds[i]);
+            for (j = 0; j < (int)(sizeof(colors) / sizeof(colors[0])); ++j) {
+                call("cvDrawColor", 3, J(cv), I((i32)colors[j]), I(3));
+                CHECK_HEX(g_seen_color, expected_aurora_color(colors[j]));
+            }
+        }
+        set_aurora_test_seed(0xFF123456u);
+        call("cvDrawColor", 3, J(cv), I((i32)0xFF000000u), I(3));
+        CHECK_HEX(g_seen_color, 0xFF000000u);
+        call("cvDrawColor", 3, J(cv), I((i32)0x80000000u), I(3));
+        CHECK_HEX(g_seen_color, 0x80000000u);
+        call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(paint(0xFF000000u)), J(0));
+        CHECK_HEX(g_seen.color, 0xFF000000u);
+    }
+    set_aurora_test_seed(0xFF123456u);
+    g_seen_calls = 0;
     /* Every slot with a value of its own. */
     a[P_STYLE] = 2;
     a[P_STROKE] = (i32)mg_fb(3.5f);
@@ -1055,7 +1474,19 @@ static void test_paint(void)
     a[P_ALPHA] = 3;
     call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(p), J(0));
     CHECK_INT(g_seen_calls, 1);
-    CHECK_HEX(g_seen.color, 0x80123456u);
+    CHECK_HEX(g_seen.color, expected_aurora_color(0x80123456u));
+    CHECK_FLOAT(g_seen_rect[0], 0);
+    CHECK_FLOAT(g_seen_rect[1], 0);
+    CHECK_FLOAT(g_seen_rect[2], 1);
+    CHECK_FLOAT(g_seen_rect[3], 1);
+    call("cvDrawRRect", 9, J(cv), F(1), F(2), F(7), F(8), F(2), F(3), L(p), J(0));
+    CHECK_INT(g_seen_calls, 2);
+    CHECK_FLOAT(g_seen_rect[0], 1);
+    CHECK_FLOAT(g_seen_rect[1], 2);
+    CHECK_FLOAT(g_seen_rect[2], 7);
+    CHECK_FLOAT(g_seen_rect[3], 8);
+    CHECK_FLOAT(g_seen_radii[0], 2);
+    CHECK_FLOAT(g_seen_radii[1], 3);
     CHECK_INT(g_seen.style, MEGLER_GFX_FILL_AND_STROKE);
     CHECK(g_seen.stroke_width == 3.5f);
     /* The framework's flag bits are not Android's; the two for the bars under and through text are not the shell's business. */
@@ -1069,12 +1500,15 @@ static void test_paint(void)
     CHECK_INT(g_seen.blend, MEGLER_GFX_BLEND_SRC_ATOP);
     CHECK_INT(g_seen.filter_mode, -1);
     CHECK(g_seen.shadow_radius == 2.5f && g_seen.shadow_dx == 1.5f && g_seen.shadow_dy == -0.5f);
-    CHECK_HEX(g_seen.shadow_color, 0x40112233u);
+    CHECK_HEX(g_seen.shadow_color, expected_aurora_color(0x40112233u));
     CHECK(g_seen_shader == NULL);
+    call("cvDrawColor", 3, J(cv), I((i32)0x7F123456u), I(3));
+    CHECK_HEX(g_seen_color, expected_aurora_color(0x7F123456u));
+    CHECK_INT(g_seen_blend, MEGLER_GFX_BLEND_SRC_OVER);
     /* A colour filter on a plain colour is worked out here: the shell gets the colour that results and no filter. */
     a[P_CFMODE] = 5;
     call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(p), J(0));
-    CHECK_HEX(g_seen.color, 0x80445566u);
+    CHECK_HEX(g_seen.color, expected_aurora_color(0x80445566u));
     CHECK_INT(g_seen.filter_mode, -1);
     /*
      * With a shader it is the shell's: the paint is as the app set it, and the shell is handed its own shader, which the
@@ -1082,9 +1516,9 @@ static void test_paint(void)
      */
     sh = call("shLinear", 7, F(0), F(0), F(8), F(0), L(NULL), L(NULL), I(0)).j;
     call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(p), J(sh));
-    CHECK_HEX(g_seen.color, 0x80123456u);
+    CHECK_HEX(g_seen.color, expected_aurora_color(0x80123456u));
     CHECK_INT(g_seen.filter_mode, MEGLER_GFX_BLEND_SRC_IN);
-    CHECK_HEX(g_seen.filter_color, 0xFF445566u);
+    CHECK_HEX(g_seen.filter_color, expected_aurora_color(0xFF445566u));
     CHECK(g_seen_shader != NULL && g_seen_shader != (void *)(mg_addr)sh);
     call("shFree", 1, J(sh));
     /* What makes no sense is put right before the shell sees it. */
@@ -1116,15 +1550,27 @@ static void test_paint(void)
     /* No Paint at all. */
     call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(NULL), J(0));
     CHECK_INT(g_seen_calls, 1);
-    CHECK_HEX(g_seen.color, 0xFF000000u);
+    CHECK_HEX(g_seen.color, expected_aurora_color(0xFF000000u));
     CHECK(g_seen.style == 0 && g_seen.stroke_width == 0 && g_seen.flags == MEGLER_GFX_ANTI_ALIAS && g_seen.miter_limit == 4 && g_seen.text_size == 12);
     CHECK(g_seen.text_scale_x == 1 && g_seen.blend == MEGLER_GFX_BLEND_SRC_OVER && g_seen.filter_mode == -1 && g_seen.shadow_radius == 0);
+    {
+        i64 source = call("bmNew", 2, I(1), I(1)).j;
+        mg_jobj *bitmap_paint = paint(0xFF000000u);
+        ints_of(bitmap_paint)[P_CFCOLOR] = (i32)0xFF445566u;
+        ints_of(bitmap_paint)[P_CFMODE] = 5;
+        call("bmErase", 2, J(source), I((i32)0xFF112233u));
+        call("cvDrawBitmap", 11, J(cv), J(source), F(0), F(0), F(1), F(1), F(2), F(2), F(3), F(3), L(bitmap_paint));
+        CHECK_HEX(word(source, 0, 0), 0xFF112233u);
+        CHECK_HEX(word(bm, 2, 2), expected_aurora_color(0xFF445566u));
+        call("bmFree", 1, J(source));
+    }
     /* A rectangle is handed on with its sides in order, and not at all while the clip is empty. */
     g_seen_calls = 0;
     call("cvClipRect", 6, J(cv), F(9), F(9), F(10), F(10), I(1));
     call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(NULL), J(0));
     CHECK_INT(g_seen_calls, 0);
     mg_java_gfx_set_host(mg_gfx_standin());
+    set_aurora_test_seed(0);
     call("cvFree", 1, J(cv));
     call("bmFree", 1, J(bm));
     CHECK(thrown()[0] == 0);
@@ -1317,21 +1763,54 @@ static float g_positions[8];
 static int g_stops, g_tile;
 
 /* A shell that only notes the stops it is handed. */
+static void capture_stops(const uint32_t *colors, const float *positions, int count);
+
 static MEGLER_CB void *spy_linear(void *user, float x0, float y0, float x1, float y1, const uint32_t *colors, const float *positions, int count, int tile)
 {
-    int i;
     (void)user;
     (void)x0;
     (void)y0;
     (void)x1;
     (void)y1;
-    g_stops = count;
     g_tile = tile;
+    capture_stops(colors, positions, count);
+    return g_colors;
+}
+
+static void capture_stops(const uint32_t *colors, const float *positions, int count)
+{
+    int i;
+    g_stops = count;
     for (i = 0; i < count && i < 8; i++) {
         g_colors[i] = colors[i];
         g_positions[i] = positions[i];
     }
+}
+
+static MEGLER_CB void *spy_radial(void *user, float cx, float cy, float radius, const uint32_t *colors, const float *positions, int count, int tile)
+{
+    (void)user;
+    (void)cx;
+    (void)cy;
+    (void)radius;
+    g_tile = tile;
+    capture_stops(colors, positions, count);
     return g_colors;
+}
+
+static MEGLER_CB void *spy_sweep(void *user, float cx, float cy, const uint32_t *colors, const float *positions, int count)
+{
+    (void)user;
+    (void)cx;
+    (void)cy;
+    capture_stops(colors, positions, count);
+    return g_colors;
+}
+
+static MEGLER_CB void spy_shader_free_static(void *user, void *shader)
+{
+    (void)user;
+    (void)shader;
 }
 
 static void test_shaders(void)
@@ -1374,6 +1853,9 @@ static void test_shaders(void)
     /* What the shell is promised about the stops: two at least, positions in 0..1 that never go down, spread evenly when the app gives none. */
     spy = *mg_gfx_standin();
     spy.shader_linear = spy_linear;
+    spy.shader_radial = spy_radial;
+    spy.shader_sweep = spy_sweep;
+    spy.shader_free = spy_shader_free_static;
     mg_java_gfx_set_host(&spy);
     call("shLinear", 7, F(0), F(0), F(8), F(0), L(ints(three, 3)), L(NULL), I(2));
     CHECK_INT(g_stops, 3);
@@ -1392,6 +1874,29 @@ static void test_shaders(void)
     call("shLinear", 7, F(0), F(0), F(8), F(0), L(NULL), L(NULL), I(0));
     CHECK_INT(g_stops, 2);
     CHECK(g_colors[0] == 0xFF000000u && g_colors[1] == 0xFF000000u);
+    {
+        static const i32 aurora_stops[] = { (i32)0x40123456u, 0x00FF0000 };
+        static const i32 black_stops[] = { (i32)0xFF000000u, (i32)0x80000000u };
+        set_aurora_test_seed(0xFF123456u);
+        sh = call("shLinear", 7, F(0), F(0), F(8), F(0), L(ints(aurora_stops, 2)), L(NULL), I(0)).j;
+        CHECK_HEX(g_colors[0], expected_aurora_color(0x40123456u));
+        CHECK_HEX(g_colors[1], expected_aurora_color(0x00FF0000u));
+        CHECK(g_positions[0] == 0 && g_positions[1] == 1);
+        call("shFree", 1, J(sh));
+        sh = call("shLinear", 7, F(0), F(0), F(8), F(0), L(ints(black_stops, 2)), L(NULL), I(0)).j;
+        CHECK_HEX(g_colors[0], 0xFF000000u);
+        CHECK_HEX(g_colors[1], 0x80000000u);
+        call("shFree", 1, J(sh));
+        sh = call("shRadial", 6, F(4), F(4), F(4), L(ints(aurora_stops, 2)), L(NULL), I(1)).j;
+        CHECK_HEX(g_colors[0], expected_aurora_color(0x40123456u));
+        CHECK_HEX(g_colors[1], expected_aurora_color(0x00FF0000u));
+        call("shFree", 1, J(sh));
+        sh = call("shSweep", 4, F(4), F(4), L(ints(aurora_stops, 2)), L(NULL)).j;
+        CHECK_HEX(g_colors[0], expected_aurora_color(0x40123456u));
+        CHECK_HEX(g_colors[1], expected_aurora_color(0x00FF0000u));
+        call("shFree", 1, J(sh));
+        set_aurora_test_seed(0);
+    }
     mg_java_gfx_set_host(mg_gfx_standin());
     call("cvFree", 1, J(cv));
     call("bmFree", 1, J(bm));
@@ -1864,6 +2369,1368 @@ static void node_rect(i64 node, int w, int h, float l, float t, float r, float b
     call("cvFree", 1, J(rc));
 }
 
+static mg_lock snapshot_lock = MG_LOCK_INIT;
+static mg_cond snapshot_cond = MG_COND_INIT;
+static bool snapshot_entered, snapshot_release, snapshot_timed_out;
+static u32 snapshot_pixel;
+static u32 snapshot_version;
+static int snapshot_draws;
+static unsigned snapshot_flushes;
+static unsigned snapshot_readbacks;
+static unsigned snapshot_gpu_captures, snapshot_gpu_frees, snapshot_gpu_draws;
+static u32 snapshot_gpu_pixel;
+static bool snapshot_writer_block, snapshot_writer_entered, snapshot_writer_release, snapshot_frame_started, snapshot_frame_done;
+static i64 snapshot_worker_canvas, snapshot_worker_screen, snapshot_worker_recording, snapshot_worker_offscreen;
+
+typedef struct snapshot_canvas {
+    u32 *pixels;
+    bool scene;
+} snapshot_canvas;
+
+typedef struct snapshot_gpu_bitmap {
+    u32 pixel;
+} snapshot_gpu_bitmap;
+
+static void *MEGLER_CB snapshot_canvas_scene(void *user, int width, int height)
+{
+    snapshot_canvas *canvas = (snapshot_canvas *)calloc(1, sizeof(*canvas));
+    (void)user; (void)width; (void)height;
+    canvas->scene = true;
+    return canvas;
+}
+
+static void *MEGLER_CB snapshot_canvas_bitmap(void *user, void *pixels, int width, int height, int stride, uint32_t id)
+{
+    snapshot_canvas *canvas = (snapshot_canvas *)calloc(1, sizeof(*canvas));
+    (void)user; (void)width; (void)height; (void)stride; (void)id;
+    canvas->pixels = (u32 *)pixels;
+    snapshot_gpu_pixel = *canvas->pixels;
+    return canvas;
+}
+
+static void *MEGLER_CB snapshot_canvas_bitmap_attach(void *user, void *pixels, int width, int height,
+                                                      int stride, uint32_t id)
+{
+    snapshot_canvas *canvas = (snapshot_canvas *)calloc(1, sizeof(*canvas));
+    (void)user; (void)width; (void)height; (void)stride; (void)id;
+    canvas->pixels = (u32 *)pixels;
+    return canvas;
+}
+
+static bool MEGLER_CB snapshot_readback(void *user, uint32_t id, void *pixels, int width, int height, int stride)
+{
+    (void)user; (void)id; (void)width; (void)height; (void)stride;
+    ++snapshot_readbacks;
+    *(u32 *)pixels = snapshot_gpu_pixel;
+    return true;
+}
+
+static void *MEGLER_CB snapshot_gpu_capture(void *user, uint32_t id, int width, int height)
+{
+    snapshot_gpu_bitmap *snapshot = (snapshot_gpu_bitmap *)malloc(sizeof(*snapshot));
+    (void)user; (void)id; (void)width; (void)height;
+    if (!snapshot) return NULL;
+    snapshot->pixel = snapshot_gpu_pixel;
+    ++snapshot_gpu_captures;
+    return snapshot;
+}
+
+static void MEGLER_CB snapshot_gpu_free(void *user, void *handle)
+{
+    (void)user;
+    ++snapshot_gpu_frees;
+    free(handle);
+}
+
+static bool MEGLER_CB snapshot_gpu_draw(void *user, void *canvas, void *handle, int width, int height,
+                                        const float *src, const float *dst, const megler_gfx_paint *paint)
+{
+    snapshot_gpu_bitmap *snapshot = (snapshot_gpu_bitmap *)handle;
+    (void)user; (void)canvas; (void)width; (void)height; (void)src; (void)dst; (void)paint;
+    if (!snapshot) return false;
+    snapshot_pixel = snapshot->pixel;
+    ++snapshot_gpu_draws;
+    return true;
+}
+
+static bool MEGLER_CB snapshot_gpu_readback(void *user, void *handle, void *pixels,
+                                           int width, int height, int stride)
+{
+    snapshot_gpu_bitmap *snapshot = (snapshot_gpu_bitmap *)handle;
+    (void)user; (void)width; (void)height; (void)stride;
+    if (!snapshot || !pixels) return false;
+    *(u32 *)pixels = snapshot->pixel;
+    return true;
+}
+
+static void MEGLER_CB snapshot_flush(void *user, void *handle)
+{
+    (void)user; (void)handle;
+    ++snapshot_flushes;
+}
+
+static void MEGLER_CB snapshot_color(void *user, void *handle, uint32_t color, int blend)
+{
+    snapshot_canvas *canvas = (snapshot_canvas *)handle;
+    (void)user; (void)blend;
+    if (!canvas->scene) {
+        mg_lock_acquire(&snapshot_lock);
+        if (snapshot_writer_block) {
+            snapshot_writer_entered = true;
+            mg_cond_broadcast(&snapshot_cond);
+            while (!snapshot_writer_release) mg_cond_wait(&snapshot_cond, &snapshot_lock);
+        }
+        snapshot_gpu_pixel = color;
+        mg_lock_release(&snapshot_lock);
+    }
+}
+
+static void MEGLER_CB snapshot_begin(void *user, void *canvas, int width, int height)
+{
+    test_scene_frame_begin(user, canvas, width, height);
+    mg_lock_acquire(&snapshot_lock);
+    snapshot_entered = true;
+    mg_cond_broadcast(&snapshot_cond);
+    while (!snapshot_release) {
+        if (!mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull)) {
+            snapshot_timed_out = true;
+            break;
+        }
+    }
+    mg_lock_release(&snapshot_lock);
+}
+
+static void MEGLER_CB snapshot_draw_bitmap(void *user, void *canvas, const megler_gfx_image *image,
+                                           const float *src, const float *dst, const megler_gfx_paint *paint)
+{
+    (void)user; (void)canvas; (void)src; (void)dst; (void)paint;
+    snapshot_pixel = *(const u32 *)image->pixels;
+    snapshot_version = image->version;
+    ++snapshot_draws;
+}
+
+static void MEGLER_CB snapshot_rect(void *user, void *canvas, float l, float t, float r, float b,
+                                    const megler_gfx_paint *paint, void *shader)
+{
+    (void)user; (void)canvas; (void)l; (void)t; (void)r; (void)b; (void)shader;
+    snapshot_pixel = paint->color;
+}
+
+static MG_HOSTCB void snapshot_writer_worker(void *arg)
+{
+    (void)arg;
+    call("cvDrawColor", 3, J(snapshot_worker_offscreen), I((i32)0xff0000ffu), I(3));
+}
+
+static MG_HOSTCB void snapshot_frame_worker(void *arg)
+{
+    (void)arg;
+    mg_lock_acquire(&snapshot_lock);
+    snapshot_frame_started = true;
+    mg_cond_broadcast(&snapshot_cond);
+    mg_lock_release(&snapshot_lock);
+    call("frame", 7, J(snapshot_worker_canvas), J(snapshot_worker_screen),
+         J(snapshot_worker_recording), I(0), I(0), I(0), I(0));
+    mg_lock_acquire(&snapshot_lock);
+    snapshot_frame_done = true;
+    mg_cond_broadcast(&snapshot_cond);
+    mg_lock_release(&snapshot_lock);
+}
+
+static void test_scene_node_snapshot(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, canvas, parent, child, recording, nested;
+    say("  scene node snapshot: nested lists survive changes in a pending frame");
+    host.canvas_new_scene = snapshot_canvas_scene;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = snapshot_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.draw_rect = snapshot_rect;
+    mg_java_gfx_set_host(&host);
+    screen = call("bmNewScene", 2, I(8), I(8)).j;
+    canvas = call("cvNew", 1, J(screen)).j;
+    parent = call("rnNew", 0).j;
+    child = call("rnNew", 0).j;
+    node_place(parent, 0, 0, 8, 8, 0);
+    node_place(child, 0, 0, 8, 8, 0);
+    node_rect(child, 8, 8, 1, 1, 6, 6, 0xffff0000u);
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawNode", 2, J(recording), J(child));
+    nested = call("cvEndRecord", 1, J(recording)).j;
+    call("cvFree", 1, J(recording));
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawList", 2, J(recording), J(nested));
+    call("cvDrawList", 2, J(recording), J(nested));
+    call("rnEnd", 2, J(parent), J(recording));
+    call("cvFree", 1, J(recording));
+    call("dlFree", 1, J(nested));
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawNode", 2, J(recording), J(parent));
+    snapshot_pixel = 0;
+    snapshot_entered = snapshot_release = snapshot_timed_out = false;
+    call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+    mg_lock_acquire(&snapshot_lock);
+    if (!snapshot_entered) mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull);
+    CHECK(snapshot_entered && !snapshot_timed_out);
+    mg_lock_release(&snapshot_lock);
+    node_rect(child, 8, 8, 1, 1, 6, 6, 0xff0000ffu);
+    node_set(child, 0, 0, 8, 8, NULL, 0, 0, 255, NULL, 0, NULL, 0);
+    call("rnDiscard", 1, J(parent));
+    call("rnFree", 1, J(child));
+    mg_lock_acquire(&snapshot_lock);
+    snapshot_release = true;
+    mg_cond_broadcast(&snapshot_cond);
+    mg_lock_release(&snapshot_lock);
+    call("frameWait", 0);
+    CHECK_HEX(snapshot_pixel, 0xffff0000u);
+    call("cvFree", 1, J(recording));
+    call("rnFree", 1, J(parent));
+    {
+        i64 nodes[150];
+        int i;
+        recording = call("cvRecord", 2, I(8), I(8)).j;
+        for (i = 0; i < (int)MG_COUNT(nodes); ++i) {
+            nodes[i] = call("rnNew", 0).j;
+            node_place(nodes[i], 0, 0, 8, 8, 0);
+            node_rect(nodes[i], 8, 8, 1, 1, 6, 6, 0xff00ff00u);
+            call("cvDrawNode", 2, J(recording), J(nodes[i]));
+        }
+        snapshot_pixel = 0;
+        call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+        call("frameWait", 0);
+        CHECK_HEX(snapshot_pixel, 0xff00ff00u);
+        call("cvFree", 1, J(recording));
+        for (i = 0; i < (int)MG_COUNT(nodes); ++i) call("rnFree", 1, J(nodes[i]));
+    }
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(screen));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void test_scene_hidden_bitmap_snapshot(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, canvas, bitmap, offscreen, parent, child, recording;
+    int test;
+    say("  scene snapshot: hidden branches do not read GPU pixels; shared visible nodes still do");
+    host.canvas_new_scene = snapshot_canvas_scene;
+    host.canvas_new_bitmap = snapshot_canvas_bitmap;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = test_scene_frame_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.draw_bitmap = snapshot_draw_bitmap;
+    host.draw_color = snapshot_color;
+    host.bitmap_readback = snapshot_readback;
+    mg_java_gfx_set_host(&host);
+    screen = call("bmNewScene", 2, I(8), I(8)).j;
+    canvas = call("cvNew", 1, J(screen)).j;
+    bitmap = call("bmNew", 2, I(1), I(1)).j;
+    offscreen = call("cvNew", 1, J(bitmap)).j;
+    parent = call("rnNew", 0).j;
+    child = call("rnNew", 0).j;
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawBitmap", 11, J(recording), J(bitmap), F(0), F(0), F(1), F(1),
+         F(0), F(0), F(1), F(1), L(NULL));
+    call("rnEnd", 2, J(child), J(recording));
+    call("cvFree", 1, J(recording));
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawNode", 2, J(recording), J(child));
+    call("rnEnd", 2, J(parent), J(recording));
+    call("cvFree", 1, J(recording));
+    snapshot_readbacks = 0;
+    for (test = 0; test < 4; ++test) {
+        u32 color = test == 3 ? 0xff0000ffu : 0xffff0000u;
+        unsigned presented = scene_frames_presented;
+        call("cvDrawColor", 3, J(offscreen), I((i32)color), I(3));
+        node_set(parent, 0, 0, 8, 8, NULL, test == 0 || test == 2 ? 0 : 1,
+                 0, 255, NULL, 0, NULL, 0);
+        node_set(child, 0, 0, 8, 8, NULL, test == 1 ? 0 : 1, 0, 255, NULL, 0, NULL, 0);
+        recording = call("cvRecord", 2, I(8), I(8)).j;
+        call("cvDrawNode", 2, J(recording), J(parent));
+        if (test == 2) call("cvDrawNode", 2, J(recording), J(child));
+        snapshot_draws = 0;
+        call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+        if (test == 0) node_place(parent, 0, 0, 8, 8, 0);
+        call("frameWait", 0);
+        CHECK_INT(scene_frames_presented, presented + 1);
+        CHECK_INT(snapshot_readbacks, test < 2 ? 0 : test - 1);
+        CHECK_INT(snapshot_draws, test < 2 ? 0 : 1);
+        if (test >= 2) CHECK_HEX(snapshot_pixel, color);
+        call("cvFree", 1, J(recording));
+    }
+    call("rnFree", 1, J(parent));
+    call("rnFree", 1, J(child));
+    call("cvFree", 1, J(offscreen));
+    call("bmFree", 1, J(bitmap));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(screen));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void test_scene_gpu_bitmap_snapshot(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, canvas, bitmap, offscreen, recording;
+    say("  scene bitmap snapshot: immutable GPU copies avoid readback");
+    host.canvas_new_scene = snapshot_canvas_scene;
+    host.canvas_new_bitmap = snapshot_canvas_bitmap;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = test_scene_frame_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.draw_bitmap = snapshot_draw_bitmap;
+    host.draw_bitmap_scene_snapshot = snapshot_gpu_draw;
+    host.bitmap_scene_snapshot = snapshot_gpu_capture;
+    host.bitmap_scene_snapshot_free = snapshot_gpu_free;
+    host.bitmap_scene_snapshot_readback = snapshot_gpu_readback;
+    host.draw_color = snapshot_color;
+    host.bitmap_readback = snapshot_readback;
+    mg_java_gfx_set_host(&host);
+    screen = call("bmNewScene", 2, I(8), I(8)).j;
+    canvas = call("cvNew", 1, J(screen)).j;
+    bitmap = call("bmNew", 2, I(1), I(1)).j;
+    offscreen = call("cvNew", 1, J(bitmap)).j;
+    snapshot_gpu_pixel = 0xff000000u;
+    call("cvDrawColor", 3, J(offscreen), I((i32)0xff0000ffu), I(3));
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawBitmap", 11, J(recording), J(bitmap), F(0), F(0), F(1), F(1),
+         F(0), F(0), F(1), F(1), L(NULL));
+    snapshot_readbacks = snapshot_gpu_captures = snapshot_gpu_frees = snapshot_gpu_draws = 0;
+    snapshot_pixel = 0;
+    call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+    call("frameWait", 0);
+    CHECK_INT(snapshot_readbacks, 0);
+    CHECK_INT(snapshot_gpu_captures, 1);
+    CHECK_INT(snapshot_gpu_frees, 1);
+    CHECK_INT(snapshot_gpu_draws, 1);
+    CHECK_HEX(snapshot_pixel, 0xff0000ffu);
+    call("cvFree", 1, J(recording));
+    call("cvFree", 1, J(offscreen));
+    call("bmFree", 1, J(bitmap));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(screen));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void test_scene_bitmap_snapshot(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, canvas, bitmap, recording, offscreen, exposed;
+    int test;
+    u32 old_version;
+    uint64_t bytes_before, bytes_after;
+    uint32_t count_before, count_after;
+    say("  scene bitmap snapshot: Java writes preserve a pending frame; exposed pixels stay live");
+    mg_java_gfx_stats(&bytes_before, &count_before);
+    host.canvas_new_scene = snapshot_canvas_scene;
+    host.canvas_new_bitmap = snapshot_canvas_bitmap;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = snapshot_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.draw_bitmap = snapshot_draw_bitmap;
+    host.draw_color = snapshot_color;
+    host.bitmap_readback = snapshot_readback;
+    mg_java_gfx_set_host(&host);
+    screen = call("bmNewScene", 2, I(8), I(8)).j;
+    canvas = call("cvNew", 1, J(screen)).j;
+    for (test = 0; test < 6; ++test) {
+        bitmap = call("bmNew", 2, I(1), I(1)).j;
+        snapshot_gpu_pixel = 0xffff0000u;
+        call("bmSetPixel", 4, J(bitmap), I(0), I(0), I((i32)0xffff0000u));
+        offscreen = test == 1 || test == 5 ? call("cvNew", 1, J(bitmap)).j : 0;
+        exposed = test == 2 ? call("bmAddress", 1, J(bitmap)).j : 0;
+        recording = call("cvRecord", 2, I(8), I(8)).j;
+        call("cvDrawBitmap", 11, J(recording), J(bitmap), F(0), F(0), F(1), F(1),
+             F(0), F(0), F(1), F(1), L(NULL));
+        snapshot_pixel = 0;
+        snapshot_entered = snapshot_release = snapshot_timed_out = false;
+        call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+        mg_lock_acquire(&snapshot_lock);
+        if (!snapshot_entered) mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull);
+        CHECK(snapshot_entered && !snapshot_timed_out);
+        mg_lock_release(&snapshot_lock);
+        if (test >= 4) {
+            if (offscreen) call("cvSave", 1, J(offscreen));
+            snapshot_readbacks = 0;
+            call(test == 4 ? "bmEraseMemory" : "bmErase", 2, J(bitmap), I((i32)0xff0000ffu));
+            CHECK_INT(snapshot_readbacks, 0);
+            if (offscreen) call("cvRestore", 1, J(offscreen));
+        } else if (offscreen)
+            call("cvDrawColor", 3, J(offscreen), I((i32)0xff0000ffu), I(3));
+        else if (exposed) {
+            *(u32 *)(mg_addr)exposed = 0xff0000ffu;
+            snapshot_gpu_pixel = 0xff0000ffu;
+        }         else if (test != 3) {
+            snapshot_gpu_pixel = 0xffff0000u;
+            call("bmSetPixel", 4, J(bitmap), I(0), I(0), I((i32)0xff0000ffu));
+        }
+        mg_lock_acquire(&snapshot_lock);
+        snapshot_release = true;
+        mg_cond_broadcast(&snapshot_cond);
+        mg_lock_release(&snapshot_lock);
+        call("frameWait", 0);
+        CHECK_HEX(snapshot_pixel, test == 2 ? 0xff0000ffu : 0xffff0000u);
+        old_version = snapshot_version;
+        call("cvFree", 1, J(recording));
+        snapshot_gpu_pixel = test == 3 ? 0xffff0000u : 0xff0000ffu;
+        recording = call("cvRecord", 2, I(8), I(8)).j;
+        call("cvDrawBitmap", 11, J(recording), J(bitmap), F(0), F(0), F(1), F(1),
+             F(0), F(0), F(1), F(1), L(NULL));
+        snapshot_pixel = 0;
+        call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+        call("frameWait", 0);
+        CHECK_HEX(snapshot_pixel, test == 3 ? 0xffff0000u : 0xff0000ffu);
+        if (test == 0 || test == 1 || test >= 4) CHECK(snapshot_version > old_version);
+        if (test == 3) CHECK_INT(snapshot_version, old_version);
+        call("cvFree", 1, J(recording));
+        if (offscreen) call("cvFree", 1, J(offscreen));
+        call("bmFree", 1, J(bitmap));
+    }
+    {
+        mg_thread *writer, *frame;
+        bitmap = call("bmNew", 2, I(1), I(1)).j;
+        snapshot_gpu_pixel = 0xffff0000u;
+        call("bmSetPixel", 4, J(bitmap), I(0), I(0), I((i32)0xffff0000u));
+        snapshot_worker_offscreen = call("cvNew", 1, J(bitmap)).j;
+        snapshot_worker_canvas = canvas;
+        snapshot_worker_screen = screen;
+        snapshot_worker_recording = call("cvRecord", 2, I(8), I(8)).j;
+        call("cvDrawBitmap", 11, J(snapshot_worker_recording), J(bitmap), F(0), F(0), F(1), F(1),
+             F(0), F(0), F(1), F(1), L(NULL));
+        snapshot_writer_block = true;
+        snapshot_writer_entered = snapshot_writer_release = snapshot_frame_started = snapshot_frame_done = false;
+        writer = mg_thread_start(snapshot_writer_worker, NULL, 0, "bitmap writer");
+        CHECK(writer != NULL);
+        mg_lock_acquire(&snapshot_lock);
+        if (writer && !snapshot_writer_entered)
+            mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull);
+        CHECK(snapshot_writer_entered);
+        mg_lock_release(&snapshot_lock);
+        frame = mg_thread_start(snapshot_frame_worker, NULL, 0, "scene snapshot");
+        CHECK(frame != NULL);
+        mg_lock_acquire(&snapshot_lock);
+        if (frame && !snapshot_frame_started)
+            mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull);
+        CHECK(snapshot_frame_started);
+        if (frame && !snapshot_frame_done)
+            mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 100000000ull);
+        CHECK(!snapshot_frame_done);
+        snapshot_writer_release = true;
+        mg_cond_broadcast(&snapshot_cond);
+        mg_lock_release(&snapshot_lock);
+        if (writer) mg_thread_join(writer);
+        if (frame) mg_thread_join(frame);
+        call("frameWait", 0);
+        CHECK_HEX(snapshot_pixel, 0xff0000ffu);
+        snapshot_writer_block = false;
+        call("cvFree", 1, J(snapshot_worker_recording));
+        call("cvFree", 1, J(snapshot_worker_offscreen));
+        call("bmFree", 1, J(bitmap));
+    }
+    {
+        i64 bitmaps[150];
+        int i;
+        recording = call("cvRecord", 2, I(8), I(8)).j;
+        for (i = 0; i < (int)MG_COUNT(bitmaps); ++i) {
+            bitmaps[i] = call("bmNew", 2, I(1), I(1)).j;
+            snapshot_gpu_pixel = 0xffff0000u;
+            call("bmSetPixel", 4, J(bitmaps[i]), I(0), I(0), I((i32)0xffff0000u));
+            call("cvDrawBitmap", 11, J(recording), J(bitmaps[i]), F(0), F(0), F(1), F(1),
+                 F(0), F(0), F(1), F(1), L(NULL));
+        }
+        snapshot_draws = 0;
+        snapshot_entered = snapshot_release = snapshot_timed_out = false;
+        call("frame", 7, J(canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+        mg_lock_acquire(&snapshot_lock);
+        if (!snapshot_entered) mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull);
+        CHECK(snapshot_entered && !snapshot_timed_out);
+        mg_lock_release(&snapshot_lock);
+        for (i = 0; i < (int)MG_COUNT(bitmaps); ++i) call("bmFree", 1, J(bitmaps[i]));
+        mg_lock_acquire(&snapshot_lock);
+        snapshot_release = true;
+        mg_cond_broadcast(&snapshot_cond);
+        mg_lock_release(&snapshot_lock);
+        call("frameWait", 0);
+        CHECK_INT(snapshot_draws, MG_COUNT(bitmaps));
+        call("cvFree", 1, J(recording));
+    }
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(screen));
+    mg_java_gfx_stats(&bytes_after, &count_after);
+    CHECK_INT(bytes_after, bytes_before);
+    CHECK_INT(count_after, count_before);
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static mg_lock settle_lock = MG_LOCK_INIT;
+static mg_cond settle_cond = MG_COND_INIT;
+static bool settle_entered, settle_release, settle_returned, settle_timed_out, settle_free_done;
+static unsigned settle_freed;
+static i64 settle_bitmap, settle_spare_canvas;
+static i32 settle_pixel;
+
+static bool MEGLER_CB settle_blocking_readback(void *user, uint32_t id, void *pixels, int width, int height, int stride)
+{
+    (void)user; (void)id; (void)width; (void)height; (void)stride;
+    mg_lock_acquire(&settle_lock);
+    settle_entered = true;
+    mg_cond_broadcast(&settle_cond);
+    while (!settle_release) {
+        if (!mg_cond_wait_ns(&settle_cond, &settle_lock, 3000000000ull)) {
+            settle_timed_out = true;
+            break;
+        }
+    }
+    *(u32 *)pixels = snapshot_gpu_pixel;
+    settle_returned = true;
+    mg_lock_release(&settle_lock);
+    return true;
+}
+
+static void MEGLER_CB settle_canvas_free(void *user, void *canvas)
+{
+    (void)user;
+    mg_lock_acquire(&settle_lock);
+    ++settle_freed;
+    mg_lock_release(&settle_lock);
+    free(canvas);
+}
+
+static MG_HOSTCB void settle_read_worker(void *arg)
+{
+    (void)arg;
+    settle_pixel = call("bmGetPixel", 3, J(settle_bitmap), I(0), I(0)).i;
+}
+
+static MG_HOSTCB void settle_free_worker(void *arg)
+{
+    (void)arg;
+    call("cvFree", 1, J(settle_spare_canvas));
+    mg_lock_acquire(&settle_lock);
+    settle_free_done = true;
+    mg_cond_broadcast(&settle_cond);
+    mg_lock_release(&settle_lock);
+}
+
+static void test_bitmap_settle_outside_lock(void)
+{
+    megler_gfx_host host = { 0 };
+    mg_thread *reader, *freer = NULL;
+    i64 canvas, other, recording;
+    bool returned = true, freed_early = true;
+    say("  bitmap read-back: other bitmaps are recorded meanwhile, the bitmap's own canvases go after it");
+    host.canvas_new_bitmap = snapshot_canvas_bitmap_attach;
+    host.canvas_free = settle_canvas_free;
+    host.flush = snapshot_flush;
+    host.draw_color = snapshot_color;
+    host.bitmap_readback = settle_blocking_readback;
+    mg_java_gfx_set_host(&host);
+
+    settle_bitmap = call("bmNew", 2, I(1), I(1)).j;
+    canvas = call("cvNew", 1, J(settle_bitmap)).j;
+    settle_spare_canvas = call("cvNew", 1, J(settle_bitmap)).j;
+    other = call("bmNew", 2, I(1), I(1)).j;
+    snapshot_writer_block = false;
+    call("cvDrawColor", 3, J(canvas), I((i32)0xff00ff00u), I(3));
+    settle_entered = settle_release = settle_returned = settle_timed_out = settle_free_done = false;
+    settle_freed = 0;
+    settle_pixel = 0;
+
+    reader = mg_thread_start(settle_read_worker, NULL, 0, "bitmap read-back");
+    CHECK(reader != NULL);
+    mg_lock_acquire(&settle_lock);
+    while (reader && !settle_entered)
+        if (!mg_cond_wait_ns(&settle_cond, &settle_lock, 3000000000ull)) break;
+    CHECK(settle_entered);
+    mg_lock_release(&settle_lock);
+
+    if (settle_entered) {
+        /* cvDrawBitmap into a recording takes g_lock (bm_ref): it must not wait for another bitmap's read-back. */
+        recording = call("cvRecord", 2, I(1), I(1)).j;
+        call("cvDrawBitmap", 11, J(recording), J(other), F(0), F(0), F(1), F(1),
+             F(0), F(0), F(1), F(1), L(NULL));
+        mg_lock_acquire(&settle_lock);
+        returned = settle_returned;
+        mg_lock_release(&settle_lock);
+        call("cvFree", 1, J(recording));
+
+        freer = mg_thread_start(settle_free_worker, NULL, 0, "bitmap canvas free");
+        CHECK(freer != NULL);
+        mg_lock_acquire(&settle_lock);
+        if (freer && !settle_free_done) mg_cond_wait_ns(&settle_cond, &settle_lock, 100000000ull);
+        freed_early = settle_freed != 0 || settle_free_done;
+        mg_lock_release(&settle_lock);
+    }
+    mg_lock_acquire(&settle_lock);
+    settle_release = true;
+    mg_cond_broadcast(&settle_cond);
+    mg_lock_release(&settle_lock);
+    if (reader) mg_thread_join(reader);
+    if (freer) mg_thread_join(freer);
+    CHECK(!returned);
+    CHECK(!freed_early);
+    CHECK(!settle_timed_out);
+    CHECK_HEX(settle_pixel, 0xff00ff00u);
+    CHECK_INT(settle_freed, 1);
+
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(settle_bitmap));
+    call("bmFree", 1, J(other));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void test_scene_pinned_bitmap_flush(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, screen_canvas, bitmap, bitmap_canvas, extra_canvas[2], late_canvas[2], recording;
+    int i;
+    say("  scene-pinned bitmap: completed flushes are not repeated across canvases or attaches");
+    host.canvas_new_scene = snapshot_canvas_scene;
+    host.canvas_new_bitmap = snapshot_canvas_bitmap_attach;
+    host.canvas_free = test_scene_canvas_free;
+    host.flush = snapshot_flush;
+    host.begin_scene_frame = snapshot_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.draw_bitmap = snapshot_draw_bitmap;
+    host.draw_color = snapshot_color;
+    host.bitmap_readback = snapshot_readback;
+    mg_java_gfx_set_host(&host);
+
+    screen = call("bmNewScene", 2, I(8), I(8)).j;
+    screen_canvas = call("cvNew", 1, J(screen)).j;
+    bitmap = call("bmNew", 2, I(1), I(1)).j;
+    bitmap_canvas = call("cvNew", 1, J(bitmap)).j;
+    snapshot_gpu_pixel = 0xffff0000u;
+    call("cvDrawColor", 3, J(bitmap_canvas), I((i32)0xffff0000u), I(3));
+    recording = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawBitmap", 11, J(recording), J(bitmap), F(0), F(0), F(1), F(1),
+         F(0), F(0), F(1), F(1), L(NULL));
+
+    snapshot_pixel = 0;
+    snapshot_entered = snapshot_release = snapshot_timed_out = false;
+    call("frame", 7, J(screen_canvas), J(screen), J(recording), I(0), I(0), I(0), I(0));
+    mg_lock_acquire(&snapshot_lock);
+    if (!snapshot_entered) mg_cond_wait_ns(&snapshot_cond, &snapshot_lock, 3000000000ull);
+    CHECK(snapshot_entered && !snapshot_timed_out);
+    mg_lock_release(&snapshot_lock);
+
+    snapshot_flushes = 0;
+    for (i = 0; i < (int)MG_COUNT(extra_canvas); ++i)
+        extra_canvas[i] = call("cvNew", 1, J(bitmap)).j;
+    call("cvDrawColor", 3, J(bitmap_canvas), I((i32)0xff0000ffu), I(3));
+    CHECK_INT(snapshot_flushes, 0);
+    call("cvDrawColor", 3, J(extra_canvas[0]), I((i32)0xff00ff00u), I(3));
+    CHECK_INT(snapshot_flushes, 1);
+    call("cvDrawColor", 3, J(extra_canvas[1]), I((i32)0xffffff00u), I(3));
+    CHECK_INT(snapshot_flushes, 2);
+    for (i = 0; i < (int)MG_COUNT(late_canvas); ++i) {
+        late_canvas[i] = call("cvNew", 1, J(bitmap)).j;
+        CHECK_INT(snapshot_flushes, 3);
+    }
+
+    mg_lock_acquire(&snapshot_lock);
+    snapshot_release = true;
+    mg_cond_broadcast(&snapshot_cond);
+    mg_lock_release(&snapshot_lock);
+    call("frameWait", 0);
+    CHECK_HEX(snapshot_pixel, 0xffff0000u);
+    CHECK_HEX(call("bmGetPixel", 3, J(bitmap), I(0), I(0)).i, 0xffffff00u);
+
+    call("cvFree", 1, J(recording));
+    for (i = 0; i < (int)MG_COUNT(extra_canvas); ++i)
+        call("cvFree", 1, J(extra_canvas[i]));
+    for (i = 0; i < (int)MG_COUNT(late_canvas); ++i)
+        call("cvFree", 1, J(late_canvas[i]));
+    call("cvFree", 1, J(bitmap_canvas));
+    call("bmFree", 1, J(bitmap));
+    call("cvFree", 1, J(screen_canvas));
+    call("bmFree", 1, J(screen));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void *MEGLER_CB overwrite_bitmap_canvas(void *user, void *pixels, int width, int height,
+                                              int stride, uint32_t id)
+{
+    *(u32 **)user = (u32 *)pixels;
+    return snapshot_canvas_bitmap(NULL, pixels, width, height, stride, id);
+}
+
+static void MEGLER_CB overwrite_legacy_flush(void *user, void *canvas)
+{
+    u32 *pixels = *(u32 **)user;
+    int i;
+    snapshot_flush(NULL, canvas);
+    for (i = 0; i < 4; ++i) pixels[i] = snapshot_gpu_pixel;
+}
+
+static void test_bitmap_full_overwrite(void)
+{
+    static const u32 colors[] = { 0x8080ff00u, 0 };
+    static const u32 premultiplied[] = { 0x80408000u, 0 };
+    megler_gfx_host host = { 0 };
+    u32 *pixels = NULL;
+    i64 bitmap, canvas;
+    int legacy, method, color, pixel;
+    say("  bitmap overwrite: submit previous drawing without reading pixels that will be replaced");
+    host.user = &pixels;
+    host.canvas_new_bitmap = overwrite_bitmap_canvas;
+    host.canvas_free = test_scene_canvas_free;
+    host.draw_color = snapshot_color;
+    scene_readback_succeeds = false;
+    for (legacy = 0; legacy < 2; ++legacy) {
+        host.flush = legacy ? overwrite_legacy_flush : snapshot_flush;
+        host.bitmap_readback = legacy ? NULL : test_scene_bitmap_readback;
+        mg_java_gfx_set_host(&host);
+        bitmap = call("bmNew", 2, I(2), I(2)).j;
+        canvas = call("cvNew", 1, J(bitmap)).j;
+        CHECK(canvas && pixels);
+        for (method = 0; method < 2; ++method) {
+            if (method) {
+                call("cvSave", 1, J(canvas));
+                call("cvClipRect", 6, J(canvas), F(0), F(0), F(1), F(1), I(1));
+            }
+            for (color = 0; color < (int)MG_COUNT(colors); ++color) {
+                call("cvDrawColor", 3, J(canvas), I((i32)0xffff0000u), I(3));
+                snapshot_flushes = scene_readbacks = 0;
+                call(method ? "bmErase" : "bmEraseMemory", 2, J(bitmap), I((i32)colors[color]));
+                CHECK_INT(snapshot_flushes, 1);
+                CHECK_INT(scene_readbacks, 0);
+                if (pixels)
+                    for (pixel = 0; pixel < 4; ++pixel)
+                        CHECK_HEX(pixels[pixel], premultiplied[color]);
+            }
+            if (method) call("cvRestore", 1, J(canvas));
+        }
+        call("cvFree", 1, J(canvas));
+        call("bmFree", 1, J(bitmap));
+    }
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void test_frame_probe_accounting(void)
+{
+    mg_gfx_frame_sample sample = { 0 }, taken;
+    mg_gfx_frame_probe_buffer buffer = { 0 };
+    u64 sum = 0;
+    unsigned i;
+    say("  frame probes: exclusive phases, slow boundaries, bounded FIFO and correlation");
+    sample.producer.start_ns = sample.producer.end_ns = 100;
+    for (i = 0; i < MG_GFX_FRAME_PHASES; ++i) {
+        mg_gfx_frame_probe_stamp(&sample.producer, (enum mg_gfx_frame_phase)i, sample.producer.end_ns + i + 1);
+        sum += sample.producer.phase_ns[i];
+    }
+    CHECK_INT(sum, sample.producer.end_ns - sample.producer.start_ns);
+    CHECK_INT(sample.producer.phase_ns[MG_GFX_FRAME_SNAPSHOT], MG_GFX_FRAME_SNAPSHOT + 1);
+    sample.producer.end_ns = sample.producer.start_ns + MG_GFX_FRAME_PROBE_SLOW_NS - 1;
+    CHECK(!mg_gfx_frame_sample_slow(&sample));
+    ++sample.producer.end_ns;
+    CHECK(mg_gfx_frame_sample_slow(&sample));
+    sample.producer.end_ns = sample.producer.start_ns;
+    sample.current.start_ns = 100;
+    sample.current.end_ns = 100 + MG_GFX_FRAME_PROBE_SLOW_NS - 1;
+    CHECK(!mg_gfx_frame_sample_slow(&sample));
+    ++sample.current.end_ns;
+    CHECK(mg_gfx_frame_sample_slow(&sample));
+    sample.current.producer_end_ns = 100;
+    sample.current.start_ns = sample.current.end_ns = 100 + MG_GFX_FRAME_PROBE_SLOW_NS - 1;
+    CHECK(!mg_gfx_frame_sample_slow(&sample));
+    ++sample.current.start_ns;
+    sample.current.end_ns = sample.current.start_ns;
+    CHECK(mg_gfx_frame_sample_slow(&sample));
+    sample.current.log_start_ns = 50;
+    sample.current.log_end_ns = 200;
+    CHECK_INT(mg_gfx_render_log_overlap_ns(&sample.current), 100);
+    sample.current.log_start_ns = sample.current.start_ns + 1;
+    CHECK_INT(mg_gfx_render_log_overlap_ns(&sample.current), 0);
+    sample.current.log_start_ns = 110;
+    sample.current.log_end_ns = sample.current.start_ns + 100;
+    CHECK_INT(mg_gfx_render_log_overlap_ns(&sample.current), MG_GFX_FRAME_PROBE_SLOW_NS - 10);
+    for (i = 0; i < MG_GFX_FRAME_PROBE_CAPACITY + 3; ++i) {
+        sample.producer.seq = sample.current.seq = i + 2;
+        sample.previous.seq = i + 1;
+        CHECK_INT(mg_gfx_frame_probe_push(&buffer, &sample), i < MG_GFX_FRAME_PROBE_CAPACITY);
+    }
+    CHECK_INT(buffer.used, MG_GFX_FRAME_PROBE_CAPACITY);
+    CHECK_INT(buffer.dropped, 3);
+    for (i = 0; i < MG_GFX_FRAME_PROBE_CAPACITY; ++i) {
+        CHECK(mg_gfx_frame_probe_pop(&buffer, &taken));
+        CHECK_INT(taken.producer.seq, i + 2);
+        CHECK_INT(taken.current.seq, taken.producer.seq);
+        CHECK_INT(taken.previous.seq, taken.producer.seq - 1);
+    }
+    CHECK(!mg_gfx_frame_probe_pop(&buffer, &taken));
+    CHECK(mg_gfx_frame_probe_push(&buffer, &sample));
+    CHECK(mg_gfx_frame_probe_pop(&buffer, &taken));
+    CHECK_INT(taken.producer.seq, sample.producer.seq);
+    CHECK_INT(buffer.dropped, 3);
+    memset(&sample, 0, sizeof(sample));
+    CHECK(!mg_gfx_frame_probe_push(&buffer, &sample));
+    CHECK_INT(buffer.dropped, 3);
+    CHECK(mg_gfx_frame_probe_cpu(100, 160, &sum));
+    CHECK_INT(sum, 60);
+    CHECK(!mg_gfx_frame_probe_cpu(0, 160, &sum));
+    CHECK_INT(sum, 0);
+    CHECK(!mg_gfx_frame_probe_cpu(160, 100, &sum));
+    CHECK_INT(sum, 0);
+}
+
+static mg_lock probe_test_lock = MG_LOCK_INIT;
+static mg_cond probe_test_cond = MG_COND_INIT;
+static char probe_test_lines[16][1024];
+static u32 probe_test_threads[16];
+static unsigned probe_test_count, probe_test_producers, probe_test_currents, probe_test_begun;
+static bool probe_test_entered, probe_test_block_log, probe_test_log_entered, probe_test_log_release;
+static bool probe_test_readback_fails;
+static u64 probe_test_min_start;
+static mg_log_sink probe_test_old_sink;
+static void *probe_test_old_user;
+
+static u64 probe_test_value(const char *line, const char *key)
+{
+    const char *at = strstr(line, key);
+    char *end;
+    u64 value;
+    CHECK(at != NULL);
+    if (!at) return 0;
+    at += strlen(key);
+    value = (u64)strtoull(at, &end, 10);
+    CHECK(end != at && (*end == ' ' || *end == 0));
+    return value;
+}
+
+static void probe_test_sink(int level, const char *line, void *user)
+{
+    bool producer = strstr(line, "gfx: frame-probe v=1 ") == line;
+    bool render = strstr(line, "gfx: frame-render v=1 ") == line;
+    const char *start = strstr(line, " start_ns=");
+    (void)user;
+    if ((producer || render) && start && strtoull(start + 10, NULL, 10) >= probe_test_min_start) {
+        mg_lock_acquire(&probe_test_lock);
+        if (probe_test_count < MG_COUNT(probe_test_lines)) {
+            mg_strlcpy(probe_test_lines[probe_test_count], line, sizeof(probe_test_lines[0]));
+            probe_test_threads[probe_test_count] = mg_thread_self_id();
+        }
+        ++probe_test_count;
+        if (producer) ++probe_test_producers;
+        if (render && strstr(line, " role=current ")) ++probe_test_currents;
+        if (producer && probe_test_block_log && !probe_test_log_entered) {
+            probe_test_log_entered = true;
+            mg_cond_broadcast(&probe_test_cond);
+            while (!probe_test_log_release) mg_cond_wait(&probe_test_cond, &probe_test_lock);
+        }
+        mg_cond_broadcast(&probe_test_cond);
+        mg_lock_release(&probe_test_lock);
+    }
+    if (probe_test_old_sink) probe_test_old_sink(level, line, probe_test_old_user);
+}
+
+static MG_HOSTCB void probe_test_wire_worker(void *arg)
+{
+    const mg_gfx_frame_sample *sample = (const mg_gfx_frame_sample *)arg;
+    mg_java_gfx_log_frame_probe(sample, UINT64_MAX);
+}
+
+static void test_frame_probe_wire(void)
+{
+    mg_gfx_frame_sample sample = { 0 };
+    mg_thread *worker;
+    unsigned i, found = 0;
+    say("  frame probes: worst-width integers survive the real 1024-byte logger");
+    sample.producer.seq = UINT64_MAX;
+    sample.producer.end_ns = sample.producer.cpu_ns = UINT64_MAX;
+    sample.producer.cpu_ok = true;
+    sample.producer.status = MG_GFX_FRAME_SNAPSHOT_INVALID;
+    for (i = 0; i < MG_GFX_FRAME_PHASES; ++i) sample.producer.phase_ns[i] = UINT64_MAX;
+    sample.producer.nodes = sample.producer.bitmaps = sample.producer.bitmap_bytes = UINT64_MAX;
+    sample.producer.outline_bytes = sample.producer.root_bytes = UINT64_MAX;
+    sample.producer.snapshot_lock_ns = sample.producer.snapshot_writer_ns = sample.producer.snapshot_settle_ns = UINT64_MAX;
+    sample.current.seq = sample.current.end_ns = sample.current.cpu_ns = UINT64_MAX;
+    sample.current.producer_end_ns = UINT64_MAX / 4;
+    sample.current.start_ns = UINT64_MAX / 2;
+    sample.current.replay_end_ns = UINT64_MAX - UINT64_MAX / 4;
+    sample.current.log_start_ns = UINT64_MAX / 4;
+    sample.current.log_end_ns = UINT64_MAX / 2;
+    sample.current.cpu_ok = true;
+    sample.current.status = MG_GFX_RENDER_SCENE_SUBMITTED;
+    sample.previous = sample.current;
+    probe_test_count = probe_test_producers = probe_test_currents = 0;
+    probe_test_min_start = 0;
+    probe_test_block_log = false;
+    mg_log_get_sink(&probe_test_old_sink, &probe_test_old_user);
+    mg_log_set_sink(probe_test_sink, NULL);
+    worker = mg_thread_start(probe_test_wire_worker, &sample, 0, "frame wire");
+    CHECK(worker != NULL);
+    if (worker) mg_thread_join(worker);
+    mg_log_set_sink(probe_test_old_sink, probe_test_old_user);
+    for (i = 0; i < probe_test_count && i < MG_COUNT(probe_test_lines); ++i) {
+        const char *line = probe_test_lines[i];
+        if (probe_test_value(line, " seq=") != UINT64_MAX) continue;
+        ++found;
+        if (strstr(line, "gfx: frame-probe ") == line) {
+            CHECK_INT(found, 3);
+            CHECK(strstr(line, " status=snapshot-invalid ") != NULL);
+            CHECK_INT(probe_test_value(line, " threshold_ns="), MG_GFX_FRAME_PROBE_SLOW_NS);
+            CHECK_INT(probe_test_value(line, " dropped="), UINT64_MAX);
+            CHECK_INT(probe_test_value(line, " inline_ns="), UINT64_MAX);
+            CHECK_INT(probe_test_value(line, " snapshot_lock_ns="), UINT64_MAX);
+            CHECK_INT(probe_test_value(line, " snapshot_writer_ns="), UINT64_MAX);
+            CHECK_INT(probe_test_value(line, " snapshot_settle_ns="), UINT64_MAX);
+        } else {
+            CHECK_INT(probe_test_value(line, " log_overlap_ns="), UINT64_MAX / 2 - UINT64_MAX / 4);
+        }
+        CHECK(strlen(line) < sizeof(probe_test_lines[0]) - 1);
+        CHECK(probe_test_threads[i] != mg_thread_self_id());
+    }
+    CHECK_INT(found, 3);
+}
+
+static void MEGLER_CB probe_test_begin(void *user, void *canvas, int width, int height)
+{
+    bool first;
+    test_scene_frame_begin(user, canvas, width, height);
+    mg_lock_acquire(&probe_test_lock);
+    first = ++probe_test_begun == 1;
+    probe_test_entered = true;
+    mg_cond_broadcast(&probe_test_cond);
+    mg_lock_release(&probe_test_lock);
+    if (first) mg_sleep_ns(UINT64_C(120000000));
+}
+
+static bool MEGLER_CB probe_test_present(void *user, void *canvas, int width, int height)
+{
+    if (probe_test_begun == 1) mg_sleep_ns(UINT64_C(60000000));
+    return test_scene_frame_present(user, canvas, width, height);
+}
+
+static bool MEGLER_CB probe_test_readback(void *user, uint32_t id, void *pixels, int width, int height, int stride)
+{
+    mg_sleep_ns(UINT64_C(60000000));
+    if (probe_test_readback_fails) return false;
+    return snapshot_readback(user, id, pixels, width, height, stride);
+}
+
+static void test_frame_probe_pipeline(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 screen, canvas, bitmap, offscreen, node, first, second, third, child;
+    const char *producer[3] = { NULL, NULL, NULL }, *current[3] = { NULL, NULL, NULL }, *previous = NULL;
+    u64 seq[3] = { 0, 0, 0 }, sum;
+    unsigned i, j, producer_at[3] = { 0, 0, 0 }, current_at[3] = { 0, 0, 0 };
+    static const char *const phases[] = {
+        " setup_ns=", " end_record_ns=", " prepare_ns=", " snapshot_ns=", " lock_ns=",
+        " busy_ns=", " validate_ns=", " publish_ns=", " inline_ns="
+    };
+    say("  frame probes: delayed snapshot, replay, present, queue and deferred logger are distinguishable");
+    host.canvas_new_scene = snapshot_canvas_scene;
+    host.canvas_new_bitmap = snapshot_canvas_bitmap;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = probe_test_begin;
+    host.present_scene_frame = probe_test_present;
+    host.bitmap_readback = probe_test_readback;
+    host.draw_color = snapshot_color;
+    host.draw_bitmap = snapshot_draw_bitmap;
+    mg_java_gfx_set_host(&host);
+    screen = call("bmNewScene", 2, I(8), I(8)).j;
+    canvas = call("cvNew", 1, J(screen)).j;
+    bitmap = call("bmNew", 2, I(1), I(1)).j;
+    offscreen = call("cvNew", 1, J(bitmap)).j;
+    call("cvDrawColor", 3, J(offscreen), I((i32)0xffff0000u), I(3));
+    node = call("rnNew", 0).j;
+    node_place(node, 0, 0, 8, 8, 0);
+    child = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawBitmap", 11, J(child), J(bitmap), F(0), F(0), F(1), F(1),
+         F(0), F(0), F(1), F(1), L(NULL));
+    call("rnEnd", 2, J(node), J(child));
+    call("cvFree", 1, J(child));
+    first = call("cvRecord", 2, I(8), I(8)).j;
+    second = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawNode", 2, J(second), J(node));
+    probe_test_begun = probe_test_count = probe_test_producers = probe_test_currents = 0;
+    probe_test_entered = probe_test_log_entered = probe_test_log_release = false;
+    probe_test_block_log = true;
+    probe_test_readback_fails = false;
+    probe_test_min_start = mg_time_monotonic_ns();
+    mg_log_get_sink(&probe_test_old_sink, &probe_test_old_user);
+    mg_log_set_sink(probe_test_sink, NULL);
+    call("frame", 7, J(canvas), J(screen), J(first), I(0), I(0), I(0), I(0));
+    mg_lock_acquire(&probe_test_lock);
+    while (!probe_test_entered)
+        if (!mg_cond_wait_ns(&probe_test_cond, &probe_test_lock, UINT64_C(3000000000))) break;
+    CHECK(probe_test_entered);
+    mg_lock_release(&probe_test_lock);
+    call("frame", 7, J(canvas), J(screen), J(second), I(0), I(0), I(0), I(0));
+    mg_lock_acquire(&probe_test_lock);
+    while (!probe_test_log_entered)
+        if (!mg_cond_wait_ns(&probe_test_cond, &probe_test_lock, UINT64_C(3000000000))) break;
+    CHECK(probe_test_log_entered);
+    mg_lock_release(&probe_test_lock);
+    mg_sleep_ns(UINT64_C(70000000));
+    mg_lock_acquire(&probe_test_lock);
+    probe_test_log_release = true;
+    mg_cond_broadcast(&probe_test_cond);
+    mg_lock_release(&probe_test_lock);
+    call("frameWait", 0);
+    mg_lock_acquire(&probe_test_lock);
+    while (probe_test_producers < 2 || probe_test_currents < 2)
+        if (!mg_cond_wait_ns(&probe_test_cond, &probe_test_lock, UINT64_C(3000000000))) break;
+    CHECK_INT(probe_test_producers, 2);
+    CHECK_INT(probe_test_currents, 2);
+    CHECK(probe_test_count <= MG_COUNT(probe_test_lines));
+    mg_lock_release(&probe_test_lock);
+    /* A failed snapshot executes inline; the now-idle consumer must wake for this last sample. */
+    probe_test_readback_fails = true;
+    call("cvDrawColor", 3, J(offscreen), I((i32)0xff0000ffu), I(3));
+    third = call("cvRecord", 2, I(8), I(8)).j;
+    call("cvDrawNode", 2, J(third), J(node));
+    call("frame", 7, J(canvas), J(screen), J(third), I(0), I(0), I(0), I(0));
+    mg_lock_acquire(&probe_test_lock);
+    while (probe_test_producers < 3 || probe_test_currents < 3)
+        if (!mg_cond_wait_ns(&probe_test_cond, &probe_test_lock, UINT64_C(3000000000))) break;
+    CHECK_INT(probe_test_producers, 3);
+    CHECK_INT(probe_test_currents, 3);
+    CHECK(probe_test_count <= MG_COUNT(probe_test_lines));
+    mg_lock_release(&probe_test_lock);
+    mg_log_set_sink(probe_test_old_sink, probe_test_old_user);
+    j = 0;
+    for (i = 0; i < probe_test_count && i < MG_COUNT(probe_test_lines); ++i) {
+        if (strstr(probe_test_lines[i], "gfx: frame-probe ") == probe_test_lines[i] && j < 3) {
+            producer[j] = probe_test_lines[i];
+            producer_at[j] = i;
+            seq[j] = probe_test_value(producer[j], " seq=");
+            ++j;
+        }
+        CHECK(probe_test_threads[i] != mg_thread_self_id());
+    }
+    for (i = 0; i < probe_test_count && i < MG_COUNT(probe_test_lines); ++i) {
+        const char *line = probe_test_lines[i];
+        if (strstr(line, "gfx: frame-render ") != line) continue;
+        if (strstr(line, " role=previous ") && probe_test_value(line, " parent_seq=") == seq[1]) previous = line;
+        for (j = 0; j < 3; ++j)
+            if (strstr(line, " role=current ") && probe_test_value(line, " seq=") == seq[j]) {
+                current[j] = line;
+                current_at[j] = i;
+            }
+    }
+    CHECK(seq[0] && seq[1] > seq[0] && seq[2] > seq[1]);
+    CHECK(previous != NULL && current[0] != NULL && current[1] != NULL);
+    for (i = 0; i < 3; ++i) {
+        if (!producer[i] || !current[i]) continue;
+        CHECK(current_at[i] < producer_at[i]);
+        sum = 0;
+        for (j = 0; j < MG_COUNT(phases); ++j) sum += probe_test_value(producer[i], phases[j]);
+        CHECK_INT(sum, probe_test_value(producer[i], " total_ns="));
+        CHECK_INT(sum, probe_test_value(producer[i], " end_ns=") - probe_test_value(producer[i], " start_ns="));
+        CHECK(strstr(producer[i], i == 2 ? " status=snapshot-invalid " : " status=queued ") != NULL);
+        CHECK_INT(probe_test_value(current[i], " parent_seq="), seq[i]);
+        CHECK_INT(probe_test_value(current[i], " producer_end_ns="), i == 2 ? 0 : probe_test_value(producer[i], " end_ns="));
+        CHECK_INT(probe_test_value(current[i], " total_ns="),
+                  probe_test_value(current[i], " replay_ns=") + probe_test_value(current[i], " present_ns="));
+        CHECK(strstr(current[i], " status=scene-submitted ") != NULL);
+        if (!probe_test_value(producer[i], " cpu_ok=")) CHECK_INT(probe_test_value(producer[i], " cpu_ns="), 0);
+    }
+    if (producer[2] && current[2]) {
+        CHECK(probe_test_value(producer[2], " snapshot_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_value(producer[2], " snapshot_settle_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_value(producer[2], " snapshot_settle_ns=") <= probe_test_value(producer[2], " snapshot_ns="));
+        CHECK(probe_test_value(producer[2], " inline_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_value(producer[2], " inline_ns=") >= probe_test_value(current[2], " total_ns="));
+        CHECK_INT(probe_test_value(current[2], " dispatch_ns="), 0);
+    }
+    if (producer[1] && current[0] && current[1] && previous) {
+        CHECK(probe_test_value(producer[1], " snapshot_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_value(producer[1], " snapshot_settle_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_value(producer[1], " snapshot_settle_ns=") <= probe_test_value(producer[1], " snapshot_ns="));
+        CHECK(probe_test_value(producer[1], " busy_ns=") >= MG_GFX_FRAME_PROBE_SLOW_NS);
+        CHECK_INT(probe_test_value(producer[1], " nodes="), 1);
+        CHECK_INT(probe_test_value(producer[1], " bitmaps="), 1);
+        CHECK_INT(probe_test_value(producer[1], " bitmap_bytes="), 4);
+        CHECK_INT(probe_test_value(producer[1], " prev_seq="), seq[0]);
+        CHECK_INT(probe_test_value(previous, " seq="), seq[0]);
+        CHECK_INT(probe_test_value(previous, " end_ns="), probe_test_value(current[0], " end_ns="));
+        CHECK(probe_test_value(current[0], " replay_ns=") >= UINT64_C(120000000));
+        CHECK(probe_test_value(current[0], " present_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_value(current[1], " log_overlap_ns=") >= MG_GFX_FRAME_PROBE_SLOW_NS);
+        CHECK(probe_test_value(current[1], " dispatch_ns=") >= probe_test_value(current[1], " log_overlap_ns="));
+    }
+    call("cvFree", 1, J(first));
+    call("cvFree", 1, J(second));
+    call("cvFree", 1, J(third));
+    call("rnFree", 1, J(node));
+    call("cvFree", 1, J(offscreen));
+    call("bmFree", 1, J(bitmap));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(screen));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static void MEGLER_CB probe_test_bitmap_color(void *user, void *canvas, uint32_t color, int blend)
+{
+    mg_sleep_ns(UINT64_C(60000000));
+    snapshot_color(user, canvas, color, blend);
+}
+
+static void test_frame_probe_bitmap(void)
+{
+    megler_gfx_host host = { 0 };
+    i64 bitmap, canvas, recording;
+    unsigned i;
+    bool found = false;
+    say("  frame probes: a bitmap frame without a presenter is not reported as submitted");
+    host.canvas_new_bitmap = snapshot_canvas_bitmap;
+    host.canvas_free = test_scene_canvas_free;
+    host.draw_color = probe_test_bitmap_color;
+    mg_java_gfx_set_host(&host);
+    bitmap = call("bmNew", 2, I(1), I(1)).j;
+    canvas = call("cvNew", 1, J(bitmap)).j;
+    recording = call("cvRecord", 2, I(1), I(1)).j;
+    call("cvDrawColor", 3, J(recording), I((i32)0xffff0000u), I(3));
+    probe_test_count = probe_test_producers = probe_test_currents = 0;
+    probe_test_block_log = false;
+    probe_test_min_start = mg_time_monotonic_ns();
+    mg_log_get_sink(&probe_test_old_sink, &probe_test_old_user);
+    mg_log_set_sink(probe_test_sink, NULL);
+    call("frame", 7, J(canvas), J(bitmap), J(recording), I(0), I(0), I(0), I(0));
+    call("frameWait", 0);
+    mg_lock_acquire(&probe_test_lock);
+    while (!probe_test_producers || !probe_test_currents)
+        if (!mg_cond_wait_ns(&probe_test_cond, &probe_test_lock, UINT64_C(3000000000))) break;
+    CHECK_INT(probe_test_producers, 1);
+    CHECK_INT(probe_test_currents, 1);
+    mg_lock_release(&probe_test_lock);
+    mg_log_set_sink(probe_test_old_sink, probe_test_old_user);
+    for (i = 0; i < probe_test_count && i < MG_COUNT(probe_test_lines); ++i) {
+        const char *line = probe_test_lines[i];
+        if (!strstr(line, " role=current ")) continue;
+        found = true;
+        CHECK(strstr(line, " status=no-presenter ") != NULL);
+        CHECK(probe_test_value(line, " replay_ns=") >= UINT64_C(60000000));
+        CHECK(probe_test_threads[i] != mg_thread_self_id());
+    }
+    CHECK(found);
+    call("cvFree", 1, J(recording));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(bitmap));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
+static u64 scene_current_identity[8], scene_draw_identities[128][8];
+static int scene_current_identity_size, scene_draw_identity_sizes[128], scene_identity_draw_count;
+
+static void MEGLER_CB test_scene_identity(void *user, void *canvas, const uint64_t *path, int length)
+{
+    (void)user;
+    (void)canvas;
+    scene_current_identity_size = length;
+    if (length <= 8)
+        memcpy(scene_current_identity, path, sizeof(u64) * (size_t)length);
+}
+
+static void MEGLER_CB test_scene_identity_rect(void *user, void *canvas, float left, float top,
+                                               float right, float bottom, const megler_gfx_paint *p,
+                                               void *shader)
+{
+    int index = scene_identity_draw_count++;
+    (void)user; (void)canvas; (void)left; (void)top; (void)right; (void)bottom; (void)p; (void)shader;
+    if (index < 128 && scene_current_identity_size <= 8) {
+        scene_draw_identity_sizes[index] = scene_current_identity_size;
+        memcpy(scene_draw_identities[index], scene_current_identity,
+               sizeof(u64) * (size_t)scene_current_identity_size);
+    }
+}
+
+static void scene_identity_sequence(i64 canvas, i64 bitmap, const i64 *nodes, int count,
+                                    bool insert_rect)
+{
+    i64 recording = call("cvRecord", 2, I(640), I(360)).j;
+    int i;
+    scene_identity_draw_count = 0;
+    if (insert_rect)
+        call("cvDrawRect", 7, J(recording), F(0), F(0), F(10), F(10),
+             L(paint(0xFFFFFFFFu)), J(0));
+    for (i = 0; i < count; ++i)
+        call("cvDrawNode", 2, J(recording), J(nodes[i]));
+    call("frame", 7, J(canvas), J(bitmap), J(recording), I(0), I(0), I(0), I(0));
+    call("frameWait", 0);
+    call("cvFree", 1, J(recording));
+}
+
+static void scene_identity_frame(i64 canvas, i64 bitmap, i64 node)
+{
+    i64 recording = call("cvRecord", 2, I(640), I(360)).j;
+    scene_identity_draw_count = 0;
+    call("cvDrawNode", 2, J(recording), J(node));
+    call("cvDrawNode", 2, J(recording), J(node));
+    call("frame", 7, J(canvas), J(bitmap), J(recording), I(0), I(0), I(0), I(0));
+    call("frameWait", 0);
+    call("cvFree", 1, J(recording));
+}
+
+static void test_scene_identities(void)
+{
+    megler_gfx_host host = { 0 };
+    u64 first[2][8];
+    int lengths[2];
+    i64 bitmap, canvas, node, replacement, other, parent, recording;
+    say("  scene identities: stable occurrences and node lifetimes");
+    host.canvas_new_scene = test_scene_canvas_new;
+    host.canvas_free = test_scene_canvas_free;
+    host.begin_scene_frame = test_scene_frame_begin;
+    host.present_scene_frame = test_scene_frame_present;
+    host.scene_operation_identity = test_scene_identity;
+    host.draw_rect = test_scene_identity_rect;
+    mg_java_gfx_set_host(&host);
+    scene_present_scope = scene_present_observed = scene_present_ends = 0;
+    mg_java_gfx_set_present_part(test_scene_present_part);
+    bitmap = call("bmNewScene", 2, I(640), I(360)).j;
+    canvas = call("cvNew", 1, J(bitmap)).j;
+    node = call("rnNew", 0).j;
+    node_place(node, 0, 0, 64, 64, 0);
+    node_rect(node, 64, 64, 0, 0, 20, 20, 0xFFFF0000u);
+    scene_identity_frame(canvas, bitmap, node);
+    CHECK_INT(scene_present_observed, 1);
+    CHECK_INT(scene_present_ends, 1);
+    CHECK_INT(scene_present_scope, 0);
+    CHECK_INT(scene_identity_draw_count, 2);
+    memcpy(first, scene_draw_identities, sizeof(first));
+    memcpy(lengths, scene_draw_identity_sizes, sizeof(lengths));
+    CHECK(lengths[0] > 0 && lengths[0] <= 8 && lengths[0] == lengths[1]);
+    if (lengths[0] <= 0 || lengths[0] > 8 || lengths[0] != lengths[1])
+        goto cleanup;
+    CHECK(memcmp(first[0], first[1], sizeof(u64) * (size_t)lengths[0]) != 0);
+
+    node_place(node, 5, 6, 69, 70, 0);
+    node_rect(node, 64, 64, 0, 0, 20, 20, 0xFFFF0000u);
+    scene_identity_frame(canvas, bitmap, node);
+    CHECK_INT(scene_identity_draw_count, 2);
+    CHECK_INT(scene_draw_identity_sizes[0], lengths[0]);
+    CHECK_INT(scene_draw_identity_sizes[1], lengths[1]);
+    CHECK(memcmp(first[0], scene_draw_identities[0], sizeof(u64) * (size_t)lengths[0]) == 0);
+    CHECK(memcmp(first[1], scene_draw_identities[1], sizeof(u64) * (size_t)lengths[1]) == 0);
+
+    other = call("rnNew", 0).j;
+    node_place(other, 0, 0, 64, 64, 0);
+    node_rect(other, 64, 64, 0, 0, 20, 20, 0xFF0000FFu);
+    {
+        i64 nodes[] = {node, other, node};
+        u64 keys[3][8];
+        int sizes[3];
+        scene_identity_sequence(canvas, bitmap, nodes, 3, false);
+        CHECK_INT(scene_identity_draw_count, 3);
+        memcpy(keys, scene_draw_identities, sizeof(keys));
+        memcpy(sizes, scene_draw_identity_sizes, sizeof(sizes));
+        CHECK(sizes[0] > 0 && sizes[0] <= 8 && sizes[0] == sizes[1] && sizes[1] == sizes[2]);
+        if (sizes[0] > 0 && sizes[0] <= 8 && sizes[0] == sizes[1] && sizes[1] == sizes[2]) {
+            CHECK(memcmp(keys[0], keys[1], sizeof(u64) * (size_t)sizes[0]) != 0);
+            CHECK(memcmp(keys[0], keys[2], sizeof(u64) * (size_t)sizes[0]) != 0);
+            nodes[0] = other; nodes[1] = node; nodes[2] = node;
+            scene_identity_sequence(canvas, bitmap, nodes, 3, true);
+            CHECK_INT(scene_identity_draw_count, 4);
+            CHECK_INT(scene_draw_identity_sizes[1], sizes[1]);
+            CHECK_INT(scene_draw_identity_sizes[2], sizes[0]);
+            CHECK_INT(scene_draw_identity_sizes[3], sizes[2]);
+            CHECK(memcmp(keys[1], scene_draw_identities[1], sizeof(u64) * (size_t)sizes[1]) == 0);
+            CHECK(memcmp(keys[0], scene_draw_identities[2], sizeof(u64) * (size_t)sizes[0]) == 0);
+            CHECK(memcmp(keys[2], scene_draw_identities[3], sizeof(u64) * (size_t)sizes[2]) == 0);
+            scene_identity_sequence(canvas, bitmap, nodes, 1, false);
+            CHECK_INT(scene_identity_draw_count, 1);
+            CHECK(memcmp(keys[1], scene_draw_identities[0], sizeof(u64) * (size_t)sizes[1]) == 0);
+        }
+    }
+    parent = call("rnNew", 0).j;
+    node_place(parent, 0, 0, 64, 64, 0);
+    recording = call("cvRecord", 2, I(64), I(64)).j;
+    call("cvDrawNode", 2, J(recording), J(node));
+    call("cvDrawNode", 2, J(recording), J(node));
+    call("rnEnd", 2, J(parent), J(recording));
+    call("cvFree", 1, J(recording));
+    {
+        i64 nodes[] = {node, parent};
+        scene_identity_sequence(canvas, bitmap, nodes, 2, false);
+        CHECK_INT(scene_identity_draw_count, 3);
+        CHECK(scene_draw_identity_sizes[0] > 0 && scene_draw_identity_sizes[0] <= 8);
+        if (scene_draw_identity_sizes[0] > 0 && scene_draw_identity_sizes[0] <= 8) {
+            const size_t bytes = sizeof(u64) * (size_t)scene_draw_identity_sizes[0];
+            CHECK_INT(scene_draw_identity_sizes[1], scene_draw_identity_sizes[0]);
+            CHECK_INT(scene_draw_identity_sizes[2], scene_draw_identity_sizes[0]);
+            CHECK(memcmp(scene_draw_identities[0], scene_draw_identities[1], bytes) != 0);
+            CHECK(memcmp(scene_draw_identities[1], scene_draw_identities[2], bytes) != 0);
+        }
+    }
+    call("rnFree", 1, J(parent));
+    {
+        i64 list, listRecording, pictureNode, nodes[1];
+        u64 pictureKeys[2][8];
+        int pictureLengths[2];
+        listRecording = call("cvRecord", 2, I(64), I(64)).j;
+        call("cvDrawRect", 7, J(listRecording), F(0), F(0), F(10), F(10),
+             L(paint(0xFFFF0000u)), J(0));
+        list = call("cvEndRecord", 1, J(listRecording)).j;
+        call("cvFree", 1, J(listRecording));
+        pictureNode = call("rnNew", 0).j;
+        node_place(pictureNode, 0, 0, 64, 64, 0);
+        recording = call("cvRecord", 2, I(64), I(64)).j;
+        call("cvDrawList", 2, J(recording), J(list));
+        call("cvDrawList", 2, J(recording), J(list));
+        call("rnEnd", 2, J(pictureNode), J(recording));
+        call("cvFree", 1, J(recording));
+        nodes[0] = pictureNode;
+        scene_identity_sequence(canvas, bitmap, nodes, 1, false);
+        CHECK_INT(scene_identity_draw_count, 2);
+        memcpy(pictureKeys, scene_draw_identities, sizeof(pictureKeys));
+        memcpy(pictureLengths, scene_draw_identity_sizes, sizeof(pictureLengths));
+        CHECK(pictureLengths[0] > 0 && pictureLengths[0] <= 8 &&
+              pictureLengths[0] == pictureLengths[1]);
+        if (pictureLengths[0] > 0 && pictureLengths[0] <= 8 &&
+            pictureLengths[0] == pictureLengths[1]) {
+            const size_t bytes = sizeof(u64) * (size_t)pictureLengths[0];
+            CHECK(memcmp(pictureKeys[0], pictureKeys[1], bytes) != 0);
+            scene_identity_sequence(canvas, bitmap, nodes, 1, true);
+            CHECK_INT(scene_identity_draw_count, 3);
+            CHECK(memcmp(pictureKeys[0], scene_draw_identities[1], bytes) == 0);
+            CHECK(memcmp(pictureKeys[1], scene_draw_identities[2], bytes) == 0);
+        }
+        call("rnFree", 1, J(pictureNode));
+        call("dlFree", 1, J(list));
+    }
+    {
+        i64 many[82];
+        int i;
+        many[0] = node;
+        for (i = 1; i <= 80; ++i) {
+            many[i] = call("rnNew", 0).j;
+            node_place(many[i], 0, 0, 64, 64, 0);
+            node_rect(many[i], 64, 64, 0, 0, 20, 20, 0xFFFF0000u);
+        }
+        many[81] = node;
+        scene_identity_sequence(canvas, bitmap, many, 82, false);
+        CHECK_INT(scene_identity_draw_count, 82);
+        CHECK(scene_draw_identity_sizes[0] > 0 && scene_draw_identity_sizes[0] <= 8);
+        if (scene_draw_identity_sizes[0] > 0 && scene_draw_identity_sizes[0] <= 8) {
+            const size_t bytes = sizeof(u64) * (size_t)scene_draw_identity_sizes[0];
+            CHECK_INT(scene_draw_identity_sizes[81], scene_draw_identity_sizes[0]);
+            CHECK(memcmp(scene_draw_identities[0], scene_draw_identities[81], bytes) != 0);
+        }
+        for (i = 1; i <= 80; ++i) call("rnFree", 1, J(many[i]));
+    }
+    call("rnFree", 1, J(other));
+
+    call("rnFree", 1, J(node));
+    replacement = call("rnNew", 0).j;
+    node_place(replacement, 0, 0, 64, 64, 0);
+    node_rect(replacement, 64, 64, 0, 0, 20, 20, 0xFFFF0000u);
+    scene_identity_frame(canvas, bitmap, replacement);
+    CHECK_INT(scene_identity_draw_count, 2);
+    CHECK_INT(scene_draw_identity_sizes[0], lengths[0]);
+    CHECK(memcmp(first[0], scene_draw_identities[0], sizeof(u64) * (size_t)lengths[0]) != 0);
+    node = replacement;
+cleanup:
+    mg_java_gfx_set_present_part(NULL);
+    call("rnFree", 1, J(node));
+    call("cvFree", 1, J(canvas));
+    call("bmFree", 1, J(bitmap));
+    mg_java_gfx_set_host(mg_gfx_standin());
+}
+
 /* A node's list made of a drawing of other nodes. */
 static void node_of(i64 node, i64 child, i64 other)
 {
@@ -2164,6 +4031,41 @@ static void test_frame_teardown(void)
     call("cvFree", 1, J(recording));
     call("cvFree", 1, J(canvas));
     call("bmFree", 1, J(bitmap));
+}
+
+static int texture_gone_egl, texture_gone_legacy;
+static int MEGLER_CB capture_texture_gone_egl(void *user, int id, void *display,
+                                              void *surface, int width, int height)
+{
+    (void)user;
+    if (id == 19 && !display && !surface && !width && !height) ++texture_gone_egl;
+    return 1;
+}
+static bool MEGLER_CB capture_texture_gone_legacy(void *user, int id, void *texture, int width, int height)
+{
+    (void)user;
+    if (id == 19 && !texture && !width && !height) ++texture_gone_legacy;
+    return true;
+}
+static void test_texture_gone(void)
+{
+    megler_gfx_host host = *mg_gfx_standin();
+    texture_gone_egl = texture_gone_legacy = 0;
+    host.texture_egl_frame = capture_texture_gone_egl;
+    host.texture_frame = capture_texture_gone_legacy;
+    mg_java_gfx_set_host(&host);
+    call("textureGone", 1, I(0));
+    CHECK_INT(texture_gone_egl, 0);
+    CHECK_INT(texture_gone_legacy, 0);
+    call("textureGone", 1, I(19));
+    CHECK_INT(texture_gone_egl, 1);
+    CHECK_INT(texture_gone_legacy, 1);
+    host.texture_egl_frame = NULL;
+    mg_java_gfx_set_host(&host);
+    call("textureGone", 1, I(19));
+    CHECK_INT(texture_gone_egl, 1);
+    CHECK_INT(texture_gone_legacy, 2);
+    mg_java_gfx_set_host(mg_gfx_standin());
 }
 
 static void test_host_teardown_barrier(void)
@@ -2814,10 +4716,31 @@ int mg_gfx_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     say("megler.Gfx's native methods, over the stand-in");
     /* One entry for each native method megler/Gfx.java declares. */
     for (e = mg_java_gfx_natives(); e->cls; e++) n += strcmp(e->cls, "megler/Gfx") == 0 && e->sig && e->fn;
-    CHECK_INT(n, 76);
+    CHECK_INT(n, 81);
     mg_java_gfx_set_host(mg_gfx_standin());
     mg_java_gfx_stats(&bytes0, &count0);
     test_bitmaps();
+    test_scene_backing();
+    test_scene_node_snapshot();
+    test_scene_hidden_bitmap_snapshot();
+    test_scene_gpu_bitmap_snapshot();
+    test_scene_bitmap_snapshot();
+    test_bitmap_settle_outside_lock();
+    test_scene_pinned_bitmap_flush();
+    test_bitmap_full_overwrite();
+    test_frame_probe_accounting();
+    test_frame_probe_wire();
+    test_frame_probe_pipeline();
+    test_frame_probe_bitmap();
+    test_scene_bitmap_source();
+    test_native_control_fallback(MEGLER_GFX_CONTROL_BUSY, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_WIDGET_BUSY, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_WIDGET_PROGRESS, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_BUTTON, MEGLER_GFX_CONTROL_FALLBACK_COLOR);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_BUTTON, MEGLER_GFX_CONTROL_FALLBACK_SHAPE);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_TEXT_FIELD, MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE);
+    test_scene_identities();
     test_webp();
     test_canvas();
     test_canvas_raster();
@@ -2829,6 +4752,7 @@ int mg_gfx_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     test_lists();
     test_walk();
     test_frame_teardown();
+    test_texture_gone();
     test_host_teardown_barrier();
     test_inverse("over the stand-in");
 #ifdef MG_GFX_WINDOWS

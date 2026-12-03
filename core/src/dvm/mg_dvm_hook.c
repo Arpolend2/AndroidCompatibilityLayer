@@ -236,13 +236,13 @@ bool mg_dvm_hook_call(mg_dvm_thread *t, mg_dvm_method *m, mg_jobj *self, const m
     /* The arguments boxed into an Object[], the object first: args[0] is `this` for an instance method, as LSPlant has it. */
     args = mg_dvm_new_array("[Ljava/lang/Object;", (i32)m->nparams + (is_static ? 0 : 1));
     if (!args) return false;
-    if (!is_static) args->u.oarr.v[at++] = self;
+    if (!is_static) mg_dvm_ref_store(&args->u.oarr.v[at++], self);
     for (s = m->shorty + 1, i = 0; *s; s++, i++) {
         mg_jobj *boxed;
         v = argument(*s, argv, &k, params, i);
         if (*s == 'L') boxed = v.l;
         else if (!(boxed = mg_dvm_reflect_box(*s, v))) return false;
-        args->u.oarr.v[at++] = boxed;
+        mg_dvm_ref_store(&args->u.oarr.v[at++], boxed);
     }
     /* The callback, as the context's class has it; what it throws is the call's. */
     v.j = 0;
@@ -426,6 +426,7 @@ static const mg_jhle k_bridge[] = {
     { XB, "disableHiddenApiRestrictions", "()Z", bridge_true },
     /* The same hook for Megler's own diagnoses of an app's code (megler.Hooks: the flag cronet-netlog, megler.CronetNetLog). */
     { "megler/Hooks", "hook0", "(Ljava/lang/Object;Ljava/lang/reflect/Member;Ljava/lang/reflect/Method;)Ljava/lang/reflect/Method;", bridge_hook0 },
+    { "megler/Hooks", "unhook0", "(Ljava/lang/reflect/Member;)Z", bridge_unhook0 },
     { NULL, NULL, NULL, NULL },
 };
 

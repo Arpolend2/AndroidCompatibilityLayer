@@ -96,6 +96,17 @@ public final class MediaCodec {
     private int mTextureNext;
     private final Paint mPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final long[] mInfo = new long[3];
+    private static final class VideoPostStats {
+        boolean reported;
+        long since, frames, totalUs, maxUs, slow;
+    }
+    private static final class VideoStageStats {
+        boolean reported;
+        long since, frames;
+        final long[] totalUs = new long[4], maxUs = new long[4], slow = new long[4];
+    }
+    private final VideoPostStats mSurfacePost = new VideoPostStats(), mTexturePost = new VideoPostStats();
+    private final VideoStageStats mSurfaceStages = new VideoStageStats();
 
     private MediaCodec(String name, String mime) throws IOException {
         mName = name; mMime = mime; mVideo = mime.startsWith("video/");
@@ -361,6 +372,72 @@ public final class MediaCodec {
     private static final boolean TRACE = System.getenv("TL_MEDIA_TRACE") != null;
     private int mDrawn, mSkipped;
     private long mDrawNs;
+    private static String videoPostTiming(VideoPostStats stats, String path, long start, long end) {
+        long elapsed = end - start;
+        if (elapsed < 0) return null;
+        String message = null;
+        synchronized (stats) {
+            long us = elapsed / 1000;
+            stats.frames++; stats.totalUs += us; stats.maxUs = Math.max(stats.maxUs, us);
+            if (elapsed > 10000000L) stats.slow++;
+            long interval = stats.reported && end - stats.since >= 0 ? end - stats.since : 0;
+            if (!stats.reported || end - stats.since < 0 || interval >= 3000000000L) {
+                message = "ACL codec: video post: path=" + path + " interval_ms=" + interval / 1000000 +
+                          " frames=" + stats.frames + " post_us=" + stats.totalUs + " post_max_us=" + stats.maxUs;
+                if (stats.slow != 0) message += "\nACL codec: video slow: path=" + path +
+                    " interval_ms=" + interval / 1000000 + " attempts=" + stats.frames + " slow=" + stats.slow;
+                stats.reported = true; stats.since = end;
+                stats.frames = stats.totalUs = stats.maxUs = stats.slow = 0;
+            }
+        }
+        return message;
+    }
+    private static void logVideoPost(VideoPostStats stats, String path, long start) {
+        String message = videoPostTiming(stats, path, start, System.nanoTime());
+        logVideoMetrics(message);
+    }
+    private static void logVideoMetrics(String message) {
+        if (message == null) return;
+        int newline = message.indexOf('\n');
+        if (newline < 0) android.util.Log.i("ACLVideo", message);
+        else {
+            android.util.Log.i("ACLVideo", message.substring(0, newline));
+            android.util.Log.i("ACLVideo", message.substring(newline + 1));
+        }
+    }
+    private static String videoStageTiming(VideoStageStats stats, long start, long locked, long cleared, long drawn, long posted) {
+        if (locked < start || cleared < locked || drawn < cleared || posted < drawn) return null;
+        synchronized (stats) {
+            stats.frames++;
+            addVideoStage(stats, 0, locked - start);
+            addVideoStage(stats, 1, cleared - locked);
+            addVideoStage(stats, 2, drawn - cleared);
+            addVideoStage(stats, 3, posted - drawn);
+            long interval = stats.reported && posted - stats.since >= 0 ? posted - stats.since : 0;
+            if (stats.reported && posted - stats.since >= 0 && interval < 3000000000L) return null;
+            String message = "ACL codec: video stages: interval_ms=" + interval / 1000000 +
+                " frames=" + stats.frames +
+                " lock_us=" + stats.totalUs[0] + " lock_max_us=" + stats.maxUs[0] +
+                " clear_us=" + stats.totalUs[1] + " clear_max_us=" + stats.maxUs[1] +
+                " draw_us=" + stats.totalUs[2] + " draw_max_us=" + stats.maxUs[2] +
+                " post_us=" + stats.totalUs[3] + " post_max_us=" + stats.maxUs[3];
+            if (stats.slow[0] + stats.slow[1] + stats.slow[2] + stats.slow[3] != 0)
+                message += "\nACL codec: video stages slow: interval_ms=" + interval / 1000000 +
+                    " frames=" + stats.frames + " lock=" + stats.slow[0] + " clear=" + stats.slow[1] +
+                    " draw=" + stats.slow[2] + " post=" + stats.slow[3];
+            stats.reported = true; stats.since = posted; stats.frames = 0;
+            java.util.Arrays.fill(stats.totalUs, 0);
+            java.util.Arrays.fill(stats.maxUs, 0);
+            java.util.Arrays.fill(stats.slow, 0);
+            return message;
+        }
+    }
+    private static void addVideoStage(VideoStageStats stats, int stage, long ns) {
+        long us = ns / 1000;
+        stats.totalUs[stage] += us;
+        stats.maxUs[stage] = Math.max(stats.maxUs[stage], us);
+        if (ns > 10000000L) stats.slow[stage]++;
+    }
     private void draw(Out o, long timestampNs) {
         Surface s = mSurface;
         if (TRACE && mDrawn++ % 30 == 0) android.util.Log.d("MediaCodec", mName + ": frame " + mDrawn + " at " + o.pts + " (" + mSkipped + " skipped, " + (mDrawn > 1 ? mDrawNs / 1000000 / (mDrawn - 1) : 0) + " ms a draw) " + mOutW + "x" + mOutH + " to " + (s != null ? s.meglerView : null));
@@ -376,22 +453,43 @@ public final class MediaCodec {
             int id = sv.meglerGpuId(), shown = id != 0 ? megler.MediaCodecNative.showFrame(o.frame, id) : 0;
             if (shown != 0) { sv.meglerGpuFrame(mOutW, mOutH, mScaling, shown == 2); rendered(o); return; }
         }
-        if (mFrame == null || mFrame.getWidth() != mOutW || mFrame.getHeight() != mOutH) mFrame = Bitmap.createBitmap(mOutW, mOutH, Bitmap.Config.ARGB_8888);
+        if (mFrame == null || mFrame.getWidth() != mOutW || mFrame.getHeight() != mOutH) {
+            mFrame = Bitmap.createBitmap(mOutW, mOutH, Bitmap.Config.ARGB_8888);
+            // Native rendering writes opaque pixels; also make untouched pixels opaque.
+            mFrame.eraseColor(0xFF000000);
+        }
         if (!megler.MediaCodecNative.renderFrame(o.frame, mFrame)) return;
-        Canvas c;
-        try { c = s.lockCanvas(null); } catch (RuntimeException e) { return; }
-        if (c == null) return;
+        long postStart = System.nanoTime();
+        String stages = null;
         try {
-            int cw = c.getWidth(), ch = c.getHeight();
-            Rect dst = new Rect(0, 0, cw, ch);
-            if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                float sc = Math.max((float) cw / mOutW, (float) ch / mOutH);
-                int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
-                dst.set((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
-            }
-            c.drawColor(0xFF000000);
-            c.drawBitmap(mFrame, null, dst, mPaint);
-        } finally { s.unlockCanvasAndPost(c); }
+            Canvas c;
+            boolean ownSurface;
+            try {
+                android.view.SurfaceView sv = s.meglerView;
+                ownSurface = sv != null && sv.meglerOwnsSurface(s);
+                c = ownSurface ? sv.meglerLockVideoCanvas() : s.lockCanvas(null);
+            } catch (RuntimeException e) { return; }
+            if (c == null) return;
+            long locked = System.nanoTime(), cleared, drawn;
+            try {
+                int cw = c.getWidth(), ch = c.getHeight();
+                Rect dst = new Rect(0, 0, cw, ch);
+                if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
+                    float sc = Math.max((float) cw / mOutW, (float) ch / mOutH);
+                    int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
+                    dst.set((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
+                }
+                if (!ownSurface || dst.left > 0 || dst.top > 0 || dst.right < cw || dst.bottom < ch)
+                    c.drawColor(0xFF000000);
+                cleared = System.nanoTime();
+                megler.MediaCodecNative.videoDrawBegin();
+                try { c.drawBitmap(mFrame, null, dst, mPaint); }
+                finally { megler.MediaCodecNative.videoDrawEnd(); }
+                drawn = System.nanoTime();
+            } finally { s.unlockCanvasAndPost(c); }
+            stages = videoStageTiming(mSurfaceStages, postStart, locked, cleared, drawn, System.nanoTime());
+        } finally { logVideoPost(mSurfacePost, "surface", postStart); }
+        logVideoMetrics(stages);
         rendered(o);
     }
     /*
@@ -413,7 +511,9 @@ public final class MediaCodec {
         if (b == null || b.getWidth() != mOutW || b.getHeight() != mOutH) mTextureFrames[i] = b = Bitmap.createBitmap(mOutW, mOutH, Bitmap.Config.ARGB_8888);
         if (!megler.MediaCodecNative.renderFrame(o.frame, b)) return false;
         mTextureNext = (i + 1) % mTextureFrames.length;
-        return t.meglerPostBitmap(b, timestampNs);
+        long postStart = System.nanoTime();
+        try { return t.meglerPostBitmap(b, timestampNs); }
+        finally { logVideoPost(mTexturePost, "texture", postStart); }
     }
     private void rendered(Out o) {
         OnFrameRenderedListener l = mRendered;

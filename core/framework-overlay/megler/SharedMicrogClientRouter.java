@@ -90,6 +90,30 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
                 throws RemoteException {
             if (flags != IBinder.FLAG_ONEWAY || reply != null)
                 return false;
+            if (code == SharedMicrogServiceRouter.PENDING_FCM_FROM_WORKER) {
+                String key = data.readString();
+                long revision = data.readLong();
+                Intent intent = data.readParcelable(Intent.class.getClassLoader());
+                String permission = data.readString(), also = data.readString();
+                int rawHoldsAlso = data.readInt(), uid = data.readInt();
+                String sender = data.readString();
+                if (key == null || key.length() > 64 || revision <= 0 || data.dataAvail() != 0 ||
+                        !SharedMicrogPendingDeliveries.isFcm(intent) || !canTransfer(intent) ||
+                        permission != null && permission.length() > 4096 ||
+                        also != null && also.length() > 4096 ||
+                        (rawHoldsAlso != 0 && rawHoldsAlso != 1) ||
+                        (uid == -1 && sender != null) ||
+                        (uid != -1 && (uid <= 0 || !"com.google.android.gms".equals(sender))))
+                    throw new RemoteException("Invalid pending FCM callback");
+                try {
+                    Broadcasts.sendFromSharedWorker(intent, permission, also, rawHoldsAlso == 1, uid, sender,
+                        success -> acknowledgePending(key, revision, success));
+                } catch (RuntimeException failure) {
+                    android.util.Log.e("ACL", "ACL background: FCM receiver dispatch failed", failure);
+                    acknowledgePending(key, revision, false);
+                }
+                return true;
+            }
             if (code == ORDERED_BROADCAST_FROM_WORKER) {
                 int id = data.readInt();
                 Intent intent = data.readParcelable(Intent.class.getClassLoader());
@@ -162,6 +186,41 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
     private int nextObserverId = 1;
     private int nextOrderedId = 1;
     private boolean closed;
+    private volatile boolean pendingFailure;
+
+    boolean pendingDeliveryFailed() { return pendingFailure; }
+
+    int pullPendingDeliveries() {
+        Parcel request = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            synchronized (lock) {
+                if (closed) throw new IllegalStateException("Pending FCM channel is closed");
+            }
+            if (!root.transact(SharedMicrogServiceRouter.PULL_PENDING_FCM, request, reply, 0))
+                throw new RemoteException("Pending FCM request rejected");
+            reply.readException();
+            int remaining = reply.readInt();
+            if (remaining < 0 || remaining > 256 || reply.dataAvail() != 0)
+                throw new RemoteException("Invalid pending FCM response");
+            return remaining;
+        } catch (RemoteException | RuntimeException failure) {
+            pendingFailure = true;
+            throw new IllegalStateException("Cannot pull pending FCM", failure);
+        } finally { request.recycle(); reply.recycle(); }
+    }
+
+    private void acknowledgePending(String key, long revision, boolean success) {
+        if (!success) pendingFailure = true;
+        Parcel result = Parcel.obtain();
+        try {
+            result.writeString(key); result.writeLong(revision); result.writeInt(success ? 1 : 0);
+            if (!root.transact(SharedMicrogServiceRouter.PENDING_FCM_RESULT, result, null, IBinder.FLAG_ONEWAY))
+                throw new RemoteException("Pending FCM completion rejected");
+        } catch (RemoteException | RuntimeException failure) {
+            pendingFailure = true;
+            android.util.Log.e("ACL", "ACL background: FCM acknowledgement failed", failure);
+        } finally { result.recycle(); }
+    }
 
     private static final class ObserverRegistration {
         final Uri uri;

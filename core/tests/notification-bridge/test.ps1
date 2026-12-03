@@ -13,6 +13,8 @@ $java = Join-Path $Jdk 'bin\java.exe'
 $system = Join-Path $Output 'system'
 New-Item -ItemType Directory -Path $system | Out-Null
 & $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$FrameworkClasses;$FrameworkStubs" -d $system `
+    "$PSScriptRoot\megler\Native.java" `
+    "$PSScriptRoot\..\..\framework\src\android\app\Notification.java" `
     "$PSScriptRoot\..\..\framework\src\android\app\Service.java" `
     "$PSScriptRoot\..\..\framework\src\android\app\NotificationManager.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\Services.java"

@@ -28,15 +28,19 @@ public final class Bitmap implements android.os.Parcelable {
     private long mNative;
     private int mWidth, mHeight;
     private Config mConfig;
-    private boolean mMutable, mRecycled, mHasAlpha = true, mPremultiplied = true;
+    private boolean mMutable, mRecycled, mHasAlpha = true, mPremultiplied = true, mSceneOnly;
     private int mDensity = android.util.DisplayMetrics.DENSITY_DEVICE_STABLE;
     private int mGeneration;
     /* The bytes the bitmap was made with, in its config's form: what reconfigure and a decode into it (inBitmap) may use. */
     private long mAllocation;
 
     Bitmap(long nat, int w, int h, Config c, boolean mutable) {
+        this(nat, w, h, c, mutable, false);
+    }
+    private Bitmap(long nat, int w, int h, Config c, boolean mutable, boolean sceneOnly) {
         mNative = nat; mWidth = w; mHeight = h; mConfig = c == null ? Config.ARGB_8888 : c; mMutable = mutable;
-        mAllocation = (long) w * h * pixelBytes(mConfig);
+        mSceneOnly = sceneOnly;
+        mAllocation = sceneOnly ? 0 : (long) w * h * pixelBytes(mConfig);
     }
     /** The native bitmap. */
     public long meglerNative() { return mNative; }
@@ -50,6 +54,14 @@ public final class Bitmap implements android.os.Parcelable {
         if (n == 0) throw new OutOfMemoryError("Bitmap " + w + "x" + h);
         return new Bitmap(n, w, h, c, true);
     }
+    /** The ViewRoot screen target: uses a scene-only host canvas when available. */
+    public static Bitmap meglerCreateScreenBacking(int w, int h) {
+        if (w <= 0 || h <= 0) throw new IllegalArgumentException("width and height must be > 0");
+        long n = megler.Gfx.bmNewScene(w, h);
+        return n != 0 ? new Bitmap(n, w, h, Config.ARGB_8888, false, true)
+                      : createBitmap(w, h, Config.ARGB_8888);
+    }
+    public boolean meglerIsSceneOnly() { return mSceneOnly; }
     public static Bitmap createBitmap(int w, int h, Config c, boolean hasAlpha) { Bitmap b = createBitmap(w, h, c); b.mHasAlpha = hasAlpha; return b; }
     public static Bitmap createBitmap(android.util.DisplayMetrics d, int w, int h, Config c) { return createBitmap(w, h, c); }
     public static Bitmap createBitmap(int w, int h, Config c, boolean hasAlpha, ColorSpace cs) { return createBitmap(w, h, c, hasAlpha); }
@@ -125,7 +137,7 @@ public final class Bitmap implements android.os.Parcelable {
     public final int getByteCount() { return mWidth * mHeight * meglerPixelBytes(); }
     /* What the bitmap was made with, which stays as it is reconfigured smaller or decoded into, as on Android. (A copy whose
        config was set after it was made counts at least its own bytes.) */
-    public final int getAllocationByteCount() { return (int) Math.min(Integer.MAX_VALUE, Math.max(mAllocation, (long) getByteCount())); }
+    public final int getAllocationByteCount() { return mSceneOnly ? 0 : (int) Math.min(Integer.MAX_VALUE, Math.max(mAllocation, (long) getByteCount())); }
     public ColorSpace getColorSpace() { return ColorSpace.get(ColorSpace.Named.SRGB); }
     /*
      * reconfigure, as Android's: the bitmap takes another size and config within what it was made with, for its pixels to be

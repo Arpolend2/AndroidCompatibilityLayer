@@ -390,16 +390,16 @@ static void test_dispatch(void)
 
     /* interface: on three unrelated classes from one call site, twice over (the second time from what the first remembered) */
     all = mg_dvm_new_array("[Lt/HasArea;", 4);
-    all->u.oarr.v[0] = rect;
-    all->u.oarr.v[1] = square;
-    all->u.oarr.v[2] = blob;
-    all->u.oarr.v[3] = rect;
+    mg_dvm_ref_store(&all->u.oarr.v[0], rect);
+    mg_dvm_ref_store(&all->u.oarr.v[1], square);
+    mg_dvm_ref_store(&all->u.oarr.v[2], blob);
+    mg_dvm_ref_store(&all->u.oarr.v[3], rect);
     A[0].l = all;
     CHECK_INT(call("t/Shapes", "total", "([Lt/HasArea;)I").i, 12 + 1016 + 5 + 12);
     A[0].l = all;
     CHECK_INT(call("t/Shapes", "total", "([Lt/HasArea;)I").i, 12 + 1016 + 5 + 12);
     CHECK_STR(thrown(), "");
-    all->u.oarr.v[1] = hollow;
+    mg_dvm_ref_store(&all->u.oarr.v[1], hollow);
     A[0].l = all;
     call("t/Shapes", "total", "([Lt/HasArea;)I");
     CHECK_STR(thrown(), "java.lang.AbstractMethodError: t/HasArea.area()I");

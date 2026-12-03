@@ -9,6 +9,7 @@
 #include "../../include/megler.h"
 #include "../mg_base.h"
 #include "../jni/mg_jni.h"
+#include "mg_gfx_frame_probe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,11 +36,22 @@ void mg_java_gfx_set_present_probe(bool (*due)(void), void (*probe)(const void *
  * How the part of the screen a frame changes (left, top, right, bottom; right 0: all of it) is said to the present above, on
  * the thread that is about to present it: the render thread's frames (Gfx.frame) say it so.
  */
+/* A null part ends direct scene presentation without a bitmap present callback. */
 void mg_java_gfx_set_present_part(void (*fn)(const i32 part[4]));
+void mg_java_gfx_take_scene_record_timing(u64 *nanos, u64 *count);
+/* Raw, bounded slow-frame samples; normally drained by RenderThread. No formatting or allocation.
+   A background host consumer can also drain these when frames run synchronously. dropped is cumulative. */
+bool mg_java_gfx_take_frame_probe(mg_gfx_frame_sample *sample, u64 *dropped);
+/* Format a drained sample through the normal log, on a background consumer only. */
+void mg_java_gfx_log_frame_probe(const mg_gfx_frame_sample *sample, u64 dropped);
 /* Until the frame last handed to the render thread has been shown (Gfx.frameWait): before the app's end. */
 void mg_java_gfx_frames_finish(void);
 /* Main and render threads release their graphics contexts explicitly at app exit. */
 bool mg_java_gfx_retains_thread_context(void);
+/* Frame-scoped host cleanup, using the host's normal shutdown barrier. */
+void mg_java_gfx_begin_frame(void);
+void mg_java_gfx_end_frame(void);
+bool mg_java_gfx_defer_frame_end(void (MEGLER_CB *callback)(void *), void *user);
 /* Bytes of bitmap memory now allocated and bitmaps alive, for the memory report. */
 void mg_java_gfx_stats(uint64_t *bitmap_bytes, uint32_t *bitmaps);
 /* Whether the shell keeps pictures on the graphics processor for views to draw (megler_gfx_host.texture_frame, draw_texture). */
@@ -48,6 +60,8 @@ bool mg_java_gfx_textures(void);
 void mg_java_gfx_list_stats(uint64_t *bytes, uint32_t *lists, uint32_t *nodes);
 /* Nanoseconds the calling thread has spent in the shell's drawing (the megler_gfx_host's calls), summed: the frame meter's. */
 u64 mg_java_gfx_host_ns(void);
+/* Text-measurement bridge calls made by the calling thread. */
+u64 mg_java_gfx_text_calls(void);
 
 /*
  * A bitmap by its handle, which is what android.graphics.Bitmap keeps in its

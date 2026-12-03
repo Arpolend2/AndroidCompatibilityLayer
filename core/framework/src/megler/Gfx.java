@@ -3,7 +3,21 @@ package megler;
 /** android.graphics' natives (core/src/drivers/mg_java_gfx.c). Handles are native pointers. */
 public final class Gfx {
     private Gfx() {}
+    public static final int CONTROL_BUTTON = 1, CONTROL_SWITCH = 2, CONTROL_RADIO = 3, CONTROL_CHECKBOX = 4,
+        CONTROL_PROGRESS = 5, CONTROL_SLIDER = 6, CONTROL_TEXT_FIELD = 7, CONTROL_COMBOBOX = 8, CONTROL_BACKGROUND = 9,
+        CONTROL_BUSY = 10, SEMANTIC_BEGIN = 11, SEMANTIC_END = 12,
+        CONTROL_REFRESH_TARGET = 13, CONTROL_REFRESH_TARGET_END = 14, CONTROL_PANEL = 16,
+        CONTROL_PANEL_HIGHLIGHT = 17, CONTROL_WIDGET_BUSY = 18, CONTROL_WIDGET_PROGRESS = 19,
+        CONTROL_WIDGET_PROGRESS_CIRCLE = 20, CONTROL_WEBVIEW = 21;
+    public static final int SEMANTIC_PAGE_TITLE = 1, SEMANTIC_SECTION_TITLE = 2,
+        SEMANTIC_BUTTON_TEXT = 3, SEMANTIC_EDIT_TEXT = 4, SEMANTIC_TOP_PANEL = 5,
+        SEMANTIC_BOTTOM_PANEL = 6, SEMANTIC_PANEL_ICON = 7, SEMANTIC_PANEL_ICON_ACTIVE = 8,
+        SEMANTIC_PANEL_TEXT = 9, SEMANTIC_PANEL_RIPPLE = 10, SEMANTIC_PANEL_PAGE_TITLE = 11;
+    public static final int CONTROL_ENABLED = 1, CONTROL_ACTIVE = 2, CONTROL_CHECKED = 4, CONTROL_RTL = 8,
+        CONTROL_FALLBACK_COLOR = 16, CONTROL_FALLBACK_SHAPE = 32, CONTROL_FALLBACK_UNDERLINE = 64;
     public static native long bmNew(int w, int h);
+    /** A screen-only bitmap handle backed by the native scene, or 0 when unavailable. */
+    public static native long bmNewScene(int w, int h);
     public static native void bmFree(long bm);
     public static native void bmErase(long bm, int argb);
     /** The memory itself, never through a canvas of it (the WebView's bitmap, which Chromium draws into directly). */
@@ -33,6 +47,11 @@ public final class Gfx {
     public static native boolean cvClipPath(long cv, float[] path, int n, int fill, int op);
     public static native boolean cvClipBounds(long cv, int[] out);
     public static native void cvDrawColor(long cv, int color, int mode);
+    public static native boolean cvNativeControl(long cv, int kind, float left, float top, float width, float height,
+                                                  float value, float secondary, int flags, int color);
+    public static native boolean cvBeginNativeFallback(long cv, int kind, float left, float top, float width, float height,
+                                                        float value, float secondary, int flags, int color);
+    public static native void cvEndNativeFallback(long cv);
     public static native void cvDrawRect(long cv, float l, float t, float r, float b, int[] paint, long shader);
     public static native void cvDrawRRect(long cv, float l, float t, float r, float b, float rx, float ry, int[] paint, long shader);
     public static native void cvDrawOval(long cv, float l, float t, float r, float b, int[] paint, long shader);

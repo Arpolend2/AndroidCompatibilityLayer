@@ -2,6 +2,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationChannelGroup;
 import android.app.NotificationManager;
+import android.app.RemoteInput;
 import android.content.ContextWrapper;
 import megler.Manifest;
 import megler.Native;
@@ -22,7 +23,8 @@ public final class NotificationBridgeTest {
     public static void main(String[] args) {
         Manager manager = new Manager();
         Notification n = new Notification.Builder(null, "messages")
-                .setContentTitle("Title").setContentText("Body").build();
+                .setContentTitle("Title").setContentText("Body")
+                .setVisibility(Notification.VISIBILITY_PUBLIC).build();
         manager.channel = new NotificationChannel("messages", "Messages", NotificationManager.IMPORTANCE_DEFAULT);
         Permissions.permission = -1;
         manager.notify("tag", 7, n);
@@ -39,11 +41,41 @@ public final class NotificationBridgeTest {
         manager.group.setBlocked(true);
         manager.notify("tag", 7, n);
         check(Native.calls == 0, "blocked group");
+        check(Native.coverInvalidations == 4 && Native.active.isEmpty(),
+              "blocked updates invalidate even without an in-process posted record");
+        Native.coverInvalidations = 0;
         manager.group = null;
         manager.notify("tag", 7, n);
         check(Native.calls == 1 && Native.operation == 1 && Native.id == 7 &&
-              "tag".equals(Native.tag) && "Title".equals(Native.title) && "Body".equals(Native.body),
+              "tag".equals(Native.tag) && "Title".equals(Native.title) && "Body".equals(Native.body) &&
+              Native.visibility == Notification.VISIBILITY_PUBLIC,
               "notification delivered");
+        Notification restricted = new Notification.Builder(null, "messages")
+                .setVisibility(Notification.VISIBILITY_PRIVATE).build();
+        Permissions.permission = -1;
+        manager.notify("tag", 7, restricted);
+        Permissions.permission = 0;
+        manager.channel = null;
+        manager.notify("tag", 7, restricted);
+        manager.channel = new NotificationChannel("messages", "Messages", NotificationManager.IMPORTANCE_NONE);
+        manager.notify("tag", 7, restricted);
+        manager.channel = new NotificationChannel("messages", "Messages", NotificationManager.IMPORTANCE_DEFAULT);
+        manager.group = new NotificationChannelGroup("group", "Group");
+        manager.group.setBlocked(true);
+        manager.notify("tag", 7, restricted);
+        manager.group = null;
+        check(Native.coverInvalidations == 4 && Native.invalidatedId == 7 &&
+              "tag".equals(Native.invalidatedTag) && Native.calls == 1 &&
+              Native.active.contains("tag:tag:7"), "blocked updates invalidate only cover data");
+        Native.invalidateUnavailable = true;
+        Permissions.permission = -1;
+        int beforeWarnings = Native.warnings;
+        manager.notify("tag", 7, restricted);
+        Permissions.permission = 0;
+        Native.invalidateUnavailable = false;
+        check(Native.coverInvalidations == 5 && Native.warnings == beforeWarnings + 1 &&
+              Native.calls == 1 && Native.active.contains("tag:tag:7"),
+              "older host rejecting invalidation keeps notification and reports the failure");
         manager.cancel("tag", 7);
         check(Native.calls == 2 && Native.operation == 2, "cancel");
         manager.cancelAll();
@@ -53,7 +85,8 @@ public final class NotificationBridgeTest {
         });
         foreign.notify(7, n);
         foreign.cancelAll();
-        check(Native.calls == 3 && !foreign.areNotificationsEnabled(), "foreign package isolated");
+        check(Native.calls == 3 && Native.coverInvalidations == 5 && !foreign.areNotificationsEnabled(),
+              "foreign package isolated");
         Manifest.targetSdk = 25;
         Permissions.state = 3;
         check(!manager.areNotificationsEnabled(), "legacy app denied");
@@ -85,9 +118,11 @@ public final class NotificationBridgeTest {
               Native.silent && (Native.flags & Notification.FLAG_ONGOING_EVENT) != 0,
               "quiet ongoing channel without progress");
         manager.channel = new NotificationChannel("alerts", "Alerts", NotificationManager.IMPORTANCE_HIGH);
+        manager.channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
         manager.notify(10, download.setOngoing(false).build());
         check(Native.calls == 9 && Native.importance == NotificationManager.IMPORTANCE_HIGH &&
-              !Native.silent && (Native.flags & Notification.FLAG_ONGOING_EVENT) == 0,
+              !Native.silent && (Native.flags & Notification.FLAG_ONGOING_EVENT) == 0 &&
+              Native.visibility == Notification.VISIBILITY_SECRET,
               "channel importance and sound override");
         manager.channel = null;
         Manifest.targetSdk = 25;
@@ -100,10 +135,37 @@ public final class NotificationBridgeTest {
         manager.notify(11, legacy);
         check(Native.calls == 11 && Native.importance == NotificationManager.IMPORTANCE_MIN &&
               Native.silent, "legacy silent minimum priority");
+        Notification.Action action = new Notification.Action.Builder(1, "Reply", null)
+                .addRemoteInput(new RemoteInput.Builder("reply").build())
+                .setAuthenticationRequired(true).setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
+                .setContextual(true).setAllowGeneratedReplies(false).build();
+        Notification.Action copy = new Notification.Action.Builder(action).build();
+        Notification.Builder actions = new Notification.Builder(null).addAction(2, "Archive", null).addAction(copy);
+        Notification built = actions.setVisibility(Notification.VISIBILITY_SECRET).build();
+        check(built.visibility == Notification.VISIBILITY_SECRET && built.actions.length == 2 &&
+              "Archive".contentEquals(built.actions[0].title) && built.actions[1] == copy &&
+              copy.isAuthenticationRequired() && copy.isContextual() && !copy.getAllowGeneratedReplies() &&
+              copy.getSemanticAction() == Notification.Action.SEMANTIC_ACTION_REPLY &&
+              copy.getRemoteInputs() != null && copy.getRemoteInputs().length == 1,
+              "notification actions retain security and input metadata");
+        Notification.Action[] replacement = { action };
+        actions.setActions(replacement);
+        replacement[0] = null;
+        check(built.actions.length == 1 && built.actions[0] == action, "action replacement copies array");
+        actions.setActions((Notification.Action[]) null);
+        check(built.actions == null, "actions cleared");
+
+        int warningsBeforeFallback = Native.warnings;
+        Native.visibleUnavailable = true;
         Native.classifiedUnavailable = true;
         manager.notify(12, legacy);
         manager.notify(12, legacy);
-        check(Native.calls == 13 && Native.legacyCalls == 2 && Native.warnings == 1,
+        check(Native.calls == 13 && Native.legacyCalls == 2 && Native.warnings == warningsBeforeFallback + 2,
               "older runtime falls back with one warning");
+        int invalidationsBeforeFallback = Native.coverInvalidations;
+        Permissions.state = 3;
+        manager.notify(12, legacy);
+        check(Native.coverInvalidations == invalidationsBeforeFallback,
+              "older runtime without cover metadata does not receive unknown operation");
     }
 }

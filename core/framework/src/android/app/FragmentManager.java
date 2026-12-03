@@ -198,6 +198,7 @@ public class FragmentManager {
     final class Tx extends FragmentTransaction implements BackStackEntry {
         final ArrayList<Object[]> ops = new ArrayList<>();   /* {op, fragment, container, tag, removed fragments} */
         boolean mAddToBackStack; String mName; boolean mCommitted;
+        long mBackPreviewToken;
         private Tx op(int op, Fragment f, int container, String tag) { ops.add(new Object[] { op, f, container, tag, null }); return this; }
         public FragmentTransaction add(Fragment f, String tag) { return op(0, f, 0, tag); }
         public FragmentTransaction add(int c, Fragment f) { return op(0, f, c, null); }
@@ -232,41 +233,79 @@ public class FragmentManager {
         public int commitAllowingStateLoss() { return commit(); }
         public void commitNow() { apply(); }
         public void commitNowAllowingStateLoss() { apply(); }
+        private boolean changesViews() {
+            for (Object[] o : ops) if ((Integer) o[0] <= 4) return true;
+            return false;
+        }
+        private Fragment backPreviewDestination() {
+            if (!mAddToBackStack || ops.size() != 1) return null;
+            Object[] o = ops.get(0);
+            if ((Integer) o[0] != 1 || (Integer) o[2] == 0) return null;
+            Fragment next = (Fragment) o[1];
+            if (next == null || next.mAdded) return null;
+            Fragment previous = null;
+            for (Fragment old : mAdded) if (old.mContainerId == (Integer) o[2]) {
+                if (previous != null || !old.isVisible() || !old.mView.isShown() ||
+                    old.mContainer == null || old.mView.getParent() != old.mContainer) return null;
+                previous = old;
+            }
+            return previous != null ? next : null;
+        }
         @SuppressWarnings("unchecked")
         void apply() {
             if (mCommitted) return;
             mCommitted = true;
-            for (Object[] o : ops) {
-                int op = (Integer) o[0]; Fragment f = (Fragment) o[1]; int c = (Integer) o[2]; String tag = (String) o[3];
-                switch (op) {
-                case 0: addFragment(f, c, tag); break;
-                case 1: {
-                    ArrayList<Fragment> gone = new ArrayList<>();
-                    for (Fragment old : new ArrayList<>(mAdded)) if (old.mContainerId == c && old != f) { gone.add(old); removeFragment(old); }
-                    o[4] = gone;
-                    addFragment(f, c, tag);
-                    break;
+            Fragment candidate = backPreviewDestination();
+            int stackSize = mBackStack.size();
+            megler.ViewRoot.FragmentFrame before = candidate != null ?
+                megler.ViewRoot.beforeFragmentNavigation(mActivity) : null;
+            boolean applied = false;
+            try {
+                for (Object[] o : ops) {
+                    int op = (Integer) o[0]; Fragment f = (Fragment) o[1]; int c = (Integer) o[2]; String tag = (String) o[3];
+                    switch (op) {
+                    case 0: addFragment(f, c, tag); break;
+                    case 1: {
+                        ArrayList<Fragment> gone = new ArrayList<>();
+                        for (Fragment old : new ArrayList<>(mAdded)) if (old.mContainerId == c && old != f) { gone.add(old); removeFragment(old); }
+                        o[4] = gone;
+                        addFragment(f, c, tag);
+                        break;
+                    }
+                    case 2: removeFragment(f); break;
+                    case 3: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); f.onHiddenChanged(true); break;
+                    case 4: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); f.onHiddenChanged(false); break;
+                    case 9: ((Runnable) o[4]).run(); break;
+                    }
                 }
-                case 2: removeFragment(f); break;
-                case 3: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); f.onHiddenChanged(true); break;
-                case 4: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); f.onHiddenChanged(false); break;
-                case 9: ((Runnable) o[4]).run(); break;
-                }
+                if (mAddToBackStack) mBackStack.add(this);
+                applied = true;
+            } finally {
+                if (changesViews()) mBackPreviewToken = megler.ViewRoot.afterFragmentNavigation(mActivity, before,
+                    applied && candidate != null && candidate.isVisible() && candidate.mView.isShown() &&
+                    candidate.mContainer != null && candidate.mView.getParent() == candidate.mContainer &&
+                    mBackStack.size() == stackSize + 1 && mBackStack.get(stackSize) == this);
             }
-            if (mAddToBackStack) { mBackStack.add(this); for (OnBackStackChangedListener l : new ArrayList<>(mListeners)) l.onBackStackChanged(); }
+            if (mAddToBackStack) for (OnBackStackChangedListener l : new ArrayList<>(mListeners)) l.onBackStackChanged();
         }
         @SuppressWarnings("unchecked")
         void reverse() {
-            for (int i = ops.size() - 1; i >= 0; i--) {
-                Object[] o = ops.get(i);
-                int op = (Integer) o[0]; Fragment f = (Fragment) o[1];
-                switch (op) {
-                case 0: removeFragment(f); break;
-                case 1: removeFragment(f); if (o[4] != null) for (Fragment old : (ArrayList<Fragment>) o[4]) { old.mView = null; addFragment(old, old.mContainerId, old.mTag); } break;
-                case 2: addFragment(f, f.mContainerId, f.mTag); break;
-                case 3: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); break;
-                case 4: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); break;
+            boolean reversed = false;
+            try {
+                for (int i = ops.size() - 1; i >= 0; i--) {
+                    Object[] o = ops.get(i);
+                    int op = (Integer) o[0]; Fragment f = (Fragment) o[1];
+                    switch (op) {
+                    case 0: removeFragment(f); break;
+                    case 1: removeFragment(f); if (o[4] != null) for (Fragment old : (ArrayList<Fragment>) o[4]) { old.mView = null; addFragment(old, old.mContainerId, old.mTag); } break;
+                    case 2: addFragment(f, f.mContainerId, f.mTag); break;
+                    case 3: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); break;
+                    case 4: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); break;
+                    }
                 }
+                reversed = true;
+            } finally {
+                if (changesViews()) megler.ViewRoot.afterFragmentPop(mActivity, reversed ? mBackPreviewToken : 0);
             }
         }
         public int getId() { return mBackStack.indexOf(this); }

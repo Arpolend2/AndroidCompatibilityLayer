@@ -10,6 +10,9 @@
 #include <QImage>
 #include <QOffscreenSurface>
 #include <QOpenGLFunctions>
+#include <QPainter>
+#include <QQuickItemGrabResult>
+#include <QQuickPaintedItem>
 #include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QThread>
@@ -35,6 +38,13 @@ public slots:
     }
 };
 
+class BlackFrame : public QQuickPaintedItem
+{
+public:
+    using QQuickPaintedItem::QQuickPaintedItem;
+    void paint(QPainter *painter) override { painter->fillRect(boundingRect(), Qt::black); }
+};
+
 static bool waitUntil(const std::atomic<bool> &done, int timeout)
 {
     QElapsedTimer timer;
@@ -49,6 +59,7 @@ static bool waitUntil(const std::atomic<bool> &done, int timeout)
 static bool checkDmaBufOwnership()
 {
     PreviewGpuState state;
+    if (state.canCaptureRemoteCanvas()) return false;
     FrameNotifier notifier;
     bool canceled = false;
     auto completion = [&](quint64 id, bool accepted) { canceled = id == 1 && !accepted; };
@@ -58,6 +69,7 @@ static bool checkDmaBufOwnership()
     first.channel = 11;
     first.generation = 1;
     if (!state.submitDmaBuf(std::move(first), &notifier, completion)) return false;
+    if (state.canCaptureRemoteCanvas()) return false;
     state.setDmaBufOwner(0, 0);
     if (!canceled) return false;
     AuroraDmaBufFrame closed;
@@ -78,6 +90,32 @@ static bool checkDmaBufOwnership()
     if (!state.submitDmaBuf(std::move(current), &notifier, completion)) return false;
     state.setDmaBufOwner(0, 0);
     return true;
+}
+
+static bool checkNativeSceneContext()
+{
+    QQuickWindow window;
+    window.setGeometry(0, 0, 64, 64);
+    window.setColor(Qt::red);
+    std::shared_ptr<PreviewGpuState> state = std::make_shared<PreviewGpuState>();
+    PreviewGpuItem *item = new PreviewGpuItem(state, window.contentItem(), true);
+    item->setSize(QSizeF(64, 64));
+    window.show();
+    item->update();
+    QElapsedTimer timer;
+    timer.start();
+    while (!state->qtContext() && timer.elapsed() < 3000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    if (!state->qtContext() || !state->qtContext()->isOpenGLES() ||
+        state->qtDisplay() == EGL_NO_DISPLAY)
+        return false;
+    const QImage frame = window.grabWindow();
+    if (frame.isNull() || frame.pixelColor(frame.width() / 2, frame.height() / 2) != QColor(Qt::red))
+        return false;
+    delete item;
+    return !state->qtContext() && state->qtDisplay() == EGL_NO_DISPLAY;
 }
 
 static bool checkLayerComposition()
@@ -152,7 +190,9 @@ static bool checkLayerComposition()
         const bool canvasReady = available && canvas && gl->glGetError() == GL_NO_ERROR &&
             pixel[0] >= 240 && pixel[1] <= 15 && pixel[2] <= 15 &&
             state.presentCanvas(canvas, 64, 64, &notifier);
+        const bool singleCanvasCapture = state.canCaptureSingleCanvas();
         state.place(0, 0, 0, 64, 64, 0, &notifier);
+        const bool layeredCaptureRejected = !state.canCaptureSingleCanvas();
         const bool captureArmed = state.requestFramePairCapture(73);
         const int submitted = state.submit(display, eglSurface, 8, 8, &notifier, 0);
         frameCaptureValid = state.takeFramePairCapture(&frameCapture) &&
@@ -163,7 +203,20 @@ static bool checkLayerComposition()
             frameCapture.beforeTransfer.pixelColor(4, 4).green() <= 15 &&
             frameCapture.composedAfter.pixelColor(16, 32).red() >= 240 &&
             frameCapture.composedAfter.pixelColor(48, 32).green() >= 240;
-        ok.store(canvasReady && captureArmed && submitted == 1 && frameCaptureValid);
+        ok.store(canvasReady && singleCanvasCapture && layeredCaptureRejected &&
+                 captureArmed && submitted == 1 && frameCaptureValid);
+        if (!ok.load())
+            std::fprintf(stderr, "FAIL: EGL composition available=%d canvas=%d single=%d layeredRejected=%d "
+                         "armed=%d submitted=%d capture=%d (%s)\n",
+                         available, canvasReady, singleCanvasCapture, layeredCaptureRejected,
+                         captureArmed, submitted, frameCaptureValid, qPrintable(frameCapture.failure));
+        if (!frameCaptureValid)
+            std::fprintf(stderr, "FAIL: capture dimensions before=%dx%d after=%dx%d colors=%s/%s/%s\n",
+                         frameCapture.beforeTransfer.width(), frameCapture.beforeTransfer.height(),
+                         frameCapture.composedAfter.width(), frameCapture.composedAfter.height(),
+                         qPrintable(frameCapture.beforeTransfer.isNull() ? QString() : frameCapture.beforeTransfer.pixelColor(4, 4).name()),
+                         qPrintable(frameCapture.composedAfter.isNull() ? QString() : frameCapture.composedAfter.pixelColor(16, 32).name()),
+                         qPrintable(frameCapture.composedAfter.isNull() ? QString() : frameCapture.composedAfter.pixelColor(48, 32).name()));
         if (!context.makeCurrent(&surface)) ok.store(false);
         if (guest != EGL_NO_CONTEXT) eglDestroyContext(display, guest);
         if (eglSurface != EGL_NO_SURFACE) eglDestroySurface(display, eglSurface);
@@ -255,15 +308,23 @@ int main(int argc, char **argv)
         return 1;
     }
     if (app.arguments().contains(QStringLiteral("--ownership-only"))) return 0;
+    if (!checkNativeSceneContext()) {
+        std::fprintf(stderr, "FAIL: native scene context initialization or transparent presentation\n");
+        return 1;
+    }
+    if (app.arguments().contains(QStringLiteral("--native-scene-context"))) return 0;
     QQuickWindow window;
     window.setGeometry(0, 0, 64, 64);
     std::shared_ptr<PreviewGpuState> state = std::make_shared<PreviewGpuState>();
-    PreviewGpuItem *item = new PreviewGpuItem(state, window.contentItem());
+    BlackFrame *parent = new BlackFrame(window.contentItem());
+    parent->setSize(QSizeF(64, 64));
+    PreviewGpuItem *item = new PreviewGpuItem(state, parent);
     item->setSize(QSizeF(64, 64));
     FrameNotifier notifier;
     notifier.item = item;
     std::atomic<bool> producerDone{false}, produced{false}, observed{false}, early{false};
     std::atomic<bool> releaseRequested{false}, releaseDone{false}, released{false};
+    std::atomic<bool> releaseAffectedPresentation{false};
     std::atomic<bool> nextRequested{false}, nextDone{false}, nextOk{false};
     std::atomic<bool> resizeRequested{false}, resizeDone{false}, resizeOk{false};
     std::atomic<qint64> renderWaitMs{-1};
@@ -351,7 +412,9 @@ int main(int argc, char **argv)
         resizeDone.store(true);
         while (!releaseRequested.load())
             QThread::msleep(1);
-        const bool safeToDelete = !ok || state->releaseCanvasTexture(texture, &notifier);
+        const bool safeToDelete = !ok || state->releaseCanvasTexture(texture, &notifier, [&]() {
+            releaseAffectedPresentation.store(true);
+        });
         released.store(safeToDelete);
         if (safeToDelete)
             gl->glDeleteTextures(1, &texture);
@@ -363,6 +426,13 @@ int main(int argc, char **argv)
     const bool producerFinished = waitUntil(producerDone, 2000);
     const QImage image = window.grabWindow();
     const QColor center = image.isNull() ? QColor() : image.pixelColor(image.width() / 2, image.height() / 2);
+    const QSharedPointer<QQuickItemGrabResult> grab = parent->grabToImage(QSize(64, 64));
+    std::atomic<bool> grabDone{false};
+    if (grab)
+        QObject::connect(grab.data(), &QQuickItemGrabResult::ready, &window, [&]() { grabDone.store(true); });
+    const bool grabbed = grab && waitUntil(grabDone, 3000);
+    const QImage captured = grabbed ? grab->image() : QImage();
+    const QColor capturedCenter = captured.isNull() ? QColor() : captured.pixelColor(32, 32);
     nextRequested.store(true);
     const bool nextFinished = waitUntil(nextDone, 2000);
     const QImage nextImage = window.grabWindow();
@@ -376,14 +446,16 @@ int main(int argc, char **argv)
     producer.join();
     if (!frameObserved || !producerFinished || !early.load() || !produced.load() ||
         !nextFinished || !nextOk.load() || !resizeFinished || !resizeOk.load() || !releaseFinished || !released.load() ||
+        !releaseAffectedPresentation.load() ||
         !center.isValid() || center.red() < 240 || center.green() > 15 || center.blue() > 15 ||
+        !capturedCenter.isValid() || capturedCenter.red() < 240 || capturedCenter.green() > 15 || capturedCenter.blue() > 15 ||
         !nextCenter.isValid() || nextCenter.red() > 15 || nextCenter.green() < 240 || nextCenter.blue() > 15 ||
         !resizedCenter.isValid() || resizedCenter.red() > 15 || resizedCenter.green() > 15 || resizedCenter.blue() < 240) {
         std::fprintf(stderr, "FAIL: frame must be independent and acknowledged before Qt renders it (wait %lld ms)\n",
                      static_cast<long long>(renderWaitMs.load()));
         return 1;
     }
-    if (!checkLayerComposition()) {
+    if (!app.arguments().contains(QStringLiteral("--canvas-only")) && !checkLayerComposition()) {
         std::fprintf(stderr, "FAIL: SurfaceView must be below Canvas/views, except when placed above\n");
         return 1;
     }

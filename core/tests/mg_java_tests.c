@@ -1478,6 +1478,7 @@ static MEGLER_CB int system_permission(void *user, const char *group, bool ask)
         }
         return MEGLER_PERMISSION_GRANTED;
     }
+    if (!strcmp(group, "microphone")) return MEGLER_PERMISSION_GRANTED;
     if (!strcmp(group, "contacts")) {
         if (ask) {
             size_t n = strlen(g_permissions_asked);

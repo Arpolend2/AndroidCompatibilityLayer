@@ -141,6 +141,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         decor.setVisibility(View.VISIBLE);
     }
     private void onBackPressedMegler() {
+        View decor = getWindow().peekDecorView();
+        if (decor instanceof megler.DecorView && ((megler.DecorView) decor).meglerClosePulleyMenu()) return;
         if (getWindow().meglerDispatchBack()) return;
         KeyEvent down = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK), up = new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK);
         if (!megler.ViewRoot.dispatchKey(down)) onKeyDown(KeyEvent.KEYCODE_BACK, down);
@@ -246,6 +248,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     public void addContentView(View v, ViewGroup.LayoutParams p) { getWindow().addContentView(v, p); initWindowDecorActionBar(); }
     private void initWindowDecorActionBar() {
         if (mActionBar == null && getWindow().hasFeature(Window.FEATURE_ACTION_BAR) && !getWindow().isFloating()) mActionBar = new megler.SimpleActionBar(this, (megler.DecorView) getWindow().getDecorView());
+        if (mActionBar == null) ((megler.DecorView) getWindow().getDecorView()).meglerInitPulley();
     }
     public <T extends View> T findViewById(int id) { return getWindow().findViewById(id); }
     public final <T extends View> T requireViewById(int id) { T v = findViewById(id); if (v == null) throw new IllegalArgumentException("ID does not reference a View inside this Activity"); return v; }
@@ -253,7 +256,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     public LayoutInflater getLayoutInflater() { return getWindow().getLayoutInflater(); }
     public MenuInflater getMenuInflater() { return new MenuInflater(this); }
     public ActionBar getActionBar() { initWindowDecorActionBar(); return mActionBar; }
-    public void setActionBar(android.widget.Toolbar t) { if (t != null) t.setTitle(getTitle()); }
+    public void setActionBar(android.widget.Toolbar t) {
+        if (mActionBar != null && getWindow().hasFeature(Window.FEATURE_ACTION_BAR))
+            throw new IllegalStateException("Window already has an action bar");
+        ((megler.DecorView) getWindow().getDecorView()).meglerSetRegisteredActionBar(t != null);
+        mActionBar = t != null ? new megler.SimpleActionBar(this, (megler.DecorView) getWindow().getDecorView(), t) : null;
+        if (t != null) t.setTitle(getTitle());
+        else ((megler.DecorView) getWindow().getDecorView()).meglerInitPulley();
+    }
     public void setTitle(CharSequence t) { mTitle = t; onTitleChanged(t, mTitleColor); }
     public void setTitle(int id) { setTitle(getText(id)); }
     public void setTitleColor(int c) { mTitleColor = c; }
@@ -426,14 +436,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     public boolean onPreparePanel(int f, View v, Menu m) { return f != Window.FEATURE_OPTIONS_PANEL || onPrepareOptionsMenu(m); }
     public boolean onMenuOpened(int f, Menu m) { return true; }
     public boolean onMenuItemSelected(int f, MenuItem item) { return f == Window.FEATURE_OPTIONS_PANEL ? onOptionsItemSelected(item) : onContextItemSelected(item); }
-    public void onPanelClosed(int f, Menu m) {}
+    public void onPanelClosed(int f, Menu m) { if (f == Window.FEATURE_OPTIONS_PANEL) onOptionsMenuClosed(m); }
     public boolean onCreateOptionsMenu(Menu m) { return true; }
     public boolean onPrepareOptionsMenu(Menu m) { return true; }
     public boolean onOptionsItemSelected(MenuItem item) { if (item.getItemId() == android.R.id.home && mInfo != null && mInfo.parentActivity != null) return onNavigateUp(); return false; }
     public void onOptionsMenuClosed(Menu m) {}
-    public void openOptionsMenu() {}
-    public void closeOptionsMenu() {}
-    public void invalidateOptionsMenu() { if (mActionBar != null) mActionBar.invalidateOptionsMenu(); }
+    public void openOptionsMenu() { if (mActionBar != null) mActionBar.openOptionsMenu(); else ((megler.DecorView) getWindow().getDecorView()).meglerOpenPulleyMenu(); }
+    public void closeOptionsMenu() { if (mActionBar != null) mActionBar.closeOptionsMenu(); else ((megler.DecorView) getWindow().getDecorView()).meglerClosePulleyMenu(); }
+    public void invalidateOptionsMenu() { if (mActionBar != null) mActionBar.invalidateOptionsMenu(); else ((megler.DecorView) getWindow().getDecorView()).meglerInvalidatePulleyMenu(); }
     public void onCreateContextMenu(ContextMenu m, View v, ContextMenu.ContextMenuInfo i) {}
     public void registerForContextMenu(View v) { v.setOnCreateContextMenuListener(this); }
     public void unregisterForContextMenu(View v) { v.setOnCreateContextMenuListener(null); }

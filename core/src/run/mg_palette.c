@@ -1,7 +1,6 @@
 /*
- * Material You's tonal palettes made from a seed colour (megler.h, megler_palette_tone): what Android 12 makes of a
- * wallpaper's colour for its system colours, which a Java app's framework gives for android.R.color.system_*
- * (megler.SystemColors), and of which the shell makes its own Material look. Here the seed is the phone's accent colour.
+ * Material You's tonal palettes made from a seed colour (megler.h, megler_palette_tone), used by the shell for its own
+ * Material look. This does not supply or override Android resource colours.
  *
  * Material's colour space, HCT: the hue and chroma of CAM16 (CIE's colour appearance model of 2016, in Material's default
  * viewing conditions) and the tone of CIE L*. A palette is a hue and a chroma; its colour at a tone is the colour of that

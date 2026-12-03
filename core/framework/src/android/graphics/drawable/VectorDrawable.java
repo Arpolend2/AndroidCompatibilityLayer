@@ -30,6 +30,9 @@ public class VectorDrawable extends Drawable {
     private PorterDuff.Mode mTintMode = PorterDuff.Mode.SRC_IN;
     private ColorFilter mFilter;
     private boolean mMirror;
+    private String mIconPathData;
+    private boolean mIconWhiteFill;
+    private static boolean sMirrorLogged;
     private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     public VectorDrawable() {}
@@ -38,16 +41,27 @@ public class VectorDrawable extends Drawable {
     @Override public void setAlpha(int a) { mAlpha = a; invalidateSelf(); }
     @Override public int getAlpha() { return mAlpha; }
     @Override public void setColorFilter(ColorFilter f) { mFilter = f; invalidateSelf(); }
+    @Override public ColorFilter getColorFilter() { return mFilter; }
     @Override public void setTintList(ColorStateList t) { mTint = t; invalidateSelf(); }
     @Override public void setTintMode(PorterDuff.Mode m) { mTintMode = m; invalidateSelf(); }
+    @Override public ColorStateList meglerTintList() { return mTint; }
+    @Override public PorterDuff.Mode meglerTintMode() { return mTintMode; }
     @Override public boolean isStateful() { return (mTint != null && mTint.isStateful()) || anyStateful(mRoot); }
+    public boolean meglerHasStatefulPaths() { return anyStateful(mRoot); }
+    public String meglerIconPathData() { return mIconPathData; }
+    public boolean meglerIconWhiteFill() { return mIconWhiteFill; }
     private static boolean anyStateful(Group g) { for (Node n : g.kids) { if (n instanceof Group && anyStateful((Group) n)) return true; if (n instanceof PathNode) { PathNode p = (PathNode) n; if ((p.fill != null && p.fill.isStateful()) || (p.stroke != null && p.stroke.isStateful())) return true; } } return false; }
     @Override protected boolean onStateChange(int[] s) { invalidateSelf(); return true; }
-    @Override public void setAutoMirrored(boolean m) { mMirror = m; }
+    @Override public void setAutoMirrored(boolean m) { if (mMirror != m) { mMirror = m; invalidateSelf(); } }
     @Override public boolean isAutoMirrored() { return mMirror; }
+    @Override public boolean onLayoutDirectionChanged(int direction) {
+        if (!mMirror) return false;
+        invalidateSelf();
+        return true;
+    }
     @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     @Override public ConstantState getConstantState() { final VectorDrawable src = this; return new ConstantState() { public Drawable newDrawable() { VectorDrawable v = new VectorDrawable(); v.copy(src); return v; } }; }
-    private void copy(VectorDrawable o) { mRoot.kids.addAll(o.mRoot.kids); mVw = o.mVw; mVh = o.mVh; mW = o.mW; mH = o.mH; mAlpha = o.mAlpha; mTint = o.mTint; mTintMode = o.mTintMode; mMirror = o.mMirror; }
+    private void copy(VectorDrawable o) { mRoot.kids.addAll(o.mRoot.kids); mVw = o.mVw; mVh = o.mVh; mW = o.mW; mH = o.mH; mAlpha = o.mAlpha; mTint = o.mTint; mTintMode = o.mTintMode; mMirror = o.mMirror; mIconPathData = o.mIconPathData; mIconWhiteFill = o.mIconWhiteFill; }
     @Override public Drawable mutate() { return this; }
     /** For the view dump (megler.ViewRoot): its tint, filter and alpha, and the colours of its first paths. */
     public String meglerDescribe() {
@@ -75,6 +89,10 @@ public class VectorDrawable extends Drawable {
         int save = c.save();
         c.translate(b.left, b.top);
         c.clipRect(0, 0, b.width(), b.height());
+        if (mMirror && getLayoutDirection() == android.view.View.LAYOUT_DIRECTION_RTL) {
+            c.translate(b.width(), 0);
+            c.scale(-1, 1);
+        }
         if (mAlpha < 255) c.saveLayerAlpha(0, 0, b.width(), b.height(), mAlpha);
         c.scale(b.width() / mVw, b.height() / mVh);
         drawGroup(c, mRoot, getState());
@@ -101,7 +119,10 @@ public class VectorDrawable extends Drawable {
                     mPaint.setColor(applyAlpha(col, p.fillAlpha));
                     mPaint.setShader(p.fillShader);
                     mPaint.setColorFilter(mDrawFilter);
-                    if ((col >>> 24) != 0 || p.fillShader != null) c.drawPath(path, mPaint);
+                    if ((col >>> 24) != 0 || p.fillShader != null) {
+                        c.drawPath(path, mPaint);
+                        reportMirroredPath(path);
+                    }
                 }
                 if ((p.stroke != null || p.strokeShader != null) && p.strokeWidth > 0) {
                     mPaint.reset(); mPaint.setAntiAlias(true); mPaint.setStyle(Paint.Style.STROKE);
@@ -111,10 +132,20 @@ public class VectorDrawable extends Drawable {
                     mPaint.setColorFilter(mDrawFilter);
                     mPaint.setStrokeWidth(p.strokeWidth); mPaint.setStrokeCap(p.cap); mPaint.setStrokeJoin(p.join); mPaint.setStrokeMiter(p.miter);
                     c.drawPath(path, mPaint);
+                    reportMirroredPath(path);
                 }
             }
         }
         c.restoreToCount(save);
+    }
+    private void reportMirroredPath(Path path) {
+        if (mPaint.getAlpha() > 0 && !path.isEmpty()) meglerReportMirrored();
+    }
+    protected final void meglerReportMirrored() {
+        if (!sMirrorLogged && mMirror && getLayoutDirection() == android.view.View.LAYOUT_DIRECTION_RTL && mAlpha > 0) {
+            sMirrorLogged = true;
+            android.util.Log.i("AuroraStyle", "ACL aurora-style: vector rtl mirrored");
+        }
     }
     private static int applyAlpha(int c, float a) { return (c & 0xFFFFFF) | (Math.round((c >>> 24) * Math.max(0, Math.min(1, a))) << 24); }
 
@@ -134,6 +165,7 @@ public class VectorDrawable extends Drawable {
         a.recycle();
         ArrayList<Group> stack = new ArrayList<>();
         stack.add(v.mRoot);
+        String iconPath = null;
         int depth = p.getDepth(), tt;
         while ((tt = p.next()) != XmlPullParser.END_DOCUMENT && !(tt == XmlPullParser.END_TAG && p.getDepth() == depth)) {
             Group top = stack.get(stack.size() - 1);
@@ -154,7 +186,8 @@ public class VectorDrawable extends Drawable {
                     TypedArray g = obtain(r, t, s, megler.S.VectorDrawablePath);
                     PathNode pn = new PathNode();
                     pn.name = g.getString(megler.S.VectorDrawablePath_name);
-                    pn.path = megler.PathData.parse(g.getString(megler.S.VectorDrawablePath_pathData));
+                    iconPath = g.getString(megler.S.VectorDrawablePath_pathData);
+                    pn.path = megler.PathData.parse(iconPath);
                     pn.fill = colorOrNull(r, g, megler.S.VectorDrawablePath_fillColor, t);
                     pn.stroke = colorOrNull(r, g, megler.S.VectorDrawablePath_strokeColor, t);
                     pn.fillShader = gradientOrNull(r, g, megler.S.VectorDrawablePath_fillColor, t);
@@ -178,6 +211,20 @@ public class VectorDrawable extends Drawable {
                     top.kids.add(pn);
                 }
             } else if (tt == XmlPullParser.END_TAG && "group".equals(p.getName()) && stack.size() > 1) stack.remove(stack.size() - 1);
+        }
+        // Retain only a small, untransformed monochrome contour, never a live Path, for background recognition.
+        if (iconPath != null && iconPath.length() <= 4096 && v.mVw == 24f && v.mVh == 24f
+                && v.mRoot.kids.size() == 1 && v.mRoot.kids.get(0) instanceof PathNode) {
+            PathNode candidate = (PathNode) v.mRoot.kids.get(0);
+            if (!candidate.clip && candidate.name == null && candidate.fill != null && !candidate.fill.isStateful()
+                    && candidate.fillShader == null && candidate.strokeShader == null && candidate.strokeWidth == 0
+                    && candidate.fillAlpha == 1 && candidate.trimStart == 0 && candidate.trimEnd == 1 && !candidate.evenOdd) {
+                int color = candidate.fill.getDefaultColor();
+                if (color == 0xff000000 || color == 0xffffffff) {
+                    v.mIconPathData = iconPath;
+                    v.mIconWhiteFill = color == 0xffffffff;
+                }
+            }
         }
         return v;
     }

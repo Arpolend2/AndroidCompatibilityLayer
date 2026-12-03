@@ -668,6 +668,13 @@ u64 mg_process_cpu_ns(void)
     return (filetime_100ns(&kernel) + filetime_100ns(&user)) * 100ull;
 }
 
+/* Windows has no per-thread count of context switches or page faults without the performance counters. */
+bool mg_thread_sched_read(mg_thread_sched *out)
+{
+    (void)out;
+    return false;
+}
+
 /* -------------------------------------------- x18 of a stopped thread, Windows ARM64 */
 
 /*
@@ -1363,6 +1370,7 @@ bool mg_thread_suspend(mg_thread *t, mg_thread_regs *out)
     return false;
 #endif
     out->n = context_regs(&ctx, out->r);
+    out->stopped_ns = mg_time_monotonic_ns();
 #if defined(_M_ARM64)
     /* (Stopped until mg_thread_resume, which says what x18_check found once no thread is.) */
     x18_check(t, &ctx);
@@ -1393,6 +1401,19 @@ void mg_thread_resume(mg_thread *t)
     if (t && InterlockedDecrement(&g_stops_out) <= 0) x18_say();
 #endif
 }
+
+/* (SuspendThread only asks, and GetThreadContext waits: mg_thread_suspend is the wait, ResumeThread never waits.) */
+bool mg_thread_suspend_ask(mg_thread *t) { return t && t->id != GetCurrentThreadId(); }
+
+bool mg_thread_suspend_wait(mg_thread *t, mg_thread_regs *out) { return mg_thread_suspend(t, out); }
+
+bool mg_thread_resume_ask(mg_thread *t)
+{
+    mg_thread_resume(t);
+    return false;
+}
+
+void mg_thread_resume_wait(mg_thread *t) { (void)t; }
 
 #if WINAPI_FAMILY == WINAPI_FAMILY_APP
 /* Left out of the app partition by the SDK's headers, in the phone's kernelbase like any other. */
@@ -1527,6 +1548,7 @@ void mg_cond_broadcast(mg_cond *c) { WakeAllConditionVariable((PCONDITION_VARIAB
 i32 mg_atomic_cas(volatile i32 *p, i32 expect, i32 value) { return (i32)InterlockedCompareExchange((volatile LONG *)p, value, expect); }
 i32 mg_atomic_add(volatile i32 *p, i32 delta) { return (i32)InterlockedExchangeAdd((volatile LONG *)p, delta) + delta; }
 i32 mg_atomic_xchg(volatile i32 *p, i32 value) { return (i32)InterlockedExchange((volatile LONG *)p, value); }
+void mg_atomic_fence(void) { MemoryBarrier(); }
 void *mg_atomic_cas_ptr(void *volatile *p, void *expect, void *value) { return InterlockedCompareExchangePointer(p, value, expect); }
 i64 mg_atomic_cas64(volatile i64 *p, i64 expect, i64 value) { return (i64)InterlockedCompareExchange64((volatile LONG64 *)p, value, expect); }
 

@@ -164,7 +164,11 @@ static void Object_clone(mg_jcall *c)
     if (o->kind == MG_J_PRIM_ARRAY || o->kind == MG_J_OBJ_ARRAY) {
         copy = mg_dvm_alloc_array(k, mg_dvm_array_length(o));
         if (!copy) return;
-        if (o->kind == MG_J_OBJ_ARRAY) memcpy(copy->u.oarr.v, o->u.oarr.v, sizeof(mg_jobj *) * o->u.oarr.len);
+        if (o->kind == MG_J_OBJ_ARRAY) {
+            mg_dvm_gc_ref_barrier(copy);
+            memcpy(copy->u.oarr.v, o->u.oarr.v, sizeof(mg_jobj *) * o->u.oarr.len);
+            mg_dvm_gc_ref_barrier_end(copy);
+        }
         else memcpy(copy->u.arr.data, o->u.arr.data, (size_t)o->u.arr.len * o->u.arr.esz);
         c->ret.l = copy;
         return;
@@ -175,7 +179,9 @@ static void Object_clone(mg_jcall *c)
     }
     copy = mg_dvm_alloc_object(k);
     if (!copy) return;
+    mg_dvm_gc_ref_barrier(copy);
     memcpy(mg_dvm_slots(copy), mg_dvm_slots(o), sizeof(mg_jvalue) * k->nslots);
+    mg_dvm_gc_ref_barrier_end(copy);
     c->ret.l = copy;
 }
 
@@ -574,7 +580,8 @@ static bool sb_append(mg_jobj *sb, const u16 *chars, i32 n)
         mg_jobj *grown = mg_dvm_new_array("[C", count + n > cap * 2 + 2 ? count + n : cap * 2 + 2);
         if (!grown) return false;
         if (count) memcpy(grown->u.arr.data, value->u.arr.data, (size_t)count * 2);
-        slots[g_sb_value->slot].l = value = grown;
+        mg_dvm_ref_store(&slots[g_sb_value->slot].l, grown);
+        value = grown;
     }
     if (n) memcpy((u16 *)value->u.arr.data + count, chars, (size_t)n * 2);
     slots[g_sb_count->slot].i = count + n;
@@ -667,7 +674,7 @@ static void SB_setLength(mg_jcall *c)
 
 static void Throwable_fillInStackTrace(mg_jcall *c)
 {
-    if (g_dvm.f_backtrace) mg_dvm_slots(c->self)[g_dvm.f_backtrace->slot].l = mg_dvm_capture_stack();
+    if (g_dvm.f_backtrace) mg_dvm_ref_store(&mg_dvm_slots(c->self)[g_dvm.f_backtrace->slot].l, mg_dvm_capture_stack());
     c->ret.l = c->self;
 }
 

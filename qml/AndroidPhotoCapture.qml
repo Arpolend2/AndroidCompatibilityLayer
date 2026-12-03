@@ -4,7 +4,6 @@ import QtMultimedia 5.6
 
 Dialog {
     id: photo
-    allowedOrientations: Orientation.All
     property var host
     property string requestToken
     property string capturePath

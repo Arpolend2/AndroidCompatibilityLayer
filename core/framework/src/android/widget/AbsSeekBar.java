@@ -17,6 +17,8 @@ public abstract class AbsSeekBar extends ProgressBar {
     float mTouchProgressOffset;
     boolean mIsUserSeekable = true;
     private final Paint mP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private boolean mAuroraPlatformThumb;
+    private static boolean sAuroraPlatformLogged, sAuroraSubclassLogged, sAuroraGeometryLogged;
     public AbsSeekBar(Context c) { this(c, null); }
     public AbsSeekBar(Context c, AttributeSet a) { this(c, a, 0); }
     public AbsSeekBar(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
@@ -26,35 +28,103 @@ public abstract class AbsSeekBar extends ProgressBar {
         Drawable t = null;
         try { t = a.getDrawable(megler.S.AbsSeekBar_thumb); } catch (RuntimeException e) {}
         if (t != null && !(t instanceof android.graphics.drawable.StateListDrawable && t.getIntrinsicWidth() <= 0)) setThumb(t);
+        mAuroraPlatformThumb = s == android.R.attr.seekBarStyle && mThumb != null
+                && a.meglerIsPlatformDefault(megler.S.AbsSeekBar_thumb);
         mThumbTint = a.getColorStateList(megler.S.AbsSeekBar_thumbTint);
         mThumbOffset = a.getDimensionPixelOffset(megler.S.AbsSeekBar_thumbOffset, mThumb != null ? mThumb.getIntrinsicWidth() / 2 : (int) (10 * c.getResources().getDisplayMetrics().density));
         a.recycle();
+        if (mAuroraPlatformThumb) {
+            TypedArray extra = c.obtainStyledAttributes(attrs, new int[] {
+                    android.R.attr.thumbTint, android.R.attr.thumbTintMode, android.R.attr.splitTrack, android.R.attr.tickMark,
+                    android.R.attr.tickMarkTint, android.R.attr.tickMarkTintMode
+            }, s, r);
+            try {
+                for (int i = 0; i < extra.length(); i++)
+                    if (extra.hasValue(i) && (i != 2 || !extra.meglerIsPlatformDefault(i))) {
+                        mAuroraPlatformThumb = false; break;
+                    }
+            } finally { extra.recycle(); }
+        }
         setFocusable(true);
         setMinHeight((int) (32 * c.getResources().getDisplayMetrics().density));
     }
-    public void setThumb(Drawable t) { if (mThumb != null) mThumb.setCallback(null); mThumb = t; if (t != null) { t.setCallback(this); mThumbOffset = t.getIntrinsicWidth() / 2; } invalidate(); }
-    public Drawable getThumb() { return mThumb; }
-    public void setThumbTintList(ColorStateList t) { mThumbTint = t; invalidate(); }
+    private void stopAuroraPlatformThumb() {
+        if (mAuroraPlatformThumb) { mAuroraPlatformThumb = false; invalidate(); }
+    }
+    public void setThumb(Drawable t) { stopAuroraPlatformThumb(); if (mThumb != null) mThumb.setCallback(null); mThumb = t; if (t != null) { t.setCallback(this); mThumbOffset = t.getIntrinsicWidth() / 2; } invalidate(); }
+    public Drawable getThumb() { stopAuroraPlatformThumb(); return mThumb; }
+    public void setThumbTintList(ColorStateList t) { stopAuroraPlatformThumb(); mThumbTint = t; invalidate(); }
     public ColorStateList getThumbTintList() { return mThumbTint; }
-    public void setThumbTintMode(PorterDuff.Mode m) {}
+    public void setThumbTintMode(PorterDuff.Mode m) { stopAuroraPlatformThumb(); }
     public int getThumbOffset() { return mThumbOffset; }
     public void setThumbOffset(int o) { mThumbOffset = o; invalidate(); }
-    public void setSplitTrack(boolean s) {}
+    public void setSplitTrack(boolean s) { stopAuroraPlatformThumb(); }
     public boolean getSplitTrack() { return false; }
-    public void setTickMark(Drawable d) {}
+    public void setTickMark(Drawable d) { stopAuroraPlatformThumb(); }
     public Drawable getTickMark() { return null; }
     public void setKeyProgressIncrement(int i) { mKeyProgressIncrement = i < 0 ? -i : i; }
     public int getKeyProgressIncrement() { return mKeyProgressIncrement; }
     @Override public synchronized void setMax(int m) { super.setMax(m); int range = getMax() - getMin(); if (mKeyProgressIncrement == 0 || range / mKeyProgressIncrement > 20) setKeyProgressIncrement(Math.max(1, Math.round((float) range / 20))); }
     @Override protected boolean verifyDrawable(Drawable who) { return who == mThumb || super.verifyDrawable(who); }
-    @Override protected void drawableStateChanged() { super.drawableStateChanged(); if (mThumb != null && mThumb.isStateful()) mThumb.setState(getDrawableState()); }
+    @Override protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        if (mThumb != null && mThumb.isStateful()) mThumb.setState(getDrawableState());
+        if (this instanceof SeekBar && getClass() != SeekBar.class) invalidate();
+    }
     private float trackLeft() { return getPaddingLeft() + mThumbOffset; }
     private float trackWidth() { return getWidth() - getPaddingLeft() - getPaddingRight() - 2 * mThumbOffset; }
+    private boolean auroraSeekBarEligible() {
+        boolean subclass = this instanceof SeekBar && getClass() != SeekBar.class;
+        return (getClass() == SeekBar.class || subclass) && !isIndeterminate()
+                && getLayoutDirection() != LAYOUT_DIRECTION_RTL && mThumb != null
+                && (subclass || mAuroraPlatformThumb && meglerPlatformProgressUsable()
+                    && mThumbTint == null && mThumb.getColorFilter() == null
+                    && mThumb.meglerTintList() == null && mThumb.getAlpha() == 255);
+    }
+    private float auroraThumbRadius() {
+        float width = getWidth() - getPaddingLeft() - getPaddingRight();
+        float height = getHeight() - getPaddingTop() - getPaddingBottom();
+        return Math.max(0, Math.min(18 * getResources().getDisplayMetrics().density, Math.min(width, height) / 2));
+    }
+    private float auroraTrackInset() { return Math.max(Math.max(0, mThumbOffset), auroraThumbRadius()); }
+    private float auroraTrackLeft() { return getPaddingLeft() + auroraTrackInset(); }
+    private float auroraTrackWidth() {
+        return getWidth() - getPaddingLeft() - getPaddingRight() - 2 * auroraTrackInset();
+    }
     @Override protected synchronized void onDraw(Canvas c) {
         int save = c.save();
         float d = getResources().getDisplayMetrics().density;
         int h = getHeight(), cy = h / 2;
         float left = trackLeft(), w = trackWidth(), x = left + w * getScale();
+        boolean subclass = this instanceof SeekBar && getClass() != SeekBar.class;
+        if (auroraSeekBarEligible() && auroraThumbRadius() > 0 && auroraTrackWidth() > 0) {
+            TypedArray colors = getContext().obtainStyledAttributes(new int[] { android.R.attr.textColorPrimary });
+            int fallback = (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES ? 0xffffffff : 0xff000000;
+            int foreground;
+            try { foreground = colors.getColor(0, fallback); } finally { colors.recycle(); }
+            int range = getMax() - getMin();
+            float secondary = range > 0 ? (getSecondaryProgress() - getMin()) / (float) range : 0;
+            float radius = auroraThumbRadius();
+            float centerY = getPaddingTop() + (getHeight() - getPaddingTop() - getPaddingBottom()) / 2f;
+            if (AuroraControlStyle.drawSeekBar(c, mP, auroraTrackLeft(), auroraTrackWidth(), centerY, 2 * radius,
+                    2 * radius, d, getScale(), secondary, isEnabled(), isPressed() || isFocused(),
+                    AuroraControlStyle.accent(getContext()), foreground)) {
+                if (!sAuroraGeometryLogged) {
+                    sAuroraGeometryLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: seekbar silica geometry");
+                }
+                if (subclass && !sAuroraSubclassLogged) {
+                    sAuroraSubclassLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: seekbar subclass override");
+                } else if (!subclass && !sAuroraPlatformLogged) {
+                    sAuroraPlatformLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: seekbar platform drawn");
+                }
+                c.restoreToCount(save);
+                return;
+            }
+        }
         int accent = 0xFF6750A4;
         android.util.TypedValue v = new android.util.TypedValue();
         if (getContext().getTheme().resolveAttribute(android.R.attr.colorAccent, v, true) && v.type >= android.util.TypedValue.TYPE_FIRST_COLOR_INT && v.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT) accent = v.data;
@@ -83,7 +153,9 @@ public abstract class AbsSeekBar extends ProgressBar {
     }
     @Override protected synchronized void onMeasure(int ws, int hs) {
         float d = getResources().getDisplayMetrics().density;
-        int dh = Math.max(getMinHeight(), mThumb != null ? mThumb.getIntrinsicHeight() : (int) (24 * d)) + getPaddingTop() + getPaddingBottom();
+        int contentHeight = Math.max(getMinHeight(), mThumb != null ? mThumb.getIntrinsicHeight() : (int) (24 * d));
+        if (auroraSeekBarEligible()) contentHeight = Math.max(contentHeight, (int) Math.ceil(48 * d));
+        int dh = contentHeight + getPaddingTop() + getPaddingBottom();
         int dw = (int) (64 * d) + getPaddingLeft() + getPaddingRight();
         setMeasuredDimension(resolveSizeAndState(dw, ws, 0), resolveSizeAndState(dh, hs, 0));
     }
@@ -98,7 +170,9 @@ public abstract class AbsSeekBar extends ProgressBar {
         return true;
     }
     private void trackTouchEvent(MotionEvent e) {
-        float w = trackWidth(), x = e.getX() - trackLeft();
+        boolean styled = auroraSeekBarEligible() && auroraThumbRadius() > 0 && auroraTrackWidth() > 0;
+        float w = styled ? auroraTrackWidth() : trackWidth();
+        float x = e.getX() - (styled ? auroraTrackLeft() : trackLeft());
         float scale = w <= 0 ? 0 : Math.max(0, Math.min(1, x / w));
         int range = getMax() - getMin();
         setProgressInternal(Math.round(scale * range + getMin()), true, false);
@@ -128,10 +202,10 @@ public abstract class AbsSeekBar extends ProgressBar {
     public void onInitializeAccessibilityNodeInfoInternal(android.view.accessibility.AccessibilityNodeInfo p0) {}
     public void onResolveDrawables(int p0) {}
     public boolean performAccessibilityActionInternal(int p0, android.os.Bundle p1) { return false; }
-    public void setThumbTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "ThumbTintBlendMode", p0); }
-    public void setTickMarkTintBlendMode(android.graphics.BlendMode p0) { meglerFill = megler.Fill.put(meglerFill, "TickMarkTintBlendMode", p0); }
-    public void setTickMarkTintList(android.content.res.ColorStateList p0) { meglerFill = megler.Fill.put(meglerFill, "TickMarkTintList", p0); }
-    public void setTickMarkTintMode(android.graphics.PorterDuff.Mode p0) { meglerFill = megler.Fill.put(meglerFill, "TickMarkTintMode", p0); }
+    public void setThumbTintBlendMode(android.graphics.BlendMode p0) { stopAuroraPlatformThumb(); meglerFill = megler.Fill.put(meglerFill, "ThumbTintBlendMode", p0); }
+    public void setTickMarkTintBlendMode(android.graphics.BlendMode p0) { stopAuroraPlatformThumb(); meglerFill = megler.Fill.put(meglerFill, "TickMarkTintBlendMode", p0); }
+    public void setTickMarkTintList(android.content.res.ColorStateList p0) { stopAuroraPlatformThumb(); meglerFill = megler.Fill.put(meglerFill, "TickMarkTintList", p0); }
+    public void setTickMarkTintMode(android.graphics.PorterDuff.Mode p0) { stopAuroraPlatformThumb(); meglerFill = megler.Fill.put(meglerFill, "TickMarkTintMode", p0); }
     protected int updateTouchProgress(int p0, int p1) { return 0; }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write

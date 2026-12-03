@@ -1,6 +1,7 @@
 #include "../embedded_gpu_transport.h"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -8,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -18,6 +20,12 @@ int main(int argc, char **argv)
     QString exportError;
     if (EmbeddedGpuTransport::canExportDmaBuf(&exportError) || exportError.isEmpty())
         return 15;
+    AuroraEglFrame invalidScene = {};
+    AuroraDmaBufFrame invalidSceneOutput;
+    exportError.clear();
+    if (EmbeddedGpuTransport::exportSceneFrame(invalidScene, &invalidSceneOutput, &exportError) ||
+        exportError.isEmpty())
+        return 29;
     bool available = true;
     if (!EmbeddedGpuTransport::probeGbmRenderTarget(720, 1520, {}, &available).contains(
             QStringLiteral("no current worker EGL context")) || available)
@@ -90,6 +98,15 @@ int main(int argc, char **argv)
     incoming.close();
     errno = 0;
     const bool closed = fcntl(receivedFd, F_GETFD) < 0 && errno == EBADF;
+    invalid.channel = 0;
+    invalid.sceneResource = true;
+    if (!EmbeddedGpuTransport::sendFramePacket(sockets[0], invalid) ||
+        !EmbeddedGpuTransport::receiveFramePacket(sockets[1], &incoming) ||
+        !incoming.sceneResource || incoming.probeOnly || incoming.id != invalid.id)
+        return 27;
+    incoming.close();
+    invalid.probeOnly = true;
+    if (EmbeddedGpuTransport::sendFramePacket(sockets[0], invalid)) return 28;
     const char malformedPacket = 0;
     if (send(sockets[0], &malformedPacket, sizeof(malformedPacket), 0) != sizeof(malformedPacket))
         return 16;
@@ -134,6 +151,40 @@ int main(int argc, char **argv)
     if (!inheritedReceived || !inheritedSent.load()) return 29;
     inheritedClient.close();
     inheritedServer.close();
+
+    for (int cancel = 0; cancel != 2; ++cancel) {
+        int pair[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return 30;
+        EmbeddedGpuTransport transport;
+        QString sendError;
+        if (!transport.adoptInheritedSocket(pair[0], false, &sendError)) return 31;
+        AuroraDmaBufFrame frame;
+        frame.id = 200 + cancel;
+        frame.width = 16;
+        frame.height = 8;
+        frame.fourcc = 0x34325241;
+        frame.planeCount = 1;
+        frame.fds[0] = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        frame.strides[0] = 64;
+        if (frame.fds[0] < 0) return 32;
+        std::atomic<bool> sentFrame(true);
+        std::thread sender([&]() { sentFrame.store(transport.sendFrame(frame, &sendError)); });
+        pollfd ready = {pair[1], POLLIN, 0};
+        const bool gotPacket = poll(&ready, 1, 1500) > 0;
+        AuroraDmaBufFrame receivedFrame;
+        const bool gotFrame = gotPacket && EmbeddedGpuTransport::receiveFramePacket(pair[1], &receivedFrame);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        if (cancel) transport.close();
+        sender.join();
+        const qint64 waited = elapsed.elapsed();
+        const bool lateReplySent = EmbeddedGpuTransport::sendReplyPacket(pair[1], frame.id, true);
+        transport.close();
+        ::close(pair[1]);
+        if (!gotFrame || sentFrame.load() || sendError.isEmpty() || lateReplySent ||
+            (cancel && waited >= 800))
+            return 33;
+    }
 
     QTemporaryDir directory;
     if (!directory.isValid()) return 9;

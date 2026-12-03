@@ -77,10 +77,21 @@ void aurora_egl_frame_release(AuroraEglFrame *frame)
     memset(frame, 0, sizeof(*frame));
 }
 
+void aurora_egl_capture_context_release(AuroraEglCaptureContext *capture)
+{
+    if (!capture) return;
+    if (capture->context != EGL_NO_CONTEXT &&
+        !eglDestroyContext(capture->display, capture->context))
+        fprintf(stderr, "EGL cached copy context destruction failed (EGL error 0x%04x)\n",
+                (unsigned)eglGetError());
+    memset(capture, 0, sizeof(*capture));
+}
+
 static AuroraEglFrameResult capture_frame(EGLDisplay display, EGLSurface surface,
                                           int width, int height, int opaque, AuroraEglFrame *frame,
                                           void *rgba, size_t rgba_size,
-                                          char *failure, size_t failure_size)
+                                          char *failure, size_t failure_size,
+                                          AuroraEglCaptureContext *capture)
 {
     const EGLint context_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     const EGLint image_attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
@@ -165,8 +176,20 @@ static AuroraEglFrameResult capture_frame(EGLDisplay display, EGLSurface surface
         /* Megler can create a guest context without a config; the copy context must match it. */
         config = EGL_NO_CONFIG_KHR;
     }
-    copy_context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attrs);
-    if (copy_context == EGL_NO_CONTEXT) return reject_egl(failure, failure_size, "eglCreateContext for frame copy");
+    if (capture && capture->context != EGL_NO_CONTEXT &&
+        (capture->display != display || capture->config_id != config_id))
+        aurora_egl_capture_context_release(capture);
+    copy_context = capture ? capture->context : EGL_NO_CONTEXT;
+    if (copy_context == EGL_NO_CONTEXT) {
+        copy_context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attrs);
+        if (copy_context == EGL_NO_CONTEXT)
+            return reject_egl(failure, failure_size, "eglCreateContext for frame copy");
+        if (capture) {
+            capture->display = display;
+            capture->context = copy_context;
+            capture->config_id = config_id;
+        }
+    }
     producer_fence = create_sync(display, EGL_SYNC_FENCE_KHR, NULL);
     if (producer_fence == EGL_NO_SYNC_KHR) {
         set_egl_failure(failure, failure_size, "eglCreateSyncKHR producer fence");
@@ -188,12 +211,14 @@ static AuroraEglFrameResult capture_frame(EGLDisplay display, EGLSurface surface
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, width, height, 0);
+    /* CopyTexImage requires a source-compatible format; the surface can be RGB without alpha. */
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
     {
         const GLenum error = glGetError();
         if (!source || error != GL_NO_ERROR) {
             if (failure && failure_size)
-                snprintf(failure, failure_size, "glCopyTexImage2D failed (texture %s; GL error 0x%04x)",
+                snprintf(failure, failure_size, "EGL frame texture allocation/copy failed (texture %s; GL error 0x%04x)",
                          source ? "created" : "not created", error);
             goto done;
         }
@@ -278,8 +303,10 @@ done:
     }
     if (producer_fence != EGL_NO_SYNC_KHR && !destroy_sync(display, producer_fence))
         fprintf(stderr, "EGL producer fence destruction failed\n");
-    if (copy_context != EGL_NO_CONTEXT && !eglDestroyContext(display, copy_context))
+    if (!capture && copy_context != EGL_NO_CONTEXT && !eglDestroyContext(display, copy_context))
         fprintf(stderr, "EGL copy context destruction failed\n");
+    if (capture && (!ok || !restored))
+        aurora_egl_capture_context_release(capture);
     if (!ok || !restored) aurora_egl_frame_release(frame);
     if (!restored) return AURORA_EGL_FRAME_CONTEXT_LOST;
     if (!ok && failure && failure_size && !failure[0])
@@ -291,7 +318,18 @@ AuroraEglFrameResult aurora_egl_frame_capture(EGLDisplay display, EGLSurface sur
                                                int width, int height, int opaque, AuroraEglFrame *frame,
                                                char *failure, size_t failure_size)
 {
-    return capture_frame(display, surface, width, height, opaque, frame, NULL, 0, failure, failure_size);
+    return capture_frame(display, surface, width, height, opaque, frame, NULL, 0, failure, failure_size, NULL);
+}
+
+AuroraEglFrameResult aurora_egl_frame_capture_cached(AuroraEglCaptureContext *capture,
+                                                      EGLDisplay display, EGLSurface surface,
+                                                      int width, int height, int opaque,
+                                                      AuroraEglFrame *frame,
+                                                      char *failure, size_t failure_size)
+{
+    if (!capture) return reject(failure, failure_size, "capture context is null");
+    return capture_frame(display, surface, width, height, opaque, frame, NULL, 0,
+                         failure, failure_size, capture);
 }
 
 AuroraEglFrameResult aurora_egl_frame_capture_with_readback(EGLDisplay display, EGLSurface surface,
@@ -302,7 +340,7 @@ AuroraEglFrameResult aurora_egl_frame_capture_with_readback(EGLDisplay display, 
 {
     if (!rgba) return reject(failure, failure_size, "source readback buffer is null");
     return capture_frame(display, surface, width, height, opaque, frame, rgba, rgba_size,
-                         failure, failure_size);
+                         failure, failure_size, NULL);
 }
 
 GLuint aurora_egl_frame_import(const AuroraEglFrame *frame)

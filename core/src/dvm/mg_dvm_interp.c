@@ -822,7 +822,11 @@ static bool arraycopy_in_place(mg_jobj *src, i32 sp, mg_jobj *dst, i32 dp, i32 n
     len_s = src->u.oarr.len;
     len_d = dst->u.oarr.len;
     if ((u32)sp > len_s || (u32)n > len_s - (u32)sp || (u32)dp > len_d || (u32)n > len_d - (u32)dp) return false;
-    if (n) memmove(dst->u.oarr.v + dp, src->u.oarr.v + sp, (size_t)n * sizeof(mg_jobj *));
+    if (n) {
+        mg_dvm_gc_ref_barrier(dst->u.oarr.v + dp);
+        memmove(dst->u.oarr.v + dp, src->u.oarr.v + sp, (size_t)n * sizeof(mg_jobj *));
+        mg_dvm_gc_ref_barrier_end(dst->u.oarr.v + dp);
+    }
     return true;
 }
 
@@ -1061,7 +1065,7 @@ static bool trivial(const mg_dvm_method *m, u32 w, const mg_dvm_reg *a, mg_jvalu
         s = &mg_dvm_slots(o)[fld->slot];
         switch (SHAPE_OP(w)) {
         case 0x59: s->i = (i32)(u32)a[1]; break;
-        case 0x5b: s->l = (mg_jobj *)a[1]; break;
+        case 0x5b: mg_dvm_ref_store(&s->l, (mg_jobj *)a[1]); break;
         case 0x5c: s->z = (u8)a[1]; break;
         case 0x5d: s->b = (i8)a[1]; break;
         case 0x5e: s->c = (u16)a[1]; break;
@@ -1509,7 +1513,7 @@ static const u16 *payload_at(const mg_dvm_method *m, u32 pc, i32 off, u16 ident)
         dst_ = field_slot(t, o_, fld_);                                                                                             \
         if (!dst_) THROW("java/lang/IncompatibleClassChangeError", "a %s has no field %s.%s", mg_dvm_class_of(o_)->name, fld_->cls->name, fld_->name); \
     }
-#define SFIELD(dst_)                                                                   \
+#define SFIELD_IN(dst_, cls_)                                                          \
     {                                                                                   \
         u32 i_ = FETCH(1);                                                              \
         mg_dvm_field *fld_ = i_ < dex->nfield ? dex->fcache[i_] : NULL;                 \
@@ -1522,7 +1526,13 @@ static const u16 *payload_at(const mg_dvm_method *m, u32 pc, i32 off, u16 ident)
             f->pc = pc;                                                                 \
             if (!mg_dvm_ensure_init(fld_->cls)) goto exception;                         \
         }                                                                               \
-        dst_ = &fld_->cls->statics[fld_->slot];                                         \
+        cls_ = fld_->cls;                                                               \
+        dst_ = &cls_->statics[fld_->slot];                                              \
+    }
+#define SFIELD(dst_)                                                                   \
+    {                                                                                   \
+        mg_dvm_class *sc_;                                                              \
+        SFIELD_IN(dst_, sc_);                                                           \
     }
 /* A binary operation in its three-register form and, 0x20 further on, its two-register form. */
 #define BIN(op, type, RD_, WR_, expr)                                                   \
@@ -1899,9 +1909,9 @@ static mg_dvm_class *jit_type(mg_dvm_dex *dex, u32 idx)
 
 /*
  * For compiled code (mg_dvm_jit.c): one of the instructions that make objects, look at their classes or lock them --
- * const-class, monitor-enter and -exit, check-cast, instance-of, new-instance, new-array, aput-object -- done at `pc` of
- * frame f as the interpreter's loop does it, on the frame's registers. 0 done; 1 thrown (pending, f->pc this one's); 2
- * another instruction, the interpreter's.
+ * const-class, monitor-enter and -exit, check-cast, instance-of, new-instance, new-array, aput-object, sput-object -- done
+ * at `pc` of frame f as the interpreter's loop does it, on the frame's registers. 0 done; 1 thrown (pending, f->pc this
+ * one's); 2 another instruction, the interpreter's.
  */
 int mg_dvm_jit_op(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc)
 {
@@ -1913,7 +1923,6 @@ int mg_dvm_jit_op(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc)
     u32 a4 = ((u32)w >> 8) & 0xF, b4 = (u32)w >> 12, aa = (u32)w >> 8;
     mg_dvm_class *c;
     mg_jobj *o;
-    (void)t;
     f->pc = pc;
     switch (w & 0xFF) {
     case 0x1c:                                                   /* const-class */
@@ -1989,7 +1998,18 @@ int mg_dvm_jit_op(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc)
             mg_dvm_throw("java/lang/ArrayStoreException", "%s cannot be stored in an array of type %s", mg_dvm_class_of(v)->name, mg_dvm_class_of(a)->name);
             return 1;
         }
-        a->u.oarr.v[i] = v;
+        mg_dvm_ref_store(&a->u.oarr.v[i], v);
+        return 0;
+    }
+    case 0x69: {                                                 /* sput-object: through the collector's barrier */
+        u32 idx = insns[pc + 1];
+        mg_dvm_field *fld = idx < dex->nfield ? dex->fcache[idx] : NULL;
+        if (!fld || !(fld->flags & DVM_ACC_STATIC)) {
+            fld = mg_dvm_resolve_field(dex, idx, true);
+            if (!fld) return 1;
+        }
+        if (fld->cls->state != DVM_CS_INITIALIZED && !mg_dvm_ensure_init(fld->cls)) return 1;
+        mg_dvm_static_ref_store(t, fld->cls, &fld->cls->statics[fld->slot].l, (mg_jobj *)regs[aa]);
         return 0;
     }
     default:

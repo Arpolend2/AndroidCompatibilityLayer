@@ -1,9 +1,10 @@
 # Native Aurora WebView diagnostic
 
 This independent diagnostic is retained for SDK investigation. It is not the
-Android WebView backend. The rejected Android-to-QML/Aurora provider, transport,
-host, Canvas capture consumer, input adapter and their mock tests were removed.
-Android apps continue to use Android's `WebViewFactory` and Chromium loader.
+Android WebView backend. Android apps continue to use the Chromium loader in
+`WebViewFactory`. The in-progress Aurora bridge uses a GPU scene item rather
+than the earlier software capture design; its tests and current integration
+status are described in the Android System WebView section of `aurora/README.md`.
 
 With Aurora SDK 5.2.1, configure the project with
 `ANDROID_COMPATIBILITY_LAYER_BUILD_TEST_TARGETS=ON`, then explicitly build and run
@@ -29,5 +30,5 @@ credentials. Displaying that page does not establish login or token delivery.
 
 For the selected Android provider, runtime paths, missing-provider diagnostics
 and remaining device prerequisites, see the Android System WebView section in
-`aurora/README.md`. Do not re-enable a QML bridge or disable Chromium security to
-work around an absent provider.
+`aurora/README.md`. Do not disable Chromium security to work around an absent
+provider.

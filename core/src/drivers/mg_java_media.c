@@ -684,7 +684,7 @@ mg_mframe *mg_mcodec_next_frame(mg_mcodec *c, i64 info[3])
     mg_mframe *f;
     if (!c) return NULL;
     mg_lock_acquire(&c->lock);
-    pull_pictures(c, false);
+    if (!c->ready) pull_pictures(c, false);
     f = c->ready;
     if (f) {
         c->ready = f->next;
@@ -866,6 +866,34 @@ static void nv12_to_bgra(const megler_codec_picture *p, u8 *dst, i32 w, i32 h, i
     }
 }
 
+static MG_THREAD_LOCAL struct {
+    bool reported;
+    u64 since, frames, total_ns, max_ns, slow;
+} t_nv12_performance;
+
+static void nv12_performance(u64 start, u64 end, i32 w, i32 h)
+{
+    u64 elapsed, interval;
+    if (end < start) return;
+    elapsed = end - start;
+    t_nv12_performance.frames++;
+    t_nv12_performance.total_ns += elapsed;
+    if (elapsed > 10000000ull) t_nv12_performance.slow++;
+    if (elapsed > t_nv12_performance.max_ns) t_nv12_performance.max_ns = elapsed;
+    interval = t_nv12_performance.reported && end >= t_nv12_performance.since ? end - t_nv12_performance.since : 0;
+    if (t_nv12_performance.reported && end >= t_nv12_performance.since && interval < 3000000000ull) return;
+    mg_info("ACL codec: nv12 performance: interval_ms=%llu frames=%llu width=%d height=%d convert_us=%llu convert_max_us=%llu",
+            (unsigned long long)(interval / 1000000ull), (unsigned long long)t_nv12_performance.frames, (int)w, (int)h,
+            (unsigned long long)(t_nv12_performance.total_ns / 1000ull), (unsigned long long)(t_nv12_performance.max_ns / 1000ull));
+    if (t_nv12_performance.slow)
+        mg_info("ACL codec: nv12 slow: interval_ms=%llu frames=%llu slow=%llu",
+                (unsigned long long)(interval / 1000000ull), (unsigned long long)t_nv12_performance.frames,
+                (unsigned long long)t_nv12_performance.slow);
+    t_nv12_performance.reported = true;
+    t_nv12_performance.since = end;
+    t_nv12_performance.frames = t_nv12_performance.total_ns = t_nv12_performance.max_ns = t_nv12_performance.slow = 0;
+}
+
 bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 height, i32 stride)
 {
     i32 w, h, x, y;
@@ -887,7 +915,12 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 
         }
         return true;
     }
-    nv12_to_bgra(p, (u8 *)bgra, w, h, stride);
+    {
+        u64 start = mg_time_monotonic_ns(), end;
+        nv12_to_bgra(p, (u8 *)bgra, w, h, stride);
+        end = mg_time_monotonic_ns();
+        nv12_performance(start, end, w, h);
+    }
     return true;
 }
 
@@ -954,6 +987,13 @@ static i64 bitmap_of(mg_jobj *bitmap)
 }
 
 /* renderFrame(long frame, Bitmap dst): the frame's picture into a Bitmap of its size */
+static MG_THREAD_LOCAL unsigned t_video_draw_depth;
+void mg_java_media_video_draw_begin(void) { ++t_video_draw_depth; }
+void mg_java_media_video_draw_end(void) { if (t_video_draw_depth) --t_video_draw_depth; }
+bool mg_java_media_video_draw_active(void) { return t_video_draw_depth != 0; }
+N(Media_videoDrawBegin) { (void)c; mg_java_media_video_draw_begin(); }
+N(Media_videoDrawEnd) { (void)c; mg_java_media_video_draw_end(); }
+
 N(Media_renderFrame)
 {
     mg_java_gfx_bitmap b;
@@ -983,6 +1023,8 @@ static const mg_jhle k_media[] = {
     { "megler/MediaCodecNative", "nextFrame", NULL, Media_nextFrame },
     { "megler/MediaCodecNative", "nextPcm", NULL, Media_nextPcm },
     { "megler/MediaCodecNative", "renderFrame", NULL, Media_renderFrame },
+    { "megler/MediaCodecNative", "videoDrawBegin", NULL, Media_videoDrawBegin },
+    { "megler/MediaCodecNative", "videoDrawEnd", NULL, Media_videoDrawEnd },
     { "megler/MediaCodecNative", "showFrame", NULL, Media_showFrame },
     { "megler/MediaCodecNative", "freeFrame", NULL, Media_freeFrame },
     { "megler/MediaCodecNative", "flush", NULL, Media_flush },

@@ -269,6 +269,12 @@ static inline bool mg_signals_ready(const mg_gthread *t)
 bool mg_gwait(volatile i32 *addr, i32 expect, u64 timeout_ns);
 /* mg_sleep_ns likewise; the handlers run, and the sleep goes on for the time that is left. */
 void mg_gsleep(u64 ns);
+/*
+ * Runs `fn`, a wait of this layer's that touches no Java object and returns holding no lock, as the collector's safe region
+ * when the caller is one of the runtime's threads (mg_dvm_gc_blocking): a collection holds it where it waits, not stopped
+ * by a signal and woken to go back to its wait. Any other thread just runs `fn`.
+ */
+void mg_gblocking(void (*fn)(void *arg), void *arg);
 /* Whether the app's threads give way to the shell's (mg_thread_runs_app_code): off with the flag "normal-priority". */
 bool mg_app_threads_give_way(void);
 /* The flag trace-cpu: a thread that says every five seconds how much of the processor the app had, and its busiest threads. */

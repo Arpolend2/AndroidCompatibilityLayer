@@ -1,10 +1,13 @@
 #include "../preview_gpu_canvas.h"
+#include "../native_scene_unsupported.h"
 #include "../preview_gpu_metrics.h"
+#include "../preview_video_bitmap_metrics.h"
 #include "../preview_gpu_pixels.h"
 #include "../preview_gpu_snapshot.h"
 #include "../preview_frame.h"
 #include "../../core/src/mg_core.h"
 #include "../../core/src/drivers/mg_java_gfx.h"
+#include "../../core/src/drivers/mg_java.h"
 #include "../../core/tests/mg_gfx_standin.h"
 
 #include <QByteArray>
@@ -19,12 +22,14 @@
 #include <QPainter>
 #include <QRegion>
 #include <QThread>
+#include <QVariantMap>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -34,6 +39,21 @@ std::atomic<bool> metricReportOnWorker{false};
 QThread *metricCaller = nullptr;
 QMutex metricReportMutex;
 QString lastMetricReport;
+int sceneFilterWarnings = 0;
+QStringList unsupportedDiagnostics;
+
+void captureUnsupportedDiagnostic(QtMsgType, const QMessageLogContext &, const QString &message)
+{
+    if (message.startsWith(QLatin1String("Native scene signals:")) ||
+        message.startsWith(QLatin1String("Native scene omits unsupported operation:")))
+        unsupportedDiagnostics.append(message);
+}
+
+void captureSceneFilterWarning(QtMsgType, const QMessageLogContext &, const QString &message)
+{
+    if (message == QLatin1String("Native scene omits unsupported operation: bitmap filter SRC_OUT"))
+        ++sceneFilterWarnings;
+}
 
 void captureMetric(QtMsgType, const QMessageLogContext &, const QString &message)
 {
@@ -51,6 +71,7 @@ struct PresentedTexture {
     int height = 0;
     int presents = 0;
     int releases = 0;
+    std::function<void()> onPresent;
 };
 
 struct PresentedPixels {
@@ -97,6 +118,8 @@ bool MEGLER_CB present(void *user, uint32_t texture, int width, int height)
     result->width = width;
     result->height = height;
     ++result->presents;
+    if (result->onPresent)
+        result->onPresent();
     return texture != 0;
 }
 
@@ -239,6 +262,105 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
     if (!expect(host.texture_egl_frame && host.draw_texture,
                 "native EGL registration advertises both WebView GPU callbacks"))
         return false;
+    bool sceneSnapshotOk = expect(host.bitmap_scene_snapshot && host.bitmap_scene_snapshot_free &&
+                                  host.draw_bitmap_scene_snapshot &&
+                                  host.bitmap_scene_snapshot_readback,
+                                  "native EGL registration advertises GPU scene snapshot callbacks");
+    const uint32_t sceneBitmapId = 0x7f000003u;
+    QByteArray sceneBitmapPixels(4 * 4 * 4, '\0');
+    void *sceneBitmapCanvas = host.canvas_new_bitmap(host.user, sceneBitmapPixels.data(), 4, 4,
+                                                      4 * 4, sceneBitmapId);
+    sceneSnapshotOk = expect(sceneBitmapCanvas != nullptr, "create GPU bitmap for scene snapshot") &&
+        sceneSnapshotOk;
+    void *sceneSnapshot = nullptr;
+    const auto snapshotFrame = [](void *snapshot) {
+        return snapshot ? static_cast<PreviewSceneEglFramePtr *>(snapshot)->get() : nullptr;
+    };
+    // Device UI-thread callbacks run after the host released its context.
+    const auto releasedSnapshot = [&]() {
+        shareContext->doneCurrent();
+        void *snapshot = host.bitmap_scene_snapshot(host.user, sceneBitmapId, 4, 4);
+        shareContext->makeCurrent(consumerSurface);
+        return snapshot;
+    };
+    if (sceneBitmapCanvas) {
+        host.draw_color(host.user, sceneBitmapCanvas, 0xffff0000u, MEGLER_GFX_BLEND_SRC);
+        host.flush(host.user, sceneBitmapCanvas);
+        sceneSnapshot = releasedSnapshot();
+        sceneSnapshotOk = expect(sceneSnapshot != nullptr,
+                                 "copy current GPU bitmap without readback or a current context") &&
+            sceneSnapshotOk;
+        void *repeatedSnapshot = sceneSnapshot ? releasedSnapshot() : nullptr;
+        sceneSnapshotOk = expect(repeatedSnapshot &&
+                                 snapshotFrame(repeatedSnapshot) == snapshotFrame(sceneSnapshot),
+                                 "unchanged GPU bitmap reuses its scene snapshot image") &&
+            sceneSnapshotOk;
+        if (repeatedSnapshot)
+            host.bitmap_scene_snapshot_free(host.user, repeatedSnapshot);
+        if (sceneSnapshot) {
+            QByteArray snapshotPixels(4 * 4 * 4, '\0');
+            sceneSnapshotOk = expect(host.bitmap_scene_snapshot_readback(host.user, sceneSnapshot,
+                                      snapshotPixels.data(), 4, 4, 4 * 4) &&
+                                     isBgra(snapshotPixels, 4, 1, 1, 0, 0, 255, 255),
+                                     "GPU scene snapshot preserves bitmap pixels") &&
+                sceneSnapshotOk;
+        }
+    }
+    PreviewSceneFrame snapshotCommands;
+    gpu.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int, int) {
+        snapshotCommands = frame;
+        return true;
+    });
+    void *sceneCanvas = host.canvas_new_scene(host.user, 8, 8);
+    if (sceneCanvas && sceneSnapshot) {
+        const uint64_t identity[] = {7, 8, 9};
+        const float src[] = {0, 0, 4, 4};
+        const float dst[] = {1, 1, 7, 7};
+        megler_gfx_paint paint = {};
+        paint.color = 0xffffffffu;
+        paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+        paint.filter_mode = -1;
+        host.begin_scene_frame(host.user, sceneCanvas, 8, 8);
+        host.scene_operation_identity(host.user, sceneCanvas, identity, 3);
+        sceneSnapshotOk = expect(host.draw_bitmap_scene_snapshot(host.user, sceneCanvas, sceneSnapshot,
+                                      4, 4, src, dst, &paint) &&
+                                 host.present_scene_frame(host.user, sceneCanvas, 8, 8) &&
+                                 snapshotCommands.size() == 1 &&
+                                 snapshotCommands[0].type == PreviewSceneCommand::EglTexture &&
+                                 snapshotCommands[0].image.isNull() &&
+                                 snapshotCommands[0].eglFrame.get() != nullptr,
+                                 "scene reuses the immutable GPU image without CPU pixels") &&
+            sceneSnapshotOk;
+    } else {
+        sceneSnapshotOk = expect(false, "create scene canvas for GPU bitmap snapshot") && sceneSnapshotOk;
+    }
+    if (sceneBitmapCanvas && sceneSnapshot) {
+        host.draw_color(host.user, sceneBitmapCanvas, 0xff00ff00u, MEGLER_GFX_BLEND_SRC);
+        host.flush(host.user, sceneBitmapCanvas);
+        void *redrawnSnapshot = releasedSnapshot();
+        QByteArray oldPixels(4 * 4 * 4, '\0');
+        QByteArray newPixels(4 * 4 * 4, '\0');
+        sceneSnapshotOk = expect(redrawnSnapshot &&
+                                 snapshotFrame(redrawnSnapshot) != snapshotFrame(sceneSnapshot) &&
+                                 host.bitmap_scene_snapshot_readback(host.user, redrawnSnapshot,
+                                     newPixels.data(), 4, 4, 4 * 4) &&
+                                 isBgra(newPixels, 4, 1, 1, 0, 255, 0, 255) &&
+                                 host.bitmap_scene_snapshot_readback(host.user, sceneSnapshot,
+                                     oldPixels.data(), 4, 4, 4 * 4) &&
+                                 isBgra(oldPixels, 4, 1, 1, 0, 0, 255, 255),
+                                 "redrawn GPU bitmap gets a new snapshot and the old one stays immutable") &&
+            sceneSnapshotOk;
+        if (redrawnSnapshot)
+            host.bitmap_scene_snapshot_free(host.user, redrawnSnapshot);
+    }
+    if (sceneSnapshot)
+        host.bitmap_scene_snapshot_free(host.user, sceneSnapshot);
+    if (sceneCanvas)
+        host.canvas_free(host.user, sceneCanvas);
+    if (sceneBitmapCanvas) {
+        host.canvas_free(host.user, sceneBitmapCanvas);
+        host.bitmap_gone(host.user, sceneBitmapId);
+    }
     EGLDisplay display = static_cast<EGLDisplay>(gpu.nativeEglDisplay());
     EGLint configAttrs[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, standalone ? 0x40 : EGL_OPENGL_ES2_BIT,
@@ -392,8 +514,930 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
     const bool gone = expect(isBgra(pixels, 32, 10, 2, 0, 0, 0, 0),
                              "released native EGL texture no longer draws");
     host.canvas_free(host.user, canvas);
-    host.release_thread(host.user);
-    return callbacksOk && imageOk && fallbackOk && landscapeOk && gone && expect(released, "release native EGL texture");
+    if (host.release_thread)
+        host.release_thread(host.user);
+    return sceneSnapshotOk && callbacksOk && imageOk && fallbackOk && landscapeOk && gone &&
+        expect(released, "release native EGL texture");
+}
+
+int nativeSceneUnsupportedOnly()
+{
+    NativeSceneUnsupported counts;
+    counts.begin(0);
+    counts.record(QStringLiteral("non-rectangular clip"));
+    counts.record(QStringLiteral("non-rectangular clip"));
+    counts.record(QStringLiteral("Android typeface mapping (Aurora theme font used)"));
+    counts.record(QStringLiteral("shader"));
+    counts.record(QStringLiteral("bitmap edge antialiasing is ignored"));
+    bool ok = expect(counts.finish(1, true).isEmpty(), "do not report before the window ends");
+    counts.begin(1000000000LL);
+    counts.record(QStringLiteral("text shader"));
+    ok = expect(counts.finish(1000000001LL, false).isEmpty(), "discard rejected frames") && ok;
+    counts.begin(2000000000LL);
+    counts.record(QStringLiteral("non-rectangular clip"));
+    counts.record(QStringLiteral("Android typeface mapping (Aurora theme font used)"));
+    counts.finish(2000000001LL, true);
+    counts.begin(5000000000LL);
+    const QString report = counts.finish(5000000001LL, true);
+    ok = expect(report == QLatin1String("Native scene signals: frames=3 affected=2 "
+                                       "top=clip:2,font:2,bitmap_aa:1 more=1") &&
+                NativeSceneUnsupported::summaryPattern().match(report).hasMatch(),
+                "count each reason once per accepted frame and rank by frequency") && ok;
+    counts.begin(10000000002LL);
+    counts.record(QStringLiteral("PRIVATE unknown reason"));
+    const QString unknown = counts.finish(10000000003LL, true);
+    ok = expect(unknown == QLatin1String("Native scene signals: frames=1 affected=1 top=other:1 more=0") &&
+                !unknown.contains(QStringLiteral("PRIVATE")),
+                "unknown reasons cannot enter diagnostic output") && ok;
+    counts.begin(15000000004LL);
+    ok = expect(counts.finish(15000000005LL, true) ==
+                QLatin1String("Native scene signals: frames=1 affected=0 top=none more=0"),
+                "new interval excludes earlier signals") && ok;
+
+    PreviewGpuCanvasHost gpu;
+    megler_gfx_host host = *mg_gfx_standin();
+    gpu.install(&host);
+    gpu.setNativeTypedSceneFrameCallback([](const PreviewSceneFrame &, int, int) { return true; });
+    void *canvas = host.canvas_new_scene(host.user, 20, 20);
+    if (!expect(canvas != nullptr, "scene signal integration canvas"))
+        return 1;
+    megler_gfx_paint paint = {};
+    paint.color = 0xffffffffu;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = -1;
+    const uint32_t shaderColors[] = {0xffff0000u, 0xff0000ffu};
+    void *shader = host.shader_linear(host.user, 0, 0, 10, 0, shaderColors, nullptr, 2,
+                                      MEGLER_GFX_TILE_REPEAT);
+    if (!expect(shader != nullptr, "unsupported shader setup"))
+        return 1;
+    unsupportedDiagnostics.clear();
+    const QtMessageHandler previous = qInstallMessageHandler(captureUnsupportedDiagnostic);
+    host.begin_scene_frame(host.user, canvas, 20, 20);
+    host.draw_rect(host.user, canvas, 0, 0, 4, 4, &paint, shader);
+    host.draw_rect(host.user, canvas, 0, 0, 4, 4, &paint, shader);
+    host.present_scene_frame(host.user, canvas, 20, 20);
+    QThread::msleep(5100);
+    host.begin_scene_frame(host.user, canvas, 20, 20);
+    host.draw_rect(host.user, canvas, 0, 0, 4, 4, &paint, shader);
+    host.present_scene_frame(host.user, canvas, 20, 20);
+    qInstallMessageHandler(previous);
+    ok = expect(unsupportedDiagnostics.size() == 2 &&
+                unsupportedDiagnostics[0] == QLatin1String("Native scene omits unsupported operation: shader") &&
+                unsupportedDiagnostics[1] ==
+                QLatin1String("Native scene signals: frames=2 affected=2 top=shader:2 more=0"),
+                "deduplicated warning still contributes to every affected submitted frame") && ok;
+    ok = expect(NativeSceneUnsupported::occurrenceReport().contains(QStringLiteral("shader=3\n")),
+                "count all unsupported occurrences independently of warning deduplication") && ok;
+    host.canvas_free(host.user, canvas);
+    host.shader_free(host.user, shader);
+    return ok ? 0 : 1;
+}
+
+int nativeSceneLinearGradientOnly()
+{
+    PreviewGpuCanvasHost gpu;
+    megler_gfx_host host = *mg_gfx_standin();
+    gpu.install(&host);
+    PreviewSceneFrame submitted;
+    gpu.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int, int) {
+        submitted = frame;
+        return true;
+    });
+    void *canvas = host.canvas_new_scene(host.user, 32, 24);
+    const uint32_t colors[] = {0x80ff0000u, 0xff0000ffu, 0xffffffffu};
+    if (!expect(host.shader_linear(host.user, 0, 0, 10, 0, nullptr, nullptr, 2,
+                                   MEGLER_GFX_TILE_CLAMP) == nullptr,
+                "linear shader rejects null colors"))
+        return 1;
+    void *shader = host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 2, MEGLER_GFX_TILE_CLAMP);
+    if (!expect(canvas && shader, "linear gradient scene setup"))
+        return 1;
+    const float matrix[] = {2, 0, 10, 0, 2, 0};
+    host.shader_matrix(host.user, shader, matrix);
+    megler_gfx_paint paint = {};
+    paint.color = 0x80ffffffu;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = -1;
+    paint.style = MEGLER_GFX_FILL;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    const uint64_t identity[] = {1, 2, 3};
+    host.scene_operation_identity(host.user, canvas, identity, 3);
+    host.clip_rect(host.user, canvas, 3, 4, 20, 18, MEGLER_GFX_CLIP_INTERSECT);
+    host.draw_rect(host.user, canvas, 0, 0, 30, 20, &paint, shader);
+    bool ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1,
+                     "clamped two-stop shader submits ordered scene command");
+    host.shader_free(host.user, shader);
+    if (submitted.size() == 1) {
+        const PreviewSceneCommand command = submitted[0];
+        ok = expect(command.linearGradient.enabled &&
+                    qAbs(command.linearGradient.equation.x() - 0.05f) < 0.00001f &&
+                    qAbs(command.linearGradient.equation.z() + 0.5f) < 0.00001f &&
+                    command.linearGradient.first == QColor::fromRgba(colors[0]) &&
+                    command.linearGradient.last == QColor::fromRgba(colors[1]) &&
+                    qAbs(command.linearGradient.paintAlpha - 128.0 / 255.0) < 0.00001 &&
+                    command.clip == QRectF(3, 4, 17, 14),
+                    "snapshot shader transform, stops, alpha and clip after shader free") && ok;
+    }
+
+    shader = host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 2, MEGLER_GFX_TILE_REPEAT);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    unsupportedDiagnostics.clear();
+    const QtMessageHandler previous = qInstallMessageHandler(captureUnsupportedDiagnostic);
+    host.draw_rect(host.user, canvas, 0, 0, 10, 10, &paint, shader);
+    host.present_scene_frame(host.user, canvas, 32, 24);
+    qInstallMessageHandler(previous);
+    ok = expect(submitted.isEmpty() && unsupportedDiagnostics.contains(
+                    QStringLiteral("Native scene omits unsupported operation: shader")),
+                "repeating gradients remain visibly unsupported") && ok;
+    host.shader_free(host.user, shader);
+    host.canvas_free(host.user, canvas);
+
+    auto rejectShader = [&](void *candidate, const megler_gfx_paint &candidatePaint,
+                            float right, const char *description) {
+        void *testCanvas = host.canvas_new_scene(host.user, 32, 24);
+        if (!candidate || !testCanvas) {
+            if (candidate)
+                host.shader_free(host.user, candidate);
+            if (testCanvas)
+                host.canvas_free(host.user, testCanvas);
+            return expect(false, description);
+        }
+        host.begin_scene_frame(host.user, testCanvas, 32, 24);
+        unsupportedDiagnostics.clear();
+        const QtMessageHandler oldHandler = qInstallMessageHandler(captureUnsupportedDiagnostic);
+        host.draw_rect(host.user, testCanvas, 0, 0, right, 10, &candidatePaint, candidate);
+        host.present_scene_frame(host.user, testCanvas, 32, 24);
+        qInstallMessageHandler(oldHandler);
+        const bool rejected = expect(submitted.isEmpty() && unsupportedDiagnostics.contains(
+                                         QStringLiteral("Native scene omits unsupported operation: shader")),
+                                     description);
+        host.shader_free(host.user, candidate);
+        host.canvas_free(host.user, testCanvas);
+        return rejected;
+    };
+    ok = rejectShader(host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 3,
+                                         MEGLER_GFX_TILE_CLAMP),
+                      paint, 10, "three-stop gradients remain unsupported") && ok;
+    ok = rejectShader(host.shader_radial(host.user, 0, 0, 10, colors, nullptr, 2,
+                                         MEGLER_GFX_TILE_CLAMP),
+                      paint, 10, "radial gradients remain unsupported") && ok;
+    shader = host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 2, MEGLER_GFX_TILE_CLAMP);
+    const float singular[] = {0, 0, 0, 0, 0, 0};
+    host.shader_matrix(host.user, shader, singular);
+    ok = rejectShader(shader, paint, 10, "singular shader matrices remain unsupported") && ok;
+    ok = rejectShader(host.shader_linear(host.user, 0, 0, 1, 0, colors, nullptr, 2,
+                                         MEGLER_GFX_TILE_CLAMP),
+                      paint, 32, "gradients outside the safe varying range remain unsupported") && ok;
+    return ok ? 0 : 1;
+}
+
+int nativeScenePathCommandOnly()
+{
+    PreviewGpuCanvasHost gpuCanvas;
+    megler_gfx_host host = *mg_gfx_standin();
+    gpuCanvas.install(&host);
+
+    QVariantList commands;
+    int submittedWidth = 0;
+    int submittedHeight = 0;
+    gpuCanvas.setNativeSceneFrameCallback([&](const QVariantList &frame, int width, int height) {
+        commands = frame;
+        submittedWidth = width;
+        submittedHeight = height;
+        return true;
+    });
+
+    void *canvas = host.canvas_new_scene(host.user, 32, 32);
+    if (!expect(canvas != nullptr, "scene-only path command canvas allocation"))
+        return 1;
+    host.begin_scene_frame(host.user, canvas, 32, 32);
+    const float path[] = {
+        MEGLER_GFX_PATH_MOVE, 1, 1,
+        MEGLER_GFX_PATH_LINE, 8, 1,
+        MEGLER_GFX_PATH_LINE, 4, 8,
+        MEGLER_GFX_PATH_CLOSE
+    };
+    megler_gfx_paint paint = {};
+    paint.color = 0xffffcc00u;
+    paint.style = MEGLER_GFX_FILL;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = -1;
+    host.draw_path(host.user, canvas, path, sizeof(path) / sizeof(path[0]),
+                   MEGLER_GFX_WINDING, &paint, nullptr);
+    const bool submitted = host.present_scene_frame(host.user, canvas, 32, 32);
+    const QVariantMap command = commands.size() == 1 ? commands.first().toMap() : QVariantMap();
+    const bool ok = expect(submitted && submittedWidth == 32 && submittedHeight == 32 &&
+                           command.value(QStringLiteral("type")).toString() == QLatin1String("path") &&
+                           command.value(QStringLiteral("pathData")).toList().size() == 10 &&
+                           command.value(QStringLiteral("fillRule")).toInt() == MEGLER_GFX_WINDING &&
+                           command.value(QStringLiteral("color")).value<QColor>() == QColor::fromRgba(paint.color),
+                           "scene path draw operation is submitted with its geometry and paint");
+    host.canvas_free(host.user, canvas);
+    return ok ? 0 : 1;
+}
+
+int nativeSceneDeferredRectClipOnly()
+{
+    PreviewGpuCanvasHost gpu;
+    megler_gfx_host host = *mg_gfx_standin();
+    gpu.install(&host);
+    PreviewSceneFrame submitted;
+    gpu.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int, int) {
+        submitted = frame;
+        return true;
+    });
+
+    void *canvas = host.canvas_new_scene(host.user, 32, 32);
+    if (!expect(canvas != nullptr, "deferred clip test canvas allocation"))
+        return 1;
+    host.begin_scene_frame(host.user, canvas, 32, 32);
+    const uint64_t identity[] = {7};
+    host.scene_operation_identity(host.user, canvas, identity, 1);
+    const float triangle[] = {
+        MEGLER_GFX_PATH_MOVE, 0, 0,
+        MEGLER_GFX_PATH_LINE, 20, 0,
+        MEGLER_GFX_PATH_LINE, 10, 20,
+        MEGLER_GFX_PATH_CLOSE
+    };
+    const float translated[] = {1, 0, 3, 0, 1, 4};
+    megler_gfx_paint paint = {};
+    paint.color = 0xff00ff00u;
+    paint.style = MEGLER_GFX_FILL;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = -1;
+
+    host.clip_path(host.user, canvas, triangle, sizeof(triangle) / sizeof(triangle[0]),
+                   MEGLER_GFX_WINDING, MEGLER_GFX_CLIP_INTERSECT);
+    host.clip_rect(host.user, canvas, 2, 3, 14, 15, MEGLER_GFX_CLIP_INTERSECT);
+    host.save(host.user, canvas);
+    host.clip_rect(host.user, canvas, 5, 6, 10, 12, MEGLER_GFX_CLIP_INTERSECT);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    host.restore(host.user, canvas);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    host.set_matrix(host.user, canvas, translated);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    const bool presented = host.present_scene_frame(host.user, canvas, 32, 32);
+
+    const bool matches = presented && submitted.size() == 3 &&
+                           submitted[0].clip == QRectF(5, 6, 5, 6) &&
+                           submitted[0].clipPath.contains(QPointF(15, 2)) &&
+                           !submitted[0].clipPath.contains(QPointF(19, 19)) &&
+                           submitted[1].clip == QRectF(2, 3, 12, 12) &&
+                           submitted[1].clipPath.contains(QPointF(15, 2)) &&
+                           !submitted[1].clipPath.contains(QPointF(19, 19)) &&
+                           submitted[2].clip == QRectF(-1, -1, 12, 12) &&
+                           submitted[2].clipPath.contains(QPointF(5, 4)) &&
+                           !submitted[2].clipPath.contains(QPointF(15, 0));
+    const bool ok = expect(matches,
+                           "deferred rectangle clips preserve nested, saved and transformed clip semantics");
+    host.canvas_free(host.user, canvas);
+    return ok ? 0 : 1;
+}
+
+int nativeSceneBitmapFilterOnly(bool typed)
+{
+    PreviewGpuCanvasHost gpu;
+    const megler_gfx_host *cpu = mg_gfx_standin();
+    megler_gfx_host host = *cpu;
+    gpu.install(&host);
+    PreviewSceneFrame typedFrame;
+    QVariantList variantFrame;
+    if (typed) {
+        gpu.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int, int) {
+            typedFrame = frame;
+            return true;
+        });
+    } else {
+        gpu.setNativeSceneFrameCallback([&](const QVariantList &frame, int, int) {
+            variantFrame = frame;
+            return true;
+        });
+    }
+
+    QImage source(3, 1, QImage::Format_ARGB32_Premultiplied);
+    source.setPixelColor(0, 0, QColor(200, 30, 70, 255));
+    source.setPixelColor(1, 0, QColor(15, 110, 220, 128));
+    source.setPixelColor(2, 0, QColor(90, 50, 20, 0));
+    megler_gfx_image image = {source.constBits(), 3, 1, source.bytesPerLine(), 8321, 1};
+    const float src[] = {0, 0, 3, 1};
+    const float dst[] = {0, 0, 3, 1};
+    megler_gfx_paint paint = {};
+    paint.color = 0x80ffffffu;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = MEGLER_GFX_BLEND_SRC_IN;
+    paint.filter_color = 0x8040c020u;
+
+    void *canvas = host.canvas_new_scene(host.user, 20, 20);
+    if (!expect(canvas != nullptr, "scene bitmap filter canvas"))
+        return 1;
+    host.begin_scene_frame(host.user, canvas, 20, 20);
+    const uint64_t identity[] = {5, 6};
+    host.scene_operation_identity(host.user, canvas, identity, 2);
+    const float matrix[] = {1, 0, 4, 0, 1, 5};
+    host.set_matrix(host.user, canvas, matrix);
+    host.clip_rect(host.user, canvas, 0, 0, 3, 1, MEGLER_GFX_CLIP_INTERSECT);
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+    paint.filter_mode = MEGLER_GFX_BLEND_DST;
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+    paint.filter_mode = MEGLER_GFX_BLEND_SRC_OUT;
+    sceneFilterWarnings = 0;
+    const QtMessageHandler previousHandler = qInstallMessageHandler(captureSceneFilterWarning);
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+    qInstallMessageHandler(previousHandler);
+    bool ok = expect(sceneFilterWarnings == 1, "unsupported filter remains diagnosed");
+    paint.filter_mode = MEGLER_GFX_BLEND_MODULATE;
+    unsupportedDiagnostics.clear();
+    const QtMessageHandler previousDiagnostic = qInstallMessageHandler(captureUnsupportedDiagnostic);
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+    qInstallMessageHandler(previousDiagnostic);
+    ok = expect(unsupportedDiagnostics.contains(
+                    QStringLiteral("Native scene omits unsupported operation: bitmap filter MULTIPLY")) &&
+                NativeSceneUnsupported::occurrenceReport().contains(QStringLiteral("bitmap_filter_multiply=")),
+                "unsupported MULTIPLY bitmap filter uses its fixed category") && ok;
+    ok = expect(host.present_scene_frame(host.user, canvas, 20, 20),
+                "filtered scene frame submitted") && ok;
+    const int count = typed ? typedFrame.size() : variantFrame.size();
+    ok = expect(count == 3, "SRC_IN and identity filters queued; unsupported filter omitted") && ok;
+    if (count == 3) {
+        const QImage tinted = typed ? typedFrame[0].image :
+            variantFrame[0].toMap().value(QStringLiteral("image")).value<QImage>();
+        const QImage again = typed ? typedFrame[1].image :
+            variantFrame[1].toMap().value(QStringLiteral("image")).value<QImage>();
+        const QImage unchanged = typed ? typedFrame[2].image :
+            variantFrame[2].toMap().value(QStringLiteral("image")).value<QImage>();
+        const qreal opacity = typed ? typedFrame[0].opacity :
+            variantFrame[0].toMap().value(QStringLiteral("opacity")).toReal();
+        ok = expect(tinted.cacheKey() == again.cacheKey() && unchanged == source &&
+                    qAbs(opacity - 128.0 / 255.0) < 0.001,
+                    "tint cache, identity filter, and paint alpha") && ok;
+        if (typed) {
+            ok = expect(typedFrame[0].identity == (QVector<quint64>() << 5 << 6) &&
+                        typedFrame[0].subIndex == 0 && typedFrame[1].subIndex == 1 &&
+                        typedFrame[0].matrix.dx() == 4 && typedFrame[0].matrix.dy() == 5 &&
+                        typedFrame[0].clip == QRectF(0, 0, 3, 1) &&
+                        typedFrame[0].sourceRect == QRectF(0, 0, 3, 1),
+                        "tinted command preserves order, identity, transform and clip") && ok;
+        } else {
+            const QVariantMap command = variantFrame[0].toMap();
+            ok = expect(command.value(QStringLiteral("matrix")).toList().at(4).toReal() == 4 &&
+                        command.value(QStringLiteral("clip")).toList().at(2).toReal() == 3 &&
+                        command.value(QStringLiteral("sourceRect")).toRectF() == QRectF(0, 0, 3, 1),
+                        "variant tinted command preserves transform and clip") && ok;
+        }
+
+        QByteArray reference(3 * 4, '\0');
+        void *cpuCanvas = cpu->canvas_new(cpu->user, reference.data(), 3, 1, 12);
+        paint.filter_mode = MEGLER_GFX_BLEND_SRC_IN;
+        cpu->draw_bitmap(cpu->user, cpuCanvas, &image, src, dst, &paint);
+        cpu->canvas_free(cpu->user, cpuCanvas);
+        QImage rendered(3, 1, QImage::Format_ARGB32_Premultiplied);
+        rendered.fill(Qt::transparent);
+        QPainter painter(&rendered);
+        painter.setOpacity(opacity);
+        painter.drawImage(0, 0, tinted);
+        painter.end();
+        const QByteArray actual(reinterpret_cast<const char *>(rendered.constBits()), 12);
+        ok = expect(pixelsMatch(actual, reference, 2),
+                    "SRC_IN tint matches CPU reference including transparent and translucent pixels") && ok;
+
+        QByteArray sceneReference(20 * 20 * 4, '\0');
+        cpuCanvas = cpu->canvas_new(cpu->user, sceneReference.data(), 20, 20, 80);
+        cpu->draw_color(cpu->user, cpuCanvas, 0xff102030u, MEGLER_GFX_BLEND_SRC);
+        cpu->set_matrix(cpu->user, cpuCanvas, matrix);
+        cpu->clip_rect(cpu->user, cpuCanvas, 0, 0, 3, 1, MEGLER_GFX_CLIP_INTERSECT);
+        cpu->draw_bitmap(cpu->user, cpuCanvas, &image, src, dst, &paint);
+        cpu->draw_bitmap(cpu->user, cpuCanvas, &image, src, dst, &paint);
+        paint.filter_mode = MEGLER_GFX_BLEND_DST;
+        cpu->draw_bitmap(cpu->user, cpuCanvas, &image, src, dst, &paint);
+        cpu->canvas_free(cpu->user, cpuCanvas);
+        QImage composite(20, 20, QImage::Format_ARGB32_Premultiplied);
+        composite.fill(QColor(16, 32, 48));
+        QPainter compositePainter(&composite);
+        compositePainter.translate(4, 5);
+        compositePainter.setClipRect(QRectF(0, 0, 3, 1));
+        compositePainter.setOpacity(opacity);
+        compositePainter.drawImage(0, 0, tinted);
+        compositePainter.drawImage(0, 0, again);
+        compositePainter.drawImage(0, 0, unchanged);
+        compositePainter.end();
+        const QByteArray sceneActual(reinterpret_cast<const char *>(composite.constBits()), 20 * 20 * 4);
+        ok = expect(pixelsMatch(sceneActual, sceneReference, 3),
+                    "ordered filtered bitmaps retain clipping and transform in composition") && ok;
+
+        host.begin_scene_frame(host.user, canvas, 20, 20);
+        source.fill(Qt::blue);
+        image.pixels = source.constBits();
+        image.version = 2;
+        host.bitmap_changed(host.user, image.id);
+        paint.filter_mode = MEGLER_GFX_BLEND_SRC_IN;
+        paint.filter_color = 0xffdd3311u;
+        host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+        host.present_scene_frame(host.user, canvas, 20, 20);
+        const QImage updated = typed ? typedFrame[0].image :
+            variantFrame[0].toMap().value(QStringLiteral("image")).value<QImage>();
+        ok = expect(updated.cacheKey() != tinted.cacheKey() &&
+                    updated.pixelColor(0, 0) == QColor(221, 51, 17),
+                    "new bitmap version and tint invalidate cached pixels") && ok;
+        host.begin_scene_frame(host.user, canvas, 20, 20);
+        paint.filter_color = 0xff224466u;
+        host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+        host.present_scene_frame(host.user, canvas, 20, 20);
+        const QImage recolored = typed ? typedFrame[0].image :
+            variantFrame[0].toMap().value(QStringLiteral("image")).value<QImage>();
+        ok = expect(recolored.cacheKey() != updated.cacheKey() &&
+                    recolored.pixelColor(0, 0) == QColor(34, 68, 102),
+                    "a new tint invalidates cached pixels without a bitmap version change") && ok;
+    }
+    host.canvas_free(host.user, canvas);
+
+    source.setPixelColor(0, 0, QColor(200, 30, 70, 255));
+    source.setPixelColor(1, 0, QColor(15, 110, 220, 128));
+    source.setPixelColor(2, 0, QColor(0, 0, 0, 0));
+    image.pixels = source.constBits();
+    image.version = 3;
+    host.bitmap_changed(host.user, image.id);
+    canvas = host.canvas_new_scene(host.user, 20, 20);
+    if (!expect(canvas != nullptr, "SRC_ATOP scene canvas"))
+        return 1;
+    for (const uint32_t filter : {0x0040c020u, 0x8040c020u, 0xff40c020u}) {
+        paint.color = 0x80ffffffu;
+        paint.filter_mode = MEGLER_GFX_BLEND_SRC_ATOP;
+        paint.filter_color = filter;
+        host.begin_scene_frame(host.user, canvas, 20, 20);
+        host.scene_operation_identity(host.user, canvas, identity, 2);
+        host.set_matrix(host.user, canvas, matrix);
+        host.clip_rect(host.user, canvas, 0, 0, 3, 1, MEGLER_GFX_CLIP_INTERSECT);
+        host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+        host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+        paint.filter_mode = MEGLER_GFX_BLEND_SRC_IN;
+        host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+        const bool sent = host.present_scene_frame(host.user, canvas, 20, 20);
+        const int count = typed ? typedFrame.size() : variantFrame.size();
+        if (!expect(sent && count == 3, "SRC_ATOP, cache reuse and SRC_IN commands submitted")) {
+            ok = false;
+            continue;
+        }
+        const QImage atop = typed ? typedFrame[0].image :
+            variantFrame[0].toMap().value(QStringLiteral("image")).value<QImage>();
+        const QByteArray fixturePath = qgetenv("ACL_SRC_ATOP_FIXTURE");
+        if (typed && filter == 0x8040c020u && !fixturePath.isEmpty())
+            ok = expect(atop.save(QString::fromLocal8Bit(fixturePath)),
+                        "write SRC_ATOP GLES test fixture") && ok;
+        const QImage again = typed ? typedFrame[1].image :
+            variantFrame[1].toMap().value(QStringLiteral("image")).value<QImage>();
+        const QImage in = typed ? typedFrame[2].image :
+            variantFrame[2].toMap().value(QStringLiteral("image")).value<QImage>();
+        const qreal opacity = typed ? typedFrame[0].opacity :
+            variantFrame[0].toMap().value(QStringLiteral("opacity")).toReal();
+        ok = expect(atop.cacheKey() == again.cacheKey() && atop.cacheKey() != in.cacheKey() &&
+                    qAbs(opacity - 128.0 / 255.0) < 0.001,
+                    "SRC_ATOP cache distinguishes mode and preserves paint opacity") && ok;
+        if (typed)
+            ok = expect(typedFrame[0].identity == (QVector<quint64>() << 5 << 6) &&
+                        typedFrame[0].subIndex == 0 && typedFrame[1].subIndex == 1 &&
+                        typedFrame[0].matrix.dx() == 4 && typedFrame[0].matrix.dy() == 5 &&
+                        typedFrame[0].clip == QRectF(0, 0, 3, 1) &&
+                        typedFrame[0].sourceRect == QRectF(0, 0, 3, 1),
+                        "SRC_ATOP retains order, identity, transform and clipping") && ok;
+        QByteArray reference(12, '\0');
+        void *cpuCanvas = cpu->canvas_new(cpu->user, reference.data(), 3, 1, 12);
+        paint.filter_mode = MEGLER_GFX_BLEND_SRC_ATOP;
+        cpu->draw_bitmap(cpu->user, cpuCanvas, &image, src, dst, &paint);
+        cpu->canvas_free(cpu->user, cpuCanvas);
+        QImage rendered(3, 1, QImage::Format_ARGB32_Premultiplied);
+        rendered.fill(Qt::transparent);
+        QPainter painter(&rendered);
+        painter.setOpacity(opacity);
+        painter.drawImage(0, 0, atop);
+        painter.end();
+        const QByteArray actual(reinterpret_cast<const char *>(rendered.constBits()), 12);
+        ok = expect(pixelsMatch(actual, reference, 2),
+                    "SRC_ATOP matches CPU reference at transparent and translucent pixels") && ok;
+    }
+    host.canvas_free(host.user, canvas);
+    return ok ? 0 : 1;
+}
+
+int nativeTypedSceneCommandOnly()
+{
+    PreviewGpuCanvasHost gpuCanvas;
+    megler_gfx_host host = *mg_gfx_standin();
+    gpuCanvas.install(&host);
+    PreviewSceneFrame submitted;
+    int submittedWidth = 0;
+    int submittedHeight = 0;
+    gpuCanvas.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int width, int height) {
+        submitted = frame;
+        submittedWidth = width;
+        submittedHeight = height;
+        return true;
+    });
+    void *canvas = host.canvas_new_scene(host.user, 32, 24);
+    if (!expect(canvas && host.scene_operation_identity, "typed scene host callbacks"))
+        return 1;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    const uint64_t firstPath[] = {11, 22, 33};
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    const float matrix[] = {1, 0, 4, 0, 1, 5};
+    host.set_matrix(host.user, canvas, matrix);
+    megler_gfx_paint paint = {};
+    paint.color = 0xff00ff00u;
+    paint.style = MEGLER_GFX_FILL;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = -1;
+    paint.text_size = 12;
+    paint.text_scale_x = 1;
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    host.draw_round_rect(host.user, canvas, 1, 2, 8, 9, 2, 3, &paint, nullptr);
+    const uint64_t secondPath[] = {11, 22, 44};
+    host.scene_operation_identity(host.user, canvas, secondPath, 3);
+    QImage bitmap(2, 2, QImage::Format_ARGB32_Premultiplied);
+    bitmap.fill(Qt::red);
+    megler_gfx_image image = {bitmap.constBits(), 2, 2, bitmap.bytesPerLine(), 0, 7};
+    const float src[] = {0, 0, 2, 2};
+    const float dst[] = {2, 3, 10, 11};
+    bool ok = expect(!host.draw_canvas(host.user, canvas, nullptr, src, dst, &paint),
+                     "scene canvas copy reports unsupported instead of dropping the image");
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &paint);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                             2, 3, 10, 8, 0, 0, MEGLER_GFX_CONTROL_ENABLED, 0xff00ff00u);
+    const uint16_t text[] = {'o', 'k'};
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    const float path[] = {MEGLER_GFX_PATH_MOVE, 1, 1, MEGLER_GFX_PATH_LINE, 5, 1,
+                          MEGLER_GFX_PATH_LINE, 3, 5, MEGLER_GFX_PATH_CLOSE};
+    host.draw_path(host.user, canvas, path, sizeof(path) / sizeof(path[0]),
+                   MEGLER_GFX_WINDING, &paint, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) &&
+                submittedWidth == 32 && submittedHeight == 24 && submitted.size() == 6,
+                "typed frame submits all ordered commands") && ok;
+    if (submitted.size() == 6) {
+        ok = expect(submitted[0].type == PreviewSceneCommand::Rectangle &&
+                    submitted[0].identity == (QVector<quint64>() << 11 << 22 << 33) &&
+                    submitted[0].subIndex == 0 && submitted[1].subIndex == 1 &&
+                    submitted[1].type == PreviewSceneCommand::RoundRectangle &&
+                    submitted[0].matrix.dx() == 4 && submitted[0].matrix.dy() == 5 &&
+                    submitted[0].clip == QRectF(-4, -5, 32, 24) &&
+                    submitted[2].type == PreviewSceneCommand::Bitmap &&
+                    submitted[2].bitmapVersion == 7 &&
+                    submitted[2].image.pixelColor(0, 0) == QColor(Qt::red) &&
+                    submitted[2].identity == (QVector<quint64>() << 11 << 22 << 44) &&
+                    submitted[2].subIndex == 0 &&
+                    submitted[3].type == PreviewSceneCommand::Control &&
+                    submitted[4].type == PreviewSceneCommand::Text &&
+                    submitted[4].text == QLatin1String("ok") &&
+                    submitted[5].type == PreviewSceneCommand::Path &&
+                    submitted[5].pathData.size() == 10,
+                    "typed commands retain payload, operation identity and sub-index") && ok;
+    }
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_PAGE_TITLE, 23);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             2, 3, 10, 8, 0, 0, MEGLER_GFX_SEMANTIC_SECTION_TITLE, 24);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             2, 3, 10, 8, 0, 0, MEGLER_GFX_SEMANTIC_SECTION_TITLE, 24);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_PAGE_TITLE, 23);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 4 &&
+                submitted[0].semanticRole == MEGLER_GFX_SEMANTIC_PAGE_TITLE &&
+                submitted[0].semanticViewId == 23 && submitted[0].semanticBounds == QRectF(1, 2, 20, 10) &&
+                submitted[1].semanticRole == MEGLER_GFX_SEMANTIC_SECTION_TITLE &&
+                submitted[1].semanticViewId == 24 &&
+                submitted[0].semanticOccurrence != 0 &&
+                submitted[1].semanticOccurrence != submitted[0].semanticOccurrence &&
+                submitted[2].semanticOccurrence == submitted[0].semanticOccurrence &&
+                submitted[2].semanticRole == MEGLER_GFX_SEMANTIC_PAGE_TITLE &&
+                submitted[3].semanticRole == 0,
+                "semantic scopes follow the ordered commands, including nested views") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_BUTTON_TEXT, 25);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_CONTROL_ENABLED, 0);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_BUTTON_TEXT, 25);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_BUTTON_TEXT, 25);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_BUTTON_TEXT, 25);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 3 &&
+                submitted[0].type == PreviewSceneCommand::Control &&
+                submitted[0].semanticRole == MEGLER_GFX_SEMANTIC_BUTTON_TEXT &&
+                submitted[0].semanticViewId == 25 &&
+                submitted[0].semanticOccurrence == submitted[1].semanticOccurrence &&
+                submitted[2].semanticViewId == 25 &&
+                submitted[2].semanticOccurrence != submitted[0].semanticOccurrence,
+                "control and text share a view occurrence; repeated draws remain distinct") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             0, 0, 30, 20, 0, 0, MEGLER_GFX_SEMANTIC_TOP_PANEL, 30);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_BUTTON_TEXT, 31);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_BUTTON_TEXT, 31);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             0, 0, 30, 20, 0, 0, MEGLER_GFX_SEMANTIC_TOP_PANEL, 30);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 2 &&
+                submitted[0].semanticRole == MEGLER_GFX_SEMANTIC_BUTTON_TEXT &&
+                submitted[0].panelRole == MEGLER_GFX_SEMANTIC_TOP_PANEL &&
+                submitted[0].panelViewId == 30 && submitted[0].panelOccurrence != 0 &&
+                submitted[1].panelRole == 0,
+                "nested content retains its panel identity without leaking past the panel") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             0, 0, 30, 20, 0, 0, MEGLER_GFX_SEMANTIC_BOTTOM_PANEL, 32);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].panelRole == 0 && submitted[0].panelOccurrence == 0,
+                "unbalanced scope clears panel identity") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_PAGE_TITLE, 23);
+    const float textMatrix[] = {1, 0, 7, 0, 1, 9};
+    host.set_matrix(host.user, canvas, textMatrix);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_END,
+                             1, 2, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_PAGE_TITLE, 23);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].semanticBounds == QRectF(-2, -2, 20, 10) &&
+                submitted[0].matrix.dx() == 7 && submitted[0].matrix.dy() == 9,
+                "semantic bounds follow the text command's coordinate system") && ok;
+    host.set_matrix(host.user, canvas, matrix);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_SEMANTIC_BEGIN,
+                             0, 0, 20, 10, 0, 0, MEGLER_GFX_SEMANTIC_PAGE_TITLE, 23);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].semanticRole == 0, "unbalanced scope discards frame semantics") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].semanticRole == 0, "semantic scopes do not leak across frames") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    ok = expect(host.begin_native_control_fallback && host.end_native_control_fallback &&
+                host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 0.5,
+                                                   MEGLER_GFX_CONTROL_ENABLED | MEGLER_GFX_CONTROL_ACTIVE, 0),
+                "busy control can retain recorded fallback") && ok;
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    host.draw_rect(host.user, canvas, 9, 2, 12, 9, &paint, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 4 &&
+                submitted[0].type == PreviewSceneCommand::Control && submitted[0].hasRecordedFallback &&
+                submitted[0].controlSecondary == 0.5f &&
+                submitted[0].matrix.dx() == 4 && submitted[0].matrix.dy() == 5 &&
+                submitted[1].type == PreviewSceneCommand::Rectangle &&
+                submitted[2].type == PreviewSceneCommand::FallbackEnd &&
+                submitted[3].type == PreviewSceneCommand::Rectangle,
+                "busy marker, original drawing and following graphics retain their order") && ok;
+    for (int kind : {MEGLER_GFX_CONTROL_WIDGET_BUSY, MEGLER_GFX_CONTROL_WIDGET_PROGRESS,
+                     MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE}) {
+        host.begin_scene_frame(host.user, canvas, 32, 24);
+        const float value = kind == MEGLER_GFX_CONTROL_WIDGET_BUSY ? 24
+                          : kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ? 0.25f : 0.6f;
+        const float secondary = kind == MEGLER_GFX_CONTROL_WIDGET_BUSY ? 1
+                              : kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ? 0.75f : 0;
+        ok = expect(host.begin_native_control_fallback(host.user, canvas, kind,
+                                                       1, 2, 20, 10, value, secondary,
+                                                       MEGLER_GFX_CONTROL_ENABLED, 0),
+                    "widget progress captures its Android drawing") && ok;
+        host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+        host.end_native_control_fallback(host.user, canvas);
+        ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 3 &&
+                    submitted[0].controlKind == kind && submitted[0].controlValue == value &&
+                    submitted[0].controlSecondary == secondary && submitted[0].hasRecordedFallback &&
+                    submitted[1].type == PreviewSceneCommand::Rectangle &&
+                    submitted[2].type == PreviewSceneCommand::FallbackEnd,
+                    "widget progress retains its values and ordered fallback") && ok;
+    }
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(!host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
+                                                    1, 2, 20, 20, 1.1f, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
+                                                    1, 2, 20, 20, 0.5f, 1, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
+                                                    1, 2, 0, 20, 0.5f, 0, MEGLER_GFX_CONTROL_ENABLED, 0),
+                "progress circle rejects invalid fraction, secondary and size") && ok;
+    host.present_scene_frame(host.user, canvas, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 1, MEGLER_GFX_CONTROL_ENABLED, 0),
+                "capture begins for SRC_ATOP fallback") && ok;
+    megler_gfx_paint atopPaint = paint;
+    atopPaint.filter_mode = MEGLER_GFX_BLEND_SRC_ATOP;
+    atopPaint.filter_color = 0x800000ffu;
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &atopPaint);
+    host.end_native_control_fallback(host.user, canvas);
+    const bool atopSubmitted = host.present_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(atopSubmitted && submitted.size() == 1 &&
+                submitted[0].type == PreviewSceneCommand::Bitmap &&
+                submitted[0].image.pixelColor(0, 0) == QColor(127, 0, 128),
+                "SRC_ATOP bitmap remains when busy substitution rejects bitmap fallback") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 1, MEGLER_GFX_CONTROL_ENABLED, 0),
+                "capture begins for unsupported bitmap filter") && ok;
+    atopPaint.filter_mode = MEGLER_GFX_BLEND_SRC_OUT;
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    host.draw_bitmap(host.user, canvas, &image, src, dst, &atopPaint);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].type == PreviewSceneCommand::Rectangle,
+                "unsupported bitmap filter still rejects busy control substitution") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(!host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                    1, 2, 10, 10, 0, -0.1f, 0, 0) &&
+                !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                    1, 2, 10, 10, 0, 1.1f, 0, 0) &&
+                host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 1, MEGLER_GFX_CONTROL_ENABLED, 0),
+                "capture validates opacity and accepts visible refresh") && ok;
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    megler_gfx_paint unsupportedPaint = paint;
+    unsupportedPaint.filter_mode = MEGLER_GFX_BLEND_XOR;
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &unsupportedPaint, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].type == PreviewSceneCommand::Rectangle,
+                "unsupported fallback leaves existing scene commands without native substitution") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 1, 0, 0),
+                "capture begins before nested direct control") && ok;
+    host.draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON, 1, 2, 10, 10, 0, 0,
+                             MEGLER_GFX_CONTROL_ENABLED, 0);
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 2 &&
+                submitted[0].type == PreviewSceneCommand::Control && !submitted[0].hasRecordedFallback &&
+                submitted[1].type == PreviewSceneCommand::Rectangle,
+                "nested direct control rejects outer fallback without losing scene commands") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 1, 0, 0),
+                "capture begins before interrupted frame") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                                   1, 2, 10, 10, 0, 1, 0, 0),
+                "new frame resets interrupted capture") && ok;
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 3 &&
+                submitted[0].hasRecordedFallback && submitted[2].type == PreviewSceneCommand::FallbackEnd,
+                "next frame records fresh fallback") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.try_draw_native_control &&
+                !host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                              0, 0, 10, 10, 0, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                                              0, 0, 10, 10, 0, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                                              0, 0, 10, 10, 65536, 0,
+                                              MEGLER_GFX_CONTROL_FALLBACK_COLOR, 0) &&
+                !host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                                              0, 0, 10, 10, 6, 0,
+                                              MEGLER_GFX_CONTROL_FALLBACK_SHAPE, 0) &&
+                !host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_TEXT_FIELD,
+                                              0, 0, 10, 10, 6, 1,
+                                              MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE, 0) &&
+                host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                                             0, 0, 10, 10, 0x8044, 0x5566,
+                                             MEGLER_GFX_CONTROL_FALLBACK_COLOR, 0) &&
+                host.present_scene_frame(host.user, canvas, 32, 24) &&
+                submitted.size() == 1 && submitted[0].controlValue == 0x8044 &&
+                submitted[0].controlSecondary == 0x5566,
+                "conditional native control requires an intact color fallback") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                                            0, 0, 10, 10, 4, 0,
+                                            MEGLER_GFX_CONTROL_FALLBACK_SHAPE, 0x80445566u) &&
+                host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_TEXT_FIELD,
+                                             0, 0, 20, 10, 3, 2,
+                                             MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE, 0xcc112233u) &&
+                host.present_scene_frame(host.user, canvas, 32, 24) &&
+                submitted.size() == 2 && submitted[0].controlValue == 4 &&
+                submitted[0].color == QColor::fromRgba(0x80445566u) &&
+                submitted[1].controlSecondary == 2 &&
+                submitted[1].color == QColor::fromRgba(0xcc112233u),
+                "rounded button and field retain their fallback geometry and color") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    host.draw_color(host.user, canvas, 0xff0000ffu, MEGLER_GFX_BLEND_SRC);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) &&
+                submitted.size() == 1 && submitted[0].color == QColor(Qt::blue) &&
+                submitted[0].rect == QRectF(0, 0, 32, 24),
+                "typed source color replaces earlier commands") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.clip_rect(host.user, canvas, 50, 50, 60, 60, MEGLER_GFX_CLIP_DIFFERENCE);
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) &&
+                submitted.size() == 1 && submitted[0].clip == QRectF(-4, -5, 32, 24),
+                "subtracting an off-screen clip retains visible scene commands") && ok;
+    host.canvas_free(host.user, canvas);
+    canvas = host.canvas_new_scene(host.user, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 48, 36);
+    host.scene_operation_identity(host.user, canvas, firstPath, 3);
+    host.clip_rect(host.user, canvas, 0, 0, 5, 36, MEGLER_GFX_CLIP_DIFFERENCE);
+    host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
+    const bool presentedResized = host.present_scene_frame(host.user, canvas, 48, 36);
+    if (!presentedResized || submitted.size() != 1 || submitted[0].clip != QRectF(5, 0, 43, 36)) {
+        std::fprintf(stderr, "resized difference: presented=%d commands=%d\n",
+                     presentedResized, submitted.size());
+    }
+    ok = expect(presentedResized &&
+                submitted.size() == 1 && submitted[0].clip == QRectF(5, 0, 43, 36),
+                "subtracting an edge uses the current scene dimensions") && ok;
+    host.canvas_free(host.user, canvas);
+    canvas = host.canvas_new_scene(host.user, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.clip_rect(host.user, canvas, 4, 4, 8, 8, MEGLER_GFX_CLIP_DIFFERENCE);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    host.draw_text(host.user, canvas, text, 2, 3, 12, &paint, nullptr, nullptr);
+    ok = expect(!host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUTTON,
+                                             0, 0, 10, 10, 0x8044, 0x5566,
+                                             MEGLER_GFX_CONTROL_FALLBACK_COLOR, 0) &&
+                host.present_scene_frame(host.user, canvas, 32, 24) &&
+                submitted.size() == 2 &&
+                !submitted[0].clipPath.isEmpty() &&
+                submitted[0].clipPath.contains(QPointF(2, 2)) &&
+                !submitted[0].clipPath.contains(QPointF(6, 6)) &&
+                submitted[1].clipPath == submitted[0].clipPath,
+                "complex clips retain their holes and reject unsupported native controls") && ok;
+    host.canvas_free(host.user, canvas);
+    canvas = host.canvas_new_scene(host.user, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.clip_rect(host.user, canvas, 4, 4, 8, 8, MEGLER_GFX_CLIP_DIFFERENCE);
+    const float singular[] = {0, 0, 0, 0, 0, 0};
+    host.set_matrix(host.user, canvas, singular);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.isEmpty(),
+                "non-invertible transforms do not submit an invalid clip") && ok;
+    host.canvas_free(host.user, canvas);
+    canvas = host.canvas_new_scene(host.user, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.clip_rect(host.user, canvas, 4, 4, 8, 8, MEGLER_GFX_CLIP_DIFFERENCE);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    host.save(host.user, canvas);
+    host.clip_rect(host.user, canvas, 0, 0, 16, 16, MEGLER_GFX_CLIP_INTERSECT);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    host.restore(host.user, canvas);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    const float translated[] = {1, 0, 3, 0, 1, 0};
+    host.set_matrix(host.user, canvas, translated);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    const float identity[] = {1, 0, 0, 0, 1, 0};
+    host.set_matrix(host.user, canvas, identity);
+    const bool nativeRejected = !host.try_draw_native_control(
+        host.user, canvas, MEGLER_GFX_CONTROL_BUTTON, 0, 0, 10, 10, 0x8044, 0x5566,
+        MEGLER_GFX_CONTROL_FALLBACK_COLOR, 0);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+    const bool cachePresented = host.present_scene_frame(host.user, canvas, 32, 24);
+    bool cacheCorrect = cachePresented && nativeRejected && submitted.size() == 6;
+    if (cacheCorrect) {
+        cacheCorrect = submitted[0].clipPath == submitted[1].clipPath &&
+                       submitted[0].clipPath == submitted[3].clipPath &&
+                       submitted[0].clipPath == submitted[5].clipPath &&
+                       submitted[2].clip == QRectF(0, 0, 16, 16) &&
+                       !submitted[2].clipPath.contains(QPointF(6, 6)) &&
+                       !submitted[4].clipPath.contains(QPointF(3, 6)) &&
+                       submitted[4].clipPath.contains(QPointF(6, 6));
+    }
+    ok = expect(cacheCorrect,
+                "clip reuse respects changed clips, save/restore, transforms and native fallback") && ok;
+    host.canvas_free(host.user, canvas);
+    for (const int blend : {MEGLER_GFX_BLEND_CLEAR, MEGLER_GFX_BLEND_SRC}) {
+        canvas = host.canvas_new_scene(host.user, 32, 24);
+        host.begin_scene_frame(host.user, canvas, 32, 24);
+        host.scene_operation_identity(host.user, canvas, firstPath, 3);
+        host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
+        host.clip_rect(host.user, canvas, 4, 4, 8, 8, MEGLER_GFX_CLIP_DIFFERENCE);
+        host.draw_color(host.user, canvas, 0xffffffffu, blend);
+        ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) &&
+                    submitted.size() == 1 && submitted[0].color == QColor::fromRgba(paint.color),
+                    "unsupported partial clear or SRC preserves earlier commands") && ok;
+        host.canvas_free(host.user, canvas);
+    }
+    return ok ? 0 : 1;
 }
 
 }
@@ -401,6 +1445,55 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    const bool expectGpuOrdering = argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--gpu-fence-ordering");
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-typed"))
+        return nativeTypedSceneCommandOnly();
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-path"))
+        return nativeScenePathCommandOnly();
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-rect-clip"))
+        return nativeSceneDeferredRectClipOnly();
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-bitmap-filter"))
+        return nativeSceneBitmapFilterOnly(true) || nativeSceneBitmapFilterOnly(false);
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-unsupported"))
+        return nativeSceneUnsupportedOnly();
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-linear-gradient"))
+        return nativeSceneLinearGradientOnly();
+    {
+        mg_java_media_video_draw_begin();
+        bool workerMarked = true;
+        std::thread otherThread([&]() { workerMarked = mg_java_media_video_draw_active(); });
+        otherThread.join();
+        const bool currentMarked = mg_java_media_video_draw_active();
+        mg_java_media_video_draw_end();
+        if (!expect(currentMarked && !workerMarked && !mg_java_media_video_draw_active(),
+                    "video draw marker is scoped to the calling thread"))
+            return 1;
+        VideoBitmapMetrics timing;
+        VideoBitmapReport report;
+        VideoBitmapSample sample;
+        sample.path = VideoBitmapPath::Gpu;
+        sample.total = 10000000;
+        sample.prep = 1000000; sample.setup = 2000000; sample.draw = 3000000;
+        sample.end = 1000000; sample.fence = 1000000; sample.cleanup = 2000000;
+        if (!expect(timing.record(1000000000, sample, &report) && report.frames == 1 &&
+                    report.gpu == 1 && report.cpu == 0 && report.slow == 0 &&
+                    report.total_us == 10000 && report.prep_us == 1000 && report.setup_us == 2000 &&
+                    report.draw_us == 3000 && report.end_us == 1000 && report.fence_us == 1000 &&
+                    report.cleanup_us == 2000, "video bitmap timing phases and threshold"))
+            return 1;
+        sample = {};
+        sample.path = VideoBitmapPath::Cpu;
+        sample.total = 10000001;
+        if (!expect(!timing.record(2000000000, sample, &report), "video bitmap timing groups samples"))
+            return 1;
+        sample.path = VideoBitmapPath::Other;
+        sample.total = 2000000;
+        if (!expect(timing.record(4000000000, sample, &report) && report.interval_ms == 3000 &&
+                    report.frames == 2 && report.cpu == 1 && report.other == 1 && report.slow == 1 &&
+                    report.total_us == 12000 && report.max_us == 10000 && report.prep_us == 0,
+                    "video bitmap timing reports and resets per-path data"))
+            return 1;
+    }
     if (!expect(readbackPixelLayout(), "readback flips rows and preserves BGRA, padding and unaligned buffers"))
         return 1;
     if (!mg_core_init())
@@ -413,10 +1506,10 @@ int main(int argc, char **argv)
     metrics->recordReadbackCacheHit(PreviewGpuReadbackReason::Filter);
     metrics->recordCanvasCopy();
     const QString emptyCache = QStringLiteral(
-        "readback_cache_flush=0 readback_cache_filter=0 readback_cache_self=0 readback_cache_present=0 canvas_copies_gpu=0");
+        "readback_cache_flush=0 readback_cache_filter=0 readback_cache_self=0 readback_cache_present=0 canvas_copies_gpu=0 canvas_copies_direct=0");
     const QString disabledInitial = metrics->takeReport();
     if (!expect(!disabledSample.enabled && disabledInitial.contains(QStringLiteral("frames=0 failed=0 samples=0")) &&
-                disabledInitial.endsWith(emptyCache),
+                disabledInitial.contains(emptyCache),
                 "GPU metrics are disabled by default"))
         return 1;
     metricsEnabled.store(true);
@@ -441,6 +1534,8 @@ int main(int argc, char **argv)
     metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::GpuFailure);
     metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::InvalidBitmap);
     metrics->recordFilterDrawError();
+    metrics->recordCanvasCopy();
+    metrics->recordCanvasCopy(true);
     for (int i = 0; i < 16; ++i) {
         const PreviewGpuMetrics::Sample sample = metrics->beginPresent();
         metrics->finishPresent(i != 3, sample, sample.sampled ? 12 : 0, sample.sampled ? 34 : 0);
@@ -457,10 +1552,10 @@ int main(int argc, char **argv)
                                                "readback_self=5 readback_gl_us=20 readback_convert_us=30 readback_present=0")) &&
     report.contains(QStringLiteral("filter_fallback_mode=1 filter_fallback_blend=1 filter_fallback_self=1 "
                                    "filter_fallback_gles=1 filter_fallback_invalid=1 filter_draw_errors=1")) &&
-                report.endsWith(QStringLiteral(
-                    "readback_cache_flush=1 readback_cache_filter=1 readback_cache_self=1 readback_cache_present=1 canvas_copies_gpu=0")),
+                report.contains(QStringLiteral(
+                    "readback_cache_flush=1 readback_cache_filter=1 readback_cache_self=1 readback_cache_present=1 canvas_copies_gpu=2 canvas_copies_direct=1")),
                 "GPU metrics aggregate sampled timings and failures") ||
-        !expect(metrics->takeReport().endsWith(emptyCache), "GPU cache hits reset after a report"))
+        !expect(metrics->takeReport().contains(emptyCache), "GPU cache hits reset after a report"))
         return 1;
     const PreviewGpuMetrics::Sample stale = metrics->beginPresent();
     const PreviewGpuMetrics::Sample staleReadback = metrics->beginReadback(PreviewGpuReadbackReason::Filter);
@@ -474,7 +1569,7 @@ int main(int argc, char **argv)
                                                        "readback_gl_us=0 readback_convert_us=0 readback_present=0")) &&
                 disabledReport.contains(QStringLiteral("filter_fallback_mode=0 filter_fallback_blend=0 filter_fallback_self=0 "
                                                        "filter_fallback_gles=0 filter_fallback_invalid=0 filter_draw_errors=0")) &&
-                disabledReport.endsWith(emptyCache),
+                disabledReport.contains(emptyCache),
                 "GPU metrics stop and discard pending samples when disabled"))
         return 1;
     metricsEnabled.store(true);
@@ -555,7 +1650,7 @@ int main(int argc, char **argv)
     QOpenGLContext shareContext;
     QSurfaceFormat format = QSurfaceFormat::defaultFormat();
     format.setRenderableType(QSurfaceFormat::OpenGLES);
-    format.setVersion(2, 0);
+    format.setVersion(expectGpuOrdering ? 3 : 2, 0);
     shareSurface.setFormat(format);
     shareSurface.create();
     shareContext.setFormat(format);
@@ -599,6 +1694,113 @@ int main(int argc, char **argv)
         shareContext.doneCurrent();
         return 1;
     };
+
+    QVariantList sceneCommands;
+    int submittedWidth = 0;
+    int submittedHeight = 0;
+    gpuCanvas.setNativeSceneFrameCallback([&](const QVariantList &commands, int frameWidth, int frameHeight) {
+        sceneCommands = commands;
+        submittedWidth = frameWidth;
+        submittedHeight = frameHeight;
+        return true;
+    });
+    void *sceneCanvas = host.canvas_new_scene(host.user, 32, 32);
+    if (!expect(sceneCanvas != nullptr, "native scene canvas allocation without pixel backing"))
+        return failCanvas();
+    host.begin_scene_frame(host.user, sceneCanvas, 32, 32);
+    host.save(host.user, sceneCanvas);
+    const float sceneMatrix[] = { 1, 0, 4, 0, 1, 5 };
+    host.set_matrix(host.user, sceneCanvas, sceneMatrix);
+    host.clip_rect(host.user, sceneCanvas, 0, 0, 24, 24, MEGLER_GFX_CLIP_INTERSECT);
+    host.draw_rect(host.user, sceneCanvas, 1, 2, 12, 10, &paint, nullptr);
+    QImage sceneBitmapImage(2, 2, QImage::Format_ARGB32_Premultiplied);
+    sceneBitmapImage.fill(QColor(200, 40, 20, 255));
+    megler_gfx_image sceneBitmap = {
+        sceneBitmapImage.constBits(), 2, 2, sceneBitmapImage.bytesPerLine(), 7001, 1
+    };
+    megler_gfx_paint sceneBitmapPaint = {};
+    sceneBitmapPaint.color = 0x80ffffffu;
+    sceneBitmapPaint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    sceneBitmapPaint.filter_mode = -1;
+    sceneBitmapPaint.flags = MEGLER_GFX_FILTER_BITMAP;
+    const float sceneBitmapSrc[] = { 0, 0, 2, 2 };
+    const float sceneBitmapDst[] = { 3, 4, 15, 16 };
+    host.draw_bitmap(host.user, sceneCanvas, &sceneBitmap, sceneBitmapSrc, sceneBitmapDst, &sceneBitmapPaint);
+    sceneBitmapImage.fill(QColor(20, 40, 200, 255));
+    sceneBitmap.pixels = sceneBitmapImage.constBits();
+    sceneBitmap.version = 2;
+    host.bitmap_changed(host.user, sceneBitmap.id);
+    host.draw_bitmap(host.user, sceneCanvas, &sceneBitmap, sceneBitmapSrc, sceneBitmapDst, &sceneBitmapPaint);
+    if (!expect(host.try_draw_native_control &&
+                !host.try_draw_native_control(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
+                                              2, 3, 20, 12, 0, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.try_draw_native_control(host.user, sceneCanvas, MEGLER_GFX_CONTROL_BUTTON,
+                                              2, 3, 20, 12, 0x8044, 0x5566,
+                                              MEGLER_GFX_CONTROL_ENABLED | MEGLER_GFX_CONTROL_FALLBACK_COLOR, 0),
+                "untyped scene retains the Android fallback")) {
+        host.canvas_free(host.user, sceneCanvas);
+        return failCanvas();
+    }
+    host.draw_native_control(host.user, sceneCanvas, MEGLER_GFX_CONTROL_BUTTON,
+                             2, 3, 20, 12, 0, 0, MEGLER_GFX_CONTROL_ENABLED, 0xff00ff00u);
+    const uint16_t sceneText[] = { 't', 'e', 's', 't' };
+    paint.text_size = 12;
+    paint.text_scale_x = 1;
+    host.draw_text(host.user, sceneCanvas, sceneText, 4, 2, 16, &paint, nullptr, nullptr);
+    const float scenePath[] = {
+        MEGLER_GFX_PATH_MOVE, 1, 1,
+        MEGLER_GFX_PATH_LINE, 8, 1,
+        MEGLER_GFX_PATH_LINE, 4, 8,
+        MEGLER_GFX_PATH_CLOSE
+    };
+    megler_gfx_paint scenePathPaint = {};
+    scenePathPaint.color = 0xffffcc00u;
+    scenePathPaint.style = MEGLER_GFX_FILL;
+    scenePathPaint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    scenePathPaint.filter_mode = -1;
+    host.draw_path(host.user, sceneCanvas, scenePath, sizeof(scenePath) / sizeof(scenePath[0]),
+                   MEGLER_GFX_WINDING, &scenePathPaint, nullptr);
+    host.restore(host.user, sceneCanvas);
+    const int scenePresentCount = presented.presents;
+    const bool sceneSubmitted = host.present_scene_frame(host.user, sceneCanvas, 32, 32);
+    const QVariantMap sceneRect = sceneCommands.size() > 0 ? sceneCommands.at(0).toMap() : QVariantMap();
+    const QVariantMap sceneBitmapCommand = sceneCommands.size() > 1 ? sceneCommands.at(1).toMap() : QVariantMap();
+    const QVariantMap updatedSceneBitmapCommand = sceneCommands.size() > 2 ? sceneCommands.at(2).toMap() : QVariantMap();
+    const QVariantMap sceneControl = sceneCommands.size() > 3 ? sceneCommands.at(3).toMap() : QVariantMap();
+    const QVariantMap sceneTextCommand = sceneCommands.size() > 4 ? sceneCommands.at(4).toMap() : QVariantMap();
+    const QVariantMap scenePathCommand = sceneCommands.size() > 5 ? sceneCommands.at(5).toMap() : QVariantMap();
+    const QImage copiedSceneBitmap = sceneBitmapCommand.value(QStringLiteral("image")).value<QImage>();
+    const QImage copiedUpdatedSceneBitmap = updatedSceneBitmapCommand.value(QStringLiteral("image")).value<QImage>();
+    const QVariantList sceneTransform = sceneRect.value(QStringLiteral("matrix")).toList();
+    const bool sceneOk = expect(sceneSubmitted && submittedWidth == 32 && submittedHeight == 32 &&
+                                sceneCommands.size() == 6 && sceneRect.value(QStringLiteral("type")).toString() == QLatin1String("rect") &&
+                                sceneRect.value(QStringLiteral("rect")).toList().at(0).toFloat() == 1 &&
+                                sceneTransform.size() == 6 && sceneTransform.at(4).toFloat() == 4 &&
+                                sceneTransform.at(5).toFloat() == 5 &&
+                                sceneBitmapCommand.value(QStringLiteral("type")).toString() == QLatin1String("bitmap") &&
+                                sceneBitmapCommand.value(QStringLiteral("bitmapId")).toUInt() == 7001 &&
+                                sceneBitmapCommand.value(QStringLiteral("bitmapVersion")).toUInt() == 1 &&
+                                sceneBitmapCommand.value(QStringLiteral("sourceRect")).toRectF() == QRectF(0, 0, 2, 2) &&
+                                sceneBitmapCommand.value(QStringLiteral("smooth")).toBool() &&
+                                qAbs(sceneBitmapCommand.value(QStringLiteral("opacity")).toReal() - 128.0 / 255.0) < 0.001 &&
+                                copiedSceneBitmap.size() == QSize(2, 2) &&
+                                copiedSceneBitmap.pixelColor(0, 0) == QColor(200, 40, 20, 255) &&
+                                updatedSceneBitmapCommand.value(QStringLiteral("bitmapVersion")).toUInt() == 2 &&
+                                copiedUpdatedSceneBitmap.pixelColor(0, 0) == QColor(20, 40, 200, 255) &&
+                                sceneControl.value(QStringLiteral("type")).toString() == QLatin1String("control") &&
+                                sceneControl.value(QStringLiteral("kind")).toInt() == MEGLER_GFX_CONTROL_BUTTON &&
+                                sceneTextCommand.value(QStringLiteral("type")).toString() == QLatin1String("text") &&
+                                sceneTextCommand.value(QStringLiteral("text")).toString() == QLatin1String("test") &&
+                                scenePathCommand.value(QStringLiteral("type")).toString() == QLatin1String("path") &&
+                                scenePathCommand.value(QStringLiteral("pathData")).toList().size() == 10 &&
+                                scenePathCommand.value(QStringLiteral("fillRule")).toInt() == MEGLER_GFX_WINDING &&
+                                presented.presents == scenePresentCount,
+                                "native scene submits ordered shapes, bitmap textures, controls, text and paths");
+    host.bitmap_gone(host.user, sceneBitmap.id);
+    host.canvas_free(host.user, sceneCanvas);
+    gpuCanvas.setNativeSceneFrameCallback(PreviewGpuCanvasHost::NativeSceneFrame());
+    if (!sceneOk)
+        return failCanvas();
 
     host.draw_round_rect(host.user, canvas, 4, 4, 60, 60, 14, 14, &paint, nullptr);
     if (!expect(host.present(host.user, canvas, 0, 0, width, height), "direct GPU texture presentation"))
@@ -1741,6 +2943,7 @@ int main(int argc, char **argv)
 
     {
         const uint32_t sourceId = 0x7ffffff1u;
+        metricsEnabled.store(true);
         const int width = 320, height = 480, stride = width * 4;
         QByteArray sourcePixels(stride * height, char(0));
         QByteArray sourceReference(stride * height, char(0));
@@ -1760,6 +2963,7 @@ int main(int argc, char **argv)
         void *cpuTarget = cpuHost->canvas_new(cpuHost->user, targetReference.data(), width, height, stride);
         bool copied = false, noSourceReadback = false, matches = false;
         bool scaledCopied = false, scaledMatches = false;
+        bool gpuFenceOrdering = false;
         bool sampleStateRestored = false;
         bool benchMatches = true;
         qint64 gpuCopyUs = 0, cpuFallbackUs = 0;
@@ -1774,6 +2978,7 @@ int main(int argc, char **argv)
             copyPaint.blend = MEGLER_GFX_BLEND_SRC_OVER;
             copyPaint.filter_mode = -1;
             const float region[] = {0, 0, float(width), float(height)};
+            shareContext.makeCurrent(&shareSurface);
             QOpenGLContext *currentContext = QOpenGLContext::currentContext();
             QOpenGLFunctions *gl = currentContext ? currentContext->functions() : nullptr;
             if (gl) {
@@ -1814,6 +3019,24 @@ int main(int argc, char **argv)
             }
             host.flush(host.user, target);
             scaledMatches = pixelsMatch(targetPixels, targetReference, 2);
+            const int reportsBefore = metricReports.load();
+            const QtMessageHandler beforeFenceReport = qInstallMessageHandler(captureMetric);
+            QThread::msleep(3050);
+            const bool fencePresented = host.present(host.user, target, 0, 0, width, height);
+            const bool fenceReportFinished = QThreadPool::globalInstance()->waitForDone(3000);
+            qInstallMessageHandler(beforeFenceReport);
+            {
+                QMutexLocker lock(&metricReportMutex);
+                gpuFenceOrdering = fencePresented && fenceReportFinished &&
+                    metricReports.load() > reportsBefore &&
+                    lastMetricReport.section(QStringLiteral("fence_gpu_orders="), 1)
+                        .section(QLatin1Char(' '), 0, 0).toULongLong() > 0;
+                if (expectGpuOrdering && !gpuFenceOrdering)
+                    std::fprintf(stderr, "Fence report: presented=%d completed=%d reports=%d/%d %s\n",
+                                 int(fencePresented), int(fenceReportFinished), metricReports.load(),
+                                 reportsBefore, qPrintable(lastMetricReport));
+            }
+            metricsEnabled.store(false);
 
             if (copied) {
                 QByteArray fallbackPixels(stride * height, char(0));
@@ -1863,11 +3086,185 @@ int main(int argc, char **argv)
         if (!expect(copied && noSourceReadback && matches && benchMatches && sampleStateRestored,
                     "cross-context canvas copy stays on GPU and preserves alpha, clipping and blend") ||
             !expect(scaledCopied && scaledMatches,
-                    "cross-context scaled canvas copy preserves alpha, clipping and blend"))
+                    "cross-context scaled canvas copy preserves alpha, clipping and blend") ||
+            !expect(!expectGpuOrdering || gpuFenceOrdering, "cross-context texture access is ordered on the GPU"))
             return 1;
         if (copied)
             std::printf("Cross-context copy benchmark (32 copies, 320x480): GPU=%lld us, forced CPU readback=%lld us\n",
                         static_cast<long long>(gpuCopyUs), static_cast<long long>(cpuFallbackUs));
+    }
+
+    {
+        const uint32_t sourceId = 0x7ffffff2u;
+        const int sw = 29, sh = 23, tw = 37, th = 31;
+        QByteArray sourcePixels(sw * sh * 4, char(0)), sourceReference(sw * sh * 4, char(0));
+        QByteArray targetPixels(tw * th * 4, char(0)), targetReference(tw * th * 4, char(0));
+        void *source = host.canvas_new_bitmap(host.user, sourcePixels.data(), sw, sh, sw * 4, sourceId);
+        void *target = host.canvas_new(host.user, targetPixels.data(), tw, th, tw * 4);
+        void *cpuSource = cpuHost->canvas_new(cpuHost->user, sourceReference.data(), sw, sh, sw * 4);
+        void *cpuTarget = cpuHost->canvas_new(cpuHost->user, targetReference.data(), tw, th, tw * 4);
+        bool copied = false, matches = false, bitmapMatches = false, stateMatches = false;
+        bool batchBound = false, batchRestored = false, batchPixels = false, readBindingPreserved = true;
+        GLuint readSentinel = 0;
+        if (source && target && cpuSource && cpuTarget) {
+            host.draw_color(host.user, source, 0x80602010u, MEGLER_GFX_BLEND_SRC);
+            cpuHost->draw_color(cpuHost->user, cpuSource, 0x80602010u, MEGLER_GFX_BLEND_SRC);
+            megler_gfx_paint detail = paint;
+            detail.color = 0xc010a040u;
+            detail.blend = MEGLER_GFX_BLEND_SRC;
+            host.draw_rect(host.user, source, 7, 5, 14, 11, &detail, nullptr);
+            cpuHost->draw_rect(cpuHost->user, cpuSource, 7, 5, 14, 11, &detail, nullptr);
+            host.draw_color(host.user, target, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            cpuHost->draw_color(cpuHost->user, cpuTarget, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            host.clip_rect(host.user, target, 5, 6, 25, 23, MEGLER_GFX_CLIP_INTERSECT);
+            cpuHost->clip_rect(cpuHost->user, cpuTarget, 5, 6, 25, 23, MEGLER_GFX_CLIP_INTERSECT);
+            megler_gfx_paint copyPaint = paint;
+            copyPaint.color = 0x80ffffffu;
+            copyPaint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+            copyPaint.filter_mode = -1;
+            const float src[] = {3, 2, 22, 18};
+            const float dst[] = {2, 4, 21, 20};
+            copied = host.draw_canvas(host.user, target, source, src, dst, &copyPaint);
+            megler_gfx_image sourceImage = {};
+            sourceImage.pixels = sourceReference.data();
+            sourceImage.width = sw;
+            sourceImage.height = sh;
+            sourceImage.stride = sw * 4;
+            cpuHost->draw_bitmap(cpuHost->user, cpuTarget, &sourceImage, src, dst, &copyPaint);
+            host.flush(host.user, target);
+            matches = pixelsMatch(targetPixels, targetReference, 2);
+            host.draw_color(host.user, target, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            cpuHost->draw_color(cpuHost->user, cpuTarget, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            megler_gfx_image persistentImage = sourceImage;
+            persistentImage.id = sourceId;
+            persistentImage.pixels = sourcePixels.data();
+            presented.onPresent = [&]() {
+                QOpenGLContext *copyContext = QOpenGLContext::currentContext();
+                QOpenGLFunctions *copyGl = copyContext ? copyContext->functions() : nullptr;
+                const GLenum capabilities[] = { GL_STENCIL_TEST, GL_DEPTH_TEST, GL_CULL_FACE, GL_DITHER,
+                                                GL_SAMPLE_COVERAGE, GL_SAMPLE_ALPHA_TO_COVERAGE,
+                                                GL_BLEND, GL_SCISSOR_TEST };
+                GLboolean saved[8] = {};
+                stateMatches = copyGl != nullptr;
+                if (copyGl)
+                    for (int i = 0; i < 8; ++i)
+                        saved[i] = copyGl->glIsEnabled(capabilities[i]);
+                for (int pass = 0; pass < 2; ++pass) {
+                    if (copyGl) {
+                        for (int i = 0; i < 8; ++i) {
+                            const bool enabled = (i < 6) != (pass != 0);
+                            if (enabled) copyGl->glEnable(capabilities[i]);
+                            else copyGl->glDisable(capabilities[i]);
+                        }
+                    }
+                    host.draw_bitmap(host.user, target, &persistentImage, src, dst, &copyPaint);
+                    stateMatches = stateMatches && QOpenGLContext::currentContext() == copyContext;
+                    if (copyGl)
+                        for (int i = 0; i < 8; ++i)
+                            stateMatches = stateMatches && (copyGl->glIsEnabled(capabilities[i]) ==
+                                                             (((i < 6) != (pass != 0)) ? GL_TRUE : GL_FALSE));
+                    cpuHost->draw_bitmap(cpuHost->user, cpuTarget, &sourceImage, src, dst, &copyPaint);
+                }
+                if (copyGl) {
+                    for (int i = 0; i < 8; ++i) {
+                        if (saved[i]) copyGl->glEnable(capabilities[i]);
+                        else copyGl->glDisable(capabilities[i]);
+                    }
+                }
+            };
+            const bool stateTestPresented = host.present(host.user, target, 0, 0, tw, th);
+            presented.onPresent = {};
+            stateMatches = stateMatches && stateTestPresented;
+            mg_java_gfx_set_host(&host);
+            host.draw_color(host.user, target, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            cpuHost->draw_color(cpuHost->user, cpuTarget, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            presented.onPresent = [&]() {
+                QOpenGLContext *context = QOpenGLContext::currentContext();
+                if (context && context->isOpenGLES() && context->format().majorVersion() >= 3) {
+                    QOpenGLFunctions *gl = context->functions();
+                    gl->glGenFramebuffers(1, &readSentinel);
+                    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, readSentinel);
+                }
+            };
+            const bool sentinelPresented = host.present(host.user, target, 0, 0, tw, th);
+            presented.onPresent = {};
+            mg_java_gfx_begin_frame();
+            host.draw_bitmap(host.user, target, &persistentImage, src, dst, &copyPaint);
+            cpuHost->draw_bitmap(cpuHost->user, cpuTarget, &sourceImage, src, dst, &copyPaint);
+            std::thread batchWriter([&]() {
+                host.draw_color(host.user, source, 0x80408020u, MEGLER_GFX_BLEND_SRC);
+                if (host.release_thread)
+                    host.release_thread(host.user);
+            });
+            batchWriter.join();
+            cpuHost->draw_color(cpuHost->user, cpuSource, 0x80408020u, MEGLER_GFX_BLEND_SRC);
+            host.draw_bitmap(host.user, target, &persistentImage, src, dst, &copyPaint);
+            cpuHost->draw_bitmap(cpuHost->user, cpuTarget, &sourceImage, src, dst, &copyPaint);
+            presented.onPresent = [&]() {
+                GLint framebuffer = 0;
+                QOpenGLContext *context = QOpenGLContext::currentContext();
+                if (context)
+                    context->functions()->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+                batchBound = context && framebuffer != 0;
+                if (context && readSentinel) {
+                    GLint readFramebuffer = 0;
+                    context->functions()->glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
+                    readBindingPreserved = static_cast<GLuint>(readFramebuffer) == readSentinel;
+                }
+            };
+            const bool batchPresented = host.present(host.user, target, 0, 0, tw, th);
+            mg_java_gfx_end_frame();
+            presented.onPresent = [&]() {
+                GLint framebuffer = -1;
+                QOpenGLContext *context = QOpenGLContext::currentContext();
+                if (context)
+                    context->functions()->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+                batchRestored = context && framebuffer == 0;
+                if (context && readSentinel) {
+                    GLint readFramebuffer = 0;
+                    QOpenGLFunctions *gl = context->functions();
+                    gl->glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
+                    readBindingPreserved = readBindingPreserved && static_cast<GLuint>(readFramebuffer) == readSentinel;
+                    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                    gl->glDeleteFramebuffers(1, &readSentinel);
+                }
+            };
+            const bool restoredPresented = host.present(host.user, target, 0, 0, tw, th);
+            presented.onPresent = {};
+            mg_java_gfx_set_host(nullptr);
+            host.flush(host.user, target);
+            batchPixels = pixelsMatch(targetPixels, targetReference, 2);
+            batchBound = batchBound && sentinelPresented && batchPresented;
+            batchRestored = batchRestored && restoredPresented;
+            host.draw_color(host.user, source, 0x80602010u, MEGLER_GFX_BLEND_SRC);
+            cpuHost->draw_color(cpuHost->user, cpuSource, 0x80602010u, MEGLER_GFX_BLEND_SRC);
+            host.draw_rect(host.user, source, 7, 5, 14, 11, &detail, nullptr);
+            cpuHost->draw_rect(cpuHost->user, cpuSource, 7, 5, 14, 11, &detail, nullptr);
+            host.draw_color(host.user, target, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            cpuHost->draw_color(cpuHost->user, cpuTarget, 0xff203060u, MEGLER_GFX_BLEND_SRC);
+            host.draw_bitmap(host.user, target, &persistentImage, src, dst, &copyPaint);
+            host.draw_bitmap(host.user, target, &persistentImage, src, dst, &copyPaint);
+            cpuHost->draw_bitmap(cpuHost->user, cpuTarget, &sourceImage, src, dst, &copyPaint);
+            cpuHost->draw_bitmap(cpuHost->user, cpuTarget, &sourceImage, src, dst, &copyPaint);
+            std::thread writer([&]() {
+                host.draw_color(host.user, source, 0xff00ff00u, MEGLER_GFX_BLEND_SRC);
+                if (host.release_thread)
+                    host.release_thread(host.user);
+            });
+            writer.join();
+            host.flush(host.user, target);
+            bitmapMatches = pixelsMatch(targetPixels, targetReference, 2);
+        }
+        if (source) host.canvas_free(host.user, source);
+        if (target) host.canvas_free(host.user, target);
+        if (cpuSource) cpuHost->canvas_free(cpuHost->user, cpuSource);
+        if (cpuTarget) cpuHost->canvas_free(cpuHost->user, cpuTarget);
+        host.bitmap_gone(host.user, sourceId);
+        if (!expect(copied && matches && bitmapMatches && stateMatches,
+                    "offset clipped GPU and persistent bitmap copies preserve GL state and source across a later shared-context write") ||
+            !expect(batchBound && batchRestored && batchPixels && readBindingPreserved,
+                    "frame batch restores framebuffer bindings and preserves clipped blended cross-context copies"))
+            return 1;
     }
 
     QByteArray gpuPixels(benchStride * benchHeight, char(0));
@@ -2030,11 +3427,70 @@ int main(int argc, char **argv)
         QByteArray remotePixels(stride * height, char(0));
         void *canvas = remoteHost.canvas_new(remoteHost.user, remotePixels.data(), width, height, stride);
         const bool unboundAfterCall = !QOpenGLContext::currentContext();
+        QByteArray videoPixels(16 * 16 * 4, char(0));
+        for (int i = 0; i < videoPixels.size(); i += 4) {
+            videoPixels[i + 2] = char(0xff);
+            videoPixels[i + 3] = char(0xff);
+        }
+        megler_gfx_image video = {};
+        video.pixels = videoPixels.data(); video.width = video.height = 16; video.stride = 64;
+        video.id = 0x7ffffff1u;
+        const float videoSrc[] = {0, 0, 16, 16}, videoDst[] = {0, 0, 64, 64};
+        megler_gfx_paint videoPaint = {};
+        videoPaint.color = 0xffffffffu; videoPaint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+        videoPaint.flags = MEGLER_GFX_FILTER_BITMAP; videoPaint.filter_mode = -1;
+        megler_gfx_host cpu = *mg_gfx_standin();
+        QByteArray reference(stride * height, char(0));
+        void *cpuCanvas = cpu.canvas_new(cpu.user, reference.data(), width, height, stride);
+        if (cpuCanvas) {
+            cpu.draw_color(cpu.user, cpuCanvas, 0xff000000u, MEGLER_GFX_BLEND_SRC);
+            cpu.draw_bitmap(cpu.user, cpuCanvas, &video, videoSrc, videoDst, &videoPaint);
+            cpu.flush(cpu.user, cpuCanvas);
+            cpu.canvas_free(cpu.user, cpuCanvas);
+        }
+        const int beforeVideo = remote.releases;
+        if (canvas) {
+            remoteHost.draw_color(remoteHost.user, canvas, 0xff00ff00u, MEGLER_GFX_BLEND_SRC);
+            mg_java_media_video_draw_begin();
+            remoteHost.draw_bitmap(remoteHost.user, canvas, &video, videoSrc, videoDst, &videoPaint);
+            mg_java_media_video_draw_end();
+            remoteHost.flush(remoteHost.user, canvas);
+        }
+        const bool scaledMatches = canvas && cpuCanvas && pixelsMatch(remotePixels, reference, 2);
+        const float croppedDst[] = {-32, 0, 96, 64};
+        cpuCanvas = cpu.canvas_new(cpu.user, reference.data(), width, height, stride);
+        if (cpuCanvas && canvas) {
+            cpu.draw_color(cpu.user, cpuCanvas, 0xff000000u, MEGLER_GFX_BLEND_SRC);
+            cpu.draw_bitmap(cpu.user, cpuCanvas, &video, videoSrc, croppedDst, &videoPaint);
+            cpu.flush(cpu.user, cpuCanvas);
+            remoteHost.draw_color(remoteHost.user, canvas, 0xff00ff00u, MEGLER_GFX_BLEND_SRC);
+            remoteHost.draw_bitmap(remoteHost.user, canvas, &video, videoSrc, croppedDst, &videoPaint);
+            remoteHost.flush(remoteHost.user, canvas);
+        }
+        const bool croppedMatches = cpuCanvas && canvas && pixelsMatch(remotePixels, reference, 2);
+        if (cpuCanvas) cpu.canvas_free(cpu.user, cpuCanvas);
+        remoteHost.bitmap_gone(remoteHost.user, video.id);
+        const bool skippedTemporary = remote.releases == beforeVideo;
+
+        video.id = 0x7ffffff2u;
+        void *videoCanvas = remoteHost.canvas_new_bitmap(remoteHost.user, videoPixels.data(), 16, 16, 64, video.id);
+        if (videoCanvas && canvas) {
+            remoteHost.draw_color(remoteHost.user, videoCanvas, 0xff0000ffu, MEGLER_GFX_BLEND_SRC);
+            remoteHost.flush(remoteHost.user, videoCanvas);
+            remoteHost.draw_bitmap(remoteHost.user, canvas, &video, videoSrc, videoDst, &videoPaint);
+            remoteHost.flush(remoteHost.user, canvas);
+        }
+        const bool scaledGpuSourceMatches = videoCanvas && canvas &&
+            isBgra(remotePixels, width, 32, 32, 255, 0, 0, 255);
+        if (videoCanvas) remoteHost.canvas_free(remoteHost.user, videoCanvas);
+        remoteHost.bitmap_gone(remoteHost.user, video.id);
         const bool canRelease = remoteHost.release_thread != nullptr;
         if (canRelease) remoteHost.release_thread(remoteHost.user);
         const bool unbound = !QOpenGLContext::currentContext();
         if (canvas) remoteHost.canvas_free(remoteHost.user, canvas);
-        if (!expect(canvas && unboundAfterCall && canRelease && unbound,
+        if (!expect(scaledMatches && croppedMatches && skippedTemporary && scaledGpuSourceMatches,
+                    "scaled offscreen bitmap skips the impossible GPU copy and preserves CPU and GPU sources") ||
+            !expect(canvas && unboundAfterCall && canRelease && unbound,
                     "remote worker leaves the offscreen surface unbound and releases its context"))
             return 1;
     }

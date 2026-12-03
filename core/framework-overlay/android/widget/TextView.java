@@ -29,7 +29,7 @@
 // own, getTextDirectionHeuristic names a direction (it was null), and setPrecomputedText sets the text it is given with
 // its spans. The first did nothing, the second gave the view's own paint with a Builder's defaults, the last set a plain
 // string (android/text/PrecomputedText.java here has why they matter).
-// Everything else is the original's, unchanged.
+// The left compound drawable has a hook for confirmed platform choice rows; other drawables remain unchanged.
 package android.widget;
 
 import android.content.Context;
@@ -773,10 +773,11 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
         int vspace = h - cb - ct, hspace = w - cr - cl;
         // compound drawables, centered on their side
         int sx = getScrollX(), sy = getScrollY();
-        if (mDrawables[0] != null) { c.save(); c.translate(sx + getPaddingLeft(), sy + ct + (vspace - dh(0)) / 2); mDrawables[0].draw(c); c.restore(); }
+        if (mDrawables[0] != null) { c.save(); c.translate(sx + getPaddingLeft(), sy + ct + (vspace - dh(0)) / 2); if (!meglerDrawCompoundStart(c, mDrawables[0])) mDrawables[0].draw(c); c.restore(); }
         if (mDrawables[2] != null) { c.save(); c.translate(sx + w - getPaddingRight() - dw(2), sy + ct + (vspace - dh(2)) / 2); mDrawables[2].draw(c); c.restore(); }
         if (mDrawables[1] != null) { c.save(); c.translate(sx + cl + (hspace - dw(1)) / 2, sy + getPaddingTop()); mDrawables[1].draw(c); c.restore(); }
         if (mDrawables[3] != null) { c.save(); c.translate(sx + cl + (hspace - dw(3)) / 2, sy + h - getPaddingBottom() - dh(3)); mDrawables[3].draw(c); c.restore(); }
+        if (megler.NativeTextOverlay.hidesText(this)) return;
         if (mLayout == null || mLayoutDirty) { if (hspace > 0) { mLayout = makeLayout(mTransformed, hspace, false); mLayoutDirty = false; } else return; }
         Layout layout = mLayout;
         boolean hint = mText.length() == 0 && mHint != null;
@@ -815,6 +816,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
             c.drawRect(sx, sy + h - Math.max(2, getResources().getDisplayMetrics().density * 2), sx + w, sy + h, mHighlightPaint);
         }
     }
+    boolean meglerDrawCompoundStart(Canvas c, Drawable drawable) { return false; }
     private int accentColor() {
         TypedValue v = new TypedValue();
         if (getContext().getTheme().resolveAttribute(android.R.attr.colorAccent, v, true) && v.type >= TypedValue.TYPE_FIRST_INT) return v.data;

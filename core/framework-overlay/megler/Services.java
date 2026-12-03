@@ -22,6 +22,7 @@ public final class Services {
     private static final HashMap<String, Service> sRunning = new HashMap<>();
     private static final HashMap<ServiceConnection, String> sBound = new HashMap<>();
     private static final java.util.HashSet<String> sStarted = new java.util.HashSet<>();
+    private static int sPendingStarts;
     private static volatile SharedMicrogClientRouter sSharedMicrogRouter;
     private static final Object sSharedMicrogLock = new Object();
     /* The id of the latest start of each of the app's services (postStart). */
@@ -113,7 +114,7 @@ public final class Services {
     }
     /** Started services and app-owned bindings; excludes services created only to run a job. */
     public static boolean hasBackgroundWork() {
-        synchronized (sStarted) { if (!sStarted.isEmpty()) return true; }
+        synchronized (sStarted) { if (!sStarted.isEmpty() || sPendingStarts != 0) return true; }
         synchronized (sBound) { return !sBound.isEmpty(); }
     }
     private static Manifest.Component find(Intent i) {
@@ -147,21 +148,53 @@ public final class Services {
         return m == null ? null : create(m);
     }
     public static ComponentName start(Context from, Intent i) {
-        SharedMicrogClientRouter shared = sharedRouter(i);
-        if (shared != null) return shared.startService(i);
-        ComponentName external = MicroG.start(from, i);
-        if (external != null) return external;
+        return start(from, i, null);
+    }
+    public static ComponentName startForBackgroundDelivery(Context from, Intent i, Broadcasts.DeliveryCompletion completion) {
+        if (i == null || completion == null || i.getComponent() == null ||
+                !Native.packageName().equals(i.getComponent().getPackageName()) ||
+                (i.getPackage() != null && !Native.packageName().equals(i.getPackage())))
+            throw new IllegalArgumentException("Background service must target this application");
+        return start(from, i, completion);
+    }
+    private static ComponentName start(Context from, Intent i, Broadcasts.DeliveryCompletion completion) {
+        if (completion == null) {
+            SharedMicrogClientRouter shared = sharedRouter(i);
+            if (shared != null) return shared.startService(i);
+            ComponentName external = MicroG.start(from, i);
+            if (external != null) return external;
+        }
         Manifest.Component c = find(i);
-        if (c == null) return null;
-        postStart(sLastStart, c.name, id -> {
-            synchronized (sStarted) { sStarted.add(c.name); }
-            try { Service s = create(c); s.onStartCommand(Processes.forLoader(i, s.getClass().getClassLoader()), 0, id); }
-            catch (Throwable t) {
-                synchronized (sStarted) { sStarted.remove(c.name); }
-                android.util.Log.e("Megler", "service " + c.name + " failed", t);
-            }
-            finally { AppRunner.backgroundWorkChanged(); }
-        });
+        if (c == null) {
+            if (completion != null) completion.finished(false);
+            return null;
+        }
+        synchronized (sStarted) { sPendingStarts++; }
+        AppRunner.backgroundWorkChanged();
+        try {
+            postStart(sLastStart, c.name, id -> {
+                synchronized (sStarted) { sStarted.add(c.name); }
+                boolean success = false;
+                try {
+                    Service s = create(c);
+                    s.onStartCommand(Processes.forLoader(i, s.getClass().getClassLoader()), 0, id);
+                    success = true;
+                }
+                catch (Throwable t) {
+                    synchronized (sStarted) { sStarted.remove(c.name); }
+                    android.util.Log.e("Megler", "service " + c.name + " failed", t);
+                }
+                finally {
+                    synchronized (sStarted) { sPendingStarts--; }
+                    AppRunner.backgroundWorkChanged();
+                    if (completion != null) completion.finished(success);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            synchronized (sStarted) { sPendingStarts--; }
+            AppRunner.backgroundWorkChanged();
+            throw failure;
+        }
         return new ComponentName(Native.packageName(), c.name);
     }
     /*
@@ -178,7 +211,8 @@ public final class Services {
             Integer was = last.get(name);
             int id = was == null ? 1 : was + 1;
             last.put(name, id);
-            MicroG.onMain(() -> start.accept(id));
+            if (!new Handler(Looper.getMainLooper()).post(() -> start.accept(id)))
+                throw new java.util.concurrent.RejectedExecutionException("Service handler rejected start");
         }
     }
     /** Posts the stop when the id is the latest start's, or with none (-1); false when a later start keeps the service. */

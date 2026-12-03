@@ -13,12 +13,30 @@
 #undef main
 
 namespace {
-int engineCalls, applicationCalls, workerCalls;
+int engineCalls, applicationCalls, workerCalls, webViewFlagCalls, engineVersionCalls;
 int graphicsSentinel;
 int expectedArgc;
 char **expectedArgv;
-bool expectedAvailable;
+bool expectedAvailable, expectedEngine, expectedWebView;
 struct CefSubprocessExit {};
+}
+
+void megler_set_webview_available(bool available)
+{
+    assert(available == expectedWebView);
+    ++webViewFlagCalls;
+}
+
+void installNativeWebViewGpuCheck() { assert(engineCalls == 1); }
+void standalone_background_natives(bool enabled, void *, standalone_background_completion) { assert(!enabled); }
+int runStandaloneBackground(int, char **) { ++workerCalls; return 0; }
+void previewInstallThemeIcons() {}
+
+extern "C" int cef_version_info(int entry) { assert(entry >= 4 && entry <= 7); return 40 + entry; }
+void megler_set_webview_engine_version(int major, int minor, int build, int patch)
+{
+    assert(expectedWebView && major == 44 && minor == 45 && build == 46 && patch == 47);
+    ++engineVersionCalls;
 }
 
 namespace Aurora { namespace WebView { namespace WebEngineContext {
@@ -65,7 +83,9 @@ int runApplication(int argc, char **argv, bool available)
 {
     assert(argc == expectedArgc && argv == expectedArgv);
     assert(available == expectedAvailable);
-    assert(engineCalls == (available ? 1 : 0));
+    assert(engineCalls == (expectedEngine ? 1 : 0));
+    assert(webViewFlagCalls == 1);
+    assert(engineVersionCalls == (expectedWebView ? 1 : 0));
     ++applicationCalls;
     return 0;
 }
@@ -75,7 +95,7 @@ int main()
     for (const char *mode : {"", "--microg-service", "--type=renderer", "--preview",
                             "--standalone", "--build-standalone", "--unpack-bundle",
                             "--unpack-store-bundle", "--unpack-store-xapk",
-                            "--shared-microg-worker", "--microg-watchdog"}) {
+                            "--shared-microg-worker", "--microg-watchdog", "--standalone-background"}) {
         char program[] = "manager";
         char argument[64];
         std::strcpy(argument, mode);
@@ -83,17 +103,20 @@ int main()
         expectedArgc = *mode ? 2 : 1;
         expectedArgv = argv;
         expectedAvailable = !*mode || std::strcmp(mode, "--microg-service") == 0;
-        engineCalls = applicationCalls = workerCalls = 0;
+        // A standalone app whose RPM got this CEF-linked binary starts the engine for its android.webkit.WebView.
+        expectedEngine = expectedAvailable || std::strcmp(mode, "--standalone") == 0;
+        expectedWebView = std::strcmp(mode, "--standalone") == 0 || std::strcmp(mode, "--preview") == 0;
+        engineCalls = applicationCalls = workerCalls = webViewFlagCalls = engineVersionCalls = 0;
         try {
             assert(applicationEntry(expectedArgc, argv) == 0);
-            if (std::strcmp(mode, "--shared-microg-worker") == 0 ||
+            if (std::strcmp(mode, "--standalone-background") == 0 || std::strcmp(mode, "--shared-microg-worker") == 0 ||
                 std::strcmp(mode, "--microg-watchdog") == 0)
-                assert(workerCalls == 1 && engineCalls == 0 && applicationCalls == 0);
+                assert(workerCalls == 1 && engineCalls == 0 && applicationCalls == 0 && webViewFlagCalls == 0);
             else
                 assert(applicationCalls == 1);
         } catch (const CefSubprocessExit &) {
             assert(std::strcmp(mode, "--type=renderer") == 0);
-            assert(engineCalls == 1 && applicationCalls == 0 && workerCalls == 0);
+            assert(engineCalls == 1 && applicationCalls == 0 && workerCalls == 0 && webViewFlagCalls == 0);
         }
     }
     std::puts("Report WebView startup ordering and worker isolation OK");

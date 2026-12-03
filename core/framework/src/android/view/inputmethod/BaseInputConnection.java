@@ -2,7 +2,10 @@ package android.view.inputmethod;
 
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.NoCopySpan;
 import android.text.Selection;
+import android.text.Spannable;
+import android.text.Spanned;
 import android.view.KeyEvent;
 import android.view.View;
 
@@ -12,7 +15,8 @@ public class BaseInputConnection implements InputConnection {
     final View mTargetView;
     final boolean mFallbackMode;
     private Editable mDefaultEditable;
-    private int mComposingStart = -1, mComposingEnd = -1, mBatch;
+    private static final Object COMPOSING = new NoCopySpan.Concrete();
+    private int mBatch;
     public BaseInputConnection(View targetView, boolean fullEditor) {
         mIMM = (InputMethodManager) targetView.getContext().getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
         mTargetView = targetView; mFallbackMode = !fullEditor;
@@ -21,10 +25,15 @@ public class BaseInputConnection implements InputConnection {
         if (mDefaultEditable == null) { mDefaultEditable = Editable.Factory.getInstance().newEditable(""); Selection.setSelection(mDefaultEditable, 0); }
         return mDefaultEditable;
     }
-    public static int getComposingSpanStart(android.text.Spannable t) { return -1; }
-    public static int getComposingSpanEnd(android.text.Spannable t) { return -1; }
-    public static void removeComposingSpans(android.text.Spannable t) {}
-    public static void setComposingSpans(android.text.Spannable t) {}
+    public static int getComposingSpanStart(Spannable t) { return t.getSpanStart(COMPOSING); }
+    public static int getComposingSpanEnd(Spannable t) { return t.getSpanEnd(COMPOSING); }
+    public static void removeComposingSpans(Spannable t) {
+        t.removeSpan(COMPOSING);
+        for (Object span : t.getSpans(0, t.length(), Object.class)) {
+            if ((t.getSpanFlags(span) & Spanned.SPAN_COMPOSING) != 0) t.removeSpan(span);
+        }
+    }
+    public static void setComposingSpans(Spannable t) { setComposingSpans(t, 0, t.length()); }
     public boolean beginBatchEdit() { mBatch++; return true; }
     public boolean endBatchEdit() { if (mBatch > 0) mBatch--; return mBatch > 0; }
     public void closeConnection() { finishComposingText(); }
@@ -36,16 +45,53 @@ public class BaseInputConnection implements InputConnection {
         Editable c = getEditable(); if (c == null) return false;
         int a = Selection.getSelectionStart(c), b = Selection.getSelectionEnd(c);
         if (a > b) { int t = a; a = b; b = t; }
-        if (a < 0) a = b = c.length();
-        int de = Math.min(c.length(), b + after);
+        if (a < 0 || b < 0) return false;
+        int ca = getComposingSpanStart(c), cb = getComposingSpanEnd(c);
+        if (ca > cb) { int t = ca; ca = cb; cb = t; }
+        if (ca >= 0 && cb >= 0) { a = Math.min(a, ca); b = Math.max(b, cb); }
+        beginBatchEdit();
+        int ds = (int) Math.max(0L, (long) a - Math.max(0, before));
+        int deleted = a - ds;
+        if (deleted > 0) c.delete(ds, a);
+        b -= deleted;
+        int de = (int) Math.min((long) c.length(), (long) b + Math.max(0, after));
         if (de > b) c.delete(b, de);
-        int ds = Math.max(0, a - before);
-        if (ds < a) c.delete(ds, a);
-        mComposingStart = mComposingEnd = -1;
+        endBatchEdit();
         return true;
     }
-    public boolean deleteSurroundingTextInCodePoints(int before, int after) { return deleteSurroundingText(before, after); }
-    public boolean finishComposingText() { mComposingStart = mComposingEnd = -1; return true; }
+    public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+        Editable c = getEditable(); if (c == null) return false;
+        int a = Selection.getSelectionStart(c), b = Selection.getSelectionEnd(c);
+        if (a > b) { int t = a; a = b; b = t; }
+        if (a < 0 || b < 0) return true;
+        int ca = getComposingSpanStart(c), cb = getComposingSpanEnd(c);
+        if (ca > cb) { int t = ca; ca = cb; cb = t; }
+        if (ca >= 0 && cb >= 0) { a = Math.min(a, ca); b = Math.max(b, cb); }
+        int start = codePointBoundary(c, a, Math.max(0, before), false);
+        int end = codePointBoundary(c, b, Math.max(0, after), true);
+        if (start < 0 || end < 0) return true;
+        beginBatchEdit();
+        int deleted = a - start;
+        if (deleted > 0) c.delete(start, a);
+        if (end > b) c.delete(b - deleted, end - deleted);
+        endBatchEdit();
+        return true;
+    }
+    private static int codePointBoundary(CharSequence text, int position, int count, boolean forward) {
+        int index = position;
+        while (count-- > 0 && (forward ? index < text.length() : index > 0)) {
+            char ch = text.charAt(forward ? index++ : --index);
+            if (forward && Character.isHighSurrogate(ch)) {
+                if (index >= text.length() || !Character.isLowSurrogate(text.charAt(index))) return -1;
+                ++index;
+            } else if (!forward && Character.isLowSurrogate(ch)) {
+                if (index == 0 || !Character.isHighSurrogate(text.charAt(index - 1))) return -1;
+                --index;
+            } else if (Character.isSurrogate(ch)) return -1;
+        }
+        return index;
+    }
+    public boolean finishComposingText() { Editable c = getEditable(); if (c != null) removeComposingSpans(c); return true; }
     public int getCursorCapsMode(int req) { Editable c = getEditable(); if (c == null) return 0; int a = Selection.getSelectionStart(c); return android.text.TextUtils.getCapsMode(c, Math.max(0, a), req); }
     public ExtractedText getExtractedText(ExtractedTextRequest r, int f) { return null; }
     public CharSequence getTextBeforeCursor(int n, int flags) {
@@ -79,7 +125,14 @@ public class BaseInputConnection implements InputConnection {
     public boolean requestCursorUpdates(int m) { return false; }
     public android.os.Handler getHandler() { return null; }
     public boolean setComposingText(CharSequence text, int pos) { replace(text, pos, true); return true; }
-    public boolean setComposingRegion(int s, int e) { mComposingStart = Math.min(s, e); mComposingEnd = Math.max(s, e); return true; }
+    public boolean setComposingRegion(int s, int e) {
+        Editable c = getEditable(); if (c == null) return false;
+        int start = Math.max(0, Math.min(Math.min(s, e), c.length()));
+        int end = Math.max(0, Math.min(Math.max(s, e), c.length()));
+        removeComposingSpans(c);
+        if (start != end) c.setSpan(COMPOSING, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_COMPOSING);
+        return true;
+    }
     public boolean setSelection(int s, int e) { Editable c = getEditable(); if (c == null) return false; int len = c.length(); if (s > len || e > len || s < 0 || e < 0) return true; Selection.setSelection(c, s, e); return true; }
     public boolean sendKeyEvent(KeyEvent e) { mTargetView.dispatchKeyEvent(e); return false; }
     public boolean reportFullscreenMode(boolean e) { return true; }
@@ -94,17 +147,35 @@ public class BaseInputConnection implements InputConnection {
     private void replace(CharSequence text, int newCursor, boolean composing) {
         Editable c = getEditable(); if (c == null) return;
         int a, b;
-        if (mComposingStart >= 0) { a = mComposingStart; b = mComposingEnd; }
+        a = getComposingSpanStart(c); b = getComposingSpanEnd(c);
+        if (a >= 0 && b >= 0) { if (b < a) { int t = a; a = b; b = t; } }
         else { a = Selection.getSelectionStart(c); b = Selection.getSelectionEnd(c); if (a < 0) a = 0; if (b < 0) b = 0; if (b < a) { int t = a; a = b; b = t; } }
         a = Math.min(a, c.length()); b = Math.min(b, c.length());
+        removeComposingSpans(c);
         int cursor = newCursor > 0 ? b + newCursor - 1 : a + newCursor;
         if (cursor < 0) cursor = 0; if (cursor > c.length()) cursor = c.length();
         Selection.setSelection(c, cursor);
+        if (composing) c.setSpan(COMPOSING, a, b, Spanned.SPAN_INCLUSIVE_INCLUSIVE | Spanned.SPAN_COMPOSING);
         c.replace(a, b, text);
-        if (composing) { mComposingStart = a; mComposingEnd = Math.min(a + text.length(), c.length()); } else { mComposingStart = mComposingEnd = -1; }
+        if (composing) {
+            int start = c.getSpanStart(COMPOSING), end = c.getSpanEnd(COMPOSING);
+            if (start >= 0 && end > start)
+                c.setSpan(COMPOSING, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_COMPOSING);
+            else c.removeSpan(COMPOSING);
+        }
     }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
-    public static void setComposingSpans(android.text.Spannable p0, int p1, int p2) {}
+    public static void setComposingSpans(Spannable text, int start, int end) {
+        for (Object span : text.getSpans(start, end, Object.class)) {
+            if (span == COMPOSING) continue;
+            int flags = text.getSpanFlags(span);
+            if ((flags & (Spanned.SPAN_COMPOSING | Spanned.SPAN_POINT_MARK_MASK))
+                    != (Spanned.SPAN_COMPOSING | Spanned.SPAN_EXCLUSIVE_EXCLUSIVE))
+                text.setSpan(span, text.getSpanStart(span), text.getSpanEnd(span),
+                        (flags & ~Spanned.SPAN_POINT_MARK_MASK) | Spanned.SPAN_COMPOSING | Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        text.setSpan(COMPOSING, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_COMPOSING);
+    }
     public void endComposingRegionEditInternal() {}
     public boolean replaceText(int p0, int p1, java.lang.CharSequence p2, int p3, android.view.inputmethod.TextAttribute p4) { return false; }
     // ---- end of generated members

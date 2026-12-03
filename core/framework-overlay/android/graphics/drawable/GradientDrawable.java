@@ -8,8 +8,8 @@
 // whatever colour I am tinted": Material's TabLayout tints its tabIndicator drawable with tabIndicatorColor exactly so. The
 // original drew a fill only for a solid or a gradient, so such a shape drew nothing. In Device Info the indicator is a
 // rounded rectangle the height of the tab, in the theme's primary colour, behind the selected tab, whose label is white to
-// be read on it: with no indicator the label "Dashboard" was white on the screen's near-white. Everything else is the
-// original's, unchanged.
+// be read on it: with no indicator the label "Dashboard" was white on the screen's near-white. Native button helpers
+// also identify and capture safe solid backgrounds.
 package android.graphics.drawable;
 
 import android.content.res.ColorStateList;
@@ -59,6 +59,15 @@ public class GradientDrawable extends Drawable {
     public void setColor(int c) { mSolid = ColorStateList.valueOf(c); mColors = null; mShaderDirty = true; invalidateSelf(); }
     public void setColor(ColorStateList c) { mSolid = c; mColors = null; mShaderDirty = true; invalidateSelf(); }
     public ColorStateList getColor() { return mSolid; }
+    public boolean meglerSimpleButtonBackground() {
+        return mShape == RECTANGLE && mSolid != null && mColors == null
+                && (mStrokeWidth <= 0 || mStrokeColor == null) && mRadii == null
+                && !Float.isNaN(mRadius) && !Float.isInfinite(mRadius)
+                && getColorFilter() == null && meglerTintList() == null;
+    }
+    public int meglerSimpleButtonColor() {
+        return alpha(mSolid.getColorForState(getState(), mSolid.getDefaultColor()), mAlpha);
+    }
     public void setCornerRadius(float r) { mRadius = Math.max(0, r); mRadii = null; invalidateSelf(); }
     public float getCornerRadius() { return mRadius; }
     public void setCornerRadii(float[] r) { mRadii = r; invalidateSelf(); }

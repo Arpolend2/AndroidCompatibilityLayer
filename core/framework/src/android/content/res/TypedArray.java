@@ -9,6 +9,7 @@ public class TypedArray implements AutoCloseable {
     private final Resources mRes;
     private final Resources.Theme mTheme;
     private final TypedValue[] mValues;
+    private boolean[] mPlatformDefaults;
     private int[] mIndices = new int[4];
     private int mIndexCount;
     XmlBlock.Parser mXml;
@@ -16,13 +17,20 @@ public class TypedArray implements AutoCloseable {
 
     TypedArray(Resources r, Resources.Theme t, int n) { mRes = r; mTheme = t; mValues = new TypedValue[n]; }
     void set(int i, TypedValue v) {
+        set(i, v, false);
+    }
+    void set(int i, TypedValue v, boolean platformDefault) {
         TypedValue c = new TypedValue();
         c.setTo(v);
         c.resourceId = v.resourceId;
         c.changingConfigurations = v.changingConfigurations;
         if (mValues[i] == null) { if (mIndexCount == mIndices.length) mIndices = java.util.Arrays.copyOf(mIndices, mIndexCount * 2); mIndices[mIndexCount++] = i; }
         mValues[i] = c;
+        if (platformDefault && mPlatformDefaults == null) mPlatformDefaults = new boolean[mValues.length];
+        if (mPlatformDefaults != null) mPlatformDefaults[i] = platformDefault;
     }
+    /** Whether this value is a proven platform-provided widget default rather than an application choice. */
+    public boolean meglerIsPlatformDefault(int i) { return mPlatformDefaults != null && i >= 0 && i < mPlatformDefaults.length && mPlatformDefaults[i]; }
     public int length() { return mValues.length; }
     public int getIndexCount() { return mIndexCount; }
     /**

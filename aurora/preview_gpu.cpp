@@ -1,6 +1,7 @@
 #include "preview_gpu.h"
 #include "preview_gpu_order.h"
 #include "preview_gpu_snapshot.h"
+#include "native_scene_timings.h"
 #include "store_worker_teardown.h"
 
 #include <QElapsedTimer>
@@ -29,11 +30,14 @@ struct GpuRoot : QSGNode {
     quint64 nativeGeneration = 0;
     QSGTexture *views = nullptr;
     QSGTexture *canvas = nullptr;
+    QSGTexture *heldCanvas = nullptr;
     QPointer<QOpenGLContext> canvasContext;
+    QPointer<QOpenGLContext> heldCanvasContext;
     QSGTexture *layers[LayerCount] = {};
     QSGTexture *opaque[LayerCount] = {};
     quint64 viewsRevision = 0;
     quint64 canvasRevision = 0;
+    quint64 heldCanvasRevision = 0;
     quint64 layerGeneration[LayerCount] = {};
     bool java = false;
 
@@ -54,6 +58,7 @@ struct GpuRoot : QSGNode {
         delete native;
         delete views;
         delete canvas;
+        delete heldCanvas;
         for (int i = 0; i < LayerCount; ++i) {
             delete layers[i];
             delete opaque[i];
@@ -142,6 +147,7 @@ PreviewGpuState::~PreviewGpuState()
 {
     if (traceTeardown) traceStoreWorkerTeardown("releasing GPU frame state");
     dmaBufFrame.close();
+    aurora_egl_capture_context_release(&captureContext);
     aurora_egl_frame_release(&frame);
     aurora_egl_frame_release(&opaqueFrame);
     if (traceTeardown) traceStoreWorkerTeardown("GPU frame release complete");
@@ -151,6 +157,56 @@ QString PreviewGpuState::lastFailure() const
 {
     QMutexLocker lock(&mutex);
     return failureReason;
+}
+
+bool PreviewGpuState::canCaptureSingleCanvas() const
+{
+    return backCaptureStatus() == BackCaptureReady;
+}
+
+bool PreviewGpuState::canCaptureRemoteCanvas() const
+{
+    QMutexLocker lock(&mutex);
+    if (!active || !nativeFrame || !dmaBufCanvas || canvasPending || pending || dmaBufPending || java)
+        return false;
+    for (int i = 0; i < LayerCount; ++i)
+        if (!layers[i].rect.isEmpty()) return false;
+    return true;
+}
+
+PreviewGpuState::BackCaptureStatus PreviewGpuState::backCaptureStatus() const
+{
+    QMutexLocker lock(&mutex);
+    if (canvasPending || pending || dmaBufPending) return BackCapturePending;
+    if (nativeFrame) return BackCaptureLayers;
+    for (int i = 0; i < LayerCount; ++i)
+        if (!layers[i].rect.isEmpty()) return BackCaptureLayers;
+    if (!active || !canvasMode || !canvasAccepted) return BackCaptureNoCanvas;
+    return BackCaptureReady;
+}
+
+bool PreviewGpuState::holdCanvasFrame()
+{
+    QMutexLocker lock(&mutex);
+    if (!active || !canvasMode || !canvasNodeTexture ||
+        nativeFrame || dmaBufCanvas || java)
+        return false;
+    for (int i = 0; i < LayerCount; ++i)
+        if (!layers[i].rect.isEmpty()) return false;
+    canvasFrameHold = true;
+    return true;
+}
+
+void PreviewGpuState::releaseCanvasFrameHold()
+{
+    QMutexLocker lock(&mutex);
+    canvasFrameHold = false;
+}
+
+bool PreviewGpuState::canvasFrameHeld() const
+{
+    QMutexLocker lock(&mutex);
+    return canvasFrameHold;
 }
 
 bool PreviewGpuState::requestFramePairCapture(quint64 sequence)
@@ -294,6 +350,7 @@ bool PreviewGpuState::presentCanvas(uint32_t texture, int width, int height, QOb
     canvasSize = QSize(width, height);
     canvasMode = true;
     nativeFrame = false;
+    dmaBufCanvas = false;
     canvasPending = true;
     canvasAccepted = false;
     active = true;
@@ -327,11 +384,13 @@ bool PreviewGpuState::presentCanvas(uint32_t texture, int width, int height, QOb
     return generation == currentGeneration && canvasCompleted >= revision && canvasAccepted;
 }
 
-bool PreviewGpuState::releaseCanvasTexture(uint32_t texture, QObject *notifier)
+bool PreviewGpuState::releaseCanvasTexture(uint32_t texture, QObject *notifier,
+                                          const std::function<void()> &beforeRelease)
 {
     QMutexLocker lock(&mutex);
     if (!texture || (texture != canvasTexture && texture != canvasNodeTexture))
         return true;
+    if (beforeRelease) beforeRelease();
     canvasTexture = 0;
     canvasSize = QSize();
     canvasMode = false;
@@ -407,6 +466,9 @@ int PreviewGpuState::submit(EGLDisplay display, EGLSurface surface, int width, i
     QImage capturedBefore;
     QString captureError;
     AuroraEglFrameResult result;
+    QMutexLocker captureLock(&captureMutex);
+    QElapsedTimer transportTimer;
+    transportTimer.start();
     const bool captureDimensionsValid = width > 0 && height > 0 &&
         width <= MaximumCaptureDimension && height <= MaximumCaptureDimension &&
         static_cast<qint64>(width) * height * 4 <= MaximumCaptureBytes;
@@ -424,18 +486,22 @@ int PreviewGpuState::submit(EGLDisplay display, EGLSurface surface, int width, i
         } else {
             captureError = QString::fromLatin1(readbackFailure[0] ? readbackFailure : "source GL readback failed");
             if (result != AURORA_EGL_FRAME_CONTEXT_LOST)
-                result = aurora_egl_frame_capture(display, surface, width, height, layer < 0, &captured,
+                result = aurora_egl_frame_capture_cached(&captureContext, display, surface, width, height, layer < 0, &captured,
                                                   transferFailure, sizeof(transferFailure));
         }
     } else {
         if (captureThisFrame)
             captureError = QStringLiteral("GL frame is empty or exceeds the diagnostic size limit");
-        result = aurora_egl_frame_capture(display, surface, width, height, layer < 0, &captured,
+        result = aurora_egl_frame_capture_cached(&captureContext, display, surface, width, height, layer < 0, &captured,
                                           transferFailure, sizeof(transferFailure));
     }
     if (result == AURORA_EGL_FRAME_READY && layer >= 0)
-        result = aurora_egl_frame_capture(display, surface, width, height, 1, &capturedOpaque,
+        result = aurora_egl_frame_capture_cached(&captureContext, display, surface, width, height, 1, &capturedOpaque,
                                           transferFailure, sizeof(transferFailure));
+    NativeSceneTimings::instance().transportFinished(transportTimer.nsecsElapsed(),
+        result == AURORA_EGL_FRAME_READY ? quint64(width) * height * 4 * (layer >= 0 ? 2 : 1) : 0,
+        result == AURORA_EGL_FRAME_READY);
+    captureLock.unlock();
     if (result != AURORA_EGL_FRAME_READY) {
         aurora_egl_frame_release(&captured);
         aurora_egl_frame_release(&capturedOpaque);
@@ -478,6 +544,7 @@ int PreviewGpuState::submit(EGLDisplay display, EGLSurface surface, int width, i
         java = true;
     } else {
         nativeFrame = false;
+        dmaBufCanvas = false;
         java = false;
         canvasMode = false;
         canvasTexture = 0;
@@ -601,6 +668,8 @@ void PreviewGpuState::clearLocked()
     ++generation;
     active = java = false;
     nativeFrame = false;
+    dmaBufCanvas = false;
+    canvasFrameHold = false;
     const bool hadCanvas = canvasTexture || canvasNodeTexture || canvasPending;
     canvasMode = false;
     canvasPending = hadCanvas;
@@ -656,8 +725,9 @@ void PreviewGpuState::invalidate()
     consumerContext = nullptr;
 }
 
-PreviewGpuItem::PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQuickItem *parent)
-    : QQuickItem(parent), m_state(state)
+PreviewGpuItem::PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQuickItem *parent,
+                               bool contextOnly)
+    : QQuickItem(parent), m_state(state), m_contextOnly(contextOnly)
 {
     setFlag(ItemHasContents, true);
     setAcceptedMouseButtons(Qt::NoButton);
@@ -702,8 +772,21 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
     QOpenGLContext *context = QOpenGLContext::currentContext();
     m_state->consumerContext = context && context->isOpenGLES() ? context : nullptr;
     m_state->consumerDisplay = context && context->isOpenGLES() ? eglGetCurrentDisplay() : EGL_NO_DISPLAY;
+    if (m_contextOnly) {
+        delete oldNode;
+        return nullptr;
+    }
     GpuRoot *root = static_cast<GpuRoot *>(oldNode);
     if (!root) root = new GpuRoot;
+    if (!m_state->canvasFrameHold && root->heldCanvas) {
+        delete root->canvas;
+        root->canvas = root->heldCanvas;
+        root->canvasContext = root->heldCanvasContext;
+        root->canvasRevision = root->heldCanvasRevision;
+        root->heldCanvas = nullptr;
+        root->heldCanvasContext = nullptr;
+        root->heldCanvasRevision = 0;
+    }
     clearChildren(root->clip);
     if (m_state->pending) {
         const int layer = m_state->pendingLayer;
@@ -731,6 +814,7 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
                 root->native = first;
                 m_state->java = false;
                 m_state->nativeFrame = true;
+                m_state->dmaBufCanvas = false;
             } else {
                 delete root->layers[layer];
                 delete root->opaque[layer];
@@ -802,6 +886,7 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
             root->nativeChannel = channel;
             root->nativeGeneration = generation;
             m_state->nativeFrame = true;
+            m_state->dmaBufCanvas = true;
             m_state->java = false;
             m_state->canvasMode = false;
             m_state->canvasTexture = 0;
@@ -821,25 +906,37 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
     }
     if (m_state->canvasPending) {
         const quint64 revision = m_state->canvasRevision;
+        const bool holdPublication = m_state->canvasFrameHold && root->canvas;
         if (m_state->canvasMode && m_state->canvasTexture && !m_state->canvasSize.isEmpty()
             && window() && m_state->consumerContext && m_state->consumerContext->isOpenGLES()) {
             QOpenGLFunctions *gl = context->functions();
-            const GLuint reusable = root->canvas && root->canvasContext == context &&
-                                    root->canvas->textureSize() == m_state->canvasSize
-                ? static_cast<GLuint>(root->canvas->textureId()) : 0;
+            QSGTexture *reusableTexture = holdPublication ? root->heldCanvas : root->canvas;
+            const QPointer<QOpenGLContext> reusableContext =
+                holdPublication ? root->heldCanvasContext : root->canvasContext;
+            const GLuint reusable = reusableTexture && reusableContext == context &&
+                                    reusableTexture->textureSize() == m_state->canvasSize
+                ? static_cast<GLuint>(reusableTexture->textureId()) : 0;
             // Both the previous draw and this copy execute in the Qt context, in GL command order.
             const GLuint snapshot = previewGpuSnapshot(gl, m_state->canvasTexture,
                                                        m_state->canvasSize.width(), m_state->canvasSize.height(), reusable);
             QQuickWindow::CreateTextureOptions options(QQuickWindow::TextureHasAlphaChannel);
             options |= QQuickWindow::TextureOwnsGLTexture;
-            QSGTexture *canvas = snapshot == reusable && reusable ? root->canvas
+            QSGTexture *canvas = snapshot == reusable && reusable ? reusableTexture
                 : snapshot ? window()->createTextureFromId(snapshot, m_state->canvasSize, options) : nullptr;
             if (canvas) {
-                if (canvas != root->canvas)
-                    delete root->canvas;
-                root->canvas = canvas;
-                root->canvasContext = context;
-                root->canvasRevision = revision;
+                if (holdPublication) {
+                    if (canvas != root->heldCanvas)
+                        delete root->heldCanvas;
+                    root->heldCanvas = canvas;
+                    root->heldCanvasContext = context;
+                    root->heldCanvasRevision = revision;
+                } else {
+                    if (canvas != root->canvas)
+                        delete root->canvas;
+                    root->canvas = canvas;
+                    root->canvasContext = context;
+                    root->canvasRevision = revision;
+                }
                 m_state->canvasNodeTexture = m_state->canvasTexture;
                 m_state->canvasAccepted = true;
                 m_state->active = true;
@@ -850,9 +947,15 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
                 m_state->failureReason = QStringLiteral("Qt could not copy the GPU Canvas texture");
             }
         } else {
-            delete root->canvas;
-            root->canvas = nullptr;
-            root->canvasContext = nullptr;
+            if (!holdPublication) {
+                delete root->canvas;
+                root->canvas = nullptr;
+                root->canvasContext = nullptr;
+            }
+            delete root->heldCanvas;
+            root->heldCanvas = nullptr;
+            root->heldCanvasContext = nullptr;
+            root->heldCanvasRevision = 0;
             root->canvasRevision = revision;
             m_state->canvasNodeTexture = 0;
             m_state->canvasTexture = 0;
@@ -865,13 +968,18 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
         m_state->canvasCompleted = revision;
         m_state->finished.wakeAll();
     }
-    if (!m_state->canvasMode && root->canvas) {
+    if (!m_state->canvasMode && !m_state->canvasFrameHold) {
         delete root->canvas;
         root->canvas = nullptr;
         root->canvasContext = nullptr;
+        delete root->heldCanvas;
+        root->heldCanvas = nullptr;
+        root->heldCanvasContext = nullptr;
+        root->heldCanvasRevision = 0;
         m_state->canvasNodeTexture = 0;
     }
-    if (!m_state->active) {
+    const bool displayCanvas = m_state->canvasMode || (m_state->canvasFrameHold && root->canvas);
+    if (!m_state->active && !displayCanvas) {
         failCapture(QStringLiteral("Qt scene graph did not produce a composed frame"));
         delete root;
         return nullptr;
@@ -882,6 +990,7 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
         delete root->native;
         root->native = nullptr;
         m_state->nativeFrame = false;
+        m_state->dmaBufCanvas = false;
     }
     if (m_state->java && !m_state->canvasMode && root->viewsRevision != m_state->viewsRevision) {
         QSGTexture *views = window() && !m_state->views.isNull() ?
@@ -900,7 +1009,8 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
             return nullptr;
         }
     }
-    const QSize sourceSize = m_state->canvasMode ? m_state->canvasSize
+    const QSize sourceSize = displayCanvas
+        ? (root->canvas ? root->canvas->textureSize() : m_state->canvasSize)
         : m_state->java ? m_state->views.size() : root->native ? root->native->textureSize() : QSize();
     root->background->setRect(sourceSize.isEmpty() ? QRectF() : boundingRect());
     const QSizeF size = QSizeF(sourceSize).scaled(boundingRect().size(), Qt::KeepAspectRatio);
@@ -909,7 +1019,7 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
     root->clip->markDirty(QSGNode::DirtyGeometry);
     root->clip->setClipRect(target);
     if (!m_state->java) {
-        if (m_state->canvasMode)
+        if (displayCanvas)
             addTexture(root->clip, root->canvas, target, true, true);
         else
             addTexture(root->clip, root->native, target, true);
@@ -925,7 +1035,7 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
         for (int i = 0; i < count; ++i) {
             const int layer = order[i];
             if (layer < 0) {
-                if (m_state->canvasMode)
+                if (displayCanvas)
                     addTexture(root->clip, root->canvas, target, true, true);
                 else
                     addTexture(root->clip, root->views, target, false);

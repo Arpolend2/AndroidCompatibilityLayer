@@ -2876,8 +2876,24 @@ public class WebView extends AbsoluteLayout
         mProvider.getViewDelegate().onWindowVisibilityChanged(visibility);
     }
 
+    /** @hide */ public final boolean meglerUsesAuroraScene() {
+        return mProvider instanceof megler.AuroraWebViewSession.Owner;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
+        if (meglerUsesAuroraScene()) {
+            megler.AuroraWebViewSession session = ((megler.AuroraWebViewSession.Owner) mProvider).auroraWebViewSession();
+            int id = session != null ? session.id() : 0;
+            if (id > 0 && canvas.isHardwareAccelerated() && getWidth() > 0 && getHeight() > 0 &&
+                    !canvas.drawAuroraNativeControl(megler.Gfx.CONTROL_WEBVIEW, getScrollX(), getScrollY(),
+                            getWidth(), getHeight(), 0, getResources().getDisplayMetrics().density, id, 0)
+                    && !mMeglerMarkerRejected) {
+                mMeglerMarkerRejected = true;
+                Log.w("WebView", "Native WebView: GPU scene marker rejected");
+            }
+            return;
+        }
         // Megler: a canvas that says it is hardware-accelerated -- a view list's, the shell's on the graphics processor, the
         // window's frame where the WebView is a child of the window's root (View.drawFromParent, megler.ViewRoot.ScreenCanvas,
         // where megler.WebFunctors.on) -- is drawn by Chromium through the platform's draw functor
@@ -2922,6 +2938,7 @@ public class WebView extends AbsoluteLayout
     // functor failed to be drawn.
     private static WebView sMeglerDrawing;
     private boolean mMeglerFunctorFailed, mMeglerFunctorAsked;
+    private boolean mMeglerMarkerRejected;
     private static int sMeglerTrace = -1;
     private int mMeglerTraced;
 

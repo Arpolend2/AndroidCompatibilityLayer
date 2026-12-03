@@ -6,6 +6,7 @@ Item {
     id: bridge
     property var host
     property var stack
+    property int allowedOrientations
 
     Component.onCompleted: host.setUiReady(true)
     Component.onDestruction: host.setUiReady(false)
@@ -26,7 +27,12 @@ Item {
                 bridge.host.showFailed(token)
                 return
             }
-            var page = bridge.stack.push(component, { requestToken: token, capturePath: path, host: bridge.host })
+            var page = bridge.stack.push(component, {
+                requestToken: token,
+                capturePath: path,
+                host: bridge.host,
+                allowedOrientations: bridge.allowedOrientations
+            })
             if (!page)
                 bridge.host.showFailed(token)
         }
@@ -36,8 +42,11 @@ Item {
         id: multiPicker
         MultiFilePickerDialog {
             id: multi
+            // The installed SDK picker uses this name when pushing its directory page.
+            readonly property var page: multi
             property string requestToken
             property bool answered: false
+            allowedOrientations: bridge.allowedOrientations
             title: qsTr("Select files")
             onAccepted: {
                 if (answered) return
@@ -68,6 +77,7 @@ Item {
             id: picker
             property string requestToken
             property bool answered: false
+            allowedOrientations: bridge.allowedOrientations
             title: qsTr("Select a file")
             onSelectedContentPropertiesChanged: {
                 if (!answered && selectedContentProperties && selectedContentProperties.filePath) {

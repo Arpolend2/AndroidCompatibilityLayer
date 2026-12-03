@@ -4479,6 +4479,13 @@ static MEGLER_CB bool codec_fail_drain(void *user, void *decoder)
     return false;
 }
 
+static int codec_picture_polls;
+static MEGLER_CB void *codec_count_picture_polls(void *user, void *decoder, megler_codec_picture *picture)
+{
+    codec_picture_polls++;
+    return mg_codec_standin()->pull_picture(user, decoder, picture);
+}
+
 /*
  * Pictures through the codec (mg_java_media.c) and the stand-in for the shell's decoders (mg_codec_standin.c), which takes
  * units only as a decoder must have them, and hands pictures out in decode order: the codec gives them in display order,
@@ -4488,6 +4495,40 @@ static void test_codec_pictures(void)
 {
     static const u8 avcc[] = { 1, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 6, 0x67, 0x42, 0x00, 0x1e, 0x9a, 0x11, 1, 0, 6, 0x68, 0x42, 0x00, 0x1e, 0x9a, 0x11 };
     int pass, i, n, times[16];
+    {
+        static megler_codec_host counted;
+        mg_mcodec *c;
+        mg_mframe *f;
+        u8 sps[16], pps[16], unit[64];
+        size_t ns = 0, np = 0, nu, size[3] = { 0, 0, 0 };
+        const u8 *csd[3] = { NULL, NULL, NULL };
+        i64 info[3];
+        int polls;
+        counted = *mg_codec_standin();
+        counted.reorder = 0;
+        counted.pull_picture = codec_count_picture_polls;
+        mg_java_media_set_host(&counted);
+        put_avc_nal(sps, &ns, 0x67, false);
+        put_avc_nal(pps, &np, 0x68, false);
+        csd[0] = sps, size[0] = ns, csd[1] = pps, size[1] = np;
+        c = mg_mcodec_create("video/avc");
+        CHECK(c && mg_mcodec_configure(c, 64, 48, 0, 0, csd, size));
+        for (i = 0; i < 3; i++) {
+            nu = 0;
+            put_avc_nal(unit, &nu, i ? 0x41 : 0x65, false);
+            CHECK(mg_mcodec_decode(c, unit, nu, (i64)i * 1000000 / 30, 0));
+        }
+        polls = codec_picture_polls;
+        for (i = 0; i < 3; i++) {
+            f = mg_mcodec_next_frame(c, info);
+            CHECK(f && info[0] == (i64)i * 1000000 / 30);
+            if (f) mg_mcodec_free_frame(f);
+        }
+        CHECK(codec_picture_polls == polls);
+        CHECK(!mg_mcodec_next_frame(c, info) && codec_picture_polls > polls);
+        mg_mcodec_destroy(c);
+        mg_java_media_set_host(mg_codec_standin());
+    }
     for (pass = 0; pass < 4; pass++) {
         /* 0: csd-0 and csd-1 in Annex-B; 1: the units length-prefixed, csd-0 the avcC record; 2: the parameter sets in the first unit; 3: in a codec-config buffer */
         mg_mcodec *c = mg_mcodec_create("video/avc");

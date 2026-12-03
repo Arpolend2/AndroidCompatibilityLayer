@@ -39,6 +39,8 @@ import android.view.inputmethod.InputConnection;
  */
 public final class InputMethods {
     private static View sFocused;
+    private static View sNativeEditor;
+    private static boolean sNativeShown;
     private static InputConnection sConn;
     private static EditorInfo sInfo;
     private static boolean sShown;
@@ -54,9 +56,49 @@ public final class InputMethods {
     private static int sAskedType, sAskedIme, sLeftStart = -1, sLeftEnd = -1, sLeftLength = -1;
     private InputMethods() {}
     public static View focused() { return sFocused; }
-    public static boolean shown() { return sShown; }
+    private static AuroraWebViewSession nativeWebView(View view) {
+        Object provider = view instanceof android.webkit.WebView
+                ? ((android.webkit.WebView) view).getWebViewProvider() : null;
+        AuroraWebViewSession session = provider instanceof AuroraWebViewSession.Owner
+                ? ((AuroraWebViewSession.Owner) provider).auroraWebViewSession() : null;
+        return session != null && session.id() != 0 ? session : null;
+    }
+    public static void nativeWebViewKeyboardChanged(View view, boolean visible) {
+        if (!allowed(view)) return;
+        if (visible && view.hasFocus()) {
+            if (sFocused == view) sConn = null;
+            start(view);
+            sShown = true;
+            sAsked = null;
+        } else if (sFocused == view) {
+            sShown = false;
+            sAsked = null;
+            sConn = null;
+        }
+    }
+    public static boolean shown() { return sShown || sNativeShown; }
+    public static boolean nativeKeyboardVisible(View view) { return view != sNativeEditor || sNativeShown; }
+    public static boolean claimNativeEditor(View view) {
+        if (!allowed(view)) throw new IllegalStateException("Native editor does not own this input window");
+        if (sNativeEditor != null && sNativeEditor != view) return false;
+        hideAllowed();
+        sNativeEditor = view;
+        sNativeShown = view.isEnabled() && view.isFocusable();
+        if (sNativeShown && !view.requestFocus()) {
+            releaseNativeEditor(view);
+            return false;
+        }
+        return true;
+    }
+    public static void releaseNativeEditor(View view) {
+        if (sNativeEditor == view) { sNativeEditor = null; sNativeShown = false; }
+    }
     static void resetShared() {
+        NativeTextOverlay.closeActive();
+        NativeComposeTextOverlay.closeActive();
         if (sShown && allowed(sFocused)) hideAllowed();
+        sNativeEditor = null;
+        sNativeShown = false;
         finish();
         sShown = false;
         sAsked = null;
@@ -68,6 +110,7 @@ public final class InputMethods {
     }
     public static void focusChanged(View old, View now) {
         if (SharedMicrogWorker.isActive() && !allowed(now != null ? now : old)) return;
+        NativeTextOverlay.focusChanged(old, now);
         if (now != null && now.onCheckIsTextEditor()) { start(now); }
         else if (old != null && old == sFocused) {
             android.os.IBinder token = old.getWindowToken();
@@ -86,11 +129,34 @@ public final class InputMethods {
         sTypedInto = false;
     }
     private static void finish() { if (sConn != null) sConn.finishComposingText(); checkTyped(); sConn = null; sFocused = null; }
-    public static void restart(View v) { if (allowed(v) && v == sFocused) { sConn = null; start(v); if (sShown) ask(true); } }
+    public static void restart(View v) {
+        if (allowed(v) && v == sFocused) {
+            sConn = null;
+            start(v);
+            if (sShown) ask(true);
+            NativeComposeTextOverlay.restart(v, sConn, sInfo);
+        }
+    }
     public static boolean show(View v) {
         if (v == null || !allowed(v)) return false;
+        if (v == sNativeEditor) {
+            if (!v.isEnabled()) return false;
+            sNativeShown = true;
+            v.invalidate();
+            NativeTextOverlay.refresh(v);
+            return true;
+        }
         if (v != sFocused) start(v);
         if (sConn == null) return false;
+        AuroraWebViewSession browser = nativeWebView(v);
+        if (browser != null) {
+            browser.keyboard(true);
+            sShown = true;
+            return true;
+        }
+        if (v instanceof android.widget.EditText &&
+                NativeTextOverlay.show((android.widget.EditText) v)) return true;
+        if (!(v instanceof android.widget.EditText) && NativeComposeTextOverlay.show(v, sConn, sInfo)) return true;
         boolean up = sShown;
         sShown = true;
         ask(up);
@@ -118,6 +184,21 @@ public final class InputMethods {
         if (shown()) hide(); else show(focused());
     }
     private static boolean hideAllowed() {
+        AuroraWebViewSession browser = nativeWebView(sFocused);
+        if (browser != null) {
+            boolean was = sShown;
+            sShown = false;
+            sAsked = null;
+            if (was) browser.keyboard(false);
+            return was;
+        }
+        if (sNativeEditor != null) {
+            boolean was = sNativeShown;
+            sNativeShown = false;
+            sNativeEditor.invalidate();
+            NativeTextOverlay.refresh(sNativeEditor);
+            return was;
+        }
         boolean was = sShown; sShown = false; sAsked = null; Native.showKeyboard(false, 0, 0); return was;
     }
     /**
@@ -126,6 +207,9 @@ public final class InputMethods {
      * keyboard left them: what the keyboard is composing is still good. Afresh otherwise (the header says which and why).
      */
     private static void ask(boolean up) {
+        AuroraWebViewSession browser = nativeWebView(sFocused);
+        if (browser != null) { browser.keyboard(true); return; }
+        if (sFocused == sNativeEditor && sNativeEditor != null) return;
         int type = sInfo != null ? sInfo.inputType : 1, ime = sInfo != null ? sInfo.imeOptions : 0;
         boolean again = up && sConn != null && sAsked == sConn && sAskedType == type && sAskedIme == ime && asLeft();
         sAsked = sConn; sAskedType = type; sAskedIme = ime;
@@ -161,6 +245,10 @@ public final class InputMethods {
             if (it.isEmpty()) continue;
             char k = it.charAt(0);
             if (k == 'h') { sShown = false; sAsked = null; continue; }   /* the host closed the keyboard */
+            if (sNativeEditor != null || nativeWebView(sFocused) != null) {
+                android.util.Log.w("NativeText", "ACL native-ime: legacy keyboard input ignored while native editor owns input");
+                continue;
+            }
             int state = sConn != null ? 1 : sFocused == null ? 2 : 3;
             View target = sFocused;
             int before = state == 1 && state != sSaid ? length(target) : -1;

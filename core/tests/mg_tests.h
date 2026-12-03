@@ -61,6 +61,7 @@ void mg_dvm_tests_bench(const char *fixtures, const char *android_root, int ms);
  * (MG_GUEST_CODE); megler_init first. Returns 0 if the app started and ended cleanly.
  */
 int mg_tests_smoke_run(const char *apk, int milliseconds);
+int mg_tests_unity_run(const char *apk, bool portrait);
 
 /*
  * Starts one of the Java test apps (`which`: "hello" or "demos") through

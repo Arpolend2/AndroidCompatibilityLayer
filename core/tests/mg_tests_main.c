@@ -1926,6 +1926,14 @@ int main(int argc, char **argv)
     if (argc >= 4 && !strcmp(argv[1], "--sqlite-hold")) return mg_tests_sqlite_hold(argv[2], argv[3]);
 #if MG_GUEST_CODE
     if (argc >= 4 && !strcmp(argv[1], "--load")) return load_mode(argc, argv);
+    if (argc >= 4 && !strcmp(argv[1], "--unity")) {
+        megler_config config;
+        memset(&config, 0, sizeof(config));
+        config.data_dir = argv[3];
+        config.package_dir = argv[3];
+        megler_init(&config);
+        return mg_tests_unity_run(argv[2], argc >= 5 && !strcmp(argv[4], "portrait"));
+    }
     if (argc >= 4 && !strcmp(argv[1], "--run")) {
         megler_config config;
         memset(&config, 0, sizeof(config));

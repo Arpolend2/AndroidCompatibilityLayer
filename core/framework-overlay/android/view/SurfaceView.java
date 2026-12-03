@@ -53,8 +53,9 @@ public class SurfaceView extends View {
     private final Surface mSurface = new Surface();
     private final Object mLock = new Object();
     private Bitmap mFront, mBack;
-    private Canvas mBackCanvas;
+    private Canvas mFrontCanvas, mBackCanvas;
     private boolean mCreated, mLocked, mFixed, mHasFrame, mDrawn = true;
+    private boolean mLockedVideo, mBackNeedsCopy;
     private int mFixedW, mFixedH, mFormat = PixelFormat.OPAQUE, mSurfaceW, mSurfaceH;
     /** Android's sublayer of the surface: -2 under the window (APPLICATION_MEDIA_SUBLAYER), -1 a media overlay, 1 on top. */
     private int mSubLayer = -2;
@@ -161,7 +162,11 @@ public class SurfaceView extends View {
         synchronized (mLock) { mCreated = false; mHasFrame = false; mLock.notifyAll(); }
     }
     /** Software drawing: a canvas on the back buffer (kept from the last frame, as Android's is). */
-    private Canvas lock(Rect dirty) {
+    private Canvas lock(Rect dirty) { return lock(dirty, false); }
+    public boolean meglerOwnsSurface(Surface surface) { return mSurface == surface; }
+    /** MediaCodec clears and redraws the whole surface, so it does not need the previous frame copied into its canvas. */
+    public Canvas meglerLockVideoCanvas() { return lock(null, true); }
+    private Canvas lock(Rect dirty, boolean video) {
         synchronized (mLock) {
             if (!mCreated) return null;
             while (mLocked) { try { mLock.wait(); } catch (InterruptedException e) { return null; } if (!mCreated) return null; }
@@ -170,10 +175,13 @@ public class SurfaceView extends View {
             if (mBack == null || mBack.getWidth() != w || mBack.getHeight() != h) {
                 if (mBackCanvas != null) mBackCanvas.meglerRelease();
                 mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                mBackCanvas = new Canvas(mBack);
-                if (mFront != null) mBackCanvas.drawBitmap(mFront, 0, 0, null);
+                mBackCanvas = null;
+                mBackNeedsCopy = mFront != null;
             }
+            if (mBackCanvas == null) mBackCanvas = new Canvas(mBack);
+            if (mBackNeedsCopy && !video) { mBackCanvas.drawBitmap(mFront, 0, 0, null); mBackNeedsCopy = false; }
             mLocked = true;
+            mLockedVideo = video;
             int save = mBackCanvas.save();
             if (dirty != null) { mBackCanvas.clipRect(dirty); }
             mSaveMegler = save;
@@ -188,8 +196,17 @@ public class SurfaceView extends View {
             // swap: the posted buffer becomes the front, the next lock draws on a copy of it
             Bitmap f = mFront;
             mFront = mBack;
-            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) { mBackCanvas.meglerRelease(); mBack = f; mBackCanvas = new Canvas(mBack); mBackCanvas.drawBitmap(mFront, 0, 0, null); }
-            else { mBack = null; if (mBackCanvas != null) mBackCanvas.meglerRelease(); mBackCanvas = null; }
+            Canvas fc = mFrontCanvas;
+            mFrontCanvas = mBackCanvas;
+            mBackCanvas = fc;
+            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) {
+                mBack = f;
+                mBackNeedsCopy = mLockedVideo;
+                if (!mBackNeedsCopy) {
+                    if (mBackCanvas == null) mBackCanvas = new Canvas(mBack);
+                    mBackCanvas.drawBitmap(mFront, 0, 0, null);
+                }
+            } else { mBack = null; if (mBackCanvas != null) mBackCanvas.meglerRelease(); mBackCanvas = null; mBackNeedsCopy = false; }
             mHasFrame = true;
             mGpuAt = 0;
             mLocked = false;
@@ -206,9 +223,12 @@ public class SurfaceView extends View {
         synchronized (mLock) {
             if (!mCreated || mLocked || b == null) return false;
             mFront = b;
+            if (mFrontCanvas != null) mFrontCanvas.meglerRelease();
+            mFrontCanvas = null;
             if (mBackCanvas != null) mBackCanvas.meglerRelease();
             mBack = null;
             mBackCanvas = null;
+            mBackNeedsCopy = false;
             mHasFrame = true;
             mGpuAt = 0;
             mDrawn = false;

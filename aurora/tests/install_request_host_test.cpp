@@ -24,6 +24,12 @@ static bool MEGLER_CB picker(void *user, const megler_pick_request *)
     return *static_cast<bool *>(user);
 }
 
+static bool MEGLER_CB imageViewer(void *user, unsigned id, const char *path, const char *mime)
+{
+    return *static_cast<bool *>(user) && id == 42 && QByteArray(path) == "/data/photo.jpg" &&
+        QByteArray(mime) == "image/jpeg";
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -33,11 +39,17 @@ int main(int argc, char **argv)
         megler_system_host other = {};
         other.user = &pickerCalled;
         other.pick = picker;
+        other.open_image = imageViewer;
         const QString endpoint = QString::fromLocal8Bit(argv[2]);
         InstallRequestHost owner(endpoint, QFileInfo(endpoint).dir().filePath(QStringLiteral("results")), other);
         check(owner.error().isEmpty(), "host initialized");
         const megler_system_host host = owner.host();
         check(host.pick && host.pick(host.user, nullptr), "picker callback delegated with original user");
+        check(host.open_image && host.open_image(host.user, 42, "/data/photo.jpg", "image/jpeg"),
+              "image viewer callback delegated with original user");
+        pickerCalled = false;
+        check(!host.open_image(host.user, 42, "/data/photo.jpg", "image/jpeg"), "image viewer refusal preserved");
+        pickerCalled = true;
         check(host.install_apk && !host.install_apk(host.user, "/data/a.apk", "../a.apk"), "invalid result name");
         QFile marker(owner.appsDir() + QStringLiteral("/apps.txt"));
         check(marker.open(QIODevice::ReadOnly) && marker.readAll() == "MEGLER_INSTALL_STATUS_V1\n",

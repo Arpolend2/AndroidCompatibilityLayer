@@ -126,17 +126,30 @@ public abstract class Layout {
         int s = getLineStart(line), e = getLineVisibleEnd(line);
         float x = h - getLineLeft(line);
         if (x <= 0) return s;
-        int best = e; float prev = 0;
+        int best = e, previous = s; float prev = 0;
         for (int i = s + 1; i <= e; i++) {
+            if (i < e && Character.isHighSurrogate(mText.charAt(i - 1))
+                    && Character.isLowSurrogate(mText.charAt(i))) continue;
             float w = megler.TextRuns.measure(mText, s, i, mPaint);
-            if (w >= x) { best = (x - prev) < (w - x) ? i - 1 : i; break; }
+            if (w >= x) { best = (x - prev) < (w - x) ? previous : i; break; }
             prev = w;
+            previous = i;
         }
         return best;
     }
     public int getOffsetForHorizontal(int line, float h, boolean primary) { return getOffsetForHorizontal(line, h); }
-    public int getOffsetToLeftOf(int off) { return Math.max(0, off - 1); }
-    public int getOffsetToRightOf(int off) { return Math.min(mText.length(), off + 1); }
+    public int getOffsetToLeftOf(int off) {
+        int next = Math.max(0, off - 1);
+        if (next > 0 && next < mText.length() && Character.isLowSurrogate(mText.charAt(next))
+                && Character.isHighSurrogate(mText.charAt(next - 1))) --next;
+        return next;
+    }
+    public int getOffsetToRightOf(int off) {
+        int next = Math.min(mText.length(), off + 1);
+        if (next > 0 && next < mText.length() && Character.isLowSurrogate(mText.charAt(next))
+                && Character.isHighSurrogate(mText.charAt(next - 1))) ++next;
+        return next;
+    }
     public void getCursorPath(int point, Path dest, CharSequence editingBuffer) {
         dest.reset();
         int line = getLineForOffset(point);
@@ -178,7 +191,9 @@ public abstract class Layout {
                 if (rs >= 0 && rs <= b.length()) { b.replace(rs, Math.min(re, b.length()), "…"); }
                 text = b; e = b.length(); s = 0;
             }
-            float w = megler.TextRuns.measure(text, s, e, mPaint);
+            float w = !mSpannedText && !(mText instanceof Spanned)
+                    && (mAlignment == Alignment.ALIGN_NORMAL || mAlignment == Alignment.ALIGN_LEFT)
+                    ? 0 : megler.TextRuns.measure(text, s, e, mPaint);
             float x = lineX(line, w);
             if (mSpannedText) {
                 LeadingMarginSpan[] lm = ((Spanned) mText).getSpans(getLineStart(line), getLineEnd(line), LeadingMarginSpan.class);

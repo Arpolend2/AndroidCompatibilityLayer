@@ -142,6 +142,16 @@ mkdir -p "$APKLIBS"
 "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both   -Wl,-soname,libnative-test.so -o "$(w "$APKLIBS/libnative-test.so")" "$(w "$SRC/t_native.c")" "${SYS[@]}" -landroid -lEGL -lGLESv2 -lOpenSLES
 python "$(w "$ROOT/tools/make-test-apk.py")" "$(w "$OUT/native-test.apk")" --package org.megler.test.native --label "Megler Native Test"   --lib-name native-test --lib "$(w "$APKLIBS/libnative-test.so")" --asset "hello.txt=hello asset" ${APKABI[@]+"${APKABI[@]}"}
 
+UNITY="$APKLIBS/unity"
+mkdir -p "$UNITY"
+for spec in MAIN:main ENGINE:unity FIREBASE:t_unity_fb BAD:t_unity_bad; do
+  kind="${spec%%:*}"
+  name="${spec#*:}"
+  "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both "-D$kind" "-Wl,-soname,lib$name.so" -o "$(w "$UNITY/lib$name.so")" "$(w "$SRC/t_unity.c")" "${SYS[@]}"
+done
+python "$(w "$ROOT/tools/make-test-apk.py")" "$(w "$OUT/unity-test.apk")" --package org.megler.test.unity --label "Megler Unity Test" --landscape --lib-name main \
+  --lib "$(w "$UNITY/libmain.so")" --lib "$(w "$UNITY/libunity.so")" --lib "$(w "$UNITY/libt_unity_fb.so")" --lib "$(w "$UNITY/libt_unity_bad.so")" ${APKABI[@]+"${APKABI[@]}"}
+
 mkdir -p "$DEMO"
 "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both -Wl,-soname,libmegler-demo.so -o "$(w "$APKLIBS/libmegler-demo.so")" "$(w "$SRC/t_demo.c")" "${SYS[@]}" -landroid -lEGL -lGLESv2 -lOpenSLES
 python "$(w "$ROOT/tools/make-test-apk.py")" "$(w "$DEMO/megler-demo.apk")" --package org.megler.demo --label "Megler Demo" --lib-name megler-demo --lib "$(w "$APKLIBS/libmegler-demo.so")" ${APKABI[@]+"${APKABI[@]}"}

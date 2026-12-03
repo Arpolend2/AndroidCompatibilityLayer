@@ -1,10 +1,17 @@
 #include "preview_gpu_canvas.h"
+#include "native_scene_timings.h"
+#include "native_scene_unsupported.h"
 #include "egl_frame_transport.h"
+#include "egl_video_nv12.h"
 #include "preview_gpu_metrics.h"
+#include "preview_scene_egl_texture.h"
+#include "preview_video_bitmap_metrics.h"
 #include "preview_gpu_pixels.h"
 #include "store_worker_teardown.h"
 
 #include "../core/src/drivers/mg_java_gfx.h"
+#include "../core/src/drivers/mg_java.h"
+#include "../core/src/host/mg_host.h"
 #include "../core/tests/mg_gfx_standin.h"
 
 #include <QBrush>
@@ -14,6 +21,7 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QHash>
 #include <QLinearGradient>
 #include <QMutexLocker>
 #include <QOffscreenSurface>
@@ -25,9 +33,11 @@
 #include <QPen>
 #include <QRadialGradient>
 #include <QRegion>
+#include <QSet>
 #include <QThread>
 #include <QTransform>
 #include <QVector>
+#include <limits>
 #include <EGL/egl.h>
 
 #ifdef ACL_HAVE_WAYLAND_EGL
@@ -40,8 +50,10 @@
 #include <atomic>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <pthread.h>
 #include <sys/syscall.h>
 
@@ -72,6 +84,7 @@ constexpr quint64 multipleContexts = ~quint64(0);
 typedef void *GpuSync;
 typedef GpuSync (*GpuFenceSyncFn)(GLenum, GLbitfield);
 typedef GLenum (*GpuClientWaitSyncFn)(GpuSync, GLbitfield, quint64);
+typedef void (*GpuWaitSyncFn)(GpuSync, GLbitfield, quint64);
 typedef void (*GpuDeleteSyncFn)(GpuSync);
 
 constexpr GLenum gpuSyncGpuCommandsComplete = 0x9117;
@@ -105,11 +118,13 @@ struct ThreadContext {
     GLint filterTexOffsetLocation = -1;
     GpuFenceSyncFn fenceSync = nullptr;
     GpuClientWaitSyncFn clientWaitSync = nullptr;
+    GpuWaitSyncFn waitSync = nullptr;
     GpuDeleteSyncFn deleteSync = nullptr;
     // The guest thread can outlive the host on an unexpected exit.
     std::shared_ptr<PreviewGpuOffscreenContexts> offscreenContexts;
     long tid = 0;
     bool wasBound = false;
+    bool frameBatch = false;
 
     void clear()
     {
@@ -140,6 +155,7 @@ struct ThreadContext {
         filterTexScaleLocation = filterTexOffsetLocation = -1;
         fenceSync = nullptr;
         clientWaitSync = nullptr;
+        waitSync = nullptr;
         deleteSync = nullptr;
         if (current)
             context->doneCurrent();
@@ -155,6 +171,7 @@ struct ThreadContext {
             offscreenContexts.reset();
         }
         wasBound = false;
+        frameBatch = false;
     }
 
     ~ThreadContext()
@@ -164,11 +181,161 @@ struct ThreadContext {
 };
 
 thread_local ThreadContext threadContext;
+thread_local quint64 hostCallbackSequence = 0;
+
+class DirectCopyTimer {
+public:
+    explicit DirectCopyTimer(bool direct) : m_direct(direct)
+    {
+        static thread_local unsigned sequence = 0;
+        m_sampled = direct && ((sequence++ & 31u) == 0);
+        if (m_sampled)
+            m_last = mg_time_monotonic_ns();
+    }
+
+    void prepare() { mark(m_prepare); }
+    void setup() { mark(m_setup); }
+    void draw() { mark(m_draw); }
+    void restoreVertex() { mark(m_restoreVertex); }
+    void restoreBindings() { mark(m_restoreBindings); }
+    void restoreRaster() { mark(m_restoreRaster); }
+    void restoreEnables() { mark(m_restoreEnables); }
+    void restoreFramebuffer() { mark(m_restoreFramebuffer); }
+
+    void finish(const void *owner, quint64 canvasId, GLint previousFramebuffer, GLuint framebuffer)
+    {
+        if (!m_direct)
+            return;
+        static thread_local const void *lastOwner = nullptr;
+        static thread_local quint64 lastCanvasId = 0, lastSequence = 0;
+        const bool consecutive = lastOwner == owner && lastCanvasId == canvasId &&
+                                 hostCallbackSequence - lastSequence == 1;
+        lastOwner = owner;
+        lastCanvasId = canvasId;
+        lastSequence = hostCallbackSequence;
+        if (!m_sampled)
+            return;
+        quint64 sync = 0;
+        mark(sync);
+        const quint64 now = m_last;
+        static thread_local struct {
+            quint64 since = 0, samples = 0;
+            quint64 prepare = 0, setup = 0, draw = 0, restore = 0, sync = 0;
+            quint64 vertex = 0, bindings = 0, raster = 0, enables = 0, framebuffer = 0;
+            quint64 consecutive = 0, alreadyBound = 0, defaultFramebuffer = 0;
+        } totals;
+        if (!totals.since)
+            totals.since = now;
+        ++totals.samples;
+        totals.prepare += m_prepare;
+        totals.setup += m_setup;
+        totals.draw += m_draw;
+        totals.vertex += m_restoreVertex;
+        totals.bindings += m_restoreBindings;
+        totals.raster += m_restoreRaster;
+        totals.enables += m_restoreEnables;
+        totals.framebuffer += m_restoreFramebuffer;
+        totals.consecutive += consecutive;
+        totals.alreadyBound += static_cast<GLuint>(previousFramebuffer) == framebuffer;
+        totals.defaultFramebuffer += previousFramebuffer == 0;
+        totals.restore += m_restoreVertex + m_restoreBindings + m_restoreRaster +
+                          m_restoreEnables + m_restoreFramebuffer;
+        totals.sync += sync;
+        if (now < totals.since || now - totals.since < 5000000000ull)
+            return;
+        qInfo("GPU direct copy profile: samples=%llu prepare_us=%llu setup_us=%llu draw_us=%llu restore_us=%llu sync_us=%llu",
+              (unsigned long long)totals.samples, (unsigned long long)(totals.prepare / 1000),
+              (unsigned long long)(totals.setup / 1000), (unsigned long long)(totals.draw / 1000),
+              (unsigned long long)(totals.restore / 1000), (unsigned long long)(totals.sync / 1000));
+        qInfo("GPU direct copy restore: samples=%llu vertex_us=%llu bindings_us=%llu raster_us=%llu enables_us=%llu framebuffer_us=%llu",
+              (unsigned long long)totals.samples, (unsigned long long)(totals.vertex / 1000),
+              (unsigned long long)(totals.bindings / 1000), (unsigned long long)(totals.raster / 1000),
+              (unsigned long long)(totals.enables / 1000), (unsigned long long)(totals.framebuffer / 1000));
+        qInfo("GPU direct copy targets: samples=%llu consecutive=%llu already_bound=%llu default_fb=%llu",
+              (unsigned long long)totals.samples, (unsigned long long)totals.consecutive,
+              (unsigned long long)totals.alreadyBound, (unsigned long long)totals.defaultFramebuffer);
+        totals = {};
+    }
+
+private:
+    void mark(quint64 &phase)
+    {
+        if (!m_sampled)
+            return;
+        const quint64 now = mg_time_monotonic_ns();
+        if (now >= m_last)
+            phase += now - m_last;
+        m_last = now;
+    }
+    bool m_direct = false, m_sampled = false;
+    quint64 m_last = 0, m_prepare = 0, m_setup = 0, m_draw = 0;
+    quint64 m_restoreVertex = 0, m_restoreBindings = 0, m_restoreRaster = 0;
+    quint64 m_restoreEnables = 0, m_restoreFramebuffer = 0;
+};
+
+class VideoBitmapTimer {
+public:
+    VideoBitmapTimer() : m_active(mg_java_media_video_draw_active())
+    {
+        if (m_active) m_start = mg_time_monotonic_ns();
+    }
+    ~VideoBitmapTimer()
+    {
+        if (!m_active) return;
+        const uint64_t now = mg_time_monotonic_ns();
+        if (now < m_start) return;
+        m_sample.total = now - m_start;
+        if (m_finished && now >= m_finished) m_sample.cleanup = now - m_finished;
+        static thread_local VideoBitmapMetrics metrics;
+        VideoBitmapReport report;
+        if (!metrics.record(now, m_sample, &report)) return;
+        std::fprintf(stderr,
+            "ACL video bitmap: interval_ms=%llu frames=%llu gpu=%llu cpu=%llu other=%llu slow=%llu "
+            "total_us=%llu max_us=%llu prep_us=%llu setup_us=%llu draw_us=%llu end_us=%llu fence_us=%llu cleanup_us=%llu\n",
+            (unsigned long long)report.interval_ms, (unsigned long long)report.frames,
+            (unsigned long long)report.gpu, (unsigned long long)report.cpu, (unsigned long long)report.other,
+            (unsigned long long)report.slow, (unsigned long long)report.total_us, (unsigned long long)report.max_us,
+            (unsigned long long)report.prep_us, (unsigned long long)report.setup_us, (unsigned long long)report.draw_us,
+            (unsigned long long)report.end_us, (unsigned long long)report.fence_us, (unsigned long long)report.cleanup_us);
+    }
+    void cpu() { if (m_active) m_sample.path = VideoBitmapPath::Cpu; }
+    void gpu()
+    {
+        if (!m_active) return;
+        m_sample.path = VideoBitmapPath::Gpu;
+        m_last = mg_time_monotonic_ns();
+        if (m_last >= m_start) m_sample.prep = m_last - m_start;
+    }
+    void setup() { mark(m_sample.setup); }
+    void draw() { mark(m_sample.draw); }
+    void end() { mark(m_sample.end); }
+    void fence() { mark(m_sample.fence); m_finished = m_last; }
+private:
+    void mark(uint64_t &phase)
+    {
+        if (!m_active) return;
+        const uint64_t now = mg_time_monotonic_ns();
+        if (now >= m_last) phase = now - m_last;
+        m_last = now;
+    }
+    bool m_active;
+    uint64_t m_start = 0, m_last = 0, m_finished = 0;
+    VideoBitmapSample m_sample;
+};
 
 class ScopedOffscreenCurrent {
 public:
-    explicit ScopedOffscreenCurrent(PreviewGpuCanvasHost *)
+    explicit ScopedOffscreenCurrent(PreviewGpuCanvasHost *, bool useEgl = true)
     {
+        ++hostCallbackSequence;
+        if (useEgl)
+            enter();
+    }
+
+    void enter()
+    {
+        Q_ASSERT(!m_useEgl);
+        m_useEgl = true;
         if (depth++ == 0) {
             previousDisplay = eglGetCurrentDisplay();
             previousDraw = eglGetCurrentSurface(EGL_DRAW);
@@ -181,7 +348,7 @@ public:
 
     ~ScopedOffscreenCurrent()
     {
-        if (--depth != 0)
+        if (!m_useEgl || --depth != 0)
             return;
         if (threadContext.owner) {
             if (!mg_java_gfx_retains_thread_context()) {
@@ -209,7 +376,10 @@ public:
         restorePrevious = false;
     }
 
+    static bool nested() { return depth > 1; }
+
 private:
+    bool m_useEgl = false;
     static thread_local unsigned depth;
     static thread_local EGLDisplay previousDisplay;
     static thread_local EGLSurface previousDraw;
@@ -437,6 +607,37 @@ bool isRectangularPath(const QPainterPath &path)
            path.elementAt(4).y == path.elementAt(0).y;
 }
 
+quint64 sceneClipCacheKey(const QTransform &matrix, const QPainterPath &path)
+{
+    quint64 hash = Q_UINT64_C(1469598103934665603);
+    const auto mix = [&hash](quint64 value) {
+        hash = (hash ^ value) * Q_UINT64_C(1099511628211);
+    };
+    const auto mixReal = [&mix](qreal value) {
+        quint64 bits = 0;
+        std::memcpy(&bits, &value, sizeof(value));
+        mix(bits);
+    };
+    mix(quint64(path.fillRule()));
+    mix(quint64(path.elementCount()));
+    for (int i = 0; i < path.elementCount(); ++i) {
+        const QPainterPath::Element element = path.elementAt(i);
+        mix(quint64(element.type));
+        mixReal(element.x);
+        mixReal(element.y);
+    }
+    mixReal(matrix.m11());
+    mixReal(matrix.m12());
+    mixReal(matrix.m13());
+    mixReal(matrix.m21());
+    mixReal(matrix.m22());
+    mixReal(matrix.m23());
+    mixReal(matrix.m31());
+    mixReal(matrix.m32());
+    mixReal(matrix.m33());
+    return hash;
+}
+
 QPainter::CompositionMode compositionMode(int blend)
 {
     switch (blend) {
@@ -585,14 +786,43 @@ void addStops(QGradient *gradient, const uint32_t *colors, const float *position
 }
 
 struct PreviewGpuCanvasHost::Canvas {
+    struct SceneClipCache {
+        bool valid = false;
+        bool complex = false;
+        QTransform matrix;
+        QPainterPath source;
+        QPainterPath local;
+        QRectF bounds;
+    };
     struct State {
         QTransform matrix;
         QPainterPath clip;
+        QRectF deferredSceneClip;
         QRegion copyClip;
         bool copyClipValid = true;
         int copyClipCuts = 0;
         bool hasClip = false;
+        bool hasDeferredSceneClip = false;
+        bool sceneSuppressed = false;
         qreal opacity = 1.0;
+
+        void flushDeferredSceneClip()
+        {
+            if (!hasDeferredSceneClip)
+                return;
+            QPainterPath rectangle;
+            rectangle.addRect(deferredSceneClip);
+            clip = clip.intersected(rectangle);
+            deferredSceneClip = QRectF();
+            hasDeferredSceneClip = false;
+        }
+    };
+    struct Semantic {
+        int role;
+        quint32 viewId;
+        quint32 occurrence;
+        QRectF bounds;
+        QTransform matrix;
     };
 
     quint64 id = 0;
@@ -604,6 +834,33 @@ struct PreviewGpuCanvasHost::Canvas {
     int stride = 0;
     void *cpuCanvas = nullptr;
     bool gpuBacked = true;
+    bool nativeSceneMode = false;
+    bool sceneReadyLogged = false;
+    bool sceneBitmapLogged = false;
+    bool sceneBitmapTintLogged = false;
+    bool sceneBitmapSrcAtopLogged = false;
+    bool sceneLinearGradientLogged = false;
+    bool scenePathLogged = false;
+    bool sceneComplexClipLogged = false;
+    bool sceneDeferredClipLogged = false;
+    bool sceneEglTextureLogged = false;
+    int sceneWidth = 0;
+    int sceneHeight = 0;
+    qint64 sceneFrameStarted = 0;
+    QVariantList sceneCommands;
+    PreviewSceneFrame typedSceneCommands;
+    int fallbackControlIndex = -1;
+    bool fallbackUnsupported = false;
+    bool fallbackUnsupportedLogged = false;
+    QVector<quint64> sceneIdentity;
+    unsigned sceneSubIndex = 0;
+    QVector<Semantic> sceneSemantics;
+    bool sceneSemanticsInvalid = false;
+    quint32 sceneSemanticOccurrence = 0;
+    bool typedSceneEnabled = false;
+    QSet<QString> sceneWarnings;
+    NativeSceneUnsupported sceneUnsupported;
+    QHash<quint64, SceneClipCache> sceneClipCache;
     std::atomic<quint64> contextId{0};
     QVector<State> states;
 
@@ -638,6 +895,8 @@ struct PreviewGpuCanvasHost::Bitmap {
     bool gpuCurrent = true;
     GpuSync gpuFence = nullptr;
     quint64 gpuWriterContextId = 0;
+    // The texture's last immutable scene copy; every texture write drops it (under mutex).
+    PreviewSceneEglFramePtr sceneSnapshot;
 };
 
 PreviewGpuCanvasHost::Bitmap::ScopedLocks::ScopedLocks(Bitmap *a, Bitmap *b)
@@ -659,12 +918,87 @@ struct PreviewGpuCanvasHost::Shader {
     QMutex mutex;
     QBrush brush;
     void *cpuShader = nullptr;
+    bool sceneLinear = false;
+    QPointF start;
+    QPointF end;
+    QColor first;
+    QColor last;
+    qreal firstStop = 0;
+    qreal lastStop = 1;
 };
 
-struct PreviewGpuCanvasHost::EglTexture {
-    AuroraEglFrame frame = {};
-    ~EglTexture() { aurora_egl_frame_release(&frame); }
+struct PreviewGpuCanvasHost::EglTexture : PreviewSceneEglFrame {};
+
+struct PreviewGpuCanvasHost::VideoProvider : MppGpuProvider,
+                                             std::enable_shared_from_this<VideoProvider> {
+    explicit VideoProvider(PreviewGpuCanvasHost *host) : owner(host) {}
+    std::shared_ptr<MppGpuPicture> capture(const MppGpuBuffer &input, bool *unsafe) override;
+    int publish(int id, const std::shared_ptr<EglTexture> &image)
+    {
+        QMutexLocker lock(&mutex);
+        /* After a failed import the caller reads this frame back instead. */
+        if (!owner || id <= 0 || mppGpuDisabled()) return 0;
+        QMutexLocker hostLock(&owner->m_mutex);
+        owner->m_eglTextures.insert(id, image);
+        return 1;
+    }
+    void stop()
+    {
+        QMutexLocker lock(&mutex);
+        owner = nullptr;
+    }
+    QMutex mutex;
+    PreviewGpuCanvasHost *owner;
 };
+
+struct PreviewGpuCanvasHost::VideoPicture : MppGpuPicture {
+    VideoPicture(const MppGpuBuffer &input, const std::shared_ptr<EglTexture> &texture,
+                 const std::shared_ptr<VideoProvider> &host)
+        : buffer(input), image(texture), provider(host) {}
+    bool read(megler_codec_picture *picture) override
+    {
+        if (!picture) return false;
+        QMutexLocker lock(&mutex);
+        if (pixels.isEmpty()) {
+            const qint64 size = qint64(buffer.width) * buffer.height * 4;
+            if (size <= 0 || size > INT_MAX) return false;
+            pixels.resize(int(size));
+            if (!auroraVideoNv12Read(image->frame, pixels.data(), size_t(size))) {
+                pixels.clear();
+                return false;
+            }
+        }
+        *picture = {};
+        picture->format = MEGLER_CODEC_BGRA;
+        picture->width = buffer.width;
+        picture->height = buffer.height;
+        picture->stride = buffer.width * 4;
+        picture->time_us = buffer.timeUs;
+        picture->data = reinterpret_cast<const uint8_t *>(pixels.constData());
+        return true;
+    }
+    int show(int id) override
+    {
+        const auto host = provider.lock();
+        return host ? host->publish(id, image) : 0;
+    }
+    MppGpuBuffer buffer;
+    std::shared_ptr<EglTexture> image;
+    std::weak_ptr<VideoProvider> provider;
+    QMutex mutex;
+    QByteArray pixels;
+};
+
+std::shared_ptr<MppGpuPicture> PreviewGpuCanvasHost::VideoProvider::capture(const MppGpuBuffer &input, bool *unsafe)
+{
+    QMutexLocker lock(&mutex);
+    if (!owner || !owner->m_nativeEglTextures || !owner->m_nativeEglDisplay) return {};
+    auto image = std::make_shared<EglTexture>();
+    image->video = true;
+    if (!auroraVideoNv12Capture(static_cast<EGLDisplay>(owner->m_nativeEglDisplay), input, &image->frame, unsafe))
+        return {};
+    return std::make_shared<VideoPicture>(input, image, shared_from_this());
+}
 
 PreviewGpuCanvasHost::PreviewGpuCanvasHost()
     : m_cpu(mg_gfx_standin())
@@ -680,6 +1014,11 @@ PreviewGpuCanvasHost::PreviewGpuCanvasHost()
 
 PreviewGpuCanvasHost::~PreviewGpuCanvasHost()
 {
+    if (m_videoProvider) {
+        m_videoProvider->stop();
+        m_videoProvider.reset();
+    }
+    aurora_egl_capture_context_release(&m_eglCapture);
     if (m_traceTeardown) {
         if (m_offscreenContexts) {
             QHash<long, PreviewGpuOffscreenContexts::Owner> owners;
@@ -729,8 +1068,14 @@ bool PreviewGpuCanvasHost::prepareRemotePresentation(QOpenGLContext *shareContex
 bool PreviewGpuCanvasHost::prepareTexturePresentation(QOpenGLContext *shareContext, Present presentCallback,
                                                       Release releaseCallback, void *presentUser, bool offscreenWorker)
 {
-    if (!shareContext || !shareContext->isValid() || !presentCallback || !releaseCallback)
+    if (!shareContext || !shareContext->isValid()) {
+        qWarning("Native scene GPU initialization failed: Qt shared context is unavailable");
         return false;
+    }
+    if (!presentCallback || !releaseCallback) {
+        qWarning("Native scene GPU initialization failed: texture presentation callbacks are unavailable");
+        return false;
+    }
     if (m_surface)
         return m_shareContext == shareContext && m_present == presentCallback && m_release == releaseCallback &&
                m_presentUser == presentUser && bool(m_offscreenContexts) == offscreenWorker;
@@ -769,6 +1114,18 @@ bool PreviewGpuCanvasHost::prepareRemotePresentationWithCpuFallback(
     if (m_presentPixels && m_presentPixels != fallback) return false;
     m_presentPixels = fallback;
     return true;
+}
+
+void PreviewGpuCanvasHost::setNativeSceneFrameCallback(const NativeSceneFrame &callback)
+{
+    QMutexLocker lock(&m_mutex);
+    m_nativeSceneFrame = callback;
+}
+
+void PreviewGpuCanvasHost::setNativeTypedSceneFrameCallback(const NativeTypedSceneFrame &callback)
+{
+    QMutexLocker lock(&m_mutex);
+    m_nativeTypedSceneFrame = callback;
 }
 
 bool PreviewGpuCanvasHost::enableNativeEglTextures()
@@ -860,6 +1217,10 @@ bool PreviewGpuCanvasHost::enableNativeEglTextures()
     }
     m_nativeEglTextures = ready;
     m_nativeEglDisplay = ready ? display : nullptr;
+    if (ready && !m_videoProvider) {
+        m_videoProvider = std::make_shared<VideoProvider>(this);
+        mppGpuRegister(m_videoProvider);
+    }
     return ready;
 }
 
@@ -869,6 +1230,7 @@ bool PreviewGpuCanvasHost::prepareContext(QOpenGLContext *shareContext)
     surface->setFormat(shareContext->format());
     surface->create();
     if (!surface->isValid()) {
+        qWarning("Native scene GPU initialization failed: offscreen surface is invalid");
         delete surface;
         return false;
     }
@@ -877,6 +1239,7 @@ bool PreviewGpuCanvasHost::prepareContext(QOpenGLContext *shareContext)
     probe.setFormat(shareContext->format());
     probe.setShareContext(shareContext);
     if (!probe.create() || !probe.makeCurrent(surface) || probe.shareGroup() != shareContext->shareGroup()) {
+        qWarning("Native scene GPU initialization failed: shared offscreen context could not be made current");
         if (QOpenGLContext::currentContext() == &probe)
             probe.doneCurrent();
         delete surface;
@@ -905,6 +1268,7 @@ void PreviewGpuCanvasHost::install(megler_gfx_host *host)
     host->user = this;
     host->canvas_new = canvasNew;
     host->canvas_new_bitmap = canvasNewBitmap;
+    host->canvas_new_scene = canvasNewScene;
     host->canvas_free = canvasFree;
     host->canvas_discard = canvasDiscard;
     host->flush = flush;
@@ -912,6 +1276,10 @@ void PreviewGpuCanvasHost::install(megler_gfx_host *host)
     host->bitmap_readback = bitmapReadback;
     host->bitmap_changed = bitmapChanged;
     host->bitmap_gone = bitmapGone;
+    host->bitmap_scene_snapshot = bitmapSceneSnapshot;
+    host->bitmap_scene_snapshot_free = bitmapSceneSnapshotFree;
+    host->draw_bitmap_scene_snapshot = drawBitmapSceneSnapshot;
+    host->bitmap_scene_snapshot_readback = bitmapSceneSnapshotReadback;
     host->save = save;
     host->save_layer = saveLayer;
     host->save_layer_blur = saveLayerBlur;
@@ -925,6 +1293,7 @@ void PreviewGpuCanvasHost::install(megler_gfx_host *host)
     host->draw_oval = drawOval;
     host->draw_path = drawPath;
     host->draw_bitmap = drawBitmap;
+    host->draw_text = drawText;
     host->draw_canvas = drawCanvas;
     host->shader_linear = shaderLinear;
     host->shader_radial = shaderRadial;
@@ -933,6 +1302,13 @@ void PreviewGpuCanvasHost::install(megler_gfx_host *host)
     host->shader_matrix = shaderMatrix;
     host->shader_free = shaderFree;
     host->present = present;
+    host->begin_scene_frame = beginSceneFrame;
+    host->scene_operation_identity = sceneOperationIdentity;
+    host->present_scene_frame = presentSceneFrame;
+    host->draw_native_control = drawNativeControl;
+    host->try_draw_native_control = tryDrawNativeControl;
+    host->begin_native_control_fallback = beginNativeControlFallback;
+    host->end_native_control_fallback = endNativeControlFallback;
     if (m_offscreenContexts) host->release_thread = releaseThread;
     if (m_nativeEglTextures) {
         host->texture_egl_frame = textureEglFrame;
@@ -1036,6 +1412,31 @@ void PreviewGpuCanvasHost::releaseThreadContext()
     threadContext.clear();
 }
 
+void MEGLER_CB PreviewGpuCanvasHost::finishFrameBatch(void *user)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    ScopedOffscreenCurrent scope(self);
+    if (!self || threadContext.owner != self || !threadContext.frameBatch)
+        return;
+    if (!self->ensureCurrent("finish-frame-batch")) {
+        qWarning("GPU Canvas could not restore the framebuffer after a frame batch");
+        self->releaseThreadContext();
+        return;
+    }
+    QOpenGLFunctions *gl = threadContext.context->functions();
+    const bool gles3 = threadContext.context->isOpenGLES() &&
+                       threadContext.context->format().majorVersion() >= 3;
+    gl->glBindFramebuffer(gles3 ? GL_DRAW_FRAMEBUFFER : GL_FRAMEBUFFER, 0);
+    const GLenum error = gl->glGetError();
+    if (error != GL_NO_ERROR) {
+        qWarning("GPU Canvas could not restore the framebuffer after a frame batch (OpenGL error 0x%x)",
+                 static_cast<unsigned int>(error));
+        self->releaseThreadContext();
+        return;
+    }
+    threadContext.frameBatch = false;
+}
+
 bool PreviewGpuCanvasHost::ensureCurrent(const char *origin)
 {
     QOpenGLContext *share = m_shareContext.data();
@@ -1087,11 +1488,14 @@ bool PreviewGpuCanvasHost::ensureCurrent(const char *origin)
             threadContext.context->getProcAddress("glFenceSync"));
         threadContext.clientWaitSync = reinterpret_cast<GpuClientWaitSyncFn>(
             threadContext.context->getProcAddress("glClientWaitSync"));
+        threadContext.waitSync = reinterpret_cast<GpuWaitSyncFn>(
+            threadContext.context->getProcAddress("glWaitSync"));
         threadContext.deleteSync = reinterpret_cast<GpuDeleteSyncFn>(
             threadContext.context->getProcAddress("glDeleteSync"));
         if (!threadContext.fenceSync || !threadContext.clientWaitSync || !threadContext.deleteSync) {
             threadContext.fenceSync = nullptr;
             threadContext.clientWaitSync = nullptr;
+            threadContext.waitSync = nullptr;
             threadContext.deleteSync = nullptr;
         }
     }
@@ -1104,11 +1508,27 @@ bool PreviewGpuCanvasHost::waitForBitmap(Bitmap *bitmap, bool forceWait)
     if (!bitmap || !bitmap->gpuFence ||
         (!forceWait && bitmap->gpuWriterContextId == threadContext.contextId))
         return true;
+    if (!forceWait && threadContext.waitSync) {
+        // Order shared texture access on the GPU; glReadPixels still completes CPU reads.
+        threadContext.waitSync(bitmap->gpuFence, 0, gpuTimeoutIgnored);
+        const GLenum error = threadContext.context->functions()->glGetError();
+        if (error != GL_NO_ERROR) {
+            qWarning("GPU Canvas ordering another context's bitmap access failed (0x%x)",
+                     static_cast<unsigned int>(error));
+            return false;
+        }
+        m_metrics->recordFenceGpuOrder();
+        return true;
+    }
     if (!threadContext.clientWaitSync) {
         qWarning("GPU Canvas cannot synchronize a bitmap written by another context");
         return false;
     }
+    const PreviewGpuMetrics::Sample sample = m_metrics->beginFenceWait();
+    QElapsedTimer timer;
+    if (sample.sampled) timer.start();
     const GLenum result = threadContext.clientWaitSync(bitmap->gpuFence, 0, gpuTimeoutIgnored);
+    m_metrics->finishFenceWait(sample, sample.sampled ? static_cast<quint64>(timer.nsecsElapsed() / 1000) : 0);
     if (result != gpuAlreadySignaled && result != gpuConditionSatisfied) {
         qWarning("GPU Canvas waiting for another context's bitmap write failed (0x%x)",
                  static_cast<unsigned int>(result));
@@ -1239,14 +1659,15 @@ bool PreviewGpuCanvasHost::readback(Canvas *canvas, PreviewGpuReadbackReason rea
     }
     QOpenGLFunctions *gl = threadContext.context->functions();
     const ThreadFramebuffer framebuffer = threadContext.framebuffers.value(canvas->id);
-    QByteArray rgba(canvas->width * canvas->height * 4, char(0));
+    // glReadPixels fills every byte, and nothing reads the buffer after an error.
+    QByteArray rgba(canvas->width * canvas->height * 4, Qt::Uninitialized);
     GLint previous = 0;
     clearGlErrors(gl);
     gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
     gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
     if (sample.sampled)
         phaseTimer.start();
-    gl->glFinish();
+    // glReadPixels completes the client-memory result; waitForBitmap orders other contexts.
     gl->glReadPixels(0, 0, canvas->width, canvas->height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     const GLenum error = gl->glGetError();
     const quint64 glUs = sample.sampled ? static_cast<quint64>(phaseTimer.nsecsElapsed() / 1000) : 0;
@@ -1274,10 +1695,11 @@ bool PreviewGpuCanvasHost::upload(Canvas *canvas)
     if (!canvas || !canvas->bitmap || !canvas->gpuBacked || !ensureCurrent("upload"))
         return false;
     QMutexLocker bitmapLock(&canvas->bitmap->mutex);
+    canvas->bitmap->sceneSnapshot.reset();
     if (!waitForBitmap(canvas->bitmap))
         return false;
     canvas->noteContext();
-    QByteArray rgba(canvas->width * canvas->height * 4, char(0));
+    QByteArray rgba(canvas->width * canvas->height * 4, Qt::Uninitialized);
     for (int y = 0; y < canvas->height; ++y) {
         const uchar *src = static_cast<const uchar *>(canvas->pixels) + (canvas->height - 1 - y) * canvas->stride;
         uchar *dst = reinterpret_cast<uchar *>(rgba.data()) + y * canvas->width * 4;
@@ -1322,14 +1744,40 @@ bool PreviewGpuCanvasHost::upload(Canvas *canvas)
         gl->glPixelStorei(0x0CF4, unpackSkipPixels);
         gl->glBindBuffer(0x88EC, static_cast<GLuint>(unpackBuffer));
     }
-    if (error != GL_NO_ERROR)
+    if (error != GL_NO_ERROR) {
         qWarning("GPU Canvas upload failed (OpenGL error 0x%x)", static_cast<unsigned int>(error));
-    else {
-        gl->glFinish();
-        canvas->bitmap->cpuMirrorCurrent = true;
-        canvas->bitmap->gpuCurrent = true;
+        return false;
     }
-    return error == GL_NO_ERROR;
+    // glTexSubImage2D has consumed rgba; other contexts only need ordering.
+    Bitmap *bitmap = canvas->bitmap;
+    bool fenced = false;
+    if (threadContext.fenceSync && threadContext.deleteSync) {
+        GpuSync fence = threadContext.fenceSync(gpuSyncGpuCommandsComplete, 0);
+        if (fence && gl->glGetError() == GL_NO_ERROR) {
+            gl->glFlush();
+            if (gl->glGetError() == GL_NO_ERROR) {
+                if (bitmap->gpuFence)
+                    threadContext.deleteSync(bitmap->gpuFence);
+                bitmap->gpuFence = fence;
+                fenced = true;
+            }
+        }
+        if (!fenced) {
+            if (fence)
+                threadContext.deleteSync(fence);
+            clearGlErrors(gl);
+        }
+    }
+    if (!fenced) {
+        gl->glFinish();
+        if (bitmap->gpuFence && threadContext.deleteSync)
+            threadContext.deleteSync(bitmap->gpuFence);
+        bitmap->gpuFence = nullptr;
+    }
+    bitmap->gpuWriterContextId = threadContext.contextId;
+    bitmap->cpuMirrorCurrent = true;
+    bitmap->gpuCurrent = true;
+    return true;
 }
 
 bool PreviewGpuCanvasHost::ensureBitmapCurrent(Canvas *canvas)
@@ -1369,12 +1817,16 @@ bool PreviewGpuCanvasHost::ensureCpuMirrorCurrent(Bitmap *bitmap)
     return result;
 }
 
-void PreviewGpuCanvasHost::finishGpuWrite(Canvas *canvas)
+void PreviewGpuCanvasHost::finishGpuWrite(Canvas *canvas, Canvas *readSource)
 {
     if (!canvas || !canvas->bitmap || !canvas->gpuBacked || !threadContext.context)
         return;
-    QMutexLocker bitmapLock(&canvas->bitmap->mutex);
+    Bitmap *source = readSource ? readSource->bitmap : nullptr;
+    if (source == canvas->bitmap)
+        source = nullptr;
+    Bitmap::ScopedLocks bitmapLocks(canvas->bitmap, source);
     QOpenGLFunctions *gl = threadContext.context->functions();
+    canvas->bitmap->sceneSnapshot.reset();
     canvas->bitmap->cpuMirrorCurrent = false;
     canvas->bitmap->gpuCurrent = false;
     GLenum error = gl->glGetError();
@@ -1388,7 +1840,8 @@ void PreviewGpuCanvasHost::finishGpuWrite(Canvas *canvas)
     }
     if (threadContext.fenceSync && threadContext.deleteSync) {
         GpuSync fence = threadContext.fenceSync(gpuSyncGpuCommandsComplete, 0);
-        if (fence && gl->glGetError() == GL_NO_ERROR) {
+        GpuSync readFence = source ? threadContext.fenceSync(gpuSyncGpuCommandsComplete, 0) : nullptr;
+        if (fence && (!source || readFence) && gl->glGetError() == GL_NO_ERROR) {
             gl->glFlush();
             error = gl->glGetError();
             if (error == GL_NO_ERROR) {
@@ -1397,10 +1850,17 @@ void PreviewGpuCanvasHost::finishGpuWrite(Canvas *canvas)
                 canvas->bitmap->gpuFence = fence;
                 canvas->bitmap->gpuWriterContextId = threadContext.contextId;
                 canvas->bitmap->gpuCurrent = true;
+                if (source) {
+                    if (source->gpuFence)
+                        threadContext.deleteSync(source->gpuFence);
+                    source->gpuFence = readFence;
+                    source->gpuWriterContextId = threadContext.contextId;
+                }
                 return;
             }
-            threadContext.deleteSync(fence);
         }
+        if (fence) threadContext.deleteSync(fence);
+        if (readFence) threadContext.deleteSync(readFence);
         clearGlErrors(gl);
     }
 
@@ -1414,6 +1874,12 @@ void PreviewGpuCanvasHost::finishGpuWrite(Canvas *canvas)
         canvas->bitmap->gpuFence = nullptr;
         canvas->bitmap->gpuWriterContextId = threadContext.contextId;
         canvas->bitmap->gpuCurrent = true;
+        if (source) {
+            if (source->gpuFence && threadContext.deleteSync)
+                threadContext.deleteSync(source->gpuFence);
+            source->gpuFence = nullptr;
+            source->gpuWriterContextId = threadContext.contextId;
+        }
     }
 }
 
@@ -1422,6 +1888,7 @@ void PreviewGpuCanvasHost::markCpuWrite(Bitmap *bitmap)
     if (!bitmap)
         return;
     QMutexLocker bitmapLock(&bitmap->mutex);
+    bitmap->sceneSnapshot.reset();
     bitmap->cpuMirrorCurrent = true;
     bitmap->gpuCurrent = false;
 }
@@ -1443,6 +1910,8 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         return false;
     }
     const bool scaledCopy = copyCanvas && QSizeF(copySource.size()) != deviceBounds.size();
+    const bool directCopy = copyCanvas && !scaledCopy && copyCanvas->bitmap != canvas->bitmap;
+    DirectCopyTimer copyTimer(directCopy);
     const bool shaderScaledCopy = scaledCopy && threadContext.context->isOpenGLES() &&
                                   threadContext.context->format().majorVersion() < 3;
     const Canvas::State &state = canvas->states.last();
@@ -1457,7 +1926,8 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         if (readFramebuffer != drawFramebuffer)
             return false;
     }
-    if (!ensureFilterFramebuffer(canvas) || !ensureFilterProgram()) {
+    if (!(directCopy ? ensureFramebuffer(canvas, "direct-canvas-copy") : ensureFilterFramebuffer(canvas)) ||
+        !ensureFilterProgram()) {
         m_metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::GpuFailure);
         return false;
     }
@@ -1556,7 +2026,7 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
         if (snapshotFramebuffer) gl->glDeleteFramebuffers(1, &snapshotFramebuffer);
         if (snapshotTexture) gl->glDeleteTextures(1, &snapshotTexture);
-    } else if (copyCanvas) {
+    } else if (copyCanvas && !directCopy) {
         const int width = scissorRight - scissorLeft, height = scissorBottom - scissorTop;
         const QPoint origin = copySource.topLeft() + QPoint(scissorLeft, scissorTop) - deviceBounds.topLeft().toPoint();
         GLint previousTexture = 0;
@@ -1567,7 +2037,7 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         gl->glCopyTexSubImage2D(GL_TEXTURE_2D, 0, scissorLeft, canvas->height - scissorBottom,
                                origin.x(), copyCanvas->height - origin.y() - height, width, height);
         gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
-    } else {
+    } else if (!copyCanvas) {
         gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.filterId);
         QPainter maskPainter;
         if (!maskPainter.begin(framebuffer.filterDevice)) {
@@ -1584,7 +2054,8 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         maskPainter.end();
     }
     const GLenum maskError = gl->glGetError();
-    gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+    if (!directCopy)
+        gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
     if (maskError != GL_NO_ERROR) {
         qWarning("GPU Canvas color-filter mask failed (OpenGL error 0x%x)", static_cast<unsigned int>(maskError));
         if (scaledSnapshot)
@@ -1594,7 +2065,16 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         return false;
     }
 
-    gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
+    const bool gles3Direct = directCopy && threadContext.context->isOpenGLES() &&
+                             threadContext.context->format().majorVersion() >= 3;
+    const GLenum drawFramebufferTarget = gles3Direct ? GL_DRAW_FRAMEBUFFER : GL_FRAMEBUFFER;
+    if (directCopy && !ScopedOffscreenCurrent::nested() &&
+        (threadContext.frameBatch || previousFramebuffer == 0) &&
+        mg_java_gfx_defer_frame_end(finishFrameBatch, this))
+        threadContext.frameBatch = true;
+    if (!directCopy || static_cast<GLuint>(previousFramebuffer) != framebuffer.id)
+        gl->glBindFramebuffer(drawFramebufferTarget, framebuffer.id);
+    copyTimer.prepare();
     GLint previousProgram = 0;
     GLint previousActiveTexture = 0;
     GLint previousTexture = 0;
@@ -1647,22 +2127,23 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
 
     const GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     gl->glViewport(0, 0, canvas->width, canvas->height);
-    gl->glEnable(GL_SCISSOR_TEST);
+    if (!scissorEnabled) gl->glEnable(GL_SCISSOR_TEST);
     gl->glScissor(scissorLeft, canvas->height - scissorBottom,
                   scissorRight - scissorLeft, scissorBottom - scissorTop);
-    gl->glDisable(GL_STENCIL_TEST);
-    gl->glDisable(GL_DEPTH_TEST);
-    gl->glDisable(GL_CULL_FACE);
-    gl->glDisable(GL_DITHER);
-    gl->glDisable(GL_SAMPLE_COVERAGE);
-    gl->glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    if (stencilEnabled) gl->glDisable(GL_STENCIL_TEST);
+    if (depthEnabled) gl->glDisable(GL_DEPTH_TEST);
+    if (cullEnabled) gl->glDisable(GL_CULL_FACE);
+    if (ditherEnabled) gl->glDisable(GL_DITHER);
+    if (sampleCoverageEnabled) gl->glDisable(GL_SAMPLE_COVERAGE);
+    if (alphaToCoverageEnabled) gl->glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    gl->glEnable(GL_BLEND);
+    if (!blendEnabled) gl->glEnable(GL_BLEND);
     gl->glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
     gl->glBlendFuncSeparate(blendFactors.sourceRgb, blendFactors.destinationRgb,
                             blendFactors.sourceAlpha, blendFactors.destinationAlpha);
     gl->glUseProgram(threadContext.filterProgram);
-    gl->glBindTexture(GL_TEXTURE_2D, shaderScaledCopy ? scaledSnapshot : framebuffer.filterTexture);
+    gl->glBindTexture(GL_TEXTURE_2D, directCopy ? copyCanvas->texture
+                        : shaderScaledCopy ? scaledSnapshot : framebuffer.filterTexture);
     const QColor tint = QColor::fromRgba(paint->filter_color);
     const GLfloat tintAlpha = static_cast<GLfloat>(tint.alphaF());
     gl->glUniform4f(threadContext.filterTintLocation,
@@ -1676,15 +2157,21 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
     gl->glUniform1i(threadContext.filterModeLocation, paint->filter_mode);
     gl->glUniform1i(threadContext.filterTextureLocation, 0);
     gl->glUniform2f(threadContext.filterTexScaleLocation,
-                    shaderScaledCopy ? canvas->width / deviceBounds.width() : 1.0,
-                    shaderScaledCopy ? canvas->height / deviceBounds.height() : 1.0);
+                    directCopy ? qreal(canvas->width) / copyCanvas->width
+                               : shaderScaledCopy ? canvas->width / deviceBounds.width() : 1.0,
+                    directCopy ? qreal(canvas->height) / copyCanvas->height
+                               : shaderScaledCopy ? canvas->height / deviceBounds.height() : 1.0);
     gl->glUniform2f(threadContext.filterTexOffsetLocation,
-                    shaderScaledCopy ? -deviceBounds.left() / deviceBounds.width() : 0.0,
-                    shaderScaledCopy ? -(canvas->height - deviceBounds.bottom()) / deviceBounds.height() : 0.0);
+                    directCopy ? (copySource.x() - deviceBounds.left()) / copyCanvas->width
+                               : shaderScaledCopy ? -deviceBounds.left() / deviceBounds.width() : 0.0,
+                    directCopy ? (copyCanvas->height - copySource.y() - copySource.height() -
+                                  (canvas->height - deviceBounds.bottom())) / copyCanvas->height
+                               : shaderScaledCopy ? -(canvas->height - deviceBounds.bottom()) / deviceBounds.height() : 0.0);
     gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
     gl->glEnableVertexAttribArray(0);
     gl->glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, vertices);
 
+    copyTimer.setup();
     GLenum error = gl->glGetError();
     if (error == GL_NO_ERROR) {
         if (copyCanvas) {
@@ -1698,6 +2185,7 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         }
     }
     const GLenum drawError = gl->glGetError();
+    copyTimer.draw();
 
     if (attributeBuffer)
         gl->glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(attributeBuffer));
@@ -1710,9 +2198,11 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
     else
         gl->glDisableVertexAttribArray(0);
     gl->glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(previousArrayBuffer));
+    copyTimer.restoreVertex();
     gl->glUseProgram(static_cast<GLuint>(previousProgram));
     gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
     gl->glActiveTexture(static_cast<GLenum>(previousActiveTexture));
+    copyTimer.restoreBindings();
     gl->glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
     gl->glScissor(previousScissorBox[0], previousScissorBox[1],
                   previousScissorBox[2], previousScissorBox[3]);
@@ -1721,21 +2211,18 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
     gl->glBlendEquationSeparate(static_cast<GLenum>(previousBlendEquationRgb),
                                 static_cast<GLenum>(previousBlendEquationAlpha));
     gl->glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2], previousColorMask[3]);
-    const auto restoreEnabled = [gl](GLenum capability, GLboolean enabled) {
-        if (enabled)
-            gl->glEnable(capability);
-        else
-            gl->glDisable(capability);
-    };
-    restoreEnabled(GL_BLEND, blendEnabled);
-    restoreEnabled(GL_SCISSOR_TEST, scissorEnabled);
-    restoreEnabled(GL_STENCIL_TEST, stencilEnabled);
-    restoreEnabled(GL_DEPTH_TEST, depthEnabled);
-    restoreEnabled(GL_CULL_FACE, cullEnabled);
-    restoreEnabled(GL_DITHER, ditherEnabled);
-    restoreEnabled(GL_SAMPLE_COVERAGE, sampleCoverageEnabled);
-    restoreEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE, alphaToCoverageEnabled);
-    gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+    copyTimer.restoreRaster();
+    if (!blendEnabled) gl->glDisable(GL_BLEND);
+    if (!scissorEnabled) gl->glDisable(GL_SCISSOR_TEST);
+    if (stencilEnabled) gl->glEnable(GL_STENCIL_TEST);
+    if (depthEnabled) gl->glEnable(GL_DEPTH_TEST);
+    if (cullEnabled) gl->glEnable(GL_CULL_FACE);
+    if (ditherEnabled) gl->glEnable(GL_DITHER);
+    if (sampleCoverageEnabled) gl->glEnable(GL_SAMPLE_COVERAGE);
+    if (alphaToCoverageEnabled) gl->glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    copyTimer.restoreEnables();
+    if (!directCopy || !threadContext.frameBatch || ScopedOffscreenCurrent::nested())
+        gl->glBindFramebuffer(drawFramebufferTarget, static_cast<GLuint>(previousFramebuffer));
     if (scaledSnapshot)
         gl->glDeleteTextures(1, &scaledSnapshot);
 
@@ -1746,12 +2233,15 @@ bool PreviewGpuCanvasHost::drawFiltered(Canvas *canvas, const megler_gfx_paint *
         m_metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::GpuFailure);
         return false;
     }
-    finishGpuWrite(canvas);
+    // A later writer in another context must wait for this draw to finish sampling the source.
+    copyTimer.restoreFramebuffer();
+    finishGpuWrite(canvas, directCopy ? copyCanvas : nullptr);
     if (drawError != GL_NO_ERROR) {
         qWarning("GPU Canvas color-filter draw reported OpenGL error 0x%x", static_cast<unsigned int>(drawError));
         m_metrics->recordFilterDrawError();
     } else if (copyCanvas) {
-        m_metrics->recordCanvasCopy();
+        copyTimer.finish(this, canvas->id, previousFramebuffer, framebuffer.id);
+        m_metrics->recordCanvasCopy(directCopy);
     }
     return true;
 }
@@ -1917,7 +2407,7 @@ bool PreviewGpuCanvasHost::copyCanvasPixels(Canvas *canvas, Canvas *source, cons
     megler_gfx_paint copyPaint = *paint;
     if (copyPaint.filter_mode < 0)
         copyPaint.filter_mode = MEGLER_GFX_BLEND_DST; // Identity filter.
-    if (!ensureFramebuffer(source, "copy-canvas"))
+    if ((scaled || source->bitmap == canvas->bitmap) && !ensureFramebuffer(source, "copy-canvas"))
         return false;
     if (scaled && !threadContext.context->isOpenGLES())
         return false;
@@ -1930,6 +2420,8 @@ bool MEGLER_CB PreviewGpuCanvasHost::drawCanvas(void *user, void *handle, void *
     auto *self = static_cast<PreviewGpuCanvasHost *>(user);
     ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (canvas && canvas->nativeSceneMode)
+        return false;
     Canvas *source = self ? self->findCanvas(sourceHandle) : nullptr;
     if (!canvas || !source || canvas == source || canvas->pixels == source->pixels)
         return false;
@@ -1983,6 +2475,484 @@ PreviewGpuCanvasHost::Canvas *PreviewGpuCanvasHost::findCanvas(void *canvas) con
     return m_canvases.value(canvas, nullptr);
 }
 
+QImage PreviewGpuCanvasHost::sceneBitmapImage(const megler_gfx_image *image)
+{
+    if (!image || !image->pixels || image->width <= 0 || image->height <= 0 ||
+        image->width > std::numeric_limits<int>::max() / 4 || image->stride < image->width * 4 ||
+        image->stride > std::numeric_limits<int>::max() / image->height) {
+        qWarning("Native scene received an invalid bitmap image");
+        return QImage();
+    }
+
+    QMutexLocker lock(&m_sceneBitmapMutex);
+    if (image->id) {
+        SceneBitmapCacheEntry &entry = m_sceneBitmaps[image->id];
+        if (entry.version == image->version && entry.pixels == image->pixels &&
+            entry.width == image->width && entry.height == image->height &&
+            entry.stride == image->stride && !entry.image.isNull())
+            return entry.image;
+
+        NativeSceneTimings::instance().cacheMiss(NativeSceneTimings::BitmapPixels);
+        const QImage view(static_cast<const uchar *>(image->pixels), image->width, image->height,
+                          image->stride, QImage::Format_ARGB32_Premultiplied);
+        const QImage copy = view.copy();
+        if (copy.isNull()) {
+            m_sceneBitmaps.remove(image->id);
+            qWarning("Native scene could not copy bitmap pixels");
+            return QImage();
+        }
+        entry.version = image->version;
+        entry.pixels = image->pixels;
+        entry.width = image->width;
+        entry.height = image->height;
+        entry.stride = image->stride;
+        entry.image = copy;
+        return entry.image;
+    }
+
+    NativeSceneTimings::instance().cacheMiss(NativeSceneTimings::BitmapPixels);
+    const QImage view(static_cast<const uchar *>(image->pixels), image->width, image->height,
+                      image->stride, QImage::Format_ARGB32_Premultiplied);
+    const QImage copy = view.copy();
+    if (copy.isNull())
+        qWarning("Native scene could not copy bitmap pixels");
+    return copy;
+}
+
+QImage PreviewGpuCanvasHost::sceneTintedBitmap(const QImage &image, uint32_t color, int mode)
+{
+    const QString key = QString::number(image.cacheKey()) + QLatin1Char(':') +
+                        QString::number(color) + QLatin1Char(':') + QString::number(mode);
+    QMutexLocker lock(&m_sceneBitmapMutex);
+    if (QImage *cached = m_sceneTintedBitmaps.object(key))
+        return *cached;
+    QImage tinted = image.copy();
+    if (tinted.isNull()) {
+        qWarning("Native scene could not allocate a tinted bitmap");
+        return QImage();
+    }
+    QPainter painter(&tinted);
+    painter.setCompositionMode(mode == MEGLER_GFX_BLEND_SRC_IN
+                               ? QPainter::CompositionMode_SourceIn
+                               : QPainter::CompositionMode_SourceAtop);
+    painter.fillRect(tinted.rect(), QColor::fromRgba(color));
+    painter.end();
+    const qint64 bytes = qint64(tinted.bytesPerLine()) * tinted.height();
+    if (bytes <= qint64(m_sceneTintedBitmaps.maxCost()) * 1024)
+        m_sceneTintedBitmaps.insert(key, new QImage(tinted), int((bytes + 1023) / 1024));
+    return tinted;
+}
+
+void PreviewGpuCanvasHost::warnSceneUnsupported(Canvas *canvas, const char *operation)
+{
+    if (!canvas)
+        return;
+    if (canvas->fallbackControlIndex >= 0)
+        canvas->fallbackUnsupported = true;
+    const QString key = QString::fromLatin1(operation);
+    canvas->sceneUnsupported.record(key);
+    NativeSceneUnsupported::recordOccurrence(key);
+    if (canvas->sceneWarnings.contains(key))
+        return;
+    canvas->sceneWarnings.insert(key);
+    qWarning().noquote() << QStringLiteral("Native scene omits unsupported operation: %1").arg(key);
+}
+
+static const char *unsupportedBitmapFilter(int mode)
+{
+    switch (mode) {
+    case MEGLER_GFX_BLEND_CLEAR: return "bitmap filter CLEAR";
+    case MEGLER_GFX_BLEND_SRC: return "bitmap filter SRC";
+    case MEGLER_GFX_BLEND_SRC_OVER: return "bitmap filter SRC_OVER";
+    case MEGLER_GFX_BLEND_DST_OVER: return "bitmap filter DST_OVER";
+    case MEGLER_GFX_BLEND_DST_IN: return "bitmap filter DST_IN";
+    case MEGLER_GFX_BLEND_SRC_OUT: return "bitmap filter SRC_OUT";
+    case MEGLER_GFX_BLEND_DST_OUT: return "bitmap filter DST_OUT";
+    case MEGLER_GFX_BLEND_SRC_ATOP: return "bitmap filter SRC_ATOP";
+    case MEGLER_GFX_BLEND_DST_ATOP: return "bitmap filter DST_ATOP";
+    case MEGLER_GFX_BLEND_XOR: return "bitmap filter XOR";
+    case MEGLER_GFX_BLEND_PLUS: return "bitmap filter ADD";
+    case MEGLER_GFX_BLEND_MODULATE: return "bitmap filter MULTIPLY";
+    case MEGLER_GFX_BLEND_SCREEN: return "bitmap filter SCREEN";
+    case MEGLER_GFX_BLEND_OVERLAY: return "bitmap filter OVERLAY";
+    case MEGLER_GFX_BLEND_DARKEN: return "bitmap filter DARKEN";
+    case MEGLER_GFX_BLEND_LIGHTEN: return "bitmap filter LIGHTEN";
+    default: return "bitmap color filter";
+    }
+}
+
+bool PreviewGpuCanvasHost::prepareTypedSceneCommand(Canvas *canvas, PreviewSceneCommand *command,
+                                                     bool allowComplexClip)
+{
+    const Canvas::State &state = canvas->states.last();
+    command->matrix = state.matrix;
+    command->opacity = state.opacity;
+    if (!canvas->sceneSemantics.isEmpty() && !canvas->sceneSemanticsInvalid) {
+        for (int i = canvas->sceneSemantics.size() - 1; i >= 0; --i) {
+            const Canvas::Semantic &panel = canvas->sceneSemantics.at(i);
+            if (panel.role == MEGLER_GFX_SEMANTIC_TOP_PANEL ||
+                    panel.role == MEGLER_GFX_SEMANTIC_BOTTOM_PANEL) {
+                command->panelRole = panel.role;
+                command->panelViewId = panel.viewId;
+                command->panelOccurrence = panel.occurrence;
+                break;
+            }
+        }
+        const Canvas::Semantic &semantic = canvas->sceneSemantics.last();
+        bool invertible = false;
+        const QTransform inverse = state.matrix.inverted(&invertible);
+        if (invertible) {
+            const QPointF topLeft = inverse.map(semantic.matrix.map(semantic.bounds.topLeft()));
+            const QPointF topRight = inverse.map(semantic.matrix.map(semantic.bounds.topRight()));
+            const QPointF bottomLeft = inverse.map(semantic.matrix.map(semantic.bounds.bottomLeft()));
+            if (std::abs(topLeft.y() - topRight.y()) < 0.001 &&
+                std::abs(topLeft.x() - bottomLeft.x()) < 0.001) {
+                command->semanticRole = semantic.role;
+                command->semanticViewId = semantic.viewId;
+                command->semanticOccurrence = semantic.occurrence;
+                command->semanticBounds = QRectF(topLeft, inverse.map(semantic.matrix.map(
+                    semantic.bounds.bottomRight()))).normalized();
+            }
+        }
+    }
+    if (state.hasClip) {
+        const quint64 key = sceneClipCacheKey(state.matrix, state.clip);
+        const auto hit = canvas->sceneClipCache.constFind(key);
+        Canvas::SceneClipCache calculated;
+        const Canvas::SceneClipCache *cache;
+        if (hit != canvas->sceneClipCache.constEnd() && hit->matrix == state.matrix &&
+            previewSceneSameClipPath(hit->source, state.clip)) {
+            cache = &hit.value();
+        } else {
+            calculated.matrix = state.matrix;
+            calculated.source = state.clip;
+            bool invertible = false;
+            const QTransform inverse = state.matrix.inverted(&invertible);
+            if (invertible) {
+                calculated.local = inverse.map(state.clip);
+                calculated.valid = true;
+                for (int i = 0; i < calculated.local.elementCount(); ++i) {
+                    const QPainterPath::Element element = calculated.local.elementAt(i);
+                    if (!std::isfinite(double(element.x)) || !std::isfinite(double(element.y)) ||
+                        std::abs(element.x) > std::numeric_limits<float>::max() ||
+                        std::abs(element.y) > std::numeric_limits<float>::max()) {
+                        calculated.valid = false;
+                        break;
+                    }
+                }
+                if (calculated.valid && !calculated.local.isEmpty() && !isRectangularPath(calculated.local)) {
+                    const QPainterPath simplified = calculated.local.simplified();
+                    if (isRectangularPath(simplified))
+                        calculated.local = simplified;
+                    else
+                        calculated.complex = true;
+                }
+                if (calculated.valid)
+                    calculated.bounds = calculated.local.boundingRect();
+            }
+            if (state.clip.elementCount() <= 256 && calculated.local.elementCount() <= 256) {
+                if (!canvas->sceneClipCache.contains(key) && canvas->sceneClipCache.size() >= 256)
+                    canvas->sceneClipCache.clear();
+                canvas->sceneClipCache.insert(key, calculated);
+                cache = &canvas->sceneClipCache[key];
+            } else {
+                cache = &calculated;
+            }
+        }
+        if (!cache->valid || (cache->complex && !allowComplexClip)) {
+            warnSceneUnsupported(canvas, "non-rectangular clip");
+            return false;
+        }
+        if (cache->complex) {
+            command->clipPath = cache->local;
+            if (!canvas->sceneComplexClipLogged) {
+                canvas->sceneComplexClipLogged = true;
+                qInfo("Native scene: complex clip queued");
+            }
+        }
+        command->clip = cache->bounds;
+        if (state.hasDeferredSceneClip) {
+            bool invertible = false;
+            const QTransform inverse = state.matrix.inverted(&invertible);
+            if (!invertible)
+                return false;
+            command->clip = command->clip.intersected(inverse.mapRect(state.deferredSceneClip));
+        }
+    } else {
+        command->clip = previewSceneDefaultClip(state.matrix, canvas->sceneWidth,
+                                                canvas->sceneHeight);
+    }
+    command->identity = canvas->sceneIdentity;
+    command->subIndex = canvas->sceneSubIndex++;
+    return true;
+}
+
+bool PreviewGpuCanvasHost::snapshotSceneLinearGradient(void *handle, uint32_t color,
+                                                       PreviewSceneLinearGradient *result)
+{
+    Shader *shader = static_cast<Shader *>(handle);
+    if (!shader || !result)
+        return false;
+    QMutexLocker lock(&shader->mutex);
+    if (!shader->sceneLinear)
+        return false;
+    bool invertible = false;
+    const QTransform inverse = shader->brush.transform().inverted(&invertible);
+    const QPointF direction = shader->end - shader->start;
+    const qreal lengthSquared = QPointF::dotProduct(direction, direction);
+    const qreal interval = shader->lastStop - shader->firstStop;
+    if (!invertible || !std::isfinite(double(lengthSquared)) || lengthSquared <= 0 ||
+        !std::isfinite(double(interval)) || interval <= 0)
+        return false;
+    const qreal denominator = lengthSquared * interval;
+    const qreal x = (direction.x() * inverse.m11() + direction.y() * inverse.m12()) / denominator;
+    const qreal y = (direction.x() * inverse.m21() + direction.y() * inverse.m22()) / denominator;
+    const qreal offset = (direction.x() * (inverse.dx() - shader->start.x()) +
+                          direction.y() * (inverse.dy() - shader->start.y())) / denominator -
+                         shader->firstStop / interval;
+    if (!std::isfinite(double(x)) || !std::isfinite(double(y)) || !std::isfinite(double(offset)) ||
+        std::abs(x) > 65504 || std::abs(y) > 65504 || std::abs(offset) > 65504)
+        return false;
+    result->enabled = true;
+    result->equation = QVector3D(float(x), float(y), float(offset));
+    result->first = shader->first;
+    result->last = shader->last;
+    result->paintAlpha = qreal(qAlpha(color)) / 255.0;
+    return true;
+}
+
+void PreviewGpuCanvasHost::appendSceneShape(Canvas *canvas, const QString &kind, const QRectF &rect,
+                                            qreal rx, qreal ry, const megler_gfx_paint *paint, void *shader)
+{
+    if (!canvas || !canvas->nativeSceneMode || !paint || canvas->states.isEmpty())
+        return;
+    const Canvas::State &state = canvas->states.last();
+    if (state.sceneSuppressed)
+        return;
+    PreviewSceneLinearGradient gradient;
+    bool supportedShader = shader && canvas->typedSceneEnabled && paint->style == MEGLER_GFX_FILL &&
+                           snapshotSceneLinearGradient(shader, paint->color, &gradient);
+    if (supportedShader) {
+        const QVector3D equation = gradient.equation;
+        const QPointF corners[] = {rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()};
+        // Bound interpolation values to limit precision loss on mediump-only GLES2 fragments.
+        for (const QPointF &corner : corners) {
+            const double position = double(equation.x()) * corner.x() +
+                                    double(equation.y()) * corner.y() + equation.z();
+            if (!std::isfinite(position) || std::abs(position) > 4) {
+                supportedShader = false;
+                break;
+            }
+        }
+    }
+    if ((shader && !supportedShader) || paint->blend != MEGLER_GFX_BLEND_SRC_OVER || paint->filter_mode >= 0 ||
+        paint->shadow_radius > 0) {
+        warnSceneUnsupported(canvas, shader && !supportedShader ? "shader" : paint->filter_mode >= 0 ? "color filter" :
+                             paint->shadow_radius > 0 ? "paint shadow" : "non-src-over blend");
+        return;
+    }
+
+    if (canvas->typedSceneEnabled) {
+        PreviewSceneCommand command;
+        if (!prepareTypedSceneCommand(canvas, &command))
+            return;
+        command.type = kind == QLatin1String("roundRect") ? PreviewSceneCommand::RoundRectangle :
+                       kind == QLatin1String("ellipse") ? PreviewSceneCommand::Ellipse :
+                                                        PreviewSceneCommand::Rectangle;
+        command.rect = rect;
+        command.color = QColor::fromRgba(paint->color);
+        command.linearGradient = gradient;
+        command.style = paint->style;
+        command.strokeWidth = qMax<qreal>(0, paint->stroke_width);
+        command.radiusX = rx;
+        command.radiusY = ry;
+        canvas->typedSceneCommands.append(command);
+        if (gradient.enabled && !canvas->sceneLinearGradientLogged) {
+            canvas->sceneLinearGradientLogged = true;
+            qInfo("Native scene shader: linear gradient command queued");
+        }
+        if (!canvas->scenePathLogged) {
+            canvas->scenePathLogged = true;
+            qInfo("Native scene path: QSG geometry command queued");
+        }
+        return;
+    }
+
+    QVariantMap command;
+    command.insert(QStringLiteral("type"), kind);
+    command.insert(QStringLiteral("rect"), QVariantList() << rect.x() << rect.y()
+                   << rect.width() << rect.height());
+    command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                   << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                   << state.matrix.dx() << state.matrix.dy());
+    command.insert(QStringLiteral("opacity"), state.opacity);
+    command.insert(QStringLiteral("color"), QColor::fromRgba(paint->color));
+    command.insert(QStringLiteral("style"), paint->style);
+    command.insert(QStringLiteral("strokeWidth"), qMax<qreal>(0, paint->stroke_width));
+    command.insert(QStringLiteral("radiusX"), rx);
+    command.insert(QStringLiteral("radiusY"), ry);
+
+    if (state.hasClip) {
+        bool invertible = false;
+        const QTransform inverse = state.matrix.inverted(&invertible);
+        const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+        if (!invertible || !isRectangularPath(localClip)) {
+            warnSceneUnsupported(canvas, "non-rectangular clip");
+            return;
+        }
+        const QRectF clipRect = localClip.boundingRect();
+        command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                       << clipRect.width() << clipRect.height());
+    } else {
+        command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                       << canvas->sceneWidth << canvas->sceneHeight);
+    }
+    canvas->sceneCommands.append(command);
+    if (!canvas->scenePathLogged) {
+        canvas->scenePathLogged = true;
+        qInfo("Native scene path: QSG geometry command queued");
+    }
+}
+
+void PreviewGpuCanvasHost::appendScenePath(Canvas *canvas, const float *path, int count, int fill,
+                                           const megler_gfx_paint *paint, void *shader)
+{
+    if (!canvas || !canvas->nativeSceneMode || !path || count <= 0 ||
+        !paint || canvas->states.isEmpty())
+        return;
+    const Canvas::State &state = canvas->states.last();
+    if (state.sceneSuppressed || qAlpha(paint->color) == 0)
+        return;
+    if (shader || paint->blend != MEGLER_GFX_BLEND_SRC_OVER || paint->filter_mode >= 0 ||
+        paint->shadow_radius > 0) {
+        warnSceneUnsupported(canvas, shader ? "path shader" : paint->filter_mode >= 0 ? "path color filter" :
+                             paint->shadow_radius > 0 ? "path shadow" : "path blend mode");
+        return;
+    }
+    if (paint->style < MEGLER_GFX_FILL || paint->style > MEGLER_GFX_FILL_AND_STROKE) {
+        warnSceneUnsupported(canvas, "path paint style");
+        return;
+    }
+
+    const QPainterPath parsedPath = pathFrom(path, count, fill);
+    if (parsedPath.isEmpty()) {
+        warnSceneUnsupported(canvas, "invalid or empty path");
+        return;
+    }
+
+    if (canvas->typedSceneEnabled) {
+        PreviewSceneCommand command;
+        if (!prepareTypedSceneCommand(canvas, &command))
+            return;
+        command.type = PreviewSceneCommand::Path;
+        command.rect = parsedPath.boundingRect();
+        command.pathData.reserve(count);
+        for (int i = 0; i < count; ++i)
+            command.pathData.append(path[i]);
+        command.fillRule = fill & MEGLER_GFX_EVEN_ODD;
+        command.color = QColor::fromRgba(paint->color);
+        command.style = paint->style;
+        command.strokeWidth = qMax<qreal>(0, paint->stroke_width);
+        command.strokeCap = paint->cap;
+        command.strokeJoin = paint->join;
+        command.miterLimit = qMax<qreal>(1, paint->miter_limit);
+        canvas->typedSceneCommands.append(command);
+        return;
+    }
+
+    QVariantMap command;
+    command.insert(QStringLiteral("type"), QStringLiteral("path"));
+    command.insert(QStringLiteral("rect"), QVariantList() << parsedPath.boundingRect().x()
+                   << parsedPath.boundingRect().y() << parsedPath.boundingRect().width()
+                   << parsedPath.boundingRect().height());
+    QVariantList pathData;
+    for (int i = 0; i < count; ++i)
+        pathData.append(path[i]);
+    command.insert(QStringLiteral("pathData"), pathData);
+    command.insert(QStringLiteral("fillRule"), fill & MEGLER_GFX_EVEN_ODD);
+    command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                   << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                   << state.matrix.dx() << state.matrix.dy());
+    command.insert(QStringLiteral("opacity"), state.opacity);
+    command.insert(QStringLiteral("color"), QColor::fromRgba(paint->color));
+    command.insert(QStringLiteral("style"), paint->style);
+    command.insert(QStringLiteral("strokeWidth"), qMax<qreal>(0, paint->stroke_width));
+    command.insert(QStringLiteral("strokeCap"), paint->cap);
+    command.insert(QStringLiteral("strokeJoin"), paint->join);
+    command.insert(QStringLiteral("miterLimit"), qMax<qreal>(1, paint->miter_limit));
+
+    if (state.hasClip) {
+        bool invertible = false;
+        const QTransform inverse = state.matrix.inverted(&invertible);
+        const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+        if (!invertible || !isRectangularPath(localClip)) {
+            warnSceneUnsupported(canvas, "non-rectangular clip");
+            return;
+        }
+        const QRectF clipRect = localClip.boundingRect();
+        command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                       << clipRect.width() << clipRect.height());
+    } else {
+        command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                       << canvas->sceneWidth << canvas->sceneHeight);
+    }
+    canvas->sceneCommands.append(command);
+}
+
+bool PreviewGpuCanvasHost::appendSceneControl(Canvas *canvas, int kind, float left, float top,
+                                              float width, float height, float value, float secondary,
+                                              int flags, uint32_t color)
+{
+    if (!canvas || !canvas->nativeSceneMode || canvas->states.isEmpty())
+        return false;
+    const Canvas::State &state = canvas->states.last();
+    if (state.sceneSuppressed)
+        return false;
+    if (canvas->typedSceneEnabled) {
+        PreviewSceneCommand command;
+        if (!prepareTypedSceneCommand(canvas, &command, false))
+            return false;
+        command.type = PreviewSceneCommand::Control;
+        command.controlKind = kind;
+        command.rect = QRectF(left, top, width, height);
+        command.color = QColor::fromRgba(color);
+        command.controlValue = value;
+        command.controlSecondary = secondary;
+        command.controlFlags = flags;
+        canvas->typedSceneCommands.append(command);
+        return true;
+    }
+    QVariantMap command;
+    command.insert(QStringLiteral("type"), QStringLiteral("control"));
+    command.insert(QStringLiteral("kind"), kind);
+    command.insert(QStringLiteral("rect"), QVariantList() << left << top << width << height);
+    command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                   << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                   << state.matrix.dx() << state.matrix.dy());
+    command.insert(QStringLiteral("opacity"), state.opacity);
+    command.insert(QStringLiteral("color"), QColor::fromRgba(color));
+    command.insert(QStringLiteral("value"), value);
+    command.insert(QStringLiteral("secondary"), secondary);
+    command.insert(QStringLiteral("flags"), flags);
+    if (state.hasClip) {
+        bool invertible = false;
+        const QTransform inverse = state.matrix.inverted(&invertible);
+        const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+        if (!invertible || !isRectangularPath(localClip)) {
+            warnSceneUnsupported(canvas, "non-rectangular clip");
+            return false;
+        }
+        const QRectF clipRect = localClip.boundingRect();
+        command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                       << clipRect.width() << clipRect.height());
+    } else {
+        command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                       << canvas->sceneWidth << canvas->sceneHeight);
+    }
+    canvas->sceneCommands.append(command);
+    return true;
+}
+
 void *PreviewGpuCanvasHost::cpuShader(void *handle) const
 {
     return handle ? static_cast<Shader *>(handle)->cpuShader : nullptr;
@@ -2013,12 +2983,29 @@ void PreviewGpuCanvasHost::clip(Canvas *canvas, const QPainterPath &path, int op
                 state.copyClip &= QRegion(deviceRect);
         }
     }
+    if (canvas->nativeSceneMode && canvas->typedSceneEnabled && rectangular &&
+        op == MEGLER_GFX_CLIP_INTERSECT && state.hasClip &&
+        state.matrix.type() <= QTransform::TxTranslate &&
+        (state.hasDeferredSceneClip || !isRectangularPath(state.clip))) {
+        const QRectF rect = devicePath.boundingRect();
+        state.deferredSceneClip = state.hasDeferredSceneClip
+            ? state.deferredSceneClip.intersected(rect) : rect;
+        state.hasDeferredSceneClip = true;
+        if (!canvas->sceneDeferredClipLogged) {
+            canvas->sceneDeferredClipLogged = true;
+            qInfo("Native scene clip: rectangular intersection deferred");
+        }
+        return;
+    }
+    state.flushDeferredSceneClip();
     if (op == MEGLER_GFX_CLIP_DIFFERENCE) {
         if (state.hasClip)
             state.clip = state.clip.subtracted(devicePath);
         else {
             QPainterPath bounds;
-            bounds.addRect(QRectF(0, 0, canvas->width, canvas->height));
+            const int width = canvas->nativeSceneMode ? canvas->sceneWidth : canvas->width;
+            const int height = canvas->nativeSceneMode ? canvas->sceneHeight : canvas->height;
+            bounds.addRect(QRectF(0, 0, width, height));
             state.clip = bounds.subtracted(devicePath);
         }
     } else if (state.hasClip) {
@@ -2272,6 +3259,7 @@ void *MEGLER_CB PreviewGpuCanvasHost::canvasNewBitmap(void *user, void *pixels, 
             gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
             gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
+            bitmap->sceneSnapshot.reset();
             bitmap->gpuCurrent = false;
         }
         canvas->texture = bitmap->texture;
@@ -2283,6 +3271,7 @@ void *MEGLER_CB PreviewGpuCanvasHost::canvasNewBitmap(void *user, void *pixels, 
         if (!allocated && createdTexture) {
             gl->glDeleteTextures(1, &bitmap->texture);
             bitmap->texture = 0;
+            bitmap->sceneSnapshot.reset();
             bitmap->gpuCurrent = false;
             canvas->texture = 0;
         }
@@ -2309,6 +3298,23 @@ void *MEGLER_CB PreviewGpuCanvasHost::canvasNewBitmap(void *user, void *pixels, 
         QMutexLocker lock(&self->m_mutex);
         self->m_canvases.insert(canvas, canvas);
     }
+    return canvas;
+}
+
+void *MEGLER_CB PreviewGpuCanvasHost::canvasNewScene(void *user, int width, int height)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    if (!self || width <= 0 || height <= 0)
+        return nullptr;
+    Canvas *canvas = new Canvas;
+    canvas->gpuBacked = false;
+    canvas->nativeSceneMode = true;
+    canvas->sceneWidth = width;
+    canvas->sceneHeight = height;
+    canvas->states.append(Canvas::State());
+    canvas->states.last().copyClip = QRegion(0, 0, width, height);
+    QMutexLocker lock(&self->m_mutex);
+    self->m_canvases.insert(canvas, canvas);
     return canvas;
 }
 
@@ -2357,7 +3363,7 @@ void MEGLER_CB PreviewGpuCanvasHost::canvasFree(void *user, void *handle)
         }
         delete bitmap;
     }
-    if (self->m_cpu->canvas_free)
+    if (canvas->cpuCanvas && self->m_cpu->canvas_free)
         self->m_cpu->canvas_free(self->m_cpu->user, canvas->cpuCanvas);
     delete canvas;
     if (idle && threadContext.owner == self)
@@ -2411,9 +3417,9 @@ void MEGLER_CB PreviewGpuCanvasHost::canvasDiscard(void *user, void *handle)
         }
         delete bitmap;
     }
-    if (self->m_cpu->canvas_discard)
+    if (canvas->cpuCanvas && self->m_cpu->canvas_discard)
         self->m_cpu->canvas_discard(self->m_cpu->user, canvas->cpuCanvas);
-    else if (self->m_cpu->canvas_free)
+    else if (canvas->cpuCanvas && self->m_cpu->canvas_free)
         self->m_cpu->canvas_free(self->m_cpu->user, canvas->cpuCanvas);
     delete canvas;
     if (idle && threadContext.owner == self)
@@ -2430,6 +3436,8 @@ void MEGLER_CB PreviewGpuCanvasHost::flush(void *user, void *handle)
             self->m_cpu->flush(self->m_cpu->user, handle);
         return;
     }
+    if (canvas->nativeSceneMode)
+        return;
     Bitmap::ScopedLocks bitmapLock(canvas->bitmap, nullptr);
     if (!canvas->gpuBacked) {
         if (!self->ensureCpuMirrorCurrent(canvas->bitmap)) {
@@ -2440,14 +3448,11 @@ void MEGLER_CB PreviewGpuCanvasHost::flush(void *user, void *handle)
             self->m_cpu->flush(self->m_cpu->user, canvas->cpuCanvas);
         return;
     }
-    if (!self->ensureBitmapCurrent(canvas))
+    if (!self->ensureBitmapCurrent(canvas)) {
         qWarning("GPU Canvas could not upload CPU changes before flushing the bitmap");
-    if (self->ensureCurrent("flush")) {
-        canvas->noteContext();
-        threadContext.context->functions()->glFinish();
-    } else {
-        qWarning("GPU Canvas flush could not make its context current");
+        return;
     }
+    // finishGpuWrite already submitted a fence (or finished synchronously without sync support).
     if (!canvas->bitmap->persistent && !self->readback(canvas, PreviewGpuReadbackReason::Flush))
         return;
     if (self->m_cpu->flush)
@@ -2464,6 +3469,8 @@ void MEGLER_CB PreviewGpuCanvasHost::touched(void *user, void *handle)
             self->m_cpu->touched(self->m_cpu->user, handle);
         return;
     }
+    if (canvas->nativeSceneMode)
+        return;
     self->markCpuWrite(canvas->bitmap);
     if (self->m_cpu->touched)
         self->m_cpu->touched(self->m_cpu->user, canvas->cpuCanvas);
@@ -2503,6 +3510,10 @@ void MEGLER_CB PreviewGpuCanvasHost::bitmapChanged(void *user, uint32_t id)
     ScopedOffscreenCurrent scope(self);
     if (!self || !id)
         return;
+    {
+        QMutexLocker lock(&self->m_sceneBitmapMutex);
+        self->m_sceneBitmaps.remove(id);
+    }
     Bitmap *bitmap = nullptr;
     {
         QMutexLocker lock(&self->m_mutex);
@@ -2518,6 +3529,10 @@ void MEGLER_CB PreviewGpuCanvasHost::bitmapGone(void *user, uint32_t id)
     ScopedOffscreenCurrent scope(self);
     if (!self || !id)
         return;
+    {
+        QMutexLocker lock(&self->m_sceneBitmapMutex);
+        self->m_sceneBitmaps.remove(id);
+    }
     Bitmap *bitmap = nullptr;
     {
         QMutexLocker lock(&self->m_mutex);
@@ -2560,17 +3575,278 @@ void MEGLER_CB PreviewGpuCanvasHost::bitmapGone(void *user, uint32_t id)
     delete bitmap;
 }
 
+void *MEGLER_CB PreviewGpuCanvasHost::bitmapSceneSnapshot(void *user, uint32_t id,
+                                                           int width, int height)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    if (!self || !self->m_nativeEglTextures || !id || width <= 0 || height <= 0 ||
+        width > INT_MAX / 4 || height > INT_MAX / (width * 4))
+        return nullptr;
+    ScopedOffscreenCurrent scope(self, false);
+    Bitmap *bitmap = nullptr;
+    {
+        QMutexLocker lock(&self->m_mutex);
+        bitmap = self->m_bitmaps.value(id, nullptr);
+    }
+    if (!bitmap)
+        return nullptr;
+
+    Bitmap::ScopedLocks bitmapLock(bitmap, nullptr);
+    if (bitmap->width != width || bitmap->height != height || !bitmap->gpuCurrent ||
+        !bitmap->texture)
+        return nullptr;
+    // Unchanged texture: the same immutable image keeps the scene's imported texture and needs no GL.
+    if (bitmap->sceneSnapshot)
+        return new (std::nothrow) PreviewSceneEglFramePtr(bitmap->sceneSnapshot);
+    // An earlier callback on this thread may have released the context (the UI thread's usually is).
+    scope.enter();
+    if (!self->ensureCurrent("scene-bitmap-snapshot") || !threadContext.context->isOpenGLES() ||
+        eglGetCurrentDisplay() != self->m_nativeEglDisplay || !self->waitForBitmap(bitmap))
+        return nullptr;
+
+    QOpenGLFunctions *gl = threadContext.context->functions();
+    GLint previousFramebuffer = 0;
+    GLint previousTexture = 0;
+    GLuint framebuffer = 0;
+    GLuint texture = 0;
+    clearGlErrors(gl);
+    gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+    gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+    gl->glGenFramebuffers(1, &framebuffer);
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               bitmap->texture, 0);
+    const bool sourceReady = framebuffer &&
+        gl->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+        gl->glGetError() == GL_NO_ERROR;
+    if (sourceReady) {
+        gl->glGenTextures(1, &texture);
+        gl->glBindTexture(GL_TEXTURE_2D, texture);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        gl->glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    }
+    const bool copied = sourceReady && texture && gl->glGetError() == GL_NO_ERROR;
+    gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+    if (framebuffer)
+        gl->glDeleteFramebuffers(1, &framebuffer);
+    if (!copied) {
+        if (texture)
+            gl->glDeleteTextures(1, &texture);
+        qWarning("GPU Canvas could not copy a bitmap into an immutable scene snapshot");
+        return nullptr;
+    }
+
+    const EGLDisplay display = eglGetCurrentDisplay();
+    const EGLContext context = eglGetCurrentContext();
+    const EGLint imageAttrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+    auto createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        eglGetProcAddress("eglCreateImageKHR"));
+    auto destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR"));
+    auto createSync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(
+        eglGetProcAddress("eglCreateSyncKHR"));
+    auto destroySync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(
+        eglGetProcAddress("eglDestroySyncKHR"));
+    EGLImageKHR image = createImage
+        ? createImage(display, context, EGL_GL_TEXTURE_2D_KHR,
+                      reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(texture)), imageAttrs)
+        : EGL_NO_IMAGE_KHR;
+    EGLSyncKHR fence = image != EGL_NO_IMAGE_KHR && createSync
+        ? createSync(display, EGL_SYNC_FENCE_KHR, nullptr) : EGL_NO_SYNC_KHR;
+    gl->glFlush();
+    gl->glDeleteTextures(1, &texture);
+    if (image == EGL_NO_IMAGE_KHR || fence == EGL_NO_SYNC_KHR) {
+        if (fence != EGL_NO_SYNC_KHR && destroySync)
+            destroySync(display, fence);
+        if (image != EGL_NO_IMAGE_KHR && destroyImage)
+            destroyImage(display, image);
+        qWarning("GPU Canvas could not export a bitmap scene snapshot");
+        return nullptr;
+    }
+
+    auto *snapshot = new (std::nothrow) PreviewSceneEglFramePtr;
+    if (!snapshot) {
+        if (destroySync) destroySync(display, fence);
+        if (destroyImage) destroyImage(display, image);
+        return nullptr;
+    }
+    auto frame = std::shared_ptr<EglTexture>(new (std::nothrow) EglTexture);
+    if (!frame) {
+        delete snapshot;
+        if (destroySync) destroySync(display, fence);
+        if (destroyImage) destroyImage(display, image);
+        return nullptr;
+    }
+    frame->frame.display = display;
+    frame->frame.image = image;
+    frame->frame.fence = fence;
+    frame->frame.width = width;
+    frame->frame.height = height;
+    bitmap->sceneSnapshot = frame;
+    *snapshot = frame;
+    return snapshot;
+}
+
+void MEGLER_CB PreviewGpuCanvasHost::bitmapSceneSnapshotFree(void *, void *snapshot)
+{
+    delete static_cast<PreviewSceneEglFramePtr *>(snapshot);
+}
+
+bool MEGLER_CB PreviewGpuCanvasHost::drawBitmapSceneSnapshot(
+    void *user, void *handle, void *snapshot, int width, int height,
+    const float *src, const float *dst, const megler_gfx_paint *paint)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode)
+        return false;
+    if (!snapshot || !src || !dst || !paint || canvas->states.isEmpty())
+        return true;
+    const auto *frame = static_cast<const PreviewSceneEglFramePtr *>(snapshot);
+    const Canvas::State &state = canvas->states.last();
+    if (state.sceneSuppressed || qAlpha(paint->color) == 0)
+        return true;
+    if (paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN ||
+        paint->filter_mode == MEGLER_GFX_BLEND_SRC_ATOP)
+        return false;
+    if (paint->blend != MEGLER_GFX_BLEND_SRC_OVER ||
+        (paint->filter_mode >= 0 && paint->filter_mode != MEGLER_GFX_BLEND_DST) ||
+        paint->shadow_radius > 0) {
+        self->warnSceneUnsupported(canvas, paint->filter_mode >= 0 &&
+                                   paint->filter_mode != MEGLER_GFX_BLEND_DST
+                                       ? unsupportedBitmapFilter(paint->filter_mode)
+                                       : paint->shadow_radius > 0 ? "bitmap shadow" : "bitmap blend mode");
+        return true;
+    }
+    if (!*frame || !(*frame)->frame.image ||
+        (*frame)->frame.width != width || (*frame)->frame.height != height ||
+        dst[2] <= dst[0] || dst[3] <= dst[1] ||
+        src[0] < 0 || src[1] < 0 || src[2] > width || src[3] > height ||
+        src[2] <= src[0] || src[3] <= src[1]) {
+        self->warnSceneUnsupported(canvas, "invalid GPU bitmap snapshot");
+        return true;
+    }
+
+    if (canvas->typedSceneEnabled) {
+        PreviewSceneCommand command;
+        if (!self->prepareTypedSceneCommand(canvas, &command))
+            return true;
+        command.type = PreviewSceneCommand::EglTexture;
+        command.rect = QRectF(dst[0], dst[1], dst[2] - dst[0], dst[3] - dst[1]);
+        command.sourceRect = QRectF(src[0], src[1], src[2] - src[0], src[3] - src[1]);
+        command.eglFrame = *frame;
+        command.smooth = (paint->flags & MEGLER_GFX_FILTER_BITMAP) != 0;
+        command.opacity *= qAlpha(paint->color) / 255.0;
+        canvas->typedSceneCommands.append(command);
+    } else {
+        QVariantMap command;
+        command.insert(QStringLiteral("type"), QStringLiteral("eglTexture"));
+        command.insert(QStringLiteral("rect"), QVariantList() << dst[0] << dst[1]
+                       << dst[2] - dst[0] << dst[3] - dst[1]);
+        command.insert(QStringLiteral("sourceRect"), QRectF(src[0], src[1], src[2] - src[0],
+                                                             src[3] - src[1]));
+        command.insert(QStringLiteral("eglFrame"), QVariant::fromValue(*frame));
+        command.insert(QStringLiteral("smooth"), (paint->flags & MEGLER_GFX_FILTER_BITMAP) != 0);
+        command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                       << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                       << state.matrix.dx() << state.matrix.dy());
+        command.insert(QStringLiteral("opacity"), state.opacity * qAlpha(paint->color) / 255.0);
+        if (state.hasClip) {
+            bool invertible = false;
+            const QTransform inverse = state.matrix.inverted(&invertible);
+            const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+            if (!invertible || !isRectangularPath(localClip)) {
+                self->warnSceneUnsupported(canvas, "non-rectangular clip");
+                return true;
+            }
+            const QRectF clipRect = localClip.boundingRect();
+            command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                           << clipRect.width() << clipRect.height());
+        } else {
+            command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                           << canvas->sceneWidth << canvas->sceneHeight);
+        }
+        canvas->sceneCommands.append(command);
+    }
+    if (!canvas->sceneEglTextureLogged) {
+        canvas->sceneEglTextureLogged = true;
+        qInfo("Native scene bitmap: GPU snapshot command queued");
+    }
+    if (paint->flags & MEGLER_GFX_ANTI_ALIAS)
+        self->warnSceneUnsupported(canvas, "bitmap edge antialiasing is ignored");
+    return true;
+}
+
+bool MEGLER_CB PreviewGpuCanvasHost::bitmapSceneSnapshotReadback(
+    void *user, void *snapshot, void *pixels, int width, int height, int stride)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    if (!self || !snapshot || !pixels || width <= 0 || height <= 0 ||
+        width > INT_MAX / 4 || height > INT_MAX / (width * 4) || stride < width * 4)
+        return false;
+    const auto *frame = static_cast<const PreviewSceneEglFramePtr *>(snapshot);
+    if (!*frame || !(*frame)->frame.image ||
+        (*frame)->frame.width != width || (*frame)->frame.height != height)
+        return false;
+    ScopedOffscreenCurrent scope(self);
+    if (!self->ensureCurrent("scene-bitmap-snapshot-readback"))
+        return false;
+    QOpenGLFunctions *gl = threadContext.context->functions();
+    const GLuint texture = aurora_egl_frame_import(&(*frame)->frame);
+    if (!texture)
+        return false;
+    GLint previousFramebuffer = 0;
+    GLint previousPack = 4;
+    GLuint framebuffer = 0;
+    const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    QByteArray rgba(static_cast<int>(byteCount), Qt::Uninitialized);
+    clearGlErrors(gl);
+    gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+    gl->glGetIntegerv(GL_PACK_ALIGNMENT, &previousPack);
+    gl->glGenFramebuffers(1, &framebuffer);
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    const bool complete = framebuffer &&
+        gl->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+        gl->glGetError() == GL_NO_ERROR;
+    if (complete) {
+        if (previousPack != 4)
+            gl->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        gl->glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    }
+    const bool read = complete && gl->glGetError() == GL_NO_ERROR;
+    gl->glPixelStorei(GL_PACK_ALIGNMENT, previousPack);
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+    if (framebuffer)
+        gl->glDeleteFramebuffers(1, &framebuffer);
+    gl->glDeleteTextures(1, &texture);
+    if (!read)
+        return false;
+    copyReadbackRgbaToBgra(reinterpret_cast<const uint8_t *>(rgba.constData()),
+                          static_cast<uint8_t *>(pixels), width, height, stride);
+    return true;
+}
+
 void MEGLER_CB PreviewGpuCanvasHost::save(void *user, void *handle)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->save)
             self->m_cpu->save(self->m_cpu->user, handle);
         return;
     }
     canvas->states.append(canvas->states.last());
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->save)
         self->m_cpu->save(self->m_cpu->user, canvas->cpuCanvas);
 }
@@ -2578,8 +3854,8 @@ void MEGLER_CB PreviewGpuCanvasHost::save(void *user, void *handle)
 void MEGLER_CB PreviewGpuCanvasHost::saveLayer(void *user, void *handle, const float *bounds, int alpha, int blend)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->save_layer)
             self->m_cpu->save_layer(self->m_cpu->user, handle, bounds, alpha, blend);
@@ -2587,12 +3863,17 @@ void MEGLER_CB PreviewGpuCanvasHost::saveLayer(void *user, void *handle, const f
     }
     Canvas::State state = canvas->states.last();
     state.opacity *= qBound(0, alpha, 255) / 255.0;
+    state.sceneSuppressed = canvas->nativeSceneMode && blend != MEGLER_GFX_BLEND_SRC_OVER;
     canvas->states.append(state);
+    if (canvas->nativeSceneMode && blend != MEGLER_GFX_BLEND_SRC_OVER)
+        self->warnSceneUnsupported(canvas, "save-layer blend mode");
     if (bounds) {
         QPainterPath boundsPath;
         boundsPath.addRect(QRectF(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]));
         self->clip(canvas, boundsPath, MEGLER_GFX_CLIP_INTERSECT, true);
     }
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->save_layer)
         self->m_cpu->save_layer(self->m_cpu->user, canvas->cpuCanvas, bounds, alpha, blend);
 }
@@ -2601,8 +3882,8 @@ void MEGLER_CB PreviewGpuCanvasHost::saveLayerBlur(void *user, void *handle, con
                                                    float radiusX, float radiusY, bool clamp)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->save_layer_blur)
             self->m_cpu->save_layer_blur(self->m_cpu->user, handle, bounds, alpha, radiusX, radiusY, clamp);
@@ -2610,12 +3891,17 @@ void MEGLER_CB PreviewGpuCanvasHost::saveLayerBlur(void *user, void *handle, con
     }
     Canvas::State state = canvas->states.last();
     state.opacity *= qBound(0, alpha, 255) / 255.0;
+    state.sceneSuppressed = canvas->nativeSceneMode;
     canvas->states.append(state);
+    if (canvas->nativeSceneMode)
+        self->warnSceneUnsupported(canvas, "save-layer blur");
     if (bounds) {
         QPainterPath boundsPath;
         boundsPath.addRect(QRectF(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]));
         self->clip(canvas, boundsPath, MEGLER_GFX_CLIP_INTERSECT, true);
     }
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->save_layer_blur) {
         self->m_cpu->save_layer_blur(self->m_cpu->user, canvas->cpuCanvas, bounds, alpha, radiusX, radiusY, clamp);
     } else if (self->m_cpu->save_layer) {
@@ -2626,8 +3912,8 @@ void MEGLER_CB PreviewGpuCanvasHost::saveLayerBlur(void *user, void *handle, con
 void MEGLER_CB PreviewGpuCanvasHost::restore(void *user, void *handle)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->restore)
             self->m_cpu->restore(self->m_cpu->user, handle);
@@ -2635,6 +3921,8 @@ void MEGLER_CB PreviewGpuCanvasHost::restore(void *user, void *handle)
     }
     if (canvas->states.size() > 1)
         canvas->states.removeLast();
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->restore)
         self->m_cpu->restore(self->m_cpu->user, canvas->cpuCanvas);
 }
@@ -2642,14 +3930,20 @@ void MEGLER_CB PreviewGpuCanvasHost::restore(void *user, void *handle)
 void MEGLER_CB PreviewGpuCanvasHost::setMatrix(void *user, void *handle, const float *matrix)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->set_matrix)
             self->m_cpu->set_matrix(self->m_cpu->user, handle, matrix);
         return;
     }
-    canvas->states.last().matrix = transformFrom(matrix);
+    const QTransform next = transformFrom(matrix);
+    Canvas::State &state = canvas->states.last();
+    if (state.matrix != next)
+        state.flushDeferredSceneClip();
+    state.matrix = next;
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->set_matrix)
         self->m_cpu->set_matrix(self->m_cpu->user, canvas->cpuCanvas, matrix);
 }
@@ -2657,8 +3951,8 @@ void MEGLER_CB PreviewGpuCanvasHost::setMatrix(void *user, void *handle, const f
 void MEGLER_CB PreviewGpuCanvasHost::clipRect(void *user, void *handle, float left, float top, float right, float bottom, int op)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->clip_rect)
             self->m_cpu->clip_rect(self->m_cpu->user, handle, left, top, right, bottom, op);
@@ -2667,6 +3961,8 @@ void MEGLER_CB PreviewGpuCanvasHost::clipRect(void *user, void *handle, float le
     QPainterPath path;
     path.addRect(QRectF(left, top, right - left, bottom - top));
     self->clip(canvas, path, op, true);
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->clip_rect)
         self->m_cpu->clip_rect(self->m_cpu->user, canvas->cpuCanvas, left, top, right, bottom, op);
 }
@@ -2674,15 +3970,19 @@ void MEGLER_CB PreviewGpuCanvasHost::clipRect(void *user, void *handle, float le
 void MEGLER_CB PreviewGpuCanvasHost::clipPath(void *user, void *handle, const float *path, int count, int fill, int op)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->clip_path)
             self->m_cpu->clip_path(self->m_cpu->user, handle, path, count, fill, op);
         return;
     }
     const QPainterPath shape = pathFrom(path, count, fill);
+    if (canvas->nativeSceneMode && !canvas->typedSceneEnabled && !isRectangularPath(shape))
+        self->warnSceneUnsupported(canvas, "non-rectangular clip path");
     self->clip(canvas, shape, op, isRectangularPath(shape));
+    if (canvas->nativeSceneMode)
+        return;
     if (self->m_cpu->clip_path)
         self->m_cpu->clip_path(self->m_cpu->user, canvas->cpuCanvas, path, count, fill, op);
 }
@@ -2695,6 +3995,42 @@ void MEGLER_CB PreviewGpuCanvasHost::drawColor(void *user, void *handle, uint32_
     if (!canvas) {
         if (self && self->m_cpu->draw_color)
             self->m_cpu->draw_color(self->m_cpu->user, handle, color, blend);
+        return;
+    }
+    if (canvas->nativeSceneMode) {
+        if (blend == MEGLER_GFX_BLEND_CLEAR || blend == MEGLER_GFX_BLEND_SRC) {
+            const Canvas::State &state = canvas->states.last();
+            if (state.hasClip) {
+                const QRectF clipBounds = state.clip.boundingRect();
+                if (clipBounds != QRectF(0, 0, canvas->sceneWidth, canvas->sceneHeight) ||
+                    !isRectangularPath(state.clip)) {
+                    self->warnSceneUnsupported(canvas, blend == MEGLER_GFX_BLEND_CLEAR
+                                               ? "partial clear" : "partial SRC draw-color");
+                    return;
+                }
+            }
+            canvas->sceneCommands.clear();
+            canvas->typedSceneCommands.clear();
+            canvas->fallbackControlIndex = -1;
+            canvas->fallbackUnsupported = false;
+            if (blend == MEGLER_GFX_BLEND_CLEAR)
+                return;
+        }
+        if (blend != MEGLER_GFX_BLEND_SRC && blend != MEGLER_GFX_BLEND_SRC_OVER) {
+            self->warnSceneUnsupported(canvas, "draw-color blend mode");
+            return;
+        }
+        megler_gfx_paint paint = {};
+        paint.color = color;
+        paint.style = MEGLER_GFX_FILL;
+        paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+        paint.filter_mode = -1;
+        Canvas::State &state = canvas->states.last();
+        const QTransform savedMatrix = state.matrix;
+        state.matrix.reset();
+        self->appendSceneShape(canvas, QStringLiteral("rect"),
+                               QRectF(0, 0, canvas->sceneWidth, canvas->sceneHeight), 0, 0, &paint);
+        state.matrix = savedMatrix;
         return;
     }
     Bitmap::ScopedLocks bitmapLock(canvas->bitmap, nullptr);
@@ -2734,8 +4070,13 @@ void MEGLER_CB PreviewGpuCanvasHost::drawRect(void *user, void *handle, float le
                                              const megler_gfx_paint *paint, void *shader)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (canvas && canvas->nativeSceneMode) {
+        self->appendSceneShape(canvas, QStringLiteral("rect"), QRectF(left, top, right - left, bottom - top),
+                               0, 0, paint, shader);
+        return;
+    }
+    ScopedOffscreenCurrent scope(self);
     if (!canvas) {
         if (self && self->m_cpu->draw_rect)
             self->m_cpu->draw_rect(self->m_cpu->user, handle, left, top, right, bottom, paint, self->cpuShader(shader));
@@ -2774,11 +4115,16 @@ void MEGLER_CB PreviewGpuCanvasHost::drawRoundRect(void *user, void *handle, flo
                                                   float rx, float ry, const megler_gfx_paint *paint, void *shader)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->draw_round_rect)
             self->m_cpu->draw_round_rect(self->m_cpu->user, handle, left, top, right, bottom, rx, ry, paint, self->cpuShader(shader));
+        return;
+    }
+    if (canvas->nativeSceneMode) {
+        self->appendSceneShape(canvas, QStringLiteral("roundRect"), QRectF(left, top, right - left, bottom - top),
+                               rx, ry, paint, shader);
         return;
     }
     Bitmap::ScopedLocks bitmapLock(canvas->bitmap, nullptr);
@@ -2822,11 +4168,16 @@ void MEGLER_CB PreviewGpuCanvasHost::drawOval(void *user, void *handle, float le
                                              const megler_gfx_paint *paint, void *shader)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
         if (self && self->m_cpu->draw_oval)
             self->m_cpu->draw_oval(self->m_cpu->user, handle, left, top, right, bottom, paint, self->cpuShader(shader));
+        return;
+    }
+    if (canvas->nativeSceneMode) {
+        self->appendSceneShape(canvas, QStringLiteral("ellipse"), QRectF(left, top, right - left, bottom - top),
+                               0, 0, paint, shader);
         return;
     }
     Bitmap::ScopedLocks bitmapLock(canvas->bitmap, nullptr);
@@ -2862,8 +4213,12 @@ void MEGLER_CB PreviewGpuCanvasHost::drawPath(void *user, void *handle, const fl
                                              const megler_gfx_paint *paint, void *shader)
 {
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (canvas && canvas->nativeSceneMode) {
+        self->appendScenePath(canvas, path, count, fill, paint, shader);
+        return;
+    }
+    ScopedOffscreenCurrent scope(self);
     if (!canvas) {
         if (self && self->m_cpu->draw_path)
             self->m_cpu->draw_path(self->m_cpu->user, handle, path, count, fill, paint, self->cpuShader(shader));
@@ -2897,17 +4252,124 @@ void MEGLER_CB PreviewGpuCanvasHost::drawPath(void *user, void *handle, const fl
 void MEGLER_CB PreviewGpuCanvasHost::drawBitmap(void *user, void *handle, const megler_gfx_image *image,
                                                const float *src, const float *dst, const megler_gfx_paint *paint)
 {
+    VideoBitmapTimer timing;
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    ScopedOffscreenCurrent scope(self, !canvas || !canvas->nativeSceneMode);
     if (!canvas) {
+        timing.cpu();
         if (self && self->m_cpu->draw_bitmap)
             self->m_cpu->draw_bitmap(self->m_cpu->user, handle, image, src, dst, paint);
+        return;
+    }
+    if (canvas->nativeSceneMode) {
+        if (!image || !src || !dst || !paint || canvas->states.isEmpty())
+            return;
+        const Canvas::State &state = canvas->states.last();
+        if (state.sceneSuppressed || qAlpha(paint->color) == 0)
+            return;
+        if (paint->blend != MEGLER_GFX_BLEND_SRC_OVER ||
+            (paint->filter_mode >= 0 && paint->filter_mode != MEGLER_GFX_BLEND_DST &&
+             paint->filter_mode != MEGLER_GFX_BLEND_SRC_IN &&
+             paint->filter_mode != MEGLER_GFX_BLEND_SRC_ATOP) ||
+            paint->shadow_radius > 0) {
+            self->warnSceneUnsupported(canvas, paint->filter_mode >= 0 &&
+                                       paint->filter_mode != MEGLER_GFX_BLEND_DST &&
+                                       paint->filter_mode != MEGLER_GFX_BLEND_SRC_IN &&
+                                       paint->filter_mode != MEGLER_GFX_BLEND_SRC_ATOP ? unsupportedBitmapFilter(paint->filter_mode) :
+                                       paint->shadow_radius > 0 ? "bitmap shadow" : "bitmap blend mode");
+            return;
+        }
+        if (dst[2] <= dst[0] || dst[3] <= dst[1] ||
+            src[0] < 0 || src[1] < 0 || src[2] > image->width || src[3] > image->height ||
+            src[2] <= src[0] || src[3] <= src[1]) {
+            self->warnSceneUnsupported(canvas, "invalid or flipped bitmap rectangle");
+            return;
+        }
+        QImage bitmap = self->sceneBitmapImage(image);
+        if (!bitmap.isNull() && (paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN ||
+                                 paint->filter_mode == MEGLER_GFX_BLEND_SRC_ATOP))
+            bitmap = self->sceneTintedBitmap(bitmap, paint->filter_color, paint->filter_mode);
+        if (bitmap.isNull())
+            return;
+        if (canvas->typedSceneEnabled) {
+            PreviewSceneCommand command;
+            if (!self->prepareTypedSceneCommand(canvas, &command))
+                return;
+            command.type = PreviewSceneCommand::Bitmap;
+            command.rect = QRectF(dst[0], dst[1], dst[2] - dst[0], dst[3] - dst[1]);
+            command.sourceRect = QRectF(src[0], src[1], src[2] - src[0], src[3] - src[1]);
+            command.image = bitmap;
+            command.bitmapId = image->id;
+            command.bitmapVersion = image->version;
+            command.smooth = (paint->flags & MEGLER_GFX_FILTER_BITMAP) != 0;
+            command.opacity *= qAlpha(paint->color) / 255.0;
+            if (paint->flags & MEGLER_GFX_ANTI_ALIAS)
+                self->warnSceneUnsupported(canvas, "bitmap edge antialiasing is ignored");
+            canvas->typedSceneCommands.append(command);
+            if (paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN && !canvas->sceneBitmapTintLogged) {
+                canvas->sceneBitmapTintLogged = true;
+                qInfo("Native scene bitmap: SRC_IN tint command queued");
+            }
+            if (paint->filter_mode == MEGLER_GFX_BLEND_SRC_ATOP && !canvas->sceneBitmapSrcAtopLogged) {
+                canvas->sceneBitmapSrcAtopLogged = true;
+                qInfo("Native scene bitmap: SRC_ATOP tint command queued");
+            }
+            if (!canvas->sceneBitmapLogged) {
+                canvas->sceneBitmapLogged = true;
+                qInfo("Native scene bitmap: QImage command queued");
+            }
+            return;
+        }
+        QVariantMap command;
+        command.insert(QStringLiteral("type"), QStringLiteral("bitmap"));
+        command.insert(QStringLiteral("rect"), QVariantList() << dst[0] << dst[1]
+                       << dst[2] - dst[0] << dst[3] - dst[1]);
+        command.insert(QStringLiteral("sourceRect"), QRectF(src[0], src[1], src[2] - src[0], src[3] - src[1]));
+        command.insert(QStringLiteral("image"), bitmap);
+        command.insert(QStringLiteral("bitmapId"), image->id);
+        command.insert(QStringLiteral("bitmapVersion"), image->version);
+        command.insert(QStringLiteral("smooth"), (paint->flags & MEGLER_GFX_FILTER_BITMAP) != 0);
+        command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                       << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                       << state.matrix.dx() << state.matrix.dy());
+        command.insert(QStringLiteral("opacity"), state.opacity * qAlpha(paint->color) / 255.0);
+        if (paint->flags & MEGLER_GFX_ANTI_ALIAS)
+            self->warnSceneUnsupported(canvas, "bitmap edge antialiasing is ignored");
+        if (state.hasClip) {
+            bool invertible = false;
+            const QTransform inverse = state.matrix.inverted(&invertible);
+            const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+            if (!invertible || !isRectangularPath(localClip)) {
+                self->warnSceneUnsupported(canvas, "non-rectangular clip");
+                return;
+            }
+            const QRectF clipRect = localClip.boundingRect();
+            command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                           << clipRect.width() << clipRect.height());
+        } else {
+            command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                           << canvas->sceneWidth << canvas->sceneHeight);
+        }
+        canvas->sceneCommands.append(command);
+        if (paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN && !canvas->sceneBitmapTintLogged) {
+            canvas->sceneBitmapTintLogged = true;
+            qInfo("Native scene bitmap: SRC_IN tint command queued");
+        }
+        if (paint->filter_mode == MEGLER_GFX_BLEND_SRC_ATOP && !canvas->sceneBitmapSrcAtopLogged) {
+            canvas->sceneBitmapSrcAtopLogged = true;
+            qInfo("Native scene bitmap: SRC_ATOP tint command queued");
+        }
+        if (!canvas->sceneBitmapLogged) {
+            canvas->sceneBitmapLogged = true;
+            qInfo("Native scene bitmap: QImage command queued");
+        }
         return;
     }
     if (!image || !image->pixels || !src || !dst || !paint)
         return;
     if (!canvas->gpuBacked) {
+        timing.cpu();
         Bitmap *sourceBitmap = nullptr;
         if (image->id) {
             QMutexLocker lock(&self->m_mutex);
@@ -2933,7 +4395,43 @@ void MEGLER_CB PreviewGpuCanvasHost::drawBitmap(void *user, void *handle, const 
     }
     Bitmap *sourceBitmap = nullptr;
     if (image->id && image->id != canvas->bitmap->id) {
-        if (paint->filter_mode < 0) {
+        const bool scaledOffscreen = self->m_offscreenContexts &&
+            (qreal(src[2]) - src[0] != qreal(dst[2]) - dst[0] ||
+             qreal(src[3]) - src[1] != qreal(dst[3]) - dst[1]);
+        if (paint->filter_mode < 0 && !scaledOffscreen) {
+            Bitmap *cached = nullptr;
+            {
+                QMutexLocker lock(&self->m_mutex);
+                Bitmap *candidate = self->m_bitmaps.value(image->id, nullptr);
+                if (candidate) {
+                    QMutexLocker bitmapLock(&candidate->mutex);
+                    if (candidate->pixels == image->pixels && candidate->width == image->width &&
+                        candidate->height == image->height && candidate->stride == image->stride &&
+                        candidate->texture && candidate->gpuCurrent) {
+                        cached = candidate;
+                        ++cached->canvasRefs;
+                    }
+                }
+            }
+            if (cached) {
+                Canvas source;
+                source.bitmap = cached;
+                source.texture = cached->texture;
+                source.id = cached->framebufferId;
+                source.pixels = cached->pixels;
+                source.width = image->width;
+                source.height = image->height;
+                source.stride = image->stride;
+                source.states.append(Canvas::State());
+                const bool copied = self->copyCanvasPixels(canvas, &source, src, dst, paint);
+                {
+                    QMutexLocker lock(&self->m_mutex);
+                    QMutexLocker bitmapLock(&cached->mutex);
+                    --cached->canvasRefs;
+                }
+                if (copied)
+                    return;
+            }
             void *sourceHandle = canvasNewBitmap(self, const_cast<void *>(image->pixels), image->width,
                                                  image->height, image->stride, image->id);
             Canvas *sourceCanvas = self->findCanvas(sourceHandle);
@@ -2983,6 +4481,7 @@ void MEGLER_CB PreviewGpuCanvasHost::drawBitmap(void *user, void *handle, const 
     }
     if (!self->ensureFramebuffer(canvas, "draw-bitmap"))
         return;
+    timing.gpu();
     const QImage source(static_cast<const uchar *>(image->pixels), image->width, image->height, image->stride,
                         QImage::Format_ARGB32_Premultiplied);
     const ThreadFramebuffer framebuffer = threadContext.framebuffers.value(canvas->id);
@@ -3005,11 +4504,15 @@ void MEGLER_CB PreviewGpuCanvasHost::drawBitmap(void *user, void *handle, const 
             painter.setClipRect(QRectF());
     }
     painter.setCompositionMode(compositionMode(paint->blend));
+    timing.setup();
     painter.drawImage(QRectF(dst[0], dst[1], dst[2] - dst[0], dst[3] - dst[1]), source,
                       QRectF(src[0], src[1], src[2] - src[0], src[3] - src[1]));
+    timing.draw();
     painter.end();
     gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previous));
+    timing.end();
     self->finishGpuWrite(canvas);
+    timing.fence();
 }
 
 void *MEGLER_CB PreviewGpuCanvasHost::shaderLinear(void *user, float x0, float y0, float x1, float y1, const uint32_t *colors,
@@ -3022,8 +4525,23 @@ void *MEGLER_CB PreviewGpuCanvasHost::shaderLinear(void *user, float x0, float y
     gradient.setSpread(gradientSpread(tile));
     addStops(&gradient, colors, positions, count);
     shader->brush = QBrush(gradient);
+    if (count == 2 && tile == MEGLER_GFX_TILE_CLAMP) {
+        const qreal firstStop = positions ? positions[0] : 0;
+        const qreal lastStop = positions ? positions[1] : 1;
+        if (std::isfinite(double(x0)) && std::isfinite(double(y0)) &&
+            std::isfinite(double(x1)) && std::isfinite(double(y1)) &&
+            std::isfinite(double(firstStop)) && std::isfinite(double(lastStop)) &&
+            firstStop >= 0 && lastStop <= 1 && firstStop < lastStop) {
+            shader->sceneLinear = true;
+            shader->start = QPointF(x0, y0);
+            shader->end = QPointF(x1, y1);
+            shader->first = QColor::fromRgba(colors[0]);
+            shader->last = QColor::fromRgba(colors[1]);
+            shader->firstStop = firstStop;
+            shader->lastStop = lastStop;
+        }
+    }
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
-    ScopedOffscreenCurrent scope(self);
     if (self && self->m_cpu->shader_linear)
         shader->cpuShader = self->m_cpu->shader_linear(self->m_cpu->user, x0, y0, x1, y1, colors, positions, count, tile);
     return shader;
@@ -3180,6 +4698,323 @@ bool MEGLER_CB PreviewGpuCanvasHost::present(void *user, void *handle, int, int,
     return result;
 }
 
+void MEGLER_CB PreviewGpuCanvasHost::beginSceneFrame(void *user, void *handle, int width, int height)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || width <= 0 || height <= 0) {
+        qWarning("Native scene could not begin: screen canvas is unavailable");
+        return;
+    }
+    canvas->nativeSceneMode = true;
+    canvas->sceneFrameStarted = NativeSceneTimings::instance().now();
+    canvas->sceneUnsupported.begin(canvas->sceneFrameStarted);
+    canvas->sceneWidth = width;
+    canvas->sceneHeight = height;
+    canvas->sceneCommands.clear();
+    canvas->typedSceneCommands.clear();
+    canvas->fallbackControlIndex = -1;
+    canvas->fallbackUnsupported = false;
+    canvas->sceneIdentity.clear();
+    canvas->sceneSubIndex = 0;
+    canvas->sceneSemantics.clear();
+    canvas->sceneSemanticsInvalid = false;
+    canvas->sceneSemanticOccurrence = 0;
+    {
+        QMutexLocker lock(&self->m_mutex);
+        canvas->typedSceneEnabled = bool(self->m_nativeTypedSceneFrame);
+    }
+}
+
+void MEGLER_CB PreviewGpuCanvasHost::sceneOperationIdentity(void *user, void *handle,
+                                                            const uint64_t *path, int length)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode || !canvas->typedSceneEnabled)
+        return;
+    canvas->sceneIdentity.clear();
+    canvas->sceneSubIndex = 0;
+    if (!path || length <= 0) {
+        self->warnSceneUnsupported(canvas, "missing scene operation identity");
+        return;
+    }
+    canvas->sceneIdentity.reserve(length);
+    for (int i = 0; i < length; ++i)
+        canvas->sceneIdentity.append(path[i]);
+}
+
+bool MEGLER_CB PreviewGpuCanvasHost::presentSceneFrame(void *user, void *handle, int width, int height)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode || width <= 0 || height <= 0)
+        return false;
+    if (!canvas->sceneSemantics.isEmpty())
+        canvas->sceneSemanticsInvalid = true;
+    if (canvas->sceneSemanticsInvalid) {
+        qWarning("Native scene: unbalanced semantic markers; frame semantics discarded");
+        for (PreviewSceneCommand &command : canvas->typedSceneCommands) {
+            command.semanticRole = 0;
+            command.semanticViewId = 0;
+            command.semanticOccurrence = 0;
+            command.panelRole = 0;
+            command.panelViewId = 0;
+            command.panelOccurrence = 0;
+            command.semanticBounds = QRectF();
+        }
+    }
+    if (canvas->sceneFrameStarted > 0) {
+        NativeSceneTimings &timings = NativeSceneTimings::instance();
+        timings.add(NativeSceneTimings::Replay, timings.now() - canvas->sceneFrameStarted);
+        canvas->sceneFrameStarted = 0;
+    }
+    NativeSceneFrame callback;
+    NativeTypedSceneFrame typedCallback;
+    {
+        QMutexLocker lock(&self->m_mutex);
+        callback = self->m_nativeSceneFrame;
+        typedCallback = self->m_nativeTypedSceneFrame;
+    }
+    if (canvas->typedSceneEnabled ? !typedCallback : !callback) {
+        canvas->sceneUnsupported.finish(NativeSceneTimings::instance().now(), false);
+        qWarning("Native scene frame has no Qt Quick consumer");
+        return false;
+    }
+    const bool submitted = canvas->typedSceneEnabled
+        ? typedCallback(canvas->typedSceneCommands, width, height)
+        : callback(canvas->sceneCommands, width, height);
+    const QString summary = canvas->sceneUnsupported.finish(NativeSceneTimings::instance().now(), submitted);
+    if (!summary.isEmpty())
+        qInfo().noquote() << summary;
+    if (!submitted)
+        return false;
+    if (!canvas->sceneReadyLogged) {
+        canvas->sceneReadyLogged = true;
+        qInfo("Native scene prototype: ordered %s commands, text and Aurora controls active",
+              canvas->typedSceneEnabled ? "typed" : "QML");
+    }
+    return true;
+}
+
+void MEGLER_CB PreviewGpuCanvasHost::drawNativeControl(void *user, void *handle, int kind, float left,
+                                                       float top, float width, float height, float value,
+                                                       float secondary, int flags, uint32_t color)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode) {
+        qWarning("Native scene control marker arrived outside a scene frame");
+        return;
+    }
+    if (kind == MEGLER_GFX_SEMANTIC_BEGIN) {
+        if (canvas->states.isEmpty() || (flags != MEGLER_GFX_SEMANTIC_PAGE_TITLE &&
+            flags != MEGLER_GFX_SEMANTIC_SECTION_TITLE && flags != MEGLER_GFX_SEMANTIC_BUTTON_TEXT &&
+            flags != MEGLER_GFX_SEMANTIC_EDIT_TEXT && flags != MEGLER_GFX_SEMANTIC_TOP_PANEL &&
+            flags != MEGLER_GFX_SEMANTIC_BOTTOM_PANEL && flags != MEGLER_GFX_SEMANTIC_PANEL_ICON &&
+            flags != MEGLER_GFX_SEMANTIC_PANEL_ICON_ACTIVE &&
+            flags != MEGLER_GFX_SEMANTIC_PANEL_TEXT &&
+            flags != MEGLER_GFX_SEMANTIC_PANEL_RIPPLE &&
+            flags != MEGLER_GFX_SEMANTIC_PANEL_PAGE_TITLE) || color == 0 ||
+            !std::isfinite(double(left)) || !std::isfinite(double(top)) ||
+            !std::isfinite(double(width)) || !std::isfinite(double(height)) || width <= 0 || height <= 0) {
+            canvas->sceneSemanticsInvalid = true;
+        } else {
+            canvas->sceneSemantics.append(Canvas::Semantic{flags, color, ++canvas->sceneSemanticOccurrence,
+                                                            QRectF(left, top, width, height),
+                                                           canvas->states.last().matrix});
+        }
+        return;
+    }
+    if (kind == MEGLER_GFX_SEMANTIC_END) {
+        if (canvas->sceneSemantics.isEmpty() || canvas->sceneSemantics.last().role != flags ||
+            canvas->sceneSemantics.last().viewId != color)
+            canvas->sceneSemanticsInvalid = true;
+        else
+            canvas->sceneSemantics.removeLast();
+        return;
+    }
+    self->appendSceneControl(canvas, kind, left, top, width, height, value, secondary, flags, color);
+}
+
+bool MEGLER_CB PreviewGpuCanvasHost::tryDrawNativeControl(void *user, void *handle, int kind, float left,
+                                                          float top, float width, float height, float value,
+                                                          float secondary, int flags, uint32_t color)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->typedSceneEnabled || !std::isfinite(double(width)) ||
+        !std::isfinite(double(height)) || width <= 0 || height <= 0 ||
+        !std::isfinite(double(value)) || !std::isfinite(double(secondary)))
+        return false;
+    const int fallback = flags & (MEGLER_GFX_CONTROL_FALLBACK_COLOR |
+                                  MEGLER_GFX_CONTROL_FALLBACK_SHAPE |
+                                  MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE);
+    if (kind == MEGLER_GFX_CONTROL_BUTTON && fallback == MEGLER_GFX_CONTROL_FALLBACK_COLOR) {
+        if (value < 0 || value > 65535 || secondary < 0 || secondary > 65535 ||
+            value != std::floor(value) || secondary != std::floor(secondary))
+            return false;
+    } else if (kind == MEGLER_GFX_CONTROL_BUTTON && fallback == MEGLER_GFX_CONTROL_FALLBACK_SHAPE) {
+        if (value < 0 || value > qMin(width, height) / 2 || secondary != 0)
+            return false;
+    } else if (kind == MEGLER_GFX_CONTROL_TEXT_FIELD && fallback == MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE) {
+        if (value < 0 || value > width / 2 || secondary <= 0 || secondary > height)
+            return false;
+    } else {
+        return false;
+    }
+    return self && canvas && self->appendSceneControl(canvas, kind, left, top, width, height,
+                                                       value, secondary, flags, color);
+}
+
+bool MEGLER_CB PreviewGpuCanvasHost::beginNativeControlFallback(void *user, void *handle, int kind, float left,
+                                                                float top, float width, float height, float value,
+                                                                float secondary, int flags, uint32_t color)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode || !canvas->typedSceneEnabled ||
+        canvas->fallbackControlIndex >= 0 ||
+        (kind != MEGLER_GFX_CONTROL_BUSY && kind != MEGLER_GFX_CONTROL_PANEL &&
+         kind != MEGLER_GFX_CONTROL_WIDGET_BUSY && kind != MEGLER_GFX_CONTROL_WIDGET_PROGRESS &&
+         kind != MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE) ||
+        !std::isfinite(double(left)) ||
+        !std::isfinite(double(top)) || !std::isfinite(double(width)) ||
+        !std::isfinite(double(height)) || width <= 0 || height <= 0 ||
+        !std::isfinite(double(value)) || !std::isfinite(double(secondary)) ||
+        (kind == MEGLER_GFX_CONTROL_BUSY && (secondary < 0 || secondary > 1)) ||
+        (kind == MEGLER_GFX_CONTROL_WIDGET_BUSY && (value <= 0 || secondary != 1)) ||
+        (kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS &&
+         (value < 0 || value > 1 || secondary < 0 || secondary > 1)) ||
+        (kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE && (value < 0 || value > 1 || secondary != 0)))
+        return false;
+    if (!self->appendSceneControl(canvas, kind, left, top, width, height, value, secondary, flags, color))
+        return false;
+    canvas->typedSceneCommands.last().hasRecordedFallback = true;
+    canvas->fallbackControlIndex = canvas->typedSceneCommands.size() - 1;
+    canvas->fallbackUnsupported = false;
+    return true;
+}
+
+void MEGLER_CB PreviewGpuCanvasHost::endNativeControlFallback(void *user, void *handle)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode || !canvas->typedSceneEnabled)
+        return;
+    const int index = canvas->fallbackControlIndex;
+    canvas->fallbackControlIndex = -1;
+    if (index < 0 || index >= canvas->typedSceneCommands.size() ||
+        !canvas->typedSceneCommands[index].hasRecordedFallback)
+        return;
+    bool supported = !canvas->fallbackUnsupported && index + 1 < canvas->typedSceneCommands.size();
+    for (int i = index + 1; supported && i < canvas->typedSceneCommands.size(); ++i) {
+        const PreviewSceneCommand::Type type = canvas->typedSceneCommands.at(i).type;
+        supported = type == PreviewSceneCommand::Rectangle || type == PreviewSceneCommand::RoundRectangle ||
+                    type == PreviewSceneCommand::Ellipse || type == PreviewSceneCommand::Path;
+    }
+    if (!supported) {
+        const int kind = canvas->typedSceneCommands.at(index).controlKind;
+        canvas->typedSceneCommands.remove(index);
+        if (!canvas->fallbackUnsupportedLogged) {
+            canvas->fallbackUnsupportedLogged = true;
+            if (kind == MEGLER_GFX_CONTROL_BUSY)
+                qInfo("Bandcamp refresh: unsupported fallback kept on Android scene path");
+            else
+                qInfo("Native scene: unsupported control fallback kept on Android scene path");
+        }
+        return;
+    }
+    canvas->fallbackUnsupportedLogged = false;
+    PreviewSceneCommand end;
+    end.type = PreviewSceneCommand::FallbackEnd;
+    canvas->typedSceneCommands.append(end);
+}
+
+void MEGLER_CB PreviewGpuCanvasHost::drawText(void *user, void *handle, const uint16_t *text, int count,
+                                              float x, float y, const megler_gfx_paint *paint,
+                                              void *typeface, void *shader)
+{
+    auto *self = static_cast<PreviewGpuCanvasHost *>(user);
+    Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (!canvas || !canvas->nativeSceneMode) {
+        if (self && self->m_cpu->draw_text)
+            self->m_cpu->draw_text(self->m_cpu->user, canvas ? canvas->cpuCanvas : handle,
+                                   text, count, x, y, paint, typeface, self->cpuShader(shader));
+        return;
+    }
+    if (!text || count <= 0 || !paint || canvas->states.isEmpty())
+        return;
+    const Canvas::State &state = canvas->states.last();
+    if (state.sceneSuppressed)
+        return;
+    if (shader || paint->blend != MEGLER_GFX_BLEND_SRC_OVER || paint->filter_mode >= 0 ||
+        paint->shadow_radius > 0) {
+        self->warnSceneUnsupported(canvas, shader ? "text shader" : paint->filter_mode >= 0
+                                  ? "text color filter" : paint->shadow_radius > 0
+                                  ? "text shadow" : "text blend mode");
+        return;
+    }
+    if (canvas->typedSceneEnabled) {
+        PreviewSceneCommand command;
+        if (!self->prepareTypedSceneCommand(canvas, &command))
+            return;
+        command.type = PreviewSceneCommand::Text;
+        command.text = QString::fromUtf16(reinterpret_cast<const ushort *>(text), count);
+        command.textX = x;
+        command.baseline = y;
+        command.fontSize = qMax<qreal>(1, paint->text_size);
+        command.textScaleX = paint->text_scale_x;
+        command.letterSpacing = paint->letter_spacing * paint->text_size;
+        command.alignment = paint->text_align;
+        command.color = QColor::fromRgba(paint->color);
+        command.fakeBold = (paint->flags & MEGLER_GFX_FAKE_BOLD) != 0;
+        if (qAbs(paint->text_skew_x) > 0.0001)
+            self->warnSceneUnsupported(canvas, "text skew (ignored)");
+        if (typeface)
+            self->warnSceneUnsupported(canvas, "Android typeface mapping (Aurora theme font used)");
+        canvas->typedSceneCommands.append(command);
+        return;
+    }
+    QVariantMap command;
+    command.insert(QStringLiteral("type"), QStringLiteral("text"));
+    command.insert(QStringLiteral("text"),
+                   QString::fromUtf16(reinterpret_cast<const ushort *>(text), count));
+    command.insert(QStringLiteral("x"), x);
+    command.insert(QStringLiteral("baseline"), y);
+    command.insert(QStringLiteral("fontSize"), qMax<qreal>(1, paint->text_size));
+    command.insert(QStringLiteral("textScaleX"), paint->text_scale_x);
+    command.insert(QStringLiteral("textSkewX"), paint->text_skew_x);
+    command.insert(QStringLiteral("letterSpacing"), paint->letter_spacing * paint->text_size);
+    command.insert(QStringLiteral("alignment"), paint->text_align);
+    command.insert(QStringLiteral("color"), QColor::fromRgba(paint->color));
+    command.insert(QStringLiteral("fakeBold"), (paint->flags & MEGLER_GFX_FAKE_BOLD) != 0);
+    command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                   << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                   << state.matrix.dx() << state.matrix.dy());
+    command.insert(QStringLiteral("opacity"), state.opacity);
+    if (qAbs(paint->text_skew_x) > 0.0001)
+        self->warnSceneUnsupported(canvas, "text skew (ignored)");
+    if (typeface)
+        self->warnSceneUnsupported(canvas, "Android typeface mapping (Aurora theme font used)");
+    if (state.hasClip) {
+        bool invertible = false;
+        const QTransform inverse = state.matrix.inverted(&invertible);
+        const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+        if (!invertible || !isRectangularPath(localClip)) {
+            self->warnSceneUnsupported(canvas, "non-rectangular clip");
+            return;
+        }
+        const QRectF clipRect = localClip.boundingRect();
+        command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                       << clipRect.width() << clipRect.height());
+    } else {
+        command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                       << canvas->sceneWidth << canvas->sceneHeight);
+    }
+    canvas->sceneCommands.append(command);
+}
+
 int MEGLER_CB PreviewGpuCanvasHost::textureEglFrame(void *user, int id, void *display,
                                                     void *surface, int width, int height)
 {
@@ -3195,9 +5030,16 @@ int MEGLER_CB PreviewGpuCanvasHost::textureEglFrame(void *user, int id, void *di
         return 0;
     auto texture = std::make_shared<EglTexture>();
     char failure[256] = {};
-    const AuroraEglFrameResult result = aurora_egl_frame_capture(
+    QMutexLocker captureLock(&self->m_eglCaptureMutex);
+    QElapsedTimer transportTimer;
+    transportTimer.start();
+    const AuroraEglFrameResult result = aurora_egl_frame_capture_cached(&self->m_eglCapture,
         static_cast<EGLDisplay>(display), static_cast<EGLSurface>(surface),
         width, height, 0, &texture->frame, failure, sizeof(failure));
+    NativeSceneTimings::instance().transportFinished(transportTimer.nsecsElapsed(),
+        result == AURORA_EGL_FRAME_READY ? quint64(width) * height * 4 : 0,
+        result == AURORA_EGL_FRAME_READY);
+    captureLock.unlock();
     if (result != AURORA_EGL_FRAME_READY) {
         qWarning("GPU Canvas could not capture a native EGL texture: %s", failure);
         return result == AURORA_EGL_FRAME_CONTEXT_LOST ? -1 : 0;
@@ -3213,6 +5055,71 @@ void MEGLER_CB PreviewGpuCanvasHost::drawTexture(void *user, void *handle, int i
     auto *self = static_cast<PreviewGpuCanvasHost *>(user);
     ScopedOffscreenCurrent scope(self);
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
+    if (canvas && canvas->nativeSceneMode) {
+        if (canvas->states.isEmpty() || right <= left || bottom <= top || alpha <= 0)
+            return;
+        const Canvas::State &state = canvas->states.last();
+        if (state.sceneSuppressed)
+            return;
+        std::shared_ptr<EglTexture> image;
+        {
+            QMutexLocker lock(&self->m_mutex);
+            image = self->m_eglTextures.value(id);
+        }
+        if (!image) {
+            self->warnSceneUnsupported(canvas, "unavailable native EGL texture");
+            return;
+        }
+
+        if (canvas->typedSceneEnabled) {
+            PreviewSceneCommand command;
+            if (!self->prepareTypedSceneCommand(canvas, &command))
+                return;
+            command.type = PreviewSceneCommand::EglTexture;
+            command.rect = QRectF(left, top, right - left, bottom - top);
+            command.eglFrame = std::static_pointer_cast<PreviewSceneEglFrame>(image);
+            command.smooth = true;
+            command.opacity *= qBound(0, alpha, 255) / 255.0;
+            canvas->typedSceneCommands.append(command);
+            if (!canvas->sceneEglTextureLogged) {
+                canvas->sceneEglTextureLogged = true;
+                qInfo("Native scene EGL frame: QSG texture command queued");
+            }
+            return;
+        }
+        QVariantMap command;
+        command.insert(QStringLiteral("type"), QStringLiteral("eglTexture"));
+        command.insert(QStringLiteral("rect"), QVariantList() << left << top
+                       << right - left << bottom - top);
+        command.insert(QStringLiteral("eglFrame"),
+                       QVariant::fromValue(std::static_pointer_cast<PreviewSceneEglFrame>(image)));
+        command.insert(QStringLiteral("smooth"), true);
+        command.insert(QStringLiteral("matrix"), QVariantList() << state.matrix.m11()
+                       << state.matrix.m12() << state.matrix.m21() << state.matrix.m22()
+                       << state.matrix.dx() << state.matrix.dy());
+        command.insert(QStringLiteral("opacity"), state.opacity * qBound(0, alpha, 255) / 255.0);
+        if (state.hasClip) {
+            bool invertible = false;
+            const QTransform inverse = state.matrix.inverted(&invertible);
+            const QPainterPath localClip = invertible ? inverse.map(state.clip) : QPainterPath();
+            if (!invertible || !isRectangularPath(localClip)) {
+                self->warnSceneUnsupported(canvas, "non-rectangular clip");
+                return;
+            }
+            const QRectF clipRect = localClip.boundingRect();
+            command.insert(QStringLiteral("clip"), QVariantList() << clipRect.x() << clipRect.y()
+                           << clipRect.width() << clipRect.height());
+        } else {
+            command.insert(QStringLiteral("clip"), QVariantList() << 0 << 0
+                           << canvas->sceneWidth << canvas->sceneHeight);
+        }
+        canvas->sceneCommands.append(command);
+        if (!canvas->sceneEglTextureLogged) {
+            canvas->sceneEglTextureLogged = true;
+            qInfo("Native scene EGL frame: QSG texture command queued");
+        }
+        return;
+    }
     if (!canvas || right <= left || bottom <= top || alpha <= 0)
         return;
     std::shared_ptr<EglTexture> image;
@@ -3232,6 +5139,9 @@ void MEGLER_CB PreviewGpuCanvasHost::drawTexture(void *user, void *handle, int i
     const GLuint texture = aurora_egl_frame_import(&image->frame);
     if (!texture) {
         qWarning("GPU Canvas could not import a native EGL texture");
+        /* show_picture already succeeded: later video frames take the CPU path instead. */
+        if (image->video && mppGpuDisable())
+            qWarning("GPU Canvas video import failed; using CPU fallback");
         return;
     }
     Canvas source;
@@ -3322,10 +5232,14 @@ void MEGLER_CB PreviewGpuCanvasHost::drawTexture(void *user, void *handle, int i
 bool PreviewGpuCanvasHost::drawTextPath(void *handle, const float *path, int count, int fill,
                                         const megler_gfx_paint *paint, void *shader)
 {
-    ScopedOffscreenCurrent scope(this);
     Canvas *canvas = findCanvas(handle);
     if (!canvas)
         return false;
+    if (canvas->nativeSceneMode) {
+        warnSceneUnsupported(canvas, "pre-rasterized text path");
+        return true;
+    }
+    ScopedOffscreenCurrent scope(this);
     Bitmap::ScopedLocks bitmapLock(canvas->bitmap, nullptr);
     if (!canvas->gpuBacked) {
         if (!ensureCpuMirrorCurrent(canvas->bitmap))
@@ -3366,6 +5280,11 @@ bool PreviewGpuCanvasHost::drawTextFallbackPath(void *handle, const float *path,
 bool PreviewGpuCanvasHost::drawTextBitmap(void *canvas, const megler_gfx_image *image, const float *src,
                                           const float *dst, const megler_gfx_paint *paint)
 {
+    Canvas *target = findCanvas(canvas);
+    if (target && target->nativeSceneMode) {
+        warnSceneUnsupported(target, "rasterized text bitmap");
+        return true;
+    }
     drawBitmap(this, canvas, image, src, dst, paint);
     return true;
 }

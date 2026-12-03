@@ -4,6 +4,8 @@ import android.view.View;
 
 /** The keyboard: the phone's, shown for the focused text view and typing into its input connection (megler.InputMethods). */
 public final class InputMethodManager {
+    private static boolean sImeKeyReported;
+    private static int sSelectionReports;
     public static final int SHOW_IMPLICIT = 1, SHOW_FORCED = 2, HIDE_IMPLICIT_ONLY = 1, HIDE_NOT_ALWAYS = 2, RESULT_UNCHANGED_SHOWN = 0, RESULT_UNCHANGED_HIDDEN = 1,
         RESULT_SHOWN = 2, RESULT_HIDDEN = 3;
     public boolean showSoftInput(View v, int flags) { return megler.InputMethods.show(v); }
@@ -17,9 +19,23 @@ public final class InputMethodManager {
     public boolean isAcceptingText() { return megler.InputMethods.shown(); }
     public boolean isFullscreenMode() { return false; }
     public void restartInput(View v) { megler.InputMethods.restart(v); }
-    public void updateSelection(View v, int ss, int se, int cs, int ce) {}
+    public void updateSelection(View v, int ss, int se, int cs, int ce) {
+        if (v == null || v != megler.InputMethods.focused()) return;
+        int flags = ss >= 0 && se >= 0 ? (ss == se ? 1 : 2) : 0;
+        if (cs >= 0 && ce > cs) flags |= 4;
+        synchronized (InputMethodManager.class) {
+            flags &= ~sSelectionReports;
+            sSelectionReports |= flags;
+        }
+        if ((flags & 1) != 0) android.util.Log.i("NativeText", "ACL ime: Android cursor update received");
+        if ((flags & 2) != 0) android.util.Log.i("NativeText", "ACL ime: Android selection update received");
+        if ((flags & 4) != 0) android.util.Log.i("NativeText", "ACL ime: Android composition update received");
+        megler.NativeComposeTextOverlay.selectionChanged(v, ss, se, cs, ce);
+    }
     public void updateCursorAnchorInfo(View v, CursorAnchorInfo info) {}
-    public void updateExtractedText(View v, int token, ExtractedText t) {}
+    public void updateExtractedText(View v, int token, ExtractedText t) {
+        megler.NativeComposeTextOverlay.extractedTextChanged(v, t);
+    }
     public void displayCompletions(View v, CompletionInfo[] c) {}
     public void viewClicked(View v) {}
     public void sendAppPrivateCommand(View v, String action, android.os.Bundle data) {}
@@ -50,7 +66,24 @@ public final class InputMethodManager {
     public void addVirtualStylusIdForTestSession() {}
     public void checkFocus() {}
     public int dispatchInputEvent(android.view.InputEvent p0, java.lang.Object p1, android.view.inputmethod.InputMethodManager.FinishedInputEventCallback p2, android.os.Handler p3) { return 0; }
-    public void dispatchKeyEventFromInputMethod(android.view.View p0, android.view.KeyEvent p1) {}
+    public void dispatchKeyEventFromInputMethod(View view, android.view.KeyEvent event) {
+        if (view == null || event == null) throw new NullPointerException();
+        android.os.Handler handler = view.getHandler();
+        if (handler == null) return;
+        View root = view.getRootView();
+        android.view.KeyEvent copy = new android.view.KeyEvent(event);
+        Runnable dispatch = () -> {
+            if (view.getHandler() != handler || view.getRootView() != root) return;
+            if (!sImeKeyReported) {
+                sImeKeyReported = true;
+                android.util.Log.i("NativeText", "ACL ime: Android key dispatch active");
+            }
+            root.dispatchKeyEvent(copy);
+        };
+        if (android.os.Looper.myLooper() == handler.getLooper()) dispatch.run();
+        else if (!handler.post(dispatch))
+            android.util.Log.w("NativeText", "ACL ime: Android key dispatch queue unavailable");
+    }
     public void dumpDebug(android.util.proto.ProtoOutputStream p0, byte[] p1) {}
     public void finishTrackingPendingRequests() {}
     public android.view.inputmethod.InputMethodInfo getCurrentInputMethodInfo() { return null; }

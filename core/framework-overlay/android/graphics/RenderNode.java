@@ -200,7 +200,10 @@ public final class RenderNode {
         int[] paint = null;
         if (layer) flags |= 16;
         if (mMeglerView) flags |= 64;
-        if (layer && mLayerPaint != null) { flags |= 32; paint = mLayerPaint.mP; }
+        if (layer && mLayerPaint != null) {
+            flags |= 32;
+            paint = mLayerPaint.mP;
+        }
         k[0] = flags;
         k[1] = kind;
         k[2] = layer ? Math.round(mAlpha * (mLayerPaint != null ? mLayerPaint.getAlpha() : 255)) & 0xFF : 255;

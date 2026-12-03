@@ -91,6 +91,9 @@ public final class ViewRoot implements ViewParent {
     private static Bitmap sScreen;
     private static Canvas sCanvas;
     private static boolean sScheduled, sPresentedAny;
+    private static android.app.Activity sFrameActivity;
+    private static int sActivityFrameGeneration;
+    private static long sFrameRevision;
     private static Handler sMain;
     private static int sNextViewId = 0x00100000;
     private static int[] sInsets = { 0, 0, 0, 0 };     /* left, top, right, bottom: the notch / status bar and home indicator areas */
@@ -127,6 +130,10 @@ public final class ViewRoot implements ViewParent {
     private int mSystemUi;
     private final KeyEvent.DispatcherState mKeyState = new KeyEvent.DispatcherState();
     private WindowInsetsController mInsetsController;
+    private ContextMenuController mContextMenu;
+    /* A Compose popup shown as Aurora's popup menu (ComposeMenu): the window stays, laid out, but is neither drawn nor touched. */
+    private ComposeMenu mComposeMenu;
+    private boolean mNativeMenu;
 
     private ViewRoot(View v, WindowManager.LayoutParams lp) { mView = v; mLp = new WindowManager.LayoutParams(); mLp.copyFrom(lp); }
 
@@ -169,6 +176,8 @@ public final class ViewRoot implements ViewParent {
         if (v.getLayoutParams() == null) v.setLayoutParams(r.mLp);
         fullRedraw("a window added: " + r.windowName());
         r.attach();
+        if (ComposeMenu.candidate(r.mLp))
+            r.mComposeMenu = new ComposeMenu(v, r.mLp, r::nativeMenu, () -> r.mOwnerStopped || r.mRemoved);
         if (r.mHasFocus) for (ViewRoot o : sRoots) if (o != r && o.mHasFocus && r.focusable()) { o.mHasFocus = false; o.mView.dispatchWindowFocusChanged(false); o.mObserver.meglerWindowFocus(false); }
         scheduleFrame();
         return r;
@@ -245,9 +254,17 @@ public final class ViewRoot implements ViewParent {
         mView.meglerAttach(this);
         mObserver.meglerAttached(true);
     }
+    private void nativeMenu(boolean hidden) {
+        if (mNativeMenu == hidden || mRemoved) return;
+        mNativeMenu = hidden;
+        fullRedraw((hidden ? "a popup shown as a native menu: " : "a popup shown again: ") + windowName());
+        scheduleFrame();
+    }
     public void remove() {
         if (mRemoved) return;
         mRemoved = true;
+        if (mContextMenu != null) mContextMenu.close();
+        if (mComposeMenu != null) mComposeMenu.close();
         fullRedraw("a window removed: " + windowName());
         boolean hadFocus = mHasFocus;
         sRoots.remove(this);
@@ -297,6 +314,7 @@ public final class ViewRoot implements ViewParent {
      * phone number screen showed through the screens after it.
      */
     public static void ownerStopped(android.app.Activity a, boolean stopped) {
+        if (stopped) UiActions.ownerStopped(a);
         boolean any = false;
         for (ViewRoot r : sRoots) {
             if (r.mRemoved || r.mOwnerStopped == stopped || !r.ofToken() || activityOf(r.mView.getContext()) != a) continue;
@@ -317,6 +335,7 @@ public final class ViewRoot implements ViewParent {
      * or focus, and still attached until the activity stops.
      */
     public static void finishedHidden(android.app.Activity a) {
+        UiActions.ownerStopped(a);
         boolean any = false;
         for (ViewRoot r : sRoots) {
             if (r.mRemoved || r.mOwnerStopped || r.mLp.type >= WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW || activityOf(r.mView.getContext()) != a) continue;
@@ -792,7 +811,8 @@ public final class ViewRoot implements ViewParent {
             Canvas c = new Canvas(b);
             // (Its first picture with every view said as its parent draws it: View.meglerTraceDraw.)
             View.sMeglerTraceDraw = mWindowShots == 1;
-            try { mView.draw(c); } finally { View.sMeglerTraceDraw = false; }
+            try { if (!NativeTextOverlay.hidesText(mView)) mView.draw(c); }
+            finally { View.sMeglerTraceDraw = false; }
             b.compress(Bitmap.CompressFormat.PNG, 100, out);
             b.recycle();
             android.util.Log.d("ViewDump", "window as its views draw it: " + f);
@@ -803,7 +823,7 @@ public final class ViewRoot implements ViewParent {
     private static int sShots;
     /* trace-views: the screen as the render thread last drew it, as screen-N.png in the app's files (its first 30, every 4 s). */
     private static void screenShot() {
-        if (sScreen == null || sShots >= 30 || AppRunner.application() == null) return;
+        if (sScreen == null || sScreen.meglerIsSceneOnly() || sShots >= 30 || AppRunner.application() == null) return;
         Gfx.frameWait();
         java.io.File f = new java.io.File(AppRunner.application().getFilesDir(), "screen-" + (sShots++) + ".png");
         try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
@@ -1036,10 +1056,12 @@ public final class ViewRoot implements ViewParent {
             // (Not while the render thread draws the frame before onto the old one.)
             Gfx.frameWait();
             if (sCanvas != null) sCanvas.meglerRelease();
-            sScreen = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
+            sScreen = Bitmap.meglerCreateScreenBacking(sw, sh);
             sCanvas = new Canvas(sScreen);
             whole = true;
         }
+        // A scene frame is a complete ordered command stream, not a retained pixel surface.
+        if (sScreen.meglerIsSceneOnly()) whole = true;
         if (sFrame == null) sFrame = new ScreenCanvas();
         // What the windows asked for, on the screen
         Rect part = sPart;
@@ -1055,12 +1077,7 @@ public final class ViewRoot implements ViewParent {
         // list cell throws in its onDraw on every frame here, and the app ended on it once its lists were recorded before
         // the frame (package 544), where it had gone on before.
         for (ViewRoot r : roots) {
-            if (r.mRemoved || r.mOwnerStopped) continue;
-            try {
-                r.mView.meglerUpdateLists();
-            } catch (RuntimeException e) {
-                android.util.Log.e("ViewRoot", "recording the window's display lists threw", e);
-            }
+            r.updateWindowLists();
         }
         if (sFullRedraw) noteDirtier(sFullWhy != null ? sFullWhy : "windows added, removed, moved or resized", Float.MAX_VALUE);
         sFullWhy = null;
@@ -1099,6 +1116,7 @@ public final class ViewRoot implements ViewParent {
             sRedrawn = part.width() * part.height();
             if (sCheck == 0) sCheck = Native.checkPartial() ? 1 : -1;
             if (sCheck > 0) android.util.Log.d("ViewRoot", "drawn in part " + part.left + "," + part.top + "-" + part.right + "," + part.bottom);
+            activityFrame(true);
             Gfx.frame(sCanvas.meglerNative(), sScreen.meglerNative(), sFrame.meglerNative(), part.left, part.top, part.right, part.bottom);
             if (sCheck > 0) { Gfx.frameWait(); checkPart(roots, sw, sh, part); }
             return;
@@ -1111,11 +1129,103 @@ public final class ViewRoot implements ViewParent {
         sRedrawn = any ? sw * sh : 0;
         // With no window drawn the screen is cleared all the same (drawn, not shown): a frame drawn in part later keeps the rest.
         handOver();
-        // (Where every node is, noted for the frames drawn in part after this one.)
-        if (meglerNodeDamage()) Gfx.damage(sFrame.meglerNative(), sw, sh, sDamage, false);
-        Gfx.frame(sCanvas.meglerNative(), sScreen.meglerNative(), sFrame.meglerNative(), 0, 0, any ? 0 : -1, 0);
-        if (!any && sPresentedAny) Gfx.present(0);
+        boolean sceneOnly = sScreen.meglerIsSceneOnly();
+        // (Where every node is, noted for the frames drawn in part after this one. A scene frame is always drawn whole and its
+        // render pass does not cull by the walk's boxes, so the walk -- text bounds measured on this thread -- is skipped there:
+        // Bandcamp spent 60-85 ms of a frame in it.)
+        if (!sceneOnly && meglerNodeDamage()) Gfx.damage(sFrame.meglerNative(), sw, sh, sDamage, false);
+        activityFrame(any);
+        Gfx.frame(sCanvas.meglerNative(), sScreen.meglerNative(), sFrame.meglerNative(),
+                  0, 0, any || sceneOnly ? 0 : -1, 0);
+        if (!any && sPresentedAny && !sceneOnly) Gfx.present(0);
         sPresentedAny = any;
+    }
+    private static final class BackScene {
+        final android.app.Activity activity;
+        final long token;
+        BackScene(android.app.Activity activity, long token) { this.activity = activity; this.token = token; }
+    }
+    private static final ArrayList<BackScene> sBackScenes = new ArrayList<>();
+    private static long sBackSceneToken;
+    private static long addBackScene(android.app.Activity activity) {
+        long token = ++sBackSceneToken;
+        if (token == 0) token = ++sBackSceneToken;
+        sBackScenes.add(new BackScene(activity, token));
+        return token;
+    }
+    private static void resetBackScenes(android.app.Activity activity) {
+        sBackScenes.clear();
+        if (activity != null) addBackScene(activity);
+    }
+    private static void activityFrame(boolean shown) {
+        sFrameRevision++;
+        android.app.Activity next = shown ? AppRunner.top() : null;
+        if (next != sFrameActivity || sActivityFrameGeneration == 0) {
+            // Finish the previous frame before changing its presentation generation.
+            Gfx.frameWait();
+            int transition = 0;
+            int target = -1;
+            if (next != null && sFrameActivity != null) {
+                for (int i = sBackScenes.size() - 1; i >= 0; --i) {
+                    if (sBackScenes.get(i).activity == next) { target = i; break; }
+                }
+                if (target >= 0 && target < sBackScenes.size() - 1) {
+                    transition = target + 1 - sBackScenes.size();
+                    while (sBackScenes.size() > target + 1) sBackScenes.remove(sBackScenes.size() - 1);
+                } else if (target < 0 && AppRunner.isAbove(next, sFrameActivity)) {
+                    transition = 1;
+                    addBackScene(next);
+                } else resetBackScenes(next);
+            } else resetBackScenes(next);
+            sActivityFrameGeneration = sActivityFrameGeneration == Integer.MAX_VALUE ? 1 : sActivityFrameGeneration + 1;
+            Native.activityFrameStep(sActivityFrameGeneration, transition);
+            sFrameActivity = next;
+        }
+        ComposeNavigation.beforeFrame(next);
+    }
+    public static final class FragmentFrame {
+        private final android.app.Activity activity;
+        private final int generation;
+        private final long revision;
+        private FragmentFrame(android.app.Activity owner) {
+            activity = owner;
+            generation = sActivityFrameGeneration;
+            revision = sFrameRevision;
+        }
+    }
+    public static FragmentFrame beforeFragmentNavigation(android.app.Activity activity) {
+        if (activity == null || activity != sFrameActivity || activity != AppRunner.top() || !sPresentedAny) return null;
+        Gfx.frameWait();
+        return new FragmentFrame(activity);
+    }
+    public static long afterFragmentNavigation(android.app.Activity activity, FragmentFrame before, boolean forward) {
+        if (activity == null || activity != sFrameActivity || activity != AppRunner.top()) return 0;
+        Gfx.frameWait();
+        // Only a committed view change with no intervening frame can name the still-presented old screen.
+        boolean capture = forward && sPresentedAny && before != null && before.activity == activity &&
+            before.generation == sActivityFrameGeneration && before.revision == sFrameRevision;
+        long token = 0;
+        int transition = 0;
+        if (forward && !sBackScenes.isEmpty() &&
+                sBackScenes.get(sBackScenes.size() - 1).activity == activity) {
+            token = addBackScene(activity);
+            transition = capture ? 1 : 2;
+        } else resetBackScenes(activity);
+        sActivityFrameGeneration = sActivityFrameGeneration == Integer.MAX_VALUE ? 1 : sActivityFrameGeneration + 1;
+        Native.activityFrameStep(sActivityFrameGeneration, transition);
+        return token;
+    }
+    public static void afterFragmentPop(android.app.Activity activity, long token) {
+        if (activity == null || activity != sFrameActivity || activity != AppRunner.top()) return;
+        Gfx.frameWait();
+        int transition = 0;
+        if (token != 0 && sBackScenes.size() > 1 &&
+                sBackScenes.get(sBackScenes.size() - 1).token == token) {
+            sBackScenes.remove(sBackScenes.size() - 1);
+            transition = -1;
+        } else resetBackScenes(activity);
+        sActivityFrameGeneration = sActivityFrameGeneration == Integer.MAX_VALUE ? 1 : sActivityFrameGeneration + 1;
+        Native.activityFrameStep(sActivityFrameGeneration, transition);
     }
     /* The canvas each frame is recorded on, for the render thread. */
     private static ScreenCanvas sFrame;
@@ -1129,13 +1239,9 @@ public final class ViewRoot implements ViewParent {
         if (sNodeDamage < 0) sNodeDamage = View.meglerViewLists() && !Native.flag("no-node-damage") ? 1 : 0;
         return sNodeDamage > 0;
     }
-    /*
-     * Before a frame is handed over: the frame before shown, then the nodes' properties that changed handed to the core, which
-     * drawing on the screen did before (RenderNode.meglerSync) and recording does not, so that the render thread draws each
-     * frame with its own.
-     */
+    /* Scene frames retain their own nodes and bitmap generations. */
     private static void handOver() {
-        Gfx.frameWait();
+        if (sScreen == null || !sScreen.meglerIsSceneOnly()) Gfx.frameWait();
         android.graphics.RenderNode.meglerSyncAll();
     }
     /** For the tests (Native.checkPartial): 1 a frame drawn in part is checked against the same frame drawn whole, -1 not, 0 not asked yet. */
@@ -1228,17 +1334,28 @@ public final class ViewRoot implements ViewParent {
         }
     }
 
+    private void updateWindowLists() {
+        if (mRemoved || mOwnerStopped || mNativeMenu || mView.getAlpha() <= 0.002f) return;
+        try {
+            mView.meglerUpdateLists();
+        } catch (RuntimeException e) {
+            android.util.Log.e("ViewRoot", "recording the window's display lists threw", e);
+        }
+    }
+
     /** Every window, bottom first, into a canvas of the screen as it is clipped; whether any was drawn. */
     private static boolean drawWindows(Canvas c, ArrayList<ViewRoot> roots, int sw, int sh) {
         Paint dim = null;
         boolean drew = false;
         for (ViewRoot r : roots) {
-            if (r.mRemoved || r.mOwnerStopped || r.mView.getVisibility() != View.VISIBLE) continue;
+            if (r.mRemoved || r.mOwnerStopped || r.mNativeMenu || r.mView.getVisibility() != View.VISIBLE) continue;
             if ((r.mLp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && r.mLp.dimAmount > 0) {
                 if (dim == null) dim = new Paint();
                 dim.setColor(Color.argb(Math.round(Math.min(1, r.mLp.dimAmount) * 0.6f * 255), 0, 0, 0));
                 c.drawRect(0, 0, sw, sh, dim);
+                drew = true;
             }
+            if (r.mView.getAlpha() <= 0.002f) continue;
             int save = c.save();
             c.translate(r.mX, r.mY);
             c.clipRect(0, 0, r.mW, r.mH);
@@ -1247,7 +1364,7 @@ public final class ViewRoot implements ViewParent {
             ScreenCanvas screen = c instanceof ScreenCanvas ? (ScreenCanvas) c : null;
             long was = screen != null ? screen.meglerViewSize(r.mW, r.mH) : 0;
             try {
-                r.mView.draw(c);
+                if (!NativeTextOverlay.hidesText(r.mView)) r.mView.draw(c);
             } catch (RuntimeException e) {
                 android.util.Log.e("ViewRoot", "drawing the window threw", e);
             } finally {
@@ -1262,12 +1379,13 @@ public final class ViewRoot implements ViewParent {
     /** A touch in screen coordinates, to the window it is for. */
     public static boolean dispatchTouch(MotionEvent e) {
         int am = e.getActionMasked();
+        HeldTouch.update(e);
         if (am == MotionEvent.ACTION_DOWN || sTouchTarget == null || sTouchTarget.mRemoved) {
             sTouchTarget = null;
             float x = e.getRawX(), y = e.getRawY();
             for (int i = sRoots.size() - 1; i >= 0; i--) {
                 ViewRoot r = sRoots.get(i);
-                if (r.mOwnerStopped || r.mView.getVisibility() != View.VISIBLE || (r.mLp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) continue;
+                if (r.mOwnerStopped || r.mNativeMenu || r.mView.getVisibility() != View.VISIBLE || (r.mLp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) continue;
                 boolean inside = x >= r.mX && y >= r.mY && x < r.mX + r.mW && y < r.mY + r.mH;
                 /* As Android's (WindowManager.LayoutParams.isModal): a window that takes no focus is not modal either, whatever
                    FLAG_NOT_TOUCH_MODAL says -- touches outside it go to the windows under it. */
@@ -1377,7 +1495,14 @@ public final class ViewRoot implements ViewParent {
     }
     public void bringChildToFront(View child) {}
     public void focusableViewAvailable(View v) {}
-    public boolean showContextMenuForChild(View original) { return false; }
+    public boolean showContextMenuForChild(View original) {
+        if (mContextMenu == null) mContextMenu = new ContextMenuController(mView.getContext(), UiActions.ownerOf(mView.getContext()));
+        return mContextMenu.show(original);
+    }
+    public boolean showContextMenuForChild(View original, float x, float y) {
+        if (mContextMenu == null) mContextMenu = new ContextMenuController(mView.getContext(), UiActions.ownerOf(mView.getContext()));
+        return mContextMenu.show(original, x, y);
+    }
     public void createContextMenu(ContextMenu menu) {}
     public ActionMode startActionModeForChild(View original, ActionMode.Callback cb) { return null; }
     public void childDrawableStateChanged(View child) {}

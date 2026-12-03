@@ -135,7 +135,8 @@ QString cachePath(const QString &directory)
 
 QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString &label, const QImage &icon,
                                            const QString &storeRoot, const QString &runtimeRoot,
-                                           const QString &qmlRoot, const QString &executable, bool fileDiagnostics,
+                                           const QString &qmlRoot, const QString &executable,
+                                           const QString &webViewExecutable, bool fileDiagnostics,
                                            const QString &managerVersion)
 {
     const ApkStore store(storeRoot);
@@ -153,7 +154,7 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
     if (privateData.isEmpty())
         privateData = QDir(appDir.canonicalFilePath()).filePath(QStringLiteral("data"));
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    for (const QByteArray &value : {QByteArray("standalone-rpm-cache-v4"), managerVersion.toUtf8(),
+    for (const QByteArray &value : {QByteArray("standalone-rpm-cache-v18"), managerVersion.toUtf8(),
          package.toUtf8(), label.toUtf8(),
          abi.toUtf8(), RuntimeSettings::selectedLocale().toUtf8(), RuntimeSettings::theme().toUtf8(),
          RuntimeSettings::location().toUtf8(), QJsonDocument(QJsonArray::fromStringList(denied)).toJson(QJsonDocument::Compact),
@@ -167,6 +168,7 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
     QSet<QString> ancestors;
     if (!hashTree(&hash, apk, QStringLiteral("apk"), privateData, &ancestors) ||
         !hashTree(&hash, executable, QStringLiteral("launcher"), privateData, &ancestors) ||
+        !hashTree(&hash, webViewExecutable, QStringLiteral("webview-launcher"), privateData, &ancestors) ||
         !hashTree(&hash, qmlRoot, QStringLiteral("qml"), privateData, &ancestors)) return {};
     const QString splits = QDir(appDir.filePath()).filePath(QStringLiteral("splits"));
     if (QFileInfo(splits).exists() || QFileInfo(splits).isSymLink()) {
@@ -229,6 +231,7 @@ bool RpmStandalone::reuseOrGenerate(const std::function<QString()> &lookup,
 bool RpmStandalone::createUnsigned(const QString &package, const QString &label, const QImage &icon,
                                    const QString &storeRoot, const QString &runtimeRoot,
                                    const QString &qmlRoot, const QString &executable,
+                                   const QString &webViewExecutable,
                                    const QString &outputDirectory, QString *output, QString *error,
                                    bool fileDiagnostics)
 {
@@ -316,6 +319,29 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
         }
         cameraOwnPictures = effectiveSdk >= 29;
     }
+    // Decided once here, not at every launch: only apps whose DEX references android.webkit.WebView get the
+    // CEF-linked launcher; all others keep the CEF-free runtime and never load the engine.
+    int usesWebView = -1;
+    {
+        const QByteArray apkBytes = apkFile.toUtf8();
+        const QFileInfo splitsInfo(QFileInfo(apk).dir().filePath(QStringLiteral("splits")));
+        const QByteArray splitBytes = splitsInfo.isDir() && !splitsInfo.isSymLink()
+            ? splitsInfo.filePath().toUtf8() : QByteArray();
+        usesWebView = megler_apk_uses_webview(apkBytes.constData(), splitBytes.constData());
+    }
+    if (usesWebView < 0) {
+        *problem = QCoreApplication::translate("RpmStandalone", "Could not inspect the app's use of WebView.");
+        return false;
+    }
+    QString launcherFile = binaryFile;
+    if (usesWebView > 0) {
+        launcherFile = QFileInfo(webViewExecutable).isFile() ? QFileInfo(webViewExecutable).canonicalFilePath()
+                                                             : QString();
+        if (launcherFile.isEmpty() || inside(launcherFile, privateData)) {
+            *problem = QCoreApplication::translate("RpmStandalone", "The WebView launcher is unavailable.");
+            return false;
+        }
+    }
     QString random = QUuid::createUuid().toString();
     random.remove(QLatin1Char('{'));
     random.remove(QLatin1Char('}'));
@@ -327,7 +353,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     std::vector<RpmWriter::StreamFile> files;
     RpmWriter::StreamFile binary;
     binary.path = binaryPath.toStdString();
-    binary.sourcePath = binaryFile.toUtf8().toStdString();
+    binary.sourcePath = launcherFile.toUtf8().toStdString();
     binary.mode = 0755;
     files.push_back(binary);
     RpmWriter::StreamFile base;
@@ -362,6 +388,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     metadata.insert(QStringLiteral("standaloneSnapshots"), true);
     metadata.insert(QStringLiteral("fileDiagnostics"), fileDiagnostics);
     metadata.insert(QStringLiteral("sharedMicrog"), sharedMicrog);
+    metadata.insert(QStringLiteral("webView"), usesWebView > 0);
     metadata.insert(QStringLiteral("package"), package);
     metadata.insert(QStringLiteral("displayName"), title);
     metadata.insert(QStringLiteral("locale"), RuntimeSettings::selectedLocale());
@@ -394,6 +421,8 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
          requests("BLUETOOTH_CONNECT") || requests("BLUETOOTH_ADVERTISE")))
         osPermissions << QStringLiteral("Bluetooth");
     if (allowedGroups.contains(QStringLiteral("location"))) osPermissions << QStringLiteral("Location");
+    // The system WebView documents DeviceInfo as a requirement; network and user files stay tied to Android grants.
+    if (usesWebView > 0) osPermissions << QStringLiteral("DeviceInfo");
     if (allowedGroups.contains(QStringLiteral("microphone"))) osPermissions << QStringLiteral("Microphone");
     if (allowedGroups.contains(QStringLiteral("phone")) &&
         (requests("CALL_PHONE") || requests("ANSWER_PHONE_CALLS"))) osPermissions << QStringLiteral("Call");
@@ -412,14 +441,25 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
             osPermissions << QStringLiteral("Pictures");
         if (allowedGroups.contains(QStringLiteral("read_media_aural"))) osPermissions << QStringLiteral("Music");
     }
+    QStringList taskPermissions;
+    taskPermissions << QStringLiteral("org.freedesktop.Notifications@org.freedesktop.Notifications");
+    for (const QString &permission : osPermissions) {
+        if (permission == QLatin1String("Internet") || permission.contains(QLatin1Char('@')))
+            taskPermissions << permission;
+    }
     const QString desktop = QStringLiteral(
         "[Desktop Entry]\nType=Application\nX-Nemo-Application-Type=silica-qt5\n"
         "Icon=%1\nExec=%2 --standalone\nName=%3\n\n[X-Application]\n"
         "Permissions=%4\n"
         "Intents=Start\n"
-        "OrganizationName=%5\nApplicationName=%6\n")
+        "OrganizationName=%5\nApplicationName=%6\n\n"
+        "[X-Aurora-Application]\nIconMode=Crop\n\n"
+        "[X-Task BackgroundDelivery]\nType=periodic\nExec=%2 --standalone-background\n"
+        "Permissions=%7\n\n"
+        "[X-Task BackgroundAlarm]\nType=worker\nExec=%2 --standalone-background\n"
+        "Permissions=%7\n")
         .arg(appId, binaryPath, title, osPermissions.join(QLatin1Char(';')),
-             organization, appId.mid(organization.size() + 1));
+             organization, appId.mid(organization.size() + 1), taskPermissions.join(QLatin1Char(';')));
     addBytes(&files, QStringLiteral("/usr/share/applications/") + appId + QStringLiteral(".desktop"),
              desktop.toUtf8());
     const int sizes[] = {86, 108, 128, 172};
@@ -474,6 +514,11 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     silica.version = "0.10.9";
     silica.flags = 12; // RPMSENSE_GREATER | RPMSENSE_EQUAL
     rpm.requires.push_back(silica);
+    if (usesWebView > 0) {
+        RpmWriter::Package::Requirement webView;
+        webView.name = "ru.auroraos.webview";
+        rpm.requires.push_back(webView);
+    }
     const QString path = QDir(outputDirectory).filePath(appId + QStringLiteral("-1.0.0-1.")
                                                        + QString::fromStdString(rpm.arch) + QStringLiteral(".rpm"));
     std::string writerError;

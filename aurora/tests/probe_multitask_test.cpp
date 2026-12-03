@@ -25,9 +25,45 @@ static void check(bool ok, const char *description)
 }
 
 static QStringList rpmEvents;
-static void captureRpmEvents(QtMsgType, const QMessageLogContext &, const QString &message)
+static QStringList iconEvents;
+static QList<QtMsgType> iconEventTypes;
+class FakeStoreEndpoint : public EmbeddedStoreEndpoint
+{
+public:
+    bool start(const QStringList &arguments, DiagnosticLog *,
+               const std::function<void(int, bool)> &finished,
+               const std::function<void(const QString &)> &logChanged,
+               const std::function<void()> &logUnavailable, QString *error) override
+    {
+        args = arguments;
+        callback = finished;
+        logCallback = logChanged;
+        unavailableCallback = logUnavailable;
+        ++starts;
+        if (failStart) {
+            if (error) *error = QStringLiteral("test start failure");
+            return false;
+        }
+        return true;
+    }
+    bool stopping() const override { return closing; }
+    void stop() override { closing = true; }
+    QStringList args;
+    std::function<void(int, bool)> callback;
+    std::function<void(const QString &)> logCallback;
+    std::function<void()> unavailableCallback;
+    int starts = 0;
+    bool closing = false;
+    bool failStart = false;
+};
+
+static void captureRpmEvents(QtMsgType type, const QMessageLogContext &, const QString &message)
 {
     if (message.startsWith(QLatin1String("Standalone RPM: pid="))) rpmEvents.append(message);
+    if (message.startsWith(QLatin1String("RPM icon style:"))) {
+        iconEvents.append(message);
+        iconEventTypes.append(type);
+    }
 }
 
 class RpmUrlReceiver : public QObject
@@ -135,6 +171,17 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "ANDROID_COMPATIBILITY_LAYER_RPM_STAGE:%s\n", stage);
             std::fflush(stderr);
         }
+        for (const char *message : {"RPM icon style: translucent white artwork rendered",
+                                    "RPM icon style: opacity levels applied",
+                                    "RPM icon style: white elements removed",
+                                    "RPM icon style: white backing zoomed",
+                                    "RPM icon style: gradient grouped",
+                                    "RPM icon style: independent components",
+                                    "RPM icon style: render failed"})
+            std::fprintf(stderr, "ANDROID_COMPATIBILITY_LAYER_RPM_ICON:%s\n", message);
+        std::fputs("ANDROID_COMPATIBILITY_LAYER_RPM_ICON:RPM icon style: translucent white artwork rendered PRIVATE\n", stderr);
+        std::fputs("ANDROID_COMPATIBILITY_LAYER_RPM_ICON:RPM icon style: original background retained\n", stderr);
+        std::fputs("ANDROID_COMPATIBILITY_LAYER_RPM_ICON:RPM icon style: unknown message\n", stderr);
         QThread::msleep(40);
         std::fputs("test build failure", stderr);
         std::puts("{\"ok\":false}");
@@ -414,6 +461,15 @@ int main(int argc, char **argv)
         wait.exec();
         qInstallMessageHandler(previousHandler);
         check(timeout.isActive(), "RPM progress test timed out");
+        check(iconEvents == (QStringList() << QStringLiteral("RPM icon style: translucent white artwork rendered")
+                             << QStringLiteral("RPM icon style: opacity levels applied")
+                             << QStringLiteral("RPM icon style: white elements removed")
+                             << QStringLiteral("RPM icon style: white backing zoomed")
+                             << QStringLiteral("RPM icon style: gradient grouped")
+                             << QStringLiteral("RPM icon style: independent components")
+                             << QStringLiteral("RPM icon style: render failed")) &&
+              iconEventTypes == (QList<QtMsgType>() << QtInfoMsg << QtInfoMsg << QtInfoMsg << QtInfoMsg << QtInfoMsg << QtInfoMsg << QtWarningMsg),
+              "only fixed RPM icon diagnostics are forwarded");
         const QString prefix = QStringLiteral("Standalone RPM: pid=%1 request=1 event=")
                                    .arg(QCoreApplication::applicationPid());
         check(rpmEvents.size() == 8 &&
@@ -662,6 +718,45 @@ int main(int argc, char **argv)
     };
     updateStore();
     check(QFile::exists(storeApk) && promptCount == 0, "local store added without confirmation");
+    {
+        FakeStoreEndpoint embedded;
+        int requests = 0;
+        int failures = 0;
+        QObject::connect(&probe, &Probe::officialStorePreviewRequested, &app, [&]() { ++requests; });
+        QObject::connect(&probe, &Probe::officialStoreLaunchFailed, &app, [&](const QString &) { ++failures; });
+        probe.setEmbeddedStore(&embedded);
+        probe.openOfficialStore();
+        check(embedded.starts == 1 && requests == 1 && probe.previewRunning() &&
+              probe.isAppRunning(QStringLiteral("com.aurora.store")) &&
+              embedded.args.size() == 7 && embedded.args.at(3) == storeApk,
+              "embedded store starts with the installed APK and is tracked");
+        int logChanges = 0;
+        QObject logContext;
+        QObject::connect(&probe, &Probe::coreLogChanged, &logContext, [&]() { ++logChanges; });
+        embedded.logCallback(QStringLiteral("store log line"));
+        check(logChanges == 1, "embedded store log callback notifies the manager");
+        probe.openOfficialStore();
+        check(embedded.starts == 1 && requests == 2, "reopening store reuses the running worker");
+        check(!probe.removeApp(QStringLiteral("com.aurora.store")), "running store cannot be removed");
+        probe.updateOfficialStoreFromLocal(storeInput);
+        check(!probe.officialStoreBusy() && !probe.officialStoreStatus().isEmpty(),
+              "running store cannot be updated");
+        probe.forceCloseApp(QStringLiteral("com.aurora.store"));
+        probe.openOfficialStore();
+        check(embedded.closing && requests == 2 && failures == 1, "closing store is not reopened");
+        embedded.callback(0, false);
+        check(!probe.previewRunning() && !probe.isAppRunning(QStringLiteral("com.aurora.store")),
+              "finished store is no longer tracked");
+        embedded.failStart = true;
+        probe.openOfficialStore();
+        check(!probe.previewRunning() && !probe.isAppRunning(QStringLiteral("com.aurora.store")) &&
+              requests == 2 && failures == 2 &&
+              probe.officialStoreStatus().contains(QStringLiteral("test start failure")),
+              "failed embedded store start is reported and not tracked");
+        probe.setEmbeddedStore(nullptr);
+        QObject::disconnect(&probe, &Probe::officialStorePreviewRequested, &app, nullptr);
+        QObject::disconnect(&probe, &Probe::officialStoreLaunchFailed, &app, nullptr);
+    }
     probe.openOfficialStore();
     check(probe.previewRunning() && probe.isAppRunning(QStringLiteral("com.aurora.store")),
           "installed store starts in a separate preview process");

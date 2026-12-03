@@ -152,6 +152,8 @@ void megler_start_activity(const char *activity_class) { mg_java_start_activity(
 void megler_sms_received(const char *from, const char *body, int64_t time_ms) { mg_java_phone_sms(from, body, time_ms); }
 void megler_call_logged(const char *number, int64_t time_ms, int type, int duration_s) { mg_java_phone_call(number, time_ms, type, duration_s); }
 void megler_pick_done(unsigned id, int status, int count, const char *const *names) { mg_java_picked(id, status, count, names); }
+bool megler_ui_action(int id, int action, int value) { return mg_java_ui_action(id, action, value); }
+bool megler_ui_text_action(int id, const char *payload) { return mg_java_ui_text_action(id, payload); }
 
 bool megler_clear_data_asked(const char *package) { return g_data_dir[0] && mg_run_clear_data_asked(megler_storage_dir(), package); }
 bool megler_clear_cache_asked(const char *package) { return g_data_dir[0] && mg_run_clear_cache_asked(megler_storage_dir(), package); }
@@ -197,6 +199,11 @@ void megler_set_theme(uint32_t accent_argb, bool night)
 {
     mg_java_set_theme(accent_argb, night);
     mg_info("phone: the accent colour is #%06X, the theme %s", (unsigned)(accent_argb & 0xFFFFFF), night ? "dark" : "light");
+}
+
+void megler_set_theme_background(uint32_t background_argb)
+{
+    mg_java_set_theme_background(background_argb);
 }
 
 /*

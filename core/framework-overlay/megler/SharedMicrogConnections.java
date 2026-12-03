@@ -20,6 +20,7 @@ final class SharedMicrogConnections implements AutoCloseable {
 
     private final Context context;
     private final DisconnectListener listener;
+    private final SharedMicrogPendingDeliveries deliveries;
     private final HashMap<Long, Connection> connections = new HashMap<>();
     private boolean closed;
 
@@ -30,7 +31,7 @@ final class SharedMicrogConnections implements AutoCloseable {
         final SharedMicrogServiceRouter router;
         final BinderBridge bridge;
         final CountDownLatch finished = new CountDownLatch(1);
-        boolean closing;
+        volatile boolean closing;
 
         Connection(long id, String packageName, ParcelFileDescriptor descriptor, SharedMicrogServiceRouter router,
                    BinderBridge bridge) {
@@ -46,6 +47,7 @@ final class SharedMicrogConnections implements AutoCloseable {
         if (context == null || listener == null) throw new IllegalArgumentException("Worker context and listener required");
         this.context = context;
         this.listener = listener;
+        deliveries = new SharedMicrogPendingDeliveries(context.getFilesDir());
         synchronized (SharedMicrogConnections.class) { current = this; }
     }
 
@@ -69,8 +71,29 @@ final class SharedMicrogConnections implements AutoCloseable {
     static void sendBroadcastToClients(Intent intent, String permission, String also, boolean holdsAlso,
                                        int uid, String packageName) {
         SharedMicrogConnections owner = current;
-        if (owner == null) return;
+        if (owner == null) {
+            if (SharedMicrogPendingDeliveries.isFcm(intent))
+                throw new IllegalStateException("FCM worker queue is unavailable");
+            return;
+        }
         if (intent == null) throw new IllegalArgumentException("Shared microG broadcast intent is required");
+        if (SharedMicrogPendingDeliveries.isFcm(intent)) {
+            try {
+                owner.deliveries.enqueue(intent, permission, also, holdsAlso, uid, packageName);
+                String target = SharedMicrogPendingDeliveries.target(intent);
+                Connection[] routes;
+                synchronized (owner) {
+                    routes = owner.connections.values().toArray(new Connection[0]);
+                }
+                for (Connection connection : routes)
+                    if (!connection.closing && target.equals(connection.packageName))
+                        connection.router.deliverPendingIfReady();
+            } catch (IOException | RuntimeException failure) {
+                android.util.Log.e("ACL", "ACL background: FCM persistence or dispatch failed", failure);
+                throw new IllegalStateException("Cannot persist or dispatch FCM", failure);
+            }
+            return;
+        }
         Connection[] pending;
         synchronized (owner) { pending = owner.connections.values().toArray(new Connection[0]); }
         String target = intent.getPackage();
@@ -127,6 +150,7 @@ final class SharedMicrogConnections implements AutoCloseable {
         BinderBridge bridge = null;
         boolean registered = false;
         try {
+            deliveries.authorize(packageName);
             SharedMicrogIdentity.add(id, packageName, uid);
             registered = true;
             SharedMicrogAccounts.Server accounts = new SharedMicrogAccounts.Server(
@@ -154,6 +178,7 @@ final class SharedMicrogConnections implements AutoCloseable {
                     }
                 }, id, packageName, uid, pid);
             router = new SharedMicrogServiceRouter(context, accounts);
+            router.attachPendingDeliveries(deliveries, packageName);
             bridge = new BinderBridge(new FileInputStream(descriptor.getFileDescriptor()),
                 new FileOutputStream(descriptor.getFileDescriptor()), router.root(), () -> {
                     try { Os.shutdown(descriptor.getFileDescriptor(), SHUT_RDWR); }
@@ -165,7 +190,7 @@ final class SharedMicrogConnections implements AutoCloseable {
             Thread monitor = new Thread(() -> monitor(connection), "megler-microg-channel");
             monitor.setDaemon(true);
             monitor.start();
-        } catch (RuntimeException e) {
+        } catch (IOException | RuntimeException e) {
             try {
                 connections.remove(id);
                 if (bridge != null) bridge.close();
@@ -214,13 +239,8 @@ final class SharedMicrogConnections implements AutoCloseable {
             SharedMicrogIdentity.remove(connection.id);
             try { connection.descriptor.close(); }
             catch (IOException e) { System.err.println("Shared microG descriptor close failed: " + e); }
-            boolean empty;
             synchronized (this) {
                 connections.remove(connection.id);
-                empty = connections.isEmpty();
-            }
-            if (empty) synchronized (SharedMicrogConnections.class) {
-                if (current == this) current = null;
             }
             connection.finished.countDown();
         }

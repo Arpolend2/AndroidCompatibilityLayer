@@ -422,22 +422,11 @@ static void dialog_text(mg_jcall *c)
 static void player_load_library(mg_jcall *c)
 {
     const char *name = c->args ? mg_jni_string(c->args[0].l) : NULL;
-    char *file;
-    size_t len;
-    if (!name || !name[0]) {
-        mg_warn("unity: loadLibrary requires a non-empty library name");
-        c->ret.z = false;
-        return;
+    c->ret.z = mg_jni_android_load_library(name);
+    if (!c->ret.z) {
+        mg_jni_exception_clear();
+        mg_warn("unity: Unable to find %s", name ? name : "null");
     }
-    len = strlen(name);
-    if (strchr(name, '/') || (len >= 3 && !strcmp(name + len - 3, ".so"))) {
-        c->ret.z = mg_dvm_load_library(name);
-        return;
-    }
-    file = mg_sprintf("lib%s.so", name);
-    c->ret.z = mg_dvm_load_library(file);
-    if (c->ret.z) mg_info("unity: Java-aware library load succeeded: %s", file);
-    free(file);
 }
 
 static void firebase_registrar_get_instance(mg_jcall *c)
@@ -571,7 +560,7 @@ static void display_of(mg_jcall *c) { c->ret.l = mg_jni_android_display(); }
 static void display_all(mg_jcall *c)
 {
     mg_jobj *a = mg_jni_new_object_array("android/view/Display", 1);
-    a->u.oarr.v[0] = mg_jni_android_display();
+    mg_dvm_ref_store(&a->u.oarr.v[0], mg_jni_android_display());
     c->ret.l = a;
 }
 
@@ -731,7 +720,7 @@ static void ctx_obb_dirs(mg_jcall *c)
     mg_jobj *a = mg_jni_new_object_array("java/io/File", 1), *f = mg_jni_new_object("java/io/File");
     snprintf(path, sizeof(path), "%s/Android/obb/%s", mg_fs_external_dir(), mg_fs_package());
     f->native = mg_strdup(path);
-    a->u.oarr.v[0] = f;
+    mg_dvm_ref_store(&a->u.oarr.v[0], f);
     c->ret.l = a;
 }
 

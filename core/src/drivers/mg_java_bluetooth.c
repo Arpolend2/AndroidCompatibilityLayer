@@ -113,8 +113,8 @@ N(Bt_next)
     m[M_TIME] = (i64)mg_time_monotonic_ns();
     out = mg_dvm_new_array("[Ljava/lang/Object;", 4);
     if (out) {
-        if (e->data) out->u.oarr.v[0] = bytes_of(e->data, e->size);
-        if (e->name) out->u.oarr.v[1] = mg_dvm_new_string(e->name);
+        if (e->data) mg_dvm_ref_store(&out->u.oarr.v[0], bytes_of(e->data, e->size));
+        if (e->name) mg_dvm_ref_store(&out->u.oarr.v[1], mg_dvm_new_string(e->name));
         if (e->attributes && e->count > 0) {
             mg_jobj *attrs = mg_dvm_new_array("[I", e->count * 3), *uuids = mg_dvm_new_array("[B", e->count * 16);
             int i;
@@ -124,8 +124,8 @@ N(Bt_next)
                 ((i32 *)attrs->u.arr.data)[i * 3 + 2] = e->attributes[i].properties;
                 memcpy((u8 *)uuids->u.arr.data + i * 16, e->attributes[i].uuid, 16);
             }
-            out->u.oarr.v[2] = attrs;
-            out->u.oarr.v[3] = uuids;
+            mg_dvm_ref_store(&out->u.oarr.v[2], attrs);
+            mg_dvm_ref_store(&out->u.oarr.v[3], uuids);
         }
     }
     mg_bluetooth_free(e);

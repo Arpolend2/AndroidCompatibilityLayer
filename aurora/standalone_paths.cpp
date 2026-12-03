@@ -50,6 +50,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
     const QJsonValue snapshotsValue = object.value(QStringLiteral("standaloneSnapshots"));
     const QJsonValue diagnosticsValue = object.value(QStringLiteral("fileDiagnostics"));
     const QJsonValue sharedMicrogValue = object.value(QStringLiteral("sharedMicrog"));
+    const QJsonValue webViewValue = object.value(QStringLiteral("webView"));
     QStringList deniedPermissions;
     const ApkStore store(QDir(privateRoot).filePath(QStringLiteral("apps")));
     const QString data = store.dataPath(package);
@@ -64,6 +65,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
         (!snapshotsValue.isUndefined() && !snapshotsValue.isBool()) ||
         (!diagnosticsValue.isUndefined() && !diagnosticsValue.isBool()) ||
         (!sharedMicrogValue.isUndefined() && !sharedMicrogValue.isBool()) ||
+        (!webViewValue.isUndefined() && !webViewValue.isBool()) ||
         (!permissionsValue.isUndefined() && !PermissionSettings::parse(permissionsValue, &deniedPermissions)) ||
         (!locale.isEmpty() && !RuntimeSettings::validLocale(locale)) ||
         !RuntimeSettings::validTheme(theme) ||
@@ -99,6 +101,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
     paths->deniedPermissions = deniedPermissions;
     paths->standaloneSnapshots = snapshotsValue.toBool(false);
     paths->fileDiagnostics = diagnosticsValue.toBool(false);
+    paths->webView = webViewValue.toBool(false);
     // Older exports stored the provider selection at install time; it is not a runtime opt-out.
     paths->sharedMicrog = package != QLatin1String("com.google.android.gms");
     return true;

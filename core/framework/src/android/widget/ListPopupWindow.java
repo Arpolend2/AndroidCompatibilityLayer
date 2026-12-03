@@ -23,6 +23,11 @@ public class ListPopupWindow {
     private final PopupWindow mPopup;
     private DataSetObserver mObserver;
     private int mSelection = -1;
+    private boolean mBottomAligned;
+    private boolean mMenuSurface;
+    private int mGestureX, mGestureY;
+    private View mBottomRoot;
+    private final View.OnLayoutChangeListener mBottomLayout;
     public ListPopupWindow(Context c) { this(c, null, android.R.attr.listPopupWindowStyle, 0); }
     public ListPopupWindow(Context c, AttributeSet a) { this(c, a, android.R.attr.listPopupWindowStyle, 0); }
     public ListPopupWindow(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
@@ -33,6 +38,7 @@ public class ListPopupWindow {
         mDropDownVerticalOffset = a.getDimensionPixelOffset(megler.S.ListPopupWindow_dropDownVerticalOffset, 0);
         a.recycle();
         mPopup = new PopupWindow(c, attrs, s, r);
+        mBottomLayout = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> { if (mPopup.isShowing()) show(); };
         mPopup.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
         if (mPopup.getBackground() == null) mPopup.setBackgroundDrawable(defaultBackground(c));
         if (mPopup.getElevation() == 0) mPopup.setElevation(8 * c.getResources().getDisplayMetrics().density);
@@ -85,6 +91,8 @@ public class ListPopupWindow {
     public void setOnItemSelectedListener(AdapterView.OnItemSelectedListener l) { mItemSelectedListener = l; }
     public void setPromptView(View p) { mPromptView = p; }
     public void postShow() { new android.os.Handler(android.os.Looper.getMainLooper()).post(this::show); }
+    void meglerSetMenuSurface() { mMenuSurface = true; mPopup.meglerSetMenuSurface(); }
+    void meglerSetGesturePosition(int x, int y) { mBottomAligned = true; mGestureX = x; mGestureY = y; }
     public void show() {
         if (mDropDownList == null) {
             mDropDownList = new ListView(mContext);
@@ -105,9 +113,18 @@ public class ListPopupWindow {
             }
             mPopup.setContentView(content);
         }
+        if (mBottomAligned && mDropDownAnchorView != null) {
+            showAtBottom();
+            return;
+        }
         int width = mDropDownWidth;
         if (width == WRAP_CONTENT && mDropDownAnchorView != null) width = Math.max(measureContentWidth(), mDropDownAnchorView.getWidth());
         else if (width == MATCH_PARENT && mDropDownAnchorView != null) width = mDropDownAnchorView.getWidth();
+        if (mMenuSurface && mDropDownAnchorView != null && width > 0) {
+            Rect frame = new Rect();
+            mDropDownAnchorView.getWindowVisibleDisplayFrame(frame);
+            if (frame.width() > 0) width = Math.min(width, frame.width());
+        }
         int maxH = mDropDownAnchorView != null ? mPopup.getMaxAvailableHeight(mDropDownAnchorView, mDropDownVerticalOffset) : megler.Native.screenHeight() / 2;
         int height = mDropDownHeight;
         if (height == WRAP_CONTENT) height = Math.min(maxH, mDropDownList.measureHeightOfChildren(View.MeasureSpec.makeMeasureSpec(Math.max(width, 0), View.MeasureSpec.EXACTLY), 0, -1, maxH, -1) + (mPromptView != null ? 0 : 0));
@@ -116,6 +133,48 @@ public class ListPopupWindow {
         mPopup.setOutsideTouchable(true);
         mPopup.setFocusable(mModal);
         if (mDropDownAnchorView != null) mPopup.showAsDropDown(mDropDownAnchorView, mDropDownHorizontalOffset, mDropDownVerticalOffset, mDropDownGravity);
+        if (mSelection >= 0) mDropDownList.setSelection(mSelection);
+    }
+    private void showAtBottom() {
+        Rect frame = new Rect();
+        mDropDownAnchorView.getWindowVisibleDisplayFrame(frame);
+        View root = mDropDownAnchorView.getRootView();
+        if (root.getWidth() > 0 && root.getHeight() > 0) {
+            int[] location = new int[2];
+            root.getLocationOnScreen(location);
+            frame.intersect(location[0], location[1], location[0] + root.getWidth(), location[1] + root.getHeight());
+        }
+        int margin = Math.max(0, (int) (8 * mContext.getResources().getDisplayMetrics().density));
+        int horizontal = Math.min(margin, Math.max(0, (frame.width() - 1) / 2));
+        int vertical = Math.min(margin, Math.max(0, (frame.height() - 1) / 2));
+        int maxWidth = Math.max(1, frame.width() - 2 * horizontal);
+        int maxHeight = Math.max(1, frame.height() - 2 * vertical);
+        int width = Math.min(maxWidth, Math.max((int) (196 * mContext.getResources().getDisplayMetrics().density), measureContentWidth()));
+        int height = Math.min(maxHeight, mDropDownList.measureHeightOfChildren(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), 0, -1, maxHeight, -1));
+        height = Math.max(1, height);
+        int[] insets = megler.ViewRoot.screenInsetsMegler();
+        int[] rootPosition = new int[2];
+        root.getLocationOnScreen(rootPosition);
+        int fingerX = rootPosition[0] + mGestureX, fingerY = rootPosition[1] + mGestureY;
+        int screenX = Math.max(frame.left + horizontal, Math.min(fingerX - width / 2, frame.right - horizontal - width));
+        int screenY = fingerY - margin - height;
+        if (screenY < frame.top + vertical) screenY = fingerY + margin;
+        screenY = Math.max(frame.top + vertical, Math.min(screenY, frame.bottom - vertical - height));
+        int x = screenX - insets[0];
+        int y = screenY - insets[1];
+        if (mPopup.isShowing()) {
+            mPopup.update(x, y, width, height);
+        } else {
+            mPopup.setWidth(width);
+            mPopup.setHeight(height);
+            mPopup.setOutsideTouchable(true);
+            mPopup.setFocusable(mModal);
+            mBottomRoot = root;
+            root.addOnLayoutChangeListener(mBottomLayout);
+            mPopup.showAtLocation(mDropDownAnchorView, Gravity.LEFT | Gravity.TOP, x, y);
+            android.util.Log.i("AuroraStyle", "ACL aurora-appbar: overflow bottom");
+        }
         if (mSelection >= 0) mDropDownList.setSelection(mSelection);
     }
     private int measureContentWidth() {
@@ -137,7 +196,14 @@ public class ListPopupWindow {
         return maxWidth;
     }
     public void dismiss() { mPopup.dismiss(); mPopup.setContentView(null); mDropDownList = null; }
-    public void setOnDismissListener(PopupWindow.OnDismissListener l) { mPopup.setOnDismissListener(l); }
+    public void setOnDismissListener(PopupWindow.OnDismissListener l) {
+        if (!mBottomAligned) { mPopup.setOnDismissListener(l); return; }
+        mPopup.setOnDismissListener(() -> {
+            if (mBottomRoot != null) mBottomRoot.removeOnLayoutChangeListener(mBottomLayout);
+            mBottomRoot = null;
+            if (l != null) l.onDismiss();
+        });
+    }
     public void setInputMethodMode(int m) { mPopup.setInputMethodMode(m); }
     public int getInputMethodMode() { return mPopup.getInputMethodMode(); }
     public void setSelection(int p) { mSelection = p; if (mDropDownList != null) mDropDownList.setSelection(p); }

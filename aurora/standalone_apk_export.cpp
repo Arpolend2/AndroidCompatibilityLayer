@@ -568,11 +568,17 @@ megler_system_host StandaloneApkExport::host()
     value.uninstall_app = m_other.uninstall_app ? uninstall : nullptr;
     value.permission = m_other.permission ? permission : nullptr;
     value.pick = m_other.pick ? pick : nullptr;
+    value.open_image = m_other.open_image ? openImage : nullptr;
     return value;
 }
 
 void MEGLER_CB StandaloneApkExport::openUrl(void *u, const char *uri) { auto s = static_cast<StandaloneApkExport *>(u); s->m_other.open_url(s->m_other.user, uri); }
 void MEGLER_CB StandaloneApkExport::shareText(void *u, const char *text, const char *subject) { auto s = static_cast<StandaloneApkExport *>(u); s->m_other.share_text(s->m_other.user, text, subject); }
+bool MEGLER_CB StandaloneApkExport::openImage(void *u, unsigned id, const char *path, const char *mime)
+{
+    auto self = static_cast<StandaloneApkExport *>(u);
+    return self->m_other.open_image(self->m_other.user, id, path, mime);
+}
 bool MEGLER_CB StandaloneApkExport::launch(void *u, const char *pkg, const char *)
 {
     auto self = static_cast<StandaloneApkExport *>(u);

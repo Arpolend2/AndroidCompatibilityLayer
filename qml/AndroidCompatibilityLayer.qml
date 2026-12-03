@@ -1,17 +1,43 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import Sailfish.Pickers 1.0
+import Nemo.Configuration 1.0
 import Nemo.Notifications 1.0
 import AndroidCompatibilityLayer.MicroG 1.0
+import AndroidCompatibilityLayer.Preview 1.0
+import "AuroraOrientation.js" as AuroraOrientation
+import "PreviewNavigation.js" as StoreNavigation
 
 ApplicationWindow {
     id: window
+    property var systemOrientationLock: orientationLock.value
+    ConfigurationValue {
+        id: orientationLock
+        key: "/lipstick/orientationLock"
+        defaultValue: "dynamic"
+    }
+    function auroraOrientations() {
+        return AuroraOrientation.allowedOrientations(systemOrientationLock, defaultAllowedOrientations,
+                                                      Orientation.Portrait, Orientation.Landscape,
+                                                      Orientation.PortraitInverted, Orientation.LandscapeInverted)
+    }
+    BackBlurFade {
+        id: storeBackBlurFadeOverlay
+        parent: pageStack.currentPage ? pageStack.currentPage : window.contentItem
+        player: storePreview
+        darkTheme: window.systemDark
+        accentColor: window.systemAccent
+        z: 100000
+    }
     palette.colorScheme: probe.androidTheme === "light" ? Theme.DarkOnLight
                          : probe.androidTheme === "dark" ? Theme.LightOnDark : Theme.colorScheme
     readonly property color pageBackground: probe.androidTheme === "" ? "transparent" : palette.overlayBackgroundColor
     readonly property bool systemDark: Theme.colorScheme === Theme.LightOnDark
     readonly property color systemAccent: Theme.highlightColor
     property var microgPage: null
+    property var storePage: null
+    property var storeBackPage: null
+    property var storeReturnPage: null
     property var authenticationPage: null
     property var authenticationReturnPage: null
     property var launcherPage: null
@@ -36,7 +62,8 @@ ApplicationWindow {
         if (yandexFormComponent) return
         var component = Qt.createComponent(Qt.resolvedUrl("YandexFormPage.qml"))
         if (component.status === Component.Ready) {
-            pageStack.push(component, { "formUrl": probe.yandexLogFormUrl })
+            pageStack.push(component, { "formUrl": probe.yandexLogFormUrl,
+                                        "allowedOrientations": auroraOrientations() })
         } else if (component.status === Component.Error) {
             console.warn("Aurora WebView is unavailable:", component.errorString())
             logActions.message = qsTr("Aurora WebView is unavailable.")
@@ -51,7 +78,8 @@ ApplicationWindow {
         component.statusChanged.disconnect(finishYandexFormComponentLoad)
         yandexFormComponent = null
         if (component.status === Component.Ready) {
-            pageStack.push(component, { "formUrl": probe.yandexLogFormUrl })
+            pageStack.push(component, { "formUrl": probe.yandexLogFormUrl,
+                                        "allowedOrientations": auroraOrientations() })
         } else {
             console.warn("Aurora WebView is unavailable:", component.errorString())
             logActions.message = qsTr("Aurora WebView is unavailable.")
@@ -76,12 +104,7 @@ ApplicationWindow {
                 pageStack.pop()
         }
     }
-    allowedOrientations: probe.installConfirmationVisible || launchInstallBanner.offered ||
-                         sharedMicrogAuth.authenticationUiActive ||
-                         (pageStack.depth > 1 && pageStack.find(function(page) {
-                             return page && page.objectName === "yandexFormPage"
-                         }))
-                         ? Orientation.All : defaultAllowedOrientations
+    allowedOrientations: auroraOrientations()
     Component.onCompleted: {
         probe.setInstallUiReady(true)
         probe.checkManagerUpdateAtStart()
@@ -98,7 +121,9 @@ ApplicationWindow {
                 if (window.launcherPage) window.launcherPage.openApkPicker()
             }
             function openOfficialStore() {
-                if (!probe.officialStoreBusy) probe.openOfficialStore()
+                if (probe.officialStoreBusy) return
+                probe.activateManager()
+                probe.openOfficialStore()
             }
             Item {
                 anchors.top: parent.top
@@ -162,6 +187,7 @@ ApplicationWindow {
                     onTriggered: managerCover.installApk()
                 }
                 CoverAction {
+                    objectName: "coverOpenOfficialStoreWithoutLogs"
                     iconSource: managerCover.storeIcon
                     onTriggered: managerCover.openOfficialStore()
                 }
@@ -253,6 +279,22 @@ ApplicationWindow {
                     console.error("Could not open microG settings")
                     microgPreview.stop()
                 }
+            }
+        }
+        onOfficialStorePreviewRequested: {
+            if (window.storePage) {
+                if (pageStack.currentPage !== window.storePage &&
+                        pageStack.currentPage !== window.storeBackPage)
+                    pageStack.pop(window.storePage, PageStackAction.Immediate)
+                return
+            }
+            if (window.storeBackPage) return
+            window.storeReturnPage = pageStack.currentPage
+            window.storeBackPage = pageStack.push(storeBackPageComponent)
+            if (!window.storeBackPage) {
+                console.error("Could not open Aurora Store")
+                window.storeReturnPage = null
+                storePreview.stop()
             }
         }
         onOfficialStoreDownloadNotification: storeDownloadNotification.publishUpdate(message, percent, complete)
@@ -367,14 +409,114 @@ ApplicationWindow {
     }
     Component {
         id: microgPageComponent
-        EmbeddedMicrogPage { onClosed: window.microgPage = null }
+        EmbeddedMicrogPage {
+            allowedOrientations: window.auroraOrientations()
+            onClosed: window.microgPage = null
+        }
+    }
+    Component {
+        id: storePageComponent
+        EmbeddedMicrogPage {
+            allowedOrientations: window.auroraOrientations()
+            Component.onCompleted: window.storePage = this
+            onClosed: window.storePage = null
+        }
+    }
+    Component {
+        id: storeBackPageComponent
+        Page {
+            id: storeBackPage
+            objectName: "storeBackPage"
+            allowedOrientations: window.auroraOrientations()
+            property bool navigationError: false
+            Component.onCompleted: {
+                StoreNavigation.initialize(pageStack, storeBackPage, storePageComponent,
+                                           storePreview, storePreview, PageStackAction.Immediate,
+                                           PageStatus.Active, storeFrameTimer,
+                                           { "player": storePreview, "stack": pageStack, "storeMode": true,
+                                             "navigationPicker": function(component, properties, proxy) {
+                                                 var result = StoreNavigation.pick(component, properties, proxy)
+                                                 storeNavigationTimer.restart()
+                                                 return result
+                                             } },
+                                           function() {
+                                               var destination = window.storeReturnPage
+                                               if (destination) {
+                                                   console.info("Embedded preview: returning to manager after Android Back.")
+                                                   pageStack.pop(destination, PageStackAction.Immediate)
+                                               } else
+                                                   console.error("Cannot return from Aurora Store: manager page is unavailable")
+                                           }, storeBackBlurFadeOverlay)
+                storeNavigationTimer.restart()
+            }
+            Component.onDestruction: {
+                StoreNavigation.shutdown()
+                window.storeBackPage = null
+                window.storeReturnPage = null
+            }
+            onStatusChanged: storeNavigationTimer.restart()
+            Timer {
+                id: storeNavigationTimer
+                interval: 0
+                onTriggered: StoreNavigation.update()
+            }
+            Timer {
+                id: storeFrameTimer
+                interval: 100
+                onTriggered: StoreNavigation.frameTimeout()
+            }
+            Connections {
+                target: pageStack
+                onBusyChanged: storeNavigationTimer.restart()
+                onCurrentPageChanged: storeNavigationTimer.restart()
+            }
+            Connections {
+                target: storePreview
+                onFrameChanged: StoreNavigation.frameChanged()
+                onGestureBackResult: StoreNavigation.gestureBackResult(result)
+                onAppBackgrounded: StoreNavigation.appBackgrounded()
+            }
+            Rectangle {
+                anchors.fill: parent
+                color: window.palette.overlayBackgroundColor
+            }
+            BackFallbackGlass {
+                objectName: "storeBackFallbackGlass"
+                requested: !storeBackPage.navigationError &&
+                           !(storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame)
+                darkTheme: window.systemDark
+                accentColor: window.systemAccent
+            }
+            Loader {
+                objectName: "storeBackPreviewLoader"
+                anchors.fill: parent
+                active: !storeBackPage.navigationError &&
+                        (storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame)
+                sourceComponent: Component {
+                    PreviewSurface { backPreview: true; player: storePreview }
+                }
+            }
+            Column {
+                anchors.centerIn: parent
+                visible: storeBackPage.navigationError
+                Label { text: qsTr("Unable to open Android preview") }
+                Button {
+                    text: qsTr("Close")
+                    onClicked: {
+                        storePreview.stop()
+                        if (window.storeReturnPage)
+                            pageStack.pop(window.storeReturnPage, PageStackAction.Immediate)
+                    }
+                }
+            }
+        }
     }
     Component {
         id: authenticationPageComponent
         Page {
             id: authenticationPageRoot
             objectName: "sharedMicrogAuthenticationPage"
-            allowedOrientations: Orientation.All
+            allowedOrientations: window.auroraOrientations()
             backNavigation: false
             Keys.onEscapePressed: sharedMicrogAuth.authenticationBack()
             PageHeader { id: authenticationHeader; title: qsTr("Google sign-in") }
@@ -491,7 +633,7 @@ ApplicationWindow {
             id: launcher
             objectName: "launcherPage"
             backgroundColor: window.pageBackground
-            allowedOrientations: Orientation.All
+            allowedOrientations: window.auroraOrientations()
             property bool busy: probe.externalInstallBusy
             property int section: 0
             property var apps: window.libraryApps
@@ -557,7 +699,7 @@ ApplicationWindow {
                 Dialog {
                     objectName: "detailedLogDialog"
                     backgroundColor: window.pageBackground
-                    allowedOrientations: Orientation.All
+                    allowedOrientations: window.auroraOrientations()
                     onAccepted: probe.setDetailedLogEnabled(true)
                     SilicaFlickable {
                         anchors.fill: parent
@@ -584,7 +726,7 @@ ApplicationWindow {
                 Dialog {
                     objectName: "clearLogFolderDialog"
                     backgroundColor: window.pageBackground
-                    allowedOrientations: Orientation.All
+                    allowedOrientations: window.auroraOrientations()
                     onAccepted: logActions.message = probe.clearSavedLogs()
                     SilicaFlickable {
                         anchors.fill: parent
@@ -610,7 +752,7 @@ ApplicationWindow {
                 Dialog {
                     backgroundColor: window.pageBackground
                     objectName: "androidLocaleDialog"
-                    allowedOrientations: Orientation.All
+                    allowedOrientations: window.auroraOrientations()
                     canAccept: localeInput.text.trim().length > 0
                     onAccepted: probe.setAndroidLocale(localeInput.text)
                     Column {
@@ -638,7 +780,7 @@ ApplicationWindow {
                 Dialog {
                     backgroundColor: window.pageBackground
                     objectName: "androidLocationDialog"
-                    allowedOrientations: Orientation.All
+                    allowedOrientations: window.auroraOrientations()
                     canAccept: probe.validAndroidLocation(locationInput.text)
                     onAccepted: probe.setAndroidLocation(locationInput.text)
                     Column {
@@ -677,7 +819,7 @@ ApplicationWindow {
                     property string appName
                     property string appPackage
                     property var detailsPage
-                    allowedOrientations: Orientation.All
+                    allowedOrientations: window.auroraOrientations()
                     onAccepted: if (probe.removeApp(appPackage)) detailsPage.removed = true
                     Column {
                         width: parent.width
@@ -760,7 +902,7 @@ ApplicationWindow {
                     property var appInfo: ({})
                     property var permissionGroups: []
                     property bool removed: false
-                    allowedOrientations: Orientation.All
+                    allowedOrientations: window.auroraOrientations()
                     Component.onCompleted: permissionGroups = probe.appPermissionGroups(appPackage, appInfo)
                     onStatusChanged: if (status === PageStatus.Active && removed)
                                          pageStack.pop(launcher, PageStackAction.Immediate)
@@ -1365,7 +1507,7 @@ ApplicationWindow {
                             objectName: "managerReleaseNotes"
                             x: Theme.horizontalPageMargin
                             width: parent.width - 2 * x
-                            text: qsTr("- Improved Google Maps rendering and OpenGL compatibility.\n- Improved microG integration, WebView rendering and Google sign-in compatibility.\n- Added hardware video decoding through Rockchip MPP and improved media support.\n- Improved camera preview and front-camera photo capture on Rockchip devices.\n- Android apps can use Aurora's system certificates.\n- Added a searchable log feed and diagnostic overlay; improved notifications.")
+                            text: qsTr("- Added a new GPU scene and improved rendering performance.\n- Replaced some Android controls with native Aurora elements and system icons.\n- Added a previous-screen preview for the Back gesture.\n- Switched Android WebView to Aurora's system WebView.\n- Improved text input, menus, navigation and app compatibility.\n- Improved diagnostics and standalone log storage.")
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
                             color: palette.secondaryColor

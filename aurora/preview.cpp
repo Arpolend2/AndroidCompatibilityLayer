@@ -1,12 +1,21 @@
 #include "preview.h"
+#include "cef_cookie_store.h"
+#include "native_webview_gpu.h"
+#include "native_webview_input.h"
+#include "native_scene_timings.h"
 #include "google_services_runtime.h"
 #include "shared_microg_apk_metadata.h"
 #include "../core/src/drivers/mg_java.h"
+#include "../core/src/drivers/mg_java_gfx.h"
+#include "../core/src/drivers/mg_java_shortcuts.h"
 #include "../core/src/ndk/mg_media.h"
 
 #include <QCoreApplication>
 #include <QAtomicInt>
+#include <QBuffer>
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -17,22 +26,36 @@
 #include <QOpenGLFunctions>
 #include <QPainter>
 #include <QQuickWindow>
+#include <QQuickItemGrabResult>
+#include <QRegularExpression>
+#include <QQmlEngine>
 #include <QScreen>
 #include <QGuiApplication>
 #include <QMetaObject>
+#include <QMetaMethod>
 #include <QStandardPaths>
+#include <QThread>
 #include "preview_orientation.h"
 #include <QTimer>
+#include <QTouchEvent>
+#include <QUrl>
 #include <QWheelEvent>
 
 #include <cstdlib>
+#include <cmath>
+#include <thread>
 #include <unistd.h>
 
 #include "preview_text.h"
+#include "preview_theme_icon.h"
 #include "preview_frame.h"
 #include "preview_frame_export.h"
 #include "preview_keyboard.h"
+#include "native_text_input.h"
+#include <QJsonDocument>
+#include <QJsonObject>
 #include "audio_output.h"
+#include "microphone_host.h"
 #include "audio_mp3_codec.h"
 #include "codec_audio.h"
 #include "media_mp3_host.h"
@@ -54,12 +77,67 @@
 #endif
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
 #include "preview_gpu_canvas.h"
+#include "preview_scene_composition.h"
 #endif
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
 #include "embedded_gpu_transport.h"
 #endif
 
 namespace {
+constexpr long long MediaPause = 2, MediaPlay = 4, MediaPrevious = 16, MediaNext = 32, MediaPlayPause = 512;
+constexpr int MediaStopped = 1, MediaPaused = 2, MediaPlaying = 3;
+
+struct CoverMediaBridge {
+    QMutex mutex;
+    PreviewPlayer *player = nullptr;
+    int state = 0;
+    long long actions = 0;
+    QString title;
+    QString artist;
+    QImage art;
+    bool metadataChanged = false;
+    bool pending = false;
+};
+
+CoverMediaBridge &coverMediaBridge()
+{
+    // The core retains run callbacks until process exit, including after the player is destroyed.
+    static CoverMediaBridge *bridge = new CoverMediaBridge;
+    return *bridge;
+}
+
+int coverToggleKey(int state, long long actions)
+{
+    if (state == MediaPlaying)
+        return (actions & MediaPause) ? 127 : (actions & MediaPlayPause) ? 85 : 0;
+    if (state == MediaPaused || state == MediaStopped)
+        return (actions & MediaPlay) ? 126 : (actions & MediaPlayPause) ? 85 : 0;
+    return 0;
+}
+
+QString coverShortcutIconForLabel(const QString &label)
+{
+    struct IconMapping { const char *english; const char *russian; const char *icon; };
+    static const IconMapping mappings[] = {
+        {"search", u8"поиск", "search"},
+        {"camera", u8"камера", "camera"},
+        {"new message", u8"новое сообщение", "compose"},
+        {"messages", u8"сообщения", "message"},
+        {"settings", u8"настройки", "main-settings"},
+        {"favorites", u8"избранное", "favorite"},
+        {"contacts", u8"контакты", "people"},
+        {"new tab", u8"новая вкладка", "new-tab"},
+        {"refresh", u8"обновить", "refresh"}
+    };
+    const QString normalized = label.simplified().toCaseFolded();
+    for (const IconMapping &mapping : mappings) {
+        if (normalized == QString::fromLatin1(mapping.english) ||
+            normalized == QString::fromUtf8(mapping.russian))
+            return QStringLiteral("image://theme/icon-cover-") + QString::fromLatin1(mapping.icon);
+    }
+    return QString();
+}
+
 struct StartupChannelGuard {
     bool &starting;
     const bool &running;
@@ -82,6 +160,16 @@ void MEGLER_CB coreLog(int level, const char *line, void *user)
 }
 }
 
+class PreviewBackRequest : public QThread
+{
+public:
+    explicit PreviewBackRequest(QObject *parent) : QThread(parent) {}
+    int result = MEGLER_BACK_TAKEN;
+
+protected:
+    void run() override { result = megler_back(400, 1500); }
+};
+
 PreviewPlayer::PreviewPlayer(const QString &root, const QString &data, const QString &apk, QObject *parent)
     : QObject(parent), m_data(data), m_renderCap(RuntimeSettings::renderCap()),
       m_localeUtf8(RuntimeSettings::locale().toUtf8()), m_theme(RuntimeSettings::theme()),
@@ -90,6 +178,11 @@ PreviewPlayer::PreviewPlayer(const QString &root, const QString &data, const QSt
       m_splitsUtf8(QFile::encodeName(QFileInfo(apk).dir().filePath(QStringLiteral("splits")))),
       m_status(tr("Starting Android app..."))
 {
+    connect(this, &PreviewPlayer::nativeUiHostLost, this, [this]() {
+        if (m_nativeTextInput && m_nativeTextInput->pending())
+            qWarning("ACL native-ime: host lost with pending input");
+        m_nativeTextInput.reset();
+    });
     QString frameExportCleanupError;
     if (!PreviewFrameExport::cleanupExpiredPairs(
             QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
@@ -102,11 +195,306 @@ PreviewPlayer::PreviewPlayer(const QString &root, const QString &data, const QSt
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     if (!m_gpuCanvas.setMetricsEnabled([]() { return ErrorLog::detailedCaptureEnabled(); }))
         qWarning("Could not configure GPU diagnostics.");
+    m_gpuCanvas.setNativeTypedSceneFrameCallback([this](const PreviewSceneFrame &commands, int width, int height) {
+        return queueNativeTypedSceneFrame(commands, width, height);
+    });
 #endif
     updateFrameCaptureEnabled();
+    m_nativeUiActionTimer = new QTimer(this);
+    m_nativeUiActionTimer->setInterval(25);
+    connect(m_nativeUiActionTimer, &QTimer::timeout, this, &PreviewPlayer::drainNativeUiActions);
     QTimer *captureLogStateTimer = new QTimer(this);
     connect(captureLogStateTimer, &QTimer::timeout, this, &PreviewPlayer::updateFrameCaptureEnabled);
     captureLogStateTimer->start(500);
+}
+
+PreviewPlayer::~PreviewPlayer()
+{
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    m_gpuCanvas.setNativeTypedSceneFrameCallback(PreviewGpuCanvasHost::NativeTypedSceneFrame());
+#endif
+    if (m_backRequest) m_backRequest->wait();
+    cancelCoverShortcut();
+    CoverMediaBridge &bridge = coverMediaBridge();
+    {
+        QMutexLocker lock(&bridge.mutex);
+        if (bridge.player == this) bridge.player = nullptr;
+    }
+    if (m_activityFrameRegistered)
+        megler_set_activity_frame_observer(this, nullptr);
+    if (m_nativeUiHostRegistered)
+        megler_set_ui_host(this, nullptr);
+}
+
+QString PreviewPlayer::coverAppName() const
+{
+    return m_coverAppName.isEmpty() ? tr("Android app") : m_coverAppName;
+}
+
+QString PreviewPlayer::coverAppIcon() const
+{
+    if (m_closeOnBackGesture || m_cpuPresentationOnly) return QString();
+    const QString id = QString::fromLocal8Bit(qgetenv("AURORA_APP_ID"));
+    static const QRegularExpression validId(QStringLiteral("^ru\\.androidcompatibilitylayer\\.[A-Za-z0-9_.]+$"));
+    if (!validId.match(id).hasMatch()) return QString();
+    const QString path = QStringLiteral("/usr/share/icons/hicolor/128x128/apps/") + id + QStringLiteral(".png");
+    return QFileInfo(path).isFile() ? QUrl::fromLocalFile(path).toString() : QString();
+}
+
+bool PreviewPlayer::mediaCanToggle() const
+{
+    return !m_closing && m_running && coverToggleKey(m_mediaState, m_mediaActions);
+}
+
+bool PreviewPlayer::mediaCanNext() const
+{
+    return !m_closing && m_running && m_mediaState != 0 && (m_mediaActions & MediaNext);
+}
+
+bool PreviewPlayer::mediaCanPrevious() const
+{
+    return !m_closing && m_running && m_mediaState != 0 && (m_mediaActions & MediaPrevious);
+}
+
+QVariantList PreviewPlayer::coverNotifications() const
+{
+    return !m_closing && m_running && m_notificationHost
+        ? m_notificationHost->coverNotifications() : QVariantList();
+}
+
+QStringList PreviewPlayer::coverShortcuts() const
+{
+    return !m_closing && m_running && m_shortcutIndex < 0 &&
+           m_shortcutWindowAvailable ? m_coverShortcuts : QStringList();
+}
+
+QString PreviewPlayer::coverShortcutIcon(int index) const
+{
+    if (index < 0 || index >= m_coverShortcuts.size()) return QString();
+    return coverShortcutIconForLabel(m_coverShortcuts.at(index));
+}
+
+void PreviewPlayer::reportCoverShortcutCount(int count)
+{
+    if (count < 0 || count > MG_SHORTCUT_LIMIT) {
+        qWarning("Cover shortcut: invalid displayed count");
+        return;
+    }
+    if (count == m_reportedCoverShortcutCount) return;
+    m_reportedCoverShortcutCount = count;
+    qInfo("SHORTCUTS cover-available=%d", count);
+}
+
+void PreviewPlayer::updateCoverShortcuts()
+{
+    mg_shortcut_snapshot snapshot = {};
+    const bool running = m_running && !m_closing && megler_running();
+    const bool available = running && mg_java_shortcuts_snapshot(&snapshot);
+    QStringList labels;
+    if (available && snapshot.count >= 0 && snapshot.count <= MG_SHORTCUT_LIMIT) {
+        for (int i = 0; i < snapshot.count; ++i)
+            labels.append(QString::fromUtf8(snapshot.labels[i]).simplified());
+    } else {
+        snapshot.generation = 0;
+        if (available) qWarning("Cover shortcut: invalid snapshot");
+    }
+    const bool windowAvailable = m_surface && m_surface->window();
+    if (labels != m_coverShortcuts || snapshot.generation != m_shortcutsGeneration ||
+        windowAvailable != m_shortcutWindowAvailable) {
+        m_coverShortcuts = labels;
+        m_shortcutsGeneration = snapshot.generation;
+        m_shortcutWindowAvailable = windowAvailable;
+        emit coverShortcutsChanged();
+    }
+    advanceCoverShortcut();
+}
+
+void PreviewPlayer::activateCoverShortcut(int index)
+{
+    if (!m_running || m_closing || !megler_running() ||
+        m_shortcutIndex >= 0 || index < 0 || index >= m_coverShortcuts.size()) return;
+    mg_shortcut_snapshot snapshot = {};
+    if (!mg_java_shortcuts_snapshot(&snapshot) || snapshot.generation != m_shortcutsGeneration ||
+        index >= snapshot.count) {
+        updateCoverShortcuts();
+        return;
+    }
+    QQuickWindow *window = m_surface ? m_surface->window() : nullptr;
+    if (!window) {
+        qWarning("Cover shortcut: application window unavailable");
+        return;
+    }
+    m_shortcutIndex = index;
+    m_shortcutGeneration = snapshot.generation;
+    m_shortcutWindow = window;
+    m_shortcutWait.start();
+    m_shortcutWindowConnection = connect(window, &QWindow::activeChanged,
+                                          this, &PreviewPlayer::advanceCoverShortcut);
+    emit coverShortcutsChanged();
+    window->showFullScreen();
+    window->raise();
+    window->requestActivate();
+    advanceCoverShortcut();
+}
+
+void PreviewPlayer::advanceCoverShortcut()
+{
+    if (m_shortcutIndex < 0) return;
+    mg_shortcut_snapshot snapshot = {};
+    if (!m_running || m_closing || !megler_running() || !m_shortcutWindow ||
+        !mg_java_shortcuts_snapshot(&snapshot) || snapshot.generation != m_shortcutGeneration ||
+        m_shortcutIndex >= snapshot.count) {
+        cancelCoverShortcut();
+        return;
+    }
+    if (!m_shortcutToken) {
+        if (!m_shortcutWindow->isActive()) {
+            if (m_shortcutWait.elapsed() >= 5000) {
+                qWarning("Cover shortcut: application activation timed out");
+                cancelCoverShortcut();
+            }
+            return;
+        }
+        resumeFromBackground();
+        m_shortcutToken = mg_java_shortcuts_request(m_shortcutGeneration, m_shortcutIndex);
+        if (!m_shortcutToken) {
+            qWarning("Cover shortcut: request rejected");
+            cancelCoverShortcut();
+        }
+        return;
+    }
+    if (!m_shortcutWindow->isActive()) {
+        cancelCoverShortcut();
+        return;
+    }
+    const int status = mg_java_shortcuts_status(m_shortcutToken);
+    if (status == MG_SHORTCUT_PENDING) return;
+    if (status == MG_SHORTCUT_DISPATCHED)
+        qInfo("SHORTCUTS launch dispatched");
+    else
+        qWarning("Cover shortcut: request not dispatched (status %d)", status);
+    m_shortcutToken = 0;
+    cancelCoverShortcut();
+}
+
+void PreviewPlayer::cancelCoverShortcut()
+{
+    if (m_shortcutIndex < 0) return;
+    if (m_shortcutToken && !mg_java_shortcuts_cancel(m_shortcutToken))
+        qWarning("Cover shortcut: request could not be cancelled");
+    m_shortcutToken = 0;
+    m_shortcutIndex = -1;
+    m_shortcutGeneration = 0;
+    m_shortcutWindow.clear();
+    disconnect(m_shortcutWindowConnection);
+    m_shortcutWindowConnection = QMetaObject::Connection();
+    emit coverShortcutsChanged();
+}
+
+void MEGLER_CB PreviewPlayer::mediaStateReceived(void *user, int state, long long actions)
+{
+    CoverMediaBridge *bridge = static_cast<CoverMediaBridge *>(user);
+    QMutexLocker lock(&bridge->mutex);
+    if (!bridge->player) return;
+    bridge->state = state;
+    bridge->actions = state ? actions : 0;
+    if (!bridge->pending) {
+        bridge->pending = QMetaObject::invokeMethod(bridge->player, "publishMedia", Qt::QueuedConnection);
+        if (!bridge->pending) qWarning("Cover media: cannot dispatch state update");
+    }
+}
+
+void MEGLER_CB PreviewPlayer::mediaMetadataReceived(void *user, const char *title, const char *artist,
+                                                    const char *, const uint32_t *art, int width, int height)
+{
+    CoverMediaBridge *bridge = static_cast<CoverMediaBridge *>(user);
+    QMutexLocker lock(&bridge->mutex);
+    if (!bridge->player) return;
+    bridge->title = QString::fromUtf8(title ? title : "");
+    bridge->artist = QString::fromUtf8(artist ? artist : "");
+    bridge->art = art && width > 0 && height > 0 && width <= 256 && height <= 256
+        ? QImage(reinterpret_cast<const uchar *>(art), width, height, QImage::Format_ARGB32).copy()
+        : QImage();
+    bridge->metadataChanged = true;
+    if (!bridge->pending) {
+        bridge->pending = QMetaObject::invokeMethod(bridge->player, "publishMedia", Qt::QueuedConnection);
+        if (!bridge->pending) qWarning("Cover media: cannot dispatch metadata update");
+    }
+}
+
+void PreviewPlayer::publishMedia()
+{
+    CoverMediaBridge &bridge = coverMediaBridge();
+    QImage art;
+    bool metadataChanged;
+    {
+        QMutexLocker lock(&bridge.mutex);
+        if (bridge.player != this) return;
+        bridge.pending = false;
+        metadataChanged = bridge.metadataChanged;
+        bridge.metadataChanged = false;
+        m_mediaState = bridge.state;
+        m_mediaActions = bridge.actions;
+        if (metadataChanged) {
+            m_mediaTitle = bridge.title;
+            m_mediaArtist = bridge.artist;
+            art = bridge.art;
+        }
+    }
+    if (metadataChanged) {
+        m_mediaArt.clear();
+        if (!art.isNull()) {
+            QByteArray png;
+            QBuffer buffer(&png);
+            if (buffer.open(QIODevice::WriteOnly) && art.save(&buffer, "PNG"))
+                m_mediaArt = QStringLiteral("data:image/png;base64,") + QString::fromLatin1(png.toBase64());
+            else
+                qWarning("Cover media: artwork encoding failed");
+        }
+    }
+    emit mediaChanged();
+}
+
+void PreviewPlayer::mediaToggle()
+{
+    int key = 0;
+    {
+        CoverMediaBridge &bridge = coverMediaBridge();
+        QMutexLocker lock(&bridge.mutex);
+        if (bridge.player == this && !m_closing && m_running && megler_running())
+            key = coverToggleKey(bridge.state, bridge.actions);
+    }
+    if (!key) return;
+    megler_key(key, true);
+    megler_key(key, false);
+}
+
+void PreviewPlayer::mediaNext()
+{
+    bool available = false;
+    {
+        CoverMediaBridge &bridge = coverMediaBridge();
+        QMutexLocker lock(&bridge.mutex);
+        available = bridge.player == this && !m_closing && m_running && megler_running() &&
+                    bridge.state != 0 && (bridge.actions & MediaNext);
+    }
+    if (!available) return;
+    megler_key(87, true);
+    megler_key(87, false);
+}
+
+void PreviewPlayer::mediaPrevious()
+{
+    bool available = false;
+    {
+        CoverMediaBridge &bridge = coverMediaBridge();
+        QMutexLocker lock(&bridge.mutex);
+        available = bridge.player == this && !m_closing && m_running && megler_running() &&
+                    bridge.state != 0 && (bridge.actions & MediaPrevious);
+    }
+    if (!available) return;
+    megler_key(88, true);
+    megler_key(88, false);
 }
 
 void PreviewPlayer::enableStoreWorkerTeardownTrace()
@@ -138,8 +526,700 @@ QImage PreviewPlayer::frame() const
     return m_frame;
 }
 
+QImage PreviewPlayer::backPreview() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    return m_backPreview;
+}
+
+bool PreviewPlayer::hasActivityFrameFor(int generation, bool gpu) const
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (!generation || m_presentedActivityGeneration != generation || m_externalFramesPending)
+        return false;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (m_backPreviewSource == SceneBackPreviewSource)
+        return !m_sceneBackSize.isEmpty() && m_sceneBackSize == m_backPreviewViewport &&
+               qint64(m_sceneBackSize.width()) * m_sceneBackSize.height() <= 8 * 1024 * 1024;
+#endif
+    return m_backPreviewSource == (gpu ? GpuBackPreviewSource : CpuBackPreviewSource) &&
+           !m_frame.isNull() && m_frame.size() == m_backPreviewViewport &&
+           qint64(m_frame.width()) * m_frame.height() <= 8 * 1024 * 1024;
+}
+
+bool PreviewPlayer::hasBackPreview() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    return !m_backPreview.isNull();
+}
+
+bool PreviewPlayer::hasBlurredCurrentFrame() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (m_backPreviewSource == GpuBackPreviewSource || m_backPreviewSource == SceneBackPreviewSource)
+        return !m_blurredFrame.isNull();
+    return m_backPreviewSource == CpuBackPreviewSource && m_presentedActivityGeneration &&
+           !m_frame.isNull() && m_frame.size() == m_backPreviewViewport &&
+           qint64(m_frame.width()) * m_frame.height() <= 8 * 1024 * 1024;
+}
+
+static QSize backBlurSourceSize(const QSize &size)
+{
+    return size.scaled(QSize(48, 48), Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+}
+
+static QImage backFrostedBlur(const QImage &source)
+{
+    if (source.isNull()) return QImage();
+    const QImage input = source.convertToFormat(QImage::Format_RGB32);
+    QImage horizontal(input.size(), QImage::Format_RGB32);
+    QImage result(input.size(), QImage::Format_RGB32);
+    if (input.isNull() || horizontal.isNull() || result.isNull()) {
+        qWarning("Back preview: unable to allocate frosted blur");
+        return QImage();
+    }
+    static const int weights[] = {1, 8, 28, 56, 70, 56, 28, 8, 1};
+    for (int pass = 0; pass < 2; ++pass) {
+        const QImage &from = pass == 0 ? input : horizontal;
+        QImage &to = pass == 0 ? horizontal : result;
+        for (int y = 0; y < from.height(); ++y) {
+            QRgb *out = reinterpret_cast<QRgb *>(to.scanLine(y));
+            for (int x = 0; x < from.width(); ++x) {
+                int red = 0, green = 0, blue = 0;
+                for (int k = -4; k <= 4; ++k) {
+                    const int sx = pass == 0 ? qBound(0, x + k, from.width() - 1) : x;
+                    const int sy = pass == 0 ? y : qBound(0, y + k, from.height() - 1);
+                    const QRgb pixel = reinterpret_cast<const QRgb *>(from.constScanLine(sy))[sx];
+                    const int weight = weights[k + 4];
+                    red += weight * qRed(pixel);
+                    green += weight * qGreen(pixel);
+                    blue += weight * qBlue(pixel);
+                }
+                out[x] = qRgb((red + 128) / 256, (green + 128) / 256, (blue + 128) / 256);
+            }
+        }
+    }
+    return result;
+}
+
+QImage PreviewPlayer::blurredCurrentFrame() const
+{
+    QImage image;
+    bool alreadyBlurred = false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_backPreviewSource == GpuBackPreviewSource || m_backPreviewSource == SceneBackPreviewSource) {
+            image = m_blurredFrame;
+            alreadyBlurred = true;
+        } else if (m_backPreviewSource != CpuBackPreviewSource || !m_presentedActivityGeneration ||
+            m_frame.isNull() || m_frame.size() != m_backPreviewViewport ||
+            qint64(m_frame.width()) * m_frame.height() > 8 * 1024 * 1024) {
+            return QImage();
+        } else {
+            image = m_frame;
+        }
+    }
+    if (image.isNull()) return QImage();
+    if (alreadyBlurred) return image;
+    if (image.size() != backBlurSourceSize(image.size()))
+        image = image.scaled(backBlurSourceSize(image.size()), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    return backFrostedBlur(image);
+}
+
+QImage PreviewPlayer::backBlurFadeFrame(QSize *size) const
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (size) *size = m_backBlurFadeSize;
+    return m_backBlurFadeFrame;
+}
+
+bool PreviewPlayer::hasBackBlurFade() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    return !m_backBlurFadeFrame.isNull();
+}
+
+bool PreviewPlayer::captureBackBlurFade()
+{
+    int generation;
+    quint64 externalRevision;
+    QSize viewport;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        generation = m_presentedActivityGeneration;
+        externalRevision = m_externalFrameRevision;
+        viewport = m_backPreviewViewport;
+    }
+    QImage image = hasBackPreview() ? QImage() : blurredCurrentFrame();
+    QMutexLocker lock(&m_frameMutex);
+    if (generation != m_presentedActivityGeneration ||
+        externalRevision != m_externalFrameRevision || viewport != m_backPreviewViewport)
+        image = QImage();
+    m_backBlurFadeFrame = image;
+    m_backBlurFadeSize = image.isNull() ? QSize() : viewport;
+    return !m_backBlurFadeFrame.isNull();
+}
+
+void PreviewPlayer::clearBackBlurFade()
+{
+    QMutexLocker lock(&m_frameMutex);
+    m_backBlurFadeFrame = QImage();
+    m_backBlurFadeSize = QSize();
+}
+
+void PreviewPlayer::reportBlurredCurrentFrame()
+{
+    if (m_blurredFrameReported.testAndSetOrdered(0, 1)) {
+        QMutexLocker lock(&m_frameMutex);
+        qInfo("%s", m_backPreviewSource == SceneBackPreviewSource
+              ? "Back preview: blurred current native scene"
+              : m_backPreviewSource == GpuBackPreviewSource
+              ? "Back preview: blurred current GPU frame" : "Back preview: blurred current CPU frame");
+        qInfo("Back preview: frosted glass active");
+    }
+}
+
+void PreviewPlayer::publishBackPreview()
+{
+    emit backPreviewChanged();
+}
+
+void PreviewPlayer::invalidateBackPreview()
+{
+    quint64 request;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_backPreview = QImage();
+        m_backBlurFadeFrame = QImage();
+        m_backBlurFadeSize = QSize();
+        m_backHistory.clear();
+        m_backHistoryRequestIds.clear();
+        m_blurredFrame = QImage();
+        ++m_externalFrameRevision;
+        m_presentedActivityGeneration = 0;
+        m_backPreviewSource = NoBackPreviewSource;
+        m_backPreviewIsCanvas = false;
+        m_backCaptureCompleted = m_backCaptureRequest;
+        request = m_backCaptureRequest;
+        m_backCaptureWait.wakeAll();
+    }
+    QMetaObject::invokeMethod(this, "cancelBackPreviewCapture", Qt::QueuedConnection,
+                              Q_ARG(qulonglong, request));
+    QMetaObject::invokeMethod(this, "publishBackPreview", Qt::QueuedConnection);
+}
+
+void PreviewPlayer::beginExternalFrame()
+{
+    QMutexLocker lock(&m_frameMutex);
+    const bool hadCurrentFrame = m_backPreviewSource != NoBackPreviewSource;
+    ++m_externalFrameRevision;
+    ++m_externalFramesPending;
+    m_blurredFrame = QImage();
+    m_presentedActivityGeneration = 0;
+    m_backPreviewSource = NoBackPreviewSource;
+    m_backPreviewIsCanvas = false;
+    if (hadCurrentFrame)
+        QMetaObject::invokeMethod(this, "publishBackPreview", Qt::QueuedConnection);
+}
+
+void PreviewPlayer::endExternalFrame()
+{
+    QMutexLocker lock(&m_frameMutex);
+    ++m_externalFrameRevision;
+    --m_externalFramesPending;
+    m_presentedActivityGeneration = 0;
+    m_backPreviewSource = NoBackPreviewSource;
+    m_backPreviewIsCanvas = false;
+}
+
+void MEGLER_CB PreviewPlayer::activityFrame(void *user, int generation, int transition)
+{
+    static_cast<PreviewPlayer *>(user)->activityFrameChanged(generation, transition);
+}
+
+void PreviewPlayer::activityFrameChanged(int generation, int transition)
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (generation == m_activityFrameGeneration) return;
+    const bool forward = transition == MEGLER_FRAME_PUSH;
+    const bool push = forward || transition == MEGLER_FRAME_PUSH_UNAVAILABLE;
+    const bool preserveDuringBack = m_awaitingGestureFrame && transition < 0;
+    if (transition < 0) {
+        const qint64 count = -qint64(transition);
+        if (count >= m_backHistory.size()) {
+            m_backHistory.clear();
+            m_backHistoryRequestIds.clear();
+        } else {
+            m_backHistory.resize(m_backHistory.size() - int(count));
+            m_backHistoryRequestIds.resize(m_backHistoryRequestIds.size() - int(count));
+        }
+    } else if (!push) {
+        m_backHistory.clear();
+        m_backHistoryRequestIds.clear();
+    }
+    if (!preserveDuringBack) m_backPreview = QImage();
+    bool saved = false;
+    bool asyncCapture = false;
+    bool releaseNativeSceneHold = false;
+    bool releaseCanvasHold = false;
+    quint64 asyncRequest = 0;
+    const BackPreviewSource captureSource = m_backPreviewSource;
+    const bool captureCanvas = m_backPreviewIsCanvas;
+    const char *failure = nullptr;
+    BackPreviewSource savedSource = NoBackPreviewSource;
+    QSize frameSize = m_frame.size();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (m_backPreviewSource == SceneBackPreviewSource) frameSize = m_sceneBackSize;
+#endif
+    if (forward && m_backCaptureAsync)
+        failure = "Back preview reason: previous capture still pending";
+    if (forward) {
+        if (m_externalFramesPending)
+            failure = "Back preview reason: external frame pending";
+        else if (!m_activityFrameGeneration || m_presentedActivityGeneration != m_activityFrameGeneration ||
+                 m_backPreviewSource == NoBackPreviewSource)
+            failure = "Back preview reason: frame not current";
+        else if (frameSize.isEmpty() || frameSize != m_backPreviewViewport ||
+                 qint64(frameSize.width()) * frameSize.height() > 8 * 1024 * 1024)
+            failure = "Back preview reason: frame size invalid";
+    }
+    auto captureGpuBackPreview = [&]() {
+        const quint64 request = ++m_backCaptureRequest;
+        m_backCaptureFailure = "Back preview reason: capture stale or invalid";
+        m_backCaptureGeneration = m_activityFrameGeneration;
+        m_backCaptureRevision = m_externalFrameRevision;
+        m_backCaptureSource = captureSource;
+        m_backCaptureAsync = false;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        m_backCaptureSceneRevision = m_nativeSceneRevision;
+#endif
+        if (QMetaObject::invokeMethod(this, "requestBackPreviewCapture", Qt::QueuedConnection,
+                                      Q_ARG(qulonglong, request))) {
+            QElapsedTimer timer;
+            timer.start();
+            while (m_backCaptureCompleted < request && timer.elapsed() < 500)
+                m_backCaptureWait.wait(&m_frameMutex,
+                    static_cast<unsigned long>(qMax(1, 500 - int(timer.elapsed()))));
+            saved = m_backCaptureCompleted >= request && !m_backPreview.isNull();
+            if (saved) savedSource = m_backPreviewSource;
+            else failure = m_backCaptureCompleted < request
+                ? "Back preview reason: capture timeout" : m_backCaptureFailure;
+        } else {
+            failure = "Back preview reason: capture scheduling failed";
+        }
+        if (!saved) {
+            m_backCaptureCompleted = qMax(m_backCaptureCompleted, request);
+            QMetaObject::invokeMethod(this, "cancelBackPreviewCapture", Qt::QueuedConnection,
+                                      Q_ARG(qulonglong, request));
+        }
+    };
+    if (forward && !m_backCaptureAsync &&
+        m_presentedActivityGeneration == m_activityFrameGeneration &&
+        m_activityFrameGeneration && !m_externalFramesPending && !frameSize.isEmpty() &&
+        frameSize == m_backPreviewViewport &&
+        qint64(frameSize.width()) * frameSize.height() <= 8 * 1024 * 1024) {
+        if (m_backPreviewSource == CpuBackPreviewSource) {
+            m_backPreview = m_frame;
+            saved = true;
+            savedSource = CpuBackPreviewSource;
+        }
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+        else if (m_backPreviewSource == SceneBackPreviewSource ||
+                 (m_backPreviewSource == GpuBackPreviewSource && captureCanvas)) {
+            asyncRequest = ++m_backCaptureRequest;
+            m_backCaptureFailure = "Back preview reason: capture stale or invalid";
+            m_backCaptureGeneration = m_activityFrameGeneration;
+            m_backCaptureRevision = m_externalFrameRevision;
+            m_backCaptureSource = captureSource;
+            m_backCaptureAsync = true;
+            m_backCaptureTimer.start();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+            if (captureSource == SceneBackPreviewSource) {
+                m_backCaptureSceneRevision = m_nativeSceneRevision;
+                holdNativeScene(m_activityFrameGeneration);
+            } else {
+                m_backCaptureCanvasHold = m_gpuState->holdCanvasFrame();
+                if (!m_backCaptureCanvasHold) {
+                    m_backCaptureAsync = false;
+                    m_backCaptureSource = NoBackPreviewSource;
+                    captureGpuBackPreview();
+                }
+            }
+#endif
+            if (m_backCaptureAsync && QMetaObject::invokeMethod(
+                    this, "requestBackPreviewCapture", Qt::QueuedConnection, Q_ARG(qulonglong, asyncRequest))) {
+                asyncCapture = true;
+            } else if (m_backCaptureAsync) {
+                m_backCaptureAsync = false;
+                failure = "Back preview reason: capture scheduling failed";
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+                releaseNativeSceneHold = captureSource == SceneBackPreviewSource;
+                releaseCanvasHold = captureSource == GpuBackPreviewSource && m_backCaptureCanvasHold;
+                m_backCaptureCanvasHold = false;
+#endif
+                m_backCaptureSource = NoBackPreviewSource;
+            }
+        } else if (m_backPreviewSource == GpuBackPreviewSource) {
+            captureGpuBackPreview();
+        }
+#endif
+    }
+    if (push) {
+        m_backHistory.append(saved ? m_backPreview : QImage());
+        m_backHistoryRequestIds.append(asyncCapture ? asyncRequest : 0);
+        if (!saved) m_backPreview = QImage();
+        qInfo("Back preview: history push");
+    } else if (transition < 0) {
+        if (!preserveDuringBack && !m_backHistory.isEmpty())
+            m_backPreview = m_backHistory.last();
+        qInfo("Back preview: history pop");
+    }
+    m_activityFrameGeneration = generation;
+    m_blurredFrame = QImage();
+    m_presentedActivityGeneration = 0;
+    m_backPreviewSource = NoBackPreviewSource;
+    m_backPreviewIsCanvas = false;
+    if (forward && !asyncCapture)
+        qInfo("%s", !saved ? "Back preview: previous frame unavailable"
+                           : savedSource == CpuBackPreviewSource ? "Back preview: previous CPU frame saved"
+                           : savedSource == SceneBackPreviewSource ? "Back preview: previous native scene saved"
+                                                                : "Back preview: previous GPU frame saved");
+    if (asyncCapture)
+        qInfo("Back preview: asynchronous %s capture started",
+              captureSource == SceneBackPreviewSource ? "native scene" : "GPU Canvas");
+    if (forward && !saved && failure)
+        qInfo("%s", failure);
+    QMetaObject::invokeMethod(this, "publishBackPreview", Qt::QueuedConnection);
+    lock.unlock();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (releaseNativeSceneHold) this->releaseNativeSceneHold();
+    if (releaseCanvasHold) releaseGpuCanvasFrameHold();
+#else
+    Q_UNUSED(releaseNativeSceneHold);
+    Q_UNUSED(releaseCanvasHold);
+#endif
+}
+
+void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
+{
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    const quint64 request = requested;
+    QSize size;
+    bool scene = false;
+    bool asyncCapture = false;
+    bool canvasHold = false;
+    int timeoutMs = 0;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (request != m_backCaptureRequest || m_backCaptureCompleted >= request) return;
+        asyncCapture = m_backCaptureAsync;
+        if (asyncCapture)
+            timeoutMs = qMax(1, 400 - int(m_backCaptureTimer.elapsed()));
+        scene = m_backCaptureSource == SceneBackPreviewSource;
+        canvasHold = m_backCaptureCanvasHold;
+        size = m_frame.size();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        if (scene) size = m_sceneBackSize;
+        Q_UNUSED(requested);
+#endif
+    }
+    if (asyncCapture) {
+        // The transition observer runs on a non-Qt thread, so the deadline is armed here on the GUI thread.
+        QTimer::singleShot(timeoutMs, this, [this, request]() {
+            bool pending = false;
+            {
+                QMutexLocker lock(&m_frameMutex);
+                pending = m_backCaptureAsync && m_backCaptureRequest == request &&
+                          m_backCaptureCompleted < request;
+            }
+            if (pending) {
+                finishAsyncBackPreviewCapture(request, QImage(), "Back preview reason: capture timeout");
+                cancelBackPreviewCapture(request);
+            }
+        });
+    }
+    const char *failure = nullptr;
+    QQuickItem *captureItem = m_surface;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (scene) captureItem = nativeSceneCaptureItem();
+#endif
+    if (!captureItem || !captureItem->window())
+        failure = "Back preview reason: surface unavailable";
+    else if (m_backGrab)
+        failure = "Back preview reason: capture busy";
+    else if (!asyncCapture) {
+        switch (m_gpuState->backCaptureStatus()) {
+        case PreviewGpuState::BackCaptureReady: break;
+        case PreviewGpuState::BackCaptureNoCanvas:
+            failure = "Back preview reason: GPU canvas unavailable"; break;
+        case PreviewGpuState::BackCapturePending:
+            failure = "Back preview reason: GPU composition pending"; break;
+        case PreviewGpuState::BackCaptureLayers:
+            failure = "Back preview reason: GPU layers present"; break;
+        }
+    }
+    if (failure) {
+        if (asyncCapture) {
+            finishAsyncBackPreviewCapture(request, QImage(), failure);
+            return;
+        }
+        QMutexLocker lock(&m_frameMutex);
+        if (request == m_backCaptureRequest && m_backCaptureCompleted < request)
+            m_backCaptureFailure = failure;
+        m_backCaptureCompleted = qMax(m_backCaptureCompleted, request);
+        m_backCaptureWait.wakeAll();
+        return;
+    }
+    QPointer<QQuickItem> capturedItem = captureItem;
+    m_backGrab = captureItem->grabToImage(size);
+    if (!m_backGrab) {
+        if (asyncCapture) {
+            finishAsyncBackPreviewCapture(request, QImage(),
+                                          "Back preview reason: grab request failed");
+            return;
+        }
+        QMutexLocker lock(&m_frameMutex);
+        if (request == m_backCaptureRequest && m_backCaptureCompleted < request)
+            m_backCaptureFailure = "Back preview reason: grab request failed";
+        m_backCaptureCompleted = qMax(m_backCaptureCompleted, request);
+        m_backCaptureWait.wakeAll();
+        return;
+    }
+    m_backGrabRequest = request;
+    connect(m_backGrab.data(), &QQuickItemGrabResult::ready, this,
+            [this, request, size, scene, asyncCapture, canvasHold, capturedItem]() {
+        const QSharedPointer<QQuickItemGrabResult> grab = m_backGrab;
+        const QImage image = grab->image();
+        m_backGrab.clear();
+        m_backGrabRequest = 0;
+        bool safe = !asyncCapture && !scene && m_gpuState->canCaptureSingleCanvas();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        if (scene)
+            safe = capturedItem && capturedItem == nativeSceneCaptureItem();
+        else if (asyncCapture && canvasHold)
+            safe = m_gpuState->canvasFrameHeld();
+#endif
+        if (asyncCapture) {
+            finishAsyncBackPreviewCapture(request, safe ? image : QImage(),
+                                          safe ? nullptr : "Back preview reason: capture stale or invalid");
+            return;
+        }
+        QMutexLocker lock(&m_frameMutex);
+        if (m_backCaptureCompleted < request && request == m_backCaptureRequest &&
+            m_activityFrameGeneration == m_backCaptureGeneration &&
+            m_externalFrameRevision == m_backCaptureRevision && !m_externalFramesPending && safe &&
+            (!scene || m_backPreviewSource == SceneBackPreviewSource) &&
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+            (!scene || m_nativeSceneRevision == m_backCaptureSceneRevision) &&
+#endif
+            !image.isNull() && image.size() == size)
+            m_backPreview = image;
+        m_backCaptureCompleted = qMax(m_backCaptureCompleted, request);
+        m_backCaptureWait.wakeAll();
+    });
+#endif
+}
+
+void PreviewPlayer::finishAsyncBackPreviewCapture(quint64 request, const QImage &image, const char *failure)
+{
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    bool releaseSceneHold = false;
+    bool releaseCanvasHold = false;
+    bool saved = false;
+    bool publish = false;
+    int elapsed = 0;
+    BackPreviewSource captureSource = NoBackPreviewSource;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (!m_backCaptureAsync || request != m_backCaptureRequest ||
+            m_backCaptureCompleted >= request)
+            return;
+        elapsed = m_backCaptureTimer.isValid() ? int(m_backCaptureTimer.elapsed()) : 0;
+        const int slot = m_backHistoryRequestIds.indexOf(request);
+        captureSource = m_backCaptureSource;
+        const bool scene = captureSource == SceneBackPreviewSource;
+        const bool canvas = captureSource == GpuBackPreviewSource && m_backCaptureCanvasHold;
+        const QSize expectedSize = scene ? m_sceneBackSize : m_frame.size();
+        const bool sourceCurrent = scene
+            ? m_nativeSceneRevision == m_backCaptureSceneRevision
+            : canvas && m_gpuState->canvasFrameHeld();
+        const bool current = m_externalFrameRevision == m_backCaptureRevision && !m_externalFramesPending &&
+            sourceCurrent && !image.isNull() && image.size() == expectedSize;
+        if (current && slot >= 0) {
+            m_backHistory[slot] = image;
+            m_backHistoryRequestIds[slot] = 0;
+            saved = true;
+            if (slot == m_backHistory.size() - 1) {
+                m_backPreview = image;
+                publish = true;
+            }
+        } else {
+            if (slot >= 0) m_backHistoryRequestIds[slot] = 0;
+            if (!failure)
+                failure = slot < 0 ? "Back preview reason: history slot expired"
+                                   : "Back preview reason: capture stale or invalid";
+        }
+        m_backCaptureAsync = false;
+        m_backCaptureCompleted = request;
+        m_backCaptureFailure = failure;
+        releaseSceneHold = scene;
+        releaseCanvasHold = canvas;
+        m_backCaptureCanvasHold = false;
+        m_backCaptureSource = NoBackPreviewSource;
+    }
+    if (releaseSceneHold) releaseNativeSceneHold();
+    if (releaseCanvasHold) releaseGpuCanvasFrameHold();
+    if (saved)
+        qInfo("%s", captureSource == SceneBackPreviewSource
+              ? "Back preview: previous native scene saved"
+              : "Back preview: previous GPU frame saved");
+    else if (failure)
+        qInfo("%s", failure);
+    qInfo("Back preview: snapshot_ms=%d", elapsed);
+    if (publish)
+        QMetaObject::invokeMethod(this, "publishBackPreview", Qt::QueuedConnection);
+#else
+    Q_UNUSED(request);
+    Q_UNUSED(image);
+    Q_UNUSED(failure);
+#endif
+}
+
+void PreviewPlayer::cancelBackPreviewCapture(qulonglong request)
+{
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    bool releaseSceneHold = false;
+    bool releaseCanvasHold = false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_backCaptureAsync && m_backCaptureRequest == request) {
+            m_backCaptureAsync = false;
+            m_backCaptureCompleted = qMax(m_backCaptureCompleted, quint64(request));
+            releaseSceneHold = m_backCaptureSource == SceneBackPreviewSource;
+            releaseCanvasHold = m_backCaptureCanvasHold;
+            m_backCaptureSource = NoBackPreviewSource;
+            m_backCaptureCanvasHold = false;
+        }
+    }
+    if (m_backGrab && m_backGrabRequest == request) {
+        disconnect(m_backGrab.data(), nullptr, this, nullptr);
+        m_backGrab.clear();
+        m_backGrabRequest = 0;
+    }
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (releaseSceneHold) releaseNativeSceneHold();
+    if (releaseCanvasHold) releaseGpuCanvasFrameHold();
+#else
+    Q_UNUSED(releaseSceneHold);
+    Q_UNUSED(releaseCanvasHold);
+#endif
+#else
+    Q_UNUSED(request);
+#endif
+}
+
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+void PreviewPlayer::releaseGpuCanvasFrameHold()
+{
+    m_gpuState->releaseCanvasFrameHold();
+    if (!QMetaObject::invokeMethod(this, "requestGpuFrame", Qt::QueuedConnection))
+        qWarning("Could not schedule GPU Canvas publication after Back capture");
+}
+#endif
+
+void PreviewPlayer::requestBlurredCurrentFrameCapture()
+{
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    int generation;
+    quint64 revision;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    quint64 sceneRevision = 0;
+#endif
+    quint64 captureSequence;
+    QSize size;
+    bool scene = false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        scene = m_backPreviewSource == SceneBackPreviewSource;
+        if ((m_backPreviewSource != GpuBackPreviewSource && !scene) ||
+            !m_presentedActivityGeneration || !m_backPreview.isNull() || m_awaitingGestureFrame ||
+            m_externalFramesPending)
+            return;
+        generation = m_presentedActivityGeneration;
+        revision = m_externalFrameRevision;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        if (scene) {
+            size = m_sceneBackSize;
+            sceneRevision = m_nativeSceneRevision;
+        } else
+#endif
+        {
+            if (m_frame.size() != m_backPreviewViewport ||
+                qint64(m_frame.width()) * m_frame.height() > 8 * 1024 * 1024)
+                return;
+            size = m_frame.size();
+        }
+        size = backBlurSourceSize(size);
+    }
+    QQuickItem *captureItem = m_surface;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (scene) captureItem = nativeSceneCaptureItem();
+#endif
+    if (m_blurredGpuGrab || m_backGrab || !captureItem || !captureItem->window() ||
+        (!scene && !m_gpuState->canCaptureSingleCanvas()) ||
+        (m_blurredGpuCaptureTimer.isValid() && m_blurredGpuCaptureTimer.elapsed() < 250))
+        return;
+    m_blurredGpuCaptureTimer.start();
+    captureSequence = ++m_blurredCaptureSequence;
+    m_blurredGpuGrab = captureItem->grabToImage(size);
+    if (!m_blurredGpuGrab) {
+        qWarning("Back preview: unable to capture current frame for blur");
+        return;
+    }
+    QTimer::singleShot(500, this, [this, captureSequence]() {
+        if (captureSequence != m_blurredCaptureSequence || !m_blurredGpuGrab)
+            return;
+        ++m_blurredCaptureSequence;
+        m_blurredGpuGrab.clear();
+        qWarning("Back preview: current-frame blur capture timed out");
+    });
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    QPointer<QQuickItem> capturedItem = captureItem;
+    connect(m_blurredGpuGrab.data(), &QQuickItemGrabResult::ready, this,
+            [this, generation, revision, sceneRevision, size, scene, captureSequence, capturedItem]() {
+#else
+    connect(m_blurredGpuGrab.data(), &QQuickItemGrabResult::ready, this,
+            [this, generation, revision, size, scene, captureSequence]() {
+#endif
+        if (captureSequence != m_blurredCaptureSequence) return;
+        const QImage image = m_blurredGpuGrab->image();
+        m_blurredGpuGrab.clear();
+        const QImage blurred = backFrostedBlur(image);
+        bool safe = !scene && m_gpuState->canCaptureSingleCanvas();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        if (scene) safe = capturedItem && capturedItem == nativeSceneCaptureItem();
+#endif
+        {
+            QMutexLocker lock(&m_frameMutex);
+            if (!safe || blurred.isNull() || blurred.size() != size ||
+                m_backPreviewSource != (scene ? SceneBackPreviewSource : GpuBackPreviewSource) ||
+                m_presentedActivityGeneration != generation || m_externalFrameRevision != revision ||
+                m_externalFramesPending
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+                || (scene && m_nativeSceneRevision != sceneRevision)
+#endif
+                )
+                return;
+            m_blurredFrame = blurred;
+        }
+        emit backPreviewChanged();
+    });
+#endif
+}
+
 void PreviewPlayer::setStatus(const QString &status)
 {
+    if (!m_running) m_startupFailed = true;
     m_status = status;
     emit statusChanged();
 }
@@ -218,6 +1298,9 @@ void PreviewPlayer::captureFramePair()
 void PreviewPlayer::start()
 {
     if (m_closing || m_running || m_starting) return;
+    m_startupFailed = false;
+    m_nativeSceneRendererActive = false;
+    m_nativeSceneTouchLogged = false;
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     const EGLDisplay qtDisplay = m_cpuPresentationOnly ? EGL_NO_DISPLAY : m_gpuState->qtDisplay();
     if (qtDisplay != EGL_NO_DISPLAY) {
@@ -255,6 +1338,7 @@ void PreviewPlayer::start()
     const bool dark = m_theme == QLatin1String("dark") ||
                       (m_theme.isEmpty() && m_systemDark);
     megler_set_theme(m_systemAccent.isValid() ? m_systemAccent.rgba() : 0, dark);
+    previewInstallThemeIcons();
     megler_run_config run = {};
     mg_apk_info cameraInfo = {};
     if (!mg_apk_read_info(m_apkUtf8.constData(), &cameraInfo)) {
@@ -262,6 +1346,10 @@ void PreviewPlayer::start()
         ErrorLog::record(QStringLiteral("Android"), m_status, true);
         return;
     }
+    const QString label = !m_closeOnBackGesture && !m_cpuPresentationOnly
+        ? QGuiApplication::applicationDisplayName().simplified() : QString::fromUtf8(cameraInfo.label).simplified();
+    m_coverAppName = label.isEmpty() ? QString::fromUtf8(cameraInfo.package).simplified() : label;
+    emit coverIdentityChanged();
     if (cameraInfo.target_sdk < 0 || cameraInfo.min_sdk < 0) {
         mg_apk_info_free(&cameraInfo);
         setStatus(tr("Invalid Android camera storage metadata."));
@@ -419,10 +1507,36 @@ void PreviewPlayer::start()
         else
             qInfo("Experimental GPU Canvas active; Android 2D draws into a shared GLES texture");
     } else if (!m_cpuPresentationOnly) {
-        qWarning("Experimental GPU Canvas unavailable; using the CPU Canvas fallback");
+        qWarning("Experimental GPU Canvas unavailable");
+    }
+#endif
+#if !defined(MG_EXPERIMENTAL_GPU_CANVAS) && !defined(ACL_TEST_ALLOW_NO_NATIVE_SCENE)
+    if (!m_cpuPresentationOnly) {
+        setStatus(tr("Native scene renderer is unavailable in this build."));
+        return;
+    }
+#elif defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    if (nativeSceneRendererRequested() && !gpuCanvasReady) {
+        qWarning("Native scene renderer could not be initialized; Android app will not use the bitmap fallback");
+        setStatus(tr("Native scene renderer could not be initialized; Android app was not started."));
+        return;
+    }
+    if (!nativeSceneRendererRequested()) {
+        run.gfx.canvas_new_scene = nullptr;
+        run.gfx.begin_scene_frame = nullptr;
+        run.gfx.present_scene_frame = nullptr;
+        run.gfx.scene_operation_identity = nullptr;
+        run.gfx.draw_native_control = nullptr;
+        run.gfx.begin_native_control_fallback = nullptr;
+        run.gfx.end_native_control_fallback = nullptr;
+    } else {
+        m_nativeSceneRendererActive = true;
+        emit nativeSceneChanged();
     }
 #endif
     if (m_audio) run.audio = m_audio->callbacks();
+    if (!m_deniedPermissions.contains(QStringLiteral("microphone")))
+        run.microphone = auroraMicrophoneHost();
 #ifdef ACL_WITH_FFMPEG7_MEDIA
     run.codec = auroraMediaCodecCallbacks();
     mg_java_media_set_checked_drain(auroraMediaCodecDrainChecked);
@@ -469,19 +1583,36 @@ void PreviewPlayer::start()
     }
     if (!m_deniedPermissions.contains(QStringLiteral("notifications"))) {
         // The core can retain host callbacks until the process exits.
-        if (!m_notificationHost) m_notificationHost = new NotificationHost;
+        if (!m_notificationHost) {
+            m_notificationHost = new NotificationHost;
+            connect(m_notificationHost, &NotificationHost::coverNotificationsChanged,
+                    this, &PreviewPlayer::coverNotificationsChanged);
+        }
         run.notifications = m_notificationHost->host();
     }
     if (m_keyboard) {
         m_keyboard->start();
         run.keyboard = m_keyboard->host();
     } else if (m_hasRemoteKeyboard) run.keyboard = m_remoteKeyboard;
-    if (!m_cpuPresentationOnly) {
-        run.display.user = this;
-        run.display.orientation = orientationRequested;
-    }
+    // Aurora owns display orientation; Android Activity requests must not reach the host.
     run.window.user = this;
     run.window.present_pixels = presentPixels;
+    if (!m_cpuPresentationOnly && !m_closeOnBackGesture) {
+        CoverMediaBridge &bridge = coverMediaBridge();
+        {
+            QMutexLocker lock(&bridge.mutex);
+            bridge.player = this;
+            bridge.state = 0;
+            bridge.actions = 0;
+            bridge.title.clear();
+            bridge.artist.clear();
+            bridge.art = QImage();
+            bridge.metadataChanged = bridge.pending = false;
+        }
+        run.media_session.user = &bridge;
+        run.media_session.state = mediaStateReceived;
+        run.media_session.metadata = mediaMetadataReceived;
+    }
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     if (!m_cpuPresentationOnly) {
         run.present_egl_window = presentEglWindow;
@@ -508,13 +1639,46 @@ void PreviewPlayer::start()
                              true);
         }
     }
+    if (!m_closeOnBackGesture && !m_cpuPresentationOnly) {
+        m_activityFrameRegistered = megler_set_activity_frame_observer(this, activityFrame);
+        if (!m_activityFrameRegistered)
+            qWarning("Back preview: activity frame observer is already in use");
+    }
+    m_nativeUiHostRegistered = megler_set_ui_host(this, requestNativeUi);
+    if (!m_nativeUiHostRegistered)
+        qWarning("Native UI host is already in use");
     if (!megler_run(&run)) {
+        CoverMediaBridge &bridge = coverMediaBridge();
+        {
+            QMutexLocker lock(&bridge.mutex);
+            if (bridge.player == this) bridge.player = nullptr;
+        }
+        if (m_activityFrameRegistered) {
+            megler_set_activity_frame_observer(this, nullptr);
+            m_activityFrameRegistered = false;
+        }
+        if (m_nativeUiHostRegistered) {
+            megler_set_ui_host(this, nullptr);
+            m_nativeUiHostRegistered = false;
+        }
+        emit nativeUiHostLost();
         if (m_keyboard) m_keyboard->stop();
         setStatus(tr("Could not start Android app: %1").arg(QString::fromUtf8(megler_last_error())));
         ErrorLog::record(QStringLiteral("Android"), m_status, true);
         return;
     }
     m_running = true;
+    emit mediaChanged();
+    emit coverNotificationsChanged();
+    if (!m_cpuPresentationOnly && !m_closeOnBackGesture) {
+        if (!m_shortcutTimer) {
+            m_shortcutTimer = new QTimer(this);
+            m_shortcutTimer->setInterval(100);
+            connect(m_shortcutTimer, &QTimer::timeout, this, &PreviewPlayer::updateCoverShortcuts);
+        }
+        m_shortcutTimer->start();
+        updateCoverShortcuts();
+    }
     setStatus(tr("Waiting for the first frame..."));
 }
 
@@ -526,6 +1690,373 @@ void PreviewPlayer::setAudio(AuroraAudioOutput *audio)
 void PreviewPlayer::setPicker(AuroraPickerHost *picker)
 {
     m_picker = picker;
+}
+
+void PreviewPlayer::setNativeUiReady(bool ready)
+{
+    if (!ready) {
+        resetNativeWebViewProfileRequests();
+        megler_webview_profile_result(0, nullptr);
+    }
+    int lostId = 0;
+    int lostAppBar = 0;
+    QSet<int> lostToasts;
+    QSet<int> lostWebViews;
+    {
+        QMutexLocker lock(&m_nativeUiMutex);
+        m_nativeUiReady.storeRelease(ready ? 1 : 0);
+        if (!ready) {
+            lostId = m_nativeUiId.fetchAndStoreOrdered(0);
+            lostAppBar = m_nativeAppBarId.fetchAndStoreOrdered(0);
+            lostToasts.swap(m_nativeToastIds);
+            lostWebViews.swap(m_nativeWebViewIds);
+        }
+    }
+    if (lostId && m_running && !m_closing) {
+        m_nativeUiActions.enqueue({lostId, MEGLER_UI_FAILED, 0});
+    }
+    if (lostAppBar && m_running && !m_closing)
+        m_nativeUiActions.enqueue({lostAppBar, MEGLER_UI_FAILED, 0});
+    if (m_running && !m_closing)
+        for (int id : lostToasts) m_nativeUiActions.enqueue({id, MEGLER_UI_FAILED, 0});
+    for (int id : lostWebViews) {
+        setNativeWebViewItem(id, nullptr);
+        if (m_running && !m_closing) m_nativeUiActions.enqueue({id, MEGLER_UI_FAILED, 0});
+    }
+    if (lostId || lostAppBar || !lostToasts.isEmpty() || !lostWebViews.isEmpty()) drainNativeUiActions();
+}
+
+bool PreviewPlayer::nativeUiAction(int id, int action, int value)
+{
+    if (action == MEGLER_UI_WEBVIEW_PROFILE) {
+        QMutexLocker lock(&m_nativeUiMutex);
+        return m_running && !m_closing && m_nativeWebViewIds.contains(id)
+                && value >= 0 && value <= 7 && megler_ui_action(id, action, value);
+    }
+    if (deferNativeTextAction(id, action, value)) return true;
+    if (!m_running || m_closing || id <= 0 || action < MEGLER_UI_SELECT || action > MEGLER_UI_FAILED)
+        return false;
+    if (m_nativeUiId.loadAcquire() != id && m_nativeAppBarId.loadAcquire() != id) {
+        QMutexLocker lock(&m_nativeUiMutex);
+        if (!m_nativeToastIds.contains(id) && !m_nativeWebViewIds.contains(id)) return false;
+    }
+    m_nativeUiActions.enqueue({id, action, value});
+    drainNativeUiActions();
+    return true;
+}
+
+bool PreviewPlayer::nativeUiTextAction(int id, const QString &payload)
+{
+    if (!m_running || m_closing || id <= 0 || payload.toUtf8().size() > MEGLER_UI_MAX_PAYLOAD_BYTES)
+        return false;
+    if (m_nativeUiId.loadAcquire() != id && m_nativeAppBarId.loadAcquire() != id) {
+        QMutexLocker lock(&m_nativeUiMutex);
+        if (!m_nativeWebViewIds.contains(id)) return false;
+    }
+    m_nativeUiActions.enqueue({id, 5, 0, payload});
+    drainNativeUiActions();
+    return true;
+}
+
+bool PreviewPlayer::nativeWebViewProfileRequest(int id, const QString &request)
+{
+    const QByteArray bytes = request.toUtf8();
+    QJsonParseError error;
+    const QJsonDocument document = QJsonDocument::fromJson(bytes, &error);
+    if (id <= 0 || bytes.size() > MEGLER_UI_MAX_PAYLOAD_BYTES || error.error != QJsonParseError::NoError
+            || !document.isObject()) return false;
+    QPointer<PreviewPlayer> self(this);
+    const int epoch = m_nativeWebViewProfileEpoch;
+    NativeWebViewProfileHandler handler = nativeWebViewProfileHandler();
+    if (!handler) {
+        qWarning("Native WebView: profile operation unavailable");
+        return false;
+    }
+    handler(document.object(), [self, id, epoch](const QJsonObject &result) {
+        if (!self) return;
+        QByteArray payload = QJsonDocument(result).toJson(QJsonDocument::Compact);
+        if (!result.value(QStringLiteral("ok")).toBool())
+            qWarning("Native WebView: profile operation failed");
+        if (payload.size() > MEGLER_UI_MAX_PAYLOAD_BYTES) {
+            qWarning("Native WebView: profile result exceeds transport limit");
+            payload = "{\"ok\":false}";
+        }
+        if (!QMetaObject::invokeMethod(self.data(), "deliverNativeWebViewProfileResult", Qt::QueuedConnection,
+                                      Q_ARG(int, id), Q_ARG(int, epoch),
+                                      Q_ARG(QString, QString::fromUtf8(payload))))
+            qWarning("Native WebView: profile result could not be queued");
+    });
+    return true;
+}
+
+bool PreviewPlayer::nativeWebViewProfileResult(int id, const QString &reply)
+{
+    const QByteArray bytes = reply.toUtf8();
+    return id > 0 && bytes.size() <= MEGLER_UI_MAX_PAYLOAD_BYTES
+            && megler_webview_profile_result(id, bytes.constData());
+}
+
+void PreviewPlayer::resetNativeWebViewProfileRequests()
+{
+    m_nativeWebViewProfileEpoch = m_nativeWebViewProfileEpoch == 2147483647 ? 1 : m_nativeWebViewProfileEpoch + 1;
+}
+
+void PreviewPlayer::deliverNativeWebViewProfileResult(int id, int epoch, const QString &reply)
+{
+    if (epoch == m_nativeWebViewProfileEpoch) nativeWebViewProfileResult(id, reply);
+}
+
+bool PreviewPlayer::attachNativeTextInput(QObject *editor, int id, const QVariantMap &state)
+{
+    if (!editor || id <= 0) return false;
+    if (m_nativeTextInput && m_nativeTextInput->id() == id) return m_nativeTextInput->owns(editor);
+    m_nativeTextInput.reset(new NativeTextInput(editor, id, QJsonObject::fromVariantMap(state),
+        [this, id](const QString &payload) { return nativeUiTextAction(id, payload); },
+        [this, id](int action, int value) { nativeUiAction(id, action, value); },
+        [this, id]() { nativeUiAction(id, MEGLER_UI_FAILED, 0); }, this));
+    return true;
+}
+
+void PreviewPlayer::nativeTextImeAction(int id)
+{
+    if (m_nativeTextInput && m_nativeTextInput->id() == id) m_nativeTextInput->imeAction();
+}
+
+bool PreviewPlayer::deferNativeTextAction(int id, int action, int value)
+{
+    return action != MEGLER_UI_FAILED && m_nativeTextInput && m_nativeTextInput->id() == id
+            && m_nativeTextInput->finish(action, value);
+}
+
+void PreviewPlayer::updateNativeTextInput(int operation, int id, const QString &payload)
+{
+    if (!m_nativeTextInput || m_nativeTextInput->id() != id) return;
+    if (operation == MEGLER_UI_CLOSE) {
+        if (m_nativeTextInput->pending()) qWarning("ACL native-ime: Android closed editor with pending input");
+        m_nativeTextInput.reset();
+    } else if (operation == MEGLER_UI_UPDATE) {
+        const QJsonDocument model = QJsonDocument::fromJson(payload.toUtf8());
+        if (model.isObject()) m_nativeTextInput->update(model.object().value(QStringLiteral("editor")).toObject());
+    }
+}
+
+void PreviewPlayer::drainNativeUiActions()
+{
+    if (!m_running || m_closing || !megler_running()) {
+        if (!m_nativeUiActions.isEmpty()) qWarning("Native UI actions abandoned because the Android app stopped");
+        m_nativeUiActions.clear();
+        m_nativeUiActionTimer->stop();
+        return;
+    }
+    while (!m_nativeUiActions.isEmpty()) {
+        const NativeUiAction &item = m_nativeUiActions.head();
+        const bool accepted = item.action == 5 ? megler_ui_text_action(item.id, item.payload.toUtf8().constData())
+                                              : megler_ui_action(item.id, item.action, item.value);
+        if (!accepted) {
+            if (!m_nativeUiActionTimer->isActive()) {
+                qWarning("Native UI action queue is busy; retrying delivery");
+                m_nativeUiActionTimer->start();
+            }
+            return;
+        }
+        m_nativeUiActions.dequeue();
+    }
+    m_nativeUiActionTimer->stop();
+}
+
+void PreviewPlayer::nativeUiClosed(int id)
+{
+    if (m_nativeTextInput && m_nativeTextInput->id() == id) m_nativeTextInput.reset();
+    if (m_nativeUiId.testAndSetOrdered(id, 0)) return;
+    if (m_nativeAppBarId.testAndSetOrdered(id, 0)) return;
+    QMutexLocker lock(&m_nativeUiMutex);
+    if (m_nativeWebViewIds.remove(id)) return;
+    if (!m_nativeToastIds.remove(id)) qWarning("Native UI closure has a stale request id");
+}
+
+bool MEGLER_CB PreviewPlayer::requestNativeUi(void *user, int operation, int id, const char *payload)
+{
+    PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+    QMutexLocker lock(&self->m_nativeUiMutex);
+    if (operation == MEGLER_UI_WEBVIEW_PROFILE_REQUEST)
+        return self->m_nativeUiReady.loadAcquire() && QMetaObject::invokeMethod(self, "dispatchNativeUiRequest",
+                Qt::QueuedConnection, Q_ARG(int, operation), Q_ARG(int, id),
+                Q_ARG(QString, QString::fromUtf8(payload)));
+    const bool toast = operation == MEGLER_UI_TOAST_OPEN || operation == MEGLER_UI_TOAST_CLOSE;
+    const bool appbar = operation == MEGLER_UI_APPBAR_OPEN || operation == MEGLER_UI_APPBAR_UPDATE
+                        || operation == MEGLER_UI_APPBAR_CLOSE;
+    const bool webview = operation == MEGLER_UI_WEBVIEW_OPEN || operation == MEGLER_UI_WEBVIEW_UPDATE
+                         || operation == MEGLER_UI_WEBVIEW_CLOSE;
+    if (!self->m_nativeUiReady.loadAcquire()) {
+        if (operation != MEGLER_UI_CLOSE && operation != MEGLER_UI_TOAST_CLOSE
+                && operation != MEGLER_UI_APPBAR_CLOSE && operation != MEGLER_UI_WEBVIEW_CLOSE) return false;
+        if (toast) self->m_nativeToastIds.remove(id);
+        else if (appbar) self->m_nativeAppBarId.testAndSetOrdered(id, 0);
+        else if (webview) self->m_nativeWebViewIds.remove(id);
+        else self->m_nativeUiId.testAndSetOrdered(id, 0);
+        return true;
+    }
+    if (operation == MEGLER_UI_WEBVIEW_OPEN) {
+        if (self->m_nativeWebViewIds.contains(id)) return false;
+        self->m_nativeWebViewIds.insert(id);
+    } else if (operation == MEGLER_UI_WEBVIEW_UPDATE) {
+        if (!self->m_nativeWebViewIds.contains(id)) return false;
+    } else if (operation == MEGLER_UI_WEBVIEW_CLOSE) {
+        if (!self->m_nativeWebViewIds.contains(id)) return true;
+    } else if (operation == MEGLER_UI_TOAST_OPEN) {
+        if (self->m_nativeToastIds.size() >= 64 || self->m_nativeToastIds.contains(id)) return false;
+        self->m_nativeToastIds.insert(id);
+    } else if (operation == MEGLER_UI_TOAST_CLOSE) {
+        if (!self->m_nativeToastIds.contains(id)) return true;
+    } else if (operation == MEGLER_UI_APPBAR_OPEN) {
+        if (!self->m_nativeAppBarId.testAndSetOrdered(0, id)) return false;
+    } else if (appbar) {
+        if (self->m_nativeAppBarId.loadAcquire() != id) return operation == MEGLER_UI_APPBAR_CLOSE;
+    } else if (operation == MEGLER_UI_OPEN) {
+        if (!self->m_nativeUiId.testAndSetOrdered(0, id)) return false;
+    } else if (self->m_nativeUiId.loadAcquire() != id) {
+        return operation == MEGLER_UI_CLOSE;
+    }
+    const bool queued = QMetaObject::invokeMethod(self, "dispatchNativeUiRequest", Qt::QueuedConnection,
+                                                  Q_ARG(int, operation), Q_ARG(int, id),
+                                                  Q_ARG(QString, QString::fromUtf8(payload)));
+    if (!queued && operation == MEGLER_UI_OPEN) self->m_nativeUiId.testAndSetOrdered(id, 0);
+    if (!queued && operation == MEGLER_UI_APPBAR_OPEN) self->m_nativeAppBarId.testAndSetOrdered(id, 0);
+    if (!queued && operation == MEGLER_UI_TOAST_OPEN) self->m_nativeToastIds.remove(id);
+    if (!queued && operation == MEGLER_UI_WEBVIEW_OPEN) self->m_nativeWebViewIds.remove(id);
+    return queued;
+}
+
+void PreviewPlayer::dispatchNativeUiRequest(int operation, int id, const QString &payload)
+{
+    if (!m_nativeUiReady.loadAcquire()) return;
+    if (operation == MEGLER_UI_WEBVIEW_PROFILE_REQUEST) {
+        emit nativeUiRequest(operation, id, payload);
+        return;
+    }
+    if (operation == MEGLER_UI_TOAST_OPEN || operation == MEGLER_UI_TOAST_CLOSE) {
+        QMutexLocker lock(&m_nativeUiMutex);
+        if (!m_nativeToastIds.contains(id)) return;
+    } else if (operation == MEGLER_UI_WEBVIEW_OPEN || operation == MEGLER_UI_WEBVIEW_UPDATE
+               || operation == MEGLER_UI_WEBVIEW_CLOSE) {
+        QMutexLocker lock(&m_nativeUiMutex);
+        if (!m_nativeWebViewIds.contains(id)) return;
+    } else if (operation == MEGLER_UI_APPBAR_OPEN || operation == MEGLER_UI_APPBAR_UPDATE
+               || operation == MEGLER_UI_APPBAR_CLOSE) {
+        if (m_nativeAppBarId.loadAcquire() != id) return;
+    } else if (m_nativeUiId.loadAcquire() != id) return;
+    updateNativeTextInput(operation, id, payload);
+    emit nativeUiRequest(operation, id, payload);
+}
+
+bool PreviewPlayer::setNativeWebViewItem(int id, QQuickItem *browser)
+{
+    if (browser && m_nativeWebViews.value(id) == browser) return true;
+    if (browser && (!nativeWebViewGpuCheck() || !nativeWebViewGpuCheck()(browser))) {
+        qWarning("Native WebView: accelerated rendering unavailable");
+        return false;
+    }
+    if (browser) {
+        m_nativeWebViews.insert(id, browser);
+        if (!m_nativeWebViewInputs.value(id)) {
+            const QPointer<PreviewPlayer> self(this);
+            m_nativeWebViewInputs.insert(id, new NativeWebViewInput(browser, [self, id](const QJsonObject &state) {
+                if (!self) return;
+                const QString payload = QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact));
+                if (!self->nativeUiTextAction(id, payload))
+                    qWarning("Native WebView: editor state could not be delivered");
+            }));
+        }
+    } else {
+        delete m_nativeWebViewInputs.take(id).data();
+        m_nativeWebViews.remove(id);
+    }
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (m_nativeSceneComposition) m_nativeSceneComposition->setWebViewItem(id, browser);
+#endif
+    if (browser) qInfo("Native WebView: accelerated browser attached");
+    return true;
+}
+
+QObject *PreviewPlayer::nativeWebViewInputSourceFor(int id)
+{
+    QQuickItem *browser = m_nativeWebViews.value(id);
+    QObject *source = browser && ::nativeWebViewInputSource() ? ::nativeWebViewInputSource()(browser) : nullptr;
+    // QML must not adopt a browser-owned extension returned by a Q_INVOKABLE.
+    if (source) QQmlEngine::setObjectOwnership(source, QQmlEngine::CppOwnership);
+    return source;
+}
+
+bool PreviewPlayer::nativeWebViewInput(int id, const QVariantMap &command)
+{
+    NativeWebViewInput *input = m_nativeWebViewInputs.value(id);
+    if (input && input->send(QJsonObject::fromVariantMap(command))) return true;
+    qWarning("Native WebView: input rejected for an inactive or changed editor");
+    if (input) input->refresh();
+    return false;
+}
+
+bool PreviewPlayer::nativeWebViewTouch(int id, const QString &phase, int pointer, qreal x, qreal y)
+{
+    if (id <= 0 || pointer < 0 || pointer > 31 ||
+        !std::isfinite(double(x)) || !std::isfinite(double(y)))
+        return false;
+
+    NativeWebViewTouchPhase nativePhase;
+    if (phase == QStringLiteral("press")) nativePhase = NativeWebViewTouchPhase::Press;
+    else if (phase == QStringLiteral("move")) nativePhase = NativeWebViewTouchPhase::Move;
+    else if (phase == QStringLiteral("release")) nativePhase = NativeWebViewTouchPhase::Release;
+    else if (phase == QStringLiteral("cancel")) nativePhase = NativeWebViewTouchPhase::Cancelled;
+    else return false;
+
+    NativeWebViewTouchSender sender = nativeWebViewTouchSender();
+    QQuickItem *browser = m_nativeWebViews.value(id);
+    return sender && browser && sender(browser, nativePhase, pointer, double(x), double(y));
+}
+
+void PreviewPlayer::nativeWebViewInputState(int id, bool visible)
+{
+    if (m_nativeWebViewInputs.value(id)) m_nativeWebViewInputs.value(id)->setVisible(visible);
+}
+
+void PreviewPlayer::nativeWebViewInputRefresh(int id)
+{
+    if (m_nativeWebViewInputs.value(id)) m_nativeWebViewInputs.value(id)->refresh();
+}
+
+static void MEGLER_CB receiveNativeWebViewReply(void *user, const char *reply)
+{
+    *static_cast<QString *>(user) = QString::fromUtf8(reply);
+}
+
+QString PreviewPlayer::nativeWebViewCall(int id, const QString &request)
+{
+    const QByteArray payload = request.toUtf8();
+    if (id <= 0 || payload.isEmpty() || payload.size() > MEGLER_UI_MAX_PAYLOAD_BYTES)
+        return QString();
+    const QJsonDocument call = QJsonDocument::fromJson(payload);
+    if (!call.isObject() || call.object().value(QStringLiteral("sessionId")).toInt(-1) != id) {
+        qWarning("Native WebView: bridge request does not belong to this browser");
+        return QString();
+    }
+    {
+        QMutexLocker lock(&m_nativeUiMutex);
+        if (!m_running || m_closing || !m_nativeWebViewIds.contains(id)) return QString();
+    }
+    QString reply;
+    bool succeeded = false;
+    QEventLoop loop;
+    QPointer<PreviewPlayer> self(this);
+    // App callbacks can synchronously ask the Qt host for cookies/settings.
+    std::thread worker([&]() {
+        succeeded = megler_webview_call(payload.constData(), 5000, receiveNativeWebViewReply, &reply);
+        QMetaObject::invokeMethod(&loop, "quit", Qt::QueuedConnection);
+    });
+    loop.exec();
+    worker.join();
+    if (!self || !succeeded) return QString();
+    QMutexLocker lock(&m_nativeUiMutex);
+    return m_nativeWebViewIds.contains(id) ? reply : QString();
 }
 
 void PreviewPlayer::setInstallHost(InstallRequestHost *host)
@@ -559,6 +2090,262 @@ void PreviewPlayer::setSurface(PreviewSurface *surface)
     if (m_keyboard) m_keyboard->setSurface(surface, QSize(m_surfaceWidth, m_surfaceHeight));
 }
 
+void PreviewPlayer::setNativeSceneFrame(const QVariantList &commands, int width, int height)
+{
+    if (width <= 0 || height <= 0)
+        return;
+    const bool wasAvailable = m_nativeSceneAvailable;
+    m_nativeSceneCommands = commands;
+    m_nativeSceneWidth = width;
+    m_nativeSceneHeight = height;
+    m_nativeSceneAvailable = true;
+    {
+        NativeSceneTimedScope timing(NativeSceneTimings::Publish);
+        emit nativeSceneChanged();
+    }
+    if (!wasAvailable)
+        emit statusChanged();
+}
+
+bool PreviewPlayer::nativeSceneReadyForSynchronization() const
+{
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    return m_nativeSceneAvailable && m_nativeSceneComposition && m_surface &&
+        m_nativeSceneComposition->window() &&
+        m_nativeSceneComposition->window() == m_surface->window() &&
+        m_nativeSceneComposition->isVisible() &&
+        m_nativeSceneWidth > 0 && m_nativeSceneHeight > 0 &&
+        m_nativeSceneWidth == m_surfaceWidth && m_nativeSceneHeight == m_surfaceHeight &&
+        m_nativeSceneComposition->width() > 0 && m_nativeSceneComposition->height() > 0;
+#else
+    return false;
+#endif
+}
+
+bool PreviewPlayer::queueNativeSceneFrame(const QVariantList &commands, int width, int height)
+{
+    bool enqueue = false;
+    {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        m_pendingNativeSceneCommands = commands;
+        m_pendingNativeSceneWidth = width;
+        m_pendingNativeSceneHeight = height;
+        if (!m_nativeSceneUpdateQueued) {
+            m_nativeSceneUpdateQueued = true;
+            enqueue = true;
+        }
+    }
+    if (!enqueue)
+        return true;
+    if (QMetaObject::invokeMethod(this, "publishNativeSceneFrame", Qt::QueuedConnection))
+        return true;
+    QMutexLocker lock(&m_nativeSceneMutex);
+    m_nativeSceneUpdateQueued = false;
+    return false;
+}
+
+void PreviewPlayer::publishNativeSceneFrame()
+{
+    QVariantList commands;
+    int width = 0;
+    int height = 0;
+    {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        commands = m_pendingNativeSceneCommands;
+        width = m_pendingNativeSceneWidth;
+        height = m_pendingNativeSceneHeight;
+        m_nativeSceneUpdateQueued = false;
+    }
+    setNativeSceneFrame(commands, width, height);
+}
+
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+void PreviewPlayer::attachNativeSceneComposition(QObject *item)
+{
+    PreviewSceneComposition *composition = qobject_cast<PreviewSceneComposition *>(item);
+    if (!composition) {
+        qWarning("Native scene could not attach its composition item");
+        return;
+    }
+    m_nativeSceneComposition = composition;
+    for (auto it = m_nativeWebViews.constBegin(); it != m_nativeWebViews.constEnd(); ++it)
+        composition->setWebViewItem(it.key(), it.value());
+    if (m_nativeSceneAvailable)
+        composition->setFrame(m_nativeTypedSceneCommands);
+}
+
+void PreviewPlayer::detachNativeSceneComposition(QObject *item)
+{
+    if (m_nativeSceneComposition == item)
+        m_nativeSceneComposition.clear();
+}
+
+QQuickItem *PreviewPlayer::nativeSceneCaptureItem() const
+{
+    return m_nativeSceneComposition.data();
+}
+
+void PreviewPlayer::holdNativeScene(int generation)
+{
+    QMutexLocker lock(&m_nativeSceneMutex);
+    if (!m_nativeSceneHoldCount)
+        m_nativeSceneHoldGeneration = generation;
+    ++m_nativeSceneHoldCount;
+}
+
+void PreviewPlayer::releaseNativeSceneHold()
+{
+    bool enqueue = false;
+    {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        if (!m_nativeSceneHoldCount) return;
+        if (--m_nativeSceneHoldCount || !m_nativeSceneHoldPending) return;
+        m_pendingNativeTypedSceneCommands = m_heldNativeTypedSceneCommands;
+        m_pendingNativeSceneWidth = m_heldNativeSceneWidth;
+        m_pendingNativeSceneHeight = m_heldNativeSceneHeight;
+        m_pendingNativeSceneGeneration = m_heldNativeSceneGeneration;
+        m_pendingNativeSceneExternalRevision = m_heldNativeSceneExternalRevision;
+        m_heldNativeTypedSceneCommands.clear();
+        m_nativeSceneHoldPending = false;
+        if (!m_nativeSceneUpdateQueued) {
+            m_nativeSceneUpdateQueued = true;
+            enqueue = true;
+        }
+    }
+    if (enqueue && !QMetaObject::invokeMethod(this, "publishNativeTypedSceneFrame", Qt::QueuedConnection)) {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        m_nativeSceneUpdateQueued = false;
+        qWarning("Cannot schedule held native scene publication.");
+    }
+}
+
+bool PreviewPlayer::queueNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height)
+{
+    const int generation = megler_current_activity_frame();
+    quint64 externalRevision;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        externalRevision = m_externalFrameRevision;
+    }
+    bool enqueue = false;
+    {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        if (m_nativeSceneHoldCount && generation != m_nativeSceneHoldGeneration) {
+            m_heldNativeTypedSceneCommands = commands;
+            m_heldNativeSceneWidth = width;
+            m_heldNativeSceneHeight = height;
+            m_heldNativeSceneGeneration = generation;
+            m_heldNativeSceneExternalRevision = externalRevision;
+            m_nativeSceneHoldPending = true;
+            return true;
+        }
+        m_pendingNativeTypedSceneCommands = commands;
+        m_pendingNativeSceneWidth = width;
+        m_pendingNativeSceneHeight = height;
+        m_pendingNativeSceneGeneration = generation;
+        m_pendingNativeSceneExternalRevision = externalRevision;
+        if (!m_nativeSceneUpdateQueued) {
+            m_nativeSceneUpdateQueued = true;
+            enqueue = true;
+        }
+    }
+    if (!enqueue)
+        return true;
+    if (QMetaObject::invokeMethod(this, "publishNativeTypedSceneFrame", Qt::QueuedConnection))
+        return true;
+    QMutexLocker lock(&m_nativeSceneMutex);
+    m_nativeSceneUpdateQueued = false;
+    return false;
+}
+
+void PreviewPlayer::publishNativeTypedSceneFrame()
+{
+    PreviewSceneFrame commands;
+    int width = 0;
+    int height = 0;
+    int generation = 0;
+    quint64 externalRevision = 0;
+    {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        if (m_nativeSceneHoldCount &&
+            m_pendingNativeSceneGeneration != m_nativeSceneHoldGeneration) {
+            m_heldNativeTypedSceneCommands = m_pendingNativeTypedSceneCommands;
+            m_heldNativeSceneWidth = m_pendingNativeSceneWidth;
+            m_heldNativeSceneHeight = m_pendingNativeSceneHeight;
+            m_heldNativeSceneGeneration = m_pendingNativeSceneGeneration;
+            m_heldNativeSceneExternalRevision = m_pendingNativeSceneExternalRevision;
+            m_nativeSceneHoldPending = true;
+            m_nativeSceneUpdateQueued = false;
+            return;
+        }
+        commands = m_pendingNativeTypedSceneCommands;
+        width = m_pendingNativeSceneWidth;
+        height = m_pendingNativeSceneHeight;
+        generation = m_pendingNativeSceneGeneration;
+        externalRevision = m_pendingNativeSceneExternalRevision;
+        m_nativeSceneUpdateQueued = false;
+    }
+    if (width <= 0 || height <= 0) return;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (!m_remoteNativeSceneRequested && generation && generation != m_activityFrameGeneration)
+            return;
+    }
+    setNativeTypedSceneFrame(commands, width, height);
+    {
+        QMutexLocker lock(&m_frameMutex);
+        ++m_nativeSceneRevision;
+        m_sceneBackSize = QSize(width, height);
+        m_presentedActivityGeneration = !m_externalFramesPending &&
+            m_externalFrameRevision == externalRevision &&
+            (m_remoteNativeSceneRequested || generation == m_activityFrameGeneration)
+            ? generation : 0;
+        m_backPreviewSource = m_presentedActivityGeneration ? SceneBackPreviewSource : NoBackPreviewSource;
+        m_backPreviewIsCanvas = false;
+        if (m_awaitingGestureFrame && (!generation || generation == m_activityFrameGeneration)) {
+            if (!m_gestureFrameChanged) qInfo("Back preview: native scene frame after Back");
+            m_gestureFrameChanged = true;
+        }
+    }
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    requestBlurredCurrentFrameCapture();
+#endif
+    emit frameChanged();
+}
+
+void PreviewPlayer::setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height)
+{
+    if (width <= 0 || height <= 0) return;
+    const bool wasAvailable = m_nativeSceneAvailable;
+    m_nativeTypedSceneCommands = commands;
+    m_nativeSceneWidth = width;
+    m_nativeSceneHeight = height;
+    m_nativeSceneAvailable = true;
+    {
+        NativeSceneTimedScope timing(NativeSceneTimings::Publish);
+        if (m_nativeSceneComposition) {
+            m_nativeSceneComposition->setFrame(commands);
+            NativeSceneTimings::instance().scenePublished(commands.size());
+        }
+        emit nativeSceneChanged();
+    }
+    if (!wasAvailable)
+        emit statusChanged();
+}
+
+void PreviewPlayer::clearNativeTypedSceneFrame()
+{
+    if (!m_nativeSceneAvailable && m_nativeTypedSceneCommands.isEmpty()) return;
+    m_nativeTypedSceneCommands.clear();
+    m_nativeSceneWidth = 0;
+    m_nativeSceneHeight = 0;
+    m_nativeSceneAvailable = false;
+    if (m_nativeSceneComposition) m_nativeSceneComposition->setFrame(PreviewSceneFrame());
+    emit nativeSceneChanged();
+    emit statusChanged();
+}
+#endif
+
 void PreviewPlayer::setViewport(qreal width, qreal height, qreal pixelRatio, int rotation)
 {
     if (width <= 0 || height <= 0 || pixelRatio <= 0) return;
@@ -573,6 +2360,11 @@ void PreviewPlayer::setViewport(qreal width, qreal height, qreal pixelRatio, int
     const int density = viewport.density;
     if (surfaceWidth == m_surfaceWidth && surfaceHeight == m_surfaceHeight &&
         density == m_density && rotation == m_displayRotation) return;
+    invalidateBackPreview();
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_backPreviewViewport = QSize(surfaceWidth, surfaceHeight);
+    }
     m_surfaceWidth = surfaceWidth;
     m_surfaceHeight = surfaceHeight;
     m_density = density;
@@ -588,6 +2380,7 @@ void PreviewPlayer::setDisplayRotation(int rotation)
         return;
     }
     if (m_displayRotation == rotation) return;
+    invalidateBackPreview();
     m_displayRotation = rotation;
     if (m_running && !m_closing)
         megler_set_surface(m_surfaceWidth, m_surfaceHeight, m_density, rotation);
@@ -610,6 +2403,11 @@ bool PreviewPlayer::submitPixels(const void *pixels, int width, int height, int 
     if (m_awaitingGestureFrame)
         m_gestureFrameChanged = (copy != m_gestureFrame);
     m_frame = copy;
+    m_blurredFrame = QImage();
+    m_presentedActivityGeneration = m_externalFramesPending ? 0 : megler_current_activity_frame();
+    m_backPreviewSource = m_presentedActivityGeneration ? CpuBackPreviewSource : NoBackPreviewSource;
+    m_backPreviewIsCanvas = false;
+    if (!m_presentedActivityGeneration) ++m_externalFrameRevision;
     if (!m_framePending) {
         m_framePending = true;
         QMetaObject::invokeMethod(this, "publishFrame", Qt::QueuedConnection);
@@ -673,6 +2471,11 @@ bool MEGLER_CB PreviewPlayer::presentRemoteGpuCanvas(void *user, uint32_t textur
     {
         QMutexLocker lock(&self->m_frameMutex);
         self->m_frame = placeholder;
+        self->m_presentedActivityGeneration = !self->m_externalFramesPending
+            ? megler_current_activity_frame() : 0;
+        self->m_backPreviewSource = self->m_presentedActivityGeneration
+            ? GpuBackPreviewSource : NoBackPreviewSource;
+        self->m_backPreviewIsCanvas = false;
         if (self->m_awaitingGestureFrame)
             self->m_gestureFrameChanged = true;
         if (!self->m_framePending) {
@@ -692,8 +2495,10 @@ bool MEGLER_CB PreviewPlayer::presentGpuCanvas(void *user, uint32_t texture, int
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
     QImage placeholder;
+    quint64 externalRevision;
     {
         QMutexLocker lock(&self->m_frameMutex);
+        externalRevision = self->m_externalFrameRevision;
         if (self->m_frame.size() != QSize(width, height)) {
             placeholder = QImage(width, height, QImage::Format_RGB32);
             if (placeholder.isNull())
@@ -710,6 +2515,10 @@ bool MEGLER_CB PreviewPlayer::presentGpuCanvas(void *user, uint32_t texture, int
     QMutexLocker lock(&self->m_frameMutex);
     if (!placeholder.isNull())
         self->m_frame = placeholder;
+    self->m_presentedActivityGeneration = !self->m_externalFramesPending &&
+        self->m_externalFrameRevision == externalRevision ? megler_current_activity_frame() : 0;
+    self->m_backPreviewSource = self->m_presentedActivityGeneration ? GpuBackPreviewSource : NoBackPreviewSource;
+    self->m_backPreviewIsCanvas = true;
     if (self->m_awaitingGestureFrame)
         self->m_gestureFrameChanged = true;
     if (!self->m_framePending) {
@@ -722,14 +2531,22 @@ bool MEGLER_CB PreviewPlayer::presentGpuCanvas(void *user, uint32_t texture, int
 bool MEGLER_CB PreviewPlayer::releaseGpuCanvas(void *user, uint32_t texture)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
-    return self->m_gpuState->releaseCanvasTexture(texture, self);
+    bool invalidated = false;
+    const bool released = self->m_gpuState->releaseCanvasTexture(texture, self, [&]() {
+        self->beginExternalFrame();
+        invalidated = true;
+    });
+    if (invalidated) self->endExternalFrame();
+    return released;
 }
 #endif
 
 int MEGLER_CB PreviewPlayer::presentEglWindow(void *user, void *display, void *surface, int width, int height)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+    self->beginExternalFrame();
     const int result = self->m_gpuState->submit(display, surface, width, height, self);
+    self->endExternalFrame();
     self->queueFrameCaptureResult();
     if (result != 1) {
         static QAtomicInt warned = Q_BASIC_ATOMIC_INITIALIZER(0);
@@ -746,6 +2563,7 @@ int MEGLER_CB PreviewPlayer::presentEglWindow(void *user, void *display, void *s
         if (self->m_frame.size() != QSize(width, height)) {
             self->m_frame = QImage(width, height, QImage::Format_RGB32);
             if (self->m_frame.isNull()) {
+                lock.unlock();
                 self->m_gpuState->clear();
                 return 0;
             }
@@ -765,7 +2583,9 @@ int MEGLER_CB PreviewPlayer::presentEglWindow(void *user, void *display, void *s
 int MEGLER_CB PreviewPlayer::presentEglLayer(void *user, int layer, void *display, void *surface, int width, int height)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+    self->beginExternalFrame();
     const int result = self->m_gpuState->submit(display, surface, width, height, self, layer);
+    self->endExternalFrame();
     self->queueFrameCaptureResult();
     return result;
 }
@@ -823,11 +2643,15 @@ void PreviewPlayer::finishFrameCapture()
 bool MEGLER_CB PreviewPlayer::presentEglViews(void *user, const void *pixels, int width, int height, int stride)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
-    if (!self->m_gpuState->setViews(pixels, width, height, stride, self)) return false;
+    self->beginExternalFrame();
+    const bool accepted = self->m_gpuState->setViews(pixels, width, height, stride, self);
+    self->endExternalFrame();
+    if (!accepted) return false;
     QMutexLocker lock(&self->m_frameMutex);
     if (self->m_frame.size() != QSize(width, height)) {
         self->m_frame = QImage(width, height, QImage::Format_RGB32);
         if (self->m_frame.isNull()) {
+            lock.unlock();
             self->m_gpuState->clear();
             return false;
         }
@@ -843,7 +2667,9 @@ bool MEGLER_CB PreviewPlayer::presentEglViews(void *user, const void *pixels, in
 void MEGLER_CB PreviewPlayer::placeEglLayer(void *user, int layer, int x, int y, int width, int height, int flags)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+    self->beginExternalFrame();
     self->m_gpuState->place(layer, x, y, width, height, flags, self);
+    self->endExternalFrame();
 }
 
 void PreviewPlayer::requestGpuFrame()
@@ -858,6 +2684,8 @@ void PreviewPlayer::publishFrame()
         QMutexLocker lock(&m_frameMutex);
         m_framePending = false;
     }
+    requestBlurredCurrentFrameCapture();
+    emit backPreviewChanged();
     if (m_running && !m_closing && m_status != tr("Android app is running."))
         setStatus(tr("Android app is running."));
     emit frameChanged();
@@ -873,6 +2701,34 @@ void MEGLER_CB PreviewPlayer::appExited(void *user, int status, const char *reas
 void PreviewPlayer::ended(int status, const QString &reason)
 {
     m_running = false;
+    if (m_shortcutTimer) m_shortcutTimer->stop();
+    cancelCoverShortcut();
+    m_coverShortcuts.clear();
+    m_shortcutsGeneration = 0;
+    emit coverShortcutsChanged();
+    {
+        CoverMediaBridge &bridge = coverMediaBridge();
+        QMutexLocker lock(&bridge.mutex);
+        if (bridge.player == this) bridge.player = nullptr;
+    }
+    m_mediaState = 0;
+    m_mediaActions = 0;
+    m_mediaTitle.clear();
+    m_mediaArtist.clear();
+    m_mediaArt.clear();
+    emit mediaChanged();
+    emit coverNotificationsChanged();
+    auroraMicrophoneStop();
+    invalidateBackPreview();
+    if (m_activityFrameRegistered) {
+        megler_set_activity_frame_observer(this, nullptr);
+        m_activityFrameRegistered = false;
+    }
+    if (m_nativeUiHostRegistered) {
+        megler_set_ui_host(this, nullptr);
+        m_nativeUiHostRegistered = false;
+    }
+    emit nativeUiHostLost();
     // AppRunner's finally has closed the guest session before the exit callback.
     m_sharedMicrog.reset();
     m_exitStatus = status;
@@ -886,14 +2742,36 @@ void PreviewPlayer::ended(int status, const QString &reason)
     if (m_closing || m_closeOnExit) emit finished();
 }
 
-bool PreviewPlayer::touch(int phase, float x, float y)
+void PreviewPlayer::mirrorNativeSceneTouch(int phase, float x, float y, int pointer)
+{
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (m_nativeSceneComposition)
+        m_nativeSceneComposition->mirrorTouch(phase, QPointF(x, y), pointer);
+#else
+    Q_UNUSED(phase); Q_UNUSED(x); Q_UNUSED(y); Q_UNUSED(pointer);
+#endif
+}
+
+bool PreviewPlayer::touch(int phase, float x, float y, int pointer)
 {
     if (!m_running || m_closing || m_backgrounded) return false;
-    {
-        QMutexLocker lock(&m_frameMutex);
-        if (m_frame.size() != QSize(m_surfaceWidth, m_surfaceHeight)) return false;
+    if (phase != 3) {
+        if (m_nativeSceneRendererActive) {
+            if (!m_nativeSceneAvailable || m_nativeSceneWidth != m_surfaceWidth ||
+                m_nativeSceneHeight != m_surfaceHeight)
+                return false;
+        } else {
+            QMutexLocker lock(&m_frameMutex);
+            if (m_frame.size() != QSize(m_surfaceWidth, m_surfaceHeight)) return false;
+        }
     }
-    megler_touch(phase, 1, x, y);
+    megler_touch(phase, pointer, x, y);
+    if (m_nativeSceneRendererActive)
+        mirrorNativeSceneTouch(phase, x, y, pointer);
+    if (m_nativeSceneRendererActive && phase == 0 && !m_nativeSceneTouchLogged) {
+        m_nativeSceneTouchLogged = true;
+        qInfo("Native scene input: touch forwarded to Android");
+    }
     return true;
 }
 
@@ -918,6 +2796,91 @@ bool PreviewPlayer::gestureBack()
     return true;
 }
 
+bool PreviewPlayer::requestGestureBack()
+{
+    if (!m_running || m_closing || m_backgrounded || m_backRequest) return false;
+    if (m_keyboard && m_keyboard->back()) return false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_gestureFrame = m_frame;
+        m_gestureFrameChanged = false;
+        m_awaitingGestureFrame = true;
+    }
+    PreviewBackRequest *request = new PreviewBackRequest(this);
+    m_backRequest = request;
+    connect(request, &QThread::finished, this, [this, request]() {
+        const int result = request->result;
+        m_backRequest = nullptr;
+        request->deleteLater();
+        if (result == MEGLER_BACK_LEAVE) qInfo("Back gesture: app requested background");
+        if (m_running && !m_closing) emit gestureBackResult(result);
+    });
+    request->start();
+    return true;
+}
+
+bool PreviewPlayer::setBackWindowPaused(bool paused)
+{
+    if (!m_running || m_closing || m_backgrounded) return false;
+    megler_set_paused(paused);
+    return true;
+}
+
+bool PreviewPlayer::minimizeAfterBack()
+{
+    QQuickWindow *window = m_surface ? m_surface->window() : nullptr;
+    if (!window) {
+        qWarning("Back gesture: cannot minimize because the preview window is unavailable");
+        return false;
+    }
+    if (!isSignalConnected(QMetaMethod::fromSignal(&PreviewPlayer::windowDeactivationRequested))) {
+        qWarning("Back gesture: cannot minimize because the Silica window is unavailable");
+        return false;
+    }
+    if (m_backVisibilityConnection) disconnect(m_backVisibilityConnection);
+    if (m_backActivationConnection) disconnect(m_backActivationConnection);
+    const quint64 serial = ++m_backMinimizeSerial;
+    m_backVisibilityConnection = connect(window, &QWindow::visibilityChanged, this,
+                                         [this, window](QWindow::Visibility visibility) {
+        if (visibility == QWindow::Minimized) {
+            ++m_backMinimizeSerial;
+            if (!m_backWindowPaused && setBackWindowPaused(true)) {
+                m_backWindowPaused = true;
+                qInfo("Back gesture: window deactivated");
+            }
+        } else if (visibility != QWindow::Hidden && window->isActive() && m_backWindowPaused) {
+            setBackWindowPaused(false);
+            m_backWindowPaused = false;
+            disconnect(m_backVisibilityConnection);
+            disconnect(m_backActivationConnection);
+            qInfo("Back gesture: window reactivated");
+        }
+    });
+    m_backActivationConnection = connect(window, &QWindow::activeChanged, this, [this, window]() {
+        if (!window->isActive()) {
+            ++m_backMinimizeSerial;
+            if (!m_backWindowPaused && setBackWindowPaused(true)) {
+                m_backWindowPaused = true;
+                qInfo("Back gesture: window deactivated");
+            }
+        } else if (m_backWindowPaused) {
+            setBackWindowPaused(false);
+            m_backWindowPaused = false;
+            disconnect(m_backVisibilityConnection);
+            disconnect(m_backActivationConnection);
+            qInfo("Back gesture: window reactivated");
+        }
+    });
+    emit windowDeactivationRequested();
+    qInfo("Back gesture: minimize requested");
+    const QPointer<QQuickWindow> observedWindow(window);
+    QTimer::singleShot(2000, this, [this, observedWindow, serial]() {
+        if (serial == m_backMinimizeSerial && observedWindow && observedWindow->isActive())
+            qWarning("Back gesture: window is still active after minimize request");
+    });
+    return true;
+}
+
 bool PreviewPlayer::hasFrameAfterGestureBack() const
 {
     QMutexLocker lock(&m_frameMutex);
@@ -926,10 +2889,14 @@ bool PreviewPlayer::hasFrameAfterGestureBack() const
 
 void PreviewPlayer::endGestureFrameWait()
 {
-    QMutexLocker lock(&m_frameMutex);
-    m_awaitingGestureFrame = false;
-    m_gestureFrameChanged = false;
-    m_gestureFrame = QImage();
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_awaitingGestureFrame = false;
+        m_gestureFrameChanged = false;
+        m_gestureFrame = QImage();
+        m_backPreview = m_backHistory.isEmpty() ? QImage() : m_backHistory.last();
+    }
+    emit backPreviewChanged();
 }
 
 void PreviewPlayer::closeToManager()
@@ -942,6 +2909,8 @@ void PreviewPlayer::closeToManager()
 void PreviewPlayer::close()
 {
     if (m_closing) return;
+    cancelCoverShortcut();
+    invalidateBackPreview();
     if (m_closeToBackground && !m_backgroundFinished && m_running) {
         m_backgrounded = true;
         if (m_keyboard) m_keyboard->hideKeyboard();
@@ -962,6 +2931,8 @@ void PreviewPlayer::close()
         return;
     }
     m_closing = true;
+    emit mediaChanged();
+    emit coverNotificationsChanged();
     if (m_starting && m_sharedMicrog) m_sharedMicrog->close();
     if (m_picker) m_picker->stop();
     if (m_keyboard) m_keyboard->stop();
@@ -999,12 +2970,40 @@ PreviewSurface::PreviewSurface(QQuickItem *parent) : QQuickPaintedItem(parent),
     connect(m_viewportTimer, &QTimer::timeout, this, &PreviewSurface::updateViewport);
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
         cancelWheelGesture();
+        cancelTouches();
         if (window) {
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+            if (!m_backPreview && !window->property("_nativeSceneTimingConnected").toBool()) {
+                window->setProperty("_nativeSceneTimingConnected", true);
+                connect(window, &QQuickWindow::beforeSynchronizing, window, []() {
+                    auroraGpuFrameBegin();
+                    NativeSceneTimings::instance().begin(NativeSceneTimings::Sync);
+                }, Qt::DirectConnection);
+                connect(window, &QQuickWindow::afterSynchronizing, window, []() {
+                    NativeSceneTimings::instance().end(NativeSceneTimings::Sync);
+                }, Qt::DirectConnection);
+                connect(window, &QQuickWindow::beforeRendering, window, []() {
+                    NativeSceneTimings::instance().begin(NativeSceneTimings::Render);
+                }, Qt::DirectConnection);
+                connect(window, &QQuickWindow::afterRendering, window, []() {
+                    NativeSceneTimings::instance().end(NativeSceneTimings::Render);
+                    NativeSceneTimings::instance().gpuFrame(auroraGpuFrameEnd());
+                }, Qt::DirectConnection);
+                connect(window, &QQuickWindow::frameSwapped, window, []() {
+                    u64 nanos = 0, count = 0;
+                    mg_java_gfx_take_scene_record_timing(&nanos, &count);
+                    NativeSceneTimings &timings = NativeSceneTimings::instance();
+                    if (count) timings.addAggregate(NativeSceneTimings::Record, nanos, count);
+                    timings.frameSwapped();
+                }, Qt::DirectConnection);
+                qInfo("Native scene performance: frame timing collection active");
+            }
+#endif
             connect(window, &QWindow::screenChanged, this, [this, window]() {
-                if (window == this->window()) { cancelWheelGesture(); scheduleViewport(); }
+                if (window == this->window()) { cancelWheelGesture(); cancelTouches(); scheduleViewport(); }
             });
             connect(window, &QWindow::activeChanged, this, [this, window]() {
-                if (window == this->window() && !window->isActive()) cancelWheelGesture();
+                if (window == this->window() && !window->isActive()) { cancelWheelGesture(); cancelTouches(); }
             });
         }
         scheduleViewport();
@@ -1014,6 +3013,7 @@ PreviewSurface::PreviewSurface(QQuickItem *parent) : QQuickPaintedItem(parent),
 PreviewSurface::~PreviewSurface()
 {
     cancelWheelGesture();
+    cancelTouches();
 }
 
 void PreviewPlayer::setScreenOrientations(int natural, int actual)
@@ -1112,21 +3112,29 @@ void PreviewSurface::setPlayer(QObject *object)
     PreviewPlayer *player = qobject_cast<PreviewPlayer *>(object);
     if (m_player == player) return;
     cancelWheelGesture();
+    cancelTouches();
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     delete m_gpuItem;
     m_gpuItem = nullptr;
 #endif
     if (m_player) {
-        m_player->setSurface(nullptr);
+        if (!m_backPreview) m_player->setSurface(nullptr);
         disconnect(m_player, nullptr, this, nullptr);
     }
     m_player = player;
     if (m_player) {
-        m_player->setSurface(this);
-        connect(m_player, &PreviewPlayer::frameChanged, this, [this]() { update(); });
+        if (!m_backPreview) m_player->setSurface(this);
+        connect(m_player, m_backPreview ? &PreviewPlayer::backPreviewChanged : &PreviewPlayer::frameChanged,
+                this, [this]() { update(); });
+        if (!m_backPreview)
+            connect(m_player, &PreviewPlayer::nativeSceneChanged, this, [this]() {
+                update();
+                scheduleViewport();
+            });
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
-        if (m_player->usesGpuSurface()) {
-            m_gpuItem = new PreviewGpuItem(m_player->gpuState(), this);
+        if (!m_backPreview && m_player->usesGpuSurface()) {
+            m_gpuItem = new PreviewGpuItem(m_player->gpuState(), this,
+                                           m_player->nativeSceneRendererRequested());
             connect(m_player, &PreviewPlayer::frameChanged, m_gpuItem, &QQuickItem::update);
         }
 #endif
@@ -1136,9 +3144,26 @@ void PreviewSurface::setPlayer(QObject *object)
     emit playerChanged();
 }
 
+void PreviewSurface::setBackPreview(bool enabled)
+{
+    if (m_backPreview == enabled) return;
+    QObject *oldPlayer = m_player.data();
+    setPlayer(nullptr);
+    m_backPreview = enabled;
+    setAcceptedMouseButtons(enabled ? Qt::NoButton : Qt::LeftButton | Qt::BackButton);
+    setPlayer(oldPlayer);
+}
+
+void PreviewSurface::setFrozenBackBlur(bool enabled)
+{
+    if (m_frozenBackBlur == enabled) return;
+    m_frozenBackBlur = enabled;
+    update();
+}
+
 void PreviewSurface::geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
-    if (newGeometry.size() != oldGeometry.size()) cancelWheelGesture();
+    if (newGeometry.size() != oldGeometry.size()) { cancelWheelGesture(); cancelTouches(); }
     QQuickPaintedItem::geometryChanged(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size()) scheduleViewport();
 }
@@ -1146,6 +3171,8 @@ void PreviewSurface::geometryChanged(const QRectF &newGeometry, const QRectF &ol
 void PreviewSurface::setPageOrientation(int orientation)
 {
     if (m_pageOrientation == orientation) return;
+    cancelWheelGesture();
+    cancelTouches();
     m_pageOrientation = orientation;
     scheduleViewport();
 }
@@ -1189,6 +3216,7 @@ void PreviewSurface::scheduleViewport()
 
 void PreviewSurface::updateViewport()
 {
+    if (m_backPreview) return;
     if (width() <= 0 || height() <= 0) return;
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     if (m_gpuItem) {
@@ -1198,7 +3226,10 @@ void PreviewSurface::updateViewport()
     }
 #endif
     const qreal ratio = window() ? window()->devicePixelRatio() : 1;
-    setTextureSize(previewViewport(width(), height(), ratio, m_player ? m_player->renderCap() : 0).pixels);
+    if (m_player && m_player->usesNativeSceneRenderer())
+        setTextureSize(QSize(1, 1));
+    else
+        setTextureSize(previewViewport(width(), height(), ratio, m_player ? m_player->renderCap() : 0).pixels);
     if (m_player) {
         QScreen *screen = window() ? window()->screen() : nullptr;
         const Qt::ScreenOrientation native = screen ? screen->nativeOrientation() : Qt::PrimaryOrientation;
@@ -1218,23 +3249,64 @@ void PreviewSurface::requestGpuFrame()
 
 void PreviewSurface::paint(QPainter *painter)
 {
+    if (!m_player) {
+        painter->fillRect(boundingRect(), Qt::black);
+        return;
+    }
+    if (!m_backPreview && m_player->usesNativeSceneRenderer()) {
+        painter->setCompositionMode(QPainter::CompositionMode_Source);
+        painter->fillRect(boundingRect(), Qt::transparent);
+        return;
+    }
+    QSize frozenSize;
+    QImage image = m_frozenBackBlur && m_backPreview ? m_player->backBlurFadeFrame(&frozenSize)
+                   : m_backPreview ? m_player->backPreview() : m_player->frame();
+    if (m_frozenBackBlur && m_backPreview && image.isNull()) {
+        painter->setCompositionMode(QPainter::CompositionMode_Source);
+        painter->fillRect(boundingRect(), Qt::transparent);
+        return;
+    }
     painter->fillRect(boundingRect(), Qt::black);
-    if (!m_player) return;
-    const QImage image = m_player->frame();
+    QRectF target = m_frozenBackBlur && m_backPreview
+                    ? imageTarget(frozenSize) : imageTarget(image);
+    bool blurred = m_frozenBackBlur && !image.isNull();
+    if (m_backPreview && !m_frozenBackBlur && image.isNull()) {
+        image = m_player->blurredCurrentFrame();
+        target = imageTarget(m_player->frame());
+        blurred = !image.isNull();
+    }
     if (image.isNull()) return;
     painter->setRenderHint(QPainter::SmoothPixmapTransform);
-    painter->drawImage(imageTarget(image), image);
+    painter->drawImage(target, image);
+    if (blurred && !target.isEmpty()) {
+        painter->fillRect(target, QColor(215, 227, 231, 59));
+        m_player->reportBlurredCurrentFrame();
+    }
 }
 
 QRectF PreviewSurface::imageTarget(const QImage &image) const
 {
-    const QSizeF size = image.size().scaled(boundingRect().size().toSize(), Qt::KeepAspectRatio);
+    return imageTarget(image.size());
+}
+
+QRectF PreviewSurface::imageTarget(const QSize &source) const
+{
+    const QSizeF size = source.scaled(boundingRect().size().toSize(), Qt::KeepAspectRatio);
     return QRectF((width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height());
 }
 
-bool PreviewSurface::sendTouch(int phase, const QPointF &point)
+bool PreviewSurface::sendTouch(int phase, const QPointF &point, int pointer)
 {
     if (!m_player) return false;
+    if (!m_backPreview && m_player->usesNativeSceneRenderer()) {
+        const int sceneWidth = m_player->nativeSceneWidth();
+        const int sceneHeight = m_player->nativeSceneHeight();
+        QPointF scenePoint;
+        if (!previewScenePoint(previewSceneTarget(width(), height(), sceneWidth, sceneHeight),
+                               point, sceneWidth, sceneHeight, phase == 0, &scenePoint))
+            return false;
+        return m_player->touch(phase, scenePoint.x(), scenePoint.y(), pointer);
+    }
     const QImage image = m_player->frame();
     if (image.isNull() || width() <= 0 || height() <= 0) return false;
     const QRectF target = imageTarget(image);
@@ -1242,11 +3314,76 @@ bool PreviewSurface::sendTouch(int phase, const QPointF &point)
     if (phase == 0 && !target.contains(point)) return false;
     const float x = qBound(qreal(0), (point.x() - target.left()) * image.width() / target.width(), qreal(image.width() - 1));
     const float y = qBound(qreal(0), (point.y() - target.top()) * image.height() / target.height(), qreal(image.height() - 1));
-    return m_player->touch(phase, x, y);
+    return m_player->touch(phase, x, y, pointer);
+}
+
+void PreviewSurface::cancelTouches()
+{
+    if (!m_fingers.isEmpty()) {
+        if (m_player) m_player->touch(3, 0, 0, m_fingers.constBegin().value());
+        m_fingers.clear();
+    }
+    setKeepTouchGrab(false);
+    setKeepMouseGrab(false);
+    if (window() && window()->mouseGrabberItem() == this) ungrabMouse();
+}
+
+void PreviewSurface::touchUngrabEvent()
+{
+    cancelTouches();
+}
+
+void PreviewSurface::touchEvent(QTouchEvent *event)
+{
+    if (m_backPreview) { event->ignore(); return; }
+    if (event->type() == QEvent::TouchCancel) {
+        cancelTouches();
+        event->accept();
+        return;
+    }
+    cancelWheelGesture();
+    if (m_pressed) mouseUngrabEvent();
+    const bool hadFingers = !m_fingers.isEmpty();
+    for (const QTouchEvent::TouchPoint &point : event->touchPoints()) {
+        if (point.state() != Qt::TouchPointPressed || m_fingers.contains(point.id())) continue;
+        int pointer = 0;
+        for (; pointer < 16; ++pointer) {
+            bool used = false;
+            for (int finger : m_fingers) used = used || finger == pointer;
+            if (!used) break;
+        }
+        if (pointer == 16 || !sendTouch(0, point.pos(), pointer)) continue;
+        if (m_fingers.isEmpty()) {
+            const bool outsideEdge = point.pos().x() >= m_edgeZoneWidth &&
+                                     point.pos().x() < width() - m_edgeZoneWidth;
+            // Qt 5.6 navigation also filters touches through the mouse grab.
+            setKeepTouchGrab(outsideEdge);
+            setKeepMouseGrab(outsideEdge);
+            if (window()) grabMouse();
+        }
+        m_fingers.insert(point.id(), pointer);
+    }
+    for (const QTouchEvent::TouchPoint &point : event->touchPoints()) {
+        auto finger = m_fingers.find(point.id());
+        if (finger == m_fingers.end() || point.state() == Qt::TouchPointPressed) continue;
+        if (point.state() == Qt::TouchPointMoved) {
+            if (!sendTouch(1, point.pos(), finger.value())) { cancelTouches(); break; }
+        } else if (point.state() == Qt::TouchPointReleased) {
+            if (!sendTouch(2, point.pos(), finger.value())) { cancelTouches(); break; }
+            m_fingers.erase(finger);
+        }
+    }
+    if (m_fingers.isEmpty()) {
+        setKeepTouchGrab(false);
+        setKeepMouseGrab(false);
+        if (window() && window()->mouseGrabberItem() == this) ungrabMouse();
+    }
+    event->setAccepted(hadFingers || !m_fingers.isEmpty());
 }
 
 void PreviewSurface::mousePressEvent(QMouseEvent *event)
 {
+    if (event->source() != Qt::MouseEventNotSynthesized || !m_fingers.isEmpty()) { event->ignore(); return; }
     if (event->button() == Qt::BackButton) {
         if (!m_backPressed && m_player) {
             m_backPressed = true;
@@ -1266,6 +3403,7 @@ void PreviewSurface::mousePressEvent(QMouseEvent *event)
 
 void PreviewSurface::mouseMoveEvent(QMouseEvent *event)
 {
+    if (event->source() != Qt::MouseEventNotSynthesized || !m_fingers.isEmpty()) { event->ignore(); return; }
     if (!m_pressed) {
         if (keepMouseGrab()) event->accept();
         return;
@@ -1277,6 +3415,7 @@ void PreviewSurface::mouseMoveEvent(QMouseEvent *event)
 
 void PreviewSurface::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (event->source() != Qt::MouseEventNotSynthesized || !m_fingers.isEmpty()) { event->ignore(); return; }
     if (event->button() == Qt::BackButton) {
         m_backPressed = false;
         event->accept();
@@ -1298,6 +3437,7 @@ void PreviewSurface::mouseReleaseEvent(QMouseEvent *event)
 
 void PreviewSurface::mouseUngrabEvent()
 {
+    if (!m_fingers.isEmpty()) cancelTouches();
     m_backPressed = false;
     if (m_pressed) sendTouch(3, m_lastPoint);
     m_pressed = false;
@@ -1306,7 +3446,7 @@ void PreviewSurface::mouseUngrabEvent()
 
 void PreviewSurface::wheelEvent(QWheelEvent *event)
 {
-    if (m_pressed || event->buttons() != Qt::NoButton || !m_player) { event->ignore(); return; }
+    if (m_pressed || !m_fingers.isEmpty() || event->buttons() != Qt::NoButton || !m_player) { event->ignore(); return; }
     const QImage image = m_player->frame();
     const QPointF point = event->posF();
     if (image.isNull() || !imageTarget(image).contains(point)) { event->ignore(); return; }

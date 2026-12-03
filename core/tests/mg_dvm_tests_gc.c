@@ -57,7 +57,7 @@ static void test_gc_census(void)
     mg_dvm_add_root(&global);
     outer = mg_dvm_new_array("[Ljava/lang/Object;", 3);
     inner = mg_dvm_new_string("inside an array");
-    outer->u.oarr.v[1] = inner;
+    mg_dvm_ref_store(&outer->u.oarr.v[1], inner);
     kept = outer;
     interior_of = mg_dvm_new_array("[C", 50);
     interior = (mg_addr)interior_of->u.arr.data + 20;
@@ -163,25 +163,25 @@ static void test_gc_parallel(void)
     mg_dvm_add_root(&g_graph);
     for (i = 0; i < 400; i++) {
         mg_jobj *row = mg_dvm_new_array("[Ljava/lang/Object;", 300);
-        g_graph->u.oarr.v[i] = row;
+        mg_dvm_ref_store(&g_graph->u.oarr.v[i], row);
         for (k = 0; k < 300; k++) {
             mg_jobj *v = mg_dvm_new_array("[I", 3);
             ((i32 *)v->u.arr.data)[0] = (i32)i;
             ((i32 *)v->u.arr.data)[1] = (i32)k;
             ((i32 *)v->u.arr.data)[2] = (i32)(i * k);
-            row->u.oarr.v[k] = v;
+            mg_dvm_ref_store(&row->u.oarr.v[k], v);
             if (!(k & 7)) mg_dvm_new_array("[B", 24);           /* garbage among them */
         }
     }
     for (i = 20000; i-- > 0;) {
         mg_jobj *node = mg_dvm_new_array("[Ljava/lang/Object;", 2), *place;
-        node->u.oarr.v[0] = chain;
+        mg_dvm_ref_store(&node->u.oarr.v[0], chain);
         chain = node;
         place = mg_dvm_new_array("[I", 1);
         ((i32 *)place->u.arr.data)[0] = (i32)i;
-        node->u.oarr.v[1] = place;
+        mg_dvm_ref_store(&node->u.oarr.v[1], place);
     }
-    g_graph->u.oarr.v[400] = chain;
+    mg_dvm_ref_store(&g_graph->u.oarr.v[400], chain);
     chain = NULL;
     for (round = 0; round < 3; round++) {
         CHECK(mg_dvm_gc("the parallel test", &r));
@@ -197,9 +197,8 @@ static void test_gc_parallel(void)
 /*
  * Marking alongside the app (mg_dvm_gc.c): collections asked for by allocation while three threads move arrays about a
  * graph that one root holds -- swapping two of its rows' elements, putting a new array where one was -- and make garbage.
- * Every array still held reads as it was written at the end (the tests' poison would show one freed while held). No page is
- * watched here, and the second stop looks at every marked object again: what this checks is that nothing a thread moved
- * while the collector marked is lost, and that the collections did run alongside, not that the host's watch sees writes.
+ * Every array still held reads as it was written at the end (the tests' poison would show one freed while held). Reference
+ * writes use the same barrier as runtime stores, so this also exercises the no-page-watch path.
  */
 #define ALONG_ROWS 64
 #define ALONG_COLS 64
@@ -253,13 +252,13 @@ static MG_HOSTCB void along_main(void *p)
         rowb = g_along->u.oarr.v[rb];
         /* Read from one, the other let go of, then written into the first: an array held a moment by this thread alone. */
         va = rowa->u.oarr.v[ca];
-        rowa->u.oarr.v[ca] = NULL;
+        mg_dvm_ref_store(&rowa->u.oarr.v[ca], NULL);
         vb = rowb->u.oarr.v[cb];
-        rowb->u.oarr.v[cb] = NULL;
+        mg_dvm_ref_store(&rowb->u.oarr.v[cb], NULL);
         mg_dvm_new_array("[B", 200);                      /* garbage, and a collection asked for now and then */
-        rowb->u.oarr.v[cb] = va ? va : along_new(n);
-        rowa->u.oarr.v[ca] = vb ? vb : along_new(n);
-        if (!(++n & 7)) rowa->u.oarr.v[ca] = along_new(n);
+        mg_dvm_ref_store(&rowb->u.oarr.v[cb], va ? va : along_new(n));
+        mg_dvm_ref_store(&rowa->u.oarr.v[ca], vb ? vb : along_new(n));
+        if (!(++n & 7)) mg_dvm_ref_store(&rowa->u.oarr.v[ca], along_new(n));
     }
     mg_atomic_add(&g_along_done, 1);
 }
@@ -274,8 +273,9 @@ static void test_gc_alongside(void)
     mg_dvm_add_root(&g_along);
     for (i = 0; i < ALONG_ROWS; i++) {
         mg_jobj *row = mg_dvm_new_array("[Ljava/lang/Object;", ALONG_COLS);
-        g_along->u.oarr.v[i] = row;
-        for (k = 0; k < ALONG_COLS; k++) row->u.oarr.v[k] = along_new(i * ALONG_COLS + k);
+        mg_dvm_ref_store(&g_along->u.oarr.v[i], row);
+        for (k = 0; k < ALONG_COLS; k++)
+            mg_dvm_ref_store(&row->u.oarr.v[k], along_new(i * ALONG_COLS + k));
     }
     mg_dvm_gc_totals(&before, &pause);
     mg_dvm_gc_set_alongside(true);
@@ -365,8 +365,10 @@ static void test_gc_class_report(void)
     say("the collector: the live objects by class");
     g_classes_held = mg_dvm_new_array("[Ljava/lang/Object;", 36 + 40000);
     mg_dvm_add_root(&g_classes_held);
-    for (i = 0; i < 36; i++) g_classes_held->u.oarr.v[i] = mg_dvm_new_array("[B", 1 << 20);
-    for (i = 0; i < 40000; i++) g_classes_held->u.oarr.v[36 + i] = mg_dvm_new_array("[I", 16);
+    for (i = 0; i < 36; i++)
+        mg_dvm_ref_store(&g_classes_held->u.oarr.v[i], mg_dvm_new_array("[B", 1 << 20));
+    for (i = 0; i < 40000; i++)
+        mg_dvm_ref_store(&g_classes_held->u.oarr.v[36 + i], mg_dvm_new_array("[I", 16));
     CHECK(mg_dvm_gc("test classes", &r));
     mg_dvm_heap_lock();
     said = mg_dvm_heap_class_report(report, sizeof(report), 10, 0);
@@ -505,7 +507,7 @@ static MG_HOSTCB void near_main(void *p)
         made += (u32)size + 32;
         if (!(++n & 7)) {
             u32 row = (seed >> 4) % NEAR_ROWS, col = (seed >> 13) % NEAR_COLS;
-            g_near->u.oarr.v[row]->u.oarr.v[col] = near_new(row, col);
+            mg_dvm_ref_store(&g_near->u.oarr.v[row]->u.oarr.v[col], near_new(row, col));
         }
         if (made >= 64u << 10) {
             mg_atomic_add(&g_near_made_kb, (i32)(made >> 10));
@@ -539,8 +541,8 @@ static MG_HOSTCB void near_driver(void *p)
     mg_dvm_add_root(&g_near);
     for (row = 0; row < NEAR_ROWS; row++) {
         mg_jobj *rw = mg_dvm_new_array("[Ljava/lang/Object;", NEAR_COLS);
-        g_near->u.oarr.v[row] = rw;
-        for (col = 0; col < NEAR_COLS; col++) rw->u.oarr.v[col] = near_new(row, col);
+        mg_dvm_ref_store(&g_near->u.oarr.v[row], rw);
+        for (col = 0; col < NEAR_COLS; col++) mg_dvm_ref_store(&rw->u.oarr.v[col], near_new(row, col));
     }
     n->collected = mg_dvm_gc("test near live, before", &r) && n->collected;
     mg_dvm_gc_totals(&n->before, &pause);

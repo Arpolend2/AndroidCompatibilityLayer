@@ -177,7 +177,22 @@ MEGLER_API bool megler_file_by_handle(const char *path, megler_handle_opener ope
  * icon the bundle came with.
  */
 MEGLER_API char *megler_apk_report_splits(const char *apk_path, const char *splits_dir);
+/* Whether the app's DEX files (base APK and splits) name android.webkit.WebView: 1 yes, 0 no, -1 the APK cannot be read.
+ * Read once when a standalone RPM is made: only such apps start the system web engine. */
+MEGLER_API int megler_apk_uses_webview(const char *apk_path, const char *splits_dir);
 MEGLER_API bool megler_apk_icon_splits(const char *apk_path, const char *splits_dir, uint8_t **data, size_t *size);
+
+/* Best launcher drawable for a splash: XML is drawn at pixel_size, while raster
+ * images retain their original resolution. The caller frees data with megler_free. */
+MEGLER_API bool megler_apk_splash_icon_splits(const char *apk_path, const char *splits_dir,
+                                              int pixel_size, uint8_t **data, size_t *size);
+
+/* The launcher adaptive icon's unmasked foreground and background as PNGs.
+ * Both buffers are owned by the caller and freed with megler_free. False if
+ * either layer cannot be drawn; the ordinary launcher icon remains available. */
+MEGLER_API bool megler_apk_adaptive_icon_splits(const char *apk_path, const char *splits_dir,
+                                                uint8_t **foreground, size_t *foreground_size,
+                                                uint8_t **background, size_t *background_size);
 
 /*
  * An app's activities as another app's launcher sees them (megler.PhoneApps; the shell writes them beside the list of the
@@ -1358,6 +1373,45 @@ enum { MEGLER_GFX_CLIP_DIFFERENCE = 0, MEGLER_GFX_CLIP_INTERSECT = 1 };
 enum { MEGLER_GFX_TILE_CLAMP = 0, MEGLER_GFX_TILE_REPEAT = 1, MEGLER_GFX_TILE_MIRROR = 2 };
 enum { MEGLER_GFX_SANS = 0, MEGLER_GFX_SERIF = 1, MEGLER_GFX_MONOSPACE = 2 };
 enum { MEGLER_GFX_JPEG = 0, MEGLER_GFX_PNG = 1 };
+enum {
+    MEGLER_GFX_CONTROL_BUTTON = 1,
+    MEGLER_GFX_CONTROL_SWITCH,
+    MEGLER_GFX_CONTROL_RADIO,
+    MEGLER_GFX_CONTROL_CHECKBOX,
+    MEGLER_GFX_CONTROL_PROGRESS,
+    MEGLER_GFX_CONTROL_SLIDER,
+    MEGLER_GFX_CONTROL_TEXT_FIELD,
+    MEGLER_GFX_CONTROL_COMBOBOX,
+    MEGLER_GFX_CONTROL_BACKGROUND,
+    MEGLER_GFX_CONTROL_BUSY,
+    MEGLER_GFX_SEMANTIC_BEGIN,
+    MEGLER_GFX_SEMANTIC_END,
+    MEGLER_GFX_CONTROL_REFRESH_TARGET,
+    MEGLER_GFX_CONTROL_REFRESH_TARGET_END,
+    MEGLER_GFX_CONTROL_PANEL = 16,
+    MEGLER_GFX_CONTROL_PANEL_HIGHLIGHT = 17,
+    MEGLER_GFX_CONTROL_WIDGET_BUSY = 18,
+    MEGLER_GFX_CONTROL_WIDGET_PROGRESS = 19,
+    MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE = 20,
+    MEGLER_GFX_CONTROL_WEBVIEW = 21
+};
+enum {
+    MEGLER_GFX_SEMANTIC_PAGE_TITLE = 1, MEGLER_GFX_SEMANTIC_SECTION_TITLE = 2,
+    MEGLER_GFX_SEMANTIC_BUTTON_TEXT = 3, MEGLER_GFX_SEMANTIC_EDIT_TEXT = 4,
+    MEGLER_GFX_SEMANTIC_TOP_PANEL = 5, MEGLER_GFX_SEMANTIC_BOTTOM_PANEL = 6,
+    MEGLER_GFX_SEMANTIC_PANEL_ICON = 7, MEGLER_GFX_SEMANTIC_PANEL_ICON_ACTIVE = 8,
+    MEGLER_GFX_SEMANTIC_PANEL_TEXT = 9, MEGLER_GFX_SEMANTIC_PANEL_RIPPLE = 10,
+    MEGLER_GFX_SEMANTIC_PANEL_PAGE_TITLE = 11
+};
+enum {
+    MEGLER_GFX_CONTROL_ENABLED = 1,
+    MEGLER_GFX_CONTROL_ACTIVE = 2,
+    MEGLER_GFX_CONTROL_CHECKED = 4,
+    MEGLER_GFX_CONTROL_RTL = 8,
+    MEGLER_GFX_CONTROL_FALLBACK_COLOR = 16,
+    MEGLER_GFX_CONTROL_FALLBACK_SHAPE = 32,
+    MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE = 64
+};
 
 typedef struct megler_gfx_paint {
     uint32_t color;                    /* 0xAARRGGBB, not premultiplied; its alpha is the paint's alpha */
@@ -1479,6 +1533,51 @@ typedef struct megler_gfx_host {
     void *(MEGLER_CB *egl_surface_new)(void *user, void *display, void *config,
                                       int width, int height, void **token);
     void (MEGLER_CB *egl_surface_free)(void *user, void *token);
+    /*
+     * Optional screen-only scene presentation. For Gfx.frame, begin_scene_frame
+     * starts a complete ordered command stream before the display list is
+     * replayed. present_scene_frame submits that stream instead of presenting
+     * the screen bitmap. Offscreen bitmaps and Gfx.present are unaffected.
+     * A false present result is reported; it never falls back to a full-frame
+     * bitmap presentation.
+     */
+    void (MEGLER_CB *begin_scene_frame)(void *user, void *canvas, int width, int height);
+    bool (MEGLER_CB *present_scene_frame)(void *user, void *canvas, int width, int height);
+    void (MEGLER_CB *draw_native_control)(void *user, void *canvas, int kind, float left, float top,
+                                         float width, float height, float value, float secondary,
+                                         int flags, uint32_t color);
+    /* A screen-only command canvas with no pixel buffer or GPU bitmap backing. */
+    void *(MEGLER_CB *canvas_new_scene)(void *user, int width, int height);
+    /*
+     * Identity of the next recorded scene operation. The path is valid only
+     * during this call; it distinguishes repeated visits to the same node.
+     * A single operation may emit several drawing callbacks.
+     */
+    void (MEGLER_CB *scene_operation_identity)(void *user, void *canvas,
+                                                const uint64_t *path, int length);
+    /* Returns true only if a native control was accepted by this scene canvas. */
+    bool (MEGLER_CB *try_draw_native_control)(void *user, void *canvas, int kind, float left, float top,
+                                              float width, float height, float value, float secondary,
+                                              int flags, uint32_t color);
+    /* Optional immutable GPU bitmap snapshot for screen-only scenes. The
+       snapshot is independent of later writes to the bitmap and stays valid
+       until bitmap_scene_snapshot_free. */
+    void *(MEGLER_CB *bitmap_scene_snapshot)(void *user, uint32_t id, int width, int height);
+    void (MEGLER_CB *bitmap_scene_snapshot_free)(void *user, void *snapshot);
+    /* Appends a snapshot to a screen-only scene. False leaves the scene
+       unchanged; the core then materializes the snapshot for CPU drawing. */
+    bool (MEGLER_CB *draw_bitmap_scene_snapshot)(void *user, void *canvas, void *snapshot,
+                                                  int width, int height, const float *src,
+                                                  const float *dst, const megler_gfx_paint *paint);
+    /* Brings an immutable snapshot into canonical BGRA memory for operations
+       the scene host cannot render directly from its GPU image. */
+    bool (MEGLER_CB *bitmap_scene_snapshot_readback)(void *user, void *snapshot, void *pixels,
+                                                      int width, int height, int stride);
+    /* Begin a conditional control while retaining every following draw until end. */
+    bool (MEGLER_CB *begin_native_control_fallback)(void *user, void *canvas, int kind, float left, float top,
+                                                     float width, float height, float value, float secondary,
+                                                     int flags, uint32_t color);
+    void (MEGLER_CB *end_native_control_fallback)(void *user, void *canvas);
 } megler_gfx_host;
 
 /*
@@ -1663,6 +1762,10 @@ typedef struct megler_display_host {
  *                See megler_pick_request. It comes on the app's main thread and returns at once: true when the shell will
  *                answer (megler_pick_done, once), false when it will not (a picker is up already, or there is none) -- the
  *                app is then told the user backed out. Left NULL: every such request is answered so.
+ *   open_image   A photo to show in the native viewer: a readable host file and its image MIME type. Called on a worker
+ *                thread; the shell may copy it to storage accessible to the viewer. True: the request was accepted,
+ *                not necessarily opened. The shell reports the actual launch outcome through megler_pick_done(id,
+ *                MEGLER_PICK_OK or MEGLER_PICK_FAILED, 0, NULL). A missing callback leaves Android image intents alone.
  */
 enum { MEGLER_PERMISSION_UNDECIDED = 0, MEGLER_PERMISSION_GRANTED = 1, MEGLER_PERMISSION_DENIED = 2, MEGLER_PERMISSION_DENIED_FIXED = 3 };
 
@@ -1718,9 +1821,45 @@ typedef struct megler_system_host {
     bool (MEGLER_CB *uninstall_app)(void *user, const char *package);
     int (MEGLER_CB *permission)(void *user, const char *group, bool ask);
     bool (MEGLER_CB *pick)(void *user, const megler_pick_request *request);
+    bool (MEGLER_CB *open_image)(void *user, unsigned id, const char *host_path, const char *mime);
 } megler_system_host;
 
-enum { MEGLER_NOTIFICATION_POST = 1, MEGLER_NOTIFICATION_CANCEL = 2, MEGLER_NOTIFICATION_CANCEL_ALL = 3 };
+enum { MEGLER_UI_OPEN = 1, MEGLER_UI_UPDATE = 2, MEGLER_UI_CLOSE = 3,
+       MEGLER_UI_TOAST_OPEN = 4, MEGLER_UI_TOAST_CLOSE = 5,
+       MEGLER_UI_APPBAR_OPEN = 6, MEGLER_UI_APPBAR_UPDATE = 7, MEGLER_UI_APPBAR_CLOSE = 8,
+       /* android.webkit.WebView shown by the shell's own web engine: JSON state and commands from the app; the shell
+        * answers with megler_ui_text_action JSON events and MEGLER_UI_FAILED when the view is lost. */
+       MEGLER_UI_WEBVIEW_OPEN = 9, MEGLER_UI_WEBVIEW_UPDATE = 10, MEGLER_UI_WEBVIEW_CLOSE = 11,
+       /* A profile request does not require an open browser or an Android UI event loop. */
+       MEGLER_UI_WEBVIEW_PROFILE_REQUEST = 12 };
+enum { MEGLER_UI_MAX_PAYLOAD_BYTES = 1024 * 1024 };
+enum { MEGLER_UI_SELECT = 1, MEGLER_UI_DISMISS = 2, MEGLER_UI_BACK = 3, MEGLER_UI_FAILED = 4 };
+/* Out-of-band WebSettings reply, not an Android UI event. Bits: JS=1, images=2, third-party cookies=4. */
+enum { MEGLER_UI_WEBVIEW_PROFILE = 6 };
+typedef bool (MEGLER_CB *megler_ui_request)(void *user, int operation, int id, const char *payload);
+/* Registration does not change megler_run_config's ABI. The callback copies payload before returning.
+ * The owner must unregister with the same user before its storage is destroyed. */
+MEGLER_API bool megler_set_ui_host(void *user, megler_ui_request request);
+MEGLER_API bool megler_ui_action(int id, int action, int value);
+/* Text actions share the input-event ordering; false means the caller must retain and retry the payload. */
+MEGLER_API bool megler_ui_text_action(int id, const char *payload);
+/* Whether the shell can show android.webkit.WebView with its native web engine; set before the app creates a WebView. */
+MEGLER_API void megler_set_webview_available(bool available);
+/* Called before starting the guest, using the Chromium version of the CEF-linked launcher. */
+MEGLER_API void megler_set_webview_engine_version(int major, int minor, int build, int patch);
+/* Completes a profile request directly. id=0 and reply=NULL cancel all outstanding requests. */
+MEGLER_API bool megler_webview_profile_result(int id, const char *reply);
+typedef void (MEGLER_CB *megler_webview_reply)(void *user, const char *reply);
+/* A call the web page makes into the app (a @JavascriptInterface method, shouldOverrideUrlLoading) that the page waits
+ * for. Any thread but the app's own may ask; the app answers on its WebView bridge thread. When true, `reply` was called
+ * with the app's JSON answer before return; false when there is no app, no free call slot or no answer in timeout_ms. */
+MEGLER_API bool megler_webview_call(const char *request, unsigned timeout_ms, megler_webview_reply reply, void *user);
+
+enum {
+    MEGLER_NOTIFICATION_POST = 1, MEGLER_NOTIFICATION_CANCEL = 2, MEGLER_NOTIFICATION_CANCEL_ALL = 3,
+    /* Forget this package/tag/id on the cover only; do not post or close a system notification. */
+    MEGLER_NOTIFICATION_INVALIDATE_COVER = 4
+};
 enum {
     MEGLER_NOTIFICATION_IMPORTANCE_MIN = 1, MEGLER_NOTIFICATION_IMPORTANCE_LOW = 2,
     MEGLER_NOTIFICATION_IMPORTANCE_DEFAULT = 3, MEGLER_NOTIFICATION_IMPORTANCE_HIGH = 4,
@@ -1733,6 +1872,10 @@ typedef struct megler_notification_host {
     bool (MEGLER_CB *send_detailed)(void *user, const char *package, const char *tag, int id,
                                     const char *title, const char *body, int flags, int max,
                                     int progress, bool indeterminate, int importance, bool silent);
+    bool (MEGLER_CB *send_visible)(void *user, const char *package, const char *tag, int id,
+                                   const char *title, const char *body, int flags, int max,
+                                   int progress, bool indeterminate, int importance, bool silent,
+                                   int visibility);
 } megler_notification_host;
 
 /*
@@ -2255,6 +2398,16 @@ MEGLER_API bool megler_running(void);
 MEGLER_API bool megler_set_camera_storage_alias(const char *package, bool enabled);
 /* Set optional still-image callbacks for the next app; NULL disables them. False while an app runs or the host is invalid. */
 MEGLER_API bool megler_set_camera_capture_host(const megler_camera_capture_host *host);
+/* Optional process-local observer for Java activity frame ownership. */
+/* Positive: push (2 means no safe capture); negative: pop that many; zero: reset. */
+enum { MEGLER_FRAME_RESET = 0, MEGLER_FRAME_PUSH = 1, MEGLER_FRAME_PUSH_UNAVAILABLE = 2 };
+typedef void (MEGLER_CB *megler_activity_frame_observer)(void *user, int generation, int transition);
+MEGLER_API bool megler_set_activity_frame_observer(void *user, megler_activity_frame_observer observer);
+/* Generation of the Java frame currently being presented on this thread, or 0 for other presentations. */
+MEGLER_API int megler_current_activity_frame(void);
+/* Optional process-local source of themed icon PNGs. The callback must finish writing before returning. */
+typedef bool (MEGLER_CB *megler_theme_icon_read)(void *user, const char *icon_name, megler_gfx_write write, void *sink);
+MEGLER_API void megler_set_theme_icon_source(void *user, megler_theme_icon_read read);
 MEGLER_API const char *megler_last_error(void);
 /*
  * Where another thread of the process stands, in one line: its pc and lr, and the ways back into a module or into Android
@@ -2291,12 +2444,21 @@ MEGLER_API void megler_key(int android_keycode, bool down);
  *   MEGLER_BACK_ENDED  the app finished its last activity with it, and ends.
  * quiet_ms is how long an app that showed nothing new is given: one whose Back goes on to JavaScript or Dart (React Native,
  * Flutter) sends itself to the back from there a little later. One that does it later than that, or calls moveTaskToBack
- * by itself, has the next Back -- within five seconds and with no touch between -- answered MEGLER_BACK_LEAVE at once,
- * without the app. Blocks the calling thread (the shell's UI thread is fine: the app's main thread answers, and the host
+ * by itself, is reported to the background observer if registered; otherwise the next Back -- within five seconds and
+ * with no touch between -- is answered MEGLER_BACK_LEAVE at once, without the app. Blocks the calling thread (the shell's UI
+ * thread is fine: the app's main thread answers, and the host
  * functions it calls meanwhile never wait for that thread). For an app that is not Java: megler_key(4) twice, TAKEN.
  */
 enum { MEGLER_BACK_TAKEN = 0, MEGLER_BACK_LEAVE = 1, MEGLER_BACK_ENDED = 2 };
 MEGLER_API int megler_back(unsigned quiet_ms, unsigned max_ms);
+/*
+ * Optional process-local notification when a Java app moves to the background
+ * without a megler_back call waiting. It runs on an Android thread and must
+ * not call back into this registration API. Unregister with the same user
+ * before destroying it. With an observer, this event is not replayed by Back.
+ */
+typedef void (MEGLER_CB *megler_background_observer)(void *user);
+MEGLER_API bool megler_set_background_observer(void *user, megler_background_observer observer);
 /* The touch keyboard's half of text entry, for a Java app: see megler_keyboard_host. Any thread. */
 MEGLER_API void megler_text_commit(const char *utf8);
 MEGLER_API void megler_text_key(int key);
@@ -2383,19 +2545,33 @@ MEGLER_API void megler_set_timezone(const char *id);
 MEGLER_API void megler_set_locale(const char *tag);
 
 /*
- * The phone's look, for a Java app. `accent_argb` is the phone's accent colour (Windows' UISettings Accent): Android's
- * DeviceDefault and Material themes give it as their colorAccent -- switches, check boxes, progress bars, a dialog's
- * buttons -- as do AppCompat's when the app names no accent of its own, and Material You's system colours
- * (android.R.color.system_*, which Material 3's dynamic colours are) are made from it (megler_palette_tone). `night`
- * is Configuration.uiMode's night bit, which an app's DayNight theme follows. Before megler_run: an app reads them as it
- * starts. Until the first call there is no accent (Android's own teal; Google's blue for the system colours) and no night.
+ * The phone's look, for a Java app. `accent_argb` is the host's accent for native controls, not an override of Android
+ * resource colours. `night` is Configuration.uiMode's night bit, which an app's DayNight theme follows.
+ * Before megler_run: an app reads them as it starts.
  */
 MEGLER_API void megler_set_theme(uint32_t accent_argb, bool night);
+/* The active Aurora theme's opaque overlay background, used for Android surfaces. Zero when unavailable. */
+MEGLER_API void megler_set_theme_background(uint32_t background_argb);
+
+/* Native Aurora palette slots, for Material You's system colours only. */
+enum {
+    MEGLER_MATERIAL_BACKGROUND,
+    MEGLER_MATERIAL_PRIMARY,
+    MEGLER_MATERIAL_SECONDARY,
+    MEGLER_MATERIAL_HIGHLIGHT,
+    MEGLER_MATERIAL_SECONDARY_HIGHLIGHT,
+    MEGLER_MATERIAL_HIGHLIGHT_BACKGROUND,
+    MEGLER_MATERIAL_HIGHLIGHT_DIMMER,
+    MEGLER_MATERIAL_ERROR,
+    MEGLER_MATERIAL_COLOR_COUNT
+};
+/* Copy both native schemes, in the slot order above. NULL clears the bridge; application colours are never changed. */
+MEGLER_API void megler_set_material_you_colors(const uint32_t *light, const uint32_t *dark);
 
 /*
  * A colour of Material You's tonal palettes made from a seed colour, roughly as Android 12 makes its system colours of a
  * wallpaper's (core/src/run/mg_palette.c): `palette` one of these, `tone` the lightness from 0 (black) to 100 (white).
- * The framework's android.R.color.system_* are made with it, and a shell may make its own look of the same colours.
+ * A shell may make its own look of these colours. Aurora's Material You bridge uses its native palette instead.
  */
 enum {
     MEGLER_PALETTE_NEUTRAL1 = 0,

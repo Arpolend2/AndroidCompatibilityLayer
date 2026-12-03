@@ -23,6 +23,8 @@ public final class PendingIntent implements android.os.Parcelable {
     private final int mKind;   /* 0 activity, 1 broadcast, 2 service */
     private final int mRequest, mFlags; private final String mCreator;
     private volatile boolean mCanceled;
+    private volatile boolean mConsumed;
+    private volatile long mAlarmRevision;
     private PendingIntent(Context c, Intent i, int kind, int req, int flags, String creator, Intent[] activities, android.os.Bundle options) {
         mContext = c; mIntent = new Intent(i); mKind = kind; mRequest = req; mFlags = flags; mCreator = creator;
         mOptions = options == null ? null : new android.os.Bundle(options);
@@ -54,12 +56,15 @@ public final class PendingIntent implements android.os.Parcelable {
             PendingIntent had = null;
             for (java.util.Iterator<java.lang.ref.WeakReference<PendingIntent>> it = same.iterator(); it.hasNext(); ) {
                 PendingIntent p = it.next().get();
-                if (p == null || p.mCanceled) { it.remove(); continue; }
+                if (p == null || p.mCanceled || p.mConsumed) { it.remove(); continue; }
                 if (p.mKind == kind && p.mRequest == req && p.mCreator.equals(creator) && p.mIntent.filterEquals(i)) had = p;
             }
             if (had != null && (flags & FLAG_CANCEL_CURRENT) != 0) { had.cancel(); had = null; }
             if (had != null) {
-                if ((flags & FLAG_UPDATE_CURRENT) != 0) had.mIntent.replaceExtras(i);
+                if ((flags & FLAG_UPDATE_CURRENT) != 0) {
+                    had.mIntent.replaceExtras(i);
+                    megler.PersistentAlarms.update(had);
+                }
                 return had;
             }
             if ((flags & FLAG_NO_CREATE) != 0) { if (same.isEmpty()) sLive.remove(key); return null; }
@@ -102,7 +107,7 @@ public final class PendingIntent implements android.os.Parcelable {
      */
     public int sendAndReturnResult(Context c, int code, Intent fill, OnFinished f, android.os.Handler h, String requiredPermission, android.os.Bundle options)
             throws CanceledException {
-        if (mCanceled) throw new CanceledException();
+        if (mCanceled || mConsumed) throw new CanceledException();
         final Intent i = new Intent(mIntent);
         if (fill != null) i.putExtras(fill);
         if ((mFlags & FLAG_ONE_SHOT) != 0) cancel();
@@ -139,6 +144,14 @@ public final class PendingIntent implements android.os.Parcelable {
     public void cancel() { mCanceled = true; AlarmManager.meglerCanceled(this); }
     /** The intent it starts or sends (Activity.startIntentSenderForResult). */
     public Intent meglerIntent() { return mIntent; }
+    public int meglerRequestCode() { return mRequest; }
+    public int meglerFlags() { return mFlags; }
+    public boolean meglerIsCanceled() { return mCanceled; }
+    public long meglerAlarmRevision() { return mAlarmRevision; }
+    public void meglerSetAlarmRevision(long revision) { mAlarmRevision = revision; }
+    public void meglerConsumeOneShot() {
+        if ((mFlags & FLAG_ONE_SHOT) != 0) mConsumed = true;
+    }
     /* The package of the context that made it, as Android records it: GmsCore's code in a client's process makes its own with
        its own context, and its task scheduler takes the package of a task's service from this (GcmNetworkManager's "app"). */
     public String getCreatorPackage() {

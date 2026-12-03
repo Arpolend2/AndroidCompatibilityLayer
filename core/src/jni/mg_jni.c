@@ -1774,7 +1774,27 @@ STATIC_FAMILY(Void, void, RET_V)
 static jfield *j_GetFieldID(JNIEnvP e, mg_jobj *cls, const char *name, const char *sig) { (void)e; return get_field(class_of(cls), name, sig, false); }
 static jfield *j_GetStaticFieldID(JNIEnvP e, mg_jobj *cls, const char *name, const char *sig) { (void)e; return get_field(class_of(cls), name, sig, true); }
 
-#define FIELD_FAMILY(Name, ctype, member, GET, SETCONV)                                                        \
+/*
+ * Stores through the collector's barriers, which it needs while it marks alongside the app: a reference into an object
+ * (mg_dvm_ref_store), into a class's statics (mg_dvm_static_ref_store); the rest as they are.
+ */
+static void static_ref_set(jfield *f, mg_jobj *v)
+{
+    if (!f->dvm) {
+        f->has_value = true;
+        f->value.l = v;
+    } else if (mg_dvm_ensure_init(f->dvm->cls)) {
+        mg_dvm_static_ref_store(NULL, f->dvm->cls, &f->dvm->cls->statics[f->dvm->slot].l, v);
+    } else {
+        f->value.l = v;
+    }
+}
+#define SET_VALUE(slot_, member, v_) ((slot_)->member = (v_))
+#define SET_REF(slot_, member, v_) mg_dvm_ref_store(&(slot_)->member, (v_))
+#define SET_STATIC_VALUE(f_, member, v_) (static_slot((f_), false)->member = (v_))
+#define SET_STATIC_REF(f_, member, v_) static_ref_set((f_), (v_))
+
+#define FIELD_FAMILY(Name, ctype, member, GET, SETCONV, SET, SET_STATIC)                                      \
     static ctype j_Get##Name##Field(JNIEnvP e, mg_jobj *o, jfield *f)                                         \
     {                                                                                                         \
         mg_jvalue v;                                                                                          \
@@ -1786,7 +1806,7 @@ static jfield *j_GetStaticFieldID(JNIEnvP e, mg_jobj *cls, const char *name, con
     static void j_Set##Name##Field(JNIEnvP e, mg_jobj *o, jfield *f, ctype value)                             \
     {                                                                                                         \
         (void)e;                                                                                              \
-        if (o && f) instance_slot(o, f)->member = SETCONV(value);                                             \
+        if (o && f) SET(instance_slot(o, f), member, SETCONV(value));                                         \
     }                                                                                                         \
     static ctype j_GetStatic##Name##Field(JNIEnvP e, mg_jobj *c, jfield *f)                                   \
     {                                                                                                         \
@@ -1799,19 +1819,19 @@ static jfield *j_GetStaticFieldID(JNIEnvP e, mg_jobj *cls, const char *name, con
     static void j_SetStatic##Name##Field(JNIEnvP e, mg_jobj *c, jfield *f, ctype value)                       \
     {                                                                                                         \
         (void)e; (void)c;                                                                                     \
-        if (f) static_slot(f, false)->member = SETCONV(value);                                                \
+        if (f) SET_STATIC(f, member, SETCONV(value));                                                         \
     }
 
 #define SAME(x) (x)
-FIELD_FAMILY(Object, mg_jobj *, l, RET_LREF, mg_jni_ref)
-FIELD_FAMILY(Boolean, u8, z, RET_Z, SAME)
-FIELD_FAMILY(Byte, i8, b, RET_B, SAME)
-FIELD_FAMILY(Char, u16, c, RET_C, SAME)
-FIELD_FAMILY(Short, i16, s, RET_S, SAME)
-FIELD_FAMILY(Int, i32, i, RET_I, SAME)
-FIELD_FAMILY(Long, i64, j, RET_J, SAME)
-FIELD_FAMILY(Float, gfloat, f, RET_F, mg_gf)
-FIELD_FAMILY(Double, gdouble, d, RET_D, mg_gd)
+FIELD_FAMILY(Object, mg_jobj *, l, RET_LREF, mg_jni_ref, SET_REF, SET_STATIC_REF)
+FIELD_FAMILY(Boolean, u8, z, RET_Z, SAME, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Byte, i8, b, RET_B, SAME, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Char, u16, c, RET_C, SAME, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Short, i16, s, RET_S, SAME, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Int, i32, i, RET_I, SAME, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Long, i64, j, RET_J, SAME, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Float, gfloat, f, RET_F, mg_gf, SET_VALUE, SET_STATIC_VALUE)
+FIELD_FAMILY(Double, gdouble, d, RET_D, mg_gd, SET_VALUE, SET_STATIC_VALUE)
 
 /* Strings. */
 static mg_jobj *j_NewString(JNIEnvP e, const u16 *chars, i32 len)
@@ -1904,13 +1924,13 @@ static mg_jobj *j_NewObjectArray(JNIEnvP e, i32 len, mg_jobj *cls, mg_jobj *init
             mg_dvm_class *ac = mg_dvm_find_class_scope(name, ec->dvm->scope);
             a = ac ? mg_dvm_alloc_array(ac, len) : NULL;
         } else a = mg_dvm_new_array(name, len);
-        for (i = 0; a && i < len; i++) a->u.oarr.v[i] = init && init->dvm ? init : NULL;
+        for (i = 0; a && i < len; i++) mg_dvm_ref_store(&a->u.oarr.v[i], init && init->dvm ? init : NULL);
         return a;
     }
     a = new_obj(MG_J_OBJ_ARRAY, mg_jni_class(name, NULL));
     a->u.oarr.len = (u32)(len < 0 ? 0 : len);
     a->u.oarr.v = (mg_jobj **)mg_alloc(sizeof(mg_jobj *) * (a->u.oarr.len + 1));
-    for (i = 0; i < len; i++) a->u.oarr.v[i] = mg_jni_ref(init);
+    for (i = 0; i < len; i++) mg_dvm_ref_store(&a->u.oarr.v[i], mg_jni_ref(init));
     return a;
 }
 static mg_jobj *j_GetObjectArrayElement(JNIEnvP e, mg_jobj *a, i32 i)
@@ -1936,7 +1956,8 @@ static void j_SetObjectArrayElement(JNIEnvP e, mg_jobj *a, i32 i, mg_jobj *v)
     }
     mg_jni_ref(v);
     mg_jni_unref(a->u.oarr.v[i]);
-    a->u.oarr.v[i] = v;
+    if (a->dvm) mg_dvm_ref_store(&a->u.oarr.v[i], v);
+    else a->u.oarr.v[i] = v;
 }
 
 #define PRIM_ARRAY(Name, letter)                                                                            \

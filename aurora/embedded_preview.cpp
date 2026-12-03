@@ -6,14 +6,22 @@
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
 #include "preview_gpu.h"
 #endif
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+#include "native_scene_timings.h"
+#endif
 
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QMetaMethod>
 #include <QProcess>
+#include <QQuickWindow>
+#include <QThread>
 #include <QTimer>
 #include <QtEndian>
+#include <atomic>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -22,6 +30,14 @@
 namespace {
 const quint32 maxFrameBytes = 32 * 1024 * 1024;
 const quint32 maxControlBytes = 64 * 1024;
+const int webViewCallOperation = 13;
+const int webViewReplyOperation = 14;
+const int uiHeaderBytes = 6; // 'U', operation, big-endian request ID; remaining bytes are UTF-8.
+
+bool uiPayloadOperation(int operation)
+{
+    return operation == 0 || (operation >= MEGLER_UI_WEBVIEW_OPEN && operation <= webViewReplyOperation);
+}
 
 QByteArray packet(const QByteArray &body)
 {
@@ -130,6 +146,26 @@ bool EmbeddedChannel::send(const QJsonObject &message)
     return true;
 }
 
+bool EmbeddedChannel::sendUiPayload(int operation, int id, const QString &payload)
+{
+    const QByteArray text = payload.toUtf8();
+    if (!uiPayloadOperation(operation) || id <= 0 || text.size() > MEGLER_UI_MAX_PAYLOAD_BYTES) {
+        qWarning("Native UI payload rejected");
+        return false;
+    }
+    QByteArray body(uiHeaderBytes, '\0');
+    body[0] = 'U';
+    body[1] = char(operation);
+    qToBigEndian<quint32>(quint32(id), reinterpret_cast<uchar *>(body.data() + 2));
+    body += text;
+    if (!connected() || m_socket->bytesToWrite() > qint64(maxFrameBytes) ||
+        m_socket->write(packet(body)) != body.size() + 4) {
+        fail(tr("Cannot send preview control message."));
+        return false;
+    }
+    return true;
+}
+
 bool EmbeddedChannel::sendFrame(const QImage &frame)
 {
     const qint64 bytes = qint64(frame.width()) * frame.height() * 4;
@@ -165,6 +201,21 @@ bool EmbeddedChannel::sendFrame(const QImage &frame)
     return true;
 }
 
+bool EmbeddedChannel::sendScene(const QByteArray &scene)
+{
+    if (!connected() || scene.isEmpty() || scene.size() > int(maxFrameBytes) - 1 ||
+        m_socket->bytesToWrite() > qint64(maxFrameBytes) - scene.size() - 1) {
+        fail(tr("Invalid or congested native scene channel."));
+        return false;
+    }
+    const QByteArray output = packet(QByteArray("N") + scene);
+    if (m_socket->write(output) != output.size()) {
+        fail(tr("Cannot send native scene."));
+        return false;
+    }
+    return true;
+}
+
 void EmbeddedChannel::read()
 {
     while (connected() && m_socket->bytesAvailable()) {
@@ -184,6 +235,27 @@ void EmbeddedChannel::read()
                     fail(tr("Invalid preview control message.")); return;
                 }
                 emit message(doc.object());
+            } else if (body[0] == 'U') {
+                if (size < uiHeaderBytes || size > uiHeaderBytes + MEGLER_UI_MAX_PAYLOAD_BYTES ||
+                    !uiPayloadOperation(body[1])) {
+                    fail(tr("Invalid preview control message.")); return;
+                }
+                const quint32 id = qFromBigEndian<quint32>(reinterpret_cast<const uchar *>(body.constData() + 2));
+                if (!id || id > 0x7fffffffu) { fail(tr("Invalid preview control message.")); return; }
+                const int operation = body[1];
+                QJsonObject ui{{QStringLiteral("type"), operation ? QStringLiteral("nativeUiRequest")
+                                                                  : QStringLiteral("nativeUiTextAction")},
+                               {QStringLiteral("id"), int(id)},
+                               {QStringLiteral("payload"), QString::fromUtf8(body.constData() + uiHeaderBytes,
+                                                                           body.size() - uiHeaderBytes)}};
+                if (operation) ui.insert(QStringLiteral("operation"), operation);
+                emit message(ui);
+            } else if (body[0] == 'N' && size > 1) {
+                if (!isSignalConnected(QMetaMethod::fromSignal(&EmbeddedChannel::scene))) {
+                    fail(tr("Native scene transport was not negotiated."));
+                    return;
+                }
+                emit scene(body.mid(1));
             } else if ((body[0] == 'F' && size >= 9) || (body[0] == 'S' && size == 9)) {
                 const uchar *data = reinterpret_cast<const uchar *>(body.constData());
                 const quint32 w = qFromBigEndian<quint32>(data + 1);
@@ -251,34 +323,136 @@ EmbeddedPreview::EmbeddedPreview(QObject *parent)
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
         gpuState()->clear();
 #endif
+        const bool changed = m_frame != image;
         m_frame = image;
+        noteRemoteFrame(changed);
         emit frameChanged();
         command(QStringLiteral("frameAck"));
     });
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    connect(&m_channel, &EmbeddedChannel::scene, this, [this](const QByteArray &data) {
+        PreviewSceneFrame frame;
+        int width = 0, height = 0;
+        QString error;
+        PreviewSceneWire::Stats wire;
+        NativeSceneTimings &timings = NativeSceneTimings::instance();
+        const qint64 decodeStart = timings.now();
+        const bool accepted = m_sceneMode &&
+            m_sceneResources.takeScene(data, &frame, &width, &height, &error, &wire);
+        if (m_sceneMode)
+            timings.sceneWireDecoded(quint64(data.size()), wire.inlineImages, wire.inlineBytes,
+                                     wire.reusedImages, wire.reusedBytes, wire.evictedImages,
+                                     timings.now() - decodeStart, accepted);
+        if (accepted) {
+            setNativeTypedSceneFrame(frame, width, height);
+            const bool firstBackFrame = m_remoteBackWaitingForFrame && !m_remoteBackFrameChanged;
+            noteRemoteFrame(true);
+            if (firstBackFrame) qInfo("Back preview: native scene frame after Back");
+            emit frameChanged();
+            if (!m_sceneLogged) {
+                m_sceneLogged = true;
+                qInfo("Embedded native scene: ordered commands received");
+            }
+        } else {
+            m_sceneResources.clear();
+            if (error.isEmpty()) error = tr("Native scene transport was not negotiated.");
+            m_status = error;
+            emit remoteStatusChanged();
+            emit channelError(error);
+        }
+        command(QStringLiteral("sceneAck"), QJsonObject{
+            {QStringLiteral("accepted"), accepted}, {QStringLiteral("error"), error}});
+    });
     m_gpuTransport.setFrameHandler([this](AuroraDmaBufFrame &&frame) {
         receiveGpuFrame(std::move(frame));
     });
     connect(&m_gpuTransport, &EmbeddedGpuTransport::failed, this, [this](const QString &reason) {
+        const bool sceneMode = m_sceneMode;
+        m_sceneResources.clear();
+        m_sceneMode = false;
+        clearNativeTypedSceneFrame();
         m_suppressCpuFrames.storeRelease(0);
         gpuState()->clear();
+        clearRemoteBackHistory();
         emit frameChanged();
-        if (!m_stopping && !m_restarting)
-            qWarning().noquote() << "Embedded GPU transport unavailable; CPU fallback remains active:" << reason;
+        if (!m_stopping && !m_restarting) {
+            if (sceneMode) {
+                m_status = reason;
+                emit remoteStatusChanged();
+                emit channelError(reason);
+            } else {
+                qWarning().noquote() << "Embedded GPU transport unavailable; CPU fallback remains active:" << reason;
+            }
+        }
     });
     connect(&m_gpuTransport, &EmbeddedGpuTransport::peerDisconnected, this, [this]() {
+        const bool sceneMode = m_sceneMode;
+        m_sceneResources.clear();
+        m_sceneMode = false;
+        clearNativeTypedSceneFrame();
         m_suppressCpuFrames.storeRelease(0);
         gpuState()->clear();
+        clearRemoteBackHistory();
         emit frameChanged();
+        if (sceneMode && !m_stopping && !m_restarting) {
+            m_status = tr("The native scene GPU channel disconnected.");
+            emit remoteStatusChanged();
+            emit channelError(m_status);
+        }
     });
 #endif
     connect(&m_channel, &EmbeddedChannel::failed, this, [this](const QString &error) {
+        cancelWebViewCalls();
+        emit nativeUiHostLost();
+        m_pendingBackRequest = 0;
+        clearRemoteBackHistory();
         if (!m_stopping && !m_restarting) {
             m_status = error;
             emit remoteStatusChanged();
             emit channelError(error);
         }
     });
+}
+
+void EmbeddedPreview::setSurface(PreviewSurface *surface)
+{
+    QObject::disconnect(m_splashSurfaceConnection);
+    PreviewPlayer::setSurface(surface);
+    if (surface) {
+        m_splashSurfaceConnection = connect(surface, &QQuickItem::windowChanged,
+                                             this, &EmbeddedPreview::setSplashWindow);
+    }
+    setSplashWindow(surface ? surface->window() : nullptr);
+}
+
+void EmbeddedPreview::setSplashWindow(QQuickWindow *window)
+{
+    QObject::disconnect(m_splashSyncConnection);
+    QObject::disconnect(m_splashSwapConnection);
+    if (!window) return;
+    const auto synchronized = std::make_shared<std::atomic<int>>(0);
+    m_splashSyncConnection = connect(window, &QQuickWindow::beforeSynchronizing, this,
+        [this, synchronized]() {
+            const bool ready = m_remoteFrameCurrent &&
+                (nativeSceneAvailable() ? nativeSceneReadyForSynchronization() : !m_frame.isNull());
+            synchronized->store(!m_splashPresented && ready ? m_splashGeneration : 0,
+                                std::memory_order_release);
+        }, Qt::DirectConnection);
+    m_splashSwapConnection = connect(window, &QQuickWindow::frameSwapped, this,
+        [this, synchronized]() {
+            const int generation = synchronized->exchange(0, std::memory_order_acq_rel);
+            if (generation && !QMetaObject::invokeMethod(this, "splashFrameSwapped", Qt::QueuedConnection,
+                                                         Q_ARG(int, generation)))
+                qWarning("Embedded splash: could not report the first scene frame");
+        }, Qt::DirectConnection);
+}
+
+void EmbeddedPreview::splashFrameSwapped(int generation)
+{
+    if (generation != m_splashGeneration || m_splashPresented) return;
+    m_splashPresented = true;
+    qInfo("Embedded splash: first scene frame presented");
+    emit splashPresentedChanged();
 }
 
 bool EmbeddedPreview::listen(QProcess *process, QString *error)
@@ -290,8 +464,18 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
     }
     m_process = process;
     m_channel.reset();
+    resetNativeWebViewProfileRequests();
     m_stopping = false;
+    m_pendingBackRequest = 0;
     m_restarting = false;
+    if (m_splashGeneration == 2147483647) m_splashGeneration = 1;
+    else ++m_splashGeneration;
+    if (m_splashPresented) {
+        m_splashPresented = false;
+        emit splashPresentedChanged();
+    }
+    qInfo("Embedded splash: waiting for the first scene frame");
+    clearRemoteBackHistory();
     if (m_keyboard) m_keyboard->start();
     m_frame = QImage();
     m_status = tr("Starting Android app...");
@@ -299,13 +483,21 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     m_gpuTransport.close();
     m_gpuEndpoint.clear();
+    m_sceneResources.clear();
+    m_sceneMode = false;
+    m_sceneLogged = false;
+    clearNativeTypedSceneFrame();
     m_suppressCpuFrames.storeRelease(0);
     if (!m_cpuFrameTransportOnly) {
         m_gpuEndpoint = m_directory.path() + QStringLiteral("/gpu");
         QString gpuError;
         if (!m_gpuTransport.listen(m_gpuEndpoint, -1, &gpuError)) {
-            qWarning().noquote() << "Embedded GPU transport unavailable; CPU fallback remains active:" << gpuError;
+            qWarning().noquote() << "Embedded native scene GPU channel unavailable:" << gpuError;
             m_gpuEndpoint.clear();
+            m_process.clear();
+            if (m_keyboard) m_keyboard->stop();
+            if (error) *error = gpuError;
+            return false;
         }
     }
 #endif
@@ -328,12 +520,18 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
     connect(process, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
             this, [this, process](int, QProcess::ExitStatus) {
         if (m_process != process) return;
+        emit nativeUiHostLost();
         m_server.close();
         m_connectionTimer.stop();
         m_channel.reset();
+        m_pendingBackRequest = 0;
+        clearRemoteBackHistory();
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
         m_gpuTransport.close();
         m_gpuEndpoint.clear();
+        m_sceneResources.clear();
+        m_sceneMode = false;
+        clearNativeTypedSceneFrame();
         gpuState()->clear();
 #endif
         m_process.clear();
@@ -345,12 +543,18 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
     });
     connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
         if (m_process != process || error != QProcess::FailedToStart) return;
+        emit nativeUiHostLost();
         m_server.close();
         m_connectionTimer.stop();
         m_channel.reset();
+        m_pendingBackRequest = 0;
+        clearRemoteBackHistory();
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
         m_gpuTransport.close();
         m_gpuEndpoint.clear();
+        m_sceneResources.clear();
+        m_sceneMode = false;
+        clearNativeTypedSceneFrame();
         gpuState()->clear();
 #endif
         m_process.clear();
@@ -364,6 +568,24 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
 void EmbeddedPreview::receiveGpuFrame(AuroraDmaBufFrame &&frame)
 {
     const quint64 id = frame.id;
+    if (frame.sceneResource) {
+        QString error;
+        const bool accepted = m_sceneMode && m_sceneResources.add(std::move(frame), &error);
+        if (!accepted) {
+            m_sceneResources.clear();
+            qWarning().noquote() << "Embedded scene resource rejected:"
+                                 << (error.isEmpty() ? tr("Native scene was not negotiated.") : error);
+        }
+        if (!m_gpuTransport.sendReply(id, accepted))
+            qWarning("Embedded scene resource acknowledgment could not be sent.");
+        return;
+    }
+    if (m_sceneMode && !frame.probeOnly) {
+        qWarning("Embedded native scene rejected a full-frame GPU presentation.");
+        if (!m_gpuTransport.sendReply(id, false))
+            qWarning("Embedded full-frame rejection could not be sent.");
+        return;
+    }
     if (m_cpuFrameTransportOnly && !frame.probeOnly) {
         qWarning("Embedded GPU probe channel rejected a live frame; CPU output is unchanged.");
         m_gpuTransport.sendReply(id, false);
@@ -415,12 +637,218 @@ void EmbeddedPreview::gpuFrameReady(int width, int height)
         placeholder.fill(Qt::black);
         m_frame = placeholder;
     }
+    noteRemoteFrame(true);
     emit remoteStatusChanged();
     emit frameChanged();
 }
 #endif
 
 QString EmbeddedPreview::endpoint() const { return m_server.fullServerName(); }
+
+void EmbeddedPreview::noteRemoteFrame(bool changed)
+{
+    ++m_remoteFrameRevision;
+    m_remoteFrameCurrent = true;
+    if (m_remoteBackWaitingForFrame && changed) m_remoteBackFrameChanged = true;
+}
+
+void EmbeddedPreview::updateRemoteBackPreview()
+{
+    if (m_remoteBackWaitingForFrame) return;
+    m_remoteBackPreview = m_remoteBackHistory.isEmpty() ? QImage() : m_remoteBackHistory.last();
+    emit backPreviewChanged();
+}
+
+void EmbeddedPreview::clearRemoteBackHistory()
+{
+    const int pendingRequest = m_remoteBackStageAsync ? m_remoteBackStageRequest : 0;
+    ++m_remoteFrameRevision;
+    m_remoteFrameCurrent = false;
+    m_remoteBackHistory.clear();
+    m_remoteBackStagedFrame = QImage();
+    m_remoteBackGrab.clear();
+    m_remoteBackStageRequest = 0;
+    m_remoteBackStageReplied = false;
+    m_remoteBackStageAsync = false;
+    m_remoteBackWaitingForFrame = false;
+    m_remoteBackFrameChanged = false;
+    if (!m_remoteBackPreview.isNull()) {
+        m_remoteBackPreview = QImage();
+        emit backPreviewChanged();
+    }
+    if (pendingRequest)
+        command(QStringLiteral("historyPrepared"), QJsonObject{
+            {QStringLiteral("request"), pendingRequest}, {QStringLiteral("async"), true}});
+}
+
+void EmbeddedPreview::beginBackFrameWait()
+{
+    m_remoteBackWaitingForFrame = true;
+    m_remoteBackFrameChanged = false;
+}
+
+bool EmbeddedPreview::hasFrameAfterGestureBack() const
+{
+    return !m_remoteBackWaitingForFrame || m_remoteBackFrameChanged;
+}
+
+void EmbeddedPreview::endGestureFrameWait()
+{
+    m_remoteBackWaitingForFrame = false;
+    m_remoteBackFrameChanged = false;
+    updateRemoteBackPreview();
+    command(QStringLiteral("endGestureFrameWait"));
+}
+
+void EmbeddedPreview::replyRemoteBackHistory(int request)
+{
+    if (request != m_remoteBackStageRequest || m_remoteBackStageReplied) return;
+    m_remoteBackStageReplied = true;
+    if (m_remoteBackStageAsync) {
+        qInfo("Back preview: snapshot_ms=%lld",
+              static_cast<long long>(m_remoteBackCaptureTimer.elapsed()));
+        finishRemoteBackHistory(request, true);
+        command(QStringLiteral("historyPrepared"), QJsonObject{
+            {QStringLiteral("request"), request}, {QStringLiteral("async"), true}});
+    } else {
+        command(QStringLiteral("historyPrepared"), QJsonObject{{QStringLiteral("request"), request}});
+    }
+}
+
+void EmbeddedPreview::prepareRemoteBackHistory(int request, int transition, bool capture, bool asynchronous)
+{
+    if (m_remoteBackStageRequest) {
+        qWarning("Embedded Back history preparation replaced an unfinished request.");
+        clearRemoteBackHistory();
+    }
+    m_remoteBackStageRequest = request;
+    m_remoteBackStageTransition = transition;
+    m_remoteBackStageReplied = false;
+    m_remoteBackStageAsync = asynchronous;
+    m_remoteBackCaptureTimer.start();
+    m_remoteBackStageGpu = false;
+    m_remoteBackStageScene = false;
+    m_remoteBackStagedFrame = QImage();
+    if (transition != MEGLER_FRAME_PUSH || !capture || !m_remoteFrameCurrent) {
+        replyRemoteBackHistory(request);
+        return;
+    }
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    if (m_sceneMode && nativeSceneAvailable()) {
+        m_remoteBackStageScene = true;
+        const QSize size(nativeSceneWidth(), nativeSceneHeight());
+        QQuickItem *item = nativeSceneCaptureItem();
+        if (size.isEmpty() || qint64(size.width()) * size.height() > 8 * 1024 * 1024 ||
+            !item || !item->window()) {
+            qWarning("Embedded Back native scene capture unavailable.");
+            replyRemoteBackHistory(request);
+            return;
+        }
+        const quint64 revision = m_remoteFrameRevision;
+        QPointer<QQuickItem> capturedItem = item;
+        m_remoteBackGrab = item->grabToImage(size);
+        if (m_remoteBackGrab.isNull()) {
+            qWarning("Embedded Back native scene grab request failed.");
+            replyRemoteBackHistory(request);
+            return;
+        }
+        connect(m_remoteBackGrab.data(), &QQuickItemGrabResult::ready, this,
+                [this, request, revision, size, capturedItem]() {
+            if (request != m_remoteBackStageRequest || m_remoteBackStageReplied) return;
+            const QSharedPointer<QQuickItemGrabResult> grab = m_remoteBackGrab;
+            const QImage image = grab->image();
+            if (revision == m_remoteFrameRevision && m_sceneMode && capturedItem &&
+                capturedItem == nativeSceneCaptureItem() && !image.isNull() && image.size() == size)
+                m_remoteBackStagedFrame = image;
+            else
+                qWarning("Embedded Back native scene capture stale or invalid.");
+            m_remoteBackGrab.clear();
+            replyRemoteBackHistory(request);
+        });
+        QTimer::singleShot(250, this, [this, request]() {
+            if (request != m_remoteBackStageRequest || m_remoteBackStageReplied) return;
+            m_remoteBackGrab.clear();
+            qWarning("Embedded Back native scene capture timed out.");
+            replyRemoteBackHistory(request);
+        });
+        return;
+    }
+#endif
+    if (m_frame.isNull() || qint64(m_frame.width()) * m_frame.height() > 8 * 1024 * 1024) {
+        replyRemoteBackHistory(request);
+        return;
+    }
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    if (m_suppressCpuFrames.loadAcquire()) {
+        m_remoteBackStageGpu = true;
+        PreviewSurface *surface = previewSurface();
+        if (!surface || !gpuState()->canCaptureRemoteCanvas()) {
+            replyRemoteBackHistory(request);
+            return;
+        }
+        const quint64 revision = m_remoteFrameRevision;
+        m_remoteBackGrab = surface->grabToImage(m_frame.size());
+        if (m_remoteBackGrab.isNull()) {
+            replyRemoteBackHistory(request);
+            return;
+        }
+        connect(m_remoteBackGrab.data(), &QQuickItemGrabResult::ready, this, [this, request, revision]() {
+            if (request != m_remoteBackStageRequest || m_remoteBackStageReplied) return;
+            const QSharedPointer<QQuickItemGrabResult> grab = m_remoteBackGrab;
+            const QImage image = grab->image();
+            if (revision == m_remoteFrameRevision && m_suppressCpuFrames.loadAcquire() &&
+                gpuState()->canCaptureRemoteCanvas() && !image.isNull() && image.size() == m_frame.size())
+                m_remoteBackStagedFrame = image;
+            m_remoteBackGrab.clear();
+            replyRemoteBackHistory(request);
+        });
+        QTimer::singleShot(250, this, [this, request]() {
+            if (request != m_remoteBackStageRequest || m_remoteBackStageReplied) return;
+            m_remoteBackGrab.clear();
+            qWarning("Embedded Back GPU frame capture timed out.");
+            replyRemoteBackHistory(request);
+        });
+        return;
+    }
+#endif
+    m_remoteBackStagedFrame = m_frame;
+    replyRemoteBackHistory(request);
+}
+
+void EmbeddedPreview::finishRemoteBackHistory(int request, bool commit)
+{
+    if (request != m_remoteBackStageRequest) {
+        qWarning("Stale embedded Back history completion; history was discarded.");
+        clearRemoteBackHistory();
+        return;
+    }
+    const int transition = m_remoteBackStageTransition;
+    if (!commit || !m_remoteBackStageReplied) {
+        m_remoteBackHistory.clear();
+        qWarning("Embedded Back history transition was not confirmed; history was discarded.");
+    } else if (transition == MEGLER_FRAME_RESET) {
+        m_remoteBackHistory.clear();
+    } else if (transition == MEGLER_FRAME_PUSH || transition == MEGLER_FRAME_PUSH_UNAVAILABLE) {
+        m_remoteBackHistory.append(transition == MEGLER_FRAME_PUSH ? m_remoteBackStagedFrame : QImage());
+        qInfo("Back preview: history push");
+        if (transition == MEGLER_FRAME_PUSH)
+            qInfo("%s", m_remoteBackStagedFrame.isNull() ? "Back preview: previous frame unavailable"
+                  : m_remoteBackStageScene ? "Back preview: previous native scene saved"
+                  : m_remoteBackStageGpu ? "Back preview: previous GPU frame saved"
+                                         : "Back preview: previous CPU frame saved");
+    } else if (transition < 0) {
+        const int count = qMin(-transition, m_remoteBackHistory.size());
+        for (int i = 0; i < count; ++i) m_remoteBackHistory.removeLast();
+        qInfo("Back preview: history pop");
+    }
+    m_remoteFrameCurrent = false;
+    m_remoteBackStagedFrame = QImage();
+    m_remoteBackGrab.clear();
+    m_remoteBackStageRequest = 0;
+    m_remoteBackStageReplied = false;
+    m_remoteBackStageAsync = false;
+    updateRemoteBackPreview();
+}
 
 void EmbeddedPreview::acceptPending()
 {
@@ -441,9 +869,13 @@ void EmbeddedPreview::acceptPending()
             command(QStringLiteral("sharedFrames"), QJsonObject{{QStringLiteral("path"), sharedPath}});
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
         if (!m_gpuEndpoint.isEmpty())
+        {
+            m_sceneMode = nativeSceneRendererRequested();
             command(QStringLiteral("gpuConnect"), QJsonObject{
-                {QStringLiteral("endpoint"), m_gpuEndpoint}
+                {QStringLiteral("endpoint"), m_gpuEndpoint},
+                {QStringLiteral("nativeScene"), m_sceneMode}
             });
+        }
 #endif
         if (m_stopping) {
             command(QStringLiteral("stop"));
@@ -452,6 +884,9 @@ void EmbeddedPreview::acceptPending()
         setRemoteTheme(m_dark, m_accent);
         if (m_width > 0 && m_height > 0) setViewport(m_width, m_height, m_ratio);
         setUiReady(m_ready);
+        setNativeUiReady(m_nativeUiRemoteReady);
+        if (m_remoteWindowPaused)
+            command(QStringLiteral("windowPaused"), QJsonObject{{QStringLiteral("paused"), true}});
     }
 }
 
@@ -489,12 +924,16 @@ void EmbeddedPreview::command(const QString &type, const QJsonObject &values)
     m_channel.send(message);
 }
 
-bool EmbeddedPreview::touch(int phase, float x, float y)
+bool EmbeddedPreview::touch(int phase, float x, float y, int pointer)
 {
     if (!m_channel.connected() || m_stopping) return false;
-    command(QStringLiteral("touch"), QJsonObject{{QStringLiteral("phase"), phase},
+    const bool sent = m_channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("touch")},
+            {QStringLiteral("phase"), phase},
+            {QStringLiteral("pointer"), pointer},
             {QStringLiteral("x"), double(x)}, {QStringLiteral("y"), double(y)}});
-    return true;
+    if (sent)
+        mirrorNativeSceneTouch(phase, x, y, pointer);
+    return sent;
 }
 
 void EmbeddedPreview::back()
@@ -503,12 +942,60 @@ void EmbeddedPreview::back()
     command(QStringLiteral("back"));
 }
 
+bool EmbeddedPreview::requestGestureBack()
+{
+    if (!m_channel.connected() || m_stopping || m_pendingBackRequest) return false;
+    if (m_keyboard && m_keyboard->back()) return false;
+    m_backRequestSerial = m_backRequestSerial == 2147483647 ? 1 : m_backRequestSerial + 1;
+    const int request = m_backRequestSerial;
+    if (!m_channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("gestureBack")},
+                                    {QStringLiteral("request"), request}}))
+        return false;
+    m_pendingBackRequest = request;
+    m_ignorePendingBackResult = false;
+    beginBackFrameWait();
+    return true;
+}
+
+bool EmbeddedPreview::setBackWindowPaused(bool paused)
+{
+    if (m_stopping) return false;
+    if (!paused) m_storeBackgroundNotified = false;
+    m_remoteWindowPaused = paused;
+    if (!m_channel.connected()) {
+        qWarning("Embedded preview: window pause will be applied when the worker reconnects.");
+        return true;
+    }
+    if (!m_channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("windowPaused")},
+                                    {QStringLiteral("paused"), paused}}))
+        qWarning("Embedded preview: cannot send window pause state; it will be retried on reconnect.");
+    return true;
+}
+
+void EmbeddedPreview::returnToManagerAfterBack()
+{
+    if (!backLeaveToManager() || m_stopping) return;
+    minimizeAfterBack();
+    qInfo("Embedded preview: returning to manager after Android Back.");
+    emit returnToManagerRequested();
+}
+
+bool EmbeddedPreview::setStorePageActive(bool active)
+{
+    if (!backLeaveToManager()) return false;
+    if (!active && m_pendingBackRequest) m_ignorePendingBackResult = true;
+    return setBackWindowPaused(!active);
+}
+
 void EmbeddedPreview::setViewport(qreal width, qreal height, qreal ratio, int rotation)
 {
     if (width <= 0 || height <= 0 || ratio <= 0 || rotation < -1 || rotation > 3) {
         PreviewPlayer::setViewport(width, height, ratio, rotation);
         return;
     }
+    if (width != m_width || height != m_height || ratio != m_ratio ||
+        (rotation >= 0 && rotation != displayRotation()))
+        clearRemoteBackHistory();
     PreviewPlayer::setViewport(width, height, ratio, rotation);
     m_width = width; m_height = height; m_ratio = ratio;
     command(QStringLiteral("viewport"), QJsonObject{{QStringLiteral("width"), width},
@@ -523,6 +1010,7 @@ void EmbeddedPreview::setDisplayRotation(int rotation)
         return;
     }
     if (rotation == displayRotation()) return;
+    clearRemoteBackHistory();
     PreviewPlayer::setDisplayRotation(rotation);
     if (m_width > 0 && m_height > 0) setViewport(m_width, m_height, m_ratio);
 }
@@ -531,6 +1019,9 @@ void EmbeddedPreview::stop()
 {
     if (m_stopping) return;
     m_stopping = true;
+    cancelWebViewCalls();
+    m_pendingBackRequest = 0;
+    clearRemoteBackHistory();
     if (m_keyboard) m_keyboard->stop();
     command(QStringLiteral("stop"));
     QPointer<QProcess> process = m_process;
@@ -545,6 +1036,7 @@ void EmbeddedPreview::stop()
 void EmbeddedPreview::expectRestart()
 {
     m_restarting = true;
+    clearRemoteBackHistory();
     m_status = tr("Restarting Android app...");
     emit remoteStatusChanged();
 }
@@ -567,6 +1059,75 @@ void EmbeddedPreview::setUiReady(bool ready)
     m_ready = ready;
     command(QStringLiteral("uiReady"), QJsonObject{{QStringLiteral("ready"), ready},
             {QStringLiteral("pickerMultiple"), true}, {QStringLiteral("pickerPhoto"), true}});
+}
+
+void EmbeddedPreview::setNativeUiReady(bool ready)
+{
+    if (!ready) resetNativeWebViewProfileRequests();
+    m_nativeUiRemoteReady = ready;
+    command(QStringLiteral("nativeUiReady"), QJsonObject{{QStringLiteral("ready"), ready}});
+}
+
+bool EmbeddedPreview::nativeUiAction(int id, int action, int value)
+{
+    if (deferNativeTextAction(id, action, value)) return true;
+    if (!m_channel.connected() || m_stopping) return false;
+    return m_channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("nativeUiAction")},
+            {QStringLiteral("id"), id}, {QStringLiteral("action"), action}, {QStringLiteral("value"), value}});
+}
+
+bool EmbeddedPreview::nativeUiTextAction(int id, const QString &payload)
+{
+    return m_channel.connected() && !m_stopping && m_channel.sendUiPayload(0, id, payload);
+}
+
+bool EmbeddedPreview::nativeWebViewProfileResult(int id, const QString &reply)
+{
+    return m_channel.connected() && !m_stopping
+            && m_channel.sendUiPayload(MEGLER_UI_WEBVIEW_PROFILE_REQUEST, id, reply);
+}
+
+QString EmbeddedPreview::nativeWebViewCall(int id, const QString &request)
+{
+    const QString payload = QString::number(id) + QLatin1Char('\n') + request;
+    if (!m_channel.connected() || m_stopping || id <= 0 || request.isEmpty()
+            || payload.toUtf8().size() > MEGLER_UI_MAX_PAYLOAD_BYTES || m_pendingWebViewCalls.size() >= 16) return QString();
+
+    do {
+        m_webViewCallSerial = m_webViewCallSerial == 2147483647 ? 1 : m_webViewCallSerial + 1;
+    } while (m_pendingWebViewCalls.contains(m_webViewCallSerial));
+    const int token = m_webViewCallSerial;
+    QPointer<EmbeddedPreview> self(this);
+    QEventLoop loop;
+    PendingWebViewCall pending;
+    pending.loop = &loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    m_pendingWebViewCalls.insert(token, &pending);
+    if (!m_channel.sendUiPayload(webViewCallOperation, token, payload)) {
+        m_pendingWebViewCalls.remove(token);
+        return QString();
+    }
+    timeout.start(5000);
+    if (!pending.completed) loop.exec();
+    if (!self) return QString();
+    m_pendingWebViewCalls.remove(token);
+    return pending.succeeded ? pending.reply : QString();
+}
+
+void EmbeddedPreview::cancelWebViewCalls()
+{
+    for (PendingWebViewCall *pending : m_pendingWebViewCalls) {
+        pending->succeeded = false;
+        pending->completed = true;
+        if (pending->loop) pending->loop->quit();
+    }
+}
+
+void EmbeddedPreview::nativeUiClosed(int id)
+{
+    command(QStringLiteral("nativeUiClosed"), QJsonObject{{QStringLiteral("id"), id}});
 }
 
 void EmbeddedPreview::selected(const QString &token, const QString &path)
@@ -599,14 +1160,80 @@ void EmbeddedPreview::showFailed(const QString &token)
 void EmbeddedPreview::receive(const QJsonObject &message)
 {
     const QString type = message.value(QStringLiteral("type")).toString();
+    if (type == QLatin1String("nativeUiRequest")
+            && message.value(QStringLiteral("operation")).toInt() == webViewReplyOperation) {
+        double token;
+        const QJsonValue reply = message.value(QStringLiteral("payload"));
+        if (!number(message, "id", 1, 2147483647, &token) || token != int(token)
+                || !reply.isString() || reply.toString().toUtf8().size() > MEGLER_UI_MAX_PAYLOAD_BYTES) {
+            qWarning("Invalid embedded WebView bridge response.");
+            return;
+        }
+        PendingWebViewCall *pending = m_pendingWebViewCalls.value(int(token), nullptr);
+        if (!pending) {
+            qWarning("Stale embedded WebView bridge response.");
+            return;
+        }
+        pending->succeeded = !reply.toString().isEmpty();
+        pending->completed = true;
+        pending->reply = reply.toString();
+        if (pending->loop) pending->loop->quit();
+        return;
+    }
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     if (type == QLatin1String("gpuFallback")) {
         m_suppressCpuFrames.storeRelease(0);
         gpuState()->clear();
+        clearRemoteBackHistory();
         emit frameChanged();
     } else
 #endif
-    if (type == QLatin1String("shutdownComplete")) {
+    if (type == QLatin1String("historyPrepare")) {
+        double request, transition;
+        const QJsonValue capture = message.value(QStringLiteral("capture"));
+        const QJsonValue asynchronous = message.value(QStringLiteral("async"));
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request) ||
+            !number(message, "transition", -65535, MEGLER_FRAME_PUSH_UNAVAILABLE, &transition) ||
+            transition != int(transition) || !capture.isBool() ||
+            (!asynchronous.isUndefined() && !asynchronous.isBool())) {
+            qWarning("Invalid embedded Back history preparation.");
+            clearRemoteBackHistory();
+            return;
+        }
+        prepareRemoteBackHistory(int(request), int(transition), capture.toBool(),
+                                 asynchronous.toBool(false));
+    } else if (type == QLatin1String("historyCommit") || type == QLatin1String("historyAbort")) {
+        double request;
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request)) {
+            qWarning("Invalid embedded Back history completion.");
+            clearRemoteBackHistory();
+            return;
+        }
+        finishRemoteBackHistory(int(request), type == QLatin1String("historyCommit"));
+    } else if (type == QLatin1String("gestureBackResult")) {
+        double request, result;
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request) ||
+            !number(message, "result", -1, MEGLER_BACK_ENDED, &result) || result != int(result) ||
+            int(request) != m_pendingBackRequest) {
+            qWarning("Invalid or stale embedded gesture Back result.");
+            return;
+        }
+        m_pendingBackRequest = 0;
+        if (m_ignorePendingBackResult) {
+            m_ignorePendingBackResult = false;
+            return;
+        }
+        if (result == MEGLER_BACK_LEAVE && backLeaveToManager()) {
+            if (m_storeBackgroundNotified) return;
+            m_storeBackgroundNotified = true;
+        }
+        if (!m_stopping) emit gestureBackResult(int(result));
+    } else if (type == QLatin1String("appBackgrounded")) {
+        if (backLeaveToManager() && !m_stopping && !m_storeBackgroundNotified) {
+            m_storeBackgroundNotified = true;
+            emit appBackgrounded();
+        }
+    } else if (type == QLatin1String("shutdownComplete")) {
         if (m_stopping) emit shutdownComplete();
     } else if (type == QLatin1String("status")) {
         m_status = message.value(QStringLiteral("status")).toString();
@@ -618,6 +1245,14 @@ void EmbeddedPreview::receive(const QJsonObject &message)
             m_keyboard->showKeyboard(int(kind), int(flags), int(enter));
     } else if (type == QLatin1String("keyboardHide")) {
         if (m_keyboard) m_keyboard->hideKeyboard();
+    } else if (type == QLatin1String("nativeUiRequest")) {
+        double operation, id;
+        const QJsonValue payload = message.value(QStringLiteral("payload"));
+        if (number(message, "operation", MEGLER_UI_OPEN, MEGLER_UI_WEBVIEW_PROFILE_REQUEST, &operation) && operation == int(operation)
+                && number(message, "id", 1, 2147483647, &id) && id == int(id) && payload.isString()) {
+            updateNativeTextInput(int(operation), int(id), payload.toString());
+            emit nativeUiRequest(int(operation), int(id), payload.toString());
+        } else qWarning("Invalid embedded native UI request.");
     } else if (type == QLatin1String("picker")) {
         const QString token = message.value(QStringLiteral("token")).toString();
         const QJsonArray array = message.value(QStringLiteral("filters")).toArray();
@@ -652,9 +1287,29 @@ EmbeddedPreviewChild::EmbeddedPreviewChild(PreviewPlayer *player, AuroraPickerHo
     connect(&m_channel, &EmbeddedChannel::message, this, &EmbeddedPreviewChild::receive);
     connect(&m_channel, &EmbeddedChannel::failed, this, &EmbeddedPreviewChild::failed);
     connect(player, &PreviewPlayer::statusChanged, this, &EmbeddedPreviewChild::sendStatus);
+    connect(player, &PreviewPlayer::statusChanged, this, &EmbeddedPreviewChild::syncWindowPaused);
+    connect(player, &PreviewPlayer::nativeUiRequest, this, [this](int operation, int id, const QString &payload) {
+        if (operation >= MEGLER_UI_WEBVIEW_OPEN && operation <= MEGLER_UI_WEBVIEW_PROFILE_REQUEST) {
+            if (!m_channel.sendUiPayload(operation, id, payload)) {
+                if (operation == MEGLER_UI_WEBVIEW_PROFILE_REQUEST)
+                    m_player->nativeWebViewProfileResult(id, QStringLiteral("{\"ok\":false}"));
+                else m_player->nativeUiAction(id, MEGLER_UI_FAILED, 0);
+            }
+            return;
+        }
+        command(QStringLiteral("nativeUiRequest"), QJsonObject{{QStringLiteral("operation"), operation},
+                {QStringLiteral("id"), id}, {QStringLiteral("payload"), payload}});
+    });
+    connect(player, &PreviewPlayer::gestureBackResult, this, [this](int result) {
+        if (!m_gestureBackRequest || m_stopping) return;
+        const int request = m_gestureBackRequest;
+        m_gestureBackRequest = 0;
+        command(QStringLiteral("gestureBackResult"), QJsonObject{{QStringLiteral("request"), request},
+                {QStringLiteral("result"), result}});
+    });
     connect(player, &PreviewPlayer::frameChanged, this, [this]() {
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
-        if (!m_gpuPresenting.loadAcquire()) {
+        if (!m_gpuPresenting.loadAcquire() && !m_sceneSender) {
 #endif
             m_framePending = true;
             sendFrame();
@@ -663,6 +1318,14 @@ EmbeddedPreviewChild::EmbeddedPreviewChild(PreviewPlayer *player, AuroraPickerHo
 #endif
         sendStatus();
     });
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    connect(player, &PreviewPlayer::nativeSceneChanged, this, [this]() {
+        if (!m_sceneSender || !m_player->nativeSceneAvailable()) return;
+        if (!m_sceneSender->submit(m_player->nativeTypedSceneFrame(),
+                                   m_player->nativeSceneWidth(), m_player->nativeSceneHeight()))
+            emit failed(tr("Could not queue the embedded native scene."));
+    });
+#endif
     connect(picker, &AuroraPickerHost::showPicker, this, [this](const QString &token, const QStringList &filters, bool multiple) {
         command(QStringLiteral("picker"), QJsonObject{{QStringLiteral("token"), token},
                 {QStringLiteral("filters"), QJsonArray::fromStringList(filters)},
@@ -678,6 +1341,207 @@ EmbeddedPreviewChild::EmbeddedPreviewChild(PreviewPlayer *player, AuroraPickerHo
         command(QStringLiteral("photoValidated"), QJsonObject{{QStringLiteral("token"), token},
                 {QStringLiteral("valid"), valid}});
     });
+}
+
+EmbeddedPreviewChild::~EmbeddedPreviewChild()
+{
+    if (m_backgroundObserverRegistered && !megler_set_background_observer(this, nullptr))
+        qWarning("Cannot unregister embedded background observer.");
+    if (m_historyObserverRegistered && !megler_set_activity_frame_observer(this, nullptr))
+        qWarning("Cannot unregister embedded Back frame observer.");
+}
+
+bool EmbeddedPreviewChild::enableBackgroundNotification()
+{
+    if (m_backgroundObserverRegistered) return true;
+    m_backgroundObserverRegistered = megler_set_background_observer(this, appBackgrounded);
+    return m_backgroundObserverRegistered;
+}
+
+void MEGLER_CB EmbeddedPreviewChild::appBackgrounded(void *user)
+{
+    if (!QMetaObject::invokeMethod(static_cast<EmbeddedPreviewChild *>(user),
+                                   "notifyAppBackgrounded", Qt::QueuedConnection))
+        qWarning("Cannot schedule embedded background notification.");
+}
+
+void EmbeddedPreviewChild::notifyAppBackgrounded()
+{
+    if (!m_stopping) command(QStringLiteral("appBackgrounded"));
+}
+
+bool EmbeddedPreviewChild::enableBackFrameHistory()
+{
+    if (m_historyObserverRegistered) return true;
+    m_historyObserverRegistered = megler_set_activity_frame_observer(this, activityFrame);
+    if (!m_historyObserverRegistered) {
+        qWarning("Cannot register embedded Back frame observer.");
+    } else {
+        m_historyAsync.storeRelease(1);
+    }
+    return m_historyObserverRegistered;
+}
+
+void MEGLER_CB EmbeddedPreviewChild::activityFrame(void *user, int generation, int transition)
+{
+    EmbeddedPreviewChild *self = static_cast<EmbeddedPreviewChild *>(user);
+    int previousGeneration;
+    {
+        QMutexLocker lock(&self->m_historyMutex);
+        if (generation == self->m_historyGeneration) return;
+        previousGeneration = self->m_historyGeneration;
+        self->m_historyGeneration = generation;
+    }
+    bool gpu = false;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    gpu = self->m_gpuPresenting.loadAcquire();
+#endif
+    const bool capture = transition == MEGLER_FRAME_PUSH &&
+                         self->m_player->hasActivityFrameFor(previousGeneration, gpu);
+    self->activityFrameChanged(transition, capture, previousGeneration);
+}
+
+void EmbeddedPreviewChild::activityFrameChanged(int transition, bool capture, int previousGeneration)
+{
+    QMutexLocker lock(&m_historyMutex);
+    if (m_historySequence == 2147483647) m_historySequence = 0;
+    const int request = ++m_historySequence;
+    if (m_historyAsync.loadAcquire()) {
+        BackHistoryRequest pending;
+        pending.request = request;
+        pending.transition = transition;
+        const bool anotherRequestPending = m_asyncBackHistoryActiveHold || !m_asyncBackHistory.isEmpty();
+        pending.capture = capture && !anotherRequestPending;
+        pending.previousGeneration = previousGeneration;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+        pending.holdScene = pending.capture && m_nativeSceneHistoryAsync.loadAcquire();
+        if (pending.holdScene) m_player->holdNativeScene(previousGeneration);
+#else
+        pending.holdScene = false;
+#endif
+        m_asyncBackHistory.enqueue(pending);
+        lock.unlock();
+        if (!QMetaObject::invokeMethod(this, "processAsyncBackHistory", Qt::QueuedConnection)) {
+            {
+                QMutexLocker queueLock(&m_historyMutex);
+                if (!m_asyncBackHistory.isEmpty() &&
+                    m_asyncBackHistory.last().request == pending.request)
+                    m_asyncBackHistory.removeLast();
+            }
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+            if (pending.holdScene) m_player->releaseNativeSceneHold();
+#endif
+            qWarning("Cannot schedule asynchronous embedded Back history preparation.");
+        }
+        return;
+    }
+    if (QThread::currentThread() == thread()) {
+        lock.unlock();
+        qWarning("Embedded Back frame transition occurred on the channel thread; frame is unavailable.");
+        command(QStringLiteral("historyPrepare"), QJsonObject{{QStringLiteral("request"), request},
+                {QStringLiteral("transition"), transition}, {QStringLiteral("capture"), false}});
+        command(QStringLiteral("historyCommit"), QJsonObject{{QStringLiteral("request"), request}});
+        return;
+    }
+    m_historyWaiting = request;
+    m_historyAcknowledged = false;
+    if (!QMetaObject::invokeMethod(this, "prepareBackHistory", Qt::QueuedConnection,
+                                   Q_ARG(int, request), Q_ARG(int, transition), Q_ARG(bool, capture),
+                                   Q_ARG(int, previousGeneration))) {
+        m_historyWaiting = 0;
+        qWarning("Cannot schedule embedded Back history preparation.");
+        return;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    while (!m_historyAcknowledged && timer.elapsed() < 600)
+        m_historyWait.wait(&m_historyMutex, static_cast<unsigned long>(qMax(1, 600 - int(timer.elapsed()))));
+    const bool commit = m_historyAcknowledged;
+    m_historyWaiting = 0;
+    lock.unlock();
+    if (!commit) qWarning("Embedded Back history preparation timed out.");
+    if (!QMetaObject::invokeMethod(this, "finishBackHistory", Qt::QueuedConnection,
+                                   Q_ARG(int, request), Q_ARG(bool, commit)))
+        qWarning("Cannot schedule embedded Back history completion.");
+}
+
+void EmbeddedPreviewChild::prepareBackHistory(int request, int transition, bool capture, int previousGeneration)
+{
+    bool asynchronous = false;
+    {
+        QMutexLocker lock(&m_historyMutex);
+        asynchronous = m_historyAsync.loadAcquire() && m_asyncBackHistoryActive == request;
+        if (!asynchronous && m_historyWaiting != request) return;
+    }
+    if (!asynchronous && !capture && transition == MEGLER_FRAME_PUSH) {
+        bool gpu = false;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+        gpu = m_gpuPresenting.loadAcquire();
+#endif
+        capture = m_player->hasActivityFrameFor(previousGeneration, gpu);
+    }
+    m_historyDeferredRequest = request;
+    m_historyDeferredTransition = transition;
+    m_historyDeferredCapture = capture;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    if (!m_gpuPresenting.loadAcquire() && !m_sceneSender)
+#endif
+    {
+        if (capture) m_framePending = true;
+        sendFrame();
+    }
+    sendBackHistoryWhenReady();
+}
+
+void EmbeddedPreviewChild::processAsyncBackHistory()
+{
+    BackHistoryRequest request;
+    {
+        QMutexLocker lock(&m_historyMutex);
+        if (!m_historyAsync.loadAcquire() || m_asyncBackHistoryActive || m_asyncBackHistory.isEmpty())
+            return;
+        request = m_asyncBackHistory.dequeue();
+        m_asyncBackHistoryActive = request.request;
+        m_asyncBackHistoryActiveHold = request.holdScene;
+    }
+    prepareBackHistory(request.request, request.transition, request.capture, request.previousGeneration);
+}
+
+void EmbeddedPreviewChild::sendBackHistoryWhenReady()
+{
+    if (!m_historyDeferredRequest || m_frameOutstanding) return;
+    bool capture = m_historyDeferredCapture;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    if (m_sceneSender && !m_sceneSender->idle()) return;
+    if (!m_gpuPresenting.loadAcquire() && !m_sceneSender)
+#endif
+    {
+        if (m_framePending) {
+            if (m_player->frame().isNull()) {
+                m_framePending = false;
+                capture = false;
+            } else {
+                sendFrame();
+                if (m_frameOutstanding) return;
+                capture = false;
+            }
+        }
+    }
+    const int request = m_historyDeferredRequest;
+    m_historyDeferredRequest = 0;
+    const bool asynchronous = m_historyAsync.loadAcquire() && m_asyncBackHistoryActive == request;
+    QJsonObject values{{QStringLiteral("request"), request},
+                       {QStringLiteral("transition"), m_historyDeferredTransition},
+                       {QStringLiteral("capture"), capture}};
+    if (asynchronous) values.insert(QStringLiteral("async"), true);
+    command(QStringLiteral("historyPrepare"), values);
+}
+
+void EmbeddedPreviewChild::finishBackHistory(int request, bool commit)
+{
+    if (m_historyDeferredRequest == request) m_historyDeferredRequest = 0;
+    command(commit ? QStringLiteral("historyCommit") : QStringLiteral("historyAbort"),
+            QJsonObject{{QStringLiteral("request"), request}});
 }
 
 bool EmbeddedPreviewChild::connectTo(const QString &endpoint, QString *error)
@@ -756,8 +1620,10 @@ void EmbeddedPreviewChild::sendFrame()
     const QImage frame = m_player->frame();
     if (frame.isNull()) return;
     m_framePending = false;
+    // History preparation can request the frame that the manager already acknowledged.
+    if (frame.cacheKey() == m_sentFrameKey) return;
     m_frameOutstanding = true;
-    m_channel.sendFrame(frame);
+    if (m_channel.sendFrame(frame)) m_sentFrameKey = frame.cacheKey();
 }
 
 void EmbeddedPreviewChild::sendStatus()
@@ -777,6 +1643,13 @@ void EmbeddedPreviewChild::maybeStart()
         if (!m_uiReady) m_startScheduled = false;
         else if (!m_stopping) m_player->start();
     });
+}
+
+void EmbeddedPreviewChild::syncWindowPaused()
+{
+    if (m_stopping || !megler_running() || m_windowPaused == m_windowPauseApplied) return;
+    megler_set_paused(m_windowPaused);
+    m_windowPauseApplied = m_windowPaused;
 }
 
 megler_keyboard_host EmbeddedPreviewChild::keyboardHost()
@@ -808,20 +1681,85 @@ void EmbeddedPreviewChild::receive(const QJsonObject &message)
 {
     const QString type = message.value(QStringLiteral("type")).toString();
     double a, b, c;
+    if (type == QLatin1String("nativeUiRequest")) {
+        double id, operation;
+        const QJsonValue reply = message.value(QStringLiteral("payload"));
+        if (number(message, "operation", webViewCallOperation, webViewCallOperation, &operation)
+                && number(message, "id", 1, 2147483647, &id) && id == int(id) && reply.isString()) {
+            const QString payload = reply.toString();
+            const int separator = payload.indexOf(QLatin1Char('\n'));
+            bool validId = false;
+            const int viewId = payload.left(separator).toInt(&validId);
+            const bool valid = separator > 0 && validId && viewId > 0
+                    && payload.toUtf8().size() <= MEGLER_UI_MAX_PAYLOAD_BYTES;
+            const int token = int(id);
+            // readyRead is not recursive; cookie replies must remain readable during the call.
+            QTimer::singleShot(0, this, [this, token, viewId, payload, separator, valid]() {
+                QString result;
+                QPointer<EmbeddedPreviewChild> self(this);
+                if (valid) result = m_player->nativeWebViewCall(viewId, payload.mid(separator + 1));
+                else qWarning("Invalid embedded WebView bridge request.");
+                if (!self) return;
+                if (!m_channel.sendUiPayload(webViewReplyOperation, token, result)
+                        && !m_channel.sendUiPayload(webViewReplyOperation, token, QString()))
+                    qWarning("Embedded WebView bridge failure could not be returned.");
+            });
+            return;
+        }
+        if (number(message, "operation", MEGLER_UI_WEBVIEW_PROFILE_REQUEST, MEGLER_UI_WEBVIEW_PROFILE_REQUEST, &operation)
+                && number(message, "id", 1, 2147483647, &id) && id == int(id) && reply.isString())
+            m_player->nativeWebViewProfileResult(int(id), reply.toString());
+        else qWarning("Invalid embedded WebView profile result.");
+        return;
+    }
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     if (type == QLatin1String("gpuConnect")) {
         const QString endpoint = message.value(QStringLiteral("endpoint")).toString();
+        const QJsonValue sceneValue = message.value(QStringLiteral("nativeScene"));
+        if (!sceneValue.isUndefined() && !sceneValue.isBool()) {
+            emit failed(tr("Invalid embedded native scene negotiation."));
+            return;
+        }
+        const bool nativeScene = sceneValue.toBool(false);
         QString error;
         if (endpoint.isEmpty() || !m_gpuTransport.connectTo(endpoint, getppid(), &error)) {
+            if (nativeScene) {
+                emit failed(error.isEmpty() ? tr("The native scene GPU channel is unavailable.") : error);
+                return;
+            }
             qWarning().noquote() << "Embedded GPU channel unavailable; using CPU presentation:"
                                  << (error.isEmpty() ? QStringLiteral("missing endpoint") : error);
         } else {
             m_player->setRemoteGpuCanvasPresentation(presentGpuCanvas,
                                                       this, &m_gpuTransport);
+            if (nativeScene) {
+                if (m_sceneSender) {
+                    emit failed(tr("The native scene was negotiated twice."));
+                    return;
+                }
+                m_sceneSender.reset(new EmbeddedSceneSender(&m_gpuTransport));
+                connect(m_sceneSender.get(), &EmbeddedSceneSender::sceneReady, this,
+                        [this](const QByteArray &data) {
+                    if (!m_channel.sendScene(data))
+                        emit failed(tr("Could not send the embedded native scene."));
+                });
+                connect(m_sceneSender.get(), &EmbeddedSceneSender::failed, this,
+                        [this](const QString &reason) { emit failed(reason); });
+                m_player->setRemoteNativeSceneRequested(true);
+                m_nativeSceneHistoryAsync.storeRelease(1);
+                qInfo("Embedded native scene: asynchronous resource transport enabled");
+            }
             qInfo("Embedded worker authenticated a GPU channel to its parent");
             emit gpuChannelConnected();
         }
         maybeStart();
+    } else if (type == QLatin1String("sceneAck")) {
+        const QJsonValue accepted = message.value(QStringLiteral("accepted"));
+        if (!m_sceneSender || !accepted.isBool() || !accepted.toBool() ||
+            !m_sceneSender->acknowledge()) {
+            const QString reason = message.value(QStringLiteral("error")).toString();
+            emit failed(reason.isEmpty() ? tr("Invalid or rejected native scene acknowledgment.") : reason);
+        } else sendBackHistoryWhenReady();
     } else
 #endif
     if (type == QLatin1String("sharedFrames")) {
@@ -830,12 +1768,53 @@ void EmbeddedPreviewChild::receive(const QJsonObject &message)
         if (m_frameOutstanding) {
             m_channel.disableSharedFrames();
             m_frameOutstanding = false;
+            m_sentFrameKey = 0;
             m_framePending = true;
             sendFrame();
         }
     } else if (type == QLatin1String("frameAck")) {
         m_frameOutstanding = false;
         sendFrame();
+        sendBackHistoryWhenReady();
+    } else if (type == QLatin1String("historyPrepared")) {
+        double request;
+        const QJsonValue asynchronous = message.value(QStringLiteral("async"));
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request) ||
+            (!asynchronous.isUndefined() && !asynchronous.isBool())) {
+            qWarning("Invalid embedded Back history acknowledgment.");
+            return;
+        }
+        if (asynchronous.toBool(false)) {
+            bool matched = false;
+            bool releaseHold = false;
+            {
+                QMutexLocker lock(&m_historyMutex);
+                if (m_asyncBackHistoryActive == int(request)) {
+                    m_asyncBackHistoryActive = 0;
+                    releaseHold = m_asyncBackHistoryActiveHold;
+                    m_asyncBackHistoryActiveHold = false;
+                    matched = true;
+                }
+            }
+            if (matched) {
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+                if (releaseHold) m_player->releaseNativeSceneHold();
+#else
+                Q_UNUSED(releaseHold);
+#endif
+                processAsyncBackHistory();
+            } else {
+                qWarning("Stale asynchronous embedded Back history acknowledgment.");
+            }
+            return;
+        }
+        QMutexLocker lock(&m_historyMutex);
+        if (m_historyWaiting == int(request)) {
+            m_historyAcknowledged = true;
+            m_historyWait.wakeAll();
+        } else {
+            qWarning("Stale embedded Back history acknowledgment.");
+        }
     } else if (type == QLatin1String("theme")) {
         const QColor accent(message.value(QStringLiteral("accent")).toString());
         if (accent.isValid()) m_player->setSystemTheme(message.value(QStringLiteral("dark")).toBool(), accent);
@@ -857,9 +1836,45 @@ void EmbeddedPreviewChild::receive(const QJsonObject &message)
     } else if (type == QLatin1String("touch") &&
                number(message, "phase", 0, 3, &a) && number(message, "x", 0, 8192, &b) &&
                number(message, "y", 0, 8192, &c)) {
-        m_player->touch(int(a), float(b), float(c));
+        double pointer = 1;
+        if (a != int(a) || (message.contains(QStringLiteral("pointer")) &&
+            (!number(message, "pointer", 0, 15, &pointer) || pointer != int(pointer)))) {
+            qWarning("Invalid embedded touch pointer.");
+            return;
+        }
+        m_player->touch(int(a), float(b), float(c), int(pointer));
     } else if (type == QLatin1String("back")) {
         m_player->back();
+    } else if (type == QLatin1String("gestureBack")) {
+        double request;
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request)) {
+            qWarning("Invalid embedded gesture Back request.");
+            return;
+        }
+        const int id = int(request);
+        if (m_stopping || m_gestureBackRequest) {
+            qWarning("Embedded gesture Back request rejected while another request is active.");
+            command(QStringLiteral("gestureBackResult"), QJsonObject{{QStringLiteral("request"), id},
+                    {QStringLiteral("result"), -1}});
+        } else {
+            m_gestureBackRequest = id;
+            if (!m_player->requestGestureBack()) {
+                m_gestureBackRequest = 0;
+                qWarning("Embedded gesture Back request was not accepted.");
+                command(QStringLiteral("gestureBackResult"), QJsonObject{{QStringLiteral("request"), id},
+                        {QStringLiteral("result"), -1}});
+            }
+        }
+    } else if (type == QLatin1String("endGestureFrameWait")) {
+        m_player->endGestureFrameWait();
+    } else if (type == QLatin1String("windowPaused")) {
+        const QJsonValue paused = message.value(QStringLiteral("paused"));
+        if (!paused.isBool()) {
+            qWarning("Invalid embedded window pause state.");
+            return;
+        }
+        m_windowPaused = paused.toBool();
+        syncWindowPaused();
     } else if (type == QLatin1String("stop")) {
         m_stopping = true;
         m_player->close();
@@ -869,6 +1884,32 @@ void EmbeddedPreviewChild::receive(const QJsonObject &message)
                                         message.value(QStringLiteral("pickerPhoto")).toBool(false));
         m_picker->setUiReady(m_uiReady);
         maybeStart();
+    } else if (type == QLatin1String("nativeUiReady")) {
+        const QJsonValue ready = message.value(QStringLiteral("ready"));
+        if (ready.isBool()) m_player->setNativeUiReady(ready.toBool());
+        else qWarning("Invalid embedded native UI readiness.");
+    } else if (type == QLatin1String("nativeUiClosed")) {
+        double id;
+        if (number(message, "id", 1, 2147483647, &id) && id == int(id))
+            m_player->nativeUiClosed(int(id));
+        else qWarning("Invalid embedded native UI closure.");
+    } else if (type == QLatin1String("nativeUiTextAction")) {
+        double id;
+        const QJsonValue payload = message.value(QStringLiteral("payload"));
+        if (number(message, "id", 1, 2147483647, &id) && id == int(id) && payload.isString()
+                && payload.toString().toUtf8().size() <= MEGLER_UI_MAX_PAYLOAD_BYTES) {
+            if (!m_player->nativeUiTextAction(int(id), payload.toString()))
+                qWarning("Embedded native text action was not accepted.");
+        } else qWarning("Invalid embedded native text action.");
+    } else if (type == QLatin1String("nativeUiAction")) {
+        double id, action, value;
+        if (number(message, "id", 1, 2147483647, &id) && id == int(id)
+                && number(message, "action", 1, MEGLER_UI_WEBVIEW_PROFILE, &action) && action == int(action)
+                && (action <= MEGLER_UI_FAILED || action == MEGLER_UI_WEBVIEW_PROFILE)
+                && number(message, "value", -2147483648.0, 2147483647, &value) && value == int(value)) {
+            if (!m_player->nativeUiAction(int(id), int(action), int(value)))
+                qWarning("Embedded native UI action was not accepted.");
+        } else qWarning("Invalid embedded native UI action.");
     } else if (type == QLatin1String("selected")) {
         m_picker->selected(message.value(QStringLiteral("token")).toString(), message.value(QStringLiteral("path")).toString());
     } else if (type == QLatin1String("selectedMany")) {

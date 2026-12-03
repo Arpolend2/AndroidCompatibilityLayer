@@ -1,18 +1,28 @@
 package megler;
 
 public final class Native {
-    public static int calls, operation, id, flags, max, progress, importance;
-    public static boolean indeterminate, silent, classifiedUnavailable;
-    public static int legacyCalls, warnings;
+    public static int calls, operation, id, flags, max, progress, importance, visibility;
+    public static boolean indeterminate, silent, classifiedUnavailable, visibleUnavailable, invalidateUnavailable;
+    public static int legacyCalls, warnings, coverInvalidations, invalidatedId;
+    public static String invalidatedTag;
     public static String tag, title, body;
     public static final java.util.Set<String> active = new java.util.HashSet<>();
     public static final java.util.List<String> logMessages = new java.util.ArrayList<>();
     public static String packageName() { return "org.example.app"; }
+    public static String dataDir() { return System.getProperty("java.io.tmpdir"); }
+    public static int[] battery() { return new int[8]; }
+    public static String batteryTechnology() { return ""; }
     public static void log(int priority, String tag, String message) {
         if (priority >= 5) warnings++;
         logMessages.add(message);
     }
     public static boolean notification(int op, String t, int i, String summary, String text) {
+        if (op == 4) {
+            coverInvalidations++;
+            invalidatedTag = t;
+            invalidatedId = i;
+            return !invalidateUnavailable;
+        }
         calls++;
         operation = op;
         id = i;
@@ -35,6 +45,12 @@ public final class Native {
         importance = imp;
         silent = quiet;
         return notification(1, t, i, summary, text);
+    }
+    public static boolean notificationVisible(String t, int i, String summary, String text,
+                                             int f, int m, int p, boolean ind, int imp, boolean quiet, int vis) {
+        if (visibleUnavailable) throw new UnsatisfiedLinkError("old runtime");
+        visibility = vis;
+        return notificationClassified(t, i, summary, text, f, m, p, ind, imp, quiet);
     }
     public static boolean notificationDetailed(String t, int i, String summary, String text,
                                                int f, int m, int p, boolean ind) {

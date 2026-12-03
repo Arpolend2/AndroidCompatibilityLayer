@@ -5,6 +5,7 @@
 #include <QImage>
 
 namespace RpmIcon {
+void diagnostic(const char *message, bool warning = false);
 QByteArray png(const QImage &source, int size);
 }
 

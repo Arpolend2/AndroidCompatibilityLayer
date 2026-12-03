@@ -13,7 +13,7 @@ args = parser.parse_args()
 out = args.output.resolve()
 if out.exists() and any(out.iterdir()):
     raise SystemExit("output directory must be empty")
-for name in ("stubs", "framework", "mocks"):
+for name in ("stubs", "framework", "mocks", "surface-video"):
     (out / name).mkdir(parents=True, exist_ok=True)
 
 jdk = os.environ.get("MEGLER_JDK")
@@ -36,4 +36,10 @@ tests = sorted((root / "core/tests/media-codec-errors").rglob("*.java"))
 run(javac, "-encoding", "UTF-8", "-cp", out / "framework", "-d", out / "mocks",
     root / "core/tests/app/media/src/megler/test/media/Main.java", *tests)
 run(java, "-cp", str(out / "mocks") + os.pathsep + str(out / "framework"), "TestCodec")
+run(java, "-cp", str(out / "mocks") + os.pathsep + str(out / "framework"), "TestVideoPostTiming")
 run(java, "-cp", str(out / "mocks") + os.pathsep + str(out / "framework"), "megler.test.media.VideoFramesTest")
+surface_tests = sorted((root / "core/tests/surface-video-post").rglob("*.java"))
+run(javac, "-encoding", "UTF-8", "-cp", str(out / "mocks") + os.pathsep + str(out / "framework"),
+    "-d", out / "surface-video", *surface_tests)
+run(java, "-cp", os.pathsep.join(map(str, (out / "surface-video", out / "mocks", out / "framework"))),
+    "android.view.TestSurfaceVideoPost")

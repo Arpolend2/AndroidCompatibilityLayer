@@ -287,6 +287,13 @@ struct mg_dvm_class {
      * there 5 to 8 percent of its time (0.1.0.677).
      */
     mg_dvm_class *volatile array_of;
+    /*
+     * A static reference, its Class object or its failed initialisation's error stored while a collection marks alongside
+     * the app (mg_dvm_static_ref_store): in the collector's list of changed classes, whose statics the second stop reads
+     * again instead of every class's.
+     */
+    volatile i32 gc_dirty;
+    mg_dvm_class *volatile gc_dirty_next;
 };
 
 /*
@@ -406,6 +413,10 @@ struct mg_dvm_thread {
     /* The monitor it waits to enter, published while it enters a contended one; read with this thread suspended and the VM
      * lock held (trace-monitors, and a report of the main thread standing in a wait). */
     mg_jobj *volatile waiting_monitor;
+    /* The slot of the reference store it is in while a collection marks alongside the app (mg_dvm_gc_ref_barrier): noted again at the second stop. */
+    void *volatile gc_slot;
+    /* The class of the static reference store it is in (mg_dvm_static_ref_store): read again at the second stop. */
+    mg_dvm_class *volatile gc_class;
     volatile u64 monitor_wait_ns;
     /* The object whose wait() it is in (mg_dvm_monitor_wait), for a report of the main thread standing in one (mg_dvm_stuck_say). */
     mg_jobj *volatile waiting_on;
@@ -429,6 +440,20 @@ struct mg_dvm_thread {
      */
     volatile mg_addr outer_lo[DVM_C_STACKS], outer_hi[DVM_C_STACKS];
     volatile int nouter;
+    /*
+     * A thread waiting where it touches no object -- in Object.wait (and so Thread.sleep, LockSupport.park, a looper's
+     * MessageQueue.next), or for a monitor another thread holds -- is in a safe region (mg_dvm_gc_blocking): every reference
+     * it keeps is in its C stack from safe_sp up, the registers saved there too, so a collection takes it as it is, with no
+     * signal to stop it and none to let it go. `safe` 0 running; 1 in a safe region; 2 in one and held by a collection; 3
+     * held, and it has come out of its wait and waits (on the word) to be let go. A DVM wait can also keep its interpreter
+     * frames unchanged across two stops; the collector records that region's epoch before deciding to skip those frames.
+     */
+    volatile i32 safe;
+    volatile mg_addr safe_sp;
+    volatile u32 safe_epoch;
+    volatile bool safe_frames_stable;
+    volatile u32 gc_safe_epoch;
+    volatile bool gc_skip_frames;
 };
 
 /*
@@ -517,6 +542,7 @@ extern mg_dvm_globals g_dvm;
 
 /* One lock for the tables everything shares: classes, interned names and strings, registered natives. The same thread may take it again. */
 void mg_dvm_lock(void);
+bool mg_dvm_try_lock(void);
 void mg_dvm_unlock(void);
 
 /* ----------------------------------------------------------- mg_dvm_dex.c */
@@ -906,6 +932,14 @@ void mg_dvm_gc_thread_gone(mg_dvm_thread *t);
 void mg_dvm_gc_born(mg_jobj *o);
 /* A reference object freed by the sweep (mg_dvm_object_dying): one fewer for the collector to have room for. */
 void mg_dvm_gc_reference_gone(void);
+/*
+ * fn(arg) run in a safe region (mg_dvm_thread.safe), on `t`, the calling thread: a wait that touches no object, and calls
+ * nothing that does, takes no lock a collection needs and runs no code of the app's. A collection meanwhile takes the
+ * thread as it is, without stopping it; one that holds it when the wait ends keeps it until the collection lets it go.
+ */
+void mg_dvm_gc_blocking(mg_dvm_thread *t, void (*fn)(void *arg), void *arg);
+/* As above, for a DVM wait that cannot change its interpreter frames while blocked. */
+void mg_dvm_gc_blocking_frames_stable(mg_dvm_thread *t, void (*fn)(void *arg), void *arg);
 
 /* ---------------------------------------------------------- mg_dvm_heap.c */
 
@@ -946,6 +980,31 @@ bool mg_dvm_heap_set_mark(void *o);
 bool mg_dvm_heap_set_mark_shared(void *o);
 bool mg_dvm_heap_is_marked(const void *o);
 void mg_dvm_heap_clear_marks(void);
+bool mg_dvm_heap_note_pending(void *o);
+bool mg_dvm_heap_note_fresh(void *o);
+u32 mg_dvm_heap_each_pending(void (*fn)(void *o, void *user), void *user, u32 *fresh_count);
+/* Its parts, for the collector's threads to share: arena `arena`'s blocks (mg_dvm_heap_arenas), the large objects. */
+u32 mg_dvm_heap_pending_in(u32 arena, void (*fn)(void *o, void *user), void *user, u32 *fresh_count);
+u32 mg_dvm_heap_pending_large(void (*fn)(void *o, void *user), void *user, u32 *fresh_count);
+u32 mg_dvm_heap_preclean(void (*fn)(void *o, void *user), void *user);
+void mg_dvm_heap_clear_pending(void);
+void mg_dvm_heap_index_lock(void);
+void mg_dvm_heap_index_unlock(void);
+void mg_dvm_gc_alloc_barrier(mg_jobj *o);
+/*
+ * Around a store of a reference into the heap that the runtime makes itself (mg_dvm_ref_store does both): the barrier
+ * before it, and its end after it, which notes the object again for a collection that looks at changed objects while the
+ * app runs (mg_dvm_heap_preclean).
+ */
+void mg_dvm_gc_ref_barrier(void *slot);
+void mg_dvm_gc_ref_barrier_end(void *slot);
+/*
+ * A store of a reference into a static slot of class `c` (`t` the storing thread, or NULL to look it up), its Class
+ * object or its initialisation's error: the class noted for the second stop of a collection marking alongside the app.
+ * mg_dvm_gc_class_changed notes it after its Class object is published or it is linked.
+ */
+void mg_dvm_static_ref_store(mg_dvm_thread *t, mg_dvm_class *c, mg_jobj **slot, mg_jobj *value);
+void mg_dvm_gc_class_changed(mg_dvm_class *c);
 void mg_dvm_heap_each_marked(void (*fn)(void *o));
 /*
  * Marking alongside the app (mg_dvm_gc.c): objects made while `on` are made marked; whether the arenas' pages are watched
@@ -972,6 +1031,15 @@ u32 mg_dvm_heap_written_in(u32 arena, void (*fn)(void *o, void *user), void *use
 void mg_dvm_heap_each_marked_large(void (*fn)(void *o));
 /* ...and the sweep, shared among the collector's threads (mg_dvm_gc_share); how many there were. */
 u32 mg_dvm_heap_sweep(void (*dying)(void *o), bool poison, u64 *freed_objects, u64 *freed_bytes);
+/*
+ * The same alongside the app, after a collection's second stop (mg_dvm_heap.c): _begin with the heap's lock held (the large
+ * objects swept; false where it could not start: then mg_dvm_heap_sweep); _alongside without it, shared, adding what it
+ * frees; _end with it again; then the spare blocks' memory given back, without it (how many blocks).
+ */
+bool mg_dvm_heap_sweep_begin(void (*dying)(void *o), bool poison, u64 *freed_objects, u64 *freed_bytes);
+u32 mg_dvm_heap_sweep_alongside(u64 *freed_objects, u64 *freed_bytes);
+void mg_dvm_heap_sweep_end(void);
+u32 mg_dvm_heap_spare_decommit(void);
 /*
  * mg_dvm_gc.c: `fn` run at once by the collecting thread (worker 0) and each of the collector's helper threads (1 on),
  * until every one has returned; with its lock held, while the helpers have nothing else to do. How many ran it.

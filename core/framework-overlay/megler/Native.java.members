@@ -2,6 +2,16 @@
     /** The host's keyboard for the field it was last asked for (showKeyboard), once more: its text and cursor are as the
      *  keyboard left them, and it keeps what it is composing (megler.h, MEGLER_KEYBOARD_F_AGAIN; megler.InputMethods.ask). */
     public static native void showKeyboardAgain(int inputType, int imeOptions);
+    public static native boolean uiRequest(int operation, int id, String payload);
+    public static native String pollUiText(int slot);
+    /** android.webkit.WebView on the shell's web engine (megler.h, megler_set_webview_available, megler_webview_call):
+     *  whether the shell shows it; the oldest call the page waits for as "id\nrequest", or null after timeoutMs; its answer. */
+    public static native boolean webViewAvailable();
+    public static native String webViewEngineVersion();
+    public static native int webViewProfile(int id);
+    public static native String webViewProfileRequest(String request);
+    public static native String webViewWaitCall(int timeoutMs);
+    public static native void webViewReplyCall(int id, String reply);
     // Which way up the screen is drawn, Display.getRotation's Surface.ROTATION_0 to _270 (megler_set_surface, the core's
     // mg_run_surface); screenWidth, screenHeight and density say the surface as it is now, and change with it (megler.Screen).
     public static native int displayRotation();
@@ -40,6 +50,25 @@
      * has ended, having drawn `redrawn` pixels of the screen. Called by megler.ViewRoot.doFrame on the main thread.
      */
     public static native void frameMark(int phase, int redrawn);
+    private static volatile boolean sActivityFrameBridgeAvailable = true;
+    public static void activityFrame(int generation, boolean forward) {
+        if (!sActivityFrameBridgeAvailable) return;
+        try { activityFrameNative(generation, forward); }
+        catch (UnsatisfiedLinkError e) {
+            sActivityFrameBridgeAvailable = false;
+            android.util.Log.w("Megler", "Activity frame reporting is unavailable.", e);
+        }
+    }
+    private static native void activityFrameNative(int generation, boolean forward);
+    public static void activityFrameStep(int generation, int transition) {
+        if (!sActivityFrameBridgeAvailable) return;
+        try { activityFrameStepNative(generation, transition); }
+        catch (UnsatisfiedLinkError e) {
+            sActivityFrameBridgeAvailable = false;
+            android.util.Log.w("Megler", "Activity frame reporting is unavailable.", e);
+        }
+    }
+    private static native void activityFrameStepNative(int generation, int transition);
     /**
      * The app's main thread begins to run the app (megler.AppRunner.run, first): the Java driver's sampler watches it from now
      * on, where its time goes and what it waits on (core/src/drivers/mg_java.c, hot_main), not only from its first frame.
@@ -93,8 +122,23 @@
      * is released or made inactive (megler.h, megler_media_session_host). android.media.session.MediaSession says it.
      */
     public static native void mediaSessionState(int state, long actions);
-    /** The phone's accent colour, ARGB, or 0 when the shell told none (megler_set_theme): the platform's accent, Material You's seed. */
+    /** The host's accent for native controls, ARGB, or 0 when the shell told none (megler_set_theme). */
     public static native int accentColor();
+    /** The active Aurora theme's opaque overlay background in ARGB, or 0 when unavailable. */
+    public static native int themeBackgroundColor();
+    /** A snapshot of the native light then dark Aurora palettes (megler.h MEGLER_MATERIAL_*), or null before installation. */
+    public static native int[] materialYouColors();
+    private static boolean sThemeBackgroundFallbackLogged;
+    public static int auroraBackgroundColor() {
+        if (nightMode()) return 0xff000000;
+        int color = themeBackgroundColor();
+        if ((color >>> 24) == 0xff) return color;
+        if (!sThemeBackgroundFallbackLogged) {
+            sThemeBackgroundFallbackLogged = true;
+            android.util.Log.w("AuroraStyle", "Aurora theme background unavailable; using a neutral theme fallback");
+        }
+        return 0xffffffff;
+    }
     /**
      * An APK the app wants installed (or a folder of one app's APKs: a PackageInstaller session's), by its path among the app's
      * own files: Megler's installer has it (megler_system_host.install_apk). True when the shell took it.
@@ -129,12 +173,17 @@
     public static native boolean notificationClassified(String tag, int id, String title, String body,
                                                         int flags, int max, int progress, boolean indeterminate,
                                                         int importance, boolean silent);
+    public static native boolean notificationVisible(String tag, int id, String title, String body,
+                                                     int flags, int max, int progress, boolean indeterminate,
+                                                     int importance, boolean silent, int visibility);
     /** The phone's picker of files (kind 0) or its camera, for a photo (1) or a video (2) (megler_system_host.pick, megler.Pickers):
      *  request `id`, the MIME types each followed by '\n', several or one (at most `max`, 0 none), the request's folder as the
      *  app sees it, where the shell puts what was picked or taken, a video's limit and quality (-1 none said), and where the
      *  picker starts (0 documents, 1 pictures, 2 videos, 3 music). Returns at once: true when the shell will answer -- an
      *  event for the main thread, which takes the answer with pickAnswer -- false when it will not. */
     public static native boolean pick(int id, int kind, String types, boolean multiple, int max, String folder, int durationS, int quality, int start);
+    public static native boolean imageViewerAvailable();
+    public static native boolean openImage(int id, String path, String mime);
     /** The shell's answer to request `id`, taken: { status (0 picked, 1 backed out, 2 failed), the files' names... }; null while none came. */
     public static native String[] pickAnswer(int id);
     /** A colour of Material You's palettes made from a seed (megler_palette_tone): palette 0 neutral 1 ... 5 error, tone 0 to 100. */

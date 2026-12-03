@@ -16,6 +16,7 @@
             mBackCanvas = null;
             mTimestamp = timestamp;
             mPostedAt = System.nanoTime();
+            mMeglerGpuAt = 0;
         }
         android.view.View v = meglerView;
         if (v != null) v.postInvalidate();

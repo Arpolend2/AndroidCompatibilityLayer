@@ -31,6 +31,7 @@ struct PreviewGpuFrameCapture
 class PreviewGpuState
 {
 public:
+    enum BackCaptureStatus { BackCaptureReady, BackCaptureNoCanvas, BackCapturePending, BackCaptureLayers };
     int submit(EGLDisplay display, EGLSurface surface, int width, int height, QObject *notifier, int layer = -1);
     bool submitDmaBuf(AuroraDmaBufFrame &&frame, QObject *notifier,
                       const std::function<void(quint64, bool)> &completion);
@@ -40,7 +41,9 @@ public:
     EGLDisplay qtDisplay() const;
     QOpenGLContext *qtContext() const;
     bool presentCanvas(uint32_t texture, int width, int height, QObject *notifier);
-    bool releaseCanvasTexture(uint32_t texture, QObject *notifier);
+    // beforeRelease runs under the state mutex only for a texture used by the presentation.
+    bool releaseCanvasTexture(uint32_t texture, QObject *notifier,
+                              const std::function<void()> &beforeRelease = std::function<void()>());
     bool requestFramePairCapture(quint64 sequence);
     bool framePairCaptureReady() const;
     bool takeFramePairCapture(PreviewGpuFrameCapture *capture);
@@ -48,6 +51,12 @@ public:
     void clear();
     void invalidate();
     QString lastFailure() const;
+    bool canCaptureSingleCanvas() const;
+    bool canCaptureRemoteCanvas() const;
+    BackCaptureStatus backCaptureStatus() const;
+    bool holdCanvasFrame();
+    void releaseCanvasFrameHold();
+    bool canvasFrameHeld() const;
     void enableStoreWorkerTeardownTrace() { traceTeardown = true; }
     ~PreviewGpuState();
 
@@ -55,6 +64,8 @@ private:
     friend class PreviewGpuItem;
     void clearLocked();
     mutable QMutex mutex;
+    QMutex captureMutex;
+    AuroraEglCaptureContext captureContext = {};
     QWaitCondition finished;
     QString failureReason;
     bool traceTeardown = false;
@@ -73,9 +84,11 @@ private:
     int pendingLayer = -1;
     bool java = false;
     bool nativeFrame = false;
+    bool dmaBufCanvas = false;
     bool canvasMode = false;
     bool canvasPending = false;
     bool canvasAccepted = false;
+    bool canvasFrameHold = false;
     uint32_t canvasTexture = 0;
     uint32_t canvasNodeTexture = 0;
     QSize canvasSize;
@@ -109,7 +122,8 @@ private:
 class PreviewGpuItem : public QQuickItem
 {
 public:
-    PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQuickItem *parent);
+    PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQuickItem *parent,
+                   bool contextOnly = false);
     ~PreviewGpuItem() override;
 
 protected:
@@ -118,6 +132,7 @@ protected:
 
 private:
     std::shared_ptr<PreviewGpuState> m_state;
+    const bool m_contextOnly;
     QMetaObject::Connection m_invalidation;
     QMetaObject::Connection m_afterRendering;
 };

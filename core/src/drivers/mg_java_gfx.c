@@ -125,20 +125,43 @@
 #define DL_MAGIC 0x31534c44u
 #define RN_MAGIC 0x31444e52u
 
+N(G_auroraSeed)
+{
+    if (c->args[0].i) mg_note_once("gfx: Aurora Canvas preserves application colors");
+}
+
 typedef struct gcanvas gcanvas;
 typedef struct gdlist gdlist;
+typedef struct scene_bitmap_snapshot scene_bitmap_snapshot;
 
 typedef struct gbitmap {
     u32 magic;
     i32 w, h, stride;
     u8 *px;
+    bool scene_only;
     gcanvas *canvases;
     u32 id, version;                   /* for a shell that keeps textures: megler_gfx_image */
     i32 rgba_locks;                    /* above zero: the memory is in Android's order (mg_java_gfx_lock_rgba) */
     i32 refs;                          /* display lists that draw it: it outlives the Java's bmFree until the last goes */
     bool released;                     /* the Java has freed it (bmFree), and only lists keep it */
     i32 presenting;                    /* its canvas is being shown, outside g_lock (present_bitmap): g_presented */
+    bool settling;                     /* bm_settle flushes and reads it back outside g_lock: g_presented */
+    bool exposed;
+    bool gpu_dirty;
+    int scene_writers;
+    u32 scene_writer;
+    scene_bitmap_snapshot *scene_pins;
 } gbitmap;
+
+struct scene_bitmap_snapshot {
+    gbitmap *bitmap;
+    u8 *pixels;
+    void *gpu_snapshot;
+    u32 version;
+    bool pinned;
+    bool *frame_invalid, *frame_queued;
+    scene_bitmap_snapshot *next_bitmap, *next_frame, *next_hash;
+};
 
 typedef struct gstate {
     float m[6];
@@ -160,6 +183,7 @@ struct gcanvas {
     i32 depth, cap;
     float sent[6];                     /* the matrix the shell has */
     gdlist *rec;                       /* a recording canvas's list (no bitmap, no shell's half): what is drawn is written there */
+    u64 record_started_ns;
 };
 
 typedef struct gface {
@@ -176,6 +200,9 @@ static mg_cond g_host_idle = MG_COND_INIT;
 static bool g_host_closing;
 static u32 g_host_active;
 static MG_THREAD_LOCAL bool t_retains_host_context;
+static MG_THREAD_LOCAL bool t_in_frame;
+static MG_THREAD_LOCAL void (MEGLER_CB *t_frame_cleanup)(void *);
+static MG_THREAD_LOCAL void *t_frame_cleanup_user;
 
 bool mg_java_gfx_retains_thread_context(void) { return t_retains_host_context; }
 
@@ -198,12 +225,88 @@ static void host_leave(void)
     if (--g_host_active == 0) mg_cond_broadcast(&g_host_idle);
     mg_lock_release(&g_host_lock);
 }
+
+void mg_java_gfx_begin_frame(void)
+{
+    t_in_frame = true;
+}
+
+bool mg_java_gfx_defer_frame_end(void (MEGLER_CB *callback)(void *), void *user)
+{
+    if (!t_in_frame || !callback)
+        return false;
+    if (t_frame_cleanup)
+        return t_frame_cleanup == callback && t_frame_cleanup_user == user;
+    mg_lock_acquire(&g_host_lock);
+    if (g_host_closing || user != G.user) {
+        mg_lock_release(&g_host_lock);
+        return false;
+    }
+    g_host_active++;
+    mg_lock_release(&g_host_lock);
+    t_frame_cleanup = callback;
+    t_frame_cleanup_user = user;
+    return true;
+}
+
+void mg_java_gfx_end_frame(void)
+{
+    void (MEGLER_CB *callback)(void *) = t_frame_cleanup;
+    void *user = t_frame_cleanup_user;
+    t_frame_cleanup = NULL;
+    t_frame_cleanup_user = NULL;
+    t_in_frame = false;
+    if (callback) {
+        callback(user);
+        mg_lock_acquire(&g_host_lock);
+        if (--g_host_active == 0) mg_cond_broadcast(&g_host_idle);
+        mg_lock_release(&g_host_lock);
+    }
+}
 /*
  * The time spent in the shell's drawing, summed for each thread: GFX(statement) runs a statement that calls G and adds what
  * it took, by the clock. Two readings of the clock a call; the Java driver's frame meter reads the main thread's sum
  * (mg_java_gfx_host_ns).
  */
 static MG_THREAD_LOCAL u64 t_host_ns;
+static MG_THREAD_LOCAL u64 t_text_calls;
+typedef struct {
+    u64 calls, samples, succeeded, since, lock_ns, other_ns, host_ns, max_lock_ns;
+} bitmap_profile;
+static MG_THREAD_LOCAL bitmap_profile t_bitmap_record_profile;
+static MG_THREAD_LOCAL bitmap_profile t_bitmap_draw_profile;
+static MG_THREAD_LOCAL bitmap_profile t_bitmap_native_record_profile;
+static MG_THREAD_LOCAL bitmap_profile t_bitmap_native_draw_profile;
+static MG_THREAD_LOCAL bitmap_profile t_bitmap_fallback_profile;
+static MG_THREAD_LOCAL u64 t_bitmap_native_calls;
+
+static bool bitmap_profile_begin(bitmap_profile *p, u64 *start)
+{
+    if ((++p->calls & 31u) != 0) return false;
+    *start = mg_time_monotonic_ns();
+    if (!p->since) p->since = *start;
+    return true;
+}
+
+static void bitmap_profile_end(bitmap_profile *p, const char *stage, u64 lock_ns,
+                               u64 other_ns, u64 host_ns, bool succeeded)
+{
+    u64 now = mg_time_monotonic_ns();
+    p->samples++;
+    p->succeeded += succeeded ? 1 : 0;
+    p->lock_ns += lock_ns;
+    p->other_ns += other_ns;
+    p->host_ns += host_ns;
+    if (lock_ns > p->max_lock_ns) p->max_lock_ns = lock_ns;
+    if (now - p->since < 5000000000ull) return;
+    mg_info("gfx bitmap performance: stage=%s samples=%llu succeeded=%llu lock_us=%llu other_us=%llu host_us=%llu max_lock_us=%llu",
+            stage, (unsigned long long)p->samples, (unsigned long long)p->succeeded,
+            (unsigned long long)(p->lock_ns / 1000), (unsigned long long)(p->other_ns / 1000),
+            (unsigned long long)(p->host_ns / 1000), (unsigned long long)(p->max_lock_ns / 1000));
+    p->samples = p->succeeded = p->lock_ns = p->other_ns = p->host_ns = p->max_lock_ns = 0;
+    p->since = now;
+}
+
 #define GFX(statement)                                    \
     do {                                                  \
         u64 gfx_started_ = mg_time_monotonic_ns();        \
@@ -223,11 +326,68 @@ static struct {
 } g_present;
 /* The bitmaps' counts, each bitmap's list of canvases and their two flags, and the typefaces made. */
 static mg_lock g_lock = MG_LOCK_INIT;
-/* A bitmap's canvas shown without g_lock (present_bitmap) is shown whole before anything flushes or frees that canvas. */
+static mg_cond g_scene_bitmap_idle = MG_COND_INIT;
+static void rt_wait(void);
+static u64 g_scene_copy_bytes, g_scene_copy_count, g_scene_copy_ns, g_scene_copy_since;
+
+static void bm_before_write(gbitmap *b)
+{
+    scene_bitmap_snapshot *pin;
+    if (!b || b->scene_only) return;
+    for (;;) {
+        bool failed = false;
+        u64 report_bytes = 0, report_count = 0, report_ns = 0;
+        mg_lock_acquire(&g_lock);
+        for (pin = b->scene_pins; pin; pin = pin->next_bitmap) {
+            size_t bytes;
+            u64 started;
+            if (pin->pixels || *pin->frame_invalid) continue;
+            bytes = (size_t)b->stride * (size_t)b->h;
+            started = mg_time_monotonic_ns();
+            pin->pixels = (u8 *)malloc(bytes);
+            if (!pin->pixels) {
+                if (!*pin->frame_queued) {
+                    *pin->frame_invalid = true;
+                    continue;
+                }
+                failed = true;
+                break;
+            }
+            memcpy(pin->pixels, b->px, bytes);
+            g_scene_copy_ns += mg_time_monotonic_ns() - started;
+            g_scene_copy_bytes += bytes;
+            ++g_scene_copy_count;
+        }
+        if (g_scene_copy_count) {
+            u64 now = mg_time_monotonic_ns();
+            if (!g_scene_copy_since) g_scene_copy_since = now;
+            if (now - g_scene_copy_since >= 5000000000ull) {
+                report_bytes = g_scene_copy_bytes;
+                report_count = g_scene_copy_count;
+                report_ns = g_scene_copy_ns;
+                g_scene_copy_bytes = g_scene_copy_count = g_scene_copy_ns = 0;
+                g_scene_copy_since = now;
+            }
+        }
+        mg_lock_release(&g_lock);
+        if (report_count)
+            mg_info("gfx: scene bitmap COW: %llu copies, %llu bytes, %.2f ms",
+                    (unsigned long long)report_count, (unsigned long long)report_bytes,
+                    (double)report_ns / 1e6);
+        if (!failed) return;
+        mg_warn("gfx: scene bitmap copy allocation failed; waiting for the pending frame");
+        rt_wait();
+    }
+}
+/* A bitmap's canvas shown or settled without g_lock (present_bitmap, bm_settle) is done before anything flushes or frees that canvas. */
 static mg_cond g_presented = MG_COND_INIT;
+static void bm_wait_settled(gbitmap *b)
+{
+    while (b->settling) mg_cond_wait(&g_presented, &g_lock);
+}
 static void bm_wait_presented(gbitmap *b)
 {
-    while (b->presenting) mg_cond_wait(&g_presented, &g_lock);
+    while (b->presenting || b->settling) mg_cond_wait(&g_presented, &g_lock);
 }
 static u64 g_bytes;
 static u32 g_count, g_next_id;
@@ -391,6 +551,40 @@ static float blend_channel(int mode, float s, float d, float sa, float da)
     }
 }
 
+static void bm_write_enter(gbitmap *b)
+{
+    u32 self;
+    if (!b || b->scene_only) return;
+    self = mg_thread_self_id();
+    mg_lock_acquire(&g_lock);
+    while (b->scene_writers && b->scene_writer != self)
+        mg_cond_wait(&g_scene_bitmap_idle, &g_lock);
+    b->scene_writer = self;
+    ++b->scene_writers;
+    mg_lock_release(&g_lock);
+    bm_before_write(b);
+}
+
+static void bm_write_leave(gbitmap *b)
+{
+    if (!b || b->scene_only) return;
+    mg_lock_acquire(&g_lock);
+    if (--b->scene_writers == 0) {
+        b->scene_writer = 0;
+        mg_cond_broadcast(&g_scene_bitmap_idle);
+    }
+    mg_lock_release(&g_lock);
+}
+
+static void bm_expose(gbitmap *b)
+{
+    bm_write_enter(b);
+    mg_lock_acquire(&g_lock);
+    b->exposed = true;
+    mg_lock_release(&g_lock);
+    bm_write_leave(b);
+}
+
 /*
  * What a colour filter makes of a plain colour: the filter's colour as the
  * source on the paint's as the destination. Android filters a paint's colour
@@ -451,6 +645,26 @@ static gbitmap *bm_new(i64 w, i64 h)
     return b;
 }
 
+static gbitmap *bm_new_scene(i64 w, i64 h)
+{
+    gbitmap *b;
+    if (!G.canvas_new_scene || !G.begin_scene_frame || !G.present_scene_frame ||
+        w <= 0 || h <= 0 || w > 0x7fffffff / 4 || w * h > ((i64)1 << 28))
+        return NULL;
+    b = (gbitmap *)calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    b->magic = BM_MAGIC;
+    b->w = (i32)w;
+    b->h = (i32)h;
+    b->scene_only = true;
+    mg_lock_acquire(&g_lock);
+    if (!++g_next_id) g_next_id = 1;
+    b->id = g_next_id;
+    g_count++;
+    mg_lock_release(&g_lock);
+    return b;
+}
+
 static gbitmap *bm_of(i64 h)
 {
     gbitmap *b = (gbitmap *)pointer(h);
@@ -467,8 +681,12 @@ static void bm_flush(gbitmap *b)
     bm_wait_presented(b);
     for (v = b->canvases; v; v = v->next)
         if (v->dirty) {
-            if (v->host && G.flush) GFX(G.flush(G.user, v->host));
-            v->dirty = false;
+            if (v->host && G.flush) {
+                GFX(G.flush(G.user, v->host));
+                v->dirty = false;
+            } else if (!b->scene_pins) {
+                v->dirty = false;
+            }
         }
     mg_lock_release(&g_lock);
 }
@@ -476,11 +694,23 @@ static void bm_flush(gbitmap *b)
 /* Before CPU pixels are read: materialize the GPU image, or use legacy flush semantics. */
 static bool bm_settle(gbitmap *b)
 {
-    gcanvas *v;
+    gcanvas *v, *first;
     bool ok = true;
+    if (!b || b->scene_only) return false;
+    bm_write_enter(b);
     mg_lock_acquire(&g_lock);
     bm_wait_presented(b);
-    for (v = b->canvases; v; v = v->next) {
+    /*
+     * The shell's flush and read-back run without g_lock: on a KVADRA_T one took 86 to 476 ms, most of it waiting for the
+     * GPU, and the render thread stood that long at its next g_lock (a pinned bitmap, a list's reference) with the frame
+     * before still unshown. The write claim keeps other writers and snapshots off the bitmap, its pins were given their
+     * own copies by bm_write_enter, and whatever flushes, frees, presents or copies its canvases waits (bm_wait_settled).
+     * Canvases made meanwhile go in front of `first`, and none behind it can go.
+     */
+    b->settling = true;
+    first = b->canvases;
+    mg_lock_release(&g_lock);
+    for (v = first; v; v = v->next) {
         if (!v->dirty) continue;
         if (v->host && G.flush) GFX(G.flush(G.user, v->host));
     }
@@ -491,11 +721,50 @@ static bool bm_settle(gbitmap *b)
             mg_note_once("gfx: the shell could not read back bitmap pixels; the CPU copy remains stale");
         }
     }
+    mg_lock_acquire(&g_lock);
     if (ok || !G.bitmap_readback)
         for (v = b->canvases; v; v = v->next)
             if (v->dirty) v->dirty = false;
+    if (ok && (G.bitmap_readback || !G.canvas_new_bitmap)) b->gpu_dirty = false;
+    b->settling = false;
+    mg_cond_broadcast(&g_presented);
     mg_lock_release(&g_lock);
+    bm_write_leave(b);
     return ok;
+}
+
+static void *bm_scene_snapshot(gbitmap *b, u32 *version)
+{
+    gcanvas *v, *first;
+    void *snapshot = NULL;
+    if (!b || !G.bitmap_scene_snapshot || !G.bitmap_scene_snapshot_free ||
+        !G.draw_bitmap_scene_snapshot || !G.bitmap_scene_snapshot_readback)
+        return NULL;
+    bm_write_enter(b);
+    mg_lock_acquire(&g_lock);
+    bm_wait_presented(b);
+    if (b->exposed) {
+        mg_lock_release(&g_lock);
+        bm_write_leave(b);
+        return NULL;
+    }
+    b->settling = true;
+    first = b->canvases;
+    mg_lock_release(&g_lock);
+    for (v = first; v; v = v->next)
+        if (v->dirty && v->host && G.flush) GFX(G.flush(G.user, v->host));
+    GFX(snapshot = G.bitmap_scene_snapshot(G.user, b->id, b->w, b->h));
+    mg_lock_acquire(&g_lock);
+    if (snapshot) {
+        for (v = b->canvases; v; v = v->next)
+            if (v->dirty) v->dirty = false;
+        if (version) *version = b->version;
+    }
+    b->settling = false;
+    mg_cond_broadcast(&g_presented);
+    mg_lock_release(&g_lock);
+    bm_write_leave(b);
+    return snapshot;
 }
 
 /* After the pixels were written by anything but a canvas: the canvases are told before they next draw, and a kept copy is no good. */
@@ -504,6 +773,7 @@ static void bm_changed(gbitmap *b)
     gcanvas *v;
     mg_lock_acquire(&g_lock);
     b->version++;
+    b->gpu_dirty = false;
     for (v = b->canvases; v; v = v->next) {
         v->stale = true;
         v->cpu_stale = true;
@@ -562,9 +832,11 @@ static void bm_free(gbitmap *b)
 }
 
 /* A display list draws the bitmap, or no longer does. */
-static void bm_ref(gbitmap *b)
+static void bm_ref(gbitmap *b, u64 *wait_ns)
 {
+    u64 start = wait_ns ? mg_time_monotonic_ns() : 0;
     mg_lock_acquire(&g_lock);
+    if (wait_ns) *wait_ns = mg_time_monotonic_ns() - start;
     b->refs++;
     mg_lock_release(&g_lock);
 }
@@ -1344,6 +1616,7 @@ static bool path_of(mg_jobj *array, i32 n, gpath *p)
 struct gdlist {
     u32 magic;
     i32 refs;
+    u64 scene_id;
     u8 *ops;
     size_t n, cap;
     i32 width, height;                 /* the size it was recorded at */
@@ -1359,6 +1632,7 @@ struct gdlist {
 typedef struct gnode {
     u32 magic;
     i32 refs;                          /* the Java's RenderNode, and each list that draws the node */
+    u64 scene_id;
     gdlist *list;                      /* NULL: none recorded, or discarded */
     float left, top, right, bottom;
     float m[6];                        /* its transform, applied after the move to (left, top) */
@@ -1392,6 +1666,15 @@ typedef struct gnode {
    the view's drawing), whose changes the View's invalidations say. */
 enum { RN_IDENTITY = 1, RN_CLIP_BOUNDS = 2, RN_CLIP_RECT = 4, RN_CLIP_OUTLINE = 8, RN_LAYER = 16, RN_LAYER_PAINT = 32, RN_VIEW = 64 };
 
+static bool node_draws_content(const gnode *node)
+{
+    const int blend = node->flags & RN_LAYER_PAINT
+        ? blend_number(node->layer_paint[P_XFER]) : MEGLER_GFX_BLEND_SRC_OVER;
+    return node->list && node->alpha > 0 &&
+        !((node->flags & RN_CLIP_OUTLINE) && !node->outline_kind) &&
+        !((node->flags & RN_LAYER) && blend == MEGLER_GFX_BLEND_DST);
+}
+
 typedef struct dl_head {
     u16 kind;
     u16 spare;
@@ -1400,7 +1683,8 @@ typedef struct dl_head {
 
 enum {
     DL_SAVE = 1, DL_SAVE_LAYER, DL_RESTORE, DL_MATRIX, DL_CLIP_RECT, DL_CLIP_PATH, DL_COLOR, DL_RECT, DL_RRECT, DL_OVAL, DL_PATH, DL_LINES,
-    DL_BITMAP, DL_BITMAP_M, DL_TEXT, DL_NODE, DL_LIST, DL_TEXTURE
+    DL_BITMAP, DL_BITMAP_M, DL_TEXT, DL_NODE, DL_LIST, DL_TEXTURE, DL_NATIVE_CONTROL,
+    DL_NATIVE_FALLBACK_BEGIN, DL_NATIVE_FALLBACK_END
 };
 
 /* A shader as a call drew with it: the shader, and the local matrix it had then. */
@@ -1468,6 +1752,14 @@ typedef struct dl_text {               /* count UTF-16 units follow */
     gshot s;
 } dl_text;
 
+typedef struct dl_native_control {
+    dl_head h;
+    i32 kind;
+    float left, top, width, height, value, secondary;
+    i32 flags;
+    u32 color;
+} dl_native_control;
+
 typedef struct dl_node {
     dl_head h;
     gnode *node;
@@ -1483,6 +1775,53 @@ typedef struct dl_list {
 
 static u64 g_dl_bytes;
 static u32 g_dl_count, g_rn_count;
+static u64 g_scene_identity;
+static MG_THREAD_LOCAL gcanvas *t_scene_identity_canvas;
+static MG_THREAD_LOCAL u64 t_scene_identity_path[4 * DL_DEPTH + 8];
+static MG_THREAD_LOCAL int t_scene_identity_start;
+static MG_THREAD_LOCAL int t_scene_identity_length;
+
+typedef struct scene_occurrence {
+    u64 id;
+    u64 count;
+} scene_occurrence;
+
+static MG_THREAD_LOCAL scene_occurrence *t_scene_occurrences;
+static MG_THREAD_LOCAL size_t t_scene_occurrences_cap, t_scene_occurrences_used;
+
+static size_t scene_occurrence_slot(u64 id, size_t cap)
+{
+    return (size_t)((id * UINT64_C(11400714819323198485)) & (cap - 1));
+}
+
+static u64 scene_next_occurrence(u64 id)
+{
+    size_t i;
+    if (!t_scene_occurrences_cap || t_scene_occurrences_used * 2 >= t_scene_occurrences_cap) {
+        const size_t old_cap = t_scene_occurrences_cap;
+        scene_occurrence *old = t_scene_occurrences;
+        t_scene_occurrences_cap = old_cap ? old_cap * 2 : 128;
+        t_scene_occurrences = (scene_occurrence *)mg_alloc(
+            t_scene_occurrences_cap * sizeof(*t_scene_occurrences));
+        for (i = 0; i < old_cap; ++i) {
+            size_t slot;
+            if (!old[i].id) continue;
+            slot = scene_occurrence_slot(old[i].id, t_scene_occurrences_cap);
+            while (t_scene_occurrences[slot].id)
+                slot = (slot + 1) & (t_scene_occurrences_cap - 1);
+            t_scene_occurrences[slot] = old[i];
+        }
+        free(old);
+    }
+    i = scene_occurrence_slot(id, t_scene_occurrences_cap);
+    while (t_scene_occurrences[i].id && t_scene_occurrences[i].id != id)
+        i = (i + 1) & (t_scene_occurrences_cap - 1);
+    if (!t_scene_occurrences[i].id) {
+        t_scene_occurrences[i].id = id;
+        ++t_scene_occurrences_used;
+    }
+    return t_scene_occurrences[i].count++;
+}
 
 static gdlist *dl_new(i32 width, i32 height)
 {
@@ -1492,6 +1831,7 @@ static gdlist *dl_new(i32 width, i32 height)
     l->width = width;
     l->height = height;
     mg_lock_acquire(&g_lock);
+    l->scene_id = ++g_scene_identity;
     g_dl_count++;
     mg_lock_release(&g_lock);
     return l;
@@ -1579,6 +1919,316 @@ static void rn_unref(gnode *n)
     free(n->outline_path);
     n->magic = 0;
     free(n);
+}
+
+typedef struct scene_node_snapshot {
+    gnode *live;
+    gnode state;
+    int depth;
+} scene_node_snapshot;
+
+typedef struct scene_snapshot {
+    scene_node_snapshot *nodes;
+    size_t cap, used;
+    scene_bitmap_snapshot *bitmaps, *free_bitmaps, **bitmap_buckets;
+    size_t bitmap_cap, bitmap_count;
+    size_t bitmap_free_count;
+    u64 bitmap_bytes, outline_bytes;
+    bool invalid, queued;
+    struct scene_snapshot *next;
+} scene_snapshot;
+
+static MG_THREAD_LOCAL scene_snapshot *t_scene_snapshot;
+static mg_lock g_snapshot_lock = MG_LOCK_INIT;
+static scene_snapshot *g_snapshot_free;
+static int g_snapshot_free_count;
+
+static size_t snapshot_slot(const gnode *node, size_t cap)
+{
+    return (size_t)(((u64)(mg_addr)node >> 3) * UINT64_C(11400714819323198485)) & (cap - 1);
+}
+
+static size_t snapshot_bitmap_slot(const gbitmap *bitmap, size_t cap)
+{
+    return (size_t)(((u64)(mg_addr)bitmap >> 3) * UINT64_C(11400714819323198485)) & (cap - 1);
+}
+
+static scene_bitmap_snapshot *snapshot_find_bitmap(scene_snapshot *snapshot, const gbitmap *bitmap)
+{
+    scene_bitmap_snapshot *entry;
+    if (!snapshot->bitmap_cap) return NULL;
+    entry = snapshot->bitmap_buckets[snapshot_bitmap_slot(bitmap, snapshot->bitmap_cap)];
+    while (entry && entry->bitmap != bitmap) entry = entry->next_hash;
+    return entry;
+}
+
+static void snapshot_bitmap(scene_snapshot *snapshot, gbitmap *bitmap, mg_gfx_frame_probe *probe)
+{
+    scene_bitmap_snapshot *entry;
+    size_t slot;
+    u64 started;
+    if (!bitmap || bitmap->scene_only || snapshot_find_bitmap(snapshot, bitmap)) return;
+    if (!snapshot->bitmap_cap || snapshot->bitmap_count * 2 >= snapshot->bitmap_cap) {
+        scene_bitmap_snapshot **old = snapshot->bitmap_buckets;
+        size_t cap = snapshot->bitmap_cap ? snapshot->bitmap_cap * 2 : 128;
+        snapshot->bitmap_buckets = (scene_bitmap_snapshot **)mg_alloc(cap * sizeof(*snapshot->bitmap_buckets));
+        snapshot->bitmap_cap = cap;
+        for (entry = snapshot->bitmaps; entry; entry = entry->next_frame) {
+            slot = snapshot_bitmap_slot(entry->bitmap, cap);
+            entry->next_hash = snapshot->bitmap_buckets[slot];
+            snapshot->bitmap_buckets[slot] = entry;
+        }
+        free(old);
+    }
+    entry = snapshot->free_bitmaps;
+    if (entry) {
+        snapshot->free_bitmaps = entry->next_frame;
+        --snapshot->bitmap_free_count;
+        memset(entry, 0, sizeof(*entry));
+    } else {
+        entry = (scene_bitmap_snapshot *)mg_alloc(sizeof(*entry));
+    }
+    entry->bitmap = bitmap;
+    entry->frame_invalid = &snapshot->invalid;
+    entry->frame_queued = &snapshot->queued;
+    for (;;) {
+        started = mg_time_monotonic_ns();
+        mg_lock_acquire(&g_lock);
+        probe->snapshot_lock_ns += mg_time_monotonic_ns() - started;
+        while (bitmap->scene_writers) {
+            started = mg_time_monotonic_ns();
+            mg_cond_wait(&g_scene_bitmap_idle, &g_lock);
+            probe->snapshot_writer_ns += mg_time_monotonic_ns() - started;
+        }
+        if (bitmap->exposed) {
+            mg_lock_release(&g_lock);
+            entry->next_frame = snapshot->free_bitmaps;
+            snapshot->free_bitmaps = entry;
+            ++snapshot->bitmap_free_count;
+            return;
+        }
+        if (!bitmap->gpu_dirty) break;
+        if (G.bitmap_scene_snapshot && G.bitmap_scene_snapshot_free &&
+            G.draw_bitmap_scene_snapshot && G.bitmap_scene_snapshot_readback) {
+            u32 version = 0;
+            mg_lock_release(&g_lock);
+            started = mg_time_monotonic_ns();
+            entry->gpu_snapshot = bm_scene_snapshot(bitmap, &version);
+            probe->snapshot_gpu_capture_ns += mg_time_monotonic_ns() - started;
+            if (entry->gpu_snapshot) {
+                entry->version = version;
+                goto snapshot_ready;
+            }
+            started = mg_time_monotonic_ns();
+            mg_lock_acquire(&g_lock);
+            probe->snapshot_lock_ns += mg_time_monotonic_ns() - started;
+            while (bitmap->scene_writers) {
+                started = mg_time_monotonic_ns();
+                mg_cond_wait(&g_scene_bitmap_idle, &g_lock);
+                probe->snapshot_writer_ns += mg_time_monotonic_ns() - started;
+            }
+            if (bitmap->exposed) {
+                mg_lock_release(&g_lock);
+                entry->next_frame = snapshot->free_bitmaps;
+                snapshot->free_bitmaps = entry;
+                ++snapshot->bitmap_free_count;
+                return;
+            }
+            if (!bitmap->gpu_dirty) break;
+        }
+        if (!G.bitmap_readback) {
+            snapshot->invalid = true;
+            mg_lock_release(&g_lock);
+            mg_note_once("gfx: scene bitmap snapshot needs a GPU readback");
+            entry->next_frame = snapshot->free_bitmaps;
+            snapshot->free_bitmaps = entry;
+            ++snapshot->bitmap_free_count;
+            return;
+        }
+        mg_lock_release(&g_lock);
+        started = mg_time_monotonic_ns();
+        bool settled = bm_settle(bitmap);
+        probe->snapshot_settle_ns += mg_time_monotonic_ns() - started;
+        if (!settled) {
+            mg_lock_acquire(&g_lock);
+            snapshot->invalid = true;
+            mg_lock_release(&g_lock);
+            entry->next_frame = snapshot->free_bitmaps;
+            snapshot->free_bitmaps = entry;
+            ++snapshot->bitmap_free_count;
+            return;
+        }
+    }
+    entry->version = bitmap->version;
+    entry->next_bitmap = bitmap->scene_pins;
+    bitmap->scene_pins = entry;
+    entry->pinned = true;
+    mg_lock_release(&g_lock);
+snapshot_ready:
+    entry->next_frame = snapshot->bitmaps;
+    snapshot->bitmaps = entry;
+    slot = snapshot_bitmap_slot(bitmap, snapshot->bitmap_cap);
+    entry->next_hash = snapshot->bitmap_buckets[slot];
+    snapshot->bitmap_buckets[slot] = entry;
+    ++snapshot->bitmap_count;
+    snapshot->bitmap_bytes += (u64)bitmap->stride * (u64)bitmap->h;
+}
+
+static scene_node_snapshot *snapshot_find(scene_snapshot *snapshot, const gnode *node)
+{
+    size_t slot = snapshot_slot(node, snapshot->cap);
+    while (snapshot->nodes[slot].live && snapshot->nodes[slot].live != node)
+        slot = (slot + 1) & (snapshot->cap - 1);
+    return &snapshot->nodes[slot];
+}
+
+static void snapshot_grow(scene_snapshot *snapshot)
+{
+    scene_node_snapshot *old = snapshot->nodes;
+    size_t old_cap = snapshot->cap, i;
+    snapshot->cap = old_cap ? old_cap * 2 : 128;
+    snapshot->nodes = (scene_node_snapshot *)mg_alloc(snapshot->cap * sizeof(*snapshot->nodes));
+    for (i = 0; i < old_cap; ++i)
+        if (old[i].live) *snapshot_find(snapshot, old[i].live) = old[i];
+    free(old);
+}
+
+static void snapshot_list(scene_snapshot *snapshot, gdlist *list, int depth, mg_gfx_frame_probe *probe)
+{
+    size_t at;
+    if (!list || depth > DL_DEPTH) return;
+    for (at = 0; at < list->n; at += ((const dl_head *)(const void *)(list->ops + at))->size) {
+        const dl_head *head = (const dl_head *)(const void *)(list->ops + at);
+        if (head->kind == DL_NODE) {
+            gnode *node = ((const dl_node *)head)->node;
+            scene_node_snapshot *entry;
+            gdlist *child;
+            if (!snapshot->cap || snapshot->used * 2 >= snapshot->cap)
+                snapshot_grow(snapshot);
+            entry = snapshot_find(snapshot, node);
+            if (entry->live) {
+                if (depth < entry->depth) {
+                    entry->depth = depth;
+                    if (node_draws_content(&entry->state))
+                        snapshot_list(snapshot, entry->state.list, depth + 1, probe);
+                }
+                continue;
+            }
+            entry->live = node;
+            entry->depth = depth;
+            ++snapshot->used;
+            {
+                u64 started = mg_time_monotonic_ns();
+                mg_lock_acquire(&g_lock);
+                probe->snapshot_lock_ns += mg_time_monotonic_ns() - started;
+            }
+            entry->state = *node;
+            child = entry->state.list;
+            if (child) ++child->refs;
+            if (entry->state.outline_path && entry->state.outline_n > 0) {
+                size_t bytes = sizeof(float) * (size_t)entry->state.outline_n;
+                entry->state.outline_path = (float *)mg_alloc(bytes);
+                memcpy(entry->state.outline_path, node->outline_path, bytes);
+                snapshot->outline_bytes += bytes;
+            } else {
+                entry->state.outline_path = NULL;
+            }
+            mg_lock_release(&g_lock);
+            if (node_draws_content(&entry->state))
+                snapshot_list(snapshot, child, depth + 1, probe);
+        } else if (head->kind == DL_LIST) {
+            snapshot_list(snapshot, ((const dl_list *)head)->list, depth + 1, probe);
+        } else if (head->kind == DL_BITMAP || head->kind == DL_BITMAP_M) {
+            snapshot_bitmap(snapshot, ((const dl_bitmap *)head)->b, probe);
+        }
+    }
+}
+
+static scene_snapshot *snapshot_create(gdlist *list, mg_gfx_frame_probe *probe)
+{
+    scene_snapshot *snapshot;
+    u64 started = mg_time_monotonic_ns();
+    mg_lock_acquire(&g_snapshot_lock);
+    probe->snapshot_lock_ns += mg_time_monotonic_ns() - started;
+    snapshot = g_snapshot_free;
+    if (snapshot) {
+        g_snapshot_free = snapshot->next;
+        --g_snapshot_free_count;
+        snapshot->next = NULL;
+    }
+    mg_lock_release(&g_snapshot_lock);
+    if (!snapshot) snapshot = (scene_snapshot *)mg_alloc(sizeof(*snapshot));
+    snapshot_list(snapshot, list, 0, probe);
+    return snapshot;
+}
+
+static void snapshot_free(scene_snapshot *snapshot)
+{
+    size_t i;
+    if (!snapshot) return;
+    while (snapshot->bitmaps) {
+        scene_bitmap_snapshot *entry = snapshot->bitmaps, **link;
+        snapshot->bitmaps = entry->next_frame;
+        if (entry->pinned) {
+            mg_lock_acquire(&g_lock);
+            link = &entry->bitmap->scene_pins;
+            while (*link && *link != entry) link = &(*link)->next_bitmap;
+            if (*link) *link = entry->next_bitmap;
+            mg_lock_release(&g_lock);
+        }
+        if (entry->gpu_snapshot && G.bitmap_scene_snapshot_free)
+            GFX(G.bitmap_scene_snapshot_free(G.user, entry->gpu_snapshot));
+        free(entry->pixels);
+        if (snapshot->bitmap_free_count < 2048) {
+            entry->next_frame = snapshot->free_bitmaps;
+            snapshot->free_bitmaps = entry;
+            ++snapshot->bitmap_free_count;
+        } else {
+            free(entry);
+        }
+    }
+    if (snapshot->bitmap_cap > 2048) {
+        free(snapshot->bitmap_buckets);
+        snapshot->bitmap_buckets = NULL;
+        snapshot->bitmap_cap = 0;
+    } else if (snapshot->bitmap_cap) {
+        memset(snapshot->bitmap_buckets, 0, snapshot->bitmap_cap * sizeof(*snapshot->bitmap_buckets));
+    }
+    snapshot->bitmap_count = 0;
+    snapshot->bitmap_bytes = snapshot->outline_bytes = 0;
+    snapshot->invalid = snapshot->queued = false;
+    for (i = 0; i < snapshot->cap; ++i) {
+        scene_node_snapshot *entry = &snapshot->nodes[i];
+        if (!entry->live) continue;
+        dl_unref(entry->state.list);
+        free(entry->state.outline_path);
+    }
+    if (snapshot->cap > 2048) {
+        free(snapshot->nodes);
+        snapshot->nodes = NULL;
+        snapshot->cap = 0;
+    } else if (snapshot->cap) {
+        memset(snapshot->nodes, 0, snapshot->cap * sizeof(*snapshot->nodes));
+    }
+    snapshot->used = 0;
+    mg_lock_acquire(&g_snapshot_lock);
+    if (g_snapshot_free_count < 2) {
+        snapshot->next = g_snapshot_free;
+        g_snapshot_free = snapshot;
+        ++g_snapshot_free_count;
+        snapshot = NULL;
+    }
+    mg_lock_release(&g_snapshot_lock);
+    if (snapshot) {
+        while (snapshot->free_bitmaps) {
+            scene_bitmap_snapshot *entry = snapshot->free_bitmaps;
+            snapshot->free_bitmaps = entry->next_frame;
+            free(entry);
+        }
+        free(snapshot->bitmap_buckets);
+        free(snapshot->nodes);
+        free(snapshot);
+    }
 }
 
 /* Room for one more call of `size` bytes and `extra` after them, zeroed, its head filled in. Valid until the next. */
@@ -1735,13 +2385,18 @@ static void cv_changes(gcanvas *v, bool replaces)
 {
     gcanvas *o;
     const bool shared_gpu_bitmap = G.canvas_new_bitmap != NULL;
+    bm_write_enter(v->bm);
     mg_lock_acquire(&g_lock);
     bm_wait_presented(v->bm);
     for (o = v->bm->canvases; o; o = o->next) {
         if (o == v) continue;
         if (o->dirty) {
-            if (o->host && G.flush) GFX(G.flush(G.user, o->host));
-            o->dirty = false;
+            if (o->host && G.flush) {
+                GFX(G.flush(G.user, o->host));
+                o->dirty = false;
+            } else if (!v->bm->scene_pins) {
+                o->dirty = false;
+            }
             v->stale = true;
         }
         o->stale = true;
@@ -1754,8 +2409,17 @@ static void cv_changes(gcanvas *v, bool replaces)
             for (o = v->bm->canvases; o; o = o->next) o->cpu_stale = false;
     }
     v->dirty = true;
-    v->bm->version++;
     mg_lock_release(&g_lock);
+}
+
+static void cv_commit(gcanvas *v)
+{
+    if (!v || !v->bm) return;
+    mg_lock_acquire(&g_lock);
+    ++v->bm->version;
+    if (G.canvas_new_bitmap && !v->bm->scene_only) v->bm->gpu_dirty = true;
+    mg_lock_release(&g_lock);
+    bm_write_leave(v->bm);
 }
 
 /* Before a drawing call: whether anything can be drawn through the canvas now, and if so the shell's canvas made ready for it. */
@@ -1821,6 +2485,7 @@ static void cv_restore(gcanvas *v)
         /* A layer ending is drawing: it is put onto the picture now. */
         if (layer && v->bm) cv_changes(v, false);
         if (HAS(restore)) GFX(G.restore(G.user, v->host));
+        if (layer && v->bm) cv_commit(v);
         cv_send_matrix(v, cv_state(v)->m);
     }
 }
@@ -1854,6 +2519,7 @@ static void cv_free(gcanvas *v)
 /* ------------------------------------------------------------ Gfx: bitmaps */
 
 N(G_bmNew) { c->ret.j = handle(bm_new(c->args[0].i, c->args[1].i)); }
+N(G_bmNewScene) { c->ret.j = handle(bm_new_scene(c->args[0].i, c->args[1].i)); }
 
 N(G_bmFree)
 {
@@ -1881,9 +2547,13 @@ N(G_bmErase)
     mg_lock_release(&g_lock);
     if (through && G.draw_color && cv_draw(through, true)) {
         GFX(G.draw_color(G.user, through->host, (u32)c->args[1].i, MEGLER_GFX_BLEND_SRC));
+        cv_commit(through);
         return;
     }
-    if (!bm_settle(b)) return;
+    if (b->scene_only) return;
+    /* Preserve snapshots and submit prior drawing, but do not read pixels that will all be replaced. */
+    bm_write_enter(b);
+    bm_flush(b);
     if (!v) {
         memset(b->px, 0, (size_t)b->stride * (size_t)b->h);
     } else {
@@ -1893,6 +2563,7 @@ N(G_bmErase)
         }
     }
     bm_changed(b);
+    bm_write_leave(b);
 }
 
 /*
@@ -1905,8 +2576,9 @@ N(G_bmEraseMemory)
     gbitmap *b = bm_of(c->args[0].j);
     u32 v = premultiplied((u32)c->args[1].i), *row;
     i32 x, y;
-    if (!b) return;
-    if (!bm_settle(b)) return;
+    if (!b || b->scene_only) return;
+    bm_write_enter(b);
+    bm_flush(b);
     if (!v) {
         memset(b->px, 0, (size_t)b->stride * (size_t)b->h);
     } else {
@@ -1916,6 +2588,7 @@ N(G_bmEraseMemory)
         }
     }
     bm_changed(b);
+    bm_write_leave(b);
 }
 
 N(G_bmGetPixel)
@@ -1933,8 +2606,10 @@ N(G_bmSetPixel)
     i32 x = c->args[1].i, y = c->args[2].i;
     if (!b || x < 0 || y < 0 || x >= b->w || y >= b->h) return;
     if (!bm_settle(b)) return;
+    bm_write_enter(b);
     bm_row(b, y)[x] = premultiplied((u32)c->args[3].i);
     bm_changed(b);
+    bm_write_leave(b);
 }
 
 /* (long bm, int[] px, int offset, int stride, int x, int y, int w, int h, boolean set): Bitmap.getPixels and setPixels. The stride may be negative. */
@@ -1958,6 +2633,7 @@ N(G_bmPixels)
         return;
     }
     if (!bm_settle(b)) return;
+    if (set) bm_write_enter(b);
     for (r = 0; r < h; r++) {
         u32 *row = bm_row(b, (i32)(y + r)) + (size_t)x;
         i32 *at = px + (size_t)(off + r * stride);
@@ -1967,7 +2643,10 @@ N(G_bmPixels)
             for (k = 0; k < w; k++) at[k] = (i32)unpremultiplied(row[k]);
         }
     }
-    if (set) bm_changed(b);
+    if (set) {
+        bm_changed(b);
+        bm_write_leave(b);
+    }
 }
 
 /*
@@ -1984,8 +2663,10 @@ N(G_bmRaw)
     if (!b || !at) return;
     if (!bm_settle(b)) return;
     if (c->args[2].z) {
+        bm_write_enter(b);
         swap_red_blue(b->px, at, (size_t)b->w * (size_t)b->h);
         bm_changed(b);
+        bm_write_leave(b);
     } else {
         swap_red_blue(at, b->px, (size_t)b->w * (size_t)b->h);
     }
@@ -1999,11 +2680,13 @@ N(G_bmOpaque)
     i32 x, y;
     if (!b) return;
     if (!bm_settle(b)) return;
+    bm_write_enter(b);
     for (y = 0; y < b->h; y++) {
         u32 *row = bm_row(b, y);
         for (x = 0; x < b->w; x++) row[x] |= 0xFF000000u;
     }
     bm_changed(b);
+    bm_write_leave(b);
 }
 
 /* Nothing in the framework's Java calls it. What it gives is the memory as it is here, B, G, R, A. */
@@ -2011,6 +2694,7 @@ N(G_bmAddress)
 {
     gbitmap *b = bm_of(c->args[0].j);
     if (!b) return;
+    bm_expose(b);
     if (!bm_settle(b)) return;
     c->ret.j = handle(b->px);
 }
@@ -2182,6 +2866,7 @@ static bool bm_copy_gpu(gbitmap *s, i32 x, i32 y, i32 w, i32 h, gbitmap *d, bool
     if (copied) {
         if (G.flush) GFX(G.flush(G.user, target));
         d->version++;
+        d->gpu_dirty = true;
     }
     if (G.canvas_free) {
         GFX(G.canvas_free(G.user, source));
@@ -2278,6 +2963,20 @@ static gcanvas *cv_make(gbitmap *b)
 {
     gcanvas *v = cv_alloc(b->w, b->h);
     v->bm = b;
+    if (b->scene_only) {
+        if (G.canvas_new_scene)
+            GFX(v->host = G.canvas_new_scene(G.user, b->w, b->h));
+        if (!v->host) {
+            free(v->st);
+            free(v);
+            return NULL;
+        }
+        mg_lock_acquire(&g_lock);
+        v->next = b->canvases;
+        b->canvases = v;
+        mg_lock_release(&g_lock);
+        return v;
+    }
     /* A persistent GPU host attaches to the existing bitmap texture; legacy
        hosts still need the CPU image before a second canvas is made. */
     if (G.canvas_new_bitmap) bm_flush(b);
@@ -2314,6 +3013,7 @@ N(G_cvRecord)
     i32 w = c->args[0].i, h = c->args[1].i;
     gcanvas *v = cv_alloc(w, h);
     v->rec = dl_new(w, h);
+    v->record_started_ns = mg_time_monotonic_ns();
     c->ret.j = handle(v);
 }
 
@@ -2581,10 +3281,64 @@ static void draw_color(gcanvas *v, u32 color, int blend)
     }
     if (!v->host || !HAS(draw_color) || !cv_draw(v, replaces && cv_whole(v))) return;
     GFX(G.draw_color(G.user, v->host, color, blend));
+    cv_commit(v);
 }
 
 /* (long, int color, int mode): Canvas.drawColor. */
 N(G_cvDrawColor) { draw_color(cv_of(c->args[0].j), (u32)c->args[1].i, blend_number(c->args[2].i)); }
+
+/* (long cv, int kind, float left, float top, float width, float height, float value, float secondary, int flags, int color). */
+N(G_cvNativeControl)
+{
+    gcanvas *v = cv_of(c->args[0].j);
+    c->ret.z = false;
+    if (!v || !G.draw_native_control) return;
+    if (v->rec) {
+        dl_native_control *o = (dl_native_control *)dl_put(v->rec, DL_NATIVE_CONTROL, sizeof(*o), 0);
+        o->kind = c->args[1].i;
+        o->left = c->args[2].f;
+        o->top = c->args[3].f;
+        o->width = c->args[4].f;
+        o->height = c->args[5].f;
+        o->value = c->args[6].f;
+        o->secondary = c->args[7].f;
+        o->flags = c->args[8].i;
+        o->color = (u32)c->args[9].i;
+        c->ret.z = true;
+        return;
+    }
+    if (!v->host || !cv_draw(v, false)) return;
+    GFX(G.draw_native_control(G.user, v->host, c->args[1].i, c->args[2].f, c->args[3].f,
+                              c->args[4].f, c->args[5].f, c->args[6].f, c->args[7].f,
+                              c->args[8].i, (u32)c->args[9].i));
+    cv_commit(v);
+    c->ret.z = true;
+}
+
+N(G_cvBeginNativeFallback)
+{
+    gcanvas *v = cv_of(c->args[0].j);
+    dl_native_control *o;
+    c->ret.z = false;
+    if (!v || !v->rec || !G.try_draw_native_control) return;
+    o = (dl_native_control *)dl_put(v->rec, DL_NATIVE_FALLBACK_BEGIN, sizeof(*o), 0);
+    o->kind = c->args[1].i;
+    o->left = c->args[2].f;
+    o->top = c->args[3].f;
+    o->width = c->args[4].f;
+    o->height = c->args[5].f;
+    o->value = c->args[6].f;
+    o->secondary = c->args[7].f;
+    o->flags = c->args[8].i;
+    o->color = (u32)c->args[9].i;
+    c->ret.z = true;
+}
+
+N(G_cvEndNativeFallback)
+{
+    gcanvas *v = cv_of(c->args[0].j);
+    if (v && v->rec) dl_put(v->rec, DL_NATIVE_FALLBACK_END, sizeof(dl_head), 0);
+}
 
 static void draw_rect(gcanvas *v, float l, float t, float r, float b, const gpaint *p, void *shader)
 {
@@ -2601,6 +3355,7 @@ static void draw_rect(gcanvas *v, float l, float t, float r, float b, const gpai
     }
     if (!v || !v->host || !HAS(draw_rect) || !cv_draw(v, false)) return;
     GFX(G.draw_rect(G.user, v->host, l, t, r, b, &p->p, shader));
+    cv_commit(v);
 }
 
 /*
@@ -2626,12 +3381,16 @@ static void draw_path(gcanvas *v, const gpath *path, int fill, const gpaint *p, 
         path_init(&whole);
         path_rect(&whole, box[0], box[1], box[2], box[3]);
         path_append(&whole, path);
-        if (cv_draw(v, false)) GFX(G.draw_path(G.user, v->host, whole.v, whole.n, MEGLER_GFX_EVEN_ODD, &p->p, shader));
+        if (cv_draw(v, false)) {
+            GFX(G.draw_path(G.user, v->host, whole.v, whole.n, MEGLER_GFX_EVEN_ODD, &p->p, shader));
+            cv_commit(v);
+        }
         path_free(&whole);
         return;
     }
     if (!v || !v->host || !path_draws(path) || !HAS(draw_path) || !cv_draw(v, false)) return;
     GFX(G.draw_path(G.user, v->host, path->v, path->n, fill & MEGLER_GFX_EVEN_ODD, &p->p, shader));
+    cv_commit(v);
 }
 
 /* A call with a rectangle's numbers, written to a recording canvas's list. */
@@ -2691,6 +3450,7 @@ static void draw_round_rect(gcanvas *v, float l, float t, float r, float b, floa
     }
     if (!v || !v->host || !HAS(draw_round_rect) || !cv_draw(v, false)) return;
     GFX(G.draw_round_rect(G.user, v->host, l, t, r, b, rx, ry, &p->p, shader));
+    cv_commit(v);
 }
 
 /* (long, l, t, r, b, rx, ry, int[] paint, long shader) */
@@ -2722,6 +3482,7 @@ static void draw_oval(gcanvas *v, float l, float t, float r, float b, const gpai
     }
     if (!v || !v->host || !HAS(draw_oval) || !cv_draw(v, false)) return;
     GFX(G.draw_oval(G.user, v->host, l, t, r, b, &p->p, shader));
+    cv_commit(v);
 }
 
 /* (long, l, t, r, b, int[] paint, long shader) */
@@ -2830,6 +3591,7 @@ static void draw_bitmap(gcanvas *v, gbitmap *b, float *src, float *dst, const gp
 {
     static int canvas_copy = -1;
     megler_gfx_image image;
+    scene_bitmap_snapshot *pin = t_scene_snapshot ? snapshot_find_bitmap(t_scene_snapshot, b) : NULL;
     bool ready = false;
     float sw = src[2] - src[0], sh = src[3] - src[1], dw = dst[2] - dst[0], dh = dst[3] - dst[1], cut;
     if (!v || !v->host || !b || !(sw > 0) || !(sh > 0) || !(dw > 0) || !(dh > 0)) return;
@@ -2865,29 +3627,92 @@ static void draw_bitmap(gcanvas *v, gbitmap *b, float *src, float *dst, const gp
         if (box[2] + 1 < state->clip[0] || box[0] - 1 > state->clip[2] ||
             box[3] + 1 < state->clip[1] || box[1] - 1 > state->clip[3]) return;
     }
+    if (pin) {
+        if (!cv_draw(v, false)) return;
+        if (pin->gpu_snapshot && G.draw_bitmap_scene_snapshot) {
+            bool drawn = false;
+            GFX(drawn = G.draw_bitmap_scene_snapshot(G.user, v->host, pin->gpu_snapshot,
+                                                       b->w, b->h, src, dst, &p->p));
+            if (drawn) {
+                cv_commit(v);
+                return;
+            }
+            if (!pin->pixels) {
+                size_t bytes = (size_t)b->stride * (size_t)b->h;
+                pin->pixels = (u8 *)malloc(bytes);
+                if (!pin->pixels) {
+                    mg_warn("gfx: scene bitmap snapshot readback allocation failed");
+                    return;
+                }
+                bool read = false;
+                GFX(read = G.bitmap_scene_snapshot_readback(G.user, pin->gpu_snapshot,
+                                                              pin->pixels, b->w, b->h, b->stride));
+                if (!read) {
+                    free(pin->pixels);
+                    pin->pixels = NULL;
+                    mg_warn("gfx: scene bitmap snapshot readback failed; bitmap draw skipped");
+                    return;
+                }
+            }
+        }
+        mg_lock_acquire(&g_lock);
+        image_of(b, &image);
+        image.pixels = pin->pixels ? pin->pixels : b->px;
+        image.version = pin->version;
+        if (v != t_scene_identity_canvas) image.id = 0;
+        GFX(G.draw_bitmap(G.user, v->host, &image, src, dst, &p->p));
+        mg_lock_release(&g_lock);
+        cv_commit(v);
+        return;
+    }
     /* A single current canvas can supply its picture without bringing it back
        to memory. Do not use this for self-copies or competing bitmap canvases. */
     if (canvas_copy < 0) canvas_copy = !mg_flag("no-canvas-copy");
-    if (G.draw_canvas && canvas_copy && v->bm != b) {
+    if (G.draw_canvas && canvas_copy && !v->bm->scene_only && v->bm != b) {
         bool drawn = false;
-        if (!(ready = cv_draw(v, false))) return;
+        u64 start = 0, after_flush = 0, after_lock = 0, after_host = 0;
+        bool sample = bitmap_profile_begin(&t_bitmap_draw_profile, &start);
         if (G.canvas_new_bitmap) bm_flush(b);
+        if (!(ready = cv_draw(v, false))) return;
+        if (sample) after_flush = mg_time_monotonic_ns();
         mg_lock_acquire(&g_lock);
+        if (sample) after_lock = mg_time_monotonic_ns();
+        bm_wait_settled(b);
         gcanvas *source = b->canvases;
         if (source && !source->next && source->host && !source->stale)
             GFX(drawn = G.draw_canvas(G.user, v->host, source->host, src, dst, &p->p));
+        if (sample) after_host = mg_time_monotonic_ns();
         mg_lock_release(&g_lock);
-        if (drawn) return;
+        if (sample)
+            bitmap_profile_end(&t_bitmap_draw_profile, "draw", after_lock - after_flush,
+                               after_flush - start, after_host - after_lock, drawn);
+        if (drawn) {
+            cv_commit(v);
+            return;
+        }
     }
+    u64 fallback_start = 0, fallback_host = 0;
+    bool fallback_sample = bitmap_profile_begin(&t_bitmap_fallback_profile, &fallback_start);
     /* A persistent GPU host resolves the bitmap by ID; legacy hosts need CPU pixels. */
-    if (G.canvas_new_bitmap) {
+    if (G.canvas_new_bitmap && !v->bm->scene_only) {
         if (v->bm != b) bm_flush(b);
-    } else if (!bm_settle(b)) {
-        return;
+    } else {
+        if (ready) {
+            cv_commit(v);
+            ready = false;
+        }
+        if (!bm_settle(b)) return;
     }
     if (!ready && !cv_draw(v, false)) return;
     image_of(b, &image);
+    if (fallback_sample) fallback_host = mg_time_monotonic_ns();
     GFX(G.draw_bitmap(G.user, v->host, &image, src, dst, &p->p));
+    cv_commit(v);
+    if (fallback_sample) {
+        u64 end = mg_time_monotonic_ns();
+        bitmap_profile_end(&t_bitmap_fallback_profile, "fallback", 0,
+                           fallback_host - fallback_start, end - fallback_host, true);
+    }
 }
 
 /* The paint of a call that draws a bitmap. drawBitmap without a Paint samples smoothly, as the original has it. False: it draws nothing. */
@@ -2901,34 +3726,55 @@ static bool bitmap_paint(mg_jobj *paint, gpaint *p)
 /* A bitmap drawn, written to a recording canvas's list: the bitmap itself, whose pixels are those it has when the list is drawn. */
 static dl_bitmap *rec_bitmap(gdlist *l, int kind, gbitmap *b, const gpaint *p)
 {
+    u64 start = 0, lock_ns = 0, elapsed;
+    bool sample = bitmap_profile_begin(&t_bitmap_record_profile, &start);
     dl_bitmap *o = (dl_bitmap *)dl_put(l, kind, sizeof(*o), 0);
-    bm_ref(b);
+    bm_ref(b, sample ? &lock_ns : NULL);
     o->b = b;
     o->version = b->version;
     o->p = *p;
+    if (sample) {
+        elapsed = mg_time_monotonic_ns() - start;
+        bitmap_profile_end(&t_bitmap_record_profile, "record", lock_ns,
+                           elapsed - lock_ns, 0, true);
+    }
     return o;
 }
 
 /* (long cv, long bm, sl, st, sr, sb, dl, dt, dr, db, int[] paint or null) */
 N(G_cvDrawBitmap)
 {
+    bool sample = (++t_bitmap_native_calls & 31u) == 0;
+    u64 started = sample ? mg_time_monotonic_ns() : 0;
     gcanvas *v = cv_of(c->args[0].j);
     gbitmap *b = bm_of(c->args[1].j);
     float src[4], dst[4];
     gpaint p;
+    bitmap_profile *profile;
     int i;
     for (i = 0; i < 4; i++) {
         src[i] = c->args[2 + i].f;
         dst[i] = c->args[6 + i].f;
     }
-    if (!v || !b || !bitmap_paint(c->args[10].l, &p)) return;
+    if (!v || !b) return;
+    profile = v->rec ? &t_bitmap_native_record_profile : &t_bitmap_native_draw_profile;
+    if (sample && !profile->since) profile->since = started;
+    if (!bitmap_paint(c->args[10].l, &p)) {
+        if (sample)
+            bitmap_profile_end(profile, v->rec ? "native_record" : "native_draw", 0,
+                               mg_time_monotonic_ns() - started, 0, false);
+        return;
+    }
     if (v->rec) {
         dl_bitmap *o = rec_bitmap(v->rec, DL_BITMAP, b, &p);
         memcpy(o->src, src, sizeof(src));
         memcpy(o->dst, dst, sizeof(dst));
-        return;
+    } else {
+        draw_bitmap(v, b, src, dst, &p, NULL);
     }
-    draw_bitmap(v, b, src, dst, &p, NULL);
+    if (sample)
+        bitmap_profile_end(profile, v->rec ? "native_record" : "native_draw", 0,
+                           mg_time_monotonic_ns() - started, 0, true);
 }
 
 /* The whole bitmap through a matrix of its own, which is the canvas's for the one call. */
@@ -2975,6 +3821,7 @@ static void draw_texture(gcanvas *v, int id, const float *dst, int alpha)
     if (!v || !v->host || id <= 0 || !G.draw_texture || !(dst[2] > dst[0]) || !(dst[3] > dst[1])) return;
     if (!cv_draw(v, false)) return;
     GFX(G.draw_texture(G.user, v->host, id, dst[0], dst[1], dst[2], dst[3], alpha < 0 ? 0 : alpha > 255 ? 255 : alpha));
+    cv_commit(v);
 }
 
 /* (long cv, int id, float l, t, r, b, int alpha) */
@@ -3001,7 +3848,9 @@ N(G_cvDrawTexture)
 /* textureGone(int id): the shell's copy of that id's picture let go (its SurfaceTexture released). */
 N(G_textureGone)
 {
-    if (c->args[0].i > 0 && G.texture_frame) GFX(G.texture_frame(G.user, c->args[0].i, NULL, 0, 0));
+    if (c->args[0].i <= 0) return;
+    if (G.texture_egl_frame) GFX(G.texture_egl_frame(G.user, c->args[0].i, NULL, NULL, 0, 0));
+    if (G.texture_frame) GFX(G.texture_frame(G.user, c->args[0].i, NULL, 0, 0));
 }
 
 /* Whether the shell keeps pictures on the graphics processor (texture_frame and draw_texture). */
@@ -3054,7 +3903,10 @@ static void draw_text(gcanvas *v, const u16 *text, i32 count, float x, float y, 
     gpaint p = *paint;
     float width, size, thick;
     if (!v || !v->host || !text || count <= 0) return;
-    if (HAS(draw_text) && cv_draw(v, false)) GFX(G.draw_text(G.user, v->host, text, count, x, y, &p.p, face, shader));
+    if (HAS(draw_text) && cv_draw(v, false)) {
+        GFX(G.draw_text(G.user, v->host, text, count, x, y, &p.p, face, shader));
+        cv_commit(v);
+    }
     if (!p.underline && !p.strike) return;
     width = text_width(text, count, &p, face);
     size = p.p.text_size;
@@ -3099,6 +3951,7 @@ static void node_play(gcanvas *v, gnode *n, int depth);
    whose boxes node_play leaves out a node that draws nowhere in the part drawn; and how many it left out, for its log. */
 static MG_THREAD_LOCAL gcanvas *t_cull_v;
 static MG_THREAD_LOCAL u32 t_cull_no;
+static MG_THREAD_LOCAL int t_native_fallback_capture;
 static u32 g_culled;
 /*
  * Bitmaps a frame of the window drew (frame_show) whose pixels had been written since the frame recorded them (their version
@@ -3108,7 +3961,6 @@ static u32 g_culled;
  * the render thread's line; said at once the first time.
  */
 static volatile i32 g_rewritten;
-static MG_THREAD_LOCAL bool t_in_frame;
 
 static void bitmap_drawn(const gbitmap *b, u32 recorded)
 {
@@ -3146,30 +3998,60 @@ static MG_NOINLINE void play_path(gcanvas *v, const dl_path *o, int kind)
     shot_off(&o->s, was);
 }
 
+static bool native_fallback_end(const gdlist *l, size_t start, size_t *end, size_t *skipped)
+{
+    size_t pos = start;
+    size_t count = 0;
+    int nesting = 1;
+    while (pos < l->n) {
+        const dl_head *h;
+        if (l->n - pos < sizeof(dl_head)) return false;
+        h = (const dl_head *)(const void *)(l->ops + pos);
+        if (h->size < sizeof(*h) || h->size > l->n - pos) return false;
+        count++;
+        if (h->kind == DL_NATIVE_FALLBACK_BEGIN) nesting++;
+        if (h->kind == DL_NATIVE_FALLBACK_END && --nesting == 0) {
+            *end = pos;
+            *skipped = count;
+            return true;
+        }
+        pos += h->size;
+    }
+    return false;
+}
+
 /*
  * A list drawn on a canvas: every call again, on this canvas, from the
  * matrix and clip it has now. It is drawn inside a save of its own, as
  * Android draws a picture or a node's list, so that whatever the list left
  * saved or set is undone after it; a restore it has beyond its own saves is
- * not done.
+ * not done. The caller holds the list throughout; a DL_LIST in it owns its nested list.
  */
 static void list_play(gcanvas *v, gdlist *l, int depth)
 {
     float base[6], src[4], dst[4];
-    i32 floor_depth;
-    size_t at;
+    i32 floor_depth, identity_base = t_scene_identity_length;
+    size_t at, ordinal = 0;
+    size_t fallback_end = (size_t)-1;
     bool was;
     if (!v || !l) return;
     if (depth > DL_DEPTH) {
         mg_note_once("gfx: display lists drawn inside each other more than %d deep, which is a list that draws itself: what is deeper is left out", DL_DEPTH);
         return;
     }
-    dl_ref(l);
     cv_save(v, NULL, false, 255, MEGLER_GFX_BLEND_SRC_OVER, NULL);
     floor_depth = v->depth;
     memcpy(base, cv_state(v)->m, sizeof(base));
-    for (at = 0; at < l->n; at += ((const dl_head *)(const void *)(l->ops + at))->size) {
+    for (at = 0; at < l->n; at += ((const dl_head *)(const void *)(l->ops + at))->size, ++ordinal) {
         const dl_head *h = (const dl_head *)(const void *)(l->ops + at);
+        const bool identifying = v == t_scene_identity_canvas && G.scene_operation_identity;
+        if (identifying) {
+            t_scene_identity_length = identity_base;
+            t_scene_identity_path[t_scene_identity_length++] = (u64)ordinal;
+            GFX(G.scene_operation_identity(G.user, v->host,
+                t_scene_identity_path + t_scene_identity_start,
+                t_scene_identity_length - t_scene_identity_start));
+        }
         switch (h->kind) {
         case DL_SAVE: cv_save(v, NULL, false, 255, MEGLER_GFX_BLEND_SRC_OVER, NULL); break;
         case DL_SAVE_LAYER: {
@@ -3209,12 +4091,14 @@ static void list_play(gcanvas *v, gdlist *l, int depth)
             const dl_bitmap *o = (const dl_bitmap *)h;
             memcpy(src, o->src, sizeof(src));
             memcpy(dst, o->dst, sizeof(dst));
-            bitmap_drawn(o->b, o->version);
+            if (!t_scene_snapshot || !snapshot_find_bitmap(t_scene_snapshot, o->b))
+                bitmap_drawn(o->b, o->version);
             draw_bitmap(v, o->b, src, dst, &o->p, NULL);
             break;
         }
         case DL_BITMAP_M:
-            bitmap_drawn(((const dl_bitmap *)h)->b, ((const dl_bitmap *)h)->version);
+            if (!t_scene_snapshot || !snapshot_find_bitmap(t_scene_snapshot, ((const dl_bitmap *)h)->b))
+                bitmap_drawn(((const dl_bitmap *)h)->b, ((const dl_bitmap *)h)->version);
             draw_bitmap_m(v, ((const dl_bitmap *)h)->b, ((const dl_bitmap *)h)->m, &((const dl_bitmap *)h)->p);
             break;
         case DL_TEXT: {
@@ -3224,14 +4108,81 @@ static void list_play(gcanvas *v, gdlist *l, int depth)
             shot_off(&o->s, was);
             break;
         }
-        case DL_NODE: node_play(v, ((const dl_node *)h)->node, depth + 1); break;
+        case DL_NATIVE_CONTROL: {
+            const dl_native_control *o = (const dl_native_control *)h;
+            if (o->kind == MEGLER_GFX_SEMANTIC_BEGIN || o->kind == MEGLER_GFX_SEMANTIC_END) {
+                if (v == t_scene_identity_canvas && G.draw_native_control && v->host)
+                    GFX(G.draw_native_control(G.user, v->host, o->kind, o->left, o->top, o->width,
+                                              o->height, o->value, o->secondary, o->flags, o->color));
+                break;
+            }
+            if (G.draw_native_control && v->host && cv_draw(v, false)) {
+                GFX(G.draw_native_control(G.user, v->host, o->kind, o->left, o->top, o->width,
+                                          o->height, o->value, o->secondary, o->flags, o->color));
+                cv_commit(v);
+            }
+            break;
+        }
+        case DL_NATIVE_FALLBACK_BEGIN: {
+            const dl_native_control *o = (const dl_native_control *)h;
+            size_t end, skipped;
+            bool accepted = false;
+            if (t_native_fallback_capture) break;
+            if ((o->kind == MEGLER_GFX_CONTROL_BUSY || o->kind == MEGLER_GFX_CONTROL_PANEL ||
+                 o->kind == MEGLER_GFX_CONTROL_WIDGET_BUSY || o->kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ||
+                 o->kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE) &&
+                v == t_scene_identity_canvas &&
+                G.begin_native_control_fallback && G.end_native_control_fallback && v->host &&
+                native_fallback_end(l, at + h->size, &end, &skipped) && cv_draw(v, false)) {
+                GFX(accepted = G.begin_native_control_fallback(G.user, v->host, o->kind, o->left, o->top,
+                    o->width, o->height, o->value, o->secondary, o->flags, o->color));
+                cv_commit(v);
+                if (accepted) {
+                    fallback_end = end;
+                    ++t_native_fallback_capture;
+                    break;
+                }
+            }
+            if (v == t_scene_identity_canvas && G.try_draw_native_control && v->host &&
+                native_fallback_end(l, at + h->size, &end, &skipped) && cv_draw(v, false)) {
+                GFX(accepted = G.try_draw_native_control(G.user, v->host, o->kind, o->left, o->top,
+                    o->width, o->height, o->value, o->secondary, o->flags, o->color));
+                cv_commit(v);
+            }
+            if (accepted) {
+                at = end;
+                ordinal += skipped;
+            }
+            break;
+        }
+        case DL_NATIVE_FALLBACK_END:
+            if (at == fallback_end) {
+                GFX(G.end_native_control_fallback(G.user, v->host));
+                --t_native_fallback_capture;
+                fallback_end = (size_t)-1;
+            }
+            break;
+        case DL_NODE: {
+            gnode *child = ((const dl_node *)h)->node;
+            const int previous_start = t_scene_identity_start;
+            if (identifying) {
+                t_scene_identity_start = t_scene_identity_length;
+                t_scene_identity_path[t_scene_identity_length++] = 1;
+                t_scene_identity_path[t_scene_identity_length++] = child->scene_id;
+                t_scene_identity_path[t_scene_identity_length++] = scene_next_occurrence(child->scene_id);
+            }
+            node_play(v, child, depth + 1);
+            if (identifying) t_scene_identity_start = previous_start;
+            break;
+        }
         case DL_LIST: list_play(v, ((const dl_list *)h)->list, depth + 1); break;
         case DL_TEXTURE: draw_texture(v, ((const dl_texture *)h)->id, ((const dl_texture *)h)->dst, ((const dl_texture *)h)->alpha); break;
         default: break;
         }
     }
+    if (v == t_scene_identity_canvas)
+        t_scene_identity_length = identity_base;
     while (v->depth >= floor_depth) cv_restore(v);
-    dl_unref(l);
 }
 
 /* A node's outline as the clip: its rectangle, with round corners when it has a radius, or its path. */
@@ -3298,49 +4249,24 @@ static MG_NOINLINE void node_through_bitmap(gcanvas *v, const gnode *n, gdlist *
  * rectangle; then to its outline; then its list. Nothing is drawn of a node
  * with no list, no alpha, or an outline to clip to that is empty.
  */
-static void node_play(gcanvas *v, gnode *live, int depth)
+static void node_play_state(gcanvas *v, const gnode *n, int depth)
 {
     float w, h, through[6], at[6] = { 1, 0, 0, 0, 1, 0 }, bounds[4];
     i32 d0, flags, blend = MEGLER_GFX_BLEND_SRC_OVER, filter = -1;
-    gdlist *l;
-    gnode copy, *n = &copy;
-    float outline_path[128], *outline_made = NULL;
-    if (!v || !live) return;
-    /*
-     * The node as it is now, read under the lock its setter writes it under (rnSet): the render thread draws a frame while
-     * the main thread may set the properties for the next. Its outline's path is copied too, as the setter frees the one
-     * it replaces.
-     */
-    mg_lock_acquire(&g_lock);
-    l = live->list;
-    if (l) l->refs++;
-    copy = *live;
-    if (copy.outline_path && copy.outline_n > 0) {
-        float *to = copy.outline_n <= (i32)MG_COUNT(outline_path) ? outline_path : (outline_made = (float *)mg_alloc(sizeof(float) * (size_t)copy.outline_n));
-        memcpy(to, copy.outline_path, sizeof(float) * (size_t)copy.outline_n);
-        copy.outline_path = to;
-    }
-    mg_lock_release(&g_lock);
     flags = n->flags;
     if (flags & RN_LAYER_PAINT) {
         blend = blend_number(n->layer_paint[P_XFER]);
         filter = n->layer_paint[P_CFMODE];
     }
-    if (!l || !(n->alpha > 0) || ((flags & RN_CLIP_OUTLINE) && !n->outline_kind) || ((flags & RN_LAYER) && blend == MEGLER_GFX_BLEND_DST)) {
-        dl_unref(l);
-        free(outline_made);
-        return;
-    }
+    if (!node_draws_content(n)) return;
     /*
      * Nothing of it can show where the clip is empty: a view's list under a parent that clips it away while part of the screen
      * is drawn (the views' lists: android.view.View, overlaid), every call of it skipped. Nor where the frame walk found it
      * drawing nowhere in the part of the screen the frame draws (G_damage): a node drawn once in the frame, by its box then.
      */
     if (cv_state(v)->empty ||
-        (t_cull_v == v && copy.seen_no == t_cull_no && !copy.seen_multi && (!copy.seen_any || !rects_meet(copy.seen_box, cv_state(v)->clip)))) {
+        (t_cull_v == v && n->seen_no == t_cull_no && !n->seen_multi && (!n->seen_any || !rects_meet(n->seen_box, cv_state(v)->clip)))) {
         if (!cv_state(v)->empty) g_culled++;
-        dl_unref(l);
-        free(outline_made);
         return;
     }
     w = n->right - n->left;
@@ -3365,10 +4291,8 @@ static void node_play(gcanvas *v, gnode *live, int depth)
         if (filter >= 0) {
             cv_clip_rect(v, bounds[0], bounds[1], bounds[2], bounds[3], MEGLER_GFX_CLIP_INTERSECT);
             if (flags & RN_CLIP_OUTLINE) node_clip_outline(v, n);
-            node_through_bitmap(v, n, l, w, h, depth);
+            node_through_bitmap(v, n, n->list, w, h, depth);
             while (v->depth > d0) cv_restore(v);
-            dl_unref(l);
-            free(outline_made);
             return;
         }
         /* A layer with no area is no layer to cv_save: the node then draws nothing. */
@@ -3379,9 +4303,37 @@ static void node_play(gcanvas *v, gnode *live, int depth)
         if (flags & RN_CLIP_RECT) cv_clip_rect(v, n->clip[0], n->clip[1], n->clip[2], n->clip[3], MEGLER_GFX_CLIP_INTERSECT);
     }
     if (flags & RN_CLIP_OUTLINE) node_clip_outline(v, n);
-    list_play(v, l, depth);
+    list_play(v, n->list, depth);
     while (v->depth > d0) cv_restore(v);
-    dl_unref(l);
+}
+
+static void node_play(gcanvas *v, gnode *live, int depth)
+{
+    gnode copy;
+    float outline_path[128], *outline_made = NULL;
+    if (!v || !live) return;
+    if (t_scene_snapshot) {
+        const scene_node_snapshot *entry = t_scene_snapshot->cap
+            ? snapshot_find(t_scene_snapshot, live) : NULL;
+        if (!entry || !entry->live) {
+            mg_warn("gfx: scene frame is missing a RenderNode snapshot");
+            return;
+        }
+        /* snapshot_list holds this list and its outline until replay ends, even if rnSet or rnEnd replaces them. */
+        node_play_state(v, &entry->state, depth);
+        return;
+    }
+    mg_lock_acquire(&g_lock);
+    copy = *live;
+    if (copy.list) copy.list->refs++;
+    if (copy.outline_path && copy.outline_n > 0) {
+        float *to = copy.outline_n <= (i32)MG_COUNT(outline_path) ? outline_path : (outline_made = (float *)mg_alloc(sizeof(float) * (size_t)copy.outline_n));
+        memcpy(to, copy.outline_path, sizeof(float) * (size_t)copy.outline_n);
+        copy.outline_path = to;
+    }
+    mg_lock_release(&g_lock);
+    node_play_state(v, &copy, depth);
+    dl_unref(copy.list);
     free(outline_made);
 }
 
@@ -4003,7 +4955,7 @@ static void walk_node(gnode *live, const wstate *at, int mode, int depth, gbox *
         blend = blend_number(n.layer_paint[P_XFER]);
         filter = n.layer_paint[P_CFMODE];
     }
-    draws = l && n.alpha > 0 && !((n.flags & RN_CLIP_OUTLINE) && !n.outline_kind) && !((n.flags & RN_LAYER) && blend == MEGLER_GFX_BLEND_DST);
+    draws = node_draws_content(&n);
     /* (A layer put on by another mode than SRC_OVER, or through a colour filter, changes all of it whatever is drawn into it.) */
     all = (n.flags & RN_LAYER) && (blend != MEGLER_GFX_BLEND_SRC_OVER || filter >= 0);
     to[2] = n.left;
@@ -4197,7 +5149,9 @@ N(G_cvDrawList)
         o->list = l;
         return;
     }
+    dl_ref(l);
     list_play(v, l, 0);
+    dl_unref(l);
 }
 
 /* (long list): the Java's Picture is done with the list it had (a new recording, close(), the collector). */
@@ -4214,6 +5168,7 @@ N(G_rnNew)
     n->flags = RN_IDENTITY | RN_CLIP_BOUNDS;
     n->layer_alpha = 255;
     mg_lock_acquire(&g_lock);
+    n->scene_id = ++g_scene_identity;
     g_rn_count++;
     mg_lock_release(&g_lock);
     c->ret.j = handle(n);
@@ -4384,6 +5339,7 @@ N(G_rnBytes)
 /* (String, int start, int end, int[] paint, long typeface) -> float: the run's advance width */
 N(G_txMeasure)
 {
+    t_text_calls++;
     gpaint p;
     i32 count;
     const u16 *text = text_of(c->args[0].l, c->args[1].i, c->args[2].i, &count);
@@ -4401,6 +5357,7 @@ N(G_txMeasure)
  */
 N(G_txMetrics)
 {
+    t_text_calls++;
     float *out = (float *)elements(c->args[2].l, 'F', 5), m[5] = { 0, 0, 0, 0, 0 }, spacing = 0;
     gpaint p;
     int i;
@@ -4415,6 +5372,7 @@ N(G_txMetrics)
 /* (String, int start, int end, int[] paint, long typeface, int[4] out): the ink's box from the run's start on the baseline, whole numbers that take it in. */
 N(G_txBounds)
 {
+    t_text_calls++;
     i32 *out = (i32 *)elements(c->args[5].l, 'I', 4), count;
     const u16 *text = text_of(c->args[0].l, c->args[1].i, c->args[2].i, &count);
     float box[4] = { 0, 0, 0, 0 };
@@ -4440,6 +5398,7 @@ N(G_txBounds)
  */
 N(G_txBreak)
 {
+    t_text_calls++;
     i32 count, fit = 0;
     const u16 *text = text_of(c->args[0].l, c->args[1].i, c->args[2].i, &count);
     float max_width = c->args[3].f;
@@ -4454,6 +5413,7 @@ N(G_txBreak)
 /* (String, int start, int end, int[] paint, long typeface, float[] out): each char's advance. An array too short for them is left alone. */
 N(G_txWidths)
 {
+    t_text_calls++;
     i32 count;
     const u16 *text = text_of(c->args[0].l, c->args[1].i, c->args[2].i, &count);
     float *out;
@@ -4841,15 +5801,26 @@ N(G_bmDiffer)
  * recorded. megler.ViewRoot records a frame -- every window, the part of the screen it changes cleared -- into a list
  * (a recording canvas: views draw their own lists by reference, Canvas.meglerRecordFrame) and hands it over (Gfx.frame); the
  * render thread plays that list onto the screen's canvas, which only it draws on, and shows the screen (present_bitmap, the
- * shell's present), while the main thread goes on to its next frame. One frame is handed over at a time: the main thread
- * waits for the one before to be shown, which paces it to the screen as its own present did. What the list draws is kept
- * by it (nodes, lists, bitmaps and shaders are counted references), and a node's properties are read under the lock its
- * setter takes (node_play, rnSet). Before, the main thread drew every view's list onto the screen and waited for the shell's
+ * shell's present), while the main thread goes on to its next frame. One frame is handed over at a time. Scene frames retain
+ * the nodes' properties and lists at submission; bitmap frames wait before the main thread updates those properties.
+ * What the list draws is kept by it (nodes, lists, bitmaps and shaders are counted references). Before, the main thread drew every view's list onto the screen and waited for the shell's
  * present itself: Spotify's spent 26% of its time drawing the lists and 62% presenting, 27 ms a frame, of which its own
  * Java was 10. The flag no-render-thread draws and shows each frame on the main thread, as before.
  */
 static mg_lock g_rt_lock = MG_LOCK_INIT;
 static mg_cond g_rt_wake = MG_COND_INIT, g_rt_idle = MG_COND_INIT;
+static u64 g_scene_record_ns, g_scene_record_count;
+static volatile i64 g_frame_sequence;
+static mg_gfx_frame_probe_buffer g_frame_probes;
+
+void mg_java_gfx_take_scene_record_timing(u64 *nanos, u64 *count)
+{
+    mg_lock_acquire(&g_rt_lock);
+    *nanos = g_scene_record_ns;
+    *count = g_scene_record_count;
+    g_scene_record_ns = g_scene_record_count = 0;
+    mg_lock_release(&g_rt_lock);
+}
 static struct {
     i32 started;                       /* 0 not yet, 1 it runs, 2 none: frames are drawn and shown on the main thread */
     bool busy;                         /* a frame has been handed over and is not shown yet */
@@ -4857,12 +5828,118 @@ static struct {
     gcanvas *cv;                       /* the frame handed over: the screen's canvas and bitmap, the list, the part it changes */
     gbitmap *bm;
     gdlist *list;
+    scene_snapshot *snapshot;
     i32 part[4];
     u32 cull;                          /* the frame walk that went through it (frame_show), or 0 */
     u32 frames;                        /* for the log, since `since` */
-    u64 play_ns, show_ns, wait_ns, since;
+    u64 play_ns, show_ns, wait_ns, snapshot_ns, snapshot_nodes, snapshot_frames, since;
+    mg_gfx_frame_sample probe;
+    mg_gfx_render_probe last_render;
+    u64 log_start_ns, log_end_ns;
 } R;
 static void (*g_present_part)(const i32 part[4]);
+
+static u64 frame_probe_next_seq(void)
+{
+    i64 old = mg_atomic_cas64(&g_frame_sequence, 0, 0), seen;
+    for (;;) {
+        seen = mg_atomic_cas64(&g_frame_sequence, old, old + 1);
+        if (seen == old) return (u64)(old + 1);
+        old = seen;
+    }
+}
+
+bool mg_java_gfx_take_frame_probe(mg_gfx_frame_sample *sample, u64 *dropped)
+{
+    bool taken;
+    mg_lock_acquire(&g_rt_lock);
+    taken = mg_gfx_frame_probe_pop(&g_frame_probes, sample);
+    *dropped = g_frame_probes.dropped;
+    mg_lock_release(&g_rt_lock);
+    return taken;
+}
+
+static void frame_probe_store(const mg_gfx_frame_sample *sample)
+{
+    if (!mg_gfx_frame_sample_slow(sample)) return;
+    mg_lock_acquire(&g_rt_lock);
+    mg_gfx_frame_probe_push(&g_frame_probes, sample);
+    if (R.started == 1) mg_cond_signal(&g_rt_wake);
+    mg_lock_release(&g_rt_lock);
+}
+
+static void frame_probe_finish(mg_gfx_frame_probe *probe, enum mg_gfx_frame_phase phase, u64 cpu_start)
+{
+    u64 cpu_end = mg_thread_cpu_ns(NULL);
+    probe->cpu_ok = mg_gfx_frame_probe_cpu(cpu_start, cpu_end, &probe->cpu_ns);
+    mg_gfx_frame_probe_stamp(probe, phase, mg_time_monotonic_ns());
+}
+
+static void frame_probe_log_render(u64 parent_seq, const char *role, const mg_gfx_render_probe *probe)
+{
+    static const char *const statuses[] = {
+        "none", "scene-submitted", "scene-rejected", "bitmap-dispatch", "no-presenter", "not-requested", "host-closing"
+    };
+    if (!probe->seq) return;
+    mg_info("gfx: frame-render v=1 parent_seq=%llu role=%s seq=%llu status=%s producer_end_ns=%llu "
+            "start_ns=%llu replay_end_ns=%llu end_ns=%llu total_ns=%llu replay_ns=%llu present_ns=%llu "
+            "cpu_ns=%llu cpu_ok=%u dispatch_ns=%llu log_start_ns=%llu log_end_ns=%llu log_overlap_ns=%llu",
+            (unsigned long long)parent_seq, role, (unsigned long long)probe->seq, statuses[probe->status],
+            (unsigned long long)probe->producer_end_ns, (unsigned long long)probe->start_ns,
+            (unsigned long long)probe->replay_end_ns, (unsigned long long)probe->end_ns,
+            (unsigned long long)(probe->end_ns - probe->start_ns),
+            (unsigned long long)(probe->replay_end_ns - probe->start_ns),
+            (unsigned long long)(probe->end_ns - probe->replay_end_ns),
+            (unsigned long long)probe->cpu_ns, (unsigned)probe->cpu_ok,
+            (unsigned long long)mg_gfx_render_dispatch_ns(probe),
+            (unsigned long long)probe->log_start_ns, (unsigned long long)probe->log_end_ns,
+            (unsigned long long)mg_gfx_render_log_overlap_ns(probe));
+}
+
+void mg_java_gfx_log_frame_probe(const mg_gfx_frame_sample *sample, u64 dropped)
+{
+    static const char *const statuses[] = { "invalid", "queued", "sync", "snapshot-invalid" };
+    const mg_gfx_frame_probe *probe = &sample->producer;
+    frame_probe_log_render(probe->seq, "previous", &sample->previous);
+    frame_probe_log_render(probe->seq, "current", &sample->current);
+    mg_info("gfx: frame-probe v=1 seq=%llu status=%s start_ns=%llu end_ns=%llu total_ns=%llu "
+            "cpu_ns=%llu cpu_ok=%u setup_ns=%llu end_record_ns=%llu prepare_ns=%llu snapshot_ns=%llu "
+            "lock_ns=%llu busy_ns=%llu validate_ns=%llu publish_ns=%llu inline_ns=%llu "
+            "nodes=%llu bitmaps=%llu bitmap_bytes=%llu outline_bytes=%llu root_bytes=%llu prev_seq=%llu "
+            "capacity=%u dropped=%llu threshold_ns=%llu snapshot_lock_ns=%llu snapshot_writer_ns=%llu "
+            "snapshot_settle_ns=%llu snapshot_gpu_capture_ns=%llu",
+            (unsigned long long)probe->seq, statuses[probe->status],
+            (unsigned long long)probe->start_ns, (unsigned long long)probe->end_ns,
+            (unsigned long long)(probe->end_ns - probe->start_ns),
+            (unsigned long long)probe->cpu_ns, (unsigned)probe->cpu_ok,
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_SETUP],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_END_RECORD],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_PREPARE],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_SNAPSHOT],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_LOCK],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_BUSY],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_VALIDATE],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_PUBLISH],
+            (unsigned long long)probe->phase_ns[MG_GFX_FRAME_INLINE],
+            (unsigned long long)probe->nodes, (unsigned long long)probe->bitmaps,
+            (unsigned long long)probe->bitmap_bytes, (unsigned long long)probe->outline_bytes,
+            (unsigned long long)probe->root_bytes, (unsigned long long)sample->previous.seq,
+            (unsigned)MG_GFX_FRAME_PROBE_CAPACITY, (unsigned long long)dropped,
+            (unsigned long long)MG_GFX_FRAME_PROBE_SLOW_NS,
+            (unsigned long long)probe->snapshot_lock_ns, (unsigned long long)probe->snapshot_writer_ns,
+            (unsigned long long)probe->snapshot_settle_ns,
+            (unsigned long long)probe->snapshot_gpu_capture_ns);
+}
+
+/* At most one sample, outside both the render lock and the completed frame's busy interval. */
+static bool frame_probe_drain(void)
+{
+    mg_gfx_frame_sample sample;
+    u64 dropped;
+    if (!mg_java_gfx_take_frame_probe(&sample, &dropped)) return false;
+    mg_java_gfx_log_frame_probe(&sample, dropped);
+    return true;
+}
 
 void mg_java_gfx_set_present_part(void (*fn)(const i32 part[4])) { g_present_part = fn; }
 
@@ -4889,6 +5966,7 @@ static void present_bitmap(gbitmap *b)
          * its own state under its own locks, and Direct2D's factory is a multithreaded one.
          */
         mg_lock_acquire(&g_lock);
+        bm_wait_settled(b);
         only = b->canvases;
         if (only && !only->next && only->host && !only->stale && !b->rgba_locks) {
             host = only->host;
@@ -4935,32 +6013,89 @@ static void present_bitmap(gbitmap *b)
  * frame of part of the screen (part[2] above 0) is drawn clipped to the part, cleared first; with `cull` the number of the
  * frame walk that went through it (G_damage), whose boxes leave out the nodes that draw nowhere in the part (node_play).
  */
-static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32 cull)
+static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32 cull, scene_snapshot *snapshot,
+                       mg_gfx_render_probe *probe)
 {
     u64 t0 = mg_time_monotonic_ns(), t1;
+    u64 cpu_start = mg_thread_cpu_ns(NULL), cpu_end;
     i32 d0 = v->depth;
+    const bool scene = v->host && G.begin_scene_frame && G.present_scene_frame;
+    i32 full_part[4] = { 0, 0, (i32)b->w, (i32)b->h };
+    probe->start_ns = t0;
+    if (scene) {
+        if (!host_enter()) {
+            mg_warn("gfx: screen scene host is closing; frame was not presented");
+            snapshot_free(snapshot);
+            dl_unref(l);
+            probe->status = MG_GFX_RENDER_HOST_CLOSING;
+            cpu_end = mg_thread_cpu_ns(NULL);
+            probe->cpu_ok = mg_gfx_frame_probe_cpu(cpu_start, cpu_end, &probe->cpu_ns);
+            probe->replay_end_ns = probe->end_ns = mg_time_monotonic_ns();
+            return;
+        }
+        GFX(G.begin_scene_frame(G.user, v->host, (int)b->w, (int)b->h));
+        host_leave();
+    }
     cv_save(v, NULL, false, 255, MEGLER_GFX_BLEND_SRC_OVER, NULL);
-    if (part[2] > 0) {
+    if (!scene && part[2] > 0) {
         cv_clip_rect(v, (float)part[0], (float)part[1], (float)part[2], (float)part[3], MEGLER_GFX_CLIP_INTERSECT);
         draw_color(v, 0, MEGLER_GFX_BLEND_CLEAR);
     }
-    t_cull_v = cull ? v : NULL;
-    t_cull_no = cull;
-    t_in_frame = true;
+    t_cull_v = !scene && cull ? v : NULL;
+    t_cull_no = scene ? 0 : cull;
+    mg_java_gfx_begin_frame();
+    t_scene_identity_canvas = scene ? v : NULL;
+    t_scene_identity_start = 0;
+    t_scene_identity_length = scene ? 1 : 0;
+    t_scene_identity_path[0] = 0;
+    t_scene_snapshot = snapshot;
     list_play(v, l, 0);
-    t_in_frame = false;
+    t_scene_snapshot = NULL;
+    t_scene_identity_canvas = NULL;
+    if (t_scene_occurrences_cap > 4096) {
+        free(t_scene_occurrences);
+        t_scene_occurrences = NULL;
+        t_scene_occurrences_cap = 0;
+    } else if (t_scene_occurrences) {
+        memset(t_scene_occurrences, 0, t_scene_occurrences_cap * sizeof(*t_scene_occurrences));
+    }
+    t_scene_occurrences_used = 0;
+    t_scene_identity_start = 0;
+    t_scene_identity_length = 0;
+    mg_java_gfx_end_frame();
     t_cull_v = NULL;
     while (v->depth > d0) cv_restore(v);
+    snapshot_free(snapshot);
     dl_unref(l);
     t1 = mg_time_monotonic_ns();
+    probe->replay_end_ns = t1;
+    probe->status = MG_GFX_RENDER_NOT_REQUESTED;
     if (part[2] != -1) {
-        if (g_present_part) g_present_part(part);
-        if (g_present.fn) present_bitmap(b);
+        if (g_present_part) g_present_part(scene ? full_part : part);
+        if (scene) {
+            bool shown = false;
+            if (host_enter()) {
+                GFX(shown = G.present_scene_frame(G.user, v->host, (int)b->w, (int)b->h));
+                host_leave();
+            }
+            if (g_present_part) g_present_part(NULL);
+            if (!shown) mg_warn("gfx: screen scene frame could not be submitted");
+            probe->status = shown ? MG_GFX_RENDER_SCENE_SUBMITTED : MG_GFX_RENDER_SCENE_REJECTED;
+        } else if (g_present.fn) {
+            present_bitmap(b);
+            probe->status = MG_GFX_RENDER_BITMAP_DISPATCH;
+        } else {
+            probe->status = MG_GFX_RENDER_NO_PRESENTER;
+        }
     }
     mg_lock_acquire(&g_rt_lock);
+    cpu_end = mg_thread_cpu_ns(NULL);
+    probe->cpu_ok = mg_gfx_frame_probe_cpu(cpu_start, cpu_end, &probe->cpu_ns);
+    probe->end_ns = mg_time_monotonic_ns();
     R.frames++;
     R.play_ns += t1 - t0;
-    R.show_ns += mg_time_monotonic_ns() - t1;
+    R.show_ns += probe->end_ns - t1;
+    R.last_render = *probe;
     mg_lock_release(&g_rt_lock);
 }
 
@@ -4973,10 +6108,16 @@ static MG_HOSTCB void rt_main(void *arg)
         gcanvas *v;
         gbitmap *b;
         gdlist *l;
+        scene_snapshot *snapshot;
+        mg_gfx_frame_sample probe;
         i32 part[4];
         u32 cull;
-        u64 now;
-        while ((!R.busy || !R.list) && !R.release) mg_cond_wait(&g_rt_wake, &g_rt_lock);
+        u64 now, log_start, log_end;
+        u64 since = 0, frames = 0, play_ns = 0, show_ns = 0, wait_ns = 0;
+        u64 snapshot_frames = 0, snapshot_ns = 0, snapshot_nodes = 0, culled = 0;
+        bool drained;
+        while ((!R.busy || !R.list) && !R.release && !g_frame_probes.used)
+            mg_cond_wait(&g_rt_wake, &g_rt_lock);
         if (R.release) {
             mg_lock_release(&g_rt_lock);
             G.release_thread(G.user);
@@ -4985,15 +6126,36 @@ static MG_HOSTCB void rt_main(void *arg)
             mg_cond_broadcast(&g_rt_idle);
             continue;
         }
+        if (!R.busy || !R.list) {
+            mg_lock_release(&g_rt_lock);
+            log_start = mg_time_monotonic_ns();
+            drained = frame_probe_drain();
+            log_end = mg_time_monotonic_ns();
+            mg_lock_acquire(&g_rt_lock);
+            if (drained) {
+                R.log_start_ns = log_start;
+                R.log_end_ns = log_end;
+            }
+            continue;
+        }
         v = R.cv;
         b = R.bm;
         l = R.list;
+        snapshot = R.snapshot;
         memcpy(part, R.part, sizeof(part));
         cull = R.cull;
+        probe = R.probe;
+        probe.current.seq = probe.producer.seq;
+        probe.current.producer_end_ns = probe.producer.end_ns;
+        probe.current.log_start_ns = R.log_start_ns;
+        probe.current.log_end_ns = R.log_end_ns;
         R.list = NULL;
+        R.snapshot = NULL;
         mg_lock_release(&g_rt_lock);
-        frame_show(v, b, l, part, cull);
+        frame_show(v, b, l, part, cull, snapshot, &probe.current);
         mg_lock_acquire(&g_rt_lock);
+        R.last_render = probe.current;
+        mg_gfx_frame_probe_push(&g_frame_probes, &probe);
         R.busy = false;
         R.cv = NULL;
         R.bm = NULL;
@@ -5001,15 +6163,40 @@ static MG_HOSTCB void rt_main(void *arg)
         now = mg_time_monotonic_ns();
         if (!R.since) R.since = now;
         if (now - R.since >= 5000000000ull && R.frames) {
-            mg_info("gfx: the render thread, %.1f s: %u frames drawn and shown off the main thread, %.1f ms drawing the lists and %.1f ms showing each; "
-                    "the main thread waited %.1f ms in all for the frame before to be shown; %.1f nodes a frame left out, drawing nowhere in the part drawn; "
-                    "%d bitmaps drawn since the start whose pixels were written after the frame was recorded",
-                    (double)(now - R.since) / 1e9, (unsigned)R.frames, (double)R.play_ns / 1e6 / R.frames, (double)R.show_ns / 1e6 / R.frames,
-                    (double)R.wait_ns / 1e6, (double)g_culled / R.frames, (int)g_rewritten);
+            since = R.since;
+            frames = R.frames;
+            play_ns = R.play_ns;
+            show_ns = R.show_ns;
+            wait_ns = R.wait_ns;
+            snapshot_frames = R.snapshot_frames;
+            snapshot_ns = R.snapshot_ns;
+            snapshot_nodes = R.snapshot_nodes;
+            culled = g_culled;
             g_culled = 0;
             R.frames = 0;
             R.play_ns = R.show_ns = R.wait_ns = 0;
+            R.snapshot_ns = R.snapshot_nodes = R.snapshot_frames = 0;
             R.since = now;
+        }
+        mg_lock_release(&g_rt_lock);
+        log_start = mg_time_monotonic_ns();
+        if (frames) {
+            if (snapshot_frames)
+                mg_info("gfx: scene snapshots, %llu frames: %.2f ms and %.0f nodes each",
+                        (unsigned long long)snapshot_frames,
+                        (double)snapshot_ns / 1e6 / snapshot_frames, (double)snapshot_nodes / snapshot_frames);
+            mg_info("gfx: the render thread, %.1f s: %u frames drawn and shown off the main thread, %.1f ms drawing the lists and %.1f ms showing each; "
+                    "the main thread waited %.1f ms in all for the frame before to be shown; %.1f nodes a frame left out, drawing nowhere in the part drawn; "
+                    "%d bitmaps drawn since the start whose pixels were written after the frame was recorded",
+                    (double)(now - since) / 1e9, (unsigned)frames, (double)play_ns / 1e6 / frames,
+                    (double)show_ns / 1e6 / frames, (double)wait_ns / 1e6, (double)culled / frames, (int)g_rewritten);
+        }
+        drained = frame_probe_drain();
+        log_end = mg_time_monotonic_ns();
+        mg_lock_acquire(&g_rt_lock);
+        if (frames || drained) {
+            R.log_start_ns = log_start;
+            R.log_end_ns = log_end;
         }
     }
 }
@@ -5045,11 +6232,11 @@ static void rt_wait(void)
 void mg_java_gfx_frames_finish(void)
 {
     rt_wait();
-    if (!G.release_thread) return;
     mg_lock_acquire(&g_host_lock);
     g_host_closing = true;
     while (g_host_active) mg_cond_wait(&g_host_idle, &g_host_lock);
     mg_lock_release(&g_host_lock);
+    if (!G.release_thread) return;
     mg_lock_acquire(&g_rt_lock);
     if (R.started == 1) {
         R.release = true;
@@ -5067,35 +6254,103 @@ void mg_java_gfx_frames_finish(void)
  */
 N(G_frame)
 {
+    const u64 started = mg_time_monotonic_ns(), cpu_start = mg_thread_cpu_ns(NULL);
+    mg_gfx_frame_sample probe = { 0 };
     gcanvas *v = cv_of(c->args[0].j), *rec = cv_of(c->args[2].j);
     gbitmap *b = bm_of(c->args[1].j);
-    gdlist *l = cv_end_record(rec);
+    gdlist *l;
     i32 part[4];
+    scene_snapshot *snapshot = NULL;
+    u64 snapshot_ns = 0, snapshot_nodes = 0;
     u32 cull = g_walk_ready;
     u64 t0;
     int i;
+    probe.producer.seq = frame_probe_next_seq();
+    probe.producer.start_ns = probe.producer.end_ns = started;
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_SETUP, mg_time_monotonic_ns());
+    l = cv_end_record(rec);
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_END_RECORD, mg_time_monotonic_ns());
+    if (l) probe.producer.root_bytes = l->n;
     /* (The frame walk's boxes are this frame's: the walk ran on what was recorded, and no other runs until it is shown.) */
     g_walk_ready = 0;
     for (i = 0; i < 4; i++) part[i] = c->args[3 + i].i;
     if (!v || !b || !l) {
         dl_unref(l);
+        frame_probe_finish(&probe.producer, MG_GFX_FRAME_PREPARE, cpu_start);
+        frame_probe_store(&probe);
         return;
+    }
+    if (v->host && G.begin_scene_frame && G.present_scene_frame && rec->record_started_ns) {
+        const u64 elapsed = mg_time_monotonic_ns() - rec->record_started_ns;
+        mg_lock_acquire(&g_rt_lock);
+        g_scene_record_ns += elapsed;
+        ++g_scene_record_count;
+        mg_lock_release(&g_rt_lock);
+        rec->record_started_ns = 0;
     }
     if (!rt_on()) {
-        frame_show(v, b, l, part, cull);
+        probe.producer.status = MG_GFX_FRAME_SYNC;
+        mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_PREPARE, mg_time_monotonic_ns());
+        probe.current.seq = probe.producer.seq;
+        frame_show(v, b, l, part, cull, NULL, &probe.current);
+        frame_probe_finish(&probe.producer, MG_GFX_FRAME_INLINE, cpu_start);
+        frame_probe_store(&probe);
         return;
     }
-    t0 = mg_time_monotonic_ns();
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_PREPARE, mg_time_monotonic_ns());
+    if (b->scene_only && v->host && G.begin_scene_frame && G.present_scene_frame) {
+        u64 started = mg_time_monotonic_ns();
+        snapshot = snapshot_create(l, &probe.producer);
+        snapshot_ns = mg_time_monotonic_ns() - started;
+        snapshot_nodes = snapshot->used;
+        probe.producer.nodes = snapshot->used;
+        probe.producer.bitmaps = snapshot->bitmap_count;
+        probe.producer.bitmap_bytes = snapshot->bitmap_bytes;
+        probe.producer.outline_bytes = snapshot->outline_bytes;
+        mg_note_once("gfx: scene snapshots and bitmap copy-on-write active");
+    }
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_SNAPSHOT, mg_time_monotonic_ns());
+    t0 = probe.producer.end_ns;
     mg_lock_acquire(&g_rt_lock);
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_LOCK, mg_time_monotonic_ns());
     while (R.busy) mg_cond_wait(&g_rt_idle, &g_rt_lock);
-    R.wait_ns += mg_time_monotonic_ns() - t0;
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_BUSY, mg_time_monotonic_ns());
+    probe.previous = R.last_render;
+    R.wait_ns += probe.producer.end_ns - t0;
+    if (snapshot) {
+        bool invalid;
+        mg_lock_acquire(&g_lock);
+        invalid = snapshot->invalid;
+        if (!invalid) snapshot->queued = true;
+        mg_lock_release(&g_lock);
+        if (invalid) {
+            mg_lock_release(&g_rt_lock);
+            probe.producer.status = MG_GFX_FRAME_SNAPSHOT_INVALID;
+            mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_VALIDATE, mg_time_monotonic_ns());
+            mg_warn("gfx: scene bitmap snapshot failed; drawing this frame synchronously");
+            snapshot_free(snapshot);
+            probe.current.seq = probe.producer.seq;
+            frame_show(v, b, l, part, cull, NULL, &probe.current);
+            frame_probe_finish(&probe.producer, MG_GFX_FRAME_INLINE, cpu_start);
+            frame_probe_store(&probe);
+            return;
+        }
+        R.snapshot_ns += snapshot_ns;
+        R.snapshot_nodes += snapshot_nodes;
+        ++R.snapshot_frames;
+    }
+    mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_VALIDATE, mg_time_monotonic_ns());
     R.cv = v;
     R.bm = b;
     R.list = l;
+    R.snapshot = snapshot;
     memcpy(R.part, part, sizeof(part));
     R.cull = cull;
     R.busy = true;
     mg_cond_signal(&g_rt_wake);
+    probe.producer.status = MG_GFX_FRAME_QUEUED;
+    R.probe = probe;
+    frame_probe_finish(&R.probe.producer, MG_GFX_FRAME_PUBLISH, cpu_start);
     mg_lock_release(&g_rt_lock);
 }
 
@@ -5121,10 +6376,12 @@ N(G_present)
 
 static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "bmNew", "(II)J", G_bmNew },
+    { "megler/Gfx", "bmNewScene", "(II)J", G_bmNewScene },
     { "megler/Gfx", "bmFree", "(J)V", G_bmFree },
     { "megler/Gfx", "bmErase", "(JI)V", G_bmErase },
     { "megler/Gfx", "bmEraseMemory", "(JI)V", G_bmEraseMemory },
     { "megler/Gfx", "bmDiffer", NULL, G_bmDiffer },
+    { "megler/Gfx", "auroraSeed", "(I)V", G_auroraSeed },
     { "megler/Gfx", "bmGetPixel", "(JII)I", G_bmGetPixel },
     { "megler/Gfx", "bmSetPixel", "(JIII)V", G_bmSetPixel },
     { "megler/Gfx", "bmPixels", "(J[IIIIIIIZ)V", G_bmPixels },
@@ -5149,6 +6406,9 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "cvClipPath", "(J[FIII)Z", G_cvClipPath },
     { "megler/Gfx", "cvClipBounds", "(J[I)Z", G_cvClipBounds },
     { "megler/Gfx", "cvDrawColor", "(JII)V", G_cvDrawColor },
+    { "megler/Gfx", "cvNativeControl", "(JIFFFFFFII)Z", G_cvNativeControl },
+    { "megler/Gfx", "cvBeginNativeFallback", "(JIFFFFFFII)Z", G_cvBeginNativeFallback },
+    { "megler/Gfx", "cvEndNativeFallback", "(J)V", G_cvEndNativeFallback },
     { "megler/Gfx", "cvDrawRect", "(JFFFF[IJ)V", G_cvDrawRect },
     { "megler/Gfx", "cvDrawRRect", "(JFFFFFF[IJ)V", G_cvDrawRRect },
     { "megler/Gfx", "cvDrawOval", "(JFFFF[IJ)V", G_cvDrawOval },
@@ -5215,6 +6475,7 @@ void mg_java_gfx_set_host(const megler_gfx_host *host)
 }
 
 u64 mg_java_gfx_host_ns(void) { return t_host_ns; }
+u64 mg_java_gfx_text_calls(void) { return t_text_calls; }
 
 void mg_java_gfx_list_stats(uint64_t *bytes, uint32_t *lists, uint32_t *nodes)
 {
@@ -5264,7 +6525,8 @@ bool mg_java_gfx_bitmap_info(i64 bm, mg_java_gfx_bitmap *out)
 {
     gbitmap *b = bm_of(bm);
     if (!b) return false;
-    if (!bm_settle(b)) return false;
+    bm_expose(b);
+    if (!b->scene_only && !bm_settle(b)) return false;
     info_of(b, out);
     return true;
 }
@@ -5280,6 +6542,7 @@ bool mg_java_gfx_lock_rgba(i64 bm, mg_java_gfx_bitmap *out)
     gbitmap *b = bm_of(bm);
     bool first;
     if (!b) return false;
+    bm_expose(b);
     if (!bm_settle(b)) return false;
     mg_lock_acquire(&g_lock);
     first = b->rgba_locks++ == 0;

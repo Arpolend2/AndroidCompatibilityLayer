@@ -181,6 +181,15 @@ MG_HOSTAPI u64 mg_thread_cpu_ns(mg_thread *t);
 /* The processor time the process has used, all its threads, in nanoseconds; 0 when unknown. */
 MG_HOSTAPI u64 mg_process_cpu_ns(void);
 /*
+ * The calling thread's scheduling counts since it started: voluntary switches (it waited -- for I/O, a lock, a sleep),
+ * involuntary ones (its processor was given to another thread), and its minor and major page faults. False where the
+ * host does not count them per thread.
+ */
+typedef struct {
+    u64 voluntary, involuntary, minor_faults, major_faults;
+} mg_thread_sched;
+MG_HOSTAPI bool mg_thread_sched_read(mg_thread_sched *out);
+/*
  * Interrupting a thread in the middle of guest code, which is what a signal
  * sent to it does on Android. `fn` is then called on that thread, and the
  * thread goes on where it was with every register as it was.
@@ -237,9 +246,24 @@ typedef struct mg_thread_regs {
      */
     int n_was;
     mg_addr was[32];
+    /* When it stopped, as mg_time_monotonic_ns says it: its signal's handler's; on Windows once GetThreadContext returned. */
+    u64 stopped_ns;
 } mg_thread_regs;
 MG_HOSTAPI bool mg_thread_suspend(mg_thread *t, mg_thread_regs *out);
 MG_HOSTAPI void mg_thread_resume(mg_thread *t);
+/*
+ * The same in halves, so that one thread stops (or lets go) many at once rather than each in turn: mg_thread_suspend_ask
+ * asks `t` to stop and returns at once, false when it could not (it is then not stopped and not waited for);
+ * mg_thread_suspend_wait, once for each thread asked, returns when it has stopped, with its registers, false when it has
+ * not. mg_thread_resume_ask lets a stopped thread go on; when it returns true, mg_thread_resume_wait, once and before the
+ * next ask of it, returns when the thread has left its stop (false: nothing to wait for -- the thread is gone, or the host
+ * does not wait). On Windows, where SuspendThread already only asks and GetThreadContext waits, the ask checks the thread
+ * and the wait is mg_thread_suspend; the resume is ResumeThread at its ask.
+ */
+MG_HOSTAPI bool mg_thread_suspend_ask(mg_thread *t);
+MG_HOSTAPI bool mg_thread_suspend_wait(mg_thread *t, mg_thread_regs *out);
+MG_HOSTAPI bool mg_thread_resume_ask(mg_thread *t);
+MG_HOSTAPI void mg_thread_resume_wait(mg_thread *t);
 /* For the tests' log: how many stops found a thread whose registers Windows would not give right and stopped it again. */
 MG_HOSTAPI void mg_thread_suspend_report(char *out, size_t size);
 /*
@@ -299,6 +323,8 @@ MG_HOSTAPI void mg_cond_broadcast(mg_cond *c);
 MG_HOSTAPI i32 mg_atomic_cas(volatile i32 *p, i32 expect, i32 value);   /* returns what was there */
 MG_HOSTAPI i32 mg_atomic_add(volatile i32 *p, i32 delta);                /* returns the new value */
 MG_HOSTAPI i32 mg_atomic_xchg(volatile i32 *p, i32 value);
+/* A full fence: no load or store moves across it either way (a store before it is seen before a load after it). */
+MG_HOSTAPI void mg_atomic_fence(void);
 MG_HOSTAPI void *mg_atomic_cas_ptr(void *volatile *p, void *expect, void *value);
 /* The same for 64 bits, which a 32-bit processor does with a pair of exclusive instructions; `p` is aligned to 8 bytes. */
 MG_HOSTAPI i64 mg_atomic_cas64(volatile i64 *p, i64 expect, i64 value);

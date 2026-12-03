@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "../bionic/mg_bionic.h"
+#include "../dvm/mg_dvm.h"
 #include "../host/mg_host.h"
 #include "../ndk/mg_ndk.h"
 
@@ -177,7 +178,7 @@ static void method_parameter_types(mg_jcall *c)
             p += n;
         }
     arr = mg_jni_new_object_array("java/lang/Class", (u32)nt);
-    for (i = 0; i < nt; i++) arr->u.oarr.v[i] = types[i];
+    for (i = 0; i < nt; i++) mg_dvm_ref_store(&arr->u.oarr.v[i], types[i]);
     c->ret.l = arr;
 }
 
@@ -273,7 +274,7 @@ mg_jobj *mg_jni_proxy_call(mg_jobj *proxy, const char *iface, const char *name, 
         return NULL;
     }
     arr = mg_jni_new_object_array("java/lang/Object", (u32)nargs);
-    for (i = 0; i < nargs; i++) arr->u.oarr.v[i] = mg_jni_ref(args[i]);
+    for (i = 0; i < nargs; i++) mg_dvm_ref_store(&arr->u.oarr.v[i], mg_jni_ref(args[i]));
     memset(a, 0, sizeof(a));
     a[0].j = handle;
     a[1].l = mg_jni_class_object(iface);

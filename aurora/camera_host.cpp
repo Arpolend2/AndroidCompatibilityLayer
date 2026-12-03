@@ -8,16 +8,15 @@
 #include <QCameraImageCapture>
 #include <QCameraInfo>
 #include <QCameraViewfinderSettings>
-#include <QBuffer>
 #include <QDir>
 #include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImageEncoderSettings>
-#include <QImageWriter>
 #include <QIODevice>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QMutex>
@@ -113,21 +112,12 @@ public:
         probing = false;
     }
 
-    QSize nativeSize()
-    {
-        QMutexLocker lock(&mutex);
-        return lastNativeSize;
-    }
-
-    void enable(megler_camera_frame_fn fn, void *core, int width, int height, const QSize &stillSize = QSize())
+    void enable(megler_camera_frame_fn fn, void *core, int width, int height)
     {
         QMutexLocker lock(&mutex);
         callback = fn;
         callbackCore = core;
         expected = QSize(width, height);
-        snapshotSize = stillSize;
-        snapshot.clear();
-        nextSnapshotMs = 0;
         clock.start();
     }
 
@@ -136,16 +126,12 @@ public:
         QMutexLocker lock(&mutex);
         callback = nullptr;
         callbackCore = nullptr;
-        snapshot.clear();
-        snapshotSize = QSize();
     }
 
-    bool latestSnapshot(const QSize &size, std::vector<uint8_t> *out)
+    void pause(bool value)
     {
         QMutexLocker lock(&mutex);
-        if (!out || size != snapshotSize || snapshot.empty()) return false;
-        *out = snapshot;
-        return true;
+        paused = value;
     }
 
     void fail(const char *reason)
@@ -162,7 +148,7 @@ public:
     {
         QVideoFrame frame(input);
         QMutexLocker lock(&mutex);
-        if (!callback && !probing) return true;
+        if (paused || (!callback && !probing)) return true;
         // Some backends deliver empty placeholder frames first; wait for a real one.
         if (!frame.isValid() || frame.size().isEmpty() || frame.pixelFormat() == QVideoFrame::Format_Invalid) {
             if (++emptyFrames == 1 || emptyFrames % 100 == 0)
@@ -204,25 +190,10 @@ public:
             endWithError("unsupported frame layout or invalid plane bounds");
             return false;
         }
-        lastNativeSize = frame.size();
         if (probing) {
             probe.observe(outSize, clock.nsecsElapsed() / 1000);
             frame.unmap();
             return true;
-        }
-        if (!snapshotSize.isEmpty()) {
-            if (snapshotSize != frame.size()) {
-                if (!snapshot.empty())
-                    qWarning() << "camera: native viewfinder size changed; discarding the still frame";
-                snapshot.clear();
-            } else if (clock.elapsed() >= nextSnapshotMs) {
-                if (factor == 1) snapshot = pixels;
-                else if (!aurora_camera::copyMappedFrame(frame, &snapshot, 1)) {
-                    snapshot.clear();
-                    qWarning() << "camera: could not copy the full-size viewfinder frame for a still";
-                }
-                nextSnapshotMs = clock.elapsed() + 250;
-            }
         }
         megler_camera_frame picture = {};
         picture.width = outSize.width();
@@ -251,15 +222,12 @@ private:
     }
 
     QMutex mutex;
+    bool paused = false;
     megler_camera_frame_fn callback = nullptr;
     void *callbackCore = nullptr;
     QSize expected;
     QElapsedTimer clock;
     std::vector<uint8_t> pixels;
-    std::vector<uint8_t> snapshot;
-    QSize snapshotSize;
-    QSize lastNativeSize;
-    qint64 nextSnapshotMs = 0;
     ProbeStats probe;
     QString probeError;
     bool probing = false;
@@ -273,12 +241,13 @@ struct Camera {
     QString name;
     QString jpegCodec;
     QList<QCameraViewfinderSettings> settings;
+    QCameraViewfinderSettings defaultViewfinder;
     QList<QSize> pictureSizes;
     megler_camera_caps caps = {};
     bool streaming = false;
     bool observedDefault = false;
-    bool stillSwitchFailed = false;
-    QSize viewfinderStillSize;
+    bool configuringStill = false;
+    bool capturing = false;
     megler_camera_focus_fn focusDone = nullptr;
     void *focusCore = nullptr;
     int focusMode = MEGLER_CAMERA_FOCUS_NONE;
@@ -453,36 +422,16 @@ bool forwardJpeg(QIODevice *file, int rotation, megler_camera_jpeg_write_fn writ
     return file->atEnd();
 }
 
-bool encodeViewfinderJpeg(const std::vector<uint8_t> &nv12, const QSize &size, int quality, int rotation,
-                          megler_camera_jpeg_write_fn write, void *context)
+QImageEncoderSettings stillEncoding(const QString &codec, const QSize &size, int quality)
 {
-    const int width = size.width(), height = size.height();
-    if (outputFactor(size) == 0 || quality < 1 || quality > 100 ||
-        nv12.size() != static_cast<size_t>(width) * height * 3 / 2)
-        return false;
-    QImage image(size, QImage::Format_RGB32);
-    if (image.isNull()) return false;
-    const size_t chroma = static_cast<size_t>(width) * height;
-    for (int y = 0; y < height; ++y) {
-        QRgb *row = reinterpret_cast<QRgb *>(image.scanLine(y));
-        for (int x = 0; x < width; ++x) {
-            const size_t pair = chroma + static_cast<size_t>(y / 2) * width + (x & ~1);
-            const int u = nv12[pair] - 128, v = nv12[pair + 1] - 128;
-            const int l = 298 * (nv12[static_cast<size_t>(y) * width + x] - 16) + 128;
-            row[x] = qRgb(qBound(0, (l + 409 * v) >> 8, 255),
-                          qBound(0, (l - 100 * u - 208 * v) >> 8, 255),
-                          qBound(0, (l + 516 * u) >> 8, 255));
-        }
-    }
-    QBuffer jpeg;
-    if (!jpeg.open(QIODevice::ReadWrite)) return false;
-    QImageWriter writer(&jpeg, "jpeg");
-    writer.setQuality(quality);
-    if (!writer.write(image)) {
-        qWarning() << "camera: viewfinder JPEG encoding failed:" << writer.errorString();
-        return false;
-    }
-    return forwardJpeg(&jpeg, rotation, write, context);
+    QImageEncoderSettings encoding;
+    encoding.setCodec(codec);
+    encoding.setResolution(size);
+    encoding.setQuality(quality <= 20 ? QMultimedia::VeryLowQuality :
+                        quality <= 40 ? QMultimedia::LowQuality :
+                        quality <= 60 ? QMultimedia::NormalQuality :
+                        quality <= 80 ? QMultimedia::HighQuality : QMultimedia::VeryHighQuality);
+    return encoding;
 }
 
 class Worker : public QObject {
@@ -550,13 +499,16 @@ public:
         return available;
     }
 
-    QHash<QString, megler_camera_caps> defaultCaps;
-    QHash<QString, QSize> defaultNativeSizes;
+    struct DefaultViewfinder {
+        megler_camera_caps caps;
+        QCameraViewfinderSettings settings;
+    };
+    QHash<QString, DefaultViewfinder> defaultCaps;
 
     bool waitFor(QCamera *camera, QCamera::Status wanted, int timeoutMs = 10000)
     {
-        if (camera->status() == wanted) return true;
         if (camera->error() != QCamera::NoError) return false;
+        if (camera->status() == wanted) return true;
         QEventLoop loop;
         QTimer timer;
         timer.setSingleShot(true);
@@ -571,8 +523,40 @@ public:
         return camera->status() == wanted && camera->error() == QCamera::NoError;
     }
 
-    // Reads the still capabilities without touching the pipeline: no capture-mode switch, no start/stop.
-    // Switching a Rockchip camera between viewfinder and 4K still has wedged the system 3A (ISP) server.
+    bool waitForCapture(Camera *c, int timeoutMs = 8000)
+    {
+        const auto ready = [c] {
+            return c->device->error() == QCamera::NoError &&
+                   c->device->status() == QCamera::ActiveStatus &&
+                   c->device->captureMode().testFlag(QCamera::CaptureStillImage) &&
+                   c->device->lockStatus() != QCamera::Searching &&
+                   c->imageCapture->isReadyForCapture();
+        };
+        if (c->device->error() != QCamera::NoError) return false;
+        if (ready()) return true;
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        const auto check = [&] {
+            if (ready() || c->device->error() != QCamera::NoError ||
+                c->device->status() == QCamera::UnavailableStatus ||
+                c->device->status() == QCamera::UnloadedStatus)
+                loop.quit();
+        };
+        connect(c->device, &QCamera::statusChanged, &loop, check);
+        connect(c->imageCapture, &QCameraImageCapture::readyForCaptureChanged, &loop, check);
+        connect(c->device, static_cast<void (QCamera::*)(QCamera::LockStatus,
+                                                        QCamera::LockChangeReason)>(&QCamera::lockStatusChanged),
+                &loop, check);
+        connect(c->device, static_cast<void (QCamera::*)(QCamera::Error)>(&QCamera::error),
+                &loop, &QEventLoop::quit);
+        connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(timeoutMs);
+        loop.exec();
+        return ready();
+    }
+
+    // Read capabilities in LoadedStatus, before applying capture settings.
     void probeStillCapture(Camera *camera)
     {
         camera->imageCapture = new QCameraImageCapture(camera->device, camera->device);
@@ -588,6 +572,7 @@ public:
         QString failure;
         if (active) {
             const QCameraViewfinderSettings actual = c->device->viewfinderSettings();
+            c->defaultViewfinder = actual;
             qWarning() << "camera: active viewfinder reports" << actual.resolution()
                        << "format" << int(actual.pixelFormat()) << "fps"
                        << actual.minimumFrameRate() << actual.maximumFrameRate();
@@ -626,7 +611,6 @@ public:
             return false;
         }
         c->observedDefault = true;
-        defaultNativeSizes.insert(c->name, c->surface->nativeSize());
         qWarning() << "camera: default viewfinder observed" << stats.size << "approximately" << fps
                    << "fps from" << stats.frames << "frames; other modes and rates remain unknown";
         return true;
@@ -652,6 +636,8 @@ public:
         c->surface = new Surface;
         c->device = new QCamera(info);
         c->device->setViewfinder(c->surface);
+        if (c->device->isCaptureModeSupported(QCamera::CaptureStillImage))
+            c->device->setCaptureMode(QCamera::CaptureStillImage);
         c->device->load();
         if (!waitFor(c->device, QCamera::LoadedStatus)) {
             const QByteArray why = c->device->errorString().toUtf8();
@@ -675,7 +661,8 @@ public:
         if (!caps->size_count) {
             const auto known = defaultCaps.constFind(c->name);
             if (known != defaultCaps.constEnd()) {
-                *caps = *known;
+                *caps = known->caps;
+                c->defaultViewfinder = known->settings;
                 c->observedDefault = true;
                 qWarning() << "camera: reusing the cached default viewfinder probe";
             } else if (!probeDefault(c, caps)) {
@@ -684,19 +671,7 @@ public:
                 delete c;
                 return nullptr;
             } else {
-                defaultCaps.insert(c->name, *caps);
-            }
-        }
-        if (info.position() == QCamera::FrontFace &&
-            info.description() == QStringLiteral("Rockchip front camera") && c->observedDefault) {
-            const QSize native = defaultNativeSizes.value(c->name);
-            c->pictureSizes.clear();
-            if (outputFactor(native) && QImageWriter::supportedImageFormats().contains("jpeg")) {
-                c->viewfinderStillSize = native;
-                c->pictureSizes.append(native);
-                qWarning() << "camera: Rockchip front stills use viewfinder JPEG at" << native;
-            } else {
-                qWarning() << "camera: Rockchip front viewfinder JPEG unavailable, native size" << native;
+                defaultCaps.insert(c->name, DefaultViewfinder{*caps, c->defaultViewfinder});
             }
         }
         QCameraFocus *f = c->device->focus();
@@ -729,7 +704,8 @@ public:
             c->surface->fail("camera backend stopped");
         });
         connect(c->device, &QCamera::statusChanged, c->device, [c](QCamera::Status status) {
-            if (c->streaming && (status == QCamera::UnavailableStatus || status == QCamera::UnloadedStatus))
+            if (c->streaming && (status == QCamera::UnavailableStatus ||
+                (status == QCamera::UnloadedStatus && !c->configuringStill)))
                 c->surface->fail("camera became unavailable");
         });
         opened.insert(c->name);
@@ -747,6 +723,9 @@ public:
         if (!advertised) return false;
         if (c->observedDefault) {
             qWarning() << "camera: starting previously observed default viewfinder";
+            if (!c->defaultViewfinder.isNull()) {
+                c->device->setViewfinderSettings(c->defaultViewfinder);
+            }
         } else {
             const QCameraViewfinderSettings *best = nullptr;
             qreal distance = std::numeric_limits<qreal>::max();
@@ -760,6 +739,17 @@ public:
             if (!best) return false;
             c->device->setViewfinderSettings(*best);
         }
+        if (!c->pictureSizes.isEmpty()) {
+            QSize encodingSize = c->pictureSizes.first();
+            // Some backends use the JPEG size for preview and ignore viewfinder setters.
+            if (c->observedDefault && c->pictureSizes.contains(c->defaultViewfinder.resolution())) {
+                encodingSize = c->defaultViewfinder.resolution();
+            }
+            if (!applyStillSettings(c, stillEncoding(c->jpegCodec, encodingSize, 95))) {
+                qWarning() << "camera: could not prepare native still settings before preview";
+                return false;
+            }
+        }
         c->device->start();
         if (!waitFor(c->device, QCamera::ActiveStatus)) {
             qWarning() << "camera: start failed or timed out:" << c->device->errorString();
@@ -771,7 +761,7 @@ public:
         qWarning() << "camera: started viewfinder reports" << actual.resolution()
                    << "format" << int(actual.pixelFormat()) << "fps"
                    << actual.minimumFrameRate() << actual.maximumFrameRate();
-        c->surface->enable(frame, core, width, height, c->viewfinderStillSize);
+        c->surface->enable(frame, core, width, height);
         c->streaming = true;
         return true;
     }
@@ -833,7 +823,7 @@ public:
     bool capture(Camera *c, int width, int height, int quality, int rotation,
                  megler_camera_jpeg_write_fn write, void *context)
     {
-        if (!c || !cameras.contains(c) || !c->streaming ||
+        if (!c || !cameras.contains(c) || !c->streaming || c->capturing ||
             !validPictureSize(QSize(width, height)) || quality < 1 || quality > 100)
             return false;
         if (!c->pictureSizes.contains(QSize(width, height))) {
@@ -842,65 +832,65 @@ public:
         }
         qWarning() << "camera: still requested" << QSize(width, height) << "quality" << quality
                    << "rotation" << rotation;
-        if (!c->viewfinderStillSize.isEmpty()) {
-            std::vector<uint8_t> frame;
-            if (!c->surface->latestSnapshot(QSize(width, height), &frame) ||
-                !encodeViewfinderJpeg(frame, QSize(width, height), quality, rotation, write, context)) {
-                qWarning() << "camera: viewfinder still could not be encoded";
-                return false;
-            }
-            qWarning() << "camera: viewfinder still JPEG captured" << QSize(width, height);
-            return true;
-        }
         if (!c->imageCapture || c->jpegCodec.isEmpty()) return false;
-        bool switched = false;
-        if (!c->imageCapture->isReadyForCapture()) {
-            if (c->stillSwitchFailed) {
-                qWarning() << "camera: still mode switch failed earlier; not retrying";
-                return false;
-            }
-            // One controlled switch per shot, only on user request: stop, still mode, start.
-            if (!switchMode(c, QCamera::CaptureStillImage)) {
-                c->stillSwitchFailed = true;
-                qWarning() << "camera: could not enter still mode; restoring viewfinder once";
-                switchMode(c, QCamera::CaptureViewfinder);
-                return false;
-            }
-            switched = true;
-            if (!c->imageCapture->isReadyForCapture()) {
-                QEventLoop wait;
-                QTimer limit;
-                limit.setSingleShot(true);
-                connect(c->imageCapture, &QCameraImageCapture::readyForCaptureChanged, &wait, [&](bool r) { if (r) wait.quit(); });
-                connect(&limit, &QTimer::timeout, &wait, &QEventLoop::quit);
-                limit.start(3000);
-                wait.exec();
-            }
-            if (!c->imageCapture->isReadyForCapture()) {
-                qWarning() << "camera: still capture is not ready after the mode switch";
-                c->stillSwitchFailed = true;
-                switchMode(c, QCamera::CaptureViewfinder);
-                return false;
-            }
+        QScopedValueRollback<bool> capturing(c->capturing, true);
+        const QImageEncoderSettings preview = c->imageCapture->encodingSettings();
+        // A still restart may deliver sensor-sized frames, not Android preview frames.
+        c->surface->pause(true);
+        const bool saved = doCapture(c, width, height, quality, rotation, write, context);
+        bool restored = true;
+        if (c->imageCapture->encodingSettings().resolution() != preview.resolution()) {
+            restored = applyStillSettings(c, preview);
         }
-        const bool ok = doCapture(c, width, height, quality, rotation, write, context);
-        if (switched && !switchMode(c, QCamera::CaptureViewfinder)) {
-            qWarning() << "camera: could not return to viewfinder mode";
-            c->stillSwitchFailed = true;
+        c->surface->pause(false);
+        if (!restored) {
+            qWarning() << "camera: could not restore preview after still capture";
+            c->surface->fail("preview recovery failed");
+            c->streaming = false;
+            c->device->stop();
         }
-        return ok;
+        return saved;
     }
 
-    bool switchMode(Camera *c, QCamera::CaptureModes mode)
+    bool applyStillSettings(Camera *c, const QImageEncoderSettings &encoding)
     {
-        c->device->stop();
-        if (!waitFor(c->device, QCamera::LoadedStatus, 5000)) return false;
-        c->device->setCaptureMode(mode);
-        c->device->start();
-        if (!waitFor(c->device, QCamera::ActiveStatus, 8000)) {
-            qWarning() << "camera: start after mode switch failed:" << c->device->errorString();
-            c->device->stop();
+        if (!c->device->isCaptureModeSupported(QCamera::CaptureStillImage) ||
+            !c->imageCapture->isCaptureDestinationSupported(QCameraImageCapture::CaptureToFile)) {
+            qWarning() << "camera: native still capture to a private JPEG file is unsupported";
             return false;
+        }
+        if (c->device->captureMode() == QCamera::CaptureStillImage &&
+            c->imageCapture->encodingSettings() == encoding &&
+            c->imageCapture->captureDestination() == QCameraImageCapture::CaptureToFile)
+            return true;
+        QScopedValueRollback<bool> configuring(c->configuringStill, true);
+        const bool active = c->device->state() == QCamera::ActiveState;
+        const QCameraViewfinderSettings viewfinder = c->device->viewfinderSettings();
+        const QCamera::LockTypes locks = c->device->requestedLocks();
+        const QCameraFocus::FocusModes focusMode = c->device->focus()->focusMode();
+        const QCameraExposure::FlashModes flashMode = c->device->exposure()->flashMode();
+        // Aurora's DocumentScanner applies viewfinder and still settings while unloaded, then starts.
+        c->device->unload();
+        if (!waitFor(c->device, QCamera::UnloadedStatus, 5000)) {
+            qWarning() << "camera: could not unload before applying still settings";
+            return false;
+        }
+        c->device->setCaptureMode(QCamera::CaptureStillImage);
+        c->imageCapture->setEncodingSettings(encoding);
+        c->imageCapture->setCaptureDestination(QCameraImageCapture::CaptureToFile);
+        // Still encoding can change the backend's default preview resolution.
+        if (!viewfinder.isNull()) c->device->setViewfinderSettings(viewfinder);
+        if (c->device->focus()->isFocusModeSupported(focusMode))
+            c->device->focus()->setFocusMode(focusMode);
+        if (c->device->exposure()->isFlashModeSupported(flashMode))
+            c->device->exposure()->setFlashMode(flashMode);
+        if (active) {
+            c->device->start();
+            if (!waitFor(c->device, QCamera::ActiveStatus, 8000)) {
+                qWarning() << "camera: could not start after applying still settings";
+                return false;
+            }
+            if (locks) c->device->searchAndLock(locks);
         }
         return true;
     }
@@ -915,17 +905,12 @@ public:
             return false;
         }
         const QString outputPath = QDir(temporary.path()).filePath(QStringLiteral("capture.jpg"));
-        QImageEncoderSettings encoding;
-        encoding.setCodec(c->jpegCodec);
-        encoding.setResolution(QSize(width, height));
-        const QMultimedia::EncodingQuality encodingQuality =
-            quality <= 20 ? QMultimedia::VeryLowQuality :
-            quality <= 40 ? QMultimedia::LowQuality :
-            quality <= 60 ? QMultimedia::NormalQuality :
-            quality <= 80 ? QMultimedia::HighQuality : QMultimedia::VeryHighQuality;
-        encoding.setQuality(encodingQuality);
-        c->imageCapture->setEncodingSettings(encoding);
-        c->imageCapture->setCaptureDestination(QCameraImageCapture::CaptureToFile);
+        const QImageEncoderSettings encoding = stillEncoding(c->jpegCodec, QSize(width, height), quality);
+        if (!applyStillSettings(c, encoding)) return false;
+        if (!waitForCapture(c)) {
+            qWarning() << "camera: still capture is not ready after applying encoding settings";
+            return false;
+        }
 
         QEventLoop loop;
         QTimer timeout;
@@ -960,6 +945,19 @@ public:
                     loop.quit();
                 }
             });
+        connect(c->device, static_cast<void (QCamera::*)(QCamera::Error)>(&QCamera::error),
+                &loop, [&](QCamera::Error) {
+            errorText = c->device->errorString();
+            done = true;
+            loop.quit();
+        });
+        connect(c->device, &QCamera::statusChanged, &loop, [&](QCamera::Status status) {
+            if (status == QCamera::UnavailableStatus || status == QCamera::UnloadedStatus) {
+                errorText = QStringLiteral("camera became unavailable during still capture");
+                done = true;
+                loop.quit();
+            }
+        });
         connect(&timeout, &QTimer::timeout, &loop, [&] {
             timedOut = true;
             loop.quit();

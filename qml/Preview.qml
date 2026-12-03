@@ -2,41 +2,310 @@ import QtQuick 2.0
 import Sailfish.Silica 1.0
 import Nemo.Configuration 1.0
 import AndroidCompatibilityLayer.Preview 1.0
+import "AuroraOrientation.js" as AuroraOrientation
 import "PreviewNavigation.js" as Navigation
 
 ApplicationWindow {
     id: root
     readonly property bool systemDark: Theme.colorScheme === Theme.LightOnDark
     readonly property color systemAccent: Theme.highlightColor
+    property var splashDiagnosticLog: diagnosticLog
+    BackBlurFade {
+        id: backBlurFadeOverlay
+        parent: pageStack.currentPage ? pageStack.currentPage : pageStack
+        player: preview
+        darkTheme: root.systemDark
+        accentColor: root.systemAccent
+        z: 100000
+    }
+    Loader {
+        objectName: "standaloneSplashLoader"
+        parent: pageStack.currentPage ? pageStack.currentPage : pageStack
+        anchors.fill: parent
+        z: 100000
+        active: standaloneLaunch && !preview.startupFailed && !standaloneSplash.presented
+        sourceComponent: Component {
+            StandaloneSplash {
+                iconSource: "image://apk-splash/icon"
+                startColor: standaloneSplashStart
+                endColor: standaloneSplashEnd
+                statusText: preview.showStatus ? preview.status : ""
+                diagnosticLog: root.splashDiagnosticLog
+            }
+        }
+    }
     property var systemOrientationLock: orientationLock.value
     ConfigurationValue {
         id: orientationLock
         key: "/lipstick/orientationLock"
         defaultValue: "dynamic"
     }
-    function previewOrientations(mask) {
-        switch (systemOrientationLock) {
-        case "portrait": return Orientation.Portrait
-        case "landscape": return Orientation.Landscape
-        case "portrait-inverted": return Orientation.PortraitInverted
-        case "landscape-inverted": return Orientation.LandscapeInverted
-        case "dynamic":
-        case undefined:
-        case null:
-            break
-        default:
-            console.warn("Unknown system orientation lock:", systemOrientationLock)
-        }
-        if (mask < 0) return defaultAllowedOrientations
-        var allowed = 0
-        if (mask & Qt.PortraitOrientation) allowed |= Orientation.Portrait
-        if (mask & Qt.LandscapeOrientation) allowed |= Orientation.Landscape
-        if (mask & Qt.InvertedPortraitOrientation) allowed |= Orientation.PortraitInverted
-        if (mask & Qt.InvertedLandscapeOrientation) allowed |= Orientation.LandscapeInverted
-        return allowed
+    function auroraOrientations() {
+        return AuroraOrientation.allowedOrientations(systemOrientationLock, defaultAllowedOrientations,
+                                                      Orientation.Portrait, Orientation.Landscape,
+                                                      Orientation.PortraitInverted, Orientation.LandscapeInverted)
     }
-    allowedOrientations: previewOrientations(preview.orientationMask)
-    AndroidFilePicker { host: pickerHost; stack: pickerStack }
+    allowedOrientations: auroraOrientations()
+    readonly property bool showSystemCover: {
+        var shortcuts = preview.coverShortcuts
+        var hasShortcut = false
+        for (var i = 0; i < shortcuts.length; ++i) {
+            if (preview.coverShortcutIcon(i)) {
+                hasShortcut = true
+                break
+            }
+        }
+        return !preview.showStatus &&
+            !preview.mediaTitle && !preview.mediaArtist && !preview.mediaArt &&
+            preview.mediaState !== 1 && preview.mediaState !== 2 &&
+            preview.mediaState !== 3 && preview.mediaState !== 6 &&
+            !preview.mediaCanToggle && !preview.mediaCanNext && !preview.mediaCanPrevious &&
+            !(preview.mediaState === 0 && preview.coverNotifications.length > 0) &&
+            !hasShortcut
+    }
+    onShowSystemCoverChanged: {
+        if (showSystemCover) console.info("Cover: system preview requested")
+    }
+    cover: showSystemCover ? null : customCoverComponent
+    Component {
+        id: customCoverComponent
+        CoverBackground {
+            id: appCover
+            objectName: "standaloneCover"
+            readonly property var notification: preview.coverNotifications.length > 0 &&
+                                                preview.mediaState === 0
+                                                ? preview.coverNotifications[0] : null
+            readonly property var actions: {
+                var result = []
+                if (preview.mediaCanPrevious) result.push({ kind: "previous" })
+                if (preview.mediaCanToggle) result.push({ kind: "toggle" })
+                if (preview.mediaCanNext) result.push({ kind: "next" })
+                var shortcuts = preview.coverShortcuts
+                for (var i = 0; i < shortcuts.length && result.length < 3; ++i) {
+                    var icon = preview.coverShortcutIcon(i)
+                    if (icon)
+                        result.push({ kind: "shortcut", index: i, label: shortcuts[i], icon: icon })
+                }
+                return result
+            }
+            readonly property var shownShortcuts: {
+                var result = []
+                for (var i = 0; i < actions.length; ++i)
+                    if (actions[i].kind === "shortcut") result.push(actions[i])
+                return result
+            }
+            onShownShortcutsChanged: preview.reportCoverShortcutCount(shownShortcuts.length)
+            function actionIcon(index) {
+                var action = actions[index]
+                if (!action) return ""
+                if (action.kind === "toggle")
+                    return preview.mediaState === 3 ? "image://theme/icon-cover-pause" : "image://theme/icon-cover-play"
+                if (action.kind === "next") return "image://theme/icon-cover-next-song"
+                if (action.kind === "previous") return "image://theme/icon-cover-previous-song"
+                return action.icon
+            }
+            function triggerAction(index) {
+                var action = actions[index]
+                if (!action) return
+                if (action.kind === "toggle") preview.mediaToggle()
+                else if (action.kind === "next") preview.mediaNext()
+                else if (action.kind === "previous") preview.mediaPrevious()
+                else preview.activateCoverShortcut(action.index)
+            }
+            Item {
+                id: coverContent
+                objectName: "coverContent"
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: appCover.coverActionArea.top
+                anchors.margins: Theme.paddingMedium
+                clip: true
+                readonly property bool wideMedia: appCover.width > appCover.height && preview.mediaState !== 0
+                Item {
+                    id: coverImageSlot
+                    objectName: "coverImageSlot"
+                    width: coverContent.wideMedia
+                           ? Math.max(0, Math.min(coverContent.height, coverContent.width * 0.53))
+                           : Math.max(0, Math.min(coverContent.width, coverContent.height * 0.38, Theme.dp(128),
+                                                  coverContent.height - coverDetails.height
+                                                  - (coverDetails.height > 0 ? Theme.paddingSmall : 0)))
+                    height: width
+                    x: coverContent.wideMedia ? 0 : (coverContent.width - width) / 2
+                    y: coverContent.wideMedia ? (coverContent.height - height) / 2
+                       : (coverContent.height - height - coverDetails.height
+                          - (coverDetails.height > 0 && height > 0 ? Theme.paddingSmall : 0)) / 2
+                    Image {
+                        id: coverArt
+                        objectName: "coverArtwork"
+                        anchors.fill: parent
+                        fillMode: Image.PreserveAspectFit
+                        source: preview.mediaArt
+                    }
+                    Image {
+                        id: coverAppIcon
+                        anchors.fill: parent
+                        fillMode: Image.PreserveAspectFit
+                        visible: coverArt.status !== Image.Ready
+                        source: preview.coverAppIcon
+                    }
+                    Image {
+                        anchors.fill: parent
+                        fillMode: Image.PreserveAspectFit
+                        visible: coverArt.status !== Image.Ready && coverAppIcon.status !== Image.Ready
+                        source: "image://theme/icon-m-file-apk"
+                    }
+                }
+                Column {
+                    id: coverDetails
+                    objectName: "coverDetails"
+                    x: coverContent.wideMedia ? coverImageSlot.width + Theme.paddingSmall : 0
+                    y: coverContent.wideMedia ? (coverContent.height - height) / 2
+                       : coverImageSlot.y + coverImageSlot.height
+                         + (coverImageSlot.height > 0 && height > 0 ? Theme.paddingSmall : 0)
+                    width: coverContent.wideMedia ? Math.max(0, coverContent.width - x) : coverContent.width
+                    spacing: Theme.paddingSmall
+                    Label {
+                        id: coverTitle
+                        objectName: "coverMediaTitle"
+                        width: parent.width
+                        visible: text.length > 0
+                        text: preview.mediaTitle
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        truncationMode: TruncationMode.Fade
+                        font.pixelSize: Theme.fontSizeSmall
+                    }
+                    Label {
+                        id: coverArtist
+                        objectName: "coverMediaArtist"
+                        width: parent.width
+                        visible: text.length > 0
+                        text: preview.mediaArtist
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        truncationMode: TruncationMode.Fade
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                    }
+                    Label {
+                        id: notificationTitle
+                        objectName: "coverNotificationTitle"
+                        width: parent.width
+                        visible: text.length > 0
+                        text: appCover.notification ? appCover.notification.title || "" : ""
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        truncationMode: TruncationMode.Fade
+                        font.pixelSize: Theme.fontSizeSmall
+                    }
+                    Label {
+                        id: notificationBody
+                        objectName: "coverNotificationBody"
+                        width: parent.width
+                        visible: text.length > 0
+                        text: appCover.notification ? appCover.notification.body || "" : ""
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        truncationMode: TruncationMode.Fade
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                    }
+                    Rectangle {
+                        id: notificationProgress
+                        objectName: "coverNotificationProgress"
+                        width: parent.width
+                        height: Theme.dp(4)
+                        visible: appCover.notification && !appCover.notification.indeterminate &&
+                                 appCover.notification.progressMax > 0
+                        color: Theme.rgba(Theme.primaryColor, 0.3)
+                        Rectangle {
+                            height: parent.height
+                            width: parent.width * Math.max(0, Math.min(1,
+                                appCover.notification && appCover.notification.progressMax > 0
+                                ? appCover.notification.progress / appCover.notification.progressMax : 0))
+                            color: Theme.highlightColor
+                        }
+                    }
+                    Label {
+                        id: notificationIndeterminate
+                        width: parent.width
+                        visible: appCover.notification && appCover.notification.indeterminate
+                        text: qsTr("In progress")
+                        horizontalAlignment: Text.AlignHCenter
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                    }
+                    Column {
+                        id: shortcutLegend
+                        objectName: "coverShortcutLegend"
+                        width: parent.width
+                        visible: appCover.shownShortcuts.length > 0
+                        Repeater {
+                            model: appCover.shownShortcuts
+                            Label {
+                                width: shortcutLegend.width
+                                text: modelData.label
+                                textFormat: Text.PlainText
+                                truncationMode: TruncationMode.Fade
+                                font.pixelSize: Theme.fontSizeExtraSmall
+                            }
+                        }
+                    }
+                }
+            }
+            CoverActionList {
+                objectName: "coverThreeActions"
+                enabled: appCover.actions.length === 3
+                CoverAction {
+                    objectName: "coverThreeFirst"
+                    iconSource: appCover.actionIcon(0)
+                    onTriggered: appCover.triggerAction(0)
+                }
+                CoverAction {
+                    objectName: "coverThreeSecond"
+                    iconSource: appCover.actionIcon(1)
+                    onTriggered: appCover.triggerAction(1)
+                }
+                CoverAction {
+                    objectName: "coverThreeThird"
+                    iconSource: appCover.actionIcon(2)
+                    onTriggered: appCover.triggerAction(2)
+                }
+            }
+            CoverActionList {
+                objectName: "coverTwoActions"
+                enabled: appCover.actions.length === 2
+                CoverAction {
+                    objectName: "coverTwoFirst"
+                    iconSource: appCover.actionIcon(0)
+                    onTriggered: appCover.triggerAction(0)
+                }
+                CoverAction {
+                    objectName: "coverTwoSecond"
+                    iconSource: appCover.actionIcon(1)
+                    onTriggered: appCover.triggerAction(1)
+                }
+            }
+            CoverActionList {
+                objectName: "coverOneAction"
+                enabled: appCover.actions.length === 1
+                CoverAction {
+                    objectName: "coverOneFirst"
+                    iconSource: appCover.actionIcon(0)
+                    onTriggered: appCover.triggerAction(0)
+                }
+            }
+        }
+    }
+    AndroidFilePicker {
+        host: pickerHost
+        stack: pickerStack
+        allowedOrientations: root.auroraOrientations()
+    }
+    AndroidNativeUi {
+        host: preview
+        stack: pickerStack
+        navigation: pageStack
+        allowedOrientations: root.auroraOrientations()
+    }
 
     Item {
         id: pickerStack
@@ -55,13 +324,16 @@ ApplicationWindow {
 
     Timer {
         id: frameTimer
-        interval: 5000
+        interval: 100
         onTriggered: Navigation.frameTimeout()
     }
 
     Connections {
         target: preview
         onFrameChanged: Navigation.frameChanged()
+        onGestureBackResult: Navigation.gestureBackResult(result)
+        onAppBackgrounded: Navigation.appBackgrounded()
+        onWindowDeactivationRequested: root.deactivate()
     }
 
     Connections {
@@ -73,24 +345,34 @@ ApplicationWindow {
     initialPage: Component {
         Page {
             id: backPage
-            allowedOrientations: Orientation.All
+            allowedOrientations: root.auroraOrientations()
             property bool navigationError: false
             Component.onCompleted: {
                 Navigation.initialize(pageStack, backPage, previewPage, preview, pickerHost,
-                                      PageStackAction.Immediate, PageStatus.Active, frameTimer)
+                                      PageStackAction.Immediate, PageStatus.Active, frameTimer,
+                                      null, null, backBlurFadeOverlay)
                 navigationTimer.restart()
             }
             Component.onDestruction: Navigation.shutdown()
             onStatusChanged: navigationTimer.restart()
 
-            Column {
-                anchors.centerIn: parent
-                visible: !backPage.navigationError
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                spacing: Theme.paddingMedium
-                Image {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    source: "image://theme/icon-m-back"
+            BackFallbackGlass {
+                requested: !backPage.navigationError &&
+                           (preview.closeOnBackGesture ||
+                            !(preview.hasBackPreview || preview.hasBlurredCurrentFrame))
+                darkTheme: root.systemDark
+                accentColor: root.systemAccent
+            }
+            Loader {
+                objectName: "backPreviewLoader"
+                anchors.fill: parent
+                active: !backPage.navigationError && !preview.closeOnBackGesture &&
+                        (preview.hasBackPreview || preview.hasBlurredCurrentFrame)
+                sourceComponent: Component {
+                    PreviewSurface {
+                        backPreview: true
+                        player: preview
+                    }
                 }
             }
             Column {
@@ -107,10 +389,19 @@ ApplicationWindow {
         id: previewPage
         Page {
             id: guestPage
-            allowedOrientations: root.previewOrientations(preview.orientationMask)
+            allowedOrientations: root.auroraOrientations()
             property string diagnosticFileError: ""
             property bool hidingCaptureControls: false
             onStatusChanged: navigationTimer.restart()
+            NativeSceneComposition {
+                id: nativeScene
+                objectName: "nativeSceneLayer"
+                anchors.fill: parent
+                player: preview
+                available: preview.nativeSceneAvailable
+                sceneWidth: preview.nativeSceneWidth
+                sceneHeight: preview.nativeSceneHeight
+            }
             PreviewSurface {
                 anchors.fill: parent
                 player: preview

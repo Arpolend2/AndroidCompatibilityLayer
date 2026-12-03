@@ -28,6 +28,8 @@ int main(int argc, char **argv)
         {"ACL codec: rockchip mpp decoder initialized", "Codec HW: rockchip mpp decoder initialized"},
         {"ACL codec: rockchip mpp first picture", "Codec HW: rockchip mpp first picture"},
         {"ACL codec: rockchip mpp capability rejected", "Codec HW: rockchip mpp capability rejected"},
+        {"ACL codec: mpp nonblocking output unavailable; using timed polling", "Codec HW: nonblocking unavailable"},
+        {"ACL codec: rockchip mpp output timeout restore failed", "Codec HW: output timeout restore failed"},
         {"ACL codec: rockchip mpp buffer synchronization failed", "Codec HW: rockchip mpp buffer synchronization failed"},
         {"ACL codec: rockchip mpp output frame error", "Codec HW: rockchip mpp output frame error"},
         {"ACL codec: rockchip mpp drain produced no pictures", "Codec HW: rockchip mpp drain produced no pictures"},

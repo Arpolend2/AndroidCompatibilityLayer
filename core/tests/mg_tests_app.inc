@@ -306,10 +306,86 @@ static void test_app(const char *libdir)
     free(apk);
 }
 
+/* Upstream Unity-driver stand-in: no Unity engine or game code is included. */
+struct t_unity_state {
+    int onload, init_jni, gfx, resumed, focused, paused, done, frames;
+    int found_path, loaded, fb_onload_calls, fb_env, fb_vm_same, loaded_again, fb_calls_after, by_name, fb_calls_by_name;
+    int missing_threw, relative_threw, player_false, player_clean, bad_threw, system_lib, steps_done, current_activity;
+    int bad_again_threw, slash_threw;
+};
+
+int mg_tests_unity_run(const char *apk, bool portrait)
+{
+    megler_run_config cfg;
+    volatile struct t_unity_state *s;
+    mg_lib *engine, *bad;
+    int (*tcflush_)(int, int);
+    int *(*errno_)(void);
+    char *report;
+    g_checks = g_failed = 0;
+    g_sink = NULL;
+    tcflush_ = (int (*)(int, int))mg_bionic_find("tcflush");
+    errno_ = (int *(*)(void))mg_bionic_find("__errno");
+    CHECK(tcflush_ && errno_);
+    if (tcflush_ && errno_) {
+        CHECK_INT(tcflush_(0, 0), -1);
+        CHECK_INT(*errno_(), GE_NOTTY);
+    }
+    report = megler_apk_report(apk);
+    CHECK(report && strstr(report, "\"engine\":\"unity\"") && strstr(report, "\"runnable\":true"));
+    megler_free(report);
+    memset(&cfg, 0, sizeof(cfg));
+    mg_egl_set_provider(stand_in);
+    cfg.apk_path = apk;
+    cfg.width = portrait ? 360 : 640;
+    cfg.height = portrait ? 640 : 360;
+    cfg.density_dpi = 240;
+    cfg.on_exit = app_exited;
+    g_app_exited = 0;
+    if (!megler_run(&cfg)) {
+        say("not running: %s", megler_last_error());
+        mg_egl_set_provider(NULL);
+        return 1;
+    }
+    engine = mg_ld_find_lib("libunity.so");
+    s = engine ? (volatile struct t_unity_state *)mg_ld_sym(engine, "t_unity_state") : NULL;
+    CHECK(s != NULL);
+    if (s) {
+        WAIT_FOR(g_app_exited && s->done);
+        CHECK(g_app_exited && g_app_status == 0);
+        CHECK_INT(s->onload, 1);
+        CHECK_INT(s->init_jni, 1);
+        CHECK_INT(s->gfx, 1);
+        CHECK(s->resumed == 1 && s->focused == 1);
+        CHECK_INT(s->frames, 3);
+        CHECK(s->paused == 1 && s->done == 1);
+        CHECK_INT(s->steps_done, 1);
+        CHECK_INT(s->current_activity, 1);
+        CHECK_INT(s->found_path, 1);
+        CHECK_INT(s->loaded, 1);
+        CHECK_INT(s->fb_onload_calls, 1);
+        CHECK_INT(s->fb_vm_same, 1);
+        CHECK_INT(s->fb_env, 1);
+        CHECK(s->loaded_again == 1 && s->fb_calls_after == 1);
+        CHECK(s->by_name == 1 && s->fb_calls_by_name == 1);
+        CHECK_INT(s->missing_threw, 1);
+        CHECK_INT(s->relative_threw, 1);
+        CHECK(s->player_false == 1 && s->player_clean == 1);
+        CHECK_INT(s->bad_threw, 1);
+        CHECK_INT(s->bad_again_threw, 1);
+        CHECK_INT(s->slash_threw, 1);
+        CHECK_INT(s->system_lib, 1);
+        bad = mg_ld_find_lib("libt_unity_bad.so");
+        CHECK(bad && mg_ld_sym(bad, "t_unity_bad_onload_calls") && *(volatile int *)mg_ld_sym(bad, "t_unity_bad_onload_calls") == 1);
+    }
+    mg_egl_set_provider(NULL);
+    say("%d checks, %d failed", g_checks, g_failed);
+    return g_failed || !g_checks ? 1 : 0;
+}
+
 /*
  * An APK run for a while with the stand-in for OpenGL ES, two fingers put down
- * and moved, then Back: enough to see that an app starts, draws, takes input,
- * makes sound and ends, before it is tried on a phone (mg_tests --run).
+ * and moved, then Back.
  */
 int mg_tests_smoke_run(const char *apk, int milliseconds)
 {

@@ -6,17 +6,41 @@ Page {
     id: page
     property var player
     property var stack
+    property bool storeMode: false
+    property var navigationPicker: null
     signal closed()
-    allowedOrientations: Orientation.All
+    Component.onCompleted: {
+        if (storeMode && !player.setStorePageActive(true))
+            console.error("Could not resume Aurora Store")
+    }
     Component.onDestruction: {
-        player.stop()
+        if (pickerStack.pending)
+            player.canceled(pickerStack.pending.properties.requestToken)
+        if (storeMode) {
+            if (!player.setStorePageActive(false))
+                console.error("Could not pause Aurora Store")
+        } else {
+            player.stop()
+        }
         closed()
     }
-    AndroidFilePicker { host: page.player; stack: pickerStack }
+    AndroidFilePicker {
+        host: page.player
+        stack: pickerStack
+        allowedOrientations: page.allowedOrientations
+    }
+    AndroidNativeUi {
+        host: page.player
+        stack: pickerStack
+        navigation: page.stack
+        allowedOrientations: page.allowedOrientations
+    }
     Item {
         id: pickerStack
         property var pending: null
         function push(component, properties) {
+            if (page.storeMode && page.navigationPicker)
+                return page.navigationPicker(component, properties, pickerStack)
             if (pending) return null
             if (page.stack.currentPage === page && page.status === PageStatus.Active && !page.stack.busy)
                 return page.stack.push(component, properties)
@@ -43,10 +67,43 @@ Page {
         onCurrentPageChanged: pickerTimer.restart()
     }
     onStatusChanged: pickerTimer.restart()
-    PreviewSurface {
+    NativeSceneComposition {
+        objectName: "embeddedNativeScene"
         anchors.fill: parent
         player: page.player
-        edgeZoneWidth: width / 2
+        available: page.player ? page.player.nativeSceneAvailable : false
+        sceneWidth: page.player ? page.player.nativeSceneWidth : 0
+        sceneHeight: page.player ? page.player.nativeSceneHeight : 0
+    }
+    PreviewSurface {
+        objectName: "embeddedPreviewSurface"
+        anchors.fill: parent
+        player: page.player
+        edgeZoneWidth: page.storeMode ? Theme.dp(page.player.backGestureEdgeDp) : width / 2
+        pageOrientation: {
+            switch (page.orientation) {
+            case Orientation.Portrait: return Qt.PortraitOrientation
+            case Orientation.Landscape: return Qt.LandscapeOrientation
+            case Orientation.PortraitInverted: return Qt.InvertedPortraitOrientation
+            case Orientation.LandscapeInverted: return Qt.InvertedLandscapeOrientation
+            default: return Qt.PrimaryOrientation
+            }
+        }
+    }
+    Loader {
+        objectName: "embeddedSplashLoader"
+        anchors.fill: parent
+        active: page.player && !page.player.splashPresented
+        sourceComponent: Component {
+            StandaloneSplash {
+                iconSource: page.storeMode
+                    ? Qt.resolvedUrl(Theme.colorScheme === Theme.LightOnDark
+                                     ? "icons/cover-aurora-store-light.svg"
+                                     : "icons/cover-aurora-store-dark.svg")
+                    : ""
+                statusText: page.player && page.player.showStatus ? page.player.status : ""
+            }
+        }
     }
     Label {
         anchors.horizontalCenter: parent.horizontalCenter
@@ -55,7 +112,7 @@ Page {
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
-        visible: page.player.showStatus
-        text: page.player.status
+        visible: page.player && page.player.splashPresented && page.player.showStatus
+        text: page.player ? page.player.status : ""
     }
 }

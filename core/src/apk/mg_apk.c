@@ -1464,8 +1464,12 @@ bool mg_apk_is_microg(const char *path)
  * name is there whatever the shrinker did to Google's. Only for the report: an app's start does not read its code so.
  */
 static const char *const k_retriever_names[] = { SMS_RETRIEVED_ACTION, SMS_RETRIEVER_SENDER, "Lcom/google/android/gms/auth/api/phone/SmsRetriever;" };
+/* android.webkit.WebView as a type of the app's code: a WebView it makes, finds or extends (megler_apk_uses_webview). */
+static const char *const k_webview_names[] = { "Landroid/webkit/WebView;" };
 
 typedef struct retriever_scan {
+    const char *const *names; /* each shorter than half the seam */
+    size_t nnames;
     u8 seam[128];          /* the end of the piece before and the start of this one: a name across two pieces */
     size_t ntail;          /* how many of seam's bytes are the piece before's */
     u64 bytes;             /* what was read, for the log */
@@ -1473,11 +1477,11 @@ typedef struct retriever_scan {
     bool found;
 } retriever_scan;
 
-static bool has_name(const u8 *data, size_t n)
+static bool has_name(const retriever_scan *s, const u8 *data, size_t n)
 {
     size_t k;
-    for (k = 0; k < MG_COUNT(k_retriever_names); k++) {
-        const char *name = k_retriever_names[k];
+    for (k = 0; k < s->nnames; k++) {
+        const char *name = s->names[k];
         size_t len = strlen(name);
         const u8 *at = data, *end = data + n;
         while (at + len <= end && (at = (const u8 *)memchr(at, name[0], (size_t)(end - at - len + 1))) != NULL) {
@@ -1495,7 +1499,7 @@ static bool retriever_piece(void *user, const u8 *data, size_t n)
     s->bytes += n;
     /* (Every name is shorter than half the seam.) */
     memcpy(s->seam + s->ntail, data, head);
-    if (has_name(s->seam, s->ntail + head) || has_name(data, n)) s->found = true;
+    if (has_name(s, s->seam, s->ntail + head) || has_name(s, data, n)) s->found = true;
     s->ntail = n < keep ? n : keep;
     memcpy(s->seam, data + n - s->ntail, s->ntail);
     return !s->found;
@@ -1512,21 +1516,28 @@ static void retriever_dex(const mg_zip_entry *e, void *user)
     mg_zip_stream(z, e, retriever_piece, s, NULL, 0);
 }
 
-static bool retriever_in_code(const char *apk_path, char *const *splits, int nsplits, retriever_scan *s)
+/* Whether the DEX files of the APK and its splits name one of `names`; -1 when the base APK cannot be opened. */
+static int names_in_code(const char *apk_path, char *const *splits, int nsplits, const char *const *names, size_t nnames,
+                         retriever_scan *s)
 {
     int k;
     memset(s, 0, sizeof(*s));
+    s->names = names;
+    s->nnames = nnames;
     for (k = -1; k < nsplits && !s->found; k++) {
         mg_zip z;
         char err[160];
         void *both[2];
-        if (!mg_zip_open(&z, k < 0 ? apk_path : splits[k], err, sizeof(err))) continue;
+        if (!mg_zip_open(&z, k < 0 ? apk_path : splits[k], err, sizeof(err))) {
+            if (k < 0) return -1;
+            continue;
+        }
         both[0] = s;
         both[1] = &z;
         mg_zip_each(&z, "classes", retriever_dex, both);
         mg_zip_close(&z);
     }
-    return s->found;
+    return s->found ? 1 : 0;
 }
 
 /* The report of an app in one or more APKs (megler.h): the base, its splits, and the folder with a bundle's record, if any. */
@@ -1554,7 +1565,7 @@ static char *report(const char *apk_path, char *const *splits, int nsplits, cons
     if (!info->sms_retriever && info->google_client) {
         retriever_scan scan;
         u64 t0 = mg_time_monotonic_ns();
-        retriever_code = retriever_in_code(apk_path, splits, nsplits, &scan);
+        retriever_code = names_in_code(apk_path, splits, nsplits, k_retriever_names, MG_COUNT(k_retriever_names), &scan) > 0;
         info->sms_retriever = retriever_code;
         mg_info("apk: %s: %s Google Play services' SMS Retriever (%d DEX file(s), %llu KB read in %llu ms)", info->package,
                 retriever_code ? "its code names" : "neither its manifest nor its code names", scan.files,
@@ -1700,6 +1711,23 @@ static char *report(const char *apk_path, char *const *splits, int nsplits, cons
 }
 
 char *megler_apk_report(const char *apk_path) { return report(apk_path, NULL, 0, NULL); }
+
+int megler_apk_uses_webview(const char *apk_path, const char *splits_dir)
+{
+    char **splits = NULL;
+    retriever_scan scan;
+    u64 t0 = mg_time_monotonic_ns();
+    int n, found;
+    if (!apk_path || !apk_path[0]) return -1;
+    n = splits_dir && splits_dir[0] ? mg_apk_list_splits(splits_dir, &splits) : 0;
+    found = names_in_code(apk_path, splits, n, k_webview_names, MG_COUNT(k_webview_names), &scan);
+    mg_apk_free_list(splits, n);
+    mg_info("apk: %s: android.webkit.WebView %s (%d DEX file(s), %llu KB read in %llu ms)", apk_path,
+            found > 0 ? "is named by its code" : found == 0 ? "is not named by its code" : "could not be read for",
+            scan.files, (unsigned long long)(scan.bytes >> 10),
+            (unsigned long long)((mg_time_monotonic_ns() - t0) / 1000000));
+    return found;
+}
 
 char *megler_apk_report_splits(const char *apk_path, const char *splits_dir)
 {
@@ -1863,6 +1891,111 @@ bool megler_apk_icon_splits(const char *apk_path, const char *splits_dir, uint8_
 }
 
 bool megler_apk_icon(const char *apk_path, uint8_t **data, size_t *size) { return megler_apk_icon_splits(apk_path, NULL, data, size); }
+
+bool megler_apk_splash_icon_splits(const char *apk_path, const char *splits_dir,
+                                    int pixel_size, uint8_t **data, size_t *size)
+{
+    mg_apk_info *info;
+    icon_apks *apks;
+    mg_icon_src src;
+    char **splits = NULL, *accepted[MG_APK_MAX_SPLITS], path[512] = {0};
+    u8 type = 0, *bytes = NULL;
+    u32 value = 0, id;
+    int n, depth, k, naccepted = 0;
+    if (!data || !size) return false;
+    *data = NULL;
+    *size = 0;
+    if (!apk_path || pixel_size < 16 || pixel_size > 1024) return false;
+    info = (mg_apk_info *)mg_alloc(sizeof(*info));
+    n = mg_apk_list_splits(splits_dir, &splits);
+    if (!mg_apk_read_app(apk_path, (const char *const *)splits, n, NULL, info)) {
+        mg_apk_free_list(splits, n);
+        free(info);
+        return false;
+    }
+    for (k = 0; k < n && naccepted < MG_APK_MAX_SPLITS; ++k) {
+        mg_zip z;
+        mg_apk_info *part = (mg_apk_info *)mg_alloc(sizeof(*part));
+        if (read_manifest(splits[k], &z, part)) {
+            if (!strcmp(part->package, info->package) && part->split[0])
+                accepted[naccepted++] = splits[k];
+            mg_zip_close(&z);
+        }
+        free(part);
+    }
+    apks = apks_open(apk_path, accepted, naccepted);
+    src.read = icon_read;
+    src.value = icon_value;
+    src.user = apks;
+    id = info->icon_id;
+    for (depth = 0; id && depth < 12; ++depth) {
+        if (!icon_value(apks, id, &type, &value, path, sizeof(path))) break;
+        if (type != 0x01) break;
+        id = value;
+    }
+    if (type == 0x03 && path[0]) {
+        size_t len = strlen(path);
+        if (len > 4 && !strcmp(path + len - 4, ".xml"))
+            bytes = mg_icon_png(&src, path, pixel_size, size);
+        else
+            bytes = icon_read(apks, path, size);
+    }
+    apks_close(apks);
+    mg_apk_free_list(splits, n);
+    free(info);
+    if (!bytes) return megler_apk_icon_splits(apk_path, splits_dir, data, size);
+    *data = icon_as_png(bytes, size);
+    return true;
+}
+
+bool megler_apk_adaptive_icon_splits(const char *apk_path, const char *splits_dir,
+                                     uint8_t **foreground, size_t *foreground_size,
+                                     uint8_t **background, size_t *background_size)
+{
+    mg_apk_info *info;
+    icon_apks *apks;
+    mg_icon_src src;
+    char **splits = NULL, path[512] = {0};
+    u8 type = 0;
+    u32 value = 0, id;
+    int n, depth;
+    if (!foreground || !foreground_size || !background || !background_size) return false;
+    *foreground = *background = NULL;
+    *foreground_size = *background_size = 0;
+    if (!apk_path) return false;
+    info = (mg_apk_info *)mg_alloc(sizeof(*info));
+    n = mg_apk_list_splits(splits_dir, &splits);
+    if (!mg_apk_read_app(apk_path, (const char *const *)splits, n, NULL, info)) {
+        mg_apk_free_list(splits, n);
+        free(info);
+        return false;
+    }
+    apks = apks_open(apk_path, splits, n);
+    src.read = icon_read;
+    src.value = icon_value;
+    src.user = apks;
+    id = info->icon_id;
+    for (depth = 0; id && depth < 12; ++depth) {
+        if (!icon_value(apks, id, &type, &value, path, sizeof(path))) break;
+        if (type != 0x01) break;
+        id = value;
+    }
+    if (type == 0x03 && strlen(path) > 4 && !strcmp(path + strlen(path) - 4, ".xml")) {
+        *foreground = mg_icon_adaptive_layer_png(&src, path, 256, true, foreground_size);
+        *background = mg_icon_adaptive_layer_png(&src, path, 256, false, background_size);
+    }
+    apks_close(apks);
+    mg_apk_free_list(splits, n);
+    free(info);
+    if (!*foreground || !*background) {
+        free(*foreground);
+        free(*background);
+        *foreground = *background = NULL;
+        *foreground_size = *background_size = 0;
+        return false;
+    }
+    return true;
+}
 
 /* ------------------------------------------------- the activities, for another app's launcher */
 

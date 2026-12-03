@@ -30,5 +30,19 @@ int main()
         std::fprintf(stderr, "Incorrect wheel gesture mapping\n");
         return 1;
     }
+    const QRectF scenePortrait = previewSceneTarget(540, 960, 480, 800);
+    const QRectF sceneLandscape = previewSceneTarget(960, 540, 480, 800);
+    QPointF scenePoint;
+    if (scenePortrait != QRectF(0, 30, 540, 900) ||
+        sceneLandscape != QRectF(318, 0, 324, 540) ||
+        !previewScenePoint(scenePortrait, QPointF(270, 30), 480, 800, true, &scenePoint) ||
+        qAbs(scenePoint.x() - 240) > 0.001 || qAbs(scenePoint.y()) > 0.001 ||
+        previewScenePoint(scenePortrait, QPointF(270, 29), 480, 800, true, &scenePoint) ||
+        !previewScenePoint(sceneLandscape, QPointF(480, 270), 480, 800, true, &scenePoint) ||
+        qAbs(scenePoint.x() - 240) > 0.001 || qAbs(scenePoint.y() - 400) > 0.001 ||
+        previewSceneTarget(0, 540, 480, 800) != QRectF()) {
+        std::fprintf(stderr, "Incorrect native scene viewport or input mapping\n");
+        return 1;
+    }
     return 0;
 }

@@ -71,6 +71,9 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     public static final int ORDERED_BROADCAST_RESULT = 36;
     public static final int ORDERED_BROADCAST_FROM_WORKER = 37;
     public static final int ORDERED_BROADCAST_CLIENT_RESULT = 38;
+    public static final int PULL_PENDING_FCM = 39;
+    public static final int PENDING_FCM_FROM_WORKER = 40;
+    public static final int PENDING_FCM_RESULT = 41;
     private static final String PACKAGE = "com.google.android.gms";
     private static final int MAX_BINDINGS = 128;
     private static final int MAX_PROVIDER_STREAMS = 32;
@@ -89,6 +92,46 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     private IBinder clientBroadcast;
     private volatile boolean closed;
     private int nextProviderStream = 1;
+    private SharedMicrogPendingDeliveries pendingDeliveries;
+    private String pendingPackage;
+    private boolean pendingReady;
+    private final HashMap<String, Long> attemptedDeliveries = new HashMap<>();
+
+    void attachPendingDeliveries(SharedMicrogPendingDeliveries deliveries, String packageName) {
+        if (deliveries == null || packageName == null) throw new IllegalArgumentException("Pending FCM identity required");
+        synchronized (bindings) {
+            if (pendingDeliveries != null || closed) throw new IllegalStateException("Pending FCM owner already set");
+            pendingDeliveries = deliveries;
+            pendingPackage = packageName;
+        }
+    }
+
+    int deliverPendingIfReady() throws IOException {
+        synchronized (bindings) {
+            if (!pendingReady) return 0;
+            if (closed || pendingDeliveries == null || clientBroadcast == null)
+                throw new IOException("Pending FCM channel unavailable");
+            ArrayList<SharedMicrogPendingDeliveries.Message> pending = pendingDeliveries.pending(pendingPackage);
+            for (SharedMicrogPendingDeliveries.Message message : pending) {
+                if (attemptedDeliveries.containsKey(message.key)) continue;
+                if (attemptedDeliveries.size() >= 256) throw new IOException("Pending FCM attempt limit reached");
+                attemptedDeliveries.put(message.key, message.revision);
+                Parcel request = Parcel.obtain();
+                try {
+                    request.writeString(message.key); request.writeLong(message.revision);
+                    request.writeParcelable(message.intent, 0);
+                    request.writeString(message.permission); request.writeString(message.also);
+                    request.writeInt(message.holdsAlso ? 1 : 0);
+                    request.writeInt(message.uid); request.writeString(message.sender);
+                    if (!clientBroadcast.transact(PENDING_FCM_FROM_WORKER, request, null, IBinder.FLAG_ONEWAY))
+                        throw new RemoteException("Pending FCM callback rejected");
+                } catch (RemoteException | RuntimeException failure) {
+                    throw new IOException("Pending FCM dispatch failed; message retained", failure);
+                } finally { request.recycle(); }
+            }
+            return pending.size();
+        }
+    }
 
     interface Resolver { ServiceInfo resolve(Intent intent); }
     interface OrderedCompletion { void finish(int code, String data, Bundle extras); }
@@ -204,6 +247,30 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     private final Binder root = new Binder() {
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
+            if (code == PENDING_FCM_RESULT) {
+                if (flags != IBinder.FLAG_ONEWAY || reply != null)
+                    throw new RemoteException("One-way pending FCM completion required");
+                String key = data.readString();
+                long revision = data.readLong();
+                int success = data.readInt();
+                requireConsumed(data);
+                synchronized (bindings) {
+                    if (closed || pendingDeliveries == null || key == null || key.length() > 64 ||
+                            revision <= 0 || (success != 0 && success != 1) ||
+                            !Long.valueOf(revision).equals(attemptedDeliveries.get(key)))
+                        throw new RemoteException("Invalid pending FCM completion");
+                    if (success == 1) {
+                        try { pendingDeliveries.acknowledge(pendingPackage, key, revision); }
+                        catch (IOException failure) {
+                            android.util.Log.e("ACL", "ACL background: FCM acknowledgement failed", failure);
+                            throw new RemoteException("Cannot commit FCM completion");
+                        }
+                    } else {
+                        android.util.Log.w("ACL", "ACL background: FCM receiver failed; retained");
+                    }
+                }
+                return true;
+            }
             if (code == ORDERED_BROADCAST_CLIENT_RESULT) {
                 if (flags != IBinder.FLAG_ONEWAY || reply != null)
                     throw new RemoteException("One-way ordered result required");
@@ -222,6 +289,23 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
                 return true;
             }
             if (flags != 0 || reply == null) throw new RemoteException("Synchronous request required");
+            if (code == PULL_PENDING_FCM) {
+                requireConsumed(data);
+                synchronized (bindings) {
+                    if (closed || pendingDeliveries == null || clientBroadcast == null)
+                        throw new RemoteException("Pending FCM channel unavailable");
+                    pendingReady = true;
+                }
+                try {
+                    int remaining = deliverPendingIfReady();
+                    reply.writeNoException();
+                    reply.writeInt(remaining);
+                } catch (IOException failure) {
+                    android.util.Log.e("ACL", "ACL background: FCM replay failed", failure);
+                    throw new RemoteException("Pending FCM replay failed");
+                }
+                return true;
+            }
             if (code == REGISTER_CLIENT_CALLBACK) {
                 IBinder callback = data.readStrongBinder();
                 if (callback == null || data.dataAvail() != 0 || !callback.isBinderAlive())

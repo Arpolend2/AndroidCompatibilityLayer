@@ -7,7 +7,6 @@ import ru.auroraos.WebView.Global 1.0
 Page {
     id: root
     objectName: "yandexFormPage"
-    allowedOrientations: Orientation.All
     property url formUrl
     property var pendingDialogRequest: null
     property string loadError: ""
@@ -125,7 +124,7 @@ Page {
         FilePickerPage {
             readonly property var webViewRequest: root.pendingDialogRequest
             property bool requestAnswered: false
-            allowedOrientations: Orientation.All
+            allowedOrientations: root.allowedOrientations
             title: qsTr("Select log file")
             nameFilters: webViewRequest && webViewRequest.extensions.length > 0
                          ? webViewRequest.extensions : [ "*.txt", "*.TXT" ]
@@ -155,7 +154,7 @@ Page {
             readonly property var page: multiFileDialog
             readonly property var webViewRequest: root.pendingDialogRequest
             property bool requestAnswered: false
-            allowedOrientations: Orientation.All
+            allowedOrientations: root.allowedOrientations
             title: qsTr("Select log files")
             nameFilters: webViewRequest && webViewRequest.extensions.length > 0
                          ? webViewRequest.extensions : [ "*.txt", "*.TXT" ]

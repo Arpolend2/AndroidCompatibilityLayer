@@ -2,9 +2,12 @@
 
 #include <cstdio>
 #include <dlfcn.h>
+#include <sys/ioctl.h>
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+extern "C" int ioctl(int fd, unsigned long, ...) { return fd == 123 ? 0 : -1; }
 
 struct FakeDecoder { bool hardware; };
 static int hardwareMarker;
@@ -73,6 +76,43 @@ int main()
     CHECK(d && host.push(host.user, d, bytes, sizeof(bytes), 99));
     CHECK(auroraMediaCodecDrainChecked(host.user, d));
     CHECK(droidPackets == std::vector<int64_t>{99});
+    host.close(host.user, d);
+
+    auto failPut = reinterpret_cast<void (*)(int)>(dlsym(lib, "fake_mpp_fail_put"));
+    CHECK(failPut);
+    const uint8_t later[] = {0, 0, 1, 0x41};
+    setMode(0);
+    droidOpens = softwareOpens = 0;
+    d = host.open(host.user, MEGLER_CODEC_H264, &format);
+    megler_codec_picture picture = {};
+    std::vector<int64_t> shown;
+    for (int64_t pts : {10, 20, 30}) {
+        if (pts == 30) failPut(1);
+        CHECK(d && host.push(host.user, d, pts == 10 ? bytes : later, sizeof(bytes), pts));
+        while (void *p = host.pull_picture(host.user, d, &picture)) {
+            shown.push_back(picture.time_us);
+            host.release_picture(host.user, p);
+        }
+    }
+    CHECK(shown == (std::vector<int64_t>{10, 20, 30}) && !droidOpens && !softwareOpens);
+    CHECK(host.push(host.user, d, later, sizeof(later), 40));
+    void *p = host.pull_picture(host.user, d, &picture);
+    CHECK(p && picture.time_us == 40);
+    host.release_picture(host.user, p);
+    host.close(host.user, d);
+
+    setMode(0);
+    d = host.open(host.user, MEGLER_CODEC_H264, &format);
+    shown.clear();
+    for (int64_t pts : {10, 20, 30, 40, 50}) {
+        if (pts == 30) failPut(1);
+        CHECK(d && host.push(host.user, d, pts == 50 ? bytes : later, sizeof(bytes), pts));
+        while (void *q = host.pull_picture(host.user, d, &picture)) {
+            shown.push_back(picture.time_us);
+            host.release_picture(host.user, q);
+        }
+    }
+    CHECK(shown == (std::vector<int64_t>{10, 20, 50}) && !droidOpens && !softwareOpens);
     host.close(host.user, d);
     std::puts("MPP routed fallback: OK");
     return 0;

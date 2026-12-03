@@ -275,7 +275,7 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
 {
 #if MG_GUEST_CODE
     const char *slash = strrchr(name_or_path, '/'), *base = slash ? slash + 1 : name_or_path;
-    mg_dvm_thread *t = mg_dvm_self();
+    mg_dvm_thread *t = g_dvm.running ? mg_dvm_self() : NULL;
     mg_lib *lib = runtime ? mg_ld_find_runtime_lib(base) : mg_ld_find_lib(base);
     mg_dvm_frame *was_frame;
     bool was_running, was_app;
@@ -336,19 +336,23 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
             return true;
         }
     }
-    was_frame = t->onload_frame;
-    was_running = t->onload_running;
-    was_app = t->onload_app;
-    was_scope = t->onload_scope;
-    t->onload_frame = t->top;
-    t->onload_running = true;
-    t->onload_app = !runtime;
-    t->onload_scope = runtime ? 0 : mg_ld_scope();
+    was_frame = t ? t->onload_frame : NULL;
+    was_running = t && t->onload_running;
+    was_app = t && t->onload_app;
+    was_scope = t ? t->onload_scope : 0;
+    if (t) {
+        t->onload_frame = t->top;
+        t->onload_running = true;
+        t->onload_app = !runtime;
+        t->onload_scope = runtime ? 0 : mg_ld_scope();
+    }
     version = MG_GFN(i32 (*)(void *, void *), onload)(mg_jni_vm(), NULL);
-    t->onload_frame = was_frame;
-    t->onload_running = was_running;
-    t->onload_app = was_app;
-    t->onload_scope = was_scope;
+    if (t) {
+        t->onload_frame = was_frame;
+        t->onload_running = was_running;
+        t->onload_app = was_app;
+        t->onload_scope = was_scope;
+    }
     if (version == -1) {
         snprintf(why, why_size, "JNI_ERR returned from JNI_OnLoad in \"%s\"", name_or_path);
         java_load_end(lib, false, why);
@@ -367,6 +371,11 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
     mg_note_once("dvm: %s cannot be loaded on this host, which does not run ARM code", name_or_path);
     return false;
 #endif
+}
+
+bool mg_dvm_load_app_library(const char *name_or_path, char *why, size_t why_size)
+{
+    return load_native(name_or_path, false, why, why_size);
 }
 
 bool mg_dvm_load_library(const char *name_or_path)

@@ -1,5 +1,6 @@
 #include "error_log.h"
 #include "memory_log_bus.h"
+#include "native_scene_unsupported.h"
 #include "package_architecture.h"
 
 #include <QDateTime>
@@ -8,7 +9,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QLockFile>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QMap>
@@ -53,16 +53,610 @@ QString memoryHistory;
 QString memoryDetailed;
 QStringList overlayLines;
 QMap<QString, QString> overlayFragments;
+
+const QRegularExpression &sceneSegmentIdsPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ANative scene segment IDs: created_prev_present=([0-9]{1,20})"
+        " created_prev_absent=([0-9]{1,20}) removed_next_present=([0-9]{1,20})"
+        " removed_next_absent=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &scenePoolPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ANative scene pool: reused=([0-9]{1,20}) geometry=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &sceneWirePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ANative scene wire: frames=([0-9]{1,20}) failed=([0-9]{1,20})"
+        " bytes=([0-9]{1,20}) bytes_max=([0-9]{1,20}) inline=([0-9]{1,20})"
+        " inline_bytes=([0-9]{1,20}) reused=([0-9]{1,20}) reused_bytes=([0-9]{1,20})"
+        " evicted=([0-9]{1,20}) decode_us=([0-9]{1,20}) decode_max_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &sceneGpuPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ANative scene GPU: frames=([0-9]{1,20}) hooked=([0-9]{1,20})"
+        " draws=([0-9]{1,20}) draw_max=([0-9]{1,20}) state_calls=([0-9]{1,20})"
+        " uploads=([0-9]{1,20}) upload_bytes=([0-9]{1,20}) upload_max_bytes=([0-9]{1,20})"
+        " transports=([0-9]{1,20}) transport_failed=([0-9]{1,20})"
+        " transport_us=([0-9]{1,20}) transport_max_us=([0-9]{1,20}) transport_bytes=([0-9]{1,20})"
+        " upload_unknown=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &webViewFramesPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ANative WebView frames: textures=([0-9]{1,10}) elapsed_ms=([1-9][0-9]{0,15}) target=([0-9]{1,2})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &sceneTimingPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ANative scene frame timing: elapsed_s=[0-9]{1,20}\\.[0-9]{3}"
+        " swaps=[0-9]{1,20} fps=([0-9]{1,20}\\.[0-9]{2}) interval_samples=[0-9]{1,20}"
+        " p50_ms=-?[0-9]{1,20}\\.[0-9]{2} p95_ms=-?[0-9]{1,20}\\.[0-9]{2}"
+        " p99_ms=-?[0-9]{1,20}\\.[0-9]{2} max_ms=([0-9]{1,20}\\.[0-9]{2})"
+        " max_utc=(?:unavailable|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z)"
+        " over33=([0-9]{1,20}) over50=([0-9]{1,20}) dropped=[0-9]{1,20}"
+        " min_ms=[0-9]{1,20}\\.[0-9]{2} mean_ms=[0-9]{1,20}\\.[0-9]{2}\\z"));
+    return pattern;
+}
+
+const QRegularExpression &slowFramePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Aslow frame: run_ns=[0-9]{1,20} id=([0-9]{1,20})"
+        " start_ns=[0-9]{1,20} draw_ns=[0-9]{1,20} end_ns=[0-9]{1,20}"
+        " wall_ms=([0-9]{1,20}\\.[0-9]{3}) cpu_ms=([0-9]{1,20}\\.[0-9]{3}) cpu_available=([01])"
+        " layout_ms=([0-9]{1,20}\\.[0-9]{3}) draw_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " layout_cpu_ms=[0-9]{1,20}\\.[0-9]{3} draw_cpu_ms=[0-9]{1,20}\\.[0-9]{3}"
+        " wait_ms=[0-9]{1,20}\\.[0-9]{3} monitor_ms=[0-9]{1,20}\\.[0-9]{3}"
+        " host_ms=[0-9]{1,20}\\.[0-9]{3} present_ms=[0-9]{1,20}\\.[0-9]{3}"
+        " samples=[0-8] missed=[0-9]{1,20} suppressed=[0-9]{1,20} probe_ms=[0-9]{1,20}\\.[0-9]{3}"
+        "(?: text_calls=([0-9]{1,20}))?\\z"));
+    return pattern;
+}
+
+const QRegularExpression &slowFrameSchedPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Aslow frame sched: run_ns=[0-9]{1,20} id=([0-9]{1,20})"
+        " voluntary=([0-9]{1,20}) involuntary=([0-9]{1,20})"
+        " minor_faults=([0-9]{1,20}) major_faults=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &frameBudgetPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Aframe budget: run_ns=[0-9]{1,20} start_ns=[0-9]{1,20} end_ns=[0-9]{1,20}"
+        " frames=([0-9]{1,20}) over33ms=([0-9]{1,20}) over50ms=([0-9]{1,20})"
+        " max_wall_ms=([0-9]{1,20}\\.[0-9]{3}) max_layout_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " max_draw_ms=([0-9]{1,20}\\.[0-9]{3}) max_host_ms=([0-9]{1,20}\\.[0-9]{3})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &backCapturePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\ABack preview: snapshot_ms=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &gfxFrameProbePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Agfx: frame-probe v=1 seq=([0-9]{1,20})"
+        " status=(queued|sync|snapshot-invalid|invalid)"
+        " start_ns=[0-9]{1,20} end_ns=[0-9]{1,20} total_ns=([0-9]{1,20})"
+        " cpu_ns=([0-9]{1,20}) cpu_ok=([01])"
+        " setup_ns=([0-9]{1,20}) end_record_ns=([0-9]{1,20})"
+        " prepare_ns=([0-9]{1,20}) snapshot_ns=([0-9]{1,20})"
+        " lock_ns=([0-9]{1,20}) busy_ns=([0-9]{1,20})"
+        " validate_ns=([0-9]{1,20}) publish_ns=([0-9]{1,20}) inline_ns=([0-9]{1,20})"
+        " nodes=[0-9]{1,20} bitmaps=[0-9]{1,20} bitmap_bytes=[0-9]{1,20}"
+        " outline_bytes=[0-9]{1,20} root_bytes=[0-9]{1,20} prev_seq=[0-9]{1,20}"
+        " capacity=16 dropped=([0-9]{1,20}) threshold_ns=50000000"
+        "(?: snapshot_lock_ns=([0-9]{1,20}) snapshot_writer_ns=([0-9]{1,20})"
+        " snapshot_settle_ns=([0-9]{1,20})(?: snapshot_gpu_capture_ns=([0-9]{1,20}))?)?\\z"));
+    return pattern;
+}
+
+const QRegularExpression &gfxFrameRenderPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Agfx: frame-render v=1 parent_seq=([0-9]{1,20}) role=(current|previous)"
+        " seq=([0-9]{1,20})"
+        " status=(scene-submitted|scene-rejected|bitmap-dispatch|no-presenter|not-requested|host-closing)"
+        " producer_end_ns=[0-9]{1,20} start_ns=[0-9]{1,20}"
+        " replay_end_ns=[0-9]{1,20} end_ns=[0-9]{1,20}"
+        " total_ns=[0-9]{1,20} replay_ns=([0-9]{1,20}) present_ns=([0-9]{1,20})"
+        " cpu_ns=[0-9]{1,20} cpu_ok=[01] dispatch_ns=([0-9]{1,20})"
+        " log_start_ns=[0-9]{1,20} log_end_ns=[0-9]{1,20} log_overlap_ns=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &gcBreakdownPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Agc breakdown: request_ns=[0-9]{1,20} collector_id=[0-9]{1,10} main=[01]"
+        " root_segments=[0-9]{1,10} root_wall_sum_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " root_cpu_sum_ms=([0-9]{1,20}\\.[0-9]{3}) graph_segments=[0-9]{1,10}"
+        " graph_wall_sum_ms=([0-9]{1,20}\\.[0-9]{3}) graph_cpu_sum_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " other_roots_ms=[0-9]{1,20}\\.[0-9]{3} stacks_ms=[0-9]{1,20}\\.[0-9]{3}"
+        " cpu_available=([01]) wait_available=0\\z"));
+    return pattern;
+}
+
+const QRegularExpression &gcBarrierPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Agc barrier: request_ns=[0-9]{1,20} first_stop_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " second_stop_ms=([0-9]{1,20}\\.[0-9]{3}) post_resume_heap_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " pending_objects=([0-9]{1,10}) fresh_objects=([0-9]{1,10}) precleaned_objects=([0-9]{1,10})"
+        " preclean_rounds=([0-9]{1,10}) preclean_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " classes_alongside_ms=([0-9]{1,20}\\.[0-9]{3})(?: dirty_classes=([0-9]{1,10}))?"
+        "(?: marked_alongside_ms=([0-9]{1,20}\\.[0-9]{3}))?"
+        "(?: sweep_alongside_ms=([0-9]{1,20}\\.[0-9]{3}) sweep_end_locked_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " decommitted_blocks=([0-9]{1,10}))?"
+        "(?: first_to_stop_ms=([0-9]{1,20}\\.[0-9]{3}) second_to_stop_ms=([0-9]{1,20}\\.[0-9]{3})"
+        " first_resume_ms=([0-9]{1,20}\\.[0-9]{3}) second_resume_ms=([0-9]{1,20}\\.[0-9]{3})"
+        "(?: threads_stopped=([0-9]{1,10}) threads_held=([0-9]{1,10})"
+        "(?: dvm_stacks_skipped=([0-9]{1,10}))?)?)?\\z"));
+    return pattern;
+}
+
+// The thread's name is the app's: the overlay keeps only the times.
+const QRegularExpression &gcSlowStopPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Agc: slow to stop: (?:thread [0-9]{1,10}|\"[ -~]{0,45}\"), ([0-9]{1,20}\\.[0-9])"
+        " ms after the stop was asked, the last of ([0-9]{1,10}) threads( \\(waiting on a monitor\\))?\\z"));
+    return pattern;
+}
+
+const QRegularExpression &gcIntervalPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\Agc interval: mode=(?:stw|alongside-first|alongside-second) request_ns=[0-9]{1,20}"
+        " stop_begin_ns=[0-9]{1,20} stopped_ns=[0-9]{1,20} resumed_ns=[0-9]{1,20}"
+        " heap_unlocked_ns=[0-9]{1,20} ok=[01]\\z"));
+    return pattern;
+}
+
+const QRegularExpression &mppPerformancePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AACL codec: mpp performance: interval_ms=[0-9]{1,20}"
+        " push=[0-9]{1,20} push_us=[0-9]{1,20} push_max_us=([0-9]{1,20})"
+        " pull=[0-9]{1,20} pull_us=[0-9]{1,20} pull_max_us=[0-9]{1,20}"
+        " get=[0-9]{1,20} empty=[0-9]{1,20} get_us=[0-9]{1,20} get_max_us=([0-9]{1,20})"
+        " copy=[0-9]{1,20} copy_us=[0-9]{1,20} copy_max_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &nv12PerformancePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AACL codec: nv12 performance: interval_ms=[0-9]{1,20} frames=[0-9]{1,20}"
+        " width=[0-9]{1,20} height=[0-9]{1,20} convert_us=[0-9]{1,20}"
+        " convert_max_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &videoPostPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AI/ACLVideo: ACL codec: video post: path=(surface|texture)"
+        " interval_ms=[0-9]{1,20} frames=[0-9]{1,20} post_us=[0-9]{1,20}"
+        " post_max_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &videoStagesPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AI/ACLVideo: ACL codec: video stages: interval_ms=[0-9]{1,20} frames=[0-9]{1,20}"
+        " lock_us=[0-9]{1,20} lock_max_us=([0-9]{1,20})"
+        " clear_us=[0-9]{1,20} clear_max_us=([0-9]{1,20})"
+        " draw_us=[0-9]{1,20} draw_max_us=([0-9]{1,20})"
+        " post_us=[0-9]{1,20} post_max_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &videoBitmapPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AACL video bitmap: interval_ms=[0-9]{1,20}"
+        " frames=([0-9]{1,20}) gpu=([0-9]{1,20}) cpu=([0-9]{1,20})"
+        " other=([0-9]{1,20}) slow=([0-9]{1,20}) total_us=[0-9]{1,20}"
+        " max_us=([0-9]{1,20}) prep_us=([0-9]{1,20}) setup_us=([0-9]{1,20})"
+        " draw_us=([0-9]{1,20}) end_us=([0-9]{1,20})"
+        " fence_us=([0-9]{1,20}) cleanup_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &directCopyProfilePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AGPU direct copy profile: samples=([0-9]{1,20}) prepare_us=([0-9]{1,20})"
+        " setup_us=([0-9]{1,20}) draw_us=([0-9]{1,20})"
+        " restore_us=([0-9]{1,20}) sync_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &directCopyRestorePattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AGPU direct copy restore: samples=([0-9]{1,20}) vertex_us=([0-9]{1,20})"
+        " bindings_us=([0-9]{1,20}) raster_us=([0-9]{1,20})"
+        " enables_us=([0-9]{1,20}) framebuffer_us=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &directCopyTargetsPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AGPU direct copy targets: samples=([0-9]{1,20}) consecutive=([0-9]{1,20})"
+        " already_bound=([0-9]{1,20}) default_fb=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &videoGpuPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\AACL video gpu: interval_ms=[0-9]{1,20} frames=[0-9]{1,20}"
+        " gpu=([0-9]{1,20}) fallback=([0-9]{1,20})\\z"));
+    return pattern;
+}
+
+const QRegularExpression &shortcutsCountPattern()
+{
+    static const QRegularExpression pattern(QStringLiteral(
+        "\\A(?:I/Megler: )?SHORTCUTS (dynamic|cover-available)=([0-9]{1,10})\\z"));
+    return pattern;
+}
+
+QString slowMetricSummary(const QString &line)
+{
+    static const QRegularExpression nv12(QStringLiteral(
+        "\\AACL codec: nv12 slow: interval_ms=[0-9]{1,20} frames=[0-9]{1,20} slow=([0-9]{1,20})\\z"));
+    static const QRegularExpression video(QStringLiteral(
+        "\\AI/ACLVideo: ACL codec: video slow: path=(surface|texture)"
+        " interval_ms=[0-9]{1,20} attempts=[0-9]{1,20} slow=([0-9]{1,20})\\z"));
+    static const QRegularExpression stages(QStringLiteral(
+        "\\AI/ACLVideo: ACL codec: video stages slow: interval_ms=[0-9]{1,20} frames=[0-9]{1,20}"
+        " lock=([0-9]{1,20}) clear=([0-9]{1,20}) draw=([0-9]{1,20}) post=([0-9]{1,20})\\z"));
+    static const QRegularExpression mpp(QStringLiteral(
+        "\\AACL codec: mpp slow: interval_ms=[0-9]{1,20} push=[0-9]{1,20}"
+        " pull=[0-9]{1,20} get=[0-9]{1,20} empty=[0-9]{1,20} copy=[0-9]{1,20}"
+        " put=[0-9]{1,20} put_us=[0-9]{1,20} put_max_us=[0-9]{1,20}"
+        " push_slow=([0-9]{1,20}) pull_slow=([0-9]{1,20}) get_slow=([0-9]{1,20})"
+        " empty_slow=([0-9]{1,20}) copy_slow=([0-9]{1,20}) put_slow=([0-9]{1,20})\\z"));
+    QRegularExpressionMatch match = nv12.match(line);
+    if (match.hasMatch()) return QStringLiteral("NV12 >10ms: %1").arg(match.captured(1));
+    match = video.match(line);
+    if (match.hasMatch())
+        return QStringLiteral("Video %1 >10ms: %2").arg(match.captured(1), match.captured(2));
+    match = stages.match(line);
+    if (match.hasMatch())
+        return QStringLiteral("Video >10ms: lock %1, clear %2, draw %3, post %4")
+            .arg(match.captured(1), match.captured(2), match.captured(3), match.captured(4));
+    match = mpp.match(line);
+    if (match.hasMatch())
+        return QStringLiteral("MPP >10ms: push %1, pull %2, get %3, empty %4, copy %5, put %6")
+            .arg(match.captured(1), match.captured(2), match.captured(3),
+                 match.captured(4), match.captured(5), match.captured(6));
+    return QString();
+}
+
 struct OverlayRule {
     const char *feature;
     const char *pattern;
     const char *display;
 };
 const OverlayRule overlayRules[] = {
-    {"camera-still", "camera: Rockchip front stills use viewfinder JPEG", "Camera: front viewfinder still enabled"},
-    {"camera-still", "camera: viewfinder still JPEG captured", "Camera: front JPEG captured"},
-    {"camera-still", "camera: viewfinder still could not be encoded", "Camera: front JPEG failed"},
-    {"camera-still", "camera: Rockchip front viewfinder JPEG unavailable", "Camera: front JPEG unavailable"},
+    {"native-ime-open", "ACL native-ime: native dialog editor opened", "Native IME: dialog editor opened"},
+    {"native-ime-app-open", "ACL native-ime: app editor opened", "Native IME: app field open"},
+    {"native-ime-field-icon", "ACL native-ime: Aurora field icon shown", "Native IME: Aurora field icon"},
+    {"native-ime-field-icon-hidden", "ACL native-ime: unmapped field icon hidden", "Native IME: unmapped field icon hidden"},
+    {"native-ime-app-close", "ACL native-ime: app editor closed", "Native IME: app field closed"},
+    {"native-ime-close-pending", "ACL native-ime: Android closed editor with pending input", "Native IME: closed with pending input"},
+    {"native-ime-compose-open", "ACL native-ime: Compose text overlay opened", "Native IME: Compose field open"},
+    {"native-ime-compose-close", "ACL native-ime: Compose text overlay closed", "Native IME: Compose field closed"},
+    {"native-ime-ack", "ACL native-ime: text acknowledged", "Native IME: text acknowledged"},
+    {"native-ime-rebase", "ACL native-ime: concurrent edit rebased", "Native IME: concurrent edit rebased"},
+    {"native-ime-compose-ack", "ACL native-ime: Compose text acknowledged", "Native IME: Compose text acknowledged"},
+    {"native-ime-compose-rebase", "ACL native-ime: Compose concurrent edit rebased", "Native IME: Compose edit rebased"},
+    {"native-ime-compose-fallback", "ACL native-ime: Compose overlay fallback:", "Native IME: Compose fallback"},
+    {"native-ime-compose-failed", "ACL native-ime: Compose editor action failed", "Native IME: Compose action failed"},
+    {"native-ime-compose-update-failed", "ACL native-ime: Compose overlay update failed", "Native IME: Compose update failed"},
+    {"native-ime-failed", "ACL native-ime: editor action failed", "Native IME: editor action failed"},
+    {"text-selection-fallback", "ACL text selection: fallback preserves requested range", "Text selection: fallback range preserved"},
+    {"text-classification-fallback", "ACL text selection: fallback classification has no actions", "Text selection: fallback classification"},
+    {"ime-key-dispatch", "ACL ime: Android key dispatch active", "IME: Android key dispatch active"},
+    {"ime-cursor-update", "ACL ime: Android cursor update received", "IME: Android cursor update received"},
+    {"ime-selection-update", "ACL ime: Android selection update received", "IME: Android selection update received"},
+    {"ime-composition-update", "ACL ime: Android composition update received", "IME: Android composition update received"},
+    {"unity", "unity: NativeLoader.load -> 1", "Unity: engine loaded"},
+    {"unity", "unity: NativeLoader.load -> 0", "Unity: engine load failed"},
+    {"unity", "unity: resumed and focused; rendering", "Unity: rendering started"},
+    {"unity-library", "unity: Java library load completed:", "Unity: JNI library loaded"},
+    {"unity-library", "unity: Java library load failed:", "Unity: JNI library load failed"},
+    {"store", "ACL store: embedded frame received", "Store: embedded frame received"},
+    {"resource-choices", "ACL resources: entry choice cache hit", "Resources: entry choice cache hit"},
+    {"cover", "Cover: system preview requested", "Cover: system preview requested"},
+    {"notification-cover", "ACL notification cover: public data updated", "Notification cover: public data updated"},
+    {"notification-cover", "ACL notification cover: public data removed", "Notification cover: public data removed"},
+    {"shortcuts", "SHORTCUTS launch dispatched", "SHORTCUTS launch dispatched"},
+    {"shortcuts", "SHORTCUTS launch rejected", "SHORTCUTS launch rejected"},
+    {"shortcuts", "SHORTCUTS launch failed", "SHORTCUTS launch failed"},
+    {"shortcuts", "SHORTCUTS main looper unavailable", "SHORTCUTS main looper unavailable"},
+    {"shortcuts", "SHORTCUTS polling stopped", "SHORTCUTS polling stopped"},
+    {"aurora-menu", "ACL aurora-menu: opened", "Aurora menu: opened"},
+    {"aurora-menu", "ACL aurora-menu: command selected", "Aurora menu: command selected"},
+    {"aurora-menu", "ACL aurora-menu: closed", "Aurora menu: closed"},
+    {"aurora-menu", "ACL aurora-menu: app bar styled", "Aurora menu: app bar styled"},
+    {"aurora-menu", "ACL aurora-appbar: gesture started", "Aurora app bar: gesture started"},
+    {"aurora-menu", "ACL aurora-appbar: action selected", "Aurora app bar: action selected"},
+    {"aurora-menu", "ACL aurora-appbar: gesture cancelled", "Aurora app bar: gesture cancelled"},
+    {"aurora-menu", "ACL aurora-compose-appbar: native ready", "Compose app bar: native ready"},
+    {"aurora-menu", "ACL aurora-compose-appbar: native action", "Compose app bar: native action"},
+    {"aurora-menu", "ACL aurora-compose-appbar: native failed", "Compose app bar: Android fallback"},
+    {"aurora-menu", "ACL aurora-compose-appbar: native timed out", "Compose app bar: native timeout; Android fallback"},
+    {"aurora-menu", "ACL aurora-compose-appbar: native update failed", "Compose app bar: native update failed; Android fallback"},
+    {"aurora-menu", "ACL aurora-compose-appbar: native model too large", "Compose app bar: model too large; Android fallback"},
+    {"aurora-menu", "ACL aurora-appbar: native ready, Android drawing suppressed", "Aurora app bar: Android drawing suppressed"},
+    {"aurora-menu", "ACL aurora-appbar: native ready \\(AppCompat\\), Android drawing suppressed", "Aurora app bar: AppCompat drawing suppressed"},
+    {"aurora-menu", "ACL aurora-appbar: native ready", "Aurora app bar: native ready"},
+    {"aurora-menu", "ACL aurora-appbar: native action touch point recorded", "Aurora app bar: popup touch point recorded"},
+    {"aurora-menu", "ACL aurora-appbar: mapped theme icon", "Aurora app bar: mapped native icon"},
+    {"aurora-menu", "Native UI: Aurora AppBar restored after popup", "Aurora app bar: restored after popup"},
+    {"aurora-menu", "Native UI: Aurora AppBar restored on return", "Aurora app bar: restored on return"},
+    {"aurora-menu", "Native UI: Aurora AppBar gesture coordinates mapped", "Aurora app bar: rotated gesture mapped"},
+    {"aurora-menu", "Native UI: Aurora AppBar gesture coordinate space unavailable", "Aurora app bar: gesture space unavailable"},
+    {"aurora-menu", "ACL aurora-appbar: native action", "Aurora app bar: native action"},
+    {"aurora-menu", "ACL aurora-appbar: native failed", "Aurora app bar: native failed; Android fallback"},
+    {"aurora-menu", "ACL aurora-appbar: native timed out", "Aurora app bar: native timeout; Android fallback"},
+    {"aurora-menu", "ACL aurora-appbar: native update failed", "Aurora app bar: native update failed; Android fallback"},
+    {"aurora-menu", "ACL aurora-appbar: icon unavailable", "Aurora app bar: icon unavailable; Android fallback"},
+    {"aurora-menu", "ACL aurora-appbar: native model too large", "Aurora app bar: native model too large; Android fallback"},
+    {"aurora-menu", "ACL aurora-appbar: overflow bottom", "Aurora app bar: overflow near finger"},
+    {"embedded-gpu", "Embedded GPU DMA-BUF frame imported and acknowledged", "Embedded GPU: frame imported"},
+    {"embedded-gpu", "Embedded GPU transport unavailable; CPU fallback remains active", "Embedded GPU: CPU fallback"},
+    {"embedded-gpu", "Embedded GPU channel unavailable; using CPU presentation", "Embedded GPU: CPU fallback"},
+    {"embedded-gpu", "Embedded GPU DMA-BUF presentation unavailable; using CPU Canvas", "Embedded GPU: CPU fallback"},
+    {"embedded-gpu", "Embedded GPU presentation unavailable; using CPU fallback", "Embedded GPU: CPU fallback"},
+    {"embedded-gpu", "Embedded GPU frame import failed; using CPU fallback", "Embedded GPU: CPU fallback"},
+    {"embedded-gpu", "Embedded GPU frame rejected; using CPU fallback", "Embedded GPU: CPU fallback"},
+    {"rpm-icon", "RPM icon style: render failed", "RPM icon style: render failed"},
+    {"rpm-icon", "RPM icon style: translucent white artwork rendered", "RPM icon style: translucent white artwork rendered"},
+    {"rpm-icon", "RPM icon style: opacity levels applied", "RPM icon style: opacity levels applied"},
+    {"rpm-icon", "RPM icon style: white elements removed", "RPM icon style: white elements removed"},
+    {"rpm-icon", "RPM icon style: white backing zoomed", "RPM icon style: white backing zoomed"},
+    {"rpm-icon", "RPM icon style: gradient grouped", "RPM icon style: gradient grouped"},
+    {"rpm-icon", "RPM icon style: independent components", "RPM icon style: independent components"},
+    {"store-icon", "Store icon style: ready", "Store icon style: ready"},
+    {"store-icon", "Store icon style: rendered", "Store icon style: rendered"},
+    {"store-icon", "Store icon style: opacity levels applied", "Store icon style: opacity levels applied"},
+    {"store-icon", "Store icon style: white elements removed", "Store icon style: white elements removed"},
+    {"store-icon", "Store icon style: white backing zoomed", "Store icon style: white backing zoomed"},
+    {"store-icon", "Store icon style: gradient grouped", "Store icon style: gradient grouped"},
+    {"store-icon", "Store icon style: independent components", "Store icon style: independent components"},
+    {"store-icon", "Store icon style: unavailable", "Store icon style: unavailable"},
+    {"store-icon", "Store icon style: original retained", "Store icon style: original retained"},
+    {"native-scene", "Native scene prototype:", "Native scene: primitives, text and Aurora controls active"},
+    {"native-scene", "Native scene: Silica Label active", "Native scene: Silica Label active"},
+    {"native-scene-owner", "Native scene: control text ownership linked", "Native scene: control text ownership linked"},
+    {"native-scene-button", "Native scene: Silica Button active", "Native scene: Silica Button active"},
+    {"native-scene-field", "Native scene: Silica TextField background active", "Native scene: Silica TextField background active"},
+    {"native-scene-widget-busy", "Native scene: Silica widget BusyIndicator active", "Native scene: Silica widget BusyIndicator active"},
+    {"native-scene-widget-progress", "Native scene: Silica widget ProgressBar active", "Native scene: Silica widget ProgressBar active"},
+    {"native-scene-widget-progress-circle", "Native scene: Silica widget ProgressCircle active", "Native scene: Silica widget ProgressCircle active"},
+    {"native-scene-clip", "Native scene: complex clip queued", "Native scene: complex clip queued"},
+    {"native-scene-bitmap", "Native scene bitmap: QImage command queued", "Native scene bitmap: QImage command queued"},
+    {"native-scene-tint", "Native scene bitmap: SRC_IN tint command queued", "Native scene bitmap: SRC_IN tint active"},
+    {"native-scene-atop", "Native scene bitmap: SRC_ATOP tint command queued", "Native scene bitmap: SRC_ATOP tint queued"},
+    {"native-scene-gradient", "Native scene shader: linear gradient command queued", "Native scene: linear gradient queued"},
+    {"native-scene-path", "Native scene path: QSG geometry command queued", "Native scene path: QSG geometry command queued"},
+    {"native-scene-egl", "Native scene EGL frame: QSG texture command queued", "Native scene EGL frame: QSG texture queued"},
+    {"native-scene-input", "Native scene input: touch forwarded to Android", "Native scene: touch forwarded"},
+    {"pull-refresh", "PullToRefresh: Aurora offscreen unavailable", "PullToRefresh: Aurora unavailable"},
+    {"pull-refresh", "PullToRefresh: offscreen render failed", "PullToRefresh: render failed"},
+    {"pull-refresh-target", "PullToRefresh: target lost or ambiguous", "PullToRefresh: target lost or ambiguous"},
+    {"native-scene-performance", "Native scene performance: frame timing collection active", "Native scene: frame timing active"},
+    {"scene-frame-cow", "gfx: scene snapshots and bitmap copy-on-write active", "Scene: frame snapshots and bitmap COW active"},
+    {"native-scene", "Native scene omits unsupported operation:", "Native scene: unsupported drawing omitted"},
+    {"native-scene", "Native scene renderer could not be initialized", "Native scene: renderer unavailable"},
+    {"embedded-scene", "Embedded native scene: ordered commands received", "Embedded scene: commands received"},
+    {"embedded-scene-export", "Embedded native scene texture omitted:", "Embedded scene: texture omitted"},
+    {"embedded-scene-resource", "Embedded scene resource rejected:", "Embedded scene: resource rejected"},
+    {"embedded-scene-import", "Native scene could not import a texture into the current GLES context:", "Embedded scene: texture import failed"},
+    {"standalone-api", "Standalone API: incompatible", "Standalone API: incompatible"},
+    {"standalone-api", "Standalone API: unavailable", "Standalone API: unavailable"},
+    {"standalone-splash", "Standalone splash: waiting for the first scene frame", "Splash: waiting for scene"},
+    {"standalone-splash", "Standalone splash: first scene frame presented", "Splash: scene presented"},
+    {"splash-icon", "Splash icon: APK icon rendered", "Splash icon: APK rendered"},
+    {"splash-icon", "Splash icon: APK rendering failed; using installed icon", "Splash icon: installed fallback"},
+    {"embedded-splash", "Embedded splash: waiting for the first scene frame", "Embedded splash: waiting for scene"},
+    {"embedded-splash", "Embedded splash: first scene frame presented", "Embedded splash: scene presented"},
+    {"aurora-style", "Overscroll edge visuals suppressed", "Aurora: overscroll visuals off"},
+    {"aurora-style", "System foreground and control roles use neutral palettes", "Aurora style: neutral system roles"},
+    {"bandcamp-refresh", "Bandcamp refresh: Android scene fallback active", "Bandcamp refresh: Android scene fallback active"},
+    {"bandcamp-refresh", "Bandcamp refresh: unsupported fallback kept on Android scene path", "Bandcamp refresh: unsupported fallback; existing scene path"},
+    {"aurora-style", "Compose graphics-layer tint filters use Aurora accent; alpha and blend mode preserved", "Aurora Compose: graphics-layer tint"},
+    {"aurora-style", "ACL aurora-style: switch fallback drawn", "Aurora style: switch fallback"},
+    {"aurora-style", "ACL aurora-style: text field subclass override", "Aurora style: text field subclass override"},
+    {"aurora-style", "ACL aurora-style: compound button subclass override", "Aurora style: compound button subclass override"},
+    {"aurora-style", "ACL aurora-style: seekbar subclass override", "Aurora style: seekbar subclass override"},
+    {"aurora-style", "ACL aurora-style: seekbar silica geometry", "Aurora style: seekbar silica geometry"},
+    {"aurora-style", "ACL aurora-style: controls silica geometry", "Aurora style: controls silica geometry"},
+    {"aurora-style", "ACL aurora-style: choice silica geometry", "Aurora style: choice silica geometry"},
+    {"aurora-style", "ACL aurora-style: switch silica geometry", "Aurora style: switch silica geometry"},
+    {"aurora-style", "ACL aurora-style: spinner silica geometry", "Aurora style: spinner silica geometry"},
+    {"aurora-style", "ACL aurora-style: text field silica geometry", "Aurora style: text field silica geometry"},
+    {"aurora-style", "ACL aurora-style: spinner subclass override", "Aurora style: spinner subclass override"},
+    {"aurora-style", "ACL aurora-style: imagebutton subclass override", "Aurora style: imagebutton subclass override"},
+    {"aurora-style", "ACL aurora-style: togglebutton subclass override", "Aurora style: togglebutton subclass override"},
+    {"aurora-style", "ACL aurora-style: checked text subclass override", "Aurora style: checked text subclass override"},
+    {"aurora-style", "ACL aurora-style: switch subclass override", "Aurora style: switch subclass override"},
+    {"aurora-style", "ACL aurora-style: linear progress subclass override", "Aurora style: linear progress subclass override"},
+    {"aurora-style", "ACL aurora-style: popup surface drawn", "Aurora style: popup surface drawn"},
+    {"aurora-style", "ACL aurora-style: popup item highlight drawn", "Aurora style: popup item highlight"},
+    {"aurora-style", "ACL aurora-style: tab selector native drawn", "Aurora style: tab selector native"},
+    {"aurora-style", "ACL aurora-style: tinted button native", "Aurora style: tinted button native"},
+    {"aurora-style", "ACL aurora-style: search field focused", "Aurora style: search field focused"},
+    {"aurora-style", "ACL aurora-style: toast surface drawn", "Aurora style: toast surface drawn"},
+    {"aurora-style", "ACL aurora-style: switch platform drawn", "Aurora style: switch platform"},
+    {"aurora-style", "ACL aurora-style: checkbox platform drawn", "Aurora style: checkbox platform"},
+    {"aurora-style", "ACL aurora-style: radio platform drawn", "Aurora style: radio platform"},
+    {"aurora-style", "ACL aurora-style: list choice platform drawn", "Aurora style: list choice platform"},
+    {"aurora-style", "ACL aurora-style: list selector native recorded", "Aurora style: list selector native recorded"},
+    {"aurora-style", "ACL aurora-style: activated imagebutton native recorded", "Aurora style: activated imagebutton native recorded"},
+    {"aurora-style", "ACL aurora-style: native menu requested", "Aurora style: native menu requested"},
+    {"aurora-style", "ACL aurora-style: native menu anchored at touch point", "Aurora style: native menu at touch point"},
+    {"aurora-style", "ACL aurora-style: native menu anchored", "Aurora style: native popup menu anchored"},
+    {"aurora-style", "ACL aurora-style: native gesture menu requested", "Aurora style: native gesture menu requested"},
+    {"aurora-style", "ACL aurora-style: native compose menu requested", "Aurora style: native Compose menu requested"},
+    {"aurora-style", "ACL aurora-style: compose menu model:", "Aurora style: Compose menu model updated"},
+    {"aurora-style", "ACL aurora-style: compose menu waiting for actions", "Aurora style: Compose menu waiting for actions"},
+    {"aurora-style", "ACL aurora-style: popup menu opened", "Aurora style: popup menu opened"},
+    {"aurora-style", "ACL aurora-style: native compose menu anchored at touch point", "Aurora style: Compose menu at touch point"},
+    {"aurora-style", "ACL aurora-style: compose menu scroll requested", "Aurora style: Compose menu scrolled"},
+    {"aurora-style", "ACL aurora-style: compose menu scroll refused", "Aurora style: Compose menu scroll refused"},
+    {"aurora-style", "ACL aurora-style: compose menu kept Android", "Aurora style: Compose menu kept Android"},
+    {"aurora-style", "ACL aurora-style: native adapter menu requested", "Aurora style: native adapter menu requested"},
+    {"aurora-style", "ACL aurora-style: native menu icons requested", "Aurora style: native menu icons requested"},
+    {"aurora-style", "ACL aurora-style: native context menu requested", "Aurora style: native context menu requested"},
+    {"aurora-style", "ACL aurora-style: native dialog requested", "Aurora style: native dialog requested"},
+    {"aurora-style", "ACL aurora-style: native dialog icon requested", "Aurora style: native dialog icon requested"},
+    {"aurora-style", "ACL aurora-style: native time picker requested", "Aurora style: native time picker requested"},
+    {"aurora-style", "ACL aurora-style: native time picker close requested", "Aurora style: native time picker close requested"},
+    {"aurora-style", "ACL aurora-style: native date picker requested", "Aurora style: native date picker requested"},
+    {"aurora-style", "ACL aurora-style: native date picker close requested", "Aurora style: native date picker close requested"},
+    {"aurora-style", "ACL aurora-style: native toast requested", "Aurora style: native toast requested"},
+    {"aurora-style", "ACL aurora-style: native toast close requested", "Aurora style: native toast close requested"},
+    {"aurora-style", "ACL aurora-style: native progress dialog requested", "Aurora style: native progress dialog requested"},
+    {"aurora-style", "ACL aurora-style: native progress dialog close requested", "Aurora style: native progress dialog close requested"},
+    {"aurora-style", "ACL aurora-style: native dialog choices requested", "Aurora style: native dialog choices requested"},
+    {"aurora-style", "ACL aurora-style: native menu close requested", "Aurora style: native menu close requested"},
+    {"aurora-style", "ACL aurora-style: native context menu close requested", "Aurora style: native context menu close requested"},
+    {"aurora-style", "ACL aurora-style: native dialog close requested", "Aurora style: native dialog close requested"},
+    {"aurora-style", "ACL aurora-style: native appcompat dialog requested", "Aurora style: native AppCompat dialog requested"},
+    {"aurora-style", "ACL aurora-style: native appcompat dialog icon requested", "Aurora style: native AppCompat dialog icon"},
+    {"aurora-style", "ACL aurora-style: native appcompat dialog choices requested", "Aurora style: native AppCompat dialog choices"},
+    {"aurora-style", "ACL aurora-style: native appcompat dialog close requested", "Aurora style: native AppCompat dialog closed"},
+    {"aurora-style", "ACL aurora-style: native appcompat dialog unavailable", "Aurora style: native AppCompat dialog unavailable"},
+    {"aurora-style", "ACL aurora-style: appcompat dialog kept Android", "Aurora style: AppCompat dialog kept Android"},
+    {"aurora-style", "ACL aurora-style: native compose dialog requested", "Aurora style: native Compose dialog requested"},
+    {"aurora-style", "ACL aurora-style: native compose dialog choices requested", "Aurora style: native Compose dialog choices"},
+    {"aurora-style", "ACL aurora-style: native compose dialog close requested", "Aurora style: native Compose dialog closed"},
+    {"aurora-style", "ACL aurora-style: native compose dialog unavailable", "Aurora style: native Compose dialog unavailable"},
+    {"aurora-style", "ACL aurora-style: compose dialog kept Android", "Aurora style: Compose dialog kept Android"},
+    {"aurora-style", "ACL aurora-style: switchcompat hook ready", "Aurora style: SwitchCompat hook ready"},
+    {"aurora-style", "ACL aurora-style: switchcompat native", "Aurora style: SwitchCompat native"},
+    {"aurora-style", "ACL aurora-style: switchcompat kept Android", "Aurora style: SwitchCompat kept Android"},
+    {"aurora-style", "ACL aurora-style: material progress hook ready", "Aurora style: Material progress hook ready"},
+    {"aurora-style", "ACL aurora-style: material progress native requested", "Aurora style: Material progress native requested"},
+    {"aurora-style", "ACL aurora-style: material progress kept Android", "Aurora style: Material progress kept Android"},
+    {"aurora-style", "ACL aurora-style: dialog choice platform drawn", "Aurora style: dialog choice platform"},
+    {"aurora-style", "ACL aurora-style: checked list item platform drawn", "Aurora style: checked list item platform"},
+    {"aurora-style", "ACL aurora-style: spinner list item platform drawn", "Aurora style: spinner list item platform"},
+    {"aurora-style", "ACL aurora-style: edittext platform drawn", "Aurora style: edittext platform"},
+    {"aurora-style", "ACL native-font: Aurora font active", "Aurora font: active"},
+    {"aurora-style", "ACL aurora-style: autocomplete platform drawn", "Aurora style: autocomplete platform"},
+    {"aurora-style", "ACL aurora-style: spinner platform drawn", "Aurora style: spinner platform"},
+    {"aurora-style", "ACL aurora-style: imagebutton platform drawn", "Aurora style: imagebutton platform"},
+    {"aurora-style", "ACL aurora-style: togglebutton platform drawn", "Aurora style: togglebutton platform"},
+    {"aurora-style", "ACL aurora-style: progress fallback drawn", "Aurora style: progress fallback"},
+    {"aurora-style", "ACL aurora-style: progress platform drawn", "Aurora style: progress platform"},
+    {"aurora-style", "ACL aurora-style: seekbar platform drawn", "Aurora style: seekbar platform"},
+    {"aurora-style", "ACL aurora-style: busy fallback drawn", "Aurora style: busy fallback"},
+    {"aurora-style", "ACL aurora-style: indeterminate fallback drawn", "Aurora style: indeterminate fallback"},
+    {"aurora-style", "ACL aurora-style: system icon drawn", "Aurora style: system icon drawn"},
+    {"aurora-style", "ACL aurora-style: vector rtl mirrored", "Aurora style: vector RTL mirrored"},
+    {"aurora-style", "ACL aurora-style: system icon unavailable", "Aurora style: system icon unavailable"},
+    {"aurora-style", "ACL aurora-style: unmapped icon recorded", "Aurora style: unmapped icon recorded"},
+    {"aurora-style", "ACL aurora-style: unmapped icon file unavailable", "Aurora style: unmapped icon file unavailable"},
+    {"aurora-style", "ACL aurora-style: background icon name recognized", "Aurora style: background icon name recognized"},
+    {"aurora-style", "ACL aurora-style: background icon contour recognized", "Aurora style: background icon contour recognized"},
+    {"aurora-style", "ACL aurora-style: background icon queue full", "Aurora style: background icon queue full"},
+    {"aurora-style", "ACL aurora-style: background icon recognition unavailable", "Aurora style: background icon recognition unavailable"},
+    {"aurora-style", "ACL aurora-style: background icon priority unavailable", "Aurora style: background icon priority unavailable"},
+    {"aurora-style", "gfx: Aurora Canvas preserves application colors", "Aurora Canvas: original colors"},
+    {"back-preview", "Back preview: previous CPU frame saved", "Back preview: previous CPU frame saved"},
+    {"back-preview", "Back preview: previous GPU frame saved", "Back preview: previous GPU frame saved"},
+    {"back-preview", "Back preview: previous native scene saved", "Back preview: previous native scene saved"},
+    {"back-preview", "Back preview: asynchronous native scene capture started", "Back preview: asynchronous scene capture started"},
+    {"back-preview", "Back preview: native scene frame after Back", "Back preview: native scene frame after Back"},
+    {"back-preview", "Back preview: blur fade started", "Back preview: blur fade started"},
+    {"back-preview", "Back preview: synthetic glass fade started", "Back preview: glass fade started"},
+    {"back-preview", "Back preview: previous frame unavailable", "Back preview: previous frame unavailable"},
+    {"back-preview", "Back preview: blurred current CPU frame", "Back preview: blurred current CPU frame"},
+    {"back-preview", "Back preview: blurred current GPU frame", "Back preview: blurred current GPU frame"},
+    {"back-preview", "Back preview: frosted glass active", "Back preview: frosted glass active"},
+    {"back-preview", "Back preview: history push", "Back preview: history push"},
+    {"back-preview", "Back preview: history pop", "Back preview: history pop"},
+    {"back-preview", "Back preview: Compose navigation observer ready", "Back preview: Compose observer ready"},
+    {"back-preview", "Back preview: Compose navigation not identified", "Back preview: Compose stack unavailable"},
+    {"back-preview", "Back preview: Compose navigation hook unavailable", "Back preview: Compose hook unavailable"},
+    {"back-preview", "Back preview: Compose navigation unavailable", "Back preview: Compose observer unavailable"},
+    {"back-preview", "Back preview: Compose navigation observer stopped", "Back preview: Compose observer stopped"},
+    {"back-preview", "Back preview: Compose navigation ambiguous", "Back preview: multiple Compose stacks"},
+    {"back-preview", "Back preview: synthetic glass fallback", "Back preview: synthetic glass fallback"},
+    {"back-preview", "Back gesture: app requested background", "Back gesture: app requested background"},
+    {"back-preview", "Back gesture: minimize requested", "Back gesture: minimize requested"},
+    {"back-preview", "Back gesture: window deactivated", "Back gesture: window deactivated"},
+    {"back-preview", "Back gesture: window reactivated", "Back gesture: window reactivated"},
+    {"back-preview", "Back gesture: window is still active after minimize request", "Back gesture: window still active"},
+    {"back-preview", "Back preview: unable to capture current GPU frame", "Back preview: unable to capture current GPU frame"},
+    {"back-preview", "Back preview reason: frame not current", "Back preview reason: frame not current"},
+    {"back-preview", "Back preview reason: external frame pending", "Back preview reason: external frame pending"},
+    {"back-preview", "Back preview reason: frame size invalid", "Back preview reason: frame size invalid"},
+    {"back-preview", "Back preview reason: surface unavailable", "Back preview reason: surface unavailable"},
+    {"back-preview", "Back preview reason: capture busy", "Back preview reason: capture busy"},
+    {"back-preview", "Back preview reason: GPU canvas unavailable", "Back preview reason: GPU canvas unavailable"},
+    {"back-preview", "Back preview reason: GPU composition pending", "Back preview reason: GPU composition pending"},
+    {"back-preview", "Back preview reason: GPU layers present", "Back preview reason: GPU layers present"},
+    {"back-preview", "Back preview reason: grab request failed", "Back preview reason: grab request failed"},
+    {"back-preview", "Back preview reason: capture stale or invalid", "Back preview reason: capture stale or invalid"},
+    {"back-preview", "Back preview reason: capture timeout", "Back preview reason: capture timeout"},
+    {"back-preview", "Back preview reason: capture scheduling failed", "Back preview reason: capture scheduling failed"},
+    {"camera-still", "camera: still capture is not ready after applying encoding settings", "Camera: still not ready after settings"},
+    {"camera-still", "camera: still capture failed:", "Camera: native still failed"},
+    {"microphone", "ACL microphone: started", "Microphone: started"},
+    {"microphone", "ACL microphone: first PCM", "Microphone: first PCM"},
+    {"microphone", "ACL microphone: start failed", "Microphone: start failed"},
+    {"microphone", "ACL microphone: input stopped", "Microphone: input stopped"},
+    {"microphone", "ACL microphone: stopped", "Microphone: stopped"},
+    {"microphone", "ACL microphone: permission denied", "Microphone: permission denied"},
+    {"gallery", "Gallery: open failed", "Gallery: open failed"},
+    {"gallery", "Gallery: cannot share image:", "Gallery: cannot share image"},
+    {"gallery", "Gallery: image could not be read", "Gallery: image could not be read"},
+    {"background", "ACL background: FCM persisted", "FCM: persisted"},
+    {"background", "ACL background: FCM receiver completed", "FCM: receiver completed"},
+    {"background", "ACL background: FCM receiver failed; retained", "FCM: receiver failed, retained"},
+    {"background", "ACL background: FCM acknowledgement failed", "FCM: acknowledgement failed"},
+    {"background", "ACL background: task registered", "Background task: registered"},
+    {"background", "ACL background: task registration failed", "Background task: registration failed"},
+    {"background", "ACL background: native task started without window", "Background task: started without window"},
+    {"background", "ACL background: task deferred; app data locked, pending retained", "Background task: app data locked, pending retained"},
+    {"background", "ACL background: task timed out; pending retained", "Background task: timed out, pending retained"},
+    {"background", "ACL background: task delivery completed", "Background task: delivery completed"},
+    {"background", "ACL background: task delivery failed; pending retained", "Background task: delivery failed, pending retained"},
+    {"background", "ACL background: FCM channel unavailable; local alarms only", "Background task: FCM unavailable, local alarms only"},
+    {"background", "ACL background: foreground handoff completed; unacknowledged deliveries retained", "Background task: foreground handoff completed, pending retained"},
+    {"background", "ACL background: foreground handoff failed", "Background task: foreground handoff failed"},
     {"system-ca", "ACL CA: system certificate store ready", "CA: system certificates ready"},
     {"system-ca", "ACL CA: system bundle unavailable", "CA: built-in certificates only"},
     {"system-ca", "ACL CA: system certificate store failed", "CA: system certificate store failed"},
@@ -73,6 +667,8 @@ const OverlayRule overlayRules[] = {
     {"codecs", "ACL codec: rockchip mpp first picture", "Codec HW: rockchip mpp first picture"},
     {"codecs", "ACL codec: rockchip mpp initialization failed", "Codec HW: rockchip mpp initialization failed"},
     {"codecs", "ACL codec: rockchip mpp output timeout setup failed", "Codec HW: rockchip mpp output timeout setup failed"},
+    {"codecs", "ACL codec: mpp nonblocking output unavailable; using timed polling", "Codec HW: nonblocking unavailable"},
+    {"codecs", "ACL codec: rockchip mpp output timeout restore failed", "Codec HW: output timeout restore failed"},
     {"codecs", "ACL codec: rockchip mpp output frame rejected", "Codec HW: rockchip mpp output frame rejected"},
     {"codecs", "ACL codec: rockchip mpp buffer synchronization failed", "Codec HW: rockchip mpp buffer synchronization failed"},
     {"codecs", "ACL codec: rockchip mpp dequeue failed", "Codec HW: rockchip mpp dequeue failed"},
@@ -133,6 +729,23 @@ const OverlayRule overlayRules[] = {
     {"gpu-canvas", "java:.*(?:no EGL|no OpenGL ES .*context|surface could be made|context was lost)", "Android EGL: context or surface error"},
     {"gpu-canvas", "java: the shell did not take an OpenGL ES frame", "Android GL: CPU composition fallback"},
     {"google-login-gpu", "WebView GPU: native EGL texture capture ready", "WebView GPU: capture ready"},
+    {"native-webview", "Native WebView: accelerated browser attached", "Android WebView: Aurora GPU browser attached"},
+    {"native-webview", "Native WebView: accelerated rendering unavailable", "Android WebView: no GPU browser"},
+    {"native-webview", "Native WebView: GPU scene marker rejected", "Android WebView: scene marker rejected"},
+    {"native-webview", "Native WebView: Android User-Agent selected", "Android WebView: Android User-Agent"},
+    {"native-webview", "Native WebView: waiting for browser startup", "Android WebView: waiting for browser"},
+    {"native-webview", "Native WebView: startup ready", "Android WebView: browser ready"},
+    {"native-webview", "Native WebView: startup (?:timed out|command queue full)", "Android WebView: startup failed"},
+    {"native-webview", "Native WebView: User-Agent rejected", "Android WebView: User-Agent rejected"},
+    {"native-webview", "Native WebView: per-view setting ignored:", "Android WebView: system profile retained"},
+    {"native-webview", "Native WebView: system profile unavailable", "Android WebView: system profile unavailable"},
+    {"native-webview-provider", "Native WebView: Aurora provider selected", "Android WebView: Aurora provider active"},
+    {"native-webview-cookie", "Native cookie operation completed", "Android WebView: cookie operation completed"},
+    {"native-webview-cookie", "Native cookie operation (?:failed|returned false)|Native WebView: profile (?:operation|request).*(?:fail|unavailable|timed out)|Native WebView: (?:unsupported CEF cookie ABI|CEF cookie store (?:not ready|startup queue full))", "Android WebView: cookie/profile operation failed"},
+    {"native-webview-cookie", "Native WebView: waiting for CEF cookie store|Native WebView: CEF cookie store ready after [0-9]+ ms", "Android WebView: waiting for CEF cookie store"},
+    {"native-webview-ime", "Native WebView: native IME editor connected", "Android WebView: native keyboard connected"},
+    {"native-webview-ime", "Native WebView: (?:input|editor input).*?(?:rejected|failed|stopped)", "Android WebView: input rejected"},
+    {"native-webview-bridge", "Native WebView: navigation callback (?:unavailable|failed|interrupted)", "Android WebView: navigation callback failed"},
     {"google-login-gpu", "WebView GPU: native EGL texture capture unavailable; software fallback", "WebView GPU: software fallback"},
     {"google-login-frames", "Shared microG UI frame ready:", "Shared microG UI frame ready"},
     {"google-login-frames", "Shared microG frame suppressed: window ownership is unavailable", "Shared microG frame suppressed: window ownership is unavailable"},
@@ -187,6 +800,17 @@ const OverlayRule overlayRules[] = {
     {"background", "ACL background: alarm scheduled", "Alarm: scheduled"},
     {"background", "ACL background: alarm fired", "Alarm: fired"},
     {"background", "ACL background: alarm failed", "Alarm: failed"},
+    {"background", "ACL background: alarm persisted", "Alarm: persisted"},
+    {"background", "ACL background: alarms restored", "Alarm: restored"},
+    {"background", "ACL background: alarm receiver completed", "Alarm: receiver completed"},
+    {"background", "ACL background: alarm persistence failed", "Alarm: persistence failed"},
+    {"background", "ACL background: alarm cancellation failed", "Alarm: cancellation failed"},
+    {"background", "ACL background: alarm update failed", "Alarm: update failed"},
+    {"background", "ACL background: alarm acknowledgement failed", "Alarm: acknowledgement failed"},
+    {"background", "ACL background: alarm receiver failed; retained", "Alarm: receiver failed, retained"},
+    {"background", "ACL background: alarm scheduling failed; retained", "Alarm: scheduling failed, retained"},
+    {"background", "ACL background: alarm is process-local \\(unsupported target\\)", "Alarm: unsupported target, process-local"},
+    {"background", "ACL background: alarm is process-local \\(unsupported payload\\)", "Alarm: unsupported payload, process-local"},
     {"background", "ACL background: foreground service started", "Foreground service: started"},
     {"background", "ACL background: foreground service stopped", "Foreground service: finished"},
     {"crashes-and-bridges", "fatal|crash|sigsegv|sigabrt|segmentation fault|uncaught exception|(?:bridge|microg).*(?:fail|error|timeout|timed out|disconnect)", "Crash or bridge error"}
@@ -195,6 +819,396 @@ void appendOverlayLine(const QString &line)
 {
     const QString trimmed = line.left(4096).trimmed();
     if (trimmed.isEmpty()) return;
+    const QString unsupportedPrefix = QStringLiteral("Native scene omits unsupported operation: ");
+    const int unsupportedOffset = trimmed.indexOf(unsupportedPrefix);
+    if (unsupportedOffset >= 0) {
+        const QString description = line.size() <= 4096
+            ? trimmed.mid(unsupportedOffset + unsupportedPrefix.size()) : QString();
+        overlayLines.append(QStringLiteral("Native scene: unsupported drawing: %1")
+                            .arg(NativeSceneUnsupported::safeDescription(description)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch unsupported = line.size() <= 4096
+        ? NativeSceneUnsupported::summaryPattern().match(trimmed) : QRegularExpressionMatch();
+    if (unsupported.hasMatch()) {
+        overlayLines.append(QStringLiteral("Scene signals: %1/%2 frames; %3; +%4 types")
+                            .arg(unsupported.captured(2), unsupported.captured(1),
+                                 unsupported.captured(3), unsupported.captured(4)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch slowFrame = line.size() <= 4096
+        ? slowFramePattern().match(trimmed) : QRegularExpressionMatch();
+    if (slowFrame.hasMatch()) {
+        QString summary = QStringLiteral("UI #%1: %2 ms, CPU %3; layout %4, draw %5")
+            .arg(slowFrame.captured(1), slowFrame.captured(2),
+                 slowFrame.captured(4) == QLatin1String("1") ? slowFrame.captured(3) + QLatin1String(" ms")
+                                                              : QStringLiteral("unavailable"),
+                 slowFrame.captured(5), slowFrame.captured(6));
+        if (!slowFrame.captured(7).isEmpty())
+            summary += QStringLiteral("; text calls %1").arg(slowFrame.captured(7));
+        overlayLines.append(summary);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch slowFrameSched = line.size() <= 4096
+        ? slowFrameSchedPattern().match(trimmed) : QRegularExpressionMatch();
+    if (slowFrameSched.hasMatch()) {
+        const QString frame = QStringLiteral("UI #%1:").arg(slowFrameSched.captured(1));
+        const QString sched = QStringLiteral("; waits %1, preempted %2, faults %3/%4")
+            .arg(slowFrameSched.captured(2), slowFrameSched.captured(3),
+                 slowFrameSched.captured(4), slowFrameSched.captured(5));
+        for (int i = overlayLines.size() - 1; i >= 0; --i) {
+            if (overlayLines.at(i).startsWith(frame)) {
+                if (!overlayLines.at(i).contains(QLatin1String("; waits "))) overlayLines[i] += sched;
+                return;
+            }
+        }
+        overlayLines.append(frame + sched.mid(1));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch frameBudget = line.size() <= 4096
+        ? frameBudgetPattern().match(trimmed) : QRegularExpressionMatch();
+    if (frameBudget.hasMatch()) {
+        overlayLines.append(QStringLiteral("UI budget: >33 ms %1/%2, max %3 ms; layout %4, draw %5, host %6")
+                            .arg(frameBudget.captured(2), frameBudget.captured(1), frameBudget.captured(4),
+                                 frameBudget.captured(5), frameBudget.captured(6), frameBudget.captured(7)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch backCapture = line.size() <= 4096
+        ? backCapturePattern().match(trimmed) : QRegularExpressionMatch();
+    if (backCapture.hasMatch()) {
+        overlayLines.append(QStringLiteral("Back capture: %1 ms").arg(backCapture.captured(1)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch gfxProbe = line.size() <= 4096
+        ? gfxFrameProbePattern().match(trimmed) : QRegularExpressionMatch();
+    if (gfxProbe.hasMatch()) {
+        static const char *const phases[] = {
+            "setup", "record", "prepare", "snapshot", "lock", "wait", "validate", "publish", "inline"
+        };
+        int largest = 0;
+        double largestNs = gfxProbe.captured(6).toDouble();
+        for (int i = 1; i < 9; ++i) {
+            const double ns = gfxProbe.captured(6 + i).toDouble();
+            if (ns > largestNs) { largest = i; largestNs = ns; }
+        }
+        QString summary = QStringLiteral("Gfx #%1 %2: %3 ms, CPU %4; %5 %6 ms; lost %7")
+                            .arg(gfxProbe.captured(1), gfxProbe.captured(2),
+                                 QString::number(gfxProbe.captured(3).toDouble() / 1000000.0, 'f', 2),
+                                 gfxProbe.captured(5) == QLatin1String("1")
+                                     ? QString::number(gfxProbe.captured(4).toDouble() / 1000000.0, 'f', 2) + QLatin1String(" ms")
+                                     : QStringLiteral("unavailable"),
+                                 QString::fromLatin1(phases[largest]),
+                                 QString::number(largestNs / 1000000.0, 'f', 2), gfxProbe.captured(15));
+        if (!gfxProbe.captured(16).isEmpty()) {
+            summary += QStringLiteral("; snap lock/writer/settle %1/%2/%3 ms")
+                .arg(QString::number(gfxProbe.captured(16).toDouble() / 1000000.0, 'f', 2),
+                     QString::number(gfxProbe.captured(17).toDouble() / 1000000.0, 'f', 2),
+                     QString::number(gfxProbe.captured(18).toDouble() / 1000000.0, 'f', 2));
+            if (!gfxProbe.captured(19).isEmpty())
+                summary += QStringLiteral(", GPU capture %1 ms")
+                    .arg(QString::number(gfxProbe.captured(19).toDouble() / 1000000.0, 'f', 2));
+        }
+        overlayLines.append(summary);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch gfxRender = line.size() <= 4096
+        ? gfxFrameRenderPattern().match(trimmed) : QRegularExpressionMatch();
+    if (gfxRender.hasMatch()) {
+        overlayLines.append(QStringLiteral("Render #%1 %2/Gfx #%3 %4: queue %5, replay %6, present %7 ms; log overlap %8 ms")
+                            .arg(gfxRender.captured(3), gfxRender.captured(2), gfxRender.captured(1),
+                                 gfxRender.captured(4),
+                                 QString::number(gfxRender.captured(7).toDouble() / 1000000.0, 'f', 2),
+                                 QString::number(gfxRender.captured(5).toDouble() / 1000000.0, 'f', 2),
+                                 QString::number(gfxRender.captured(6).toDouble() / 1000000.0, 'f', 2),
+                                 QString::number(gfxRender.captured(8).toDouble() / 1000000.0, 'f', 2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch gcBreakdown = line.size() <= 4096
+        ? gcBreakdownPattern().match(trimmed) : QRegularExpressionMatch();
+    if (gcBreakdown.hasMatch()) {
+        overlayLines.append(QStringLiteral("GC worker sums: roots %1 ms, graph %2 ms; CPU %3")
+                            .arg(gcBreakdown.captured(1), gcBreakdown.captured(3),
+                                 gcBreakdown.captured(5) == QLatin1String("1")
+                                     ? gcBreakdown.captured(2) + QLatin1String("/") + gcBreakdown.captured(4) + QLatin1String(" ms")
+                                     : QStringLiteral("unavailable")));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch gcBarrier = line.size() <= 4096
+        ? gcBarrierPattern().match(trimmed) : QRegularExpressionMatch();
+    if (gcBarrier.hasMatch()) {
+        QString text = QStringLiteral("GC stops %1/%2 ms; changed %3, new %4; precleaned %5 in %6 rounds, %7 ms; classes alongside %8 ms")
+                           .arg(gcBarrier.captured(1), gcBarrier.captured(2), gcBarrier.captured(4),
+                                gcBarrier.captured(5), gcBarrier.captured(6), gcBarrier.captured(7),
+                                gcBarrier.captured(8), gcBarrier.captured(9));
+        if (gcBarrier.capturedLength(10) > 0)
+            text += QStringLiteral("; dirty classes %1").arg(gcBarrier.captured(10));
+        if (gcBarrier.capturedLength(11) > 0)
+            text += QStringLiteral("; marked alongside %1 ms").arg(gcBarrier.captured(11));
+        if (gcBarrier.capturedLength(12) > 0)
+            text += QStringLiteral("; heap locked after resume %1 ms, swept alongside %2 ms, end locked %3 ms")
+                        .arg(gcBarrier.captured(3), gcBarrier.captured(12), gcBarrier.captured(13));
+        if (gcBarrier.capturedLength(15) > 0)
+            text += QStringLiteral("; to stop %1/%2 ms, resume %3/%4 ms")
+                        .arg(gcBarrier.captured(15), gcBarrier.captured(16), gcBarrier.captured(17), gcBarrier.captured(18));
+        if (gcBarrier.capturedLength(19) > 0)
+            text += QStringLiteral("; held without a signal %1 of %2 threads")
+                        .arg(gcBarrier.captured(20), gcBarrier.captured(19));
+        if (gcBarrier.capturedLength(21) > 0)
+            text += QStringLiteral("; unchanged DVM stacks skipped %1").arg(gcBarrier.captured(21));
+        overlayLines.append(text);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch gcSlowStop = line.size() <= 4096
+        ? gcSlowStopPattern().match(trimmed) : QRegularExpressionMatch();
+    if (gcSlowStop.hasMatch()) {
+        overlayLines.append(QStringLiteral("GC slow to stop: %1 ms, the last of %2 threads%3")
+                            .arg(gcSlowStop.captured(1), gcSlowStop.captured(2),
+                                 gcSlowStop.capturedLength(3) > 0 ? QStringLiteral(", waiting on a monitor") : QString()));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    if (trimmed.startsWith(QLatin1String("Native WebView frames:"))) {
+        const auto frames = webViewFramesPattern().match(trimmed);
+        if (line.size() <= 4096 && frames.hasMatch()) {
+            const double rate = 1000.0 * frames.captured(1).toDouble() / frames.captured(2).toDouble();
+            overlayLines.append(QStringLiteral("WebView: %1 textures/s; target %2")
+                                .arg(rate, 0, 'f', 1).arg(frames.captured(3)));
+            while (overlayLines.size() > 6) overlayLines.removeFirst();
+        }
+        return;
+    }
+    const QRegularExpressionMatch timing = line.size() <= 4096
+        ? sceneTimingPattern().match(trimmed) : QRegularExpressionMatch();
+    if (timing.hasMatch()) {
+        overlayLines.append(QStringLiteral("Scene: %1 FPS, max %2 ms, >33 %3, >50 %4")
+                            .arg(timing.captured(1), timing.captured(2),
+                                 timing.captured(3), timing.captured(4)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch scenePool = line.size() <= 4096
+        ? scenePoolPattern().match(trimmed) : QRegularExpressionMatch();
+    if (scenePool.hasMatch()) {
+        overlayLines.append(QStringLiteral("Scene pool/5s: reused %1, rectangle geometry %2")
+                            .arg(scenePool.captured(1), scenePool.captured(2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch sceneWire = line.size() <= 4096
+        ? sceneWirePattern().match(trimmed) : QRegularExpressionMatch();
+    if (sceneWire.hasMatch()) {
+        const double frames = qMax(1.0, sceneWire.captured(1).toDouble());
+        overlayLines.append(QStringLiteral("Wire/frame: %1 KB (max %2 KB); bitmaps sent %3, reused %4; decode %5 ms (max %6), failed %7")
+                            .arg(sceneWire.captured(3).toDouble() / frames / 1024, 0, 'f', 1)
+                            .arg(sceneWire.captured(4).toDouble() / 1024, 0, 'f', 0)
+                            .arg(sceneWire.captured(5).toDouble() / frames, 0, 'f', 2)
+                            .arg(sceneWire.captured(7).toDouble() / frames, 0, 'f', 2)
+                            .arg(sceneWire.captured(10).toDouble() / frames / 1000, 0, 'f', 2)
+                            .arg(sceneWire.captured(11).toDouble() / 1000, 0, 'f', 2)
+                            .arg(sceneWire.captured(2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch sceneGpu = line.size() <= 4096
+        ? sceneGpuPattern().match(trimmed) : QRegularExpressionMatch();
+    if (sceneGpu.hasMatch()) {
+        const double frames = sceneGpu.captured(1).toDouble();
+        const bool available = frames > 0 && sceneGpu.captured(2).toDouble() == frames;
+        const double transports = sceneGpu.captured(9).toDouble();
+        QString render = available
+            ? QStringLiteral("draws %1 max %2, upload %3 B")
+                .arg(sceneGpu.captured(3).toDouble() / frames, 0, 'f', 1)
+                .arg(sceneGpu.captured(4))
+                .arg(sceneGpu.captured(7).toDouble() / frames, 0, 'f', 0)
+            : QStringLiteral("GL counters unavailable");
+        if (available && sceneGpu.captured(14).toDouble() > 0)
+            render += QStringLiteral(" (partial: %1 unknown)").arg(sceneGpu.captured(14));
+        const QString transport = transports > 0
+            ? QStringLiteral("EGL %1 ms max %2, failed %3")
+                .arg(sceneGpu.captured(11).toDouble() / transports / 1000, 0, 'f', 2)
+                .arg(sceneGpu.captured(12).toDouble() / 1000, 0, 'f', 2)
+                .arg(sceneGpu.captured(10))
+            : QStringLiteral("EGL no captures");
+        overlayLines.append(QStringLiteral("GPU/frame: %1; %2").arg(render, transport));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch sceneIds = line.size() <= 4096
+        ? sceneSegmentIdsPattern().match(trimmed) : QRegularExpressionMatch();
+    if (sceneIds.hasMatch()) {
+        overlayLines.append(QStringLiteral(
+            "Segment IDs/5s: created prev-present %1 absent %2; removed next-present %3 absent %4")
+            .arg(sceneIds.captured(1), sceneIds.captured(2),
+                 sceneIds.captured(3), sceneIds.captured(4)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    static const QRegularExpression sceneNodes(QStringLiteral(
+        "\\ANative scene nodes: created=([0-9]{1,20}) removed=([0-9]{1,20}) hidden=([0-9]{1,20})"
+        "(?: empty=([0-9]{1,20}) new_empty=([0-9]{1,20}) empty_swaps=([0-9]{1,20})/([0-9]{1,20})"
+        " cache_miss=([0-9]{1,20})/([0-9]{1,20})/([0-9]{1,20}))?\\z"));
+    const QRegularExpressionMatch nodes = sceneNodes.match(trimmed);
+    if (line.size() <= 4096 && nodes.hasMatch()) {
+        QString summary = QStringLiteral("Scene nodes/5s: +%1 -%2 hidden %3")
+            .arg(nodes.captured(1), nodes.captured(2), nodes.captured(3));
+        if (!nodes.captured(4).isEmpty()) {
+            summary += QStringLiteral(" empty %1 new %2 swaps %3/%4 miss %5/%6/%7")
+                .arg(nodes.captured(4), nodes.captured(5), nodes.captured(6), nodes.captured(7),
+                     nodes.captured(8), nodes.captured(9), nodes.captured(10));
+        }
+        overlayLines.append(summary);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    static const QRegularExpression sceneText(QStringLiteral(
+        "\\ANative scene text: repositioned=([0-9]{1,20}) image_updates=([0-9]{1,20})\\z"));
+    const QRegularExpressionMatch text = sceneText.match(trimmed);
+    if (line.size() <= 4096 && text.hasMatch()) {
+        overlayLines.append(QStringLiteral("Scene text/5s: moved %1, image updates %2")
+                            .arg(text.captured(1), text.captured(2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    static const QRegularExpression sceneFrames(QStringLiteral(
+        "\\ANative scene frames: published=([0-9]{1,20})(?: empty=([0-9]{1,20}))?"
+        " min=([0-9]{1,10}) max=([0-9]{1,10}) dropped=([0-9]{1,20})\\z"));
+    const QRegularExpressionMatch frames = sceneFrames.match(trimmed);
+    if (line.size() <= 4096 && frames.hasMatch()) {
+        QString summary = QStringLiteral("Scene frames/5s: %1").arg(frames.captured(1));
+        if (!frames.captured(2).isEmpty())
+            summary += QStringLiteral(", empty %1").arg(frames.captured(2));
+        summary += QStringLiteral(", commands %1-%2, lost %3")
+                       .arg(frames.captured(3), frames.captured(4), frames.captured(5));
+        overlayLines.append(summary);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    static const QRegularExpression bitmapProfile(QStringLiteral(
+        "\\Agfx bitmap performance: stage=(record|draw|native_record|native_draw|fallback) samples=([0-9]{1,20}) succeeded=[0-9]{1,20}"
+        " lock_us=([0-9]{1,20}) other_us=([0-9]{1,20}) host_us=([0-9]{1,20}) max_lock_us=([0-9]{1,20})\\z"));
+    const QRegularExpressionMatch profile = bitmapProfile.match(trimmed);
+    if (line.size() <= 4096 && profile.hasMatch()) {
+        overlayLines.append(QStringLiteral("Bitmap %1: samples %2, lock us %3, other %4, host %5, lock max %6")
+                            .arg(profile.captured(1), profile.captured(2), profile.captured(3),
+                                 profile.captured(4), profile.captured(5), profile.captured(6)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    static const QRegularExpression fenceProfile(QStringLiteral(
+        "\\AGPU Canvas performance: (?:[a-z_]+=[0-9]{1,20} ){33}"
+        "fence_waits=([0-9]{1,20}) fence_samples=([0-9]{1,20})"
+        " fence_us=([0-9]{1,20}) fence_max_us=([0-9]{1,20})"
+        "(?: fence_gpu_orders=([0-9]{1,20}))?\\z"));
+    const QRegularExpressionMatch fence = fenceProfile.match(trimmed);
+    if (line.size() <= 4096 && fence.hasMatch()) {
+        QString summary = QStringLiteral("Bitmap GPU fence: waits %1, samples %2, us %3, max %4")
+            .arg(fence.captured(1), fence.captured(2), fence.captured(3), fence.captured(4));
+        if (!fence.captured(5).isEmpty())
+            summary += QStringLiteral("; GPU queued %1").arg(fence.captured(5));
+        overlayLines.append(summary);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch copy = line.size() <= 4096
+        ? directCopyProfilePattern().match(trimmed) : QRegularExpressionMatch();
+    if (copy.hasMatch()) {
+        overlayLines.append(QStringLiteral("GPU copy samples %1: prep %2, setup %3, draw %4, restore %5, sync %6 us")
+                            .arg(copy.captured(1), copy.captured(2), copy.captured(3),
+                                 copy.captured(4), copy.captured(5), copy.captured(6)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch restore = line.size() <= 4096
+        ? directCopyRestorePattern().match(trimmed) : QRegularExpressionMatch();
+    if (restore.hasMatch()) {
+        overlayLines.append(QStringLiteral("GPU restore samples %1: vertex %2, bindings %3, raster %4, enables %5, framebuffer %6 us")
+                            .arg(restore.captured(1), restore.captured(2), restore.captured(3),
+                                 restore.captured(4), restore.captured(5), restore.captured(6)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch targets = line.size() <= 4096
+        ? directCopyTargetsPattern().match(trimmed) : QRegularExpressionMatch();
+    if (targets.hasMatch()) {
+        overlayLines.append(QStringLiteral("GPU copy targets %1: consecutive %2, bound %3, default %4")
+                            .arg(targets.captured(1), targets.captured(2),
+                                 targets.captured(3), targets.captured(4)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch bitmap = line.size() <= 4096
+        ? videoBitmapPattern().match(line) : QRegularExpressionMatch();
+    if (bitmap.hasMatch()) {
+        overlayLines.append(QStringLiteral("Video bitmap: frames %1, GPU %2, CPU %3, other %4")
+                            .arg(bitmap.captured(1), bitmap.captured(2),
+                                 bitmap.captured(3), bitmap.captured(4)));
+        overlayLines.append(QStringLiteral("Video bitmap: >10ms %1, max us %2")
+                            .arg(bitmap.captured(5), bitmap.captured(6)));
+        overlayLines.append(QStringLiteral("GPU bitmap sum us: prep %1, setup %2, draw %3, end %4, fence %5, cleanup %6")
+                            .arg(bitmap.captured(7), bitmap.captured(8), bitmap.captured(9),
+                                 bitmap.captured(10), bitmap.captured(11), bitmap.captured(12)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch gpu = line.size() <= 4096
+        ? videoGpuPattern().match(line) : QRegularExpressionMatch();
+    if (gpu.hasMatch()) {
+        overlayLines.append(QStringLiteral("Video NV12: GPU %1, CPU fallback %2")
+                            .arg(gpu.captured(1), gpu.captured(2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch shortcuts = line.size() <= 4096
+        ? shortcutsCountPattern().match(trimmed) : QRegularExpressionMatch();
+    if (shortcuts.hasMatch()) {
+        overlayLines.append(QStringLiteral("SHORTCUTS %1=%2")
+                            .arg(shortcuts.captured(1), shortcuts.captured(2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch mpp = mppPerformancePattern().match(trimmed);
+    if (mpp.hasMatch()) {
+        overlayLines.append(QStringLiteral("MPP max us: push %1, get %2, copy %3")
+                            .arg(mpp.captured(1), mpp.captured(2), mpp.captured(3)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch nv12 = line.size() <= 4096
+        ? nv12PerformancePattern().match(trimmed) : QRegularExpressionMatch();
+    const QRegularExpressionMatch post = line.size() <= 4096
+        ? videoPostPattern().match(trimmed) : QRegularExpressionMatch();
+    if (nv12.hasMatch() || post.hasMatch()) {
+        overlayLines.append(nv12.hasMatch()
+            ? QStringLiteral("NV12 max us: %1").arg(nv12.captured(1))
+            : QStringLiteral("Video %1 post max us: %2").arg(post.captured(1), post.captured(2)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QRegularExpressionMatch stages = line.size() <= 4096
+        ? videoStagesPattern().match(trimmed) : QRegularExpressionMatch();
+    if (stages.hasMatch()) {
+        overlayLines.append(QStringLiteral("Video max us: lock %1, clear %2, draw %3, post %4")
+                            .arg(stages.captured(1), stages.captured(2),
+                                 stages.captured(3), stages.captured(4)));
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
+    const QString slow = line.size() <= 4096 ? slowMetricSummary(trimmed) : QString();
+    if (!slow.isEmpty()) {
+        overlayLines.append(slow);
+        while (overlayLines.size() > 6) overlayLines.removeFirst();
+        return;
+    }
     static const QVector<QRegularExpression> patterns = []() {
         QVector<QRegularExpression> result;
         for (const OverlayRule &rule : overlayRules)
@@ -210,19 +1224,54 @@ void appendOverlayLine(const QString &line)
     }
 }
 
-void appendOverlay(const QString &source, const QString &message)
+QStringList appendOverlay(const QString &source, const QString &message)
 {
+    QStringList metrics;
     const bool stream = source.endsWith(QLatin1String("stdout")) ||
                         source.endsWith(QLatin1String("stderr"));
     QString text = stream ? overlayFragments.take(source) + message : message;
     const QStringList lines = text.split(QLatin1Char('\n'));
     const int complete = stream && !text.endsWith(QLatin1Char('\n')) ? lines.size() - 1 : lines.size();
-    for (int i = 0; i < complete; ++i) appendOverlayLine(lines.at(i));
+    for (int i = 0; i < complete; ++i) {
+        appendOverlayLine(lines.at(i));
+        if (stream && lines.at(i).size() <= 4096) {
+            const QString line = lines.at(i).trimmed();
+            if (videoBitmapPattern().match(lines.at(i)).hasMatch() ||
+                videoGpuPattern().match(lines.at(i)).hasMatch() ||
+                directCopyProfilePattern().match(line).hasMatch() ||
+                directCopyRestorePattern().match(line).hasMatch() ||
+                directCopyTargetsPattern().match(line).hasMatch() ||
+                nv12PerformancePattern().match(line).hasMatch() ||
+                videoPostPattern().match(line).hasMatch() ||
+                videoStagesPattern().match(line).hasMatch() ||
+                shortcutsCountPattern().match(line).hasMatch() ||
+                sceneSegmentIdsPattern().match(line).hasMatch() ||
+                scenePoolPattern().match(line).hasMatch() ||
+                sceneWirePattern().match(line).hasMatch() ||
+                backCapturePattern().match(line).hasMatch() ||
+                sceneGpuPattern().match(line).hasMatch() ||
+                sceneTimingPattern().match(line).hasMatch() ||
+                webViewFramesPattern().match(line).hasMatch() ||
+                slowFramePattern().match(line).hasMatch() ||
+                slowFrameSchedPattern().match(line).hasMatch() ||
+                frameBudgetPattern().match(line).hasMatch() ||
+                gfxFrameProbePattern().match(line).hasMatch() ||
+                gfxFrameRenderPattern().match(line).hasMatch() ||
+                gcBarrierPattern().match(line).hasMatch() ||
+                gcIntervalPattern().match(line).hasMatch() ||
+                gcBreakdownPattern().match(line).hasMatch() ||
+                NativeSceneUnsupported::summaryPattern().match(line).hasMatch() ||
+                !slowMetricSummary(line).isEmpty())
+                metrics.append(line);
+        }
+    }
     if (complete < lines.size()) {
         if (!overlayFragments.contains(source) && overlayFragments.size() >= 32)
             overlayFragments.erase(overlayFragments.begin());
-        overlayFragments.insert(source, lines.last().right(4096));
+        overlayFragments.insert(source, lines.last().size() <= 4096
+                                ? lines.last() : QString(4097, QLatin1Char('!')));
     }
+    return metrics;
 }
 std::atomic<bool> memoryDetailedEnabled(false);
 std::atomic<bool> memoryDetailedPaused(false);
@@ -381,6 +1430,39 @@ QString reportHeader()
 
 QString safeEvent(const QString &source, const QString &message, bool error)
 {
+    const QString mpp = message.trimmed();
+    if (mppPerformancePattern().match(mpp).hasMatch()) return mpp;
+    if ((message.size() <= 4096 && (videoBitmapPattern().match(message).hasMatch() ||
+                                     videoGpuPattern().match(message).hasMatch() ||
+                                     directCopyProfilePattern().match(message).hasMatch() ||
+                                     directCopyRestorePattern().match(message).hasMatch() ||
+                                     directCopyTargetsPattern().match(message).hasMatch())) ||
+        nv12PerformancePattern().match(mpp).hasMatch() ||
+        videoPostPattern().match(mpp).hasMatch() ||
+        videoStagesPattern().match(mpp).hasMatch() ||
+        (message.size() <= 4096 && NativeSceneUnsupported::summaryPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && sceneSegmentIdsPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && scenePoolPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && sceneWirePattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && backCapturePattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && sceneGpuPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && sceneTimingPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && webViewFramesPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && slowFramePattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && slowFrameSchedPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && frameBudgetPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && gfxFrameProbePattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && gfxFrameRenderPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && gcBarrierPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && gcIntervalPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && gcBreakdownPattern().match(mpp).hasMatch()) ||
+        (message.size() <= 4096 && shortcutsCountPattern().match(mpp).hasMatch()) ||
+        !slowMetricSummary(mpp).isEmpty()) {
+        const bool stream = source.endsWith(QLatin1String("stdout")) ||
+                            source.endsWith(QLatin1String("stderr"));
+        if (!stream) return mpp;
+        return QString();
+    }
     static const QRegularExpression permitted(QStringLiteral(
         "^(?:APK path validation: rejected reason=(?:malformed-url|missing-scheme|content-uri|web-url|"
         "unsupported-scheme|file-url-has-host|file-url-has-query-or-fragment|not-local-file-url|nul-character|"
@@ -399,9 +1481,12 @@ QString safeEvent(const QString &source, const QString &message, bool error)
         "accepted|ignored-busy|preflight-failed|failed-to-start|timeout|stage-(?:inspect|build|sign|save)"
         "|started worker=[0-9]{1,20}|finished exit=-?[0-9]{1,10} normal=[01] timed-out=[01])"
         "|Experimental GPU Canvas active; Android 2D draws into a shared GLES texture"
+        "|Native scene path: QSG geometry command queued"
         "|Experimental GPU Canvas unavailable; using the CPU Canvas fallback"
         "|Experimental GPU Canvas presentation failed; using the CPU frame fallback"
         "|GPU Canvas (?:readback|upload) failed \\(OpenGL error 0x[0-9a-fA-F]{1,8}\\)"
+        "|gfx bitmap performance: stage=(?:record|draw|native_record|native_draw|fallback) samples=[0-9]{1,20} succeeded=[0-9]{1,20}"
+        " lock_us=[0-9]{1,20} other_us=[0-9]{1,20} host_us=[0-9]{1,20} max_lock_us=[0-9]{1,20}"
         "|GPU Canvas performance: interval_ms=[0-9]{1,20} frames=[0-9]{1,20} failed=[0-9]{1,20} samples=[0-9]{1,20}"
         " producer_us=[0-9]{1,20} producer_max_us=[0-9]{1,20} qt_wait_us=[0-9]{1,20}"
         " qt_wait_max_us=[0-9]{1,20} readbacks=[0-9]{1,20} readback_samples=[0-9]{1,20}"
@@ -415,7 +1500,9 @@ QString safeEvent(const QString &source, const QString &message, bool error)
         " filter_fallback_invalid=[0-9]{1,20} filter_draw_errors=[0-9]{1,20})?"
         "(?: readback_cache_flush=[0-9]{1,20} readback_cache_filter=[0-9]{1,20}"
         " readback_cache_self=[0-9]{1,20} readback_cache_present=[0-9]{1,20}"
-        "(?: canvas_copies_gpu=[0-9]{1,20})?)?)?)?)?"
+        "(?: canvas_copies_gpu=[0-9]{1,20}(?: canvas_copies_direct=[0-9]{1,20}"
+        "(?: fence_waits=[0-9]{1,20} fence_samples=[0-9]{1,20} fence_us=[0-9]{1,20} fence_max_us=[0-9]{1,20}"
+        "(?: fence_gpu_orders=[0-9]{1,20})?)?)?)?)?)?)?)?"
         "|GPU Canvas fallback \\(details omitted\\)"
         "|Preview process: pid=[0-9]{1,20} (?:started|result=(?:completed|nonzero|crashed|stopped))"
         "|Preview process: result=failed-to-start"
@@ -524,7 +1611,7 @@ bool standaloneSnapshotNames(int directoryFd, QVector<QString> *names, QString *
 {
     names->clear();
     if (error) error->clear();
-    const int duplicate = ::dup(directoryFd);
+    const int duplicate = ::openat(directoryFd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (duplicate < 0) {
         if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
         return false;
@@ -1105,6 +2192,85 @@ QString composeDetailedReport(const QString &managerText, const QVector<Standalo
     return manager + standalone;
 }
 
+int lockStandaloneRotation(int directoryFd, QString *error)
+{
+    const int fd = ::openat(directoryFd, ".standalone-rotation.lock",
+                            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        *error = QString::fromLocal8Bit(std::strerror(errno));
+        return -1;
+    }
+    struct stat status;
+    if (::fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) || status.st_nlink != 1) {
+        *error = QStringLiteral("Standalone rotation lock is not a regular file.");
+        ::close(fd);
+        return -1;
+    }
+    if (::flock(fd, LOCK_EX) < 0) {
+        *error = QString::fromLocal8Bit(std::strerror(errno));
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool rotateStandaloneSnapshots(int directoryFd, QString *error)
+{
+    QVector<QString> names;
+    if (!standaloneSnapshotNames(directoryFd, &names, error)) return false;
+    int count = names.size();
+    if (count < MaxStandaloneSnapshots) return true;
+
+    struct Candidate {
+        QString name;
+        struct stat status;
+    };
+    QVector<Candidate> candidates;
+    for (const QString &name : names) {
+        struct stat status;
+        if (::fstatat(directoryFd, QFile::encodeName(name).constData(), &status,
+                      AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(status.st_mode) && status.st_nlink == 1)
+            candidates.append(Candidate{name, status});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.status.st_mtim.tv_sec != b.status.st_mtim.tv_sec)
+            return a.status.st_mtim.tv_sec < b.status.st_mtim.tv_sec;
+        if (a.status.st_mtim.tv_nsec != b.status.st_mtim.tv_nsec)
+            return a.status.st_mtim.tv_nsec < b.status.st_mtim.tv_nsec;
+        return a.name < b.name;
+    });
+    for (const Candidate &candidate : candidates) {
+        QString issue;
+        const int lockFd = lockStandaloneSnapshot(directoryFd, candidate.name, &issue);
+        if (lockFd < 0) continue;
+        QByteArray bytes;
+        bool exists = false;
+        struct stat status;
+        QString instance;
+        QString applicationId;
+        const bool readOk = readStandaloneFile(directoryFd, candidate.name, &bytes, &exists, &issue,
+                                               &status);
+        const int headerEnd = bytes.indexOf('\n');
+        const bool unchanged = readOk && exists &&
+            status.st_dev == candidate.status.st_dev && status.st_ino == candidate.status.st_ino &&
+            status.st_mtim.tv_sec == candidate.status.st_mtim.tv_sec &&
+            status.st_mtim.tv_nsec == candidate.status.st_mtim.tv_nsec;
+        bool removed = false;
+        if (unchanged && headerEnd >= 0 && validStandaloneFileName(candidate.name, &instance) &&
+            parseStandaloneHeader(bytes.left(headerEnd), instance, &applicationId)) {
+            StandaloneSnapshot expected;
+            expected.device = status.st_dev;
+            expected.inode = status.st_ino;
+            removed = removeStandaloneFile(directoryFd, candidate.name, &issue, &expected);
+        }
+        ::flock(lockFd, LOCK_UN);
+        ::close(lockFd);
+        if ((removed || (readOk && !exists)) && --count < MaxStandaloneSnapshots) return true;
+    }
+    *error = QStringLiteral("Standalone snapshot limit reached; no safe snapshot could be rotated.");
+    return false;
+}
+
 bool flushStandaloneWriter()
 {
     QString path;
@@ -1172,14 +2338,10 @@ bool flushStandaloneWriter()
         ok = false;
         error = QStringLiteral("Standalone snapshot is not an ordinary file.");
     }
+    int rotationLockFd = -1;
     if (ok && !exists) {
-        QVector<QString> names;
-        if (!standaloneSnapshotNames(directoryFd, &names, &error)) {
-            ok = false;
-        } else if (names.size() >= MaxStandaloneSnapshots) {
-            ok = false;
-            error = QStringLiteral("Standalone snapshot limit reached.");
-        }
+        rotationLockFd = lockStandaloneRotation(directoryFd, &error);
+        ok = rotationLockFd >= 0 && rotateStandaloneSnapshots(directoryFd, &error);
         payload.prepend(standaloneHeaderLine(instance, applicationId));
     } else if (ok && qint64(status.st_size) + payload.size() > MaxReportBytes) {
         // Rare compaction: keep the newest half so the file stays bounded.
@@ -1230,6 +2392,10 @@ bool flushStandaloneWriter()
             ok = false;
             error = QString::fromLocal8Bit(std::strerror(errno));
         }
+    }
+    if (rotationLockFd >= 0) {
+        ::flock(rotationLockFd, LOCK_UN);
+        ::close(rotationLockFd);
     }
     ::flock(lockFd, LOCK_UN);
     ::close(lockFd);
@@ -1510,19 +2676,6 @@ bool writeText(const QString &text, QString *path, QString *error, bool standalo
         if (error) *error = QCoreApplication::translate("ErrorLog", "Log directory is unavailable.");
         return false;
     }
-    QLockFile allocationLock(QDir(directory).filePath(QStringLiteral(".standalone-diagnostic-allocation.lock")));
-    if (standaloneFile) {
-        if (!allocationLock.tryLock(0)) {
-            if (error) *error = QStringLiteral("Cannot reserve a standalone diagnostic file.");
-            return false;
-        }
-        const QStringList previous = QDir(directory).entryList(
-            QStringList() << QStringLiteral("StandaloneDiagnostic-*.txt"), QDir::Files | QDir::Hidden);
-        if (previous.size() >= 8) {
-            if (error) *error = QStringLiteral("Standalone diagnostic file limit reached; move or remove old test files.");
-            return false;
-        }
-    }
     QString unique = QUuid::createUuid().toString();
     unique.remove(QLatin1Char('{'));
     unique.remove(QLatin1Char('}'));
@@ -1545,21 +2698,31 @@ bool writeText(const QString &text, QString *path, QString *error, bool standalo
 
 void flushStandaloneFile()
 {
-    if (standaloneFilePath.isEmpty() || !ErrorLog::detailedCaptureEnabled() ||
+    if (standaloneFilePath.isEmpty() ||
         standaloneFileBusy.load(std::memory_order_acquire)) return;
     if (standaloneFileWorker.thread.joinable()) standaloneFileWorker.thread.join();
     const QString path = standaloneFilePath;
     standaloneFileBusy.store(true, std::memory_order_release);
     standaloneFileWorker.thread = std::thread([path]() {
-        QString text, error;
-        bool ok = ErrorLog::detailedReport(&text, &error);
-        if (ok) {
-            QSaveFile file(path);
-            const QByteArray contents = text.toUtf8();
-            ok = file.open(QIODevice::WriteOnly) &&
-                file.setPermissions(QFile::ReadOwner | QFile::WriteOwner) &&
-                file.write(contents) == contents.size() && file.commit();
-            if (!ok) error = file.errorString();
+        QString error;
+        if (ErrorLog::detailedCaptureEnabled()) {
+            QString text;
+            if (ErrorLog::detailedReport(&text, &error)) {
+                QSaveFile file(path);
+                const QByteArray contents = text.toUtf8();
+                if (!file.open(QIODevice::WriteOnly) ||
+                    !file.setPermissions(QFile::ReadOwner | QFile::WriteOwner) ||
+                    file.write(contents) != contents.size() || !file.commit())
+                    error = file.errorString();
+            }
+        }
+        QSaveFile sidecar(path + QStringLiteral(".scene-counts"));
+        const QByteArray counts = NativeSceneUnsupported::occurrenceReport().toUtf8();
+        if (!sidecar.open(QIODevice::WriteOnly) ||
+            !sidecar.setPermissions(QFile::ReadOwner | QFile::WriteOwner) ||
+            sidecar.write(counts) != counts.size() || !sidecar.commit()) {
+            if (!error.isEmpty()) error += QLatin1Char(' ');
+            error += QStringLiteral("Cannot write scene diagnostic sidecar: %1").arg(sidecar.errorString());
         }
         {
             QMutexLocker lock(&mutex);
@@ -1600,7 +2763,7 @@ void ErrorLog::record(const QString &source, const QString &message, bool error)
     }
     RecordingGuard guard;
     QMutexLocker lock(&mutex);
-    if (detailedCaptureEnabled()) appendOverlay(source, message);
+    const QStringList metrics = detailedCaptureEnabled() ? appendOverlay(source, message) : QStringList();
     if (standaloneSnapshotMode) {
         if (!MemoryLogBus::clientDetailedEnabled()) {
             appendStandaloneRepeatSummary();
@@ -1645,14 +2808,24 @@ void ErrorLog::record(const QString &source, const QString &message, bool error)
     const QString safe = safeEvent(source, message, error);
     if (MemoryLogBus::clientActive())
         MemoryLogBus::record(source, message, safe, error);
-    if (safe.isEmpty() || !initialized || !memoryDetailedEnabled) return;
-    const QString entry = QStringLiteral("[%1 UTC] [pid=%2] %3\n")
-        .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate))
-        .arg(QCoreApplication::applicationPid()).arg(safe);
-    recent += entry;
-    QString journalError;
-    if (!appendJournal(entry, &journalError))
-        std::fprintf(stderr, "Could not write shared diagnostic history: %s\n", qPrintable(journalError));
+    QStringList safeEvents;
+    if (!safe.isEmpty()) safeEvents.append(safe);
+    for (const QString &metric : metrics) {
+        if (safe == metric && message.trimmed() == metric) continue;
+        safeEvents.append(metric);
+        if (MemoryLogBus::clientActive())
+            MemoryLogBus::record(QStringLiteral("video-metrics"), metric, metric, false);
+    }
+    if (safeEvents.isEmpty() || !initialized || !memoryDetailedEnabled) return;
+    for (const QString &event : safeEvents) {
+        const QString entry = QStringLiteral("[%1 UTC] [pid=%2] %3\n")
+            .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate))
+            .arg(QCoreApplication::applicationPid()).arg(event);
+        recent += entry;
+        QString journalError;
+        if (!appendJournal(entry, &journalError))
+            std::fprintf(stderr, "Could not write shared diagnostic history: %s\n", qPrintable(journalError));
+    }
     if (recent.size() > MaxContext) {
         int cut = recent.size() - MaxContext;
         if (cut < recent.size() && recent.at(cut).isLowSurrogate()) ++cut;
@@ -2188,7 +3361,8 @@ bool ErrorLog::clearSavedLogs(int &removed, bool includeExports)
             if (fd >= 0) {
                 const QStringList logs = QDir(target).entryList(
                     QStringList() << QStringLiteral("AndroidCompatibilityLayer-*.txt")
-                                  << QStringLiteral("StandaloneDiagnostic-*.txt"),
+                                  << QStringLiteral("StandaloneDiagnostic-*.txt")
+                                  << QStringLiteral("StandaloneDiagnostic-*.txt.scene-counts"),
                     QDir::Files | QDir::NoSymLinks);
                 for (const QString &log : logs) {
                     const QByteArray name = QFile::encodeName(log);

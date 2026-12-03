@@ -23,7 +23,7 @@ static mg_jobj *strings(const char *const *items, int n)
 {
     mg_jobj *a = mg_dvm_new_array("[Ljava/lang/String;", n);
     int i;
-    for (i = 0; a && i < n; i++) a->u.oarr.v[i] = mg_dvm_new_string(items[i]);
+    for (i = 0; a && i < n; i++) mg_dvm_ref_store(&a->u.oarr.v[i], mg_dvm_new_string(items[i]));
     return a;
 }
 

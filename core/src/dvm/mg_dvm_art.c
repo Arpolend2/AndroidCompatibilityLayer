@@ -430,7 +430,7 @@ static void fill_mirror(mg_jobj *m, mg_dvm_class *c)
     for (k = c; k; k = k->super) flatten_interfaces(k, &all);
     if (all.n) {
         mg_jobj *table = mg_dvm_new_array("[Ljava/lang/Object;", all.n * 2);
-        for (i = 0; table && i < all.n; i++) table->u.oarr.v[2 * i] = mg_dvm_mirror(all.v[i]);
+        for (i = 0; table && i < all.n; i++) mg_dvm_ref_store(&table->u.oarr.v[2 * i], mg_dvm_mirror(all.v[i]));
         set_obj(m, "ifTable", table);
     }
     free(all.v);
@@ -703,12 +703,18 @@ N(Object_internalClone)
     if (o->kind == MG_J_PRIM_ARRAY || o->kind == MG_J_OBJ_ARRAY) {
         copy = mg_dvm_alloc_array(k, mg_dvm_array_length(o));
         if (!copy) return;
-        if (o->kind == MG_J_OBJ_ARRAY) memcpy(copy->u.oarr.v, o->u.oarr.v, sizeof(mg_jobj *) * o->u.oarr.len);
+        if (o->kind == MG_J_OBJ_ARRAY) {
+            mg_dvm_gc_ref_barrier(copy);
+            memcpy(copy->u.oarr.v, o->u.oarr.v, sizeof(mg_jobj *) * o->u.oarr.len);
+            mg_dvm_gc_ref_barrier_end(copy);
+        }
         else memcpy(copy->u.arr.data, o->u.arr.data, (size_t)o->u.arr.len * o->u.arr.esz);
     } else {
         copy = mg_dvm_alloc_object(k);
         if (!copy) return;
+        mg_dvm_gc_ref_barrier(copy);
         memcpy(mg_dvm_slots(copy), mg_dvm_slots(o), sizeof(mg_jvalue) * k->nslots);
+        mg_dvm_gc_ref_barrier_end(copy);
     }
     c->ret.l = copy;
 }
@@ -927,7 +933,7 @@ static mg_jobj *stack_elements(mg_jobj *trace)
         a[2].l = source ? mg_dvm_new_string(source) : NULL;
         /* -2 is how a StackTraceElement says "a native method". */
         a[3].i = (m->flags & DVM_ACC_NATIVE) ? -2 : v[2 * i + 1] >= 0 ? mg_dvm_dex_line(m, (u32)v[2 * i + 1]) : -1;
-        out->u.oarr.v[i] = mg_dvm_new("java/lang/StackTraceElement", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", a);
+        mg_dvm_ref_store(&out->u.oarr.v[i], mg_dvm_new("java/lang/StackTraceElement", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", a));
         if (!out->u.oarr.v[i]) return NULL;
     }
     return out;
@@ -1474,7 +1480,7 @@ N(DexFile_getClassNameList)
     for (i = 0, n = 0; out && i < total; i++) {
         mg_dvm_dex *d = NULL;
         const char *name = mg_dvm_defined_name(i, &d);
-        if (d && d->app) out->u.oarr.v[n++] = dotted(name);
+        if (d && d->app) mg_dvm_ref_store(&out->u.oarr.v[n++], dotted(name));
     }
     c->ret.l = out;
 }
@@ -1496,7 +1502,7 @@ N(VMClassLoader_getBootClassPathEntries)
     char jars[8][64];
     int n = boot_jars(jars, 8), i;
     mg_jobj *a = mg_dvm_new_array("[Ljava/lang/String;", n);
-    for (i = 0; a && i < n; i++) a->u.oarr.v[i] = mg_dvm_new_string(jars[i]);
+    for (i = 0; a && i < n; i++) mg_dvm_ref_store(&a->u.oarr.v[i], mg_dvm_new_string(jars[i]));
     c->ret.l = a;
 }
 
@@ -1514,7 +1520,7 @@ N(VMRuntime_properties)
     char locale[64];
     mg_jobj *a = mg_dvm_new_array("[Ljava/lang/String;", 1);
     snprintf(locale, sizeof(locale), "user.locale=%s", mg_locale_tag());
-    if (a) a->u.oarr.v[0] = mg_dvm_new_string(locale);
+    if (a) mg_dvm_ref_store(&a->u.oarr.v[0], mg_dvm_new_string(locale));
     c->ret.l = a;
 }
 N(VMRuntime_getTargetHeapUtilization) { c->ret.f = 0.75f; }
@@ -1637,7 +1643,7 @@ N(Class_getInterfacesInternal)
     int i;
     if (!k->nifaces) return;                                     /* null for none: the caller makes the empty array */
     a = mg_dvm_new_array("[Ljava/lang/Class;", k->nifaces);
-    for (i = 0; a && i < k->nifaces; i++) a->u.oarr.v[i] = mg_dvm_mirror(k->ifaces[i]);
+    for (i = 0; a && i < k->nifaces; i++) mg_dvm_ref_store(&a->u.oarr.v[i], mg_dvm_mirror(k->ifaces[i]));
     c->ret.l = a;
 }
 
@@ -1738,7 +1744,7 @@ static mg_jobj *multi_array(mg_dvm_class *array_class, const i32 *dims, i32 ndim
     i32 i;
     if (!a || ndims == 1) return a;
     for (i = 0; i < dims[0]; i++) {
-        a->u.oarr.v[i] = multi_array(array_class->component, dims + 1, ndims - 1);
+        mg_dvm_ref_store(&a->u.oarr.v[i], multi_array(array_class->component, dims + 1, ndims - 1));
         if (!a->u.oarr.v[i]) return NULL;
     }
     return a;
@@ -1819,13 +1825,16 @@ N(Unsafe_putLong) { store64((volatile i64 *)at(c->args[0].l, c->args[1].j), c->a
 N(Unsafe_getLongAt) { memcpy(&c->ret.j, (void *)(mg_addr)c->args[0].j, 8); }
 N(Unsafe_putLongAt) { memcpy((void *)(mg_addr)c->args[0].j, &c->args[1].j, 8); }
 N(Unsafe_getObject) { c->ret.l = *(mg_jobj **)at(c->args[0].l, c->args[1].j); }
-N(Unsafe_putObject) { *(mg_jobj **)at(c->args[0].l, c->args[1].j) = c->args[2].l; }
+N(Unsafe_putObject) { mg_dvm_ref_store((mg_jobj **)at(c->args[0].l, c->args[1].j), c->args[2].l); }
 
 N(Unsafe_compareAndSwapInt) { c->ret.z = mg_atomic_cas((volatile i32 *)at(c->args[0].l, c->args[1].j), c->args[2].i, c->args[3].i) == c->args[2].i; }
 N(Unsafe_compareAndSwapLong) { c->ret.z = mg_atomic_cas64((volatile i64 *)at(c->args[0].l, c->args[1].j), c->args[2].j, c->args[3].j) == c->args[2].j; }
 N(Unsafe_compareAndSwapObject)
 {
-    c->ret.z = mg_atomic_cas_ptr((void *volatile *)at(c->args[0].l, c->args[1].j), c->args[2].l, c->args[3].l) == (void *)c->args[2].l;
+    mg_jobj **slot = (mg_jobj **)at(c->args[0].l, c->args[1].j);
+    mg_dvm_gc_ref_barrier(slot);
+    c->ret.z = mg_atomic_cas_ptr((void *volatile *)slot, c->args[2].l, c->args[3].l) == (void *)c->args[2].l;
+    mg_dvm_gc_ref_barrier_end(slot);
 }
 
 N(Unsafe_arrayBaseOffset) { c->ret.i = (i32)MG_DVM_HEADER; }

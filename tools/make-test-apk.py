@@ -17,6 +17,7 @@ ANDROID_NS = 'http://schemas.android.com/apk/res/android'
 ATTR_IDS = {
     'versionCode': 0x0101021b, 'versionName': 0x0101021c, 'minSdkVersion': 0x0101020c, 'targetSdkVersion': 0x01010270,
     'label': 0x01010001, 'hasCode': 0x0101000c, 'name': 0x01010003, 'value': 0x01010024,
+    'screenOrientation': 0x0101001e,
 }
 TYPE_STRING, TYPE_INT, TYPE_BOOL = 0x03, 0x10, 0x12
 
@@ -81,6 +82,7 @@ def main():
     p.add_argument('--abi', default='armeabi-v7a')
     p.add_argument('--lib', action='append', default=[])
     p.add_argument('--asset', action='append', default=[])
+    p.add_argument('--landscape', action='store_true')
     a = p.parse_args()
 
     m = Manifest()
@@ -88,7 +90,10 @@ def main():
     m.start('uses-sdk', [('minSdkVersion', 'i', 16), ('targetSdkVersion', 'i', 28)])
     m.end('uses-sdk')
     m.start('application', [('label', 's', a.label), ('hasCode', 'b', False)])
-    m.start('activity', [('name', 's', 'android.app.NativeActivity')])
+    activity = [('name', 's', 'android.app.NativeActivity')]
+    if a.landscape:
+        activity.append(('screenOrientation', 'i', 0))
+    m.start('activity', activity)
     m.start('meta-data', [('name', 's', 'android.app.lib_name'), ('value', 's', a.lib_name)])
     m.end('meta-data')
     m.start('intent-filter', [])

@@ -28,6 +28,14 @@ where; **expected** and **not verified** mean what they say.
 
 ## What is there
 
+Compose popup menus and menu-like dialogs use the native menu bridge only when
+their accessibility semantics can be represented completely. Unsupported
+interactive content, incomplete trees, excessive item counts or oversized
+messages keep the whole Android menu instead of dropping actions. If an open
+native menu becomes unsupported, it is closed and the Android window restored.
+A dialog with only one action and no message also remains Android: its semantics
+cannot establish that it is a complete menu rather than a partial composition.
+
 | | |
 |---|---|
 | `core/src/dvm/mg_dvm.h` | the interface: start (two ways), add DEX files, register native methods, call, exceptions, tracing |
@@ -1700,11 +1708,245 @@ only when `mg_lock_try` fails), and its instructions executed (the
 interpreter counts in a local and hands the count to the thread at each call
 of a native method and each return to C). What passed since the mark before
 is added to the part of the frame it was spent in. Nothing is logged per call
-or per frame. The cost is:
+or fast frame; slow traversals have the bounded trace described below. The cost is:
 - an addition per instruction;
 - two readings of the clock per call of the shell's drawing;
 - three native calls a frame;
 - for native methods and allocations, almost nothing (see below).
+
+**Slow-frame trace (always on).** In addition to the aggregate meter,
+`slow frame:` identifies a traversal taking at least 50 ms by `run_ns` and
+`id`, with monotonic nanosecond boundaries for layout, draw and completion.
+It reports wall time and actual main-thread CPU time for each phase;
+`cpu_available=0` means the host could not read that clock. Wait, monitor,
+host-drawing and present deltas are overlapping counters, not extra phases
+to add to wall/CPU time. Native and allocation cost estimates in the older
+aggregate meter remain estimates.
+
+The existing hot sampler retains at most eight Java stack snapshots for a
+slow traversal, no more often than every 50 ms after its first 50 ms.
+Only the sampled thread is briefly suspended, under a nonblocking attempt
+at the VM lock; nothing is allocated or logged while it is suspended.
+`slow frame stack:` carries the same frame identity, the sampled phase and
+monotonic capture/resume times. Each snapshot holds at most 12 Java frames,
+split into groups of four (`from`) to fit the core logger's line limit;
+overlong class/method names have an explicit `...` suffix.
+`probe_ms` is the sum of those suspension
+windows and exposes the diagnostic perturbation; failed captures count as
+`missed`. These are sampled Java stacks, not a continuous call trace or
+native/GPU backtraces. A frame completing before a sample may have none.
+At most two detailed slow-frame reports are queued per five seconds, with
+a four-entry queue; later reports count omitted traversals in `suppressed`.
+Formatting and logging run on the sampler, not the UI thread. The test
+overlay displays only the numeric frame summary, never raw stack names.
+`text_calls` counts the text-measurement bridge calls (`txMeasure`, `txMetrics`,
+`txBounds`, `txBreak` and `txWidths`) made on the app thread during that
+traversal. It is a call count, not time spent measuring text.
+`slow frame sched:` follows with the same `run_ns`/`id` where the host counts
+them per thread (Linux `getrusage(RUSAGE_THREAD)`): the app thread's voluntary
+context switches (it blocked on I/O, a lock or a sleep), involuntary ones (it
+was preempted), and its minor and major page faults during the traversal. They
+explain wall time that is not CPU time, but are counts, not durations. The test
+overlay appends them to the frame's line as `waits`, `preempted` and
+`faults minor/major`.
+
+`gfx: frame-probe v=1` breaks down a native `Gfx.frame` submission into
+exclusive setup, end-record, preparation, snapshot, renderer-lock acquisition,
+previous-renderer wait, validation, publication and inline-render phases.
+Their sum is `total_ns=end_ns-start_ns`; `cpu_ok=0` marks an unavailable
+thread CPU clock. `seq` is a native submission sequence, not the Java traversal
+`id`. Correlate the monotonic `start_ns..end_ns` interval with `slow frame:`
+rather than equating those counters. `prev_seq` identifies the preceding
+renderer observed by this submission. Queued `end_ns` is the logical handoff
+boundary immediately before releasing the renderer lock, not a timestamp
+after returning to Java.
+
+Optional `snapshot_lock_ns`, `snapshot_writer_ns` and `snapshot_settle_ns`
+break down time nested within snapshot: acquiring its pool/node/bitmap locks,
+waiting for bitmap writers, and `bm_settle` including its own synchronization
+and readback. They are wall times, not GPU execution times. The three do not
+cover all snapshot work and must not be added to the producer's total.
+Older v1 records omit these fields. Measuring individual lock acquisitions
+adds clock-read overhead proportional to visited nodes and bitmaps.
+
+Associated `gfx: frame-render v=1` records identify the current or previous
+renderer by `parent_seq`, `role` and its own `seq`. Replay and presentation
+sum to renderer execution time; queued dispatch is the separate interval from
+producer handoff to renderer start. A synchronous renderer has
+`producer_end_ns=0` and is nested in the producer's `inline_ns`: do not add it
+again. Presentation here is the
+host callback, not proof of a physical display swap or GPU completion.
+The last drain's logger interval and its intersection with dispatch are
+reported separately, not as a cumulative history of logger delays.
+
+A producer, renderer execution or dispatch interval of at least 50 ms
+qualifies for the fixed 16-sample queue. `dropped` counts lost samples.
+There is no per-frame formatted UI log. The overlay shows the producer's
+largest exclusive phase, missing CPU-clock state, lost samples and associated
+renderer timings; complete numeric records remain in the safe report.
+The consumer emits at most one sample, up to three lines, per drain, after
+clearing renderer busy state and releasing its lock. Producer output follows
+associated renderer lines so it remains at the bottom of the clipped overlay.
+A blocking sink can still delay the next renderer's dispatch; `log_overlap_ns`
+exposes that intersection. Without a RenderThread, buffered probes require
+the raw drain API to be called by an external background consumer; they are
+never automatically logged by the UI.
+`bitmap_bytes` measures unique pinned source storage, not bytes copied;
+`outline_bytes` and `root_bytes` describe copied outline/root command data.
+These probes do not time QML control updates, Qt scene-graph rendering or
+the GPU directly. The graphics-native and ErrorLog host targets exercise
+accounting and reporting; identifying device spikes still requires a new
+device run with the instrumented runtime.
+
+`gc interval:` uses the same monotonic clock for STW and both stops of an
+alongside collection: request, beginning to suspend threads, completion of
+suspension, completion of resume, and heap unlock. `request_ns` includes
+lock/preparation time; threads stop and resume at different instants within
+the reported boundaries. `stopped_ns..resumed_ns` is not the whole pause of
+each individual thread. `resumed_ns..heap_unlocked_ns` can block allocation
+but is not a world stop. Failed stops have `ok=0` and are still reported.
+The intervals are logged after resuming, including a sweep still in progress
+at a frame's end; correlate by timestamps, not log-line order or summed
+five-second totals.
+
+On a successful concurrent cycle without page write-watch, `gc barrier:` gives
+the first stop's `request_ns`, both stop windows (suspend begin through resume),
+the time from the second resume to heap unlock, the changed objects followed at
+the second stop (`pending_objects`, of which `fresh_objects` were made while it
+marked), and the alongside work: `precleaned_objects` changed objects followed
+in `preclean_rounds` rounds taking `preclean_ms` before the second stop, and
+`classes_alongside_ms`, the classes' statics and interned strings read and
+followed while the app runs rather than at the first stop, and `dirty_classes`,
+the classes the statics' barrier noted and the second stop read again, and
+`marked_alongside_ms`, the time from the first stop's end to the second stop's
+request (everything marked while the app runs). The last interval
+is not a UI stop. When the sweep runs alongside the app, the line also carries
+`sweep_alongside_ms` (the collector's threads sweeping while the app runs and
+allocates), `sweep_end_locked_ms` (the heap locked again to publish the last
+free lists and report) and `decommitted_blocks` (spare blocks returned to the
+system after the heap lock was let go); the time to heap unlock is then only
+the sweep's start. All three are 0 when the sweep ran under the heap lock.
+`gc interval:` is retained in the numeric report only; the
+overlay shows a one-line `GC stops` summary of `gc barrier:` (with `dirty
+classes N`, `marked alongside N ms` and the heap locked after resume, swept
+alongside and end locked times when the line carries them, `to stop N/N ms,
+resume N/N ms`, `held without a signal N of N threads` and
+`unchanged DVM stacks skipped N`).
+
+Stopping the threads: `first_to_stop_ms`/`second_to_stop_ms` are each stop's
+time from asking to the last thread stopped, `first_resume_ms`/`second_resume_ms`
+from the first thread let go to the last one running, and
+`threads_stopped`/`threads_held` the second stop's threads and how many of them
+were held where they waited, with no signal. The collector asks every
+thread first and then waits for each (a pipeline, not one thread's signal
+round trip after another). A thread blocked on a contended monitor or in
+`Object.wait` is in a safe region (`mg_dvm_gc_blocking`): it touches no heap
+there, its registers are saved on its own stack above the region's mark, so the
+collector takes it where it waits with one atomic exchange, no signal and no
+wake-up, and scans its stack up to that mark. Such a thread that leaves its
+wait while held waits on a futex until it is let go; a mark outside the
+thread's current stack (an alternate stack) falls back to the signal. The
+monitor waits use `mg_dvm_gc_blocking_frames_stable`: when the same wait region
+is held at both stops, its DVM frame stack has not changed since the first
+stop marked it, so the second stop skips that frame-stack scan. The C stack
+and exact roots are still scanned. A new wait or a different region has a
+different epoch and is scanned normally; bionic safe regions never use this
+optimization. `dvm_stacks_skipped` in `gc barrier:` counts the second stop's
+DVM frame stacks omitted this way. The
+waits of the bionic layer are safe regions too (`mg_gblocking`) for a thread
+the runtime knows (a Java thread, or a native one attached through JNI):
+`mg_gwait` (pthread mutexes, conditions, semaphores, joins, `futex`, the
+ALooper's wait), `mg_gsleep` (`nanosleep`, `usleep`), `sigsuspend` and the
+descriptor waits (`poll`, `epoll_wait`, `select`, blocking sockets, pipes and
+`eventfd`). A guest signal handler still runs outside the region. A descriptor
+wait lets go of the I/O lock inside the region, so a thread held as it comes
+out keeps no other thread from I/O. The logs'
+`N threads stopped (M held where they waited)` counts them.
+`gc-watch-test stops` (200 threads, 160 waiting on a monitor, 40 on a host
+condition) went from 3.5 ms to stop, 7.4 ms paused and 3.3 ms to resume
+(median, signals only) to 0.8, 2.0 and 0.8 ms; `gc-watch-test safe` checks
+objects held only by the frames of threads waiting in `Object.wait`, in
+`mg_gwait` and in a descriptor wait through 400 collections, including DVM
+frame roots retained while the same monitor wait spans both stops.
+When a stop takes over 10 ms, `gc: slow to stop:` names the last thread once
+the world runs again (the overlay shows its times, not its name).
+
+Sweep alongside the app: after the second stop nothing marks any more (the
+barrier is off, nothing is made black), so the dead are fixed. The collector
+takes the dead large objects off their list, notes the arenas and lets the
+heap lock go. Each sweeping thread takes a block under the heap lock, clears
+its dead from `inuse` and its marks, and outside the lock calls the dying
+hooks, poisons the cells and chains them; the chain is put on the block's free
+list the next time the lock is held, so the allocator, which gives out only
+the free list and fresh cells, never sees a dead cell before then. A cell
+given out from a block not swept yet is marked, so the sweep keeps it; blocks
+made meanwhile are taken as swept. Threads that went over the allocation
+budget still wait for the cycle's end. `tools\gc-watch-test.ps1` runs
+`gc-watch-test sweep` (threads replacing and checking objects through 120
+collections, poisoned on alternate rounds); without that mark it faults.
+
+Preclean: a store's barrier notes its object after the store, behind a full
+fence; preclean takes each note (atomic exchange, then a fence) before reading
+the object, so a store racing it is noted again. A thread stopped between its
+store and the note has the slot in `gc_slot`, read at the second stop. Objects
+made while marking are filled by the runtime without the barrier and are only
+followed at the second stop; strings, primitive arrays and objects of classes
+with no reference fields are not noted (`fresh_objects` counts the others),
+there being nothing in them to follow. Large objects (over 2 KB, outside the
+blocks) are noted by the barrier like small ones, so the second stop follows
+only the noted ones rather than every marked large object again.
+The second stop's noted objects are shared by the collector's threads (the
+large objects one part, then an arena each), each marking on from what it
+followed; the `changed objects` time of `gc: alongside the app` then includes
+what they reach (its `what they reach` is about 0), as with written pages.
+`MEGLER_GC_VERIFY_LARGE=1` (tests) reads every marked large object after that
+second mark and says `gc: large verified: N missed`; `tools\gc-watch-test.ps1`
+moves an old object into a large array once the collector has followed it and
+clears its old slot, and without the array's note it is freed. The first stop no longer reads the classes or
+interned strings: they are read in small parts under the runtime lock while the
+app runs. A reference stored into a class's statics while the barrier is on
+(sput-object in the interpreter and compiled code, the runtime's, JNI's and
+reflection's stores, class initialisation, a class linked or its `Class` object
+made) notes the class once; the second stop reads only the noted classes
+again, and the class a stopped thread was storing into (`gc_class`), instead
+of every class's statics. `MEGLER_GC_VERIFY_STATICS=1` (tests) reads all of
+them after that second mark and says `gc: statics verified: N missed`.
+`tools\gc-watch-test.ps1` moves an old object into a static after its class
+was read and before the collector reaches it otherwise, by the runtime's store
+and by compiled and interpreted sput-object; without the class's note it is
+freed. A
+string interned meanwhile is marked as it is put in, and
+when the strings' table grew meanwhile the second stop reads it again.
+
+On successful STW collections, `gc breakdown:` carries that same
+`request_ns`, the runtime's numeric collector thread ID (local to that run)
+and whether it was designated as the main thread. `main=0` can also mean
+that main-thread registration has not yet happened. `root_wall_sum_ms` and `root_cpu_sum_ms` sum
+worker time scanning class and interned-string roots; `graph_wall_sum_ms` and
+`graph_cpu_sum_ms` sum worker time in shared graph-follow rounds and
+single-threaded drains. The segment counts count intervals, not distinct
+workers. Graph CPU includes coordination work inside those rounds. Workers
+may start following while others still scan roots: these
+worker sums overlap each other, may exceed elapsed pause time, and are not
+additive pause phases. Graph wall time includes idle/scheduling time and
+coordination; `wait_available=0` means actual worker wait time is not measured,
+and wall minus CPU is not a precise wait counter. `cpu_available=0` means at
+least one worker clock failed or could not be distinguished from zero; CPU
+sums then are partial and must not be interpreted as totals. `other_roots_ms`
+is elapsed time on the remaining exact roots, and `stacks_ms` elapsed time
+scanning conservative stacks, not the graphs reached from them. Overflow
+heap rescans, reference processing, stop/resume and sweep are not covered by
+the graph worker sums. The clocks are read at worker-round boundaries, not
+per object, and the line is formatted after the world resumes. Alongside
+collections have no breakdown; unavailable data is not reported as zero.
+The test overlay shows numeric worker sums only.
+
+Neither this trace nor QSG swap counts measure GPU
+execution or input-to-display latency. Between-frame input/messages and
+idle periods are excluded from the slow-traversal trigger.
+The host regression fixture is `tools/slow-frame-trace-test.ps1 -Output <new-directory>`;
+it exercises real suspended Java/native stacks, GC boundaries and bounded reporting
+without building or installing an application package.
 
 **Native methods and allocations are not timed on every call.** At first they
 were, each with two readings of `mg_time_monotonic_ns`, and that made the meter
@@ -1871,6 +2113,12 @@ for its progress bar. Android's renderer finds its damage node by node
   leaves out a node drawn once in the frame whose box, as the walk found it,
   is nowhere in the part.
 
+A scene screen (`Bitmap.meglerIsSceneOnly`, the GPU scene host) is drawn whole
+in every frame and its render pass does not cull by the walk's boxes, so
+`drawAll` skips the walk there: it measured text bounds on the main thread
+for nothing, and Bandcamp lost 60-85 ms of a frame in it (`Gfx.damage` in the
+slow-frame stacks).
+
 The flag `no-node-damage` draws the views' rectangles alone, as before. The
 log says every 5 s what the walk found (`gfx: the frame walk`) and how many
 nodes the render thread left out. The natives' test `test_walk` checks the
@@ -1878,6 +2126,177 @@ rectangles of each kind of change, and that every frame drawn in part by
 them equals the frame drawn whole. The hello app's `Layers` is a view drawn
 as Compose's is: its frames drawn in part must miss nothing and must not
 reach its own unchanged drawing.
+
+### Frame-path allocation reductions (Aurora, host checks)
+
+The framework removes avoidable Java garbage without changing GC thresholds:
+`Choreographer` reuses up to 64 typed callback records (cleared on dispatch,
+cancellation and failure), rather than allocating `Object[]` and boxing the
+deadline on every post. Vsync snapshots retain independent objects but use
+primitive fields instead of maps. `ViewGroup.dispatchDraw` reuses per-group
+child snapshots and primitive order buffers, with stable Z ordering, a separate
+snapshot for reentrant drawing and cleared view references after each pass.
+`MotionEvent.addBatch` saves history directly without temporary coordinate
+arrays; `split` no longer clones every pointer before selecting a subset.
+`StaticLayout` passes a plain String's start/end range to the existing text
+break JNI method instead of copying the remaining paragraph for each line.
+Styled text measurement and tab handling remain on their existing paths.
+`SpannableStringInternal.getSpans` counts matches and fills its typed result
+directly, retaining priority and insertion ordering without temporary lists.
+An empty query allocates only its empty result array. `StaticLayout.breakLine`
+does not separately query replacement spans: they are metric-affecting spans.
+In an isolated OpenJDK 21 check with escape analysis disabled, an empty span
+query allocated 64 B before and 16 B after; shaped-layout timing varied between
+runs. This is not a measurement of device layout latency.
+
+The Qt text host reuses one `QFontMetricsF` for the prefix measurements within
+each `text_break` or `text_widths` call. Prefix shaping and rounding remain
+unchanged; word breaking reuses matching prefix widths already measured for
+grapheme boundaries during the same call, and measures other prefixes normally.
+No metrics or widths are cached across calls. A Qt 5.15 host check
+with a substitute theme measured the same text-break fixture at about
+1.06 ms before and 0.83 ms after the prefix reuse. This is not a device measurement.
+
+Isolated checks on OpenJDK 21, with escape analysis disabled, compare the current
+sources against `HEAD`. These are host allocation measurements, not device
+frame-rate or GC-pause measurements:
+
+| Operation, after warm-up | Before | After |
+|---|---:|---:|
+| Frame callback post + dispatch | 56 B | 0 B |
+| Vsync callback post + dispatch | 656 B | 96 B |
+| Each of the three one-pointer batch overloads | 48 B | 0 B |
+| Split two pointers to one | 360 B | 240 B |
+| Draw a group with 80 children, no Z | 672 B/frame | 0 B/frame |
+| Draw a group with 80 children, mixed Z | 1328 B/frame | 0 B/frame |
+| Break a line from a 4096-character plain paragraph, starting at 64 | 4072 B/line | <1 B/line |
+
+`SpannableStringInternal.toString` retains one lazily created text snapshot per
+instance, rather than copying the whole character array on every styled-prefix
+measurement. `SpannableStringBuilder.replace` invalidates it before and after
+writing, including reentrant conversion and failed edits. Span and paint changes
+still affect measurement directly; no widths or layouts are cached. This retains
+one String until the next edit or the containing object's release. Live
+`ReplacementTransformationMethod` wrappers are not cached by this change.
+`tools\text-snapshot-test.ps1 -Jdk <JDK> -FrameworkClasses <classes>
+-Output <new-directory>` checks edits, watchers, spans and shaped layouts;
+`-Baseline` measures the corresponding sources from `HEAD`. Its host AWT shaping
+fixture is not the Aurora device font. Reduced allocations do not establish a
+stable layout-time or device frame-rate improvement.
+
+`Layout.drawText` does not premeasure an unspanned line when its original
+alignment is normal or left: `lineX` does not use that width. Drawing still
+shapes the text normally; other alignments and original Spanned text retain
+their measurement path. No widths or rendered text are cached.
+`tools\text-draw-measurement-test.ps1 -Jdk <JDK> -FrameworkClasses <classes>
+-Output <new-directory>` checks drawing positions, live text edits, clipping,
+ellipsis and styled text with host AWT shaping. Pass
+`-BaselineLayout <preserved-Layout.java>` for a before comparison. The fixture
+removes one extra shaping measurement per plain left-aligned line, not the
+shaping required to draw it. This does not establish a device frame-rate gain.
+
+`ResTable.StringPool` decodes UTF-8 directly from an array-backed buffer, respecting
+its slice offset and limit. Direct and read-only buffers retain their previous
+path, including memory-mapped APK resources. Keep decoding in its separate
+helper: putting both paths directly in `get` caused a direct-buffer regression
+in the host A/B fixture, which disappeared after extraction. This does not
+establish a DVM timing result. The isolated check
+`tools\resource-string-pool-test.ps1 -Jdk <JDK> -FrameworkClasses <classes>
+-Output <new-directory>` covers heap, sliced, direct and read-only inputs,
+malformed UTF-8, cache reuse and truncated buffers. Pass `-Baseline <ResTable.java>`
+to compare a preserved source snapshot.
+
+`ResTable.find` reuses the matching configurations for each resource type and
+device configuration, preserving their order and selecting an entry normally.
+Weak configuration keys avoid retaining discarded configurations; a split merge
+rebuilds the matching list. It also keeps the entry chosen for each entry
+number under the same type, device configuration, configuration count and type
+name, including the absence of one, and returns a copy so callers cannot alter
+the kept entry. A split merge or a renamed type discards those choices. The
+choices are read and written under the type's lock: the DVM gives volatile and
+final fields no memory barriers, while its monitors use the host mutex, so
+another thread never sees a kept entry before its fields. A type with a single
+configuration is chosen directly without the lock.
+`ResourcesImpl` keeps its configuration object when an update leaves the
+configuration unchanged, so these choices survive repeated identical updates.
+The first reuse logs `ACL resources: entry choice cache hit`, shown in the test
+overlay. The same host test compares resource selection with
+the previous scan across configurations, offset encodings and split merges; its
+optional `-Apk <paths>` also compares first and repeated selections from real
+resource tables.
+Host timings of configuration selection do not establish device frame-time gains.
+
+`BitmapFactory.decodeStream` uses `InputStream.available()` only after reading
+a full initial 16 KiB block, as an advisory initial buffer capacity capped at
+64 KiB. Reads, not the hint, still determine EOF. Zero or negative hints retain
+the previous growth path; unsupported or failed size estimates are logged and
+do not abort decoding. An overestimate can reserve unnecessary space within
+that cap. `tools\bitmap-stream-test.ps1 -Jdk <JDK> -FrameworkClasses <classes>
+-Output <new-directory>` checks partial reads, size boundaries, misleading or
+failed hints, read failures, decoded bytes and stream ownership. Pass
+`-Baseline <BitmapFactory.java>` for a preserved source comparison. The host
+decoder is a stub: allocation reductions with a useful hint do not establish
+that real Glide streams provide one, or that device decoding or frames improve.
+
+Run `tools\frame-allocations-test.ps1 -Jdk <JDK> -Output <new-directory>`.
+`tools\viewgroup-allocations-test.ps1` and `tools\text-allocations-test.ps1`
+also require `-FrameworkClasses <compiled-framework-classes>`. All three accept
+`-Baseline` to measure sources from `HEAD` without enforcing the new budgets.
+The fixtures cover callback ordering, cancellation, exceptions and retained
+vsync data; motion coordinates/history and split ownership; drawing order,
+tree mutation, reentrant drawing and cleared snapshots; and bounded text ranges.
+Native painting and real Handler message allocation are intentionally excluded.
+The one-time `frame allocations:` log line identifies these active paths.
+No APK-specific logic, feature switches, RPM build or deployment is involved.
+Reaching 48 fps and shortening the observed device GC pauses remain unverified.
+Merely increasing the allocation budget postpones collection; it does not fix
+the long mark/sweep pause.
+
+### Bitmap canvas submission (Aurora, host checks)
+
+`bm_flush` and sibling-canvas submission in `cv_changes` clear pending canvas
+work after calling the host's flush, even when an older scene pins the bitmap.
+Opening another canvas without drawing must not submit the same work again.
+This does not mark the bitmap's CPU pixels current: `gpu_dirty`, readback and
+copy-on-write snapshot ownership remain separate, and a new draw marks work
+pending again. The core target `android_compatibility_layer_gfx_native_test`
+checks the pinned snapshot, repeated canvas creation and subsequent writes.
+Host flush counts establish redundant submissions, not their cost on the device.
+
+Full CPU replacement in `bmEraseMemory` and the CPU fallback of `bmErase`
+reserves the writer and preserves pending scene snapshots before flushing prior
+drawing. It then replaces the pixels without reading the discarded GPU image
+back to the CPU, and notifies the host of the CPU change. Partial writes and
+pixel reads still materialize the GPU image. The same native target checks
+clear and premultiplied fills, clipped canvases, failing readback, pending
+snapshots and legacy hosts that write pixels during flush. The required flush
+remains; this does not establish that GPU synchronization or the observed
+`Gfx.frame` device spike has been eliminated.
+
+### Concurrent collection without page write-watch
+
+The protection-based POSIX write-watch experiment has been removed. POSIX
+`mg_mem_alloc_watched` reports unsupported, and `mg_mem_written_pages` returns
+`-1` without changing page protections. Aurora uses the existing conservative
+GC path rather than protecting Java heap pages or recovering their write faults.
+Where page write-watch is unavailable, concurrent marking uses a software
+reference barrier: reference stores and allocations record the changed objects
+for the second stop. It does not make heap pages read-only. Windows retains its
+kernel write watch and original reset ordering.
+
+The related fault probes, test application, watch registry, native-buffer
+pinning and stopped-reset workaround are no longer part of the checkout.
+Read-only crash diagnostics and the independent Java allocation optimizations
+remain; neither installs a write-fault recovery path.
+
+`tools\posix-gc-fallback-test.c` checks the unsupported-watch contract and
+ordinary cross-page writes without deliberate faults. Link the POSIX host
+with `-Wl,--wrap=mprotect` for this test: watch queries must not change protection.
+The existing `tools\gc-watch-test.ps1 -Output <new-directory>` remains a generic
+collector regression suite for references, finalization, JNI roots, native
+reference mutation and allocator reuse. Its explicitly requested concurrent
+collections exercise the software reference barrier on POSIX, not a page write
+watch. No device probes or deployment are needed for these host checks.
 
 ### Measured, not tests
 
@@ -4194,25 +4613,35 @@ theme are told to the core before an app starts (`megler_set_theme`;
 Megler's Settings choose (Theme: As Windows, Light, Dark). It is also
 Megler's own look.
 
-- Android's DeviceDefault and Material themes give the accent as their
-  `colorAccent`. So do AppCompat's when the app names no accent of its own
-  (`Resources`, overlaid: `accent_device_default_light`/`_dark`,
-  `accent_material_light`/`_dark`).
-- Material You's system colours (`android.R.color.system_accent1_*` to
-  `system_neutral2_*`, `SystemColors`) are made from the accent as Android 12
-  makes them from a wallpaper. `megler_palette_tone`
-  (`core/src/run/mg_palette.c`) is a port of material-color-utilities' HCT
-  (CAM16 hue and chroma, L* tone) and its core palette: accent 1 at the
-  seed's hue with a chroma of at least 48, accent 2 at 16, accent 3 at the hue
-  plus 60 at 24, neutrals at 4 and 8. A blue accent stays blue. A plain
-  CIE LCh palette turned the phone's #0000FF lavender.
+- Android colours come from the platform's and application's resource tables,
+  including DeviceDefault, Material and AppCompat `colorAccent`. The resource
+  resolver does not replace them with the host's accent or a generated palette.
+- Material You's Android 12+ `android:color/system_*` resources use a dedicated
+  native Aurora bridge (`MaterialYouColors`). `previewInstallThemeIcons` captures
+  two `Silica::Palette` instances, `DarkOnLight` and `LightOnDark`, and forwards
+  their actual background, text, highlight, selection and error colours through
+  `megler_set_material_you_colors` and `Native.materialYouColors`.
+  Semantic roles use the native colours; Android 12/13's intermediate tonal
+  slots interpolate between native anchors, without an HCT seed or fixed blue
+  fallback. Native palette changes update the snapshot and invalidate inflated
+  colour-state-list caches on their next lookup.
+- Only an explicit Material You system-colour request (including an app's
+  resource, style or XML reference to one) uses this bridge. Android 9's private
+  resources sometimes share those numbers: framework-origin references retain
+  their original table values. Resource/style/XML provenance, not a stack-trace
+  heuristic, selects the namespace. Application literals, selectors and tint
+  remain theirs. An unavailable native palette raises `Resources.NotFoundException`
+  with a diagnostic rather than inventing colours.
 - The night bit of `Configuration.uiMode` is the theme. An app's DayNight
   theme follows it.
 
-The test app `data` (`theme-accent`) is told a cobalt accent, #0063B1, and a
-light theme. DeviceDefault's `colorAccent` is #0063B1, `system_accent1_600` is
-#005FAD within one step, and the configuration is not night. The core's tests
-check the palettes against Material 3's baseline colours of #6750A4.
+The host test `core/tests/system-colors/AndroidColorResourcesTest.java` checks
+native light/dark roles, tonal anchors, named lookup, palette changes, preservation
+of application colours and selectors, and Android 9 ID collisions.
+`preview_theme_icon_test --colors-only` checks the real Silica palette slots
+and change notifications without requiring icon assets.
+The core's palette tests still cover the shell's Material rendering; they do
+not supply Android resource colours.
 
 ### Sound in the background
 
@@ -5267,6 +5696,12 @@ APK's `resources.arsc` for its label and icon up to 256 MB, `ARSC_MAX` in
 `apk/mg_apk.c`: Google Play services 26's is 88 MB, and at 64 MB it had its
 package's name and no icon.)
 
+`Resources.meglerXml` also reuses compiled APK XML by physical APK and path.
+Each open gets a new parser with its own position, namespace stack and resource
+owner; only the block, resource map and decoded names are shared. Layout-cache
+flushes discard these blocks. Bytes supplied by a custom `meglerFile` reader
+are not inserted in the shared APK cache.
+
 **Input.** A touch reaches the page through `View.onTouchEvent` like any
 view's. A tap on a field of the page focuses it, and Chromium's `ImeAdapter`
 asks for the keyboard through `InputMethodManager`, which is
@@ -5709,8 +6144,15 @@ keeps a local reference in a local, which is what local references are for.
 - *Large objects*, over 2 KB, are allocated one by one. They are kept in an
   array sorted by address, each with its mark bit.
 - "Is this word inside an object, and which one" is answered by the address.
-  The block's base is found from a sorted array of block bases (binary search;
-  some thousands of blocks for a gigabyte). The object is found by
+  The arena is found without a search or a lock: a table indexed by the
+  megabyte of the address holds the arena that starts in it, so the address is
+  in that one or in the one starting in the megabyte before. Below 4 GB it is
+  one flat table; above (a 64-bit host's arenas, all of KVADRA_T's at
+  `0x7f…`) it is pages of 16 GB, each made with the first arena in it and never
+  freed. Before, every such address took the arenas' lock and a binary search,
+  so the four markers, the write barrier and the stack scans queued on one
+  mutex. Only an arena past 2^48, which no host maps unasked, is still searched
+  under the lock. The object is found by
   `(address - first) / size` and the "allocated" bit. A large object is found
   by binary search over its sorted array.
 - Interior addresses count. A pointer to an array's elements keeps the array.
@@ -5856,8 +6298,9 @@ keeps a local reference in a local, which is what local references are for.
   lock. Its pause and the result are one line in the log ("gc: 41 ms, 212 MB
   live of 260, 48 MB freed, 3 threads stopped"), and the frame meter's line
   gets the time spent collecting.
-- *Alongside the app.* Where the heap's arenas are watched for writes, a
-  collection due to allocation marks alongside the app (`collect_alongside`):
+- *Alongside the app.* Where the heap's arenas are watched for writes, or
+  reference barriers are available, a collection due to allocation marks
+  alongside the app (`collect_alongside`):
   two short stops, the marking between them by the collector's thread and its
   helpers at the lowest priority while the app runs, what the app makes
   meanwhile made marked and kept. Its budget comes from what it *traced*: what
@@ -5912,12 +6355,17 @@ keeps a local reference in a local, which is what local references are for.
 **References, finalizers, queues.** libcore's `java.lang.ref.Reference` has a
 `referent` that ART treats specially, and so will this collector.
 - While marking, an object of a subclass of `Reference` has its `referent`
-  slot skipped and goes on a list.
+  slot skipped and goes on a list -- but a `SoftReference` in a collection
+  that keeps soft ones (every one but the collection before an
+  `OutOfMemoryError`, and so every one alongside the app) has its referent
+  followed as a strong reference's is: alongside the app rather than at the
+  second stop, and with the soft references that referent reaches kept too
+  (followed after marking, those were found too late and cleared as weak
+  ones).
 - After marking:
   - `WeakReference`: the referent is cleared if it is unmarked.
   - `SoftReference`: the same, but only in a collection that clears soft
-    references (before an `OutOfMemoryError`, or when the heap is past three
-    quarters of its limit).
+    references (before an `OutOfMemoryError`).
   - `PhantomReference`, `sun.misc.Cleaner` among them: cleared and enqueued
     when the referent is unmarked. `NativeAllocationRegistry` frees native
     memory through `Cleaner`.
@@ -6025,10 +6473,12 @@ cached UTF-8, the `fields` array of a stand-in object.
      `Object`'s that does more than return, as ART has it
      (`mg_dvm_gc_class_ready`).
    - While marking, a reference's `referent` is not followed: the reference
-     is noted unless it already waits to be enqueued (`pendingNext` set).
+     is noted unless it already waits to be enqueued (`pendingNext` set). A
+     soft one's is followed, as a strong one's, unless the collection is the
+     one before an `OutOfMemoryError`.
    - After the strong marking, in Java's order:
-     1. soft referents are kept, unless the collection is the one before an
-        `OutOfMemoryError`;
+     1. soft referents are kept (followed with the marking), unless the
+        collection is the one before an `OutOfMemoryError`;
      2. weak (and cleared soft) references whose referent nothing reached
         are cleared, and those with a queue join a ring through `pendingNext`;
      3. finalizable objects nothing reached are taken off their list and
@@ -6282,6 +6732,16 @@ on a looper thread of its own and takes it back with `next()`.
   said "measure and layout 15.3" per frame and "3 more" MB of objects every
   five seconds before; 0.0 and 0 after. The demos app checks that a layout of
   its list with the data unchanged asks the adapter for no row.
+- `android/widget/PopupMenu.java`, `PopupWindow.java` and `android/view/View.java`:
+  the existing Silica menu bridge receives the tap's screen point for
+  coordinate-positioned menus and for ordinary click-originated
+  `PopupMenu`/`MenuItem`-adapter menus. The Android source model and callbacks
+  remain authoritative, including AndroidX menu dispatch. The point is kept
+  only through the click callback and transformed through the view hierarchy;
+  the Silica popup is anchored to a one-pixel point there. Ordinary text lists,
+  action-view/provider rows and prompt-wrapped lists remain Android popups,
+  rather than being inferred as menus from their row appearance. Arbitrary
+  `PopupWindow.showAtLocation` content is not classified as a menu.
 - `android/os/Message.java`, seven methods that were signatures answering
   null or nothing: `obtain(Message)`, `copyFrom`, `getWhen`, `peekData`,
   `setCallback`, `setTarget`, `setWhat`. The first is the one that was felt.

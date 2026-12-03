@@ -35,8 +35,8 @@
 #        megler-framework-classes2.dex and on where the framework has outgrown
 #        one DEX file (65536 methods, fields or types)
 #
-# Nothing is rebuilt when the DEX file is newer than every source, unless
-# --force is given. Nothing is downloaded.
+# A verified content-addressed DEX bundle is reused unless --force is given.
+# Nothing is downloaded.
 #
 #   MEGLER_JDK          a JDK's folder (C:\Program Files\Java\jdk1.8.0_202)
 #   MEGLER_ANDROID_SDK  an Android SDK with build-tools 29.0.3 and
@@ -53,49 +53,78 @@ LIB="$SDK/platforms/$PLATFORM/android.jar"
 OVERLAY="$ROOT/core/framework-overlay"
 OUT="$ROOT/build/framework"
 DEX="$OUT/megler-framework.dex"
+CACHE="$OUT/.cache"
 FORCE=0
 [ "${1:-}" = --force ] && FORCE=1
+[ "$#" -le 1 ] && { [ "$#" = 0 ] || [ "$FORCE" = 1 ]; } || { echo "Usage: $0 [--force]" >&2; exit 2; }
 [ -x "$JDK/bin/javac" ] || [ -f "$JDK/bin/javac.exe" ] || { echo "no javac in $JDK (MEGLER_JDK)" >&2; exit 1; }
 [ -f "$D8" ] && [ -f "$LIB" ] || { echo "no build-tools/$BUILD_TOOLS/lib/d8.jar or platforms/$PLATFORM/android.jar in $SDK (MEGLER_ANDROID_SDK)" >&2; exit 1; }
 
-if [ "$FORCE" = 0 ] && [ -f "$DEX" ] && [ -z "$(find "$FW/src" "$FW/gen-src" "$FW/stubs" "$OVERLAY" "$0" "$ROOT/tools/framework-sources.py" -newer "$DEX" -type f -print -quit)" ]; then
-  echo "build/framework/megler-framework.dex is newer than its sources ($(( $(stat -c%s "$DEX") / 1024 )) KB)"
-  exit 0
+mkdir -p "$OUT"
+LOCK="$OUT/.framework-build-lock"
+mkdir "$LOCK" 2>/dev/null || { echo "Framework build already running or lock remains: $LOCK" >&2; exit 1; }
+WORK="$(mktemp -d "$OUT/.framework-work-XXXXXXXX")"
+trap 'rm -rf "$WORK"; rmdir "$LOCK"' EXIT
+mkdir -p "$WORK/stubs" "$WORK/classes" "$WORK/dex"
+# javac is a Windows program: it is given the lists as files, with drive letters and forward slashes.
+m() { cygpath -m "$1"; }
+cache() { python "$ROOT/tools/framework-cache.py" "$@"; }
+key() { cache key "$(m "$ROOT")" "$(m "$JDK")" "$(m "$D8")" "$(m "$LIB")"; }
+START=$SECONDS
+KEY="$(key)"
+echo "framework timing: fingerprint=$((SECONDS - START))s"
+
+START=$SECONDS
+python "$ROOT/tools/framework-sources.py" "$(m "$FW")" "$(m "$OVERLAY")" "$(m "$OUT")"
+echo "framework timing: sources=$((SECONDS - START))s"
+if [ "$FORCE" = 0 ]; then
+  START=$SECONDS
+  status=0
+  cache restore "$(m "$CACHE")" "$KEY" "$(m "$OUT")" || status=$?
+  if [ "$status" = 0 ]; then
+    [ "$KEY" = "$(key)" ] || { echo "Framework inputs changed during cache restore" >&2; exit 1; }
+    echo "framework timing: cache_restore=$((SECONDS - START))s"
+    exit 0
+  fi
+  [ "$status" = 1 ] || exit "$status"
 fi
 
-mkdir -p "$OUT"
-rm -rf "$OUT/stubs" "$OUT/classes" "$OUT/dex"
-mkdir -p "$OUT/stubs" "$OUT/classes" "$OUT/dex"
-# javac is a Windows program: it is given the lists as files, with drive letters and forward slashes.
-win() { sed -E 's|^/([a-zA-Z])/|\1:/|; s|.*|"&"|'; }
-m() { cygpath -m "$1"; }
-
-python "$ROOT/tools/framework-sources.py" "$(m "$FW")" "$(m "$OVERLAY")" "$(m "$OUT")"
-
-"$JDK/bin/javac" -nowarn -source 8 -target 8 -encoding UTF-8 -d "$(m "$OUT/stubs")" "@$(m "$OUT/stubs.arg")" 2> "$OUT/javac-stubs.log" \
+START=$SECONDS
+"$JDK/bin/javac" -nowarn -source 8 -target 8 -encoding UTF-8 -d "$(m "$WORK/stubs")" "@$(m "$OUT/stubs.arg")" 2> "$OUT/javac-stubs.log" \
   || { grep -v '^Note:\|^warning:' "$OUT/javac-stubs.log" | head -40 >&2; echo "javac failed on the stubs" >&2; exit 1; }
-"$JDK/bin/javac" -nowarn -source 8 -target 8 -encoding UTF-8 -Xmaxerrs 200 -cp "$(m "$OUT/stubs")" -d "$(m "$OUT/classes")" "@$(m "$OUT/sources.arg")" 2> "$OUT/javac.log" \
+echo "framework timing: javac_stubs=$((SECONDS - START))s"
+START=$SECONDS
+"$JDK/bin/javac" -nowarn -source 8 -target 8 -encoding UTF-8 -Xmaxerrs 200 -cp "$(m "$WORK/stubs")" -d "$(m "$WORK/classes")" "@$(m "$OUT/sources.arg")" 2> "$OUT/javac.log" \
   || { grep -v '^Note:\|^warning:' "$OUT/javac.log" | head -60 >&2; echo "javac failed (build/framework/javac.log)" >&2; exit 1; }
-(cd "$OUT/classes" && "$JDK/bin/jar" cf ../classes.jar .)
-echo "framework: $(find "$OUT/classes" -name '*.class' | wc -l) classes compiled"
+echo "framework timing: javac_classes=$((SECONDS - START))s"
+START=$SECONDS
+(cd "$WORK/classes" && "$JDK/bin/jar" cf ../classes.jar .)
+echo "framework timing: jar=$((SECONDS - START))s"
+echo "framework: $(find "$WORK/classes" -name '*.class' | wc -l) classes compiled"
 # The methods that are signatures alone, for the runtime to say when an app first calls one (tools/list-stubs.py).
-python "$ROOT/tools/list-stubs.py" "$(m "$OUT/classes")" "$(m "$OUT/sources.txt")" "$(m "$FW")" "$(m "$OVERLAY")" "$(m "$OUT/megler-stubs.txt")" \
+START=$SECONDS
+python "$ROOT/tools/list-stubs.py" "$(m "$WORK/classes")" "$(m "$OUT/sources.txt")" "$(m "$FW")" "$(m "$OVERLAY")" "$(m "$WORK/megler-stubs.txt")" \
   || { echo "tools/list-stubs.py failed" >&2; exit 1; }
+echo "framework timing: list_stubs=$((SECONDS - START))s"
 # --min-api 26 as the original: interfaces keep their default and static methods; lambdas become classes.
-"$JDK/bin/java" -cp "$(m "$D8")" com.android.tools.r8.D8 --release --min-api 26 --lib "$(m "$LIB")" --output "$(m "$OUT/dex")" "$(m "$OUT/classes.jar")" 2> "$OUT/d8.log" \
+START=$SECONDS
+"$JDK/bin/java" -cp "$(m "$D8")" com.android.tools.r8.D8 --release --min-api 26 --lib "$(m "$LIB")" --output "$(m "$WORK/dex")" "$(m "$WORK/classes.jar")" 2> "$OUT/d8.log" \
   || { head -40 "$OUT/d8.log" >&2; echo "d8 failed (build/framework/d8.log)" >&2; exit 1; }
+echo "framework timing: d8=$((SECONDS - START))s"
 # A DEX file holds 65536 methods, fields and types of each kind at most, and d8 writes another once the framework has
 # more (65514 methods in the first, 2026-11-08): the first is megler-framework.dex, the others megler-framework-
 # classes2.dex and on beside it, which the runtime adds after it (core/src/drivers/mg_java.c, add_framework_parts) --
 # none left of a build that wrote more of them.
-rm -f "$OUT"/megler-framework-classes*.dex
-mv "$OUT/dex/classes.dex" "$DEX"
+mv "$WORK/dex/classes.dex" "$WORK/megler-framework.dex"
 PARTS=1
-while [ -f "$OUT/dex/classes$((PARTS + 1)).dex" ]; do
+while [ -f "$WORK/dex/classes$((PARTS + 1)).dex" ]; do
   PARTS=$((PARTS + 1))
-  mv "$OUT/dex/classes$PARTS.dex" "$OUT/megler-framework-classes$PARTS.dex"
+  mv "$WORK/dex/classes$PARTS.dex" "$WORK/megler-framework-classes$PARTS.dex"
 done
-rm -rf "$OUT/dex" "$OUT/classes" "$OUT/stubs" "$OUT/classes.jar"
+START=$SECONDS
+[ "$KEY" = "$(key)" ] || { echo "Framework inputs changed during build; refusing to publish" >&2; exit 1; }
+cache publish "$(m "$CACHE")" "$KEY" "$(m "$WORK")" "$(m "$OUT")"
+echo "framework timing: publish=$((SECONDS - START))s"
 MORE=""
 if [ "$PARTS" = 2 ]; then
   MORE=" and a second DEX file of it (megler-framework-classes2.dex, $(( $(stat -c%s "$OUT/megler-framework-classes2.dex") / 1024 )) KB)"

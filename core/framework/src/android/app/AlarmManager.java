@@ -24,45 +24,129 @@ public class AlarmManager {
      * process has them alike.
      */
     private static final java.util.IdentityHashMap<PendingIntent, Runnable> sAlarms = new java.util.IdentityHashMap<>();
+    private static int sFiring;
     private static android.os.Handler sAlarmHandler;
     private static void schedule(PendingIntent op, long delay, long interval) {
         if (op == null) return;
+        schedule(op, delay, interval, megler.PersistentAlarms.save(op, delay, interval));
+    }
+    public static void meglerRestore(PendingIntent op, megler.PersistentAlarms.Record record) {
+        schedule(op, Math.max(0, record.due - System.currentTimeMillis()), record.interval, record, true);
+    }
+    public static void meglerUpdated(PendingIntent op, long delay, long interval, megler.PersistentAlarms.Record record) {
+        schedule(op, delay, interval, record);
+    }
+    private static void schedule(PendingIntent op, long delay, long interval, megler.PersistentAlarms.Record record) {
+        schedule(op, delay, interval, record, false);
+    }
+    private static void schedule(PendingIntent op, long delay, long interval, megler.PersistentAlarms.Record record,
+                                 boolean restoreOnly) {
         Runnable fire = new Runnable() {
+            private megler.PersistentAlarms.Record persisted = record;
+            private void finished(boolean sent) {
+                long attemptedRevision = persisted == null ? 0 : persisted.revision;
+                long nextDelay = interval;
+                boolean repeat = sent && interval > 0;
+                if (persisted != null) {
+                    if (sent) {
+                        try {
+                            persisted = megler.PersistentAlarms.complete(persisted);
+                            repeat = persisted != null;
+                            nextDelay = repeat ? Math.max(0, persisted.due - System.currentTimeMillis()) : 0;
+                        } catch (java.io.IOException failure) {
+                            android.util.Log.e("ACL", "ACL background: alarm acknowledgement failed", failure);
+                            repeat = true;
+                            nextDelay = 60000;
+                        }
+                    } else {
+                        android.util.Log.w("ACL", "ACL background: alarm receiver failed; retained");
+                        repeat = true;
+                        nextDelay = 60000;
+                    }
+                }
+                synchronized (sAlarms) {
+                    if (sAlarms.get(op) == this) {
+                        if (attemptedRevision != 0 && op.meglerAlarmRevision() != attemptedRevision)
+                            repeat = false;
+                        else if (persisted != null && sent)
+                            op.meglerSetAlarmRevision(persisted.revision);
+                        if (repeat) {
+                            if (!sAlarmHandler.postDelayed(this, op, nextDelay)) {
+                                sAlarms.remove(op);
+                                android.util.Log.e("ACL", "ACL background: alarm scheduling failed; retained");
+                            }
+                        }
+                        else sAlarms.remove(op);
+                    }
+                    sFiring--;
+                }
+                megler.AppRunner.backgroundWorkChanged();
+            }
             @Override public void run() {
                 synchronized (sAlarms) {
                     if (sAlarms.get(op) != this) return;
-                    if (interval <= 0) sAlarms.remove(op);
+                    sFiring++;
                 }
                 said(what(op), false, 0, 0, null);
-                try { op.send(); }
-                catch (PendingIntent.CanceledException e) {
-                    synchronized (sAlarms) { if (sAlarms.get(op) == this) sAlarms.remove(op); }
-                    megler.AppRunner.backgroundWorkChanged();
+                if (persisted != null) {
+                    boolean dispatched = false;
+                    try {
+                        if (op.meglerIsCanceled()) return;
+                        android.content.Intent intent = new android.content.Intent(op.meglerIntent());
+                        op.meglerConsumeOneShot();
+                        if (op.isBroadcast())
+                            megler.Broadcasts.sendForBackgroundDelivery(megler.ContextImpl.app(), intent, this::finished);
+                        else
+                            megler.Services.startForBackgroundDelivery(megler.ContextImpl.app(), intent, this::finished);
+                        dispatched = true;
+                    } finally {
+                        if (!dispatched) finished(false);
+                    }
                     return;
                 }
-                synchronized (sAlarms) { if (interval > 0 && sAlarms.get(op) == this) sAlarmHandler.postDelayed(this, op, interval); }
-                megler.AppRunner.backgroundWorkChanged();
+                boolean sent = false;
+                try {
+                    op.send();
+                    sent = true;
+                } catch (PendingIntent.CanceledException e) {
+                    android.util.Log.w("ACL", "ACL background: alarm failed");
+                } finally {
+                    finished(sent);
+                }
             }
         };
+        boolean accepted;
         synchronized (sAlarms) {
+            if (restoreOnly && sAlarms.containsKey(op)) return;
+            if (record != null) {
+                long revision = op.meglerAlarmRevision();
+                if (revision != 0 && revision != record.revision) return;
+                op.meglerSetAlarmRevision(record.revision);
+            }
             if (sAlarmHandler == null) sAlarmHandler = new android.os.Handler(android.os.Looper.getMainLooper());
             sAlarmHandler.removeCallbacksAndMessages(op);
             sAlarms.put(op, fire);
-            sAlarmHandler.postDelayed(fire, op, delay);
+            accepted = sAlarmHandler.postDelayed(fire, op, delay);
+            if (!accepted) sAlarms.remove(op);
         }
         megler.AppRunner.backgroundWorkChanged();
+        if (!accepted) {
+            android.util.Log.e("ACL", "ACL background: alarm scheduling failed; retained");
+            throw new java.util.concurrent.RejectedExecutionException("Alarm handler rejected scheduling");
+        }
         said(what(op), true, delay, interval, "a PendingIntent's");
     }
     /** PendingIntent.cancel: its alarm, if it has one, goes. */
     public static void meglerCanceled(PendingIntent op) {
+        megler.PersistentAlarms.cancel(op);
         synchronized (sAlarms) {
             if (sAlarms.remove(op) != null && sAlarmHandler != null) sAlarmHandler.removeCallbacksAndMessages(op);
         }
         megler.AppRunner.backgroundWorkChanged();
     }
     public static boolean hasPendingAlarms() {
-        synchronized (sAlarms) { if (!sAlarms.isEmpty()) return true; }
-        synchronized (sListened) { return !sListened.isEmpty() || !sTelling.isEmpty(); }
+        synchronized (sAlarms) { if (!sAlarms.isEmpty() || sFiring != 0) return true; }
+        synchronized (sListened) { return !sListened.isEmpty() || !sTelling.isEmpty() || sActiveListeners != 0; }
     }
     private static String what(PendingIntent op) {
         android.content.Intent i = op.meglerIntent();
@@ -107,18 +191,32 @@ public class AlarmManager {
                         if (sListened.get(listener) != this) return;
                     } else {
                         if (sTelling.get(listener) != this) return;
-                        sTelling.remove(listener);
                     }
+                    sActiveListeners++;
                 }
                 try { listener.onAlarm(); }
-                finally { megler.AppRunner.backgroundWorkChanged(); }
+                finally {
+                    synchronized (sListened) {
+                        if (sTelling.get(listener) == this) sTelling.remove(listener);
+                        sActiveListeners--;
+                    }
+                    megler.AppRunner.backgroundWorkChanged();
+                }
             };
-            if (executor != null) executor.execute(tell);
-            else (handler != null ? handler : main()).post(tell);
+            try {
+                if (executor != null) executor.execute(tell);
+                else if (!(handler != null ? handler : main()).post(tell))
+                    throw new java.util.concurrent.RejectedExecutionException("Alarm listener handler rejected delivery");
+            } catch (RuntimeException | Error failure) {
+                synchronized (sListened) { if (sTelling.get(listener) == this) sTelling.remove(listener); }
+                megler.AppRunner.backgroundWorkChanged();
+                throw failure;
+            }
         }
     }
     /* The listeners' alarms not yet gone off, and those gone off and not yet told (which cancel stops too). */
     private static final java.util.IdentityHashMap<OnAlarmListener, Listened> sListened = new java.util.IdentityHashMap<>(), sTelling = new java.util.IdentityHashMap<>();
+    private static int sActiveListeners;
     private static android.os.Handler sTimer, sMain;
     private static android.os.Handler main() { synchronized (sListened) { if (sMain == null) sMain = new android.os.Handler(android.os.Looper.getMainLooper()); return sMain; } }
     private void listen(int type, long at, long interval, String tag, OnAlarmListener l, android.os.Handler h, java.util.concurrent.Executor e) {
@@ -150,6 +248,7 @@ public class AlarmManager {
             if (sLines >= 40 || !sSaid.add(key)) return;
             sLines++;
         }
+        android.util.Log.i("ACL", set ? "ACL background: alarm scheduled" : "ACL background: alarm fired");
         android.util.Log.i("MeglerAlarms", set ? "\"" + tag + "\" set to go off in " + delay / 100 / 10.0 + " s" + (interval > 0 ? ", then every " + interval / 100 / 10.0 + " s" : "")
                 + " (" + how + ")" : "\"" + tag + "\" went off");
     }

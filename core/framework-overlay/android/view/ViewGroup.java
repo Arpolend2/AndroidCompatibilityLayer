@@ -201,6 +201,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         mChildren[index] = child;
         mChildrenCount++;
         child.mParent = this;
+        child.meglerSceneParentChanged();
         meglerListInvalid();
         if (child.hasFocus()) requestChildFocus(child, child.findFocus());
         if (mRoot != null) {
@@ -220,6 +221,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         System.arraycopy(mChildren, index, mChildren, index + 1, mChildrenCount - index);
         mChildren[index] = child; mChildrenCount++;
         child.mParent = this;
+        child.meglerSceneParentChanged();
         meglerListInvalid();
         /* a child detached from its parent stays attached to the window; one that never was joins it now, so the tree stays consistent */
         if (mRoot != null && !child.isAttachedToWindow()) child.dispatchAttachedToWindow(mRoot, getVisibility());
@@ -453,8 +455,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void recomputeViewAttributes(View child) {}
     public boolean getChildVisibleRect(View child, Rect r, Point offset) { return true; }
     public void focusableViewAvailable(View v) {}
-    public boolean showContextMenuForChild(View original) { return false; }
-    public boolean showContextMenuForChild(View original, float x, float y) { return false; }
+    public boolean showContextMenuForChild(View original) { ViewParent parent = getParent(); return parent != null && parent.showContextMenuForChild(original); }
+    public boolean showContextMenuForChild(View original, float x, float y) { ViewParent parent = getParent(); return parent != null && parent.showContextMenuForChild(original, x, y); }
     public ActionMode startActionModeForChild(View original, ActionMode.Callback cb) { return null; }
     public void requestDisallowInterceptTouchEvent(boolean d) { mDisallowIntercept = d; if (mParent != null) mParent.requestDisallowInterceptTouchEvent(d); }
     public boolean requestChildRectangleOnScreen(View child, Rect r, boolean immediate) { return false; }
@@ -474,7 +476,6 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public boolean onNestedPrePerformAccessibilityAction(View target, int action, Bundle args) { return false; }
     public int getNestedScrollAxes() { return 0; }
     public void requestFitSystemWindows() {}
-    public void createContextMenu(ContextMenu m) {}
     public boolean onRequestSendAccessibilityEvent(View child, android.view.accessibility.AccessibilityEvent e) { return true; }
     public CharSequence getAccessibilityClassName() { return ViewGroup.class.getName(); }
     public void setClipChildren(boolean c) { mClipChildren = c; invalidate(true); }
@@ -539,31 +540,77 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return all.get(Math.max(0, i - 1));
     }
 
+    // The marker is recorded in this group's list, not the indicator's list.
+    android.widget.ImageView mMeglerRefreshIndicator;
+    android.graphics.drawable.Drawable mMeglerRefreshDrawable;
+    boolean mMeglerRefreshRunning;
+    private View[] mDrawChildren;
+    private int[] mDrawOrder;
+    private boolean mDrawSnapshotInUse;
+
     // ---- drawing
     @Override protected void dispatchDraw(Canvas c) {
         int save = c.save();
         if (mClipToPadding) c.clipRect(mScrollX + mPaddingLeft, mScrollY + mPaddingTop, mScrollX + getWidth() - mPaddingRight, mScrollY + getHeight() - mPaddingBottom);
+        android.widget.ImageView refreshIndicator = megler.SwipeRefreshTarget.findIndicator(this);
+        mMeglerRefreshIndicator = refreshIndicator;
+        mMeglerRefreshDrawable = refreshIndicator != null ? refreshIndicator.getDrawable() : null;
+        mMeglerRefreshRunning = mMeglerRefreshDrawable instanceof android.graphics.drawable.Animatable
+                && ((android.graphics.drawable.Animatable) mMeglerRefreshDrawable).isRunning();
+        if (refreshIndicator != null && getWidth() > 0 && getHeight() > 0) {
+            int flags = (isEnabled() ? megler.Gfx.CONTROL_ENABLED : 0)
+                    | (refreshIndicator.getVisibility() == VISIBLE ? megler.Gfx.CONTROL_CHECKED : 0)
+                    | (mMeglerRefreshRunning ? megler.Gfx.CONTROL_ACTIVE : 0);
+            c.drawAuroraNativeControl(megler.Gfx.CONTROL_REFRESH_TARGET, mScrollX, mScrollY,
+                    getWidth(), getHeight(), 0, 0, flags, System.identityHashCode(this));
+        }
         int n = mChildrenCount;
-        View[] kids = mChildren.clone();
-        boolean order = mChildrenDrawingOrder;
-        // children with a higher Z draw later
-        int[] idx = new int[n];
-        for (int i = 0; i < n; i++) idx[i] = order ? getChildDrawingOrder(n, i) : i;
-        boolean anyZ = false;
-        for (int i = 0; i < n; i++) if (kids[idx[i]] != null && kids[idx[i]].getZ() != 0) { anyZ = true; break; }
-        if (anyZ) {
-            Integer[] o = new Integer[n]; for (int i = 0; i < n; i++) o[i] = idx[i];
-            final View[] k = kids;
-            java.util.Arrays.sort(o, (a, b) -> Float.compare(k[a].getZ(), k[b].getZ()));
-            for (int i = 0; i < n; i++) idx[i] = o[i];
+        boolean reusable = !mDrawSnapshotInUse;
+        View[] kids;
+        int[] idx;
+        if (reusable) {
+            if (mDrawChildren == null || mDrawChildren.length < mChildren.length) {
+                mDrawChildren = new View[mChildren.length];
+                mDrawOrder = new int[mChildren.length];
+            }
+            kids = mDrawChildren;
+            idx = mDrawOrder;
+            mDrawSnapshotInUse = true;
+        } else {
+            // A child can synchronously draw this group again; its outer snapshot must remain intact.
+            kids = new View[mChildren.length];
+            idx = new int[n];
         }
-        for (int i = 0; i < n; i++) {
-            View child = kids[idx[i]];
-            if (child == null) continue;
-            if (child.getVisibility() == VISIBLE || child.getAnimation() != null) drawChild(c, child, getDrawingTime());
+        System.arraycopy(mChildren, 0, kids, 0, n);
+        try {
+            boolean order = mChildrenDrawingOrder;
+            // children with a higher Z draw later
+            for (int i = 0; i < n; i++) idx[i] = order ? getChildDrawingOrder(n, i) : i;
+            boolean anyZ = false;
+            for (int i = 0; i < n; i++) if (kids[idx[i]] != null && kids[idx[i]].getZ() != 0) { anyZ = true; break; }
+            if (anyZ) {
+                // Stable insertion sort avoids boxing; child lists are usually already ordered by Z.
+                for (int i = 1; i < n; i++) {
+                    int child = idx[i], j = i - 1;
+                    float z = kids[child].getZ();
+                    while (j >= 0 && Float.compare(kids[idx[j]].getZ(), z) > 0) { idx[j + 1] = idx[j]; j--; }
+                    idx[j + 1] = child;
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                View child = kids[idx[i]];
+                if (child == null) continue;
+                if (child.getVisibility() == VISIBLE || child.getAnimation() != null) drawChild(c, child, getDrawingTime());
+            }
+            if (mDisappearingChildren != null && !mDisappearingChildren.isEmpty())
+                for (Object o : mDisappearingChildren.toArray()) drawChild(c, (View) o, getDrawingTime());
+        } finally {
+            java.util.Arrays.fill(kids, 0, n, null);
+            if (reusable) mDrawSnapshotInUse = false;
         }
-        if (mDisappearingChildren != null && !mDisappearingChildren.isEmpty())
-            for (Object o : mDisappearingChildren.toArray()) drawChild(c, (View) o, getDrawingTime());
+        if (refreshIndicator != null && getWidth() > 0 && getHeight() > 0)
+            c.drawAuroraNativeControl(megler.Gfx.CONTROL_REFRESH_TARGET_END, mScrollX, mScrollY,
+                    getWidth(), getHeight(), 0, 0, 0, System.identityHashCode(this));
         c.restoreToCount(save);
     }
     protected boolean drawChild(Canvas c, View child, long time) { child.drawFromParent(c, this); return false; }

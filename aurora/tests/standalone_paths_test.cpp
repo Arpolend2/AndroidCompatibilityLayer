@@ -157,6 +157,16 @@ int main(int argc, char **argv)
         if (!standalonePaths(otherId, otherId, otherRoot, otherStorage, &paths, &error, shared, &runtimeError) ||
             paths.androidRoot != QDir(otherRoot).filePath(QStringLiteral("android-runtime")) ||
             QFileInfo::exists(QDir(paths.androidRoot).filePath(QStringLiteral("app/webview/webview.apk")))) return 1;
+        object.insert(QStringLiteral("sharedRuntimeAbi"), QStringLiteral("2"));
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
+        if (standalonePaths(appId, appId, root, storage, &paths, &error, shared, &runtimeError) ||
+            runtimeError != StandaloneRuntimeError::Incompatible || error.isEmpty()) return 1;
+        object.insert(QStringLiteral("sharedRuntimeAbi"), QStringLiteral("1"));
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
         if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate) || marker.write("2\n") != 2) return 1;
         marker.close();
         if (standalonePaths(appId, appId, root, storage, &paths, &error, shared, &runtimeError) ||
@@ -192,6 +202,22 @@ int main(int argc, char **argv)
         if (standalonePaths(appId, appId, root, storage, &paths, &error) || error.isEmpty()) return 1;
         object.insert(QStringLiteral("fileDiagnostics"), true);
         object.insert(QStringLiteral("deniedPermissions"), QJsonArray() << QStringLiteral("unknown"));
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
+        if (standalonePaths(appId, appId, root, storage, &paths, &error) || error.isEmpty()) return 1;
+    }
+    {
+        QFile file(metadataPath);
+        if (!metadata(appId, package) || !file.open(QIODevice::ReadOnly)) return 1;
+        QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        object.insert(QStringLiteral("webView"), true);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
+        if (!standalonePaths(appId, appId, root, storage, &paths, &error) || !paths.webView) return 1;
+        object.insert(QStringLiteral("webView"), QStringLiteral("yes"));
         if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
             file.write(QJsonDocument(object).toJson()) < 0) return 1;
         file.close();

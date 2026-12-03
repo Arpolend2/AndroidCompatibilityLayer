@@ -177,13 +177,16 @@ public class StaticLayout extends Layout {
     private static int breakLine(CharSequence text, int start, int end, int avail, TextPaint paint) {
         if (start >= end) return end;
         boolean styled = text instanceof Spanned && ((Spanned) text).nextSpanTransition(start, end, MetricAffectingSpan.class) < end;
-        if (!styled && !(text instanceof Spanned && ((Spanned) text).getSpans(start, end, MetricAffectingSpan.class).length > 0) && !(text instanceof Spanned && ((Spanned) text).getSpans(start, end, ReplacementSpan.class).length > 0)) {
-            String s = text.subSequence(start, end).toString();
-            int tab = s.indexOf('\t');
-            if (tab < 0) {
-                int n = megler.Gfx.txBreak(s, 0, s.length(), avail + 0.5f, paint.mP, paint.meglerFace(), true);
-                if (n <= 0) n = Math.max(1, megler.Gfx.txBreak(s, 0, s.length(), avail + 0.5f, paint.mP, paint.meglerFace(), false));
-                return start + Math.min(n, s.length());
+        if (!styled && !(text instanceof Spanned && ((Spanned) text).getSpans(start, end, MetricAffectingSpan.class).length > 0)) {
+            // Spannable text keeps a cached snapshot until it is edited, so lines need not copy the paragraph tail.
+            boolean whole = text instanceof String || text instanceof SpannableStringInternal;
+            String s = whole ? text.toString() : text.subSequence(start, end).toString();
+            int from = whole ? start : 0, limit = from + end - start;
+            int tab = s.indexOf('\t', from);
+            if (tab < 0 || tab >= limit) {
+                int n = megler.Gfx.txBreak(s, from, limit, avail + 0.5f, paint.mP, paint.meglerFace(), true);
+                if (n <= 0) n = Math.max(1, megler.Gfx.txBreak(s, from, limit, avail + 0.5f, paint.mP, paint.meglerFace(), false));
+                return start + Math.min(n, end - start);
             }
         }
         // styled text: whole words while they fit

@@ -60,6 +60,23 @@ There is no automatic RPM creation or signing step. Build/deploy through the
 Aurora IDE/SDK using the stock spec. Do not package a staged tree with the PR's
 old `0.2.10` specs: they omit the shared runtime, ABI marker and CEF dependency.
 
+For an ARM64 RPM, use one `apptool build --arm64 --nosign --novalidate`
+with the stock spec; a separate preliminary ARM64 build is not needed. Keep
+the APK and runtime inputs described above in the source snapshot. Run
+`tools/aurora/release.ps1` with the RPM path, signing environment file and
+expected version-release to sign and verify the resulting package. The script
+does not deploy unless `-Deploy` is explicitly supplied; `-DryRun` does not
+sign or deploy. Use `-AlreadySigned` to retry checks or deployment for a
+previously signed package; signature verification remains mandatory. The
+script reports stage timings and checks the installed version after deployment.
+
+`tools/build-framework.sh` reports stage timings and caches the complete DEX
+and stub bundle under `build/framework/.cache`. Cache entries are keyed by the
+source trees, compiler and SDK inputs and scripts, and verified before reuse.
+`--force` rebuilds and compares a clean result to an existing matching entry.
+The framework DEX in the prepared Aurora runtime must still be updated from
+the build output before packaging when Java sources change.
+
 ## ARMv7 status
 
 The SDK must actually contain ARM hard-float Qt, Aurora WebView and CEF.

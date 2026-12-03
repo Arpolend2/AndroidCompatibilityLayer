@@ -45,8 +45,17 @@ public interface TextClassifier {
     java.lang.String WIDGET_TYPE_UNSELECTABLE_TEXTVIEW = "nosel-textview";
     java.lang.String WIDGET_TYPE_WEBVIEW = "webview";
     static java.lang.String typeToString(int p0) { return null; }
-    default android.view.textclassifier.TextClassification classifyText(android.view.textclassifier.TextClassification.Request p0) { return null; }
-    default android.view.textclassifier.TextClassification classifyText(java.lang.CharSequence p0, int p1, int p2, android.os.LocaleList p3) { return null; }
+    default android.view.textclassifier.TextClassification classifyText(android.view.textclassifier.TextClassification.Request p0) {
+        if (p0 == null) throw new NullPointerException("request");
+        FallbackDiagnostics.noteClassification();
+        return new TextClassification.Builder().build();
+    }
+    default android.view.textclassifier.TextClassification classifyText(java.lang.CharSequence p0, int p1, int p2, android.os.LocaleList p3) {
+        if (p0 == null) throw new NullPointerException("text");
+        if (p1 < 0 || p2 <= p1 || p2 > p0.length()) throw new IllegalArgumentException("Invalid classification range");
+        FallbackDiagnostics.noteClassification();
+        return new TextClassification.Builder().build();
+    }
     default void destroy() {}
     default android.view.textclassifier.TextLanguage detectLanguage(android.view.textclassifier.TextLanguage.Request p0) { return null; }
     default android.view.textclassifier.TextLinks generateLinks(android.view.textclassifier.TextLinks.Request p0) { return null; }
@@ -55,8 +64,33 @@ public interface TextClassifier {
     default void onSelectionEvent(android.view.textclassifier.SelectionEvent p0) {}
     default void onTextClassifierEvent(android.view.textclassifier.TextClassifierEvent p0) {}
     default android.view.textclassifier.ConversationActions suggestConversationActions(android.view.textclassifier.ConversationActions.Request p0) { return null; }
-    default android.view.textclassifier.TextSelection suggestSelection(android.view.textclassifier.TextSelection.Request p0) { return null; }
-    default android.view.textclassifier.TextSelection suggestSelection(java.lang.CharSequence p0, int p1, int p2, android.os.LocaleList p3) { return null; }
+    default android.view.textclassifier.TextSelection suggestSelection(android.view.textclassifier.TextSelection.Request p0) {
+        if (p0 == null) throw new NullPointerException("request");
+        FallbackDiagnostics.noteSelection();
+        return new TextSelection.Builder(p0.getStartIndex(), p0.getEndIndex()).build();
+    }
+    default android.view.textclassifier.TextSelection suggestSelection(java.lang.CharSequence p0, int p1, int p2, android.os.LocaleList p3) {
+        if (p0 == null) throw new NullPointerException("text");
+        if (p1 < 0 || p2 <= p1 || p2 > p0.length()) throw new IllegalArgumentException("Invalid selection range");
+        FallbackDiagnostics.noteSelection();
+        return new TextSelection.Builder(p1, p2).build();
+    }
+    final class FallbackDiagnostics {
+        private static boolean selection, classification;
+        private FallbackDiagnostics() {}
+        static synchronized void noteSelection() {
+            if (!selection) {
+                selection = true;
+                android.util.Log.i("NativeText", "ACL text selection: fallback preserves requested range");
+            }
+        }
+        static synchronized void noteClassification() {
+            if (!classification) {
+                classification = true;
+                android.util.Log.i("NativeText", "ACL text selection: fallback classification has no actions");
+            }
+        }
+    }
     public static abstract class EntityConfig implements android.os.Parcelable {
         protected EntityConfig() {}
     }

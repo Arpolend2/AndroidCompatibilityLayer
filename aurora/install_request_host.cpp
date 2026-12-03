@@ -40,6 +40,7 @@ megler_system_host InstallRequestHost::host()
     host.uninstall_app = m_other.uninstall_app ? uninstall : nullptr;
     host.permission = m_other.permission ? permission : nullptr;
     host.pick = m_other.pick ? pick : nullptr;
+    host.open_image = m_other.open_image ? openImage : nullptr;
     return host;
 }
 
@@ -94,6 +95,12 @@ bool MEGLER_CB InstallRequestHost::pick(void *user, const megler_pick_request *r
 {
     InstallRequestHost *self = static_cast<InstallRequestHost *>(user);
     return self->m_other.pick(self->m_other.user, request);
+}
+
+bool MEGLER_CB InstallRequestHost::openImage(void *user, unsigned id, const char *path, const char *mime)
+{
+    InstallRequestHost *self = static_cast<InstallRequestHost *>(user);
+    return self->m_other.open_image(self->m_other.user, id, path, mime);
 }
 
 void InstallRequestHost::completed(const QString &outcome, const QString &message,

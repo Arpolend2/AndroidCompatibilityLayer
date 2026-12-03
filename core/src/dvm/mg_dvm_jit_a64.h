@@ -844,7 +844,7 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
 }
 
 /*
- * const-class, the monitors, check-cast, instance-of, new-instance, new-array, aput-object: mg_dvm_jit_op(t, f, pc), which
+ * const-class, the monitors, check-cast, instance-of, new-instance, new-array, aput-object, sput-object: mg_dvm_jit_op(t, f, pc), which
  * does it on the frame's registers as the interpreter does; 1 back is an exception pending, 2 one it leaves to the interpreter.
  */
 static void emit_runtime(emitter *e, u32 pc)

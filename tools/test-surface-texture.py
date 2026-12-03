@@ -21,6 +21,7 @@ surface_source = subprocess.check_output(['git', 'show', 'HEAD:'+source], cwd=RO
 member_path = 'core/framework-overlay/android/graphics/SurfaceTexture.java.members'
 members = subprocess.check_output(['git', 'show', 'HEAD:'+member_path], cwd=ROOT).decode() if args.baseline else (ROOT/member_path).read_text()
 surface_source = surface_source[:surface_source.rfind('}')] + '\n' + members + '\n}\n'
+surface_source = surface_source.replace('private native void meglerFreeConsumer();', 'private void meglerFreeConsumer() {}')
 fixtures = {
     'android/graphics/SurfaceTexture.java': surface_source,
     'android/graphics/Bitmap.java': '''package android.graphics;
@@ -29,7 +30,7 @@ public class Bitmap {
  public int w,h,frame;
  public static Bitmap createBitmap(int w,int h,Config c){Bitmap b=new Bitmap();b.w=w;b.h=h;return b;}
  public int getWidth(){return w;} public int getHeight(){return h;}
- public void meglerSetRgba(long p){}
+ public void meglerSetRgba(long p,boolean opaque){}
 }''',
     'android/graphics/Canvas.java': '''package android.graphics;
 public class Canvas {
@@ -48,11 +49,13 @@ public class Canvas {
     'android/os/Looper.java': 'package android.os; public class Looper { public static Looper myLooper(){return null;} public static Looper getMainLooper(){return null;} }',
     'android/os/Handler.java': 'package android.os; public class Handler { public Handler(Looper l){} public void post(Runnable r){r.run();} }',
     'android/view/View.java': 'package android.view; public class View { public void postInvalidate(){} }',
+    'android/view/TextureView.java': 'package android.view; public class TextureView extends View { public boolean isOpaque(){return true;} public void meglerFrameShown(){} }',
+    'megler/Gfx.java': 'package megler; public class Gfx { public static void textureGone(int id){} }',
     'SurfaceCheck.java': '''import android.graphics.*;
 public class SurfaceCheck {
  static void check(boolean b,String why){if(!b)throw new AssertionError(why);}
  public static void main(String[] args){
-  SurfaceTexture t=new SurfaceTexture(0);t.setDefaultBufferSize(32,64);
+  SurfaceTexture t=new SurfaceTexture(false);t.meglerView=new android.view.View();t.setDefaultBufferSize(32,64);
   for(int i=0;i<240;i++){
    Canvas c=t.meglerLock(null);check(c.getWidth()==32&&c.getHeight()==64,"wrong buffer size");
    c.drawColor(i,PorterDuff.Mode.CLEAR);t.meglerPost(c);
@@ -66,10 +69,15 @@ public class SurfaceCheck {
   }
   check(Canvas.created==4&&Canvas.released==2,"resize did not retire both old canvases");
   Bitmap external=Bitmap.createBitmap(64,32,Bitmap.Config.ARGB_8888);external.frame=777;
+  int id=t.meglerGpuId();t.meglerGpuFrame(id,64,32);
+  check(t.meglerGpuNewest(),"GPU frame not selected");
   check(t.meglerPostBitmap(external)&&t.meglerFront().frame==777,"direct bitmap lost");
+  check(!t.meglerGpuNewest(),"GPU frame selected after bitmap fallback");
   check(Canvas.created==Canvas.released,"direct bitmap retained old canvases");
   for(int i=0;i<4;i++){
+   t.meglerGpuFrame(id,64,32);
    Canvas c=t.meglerLock(null);c.drawColor(900+i,PorterDuff.Mode.CLEAR);t.meglerPost(c);
+   check(!t.meglerGpuNewest(),"GPU frame selected after canvas fallback");
    check(t.meglerFront().frame==900+i,"canvas does not belong to its buffer after direct bitmap");
   }
   Canvas locked=t.meglerLock(null);int released=Canvas.released;t.release();

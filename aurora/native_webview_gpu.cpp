@@ -1,0 +1,101 @@
+#include "native_webview_gpu.h"
+#include "cef_cookie_store.h"
+#include <extensions/irendering.h>
+#include <extensions/iinputextension.h>
+#include <webview.h>
+#include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QScreen>
+#include <QTimer>
+#include <QVariant>
+#include <atomic>
+#include <memory>
+
+static void configureRendering(QQuickItem *item, Aurora::WebView::IRendering *rendering)
+{
+    const auto *screen = item->window() ? item->window()->screen() : QGuiApplication::primaryScreen();
+    const qreal hz = screen ? screen->refreshRate() : 0;
+    const int target = qIsFinite(hz) && hz >= 1 ? qRound(qMin<qreal>(60, hz)) : 0;
+    if (target) rendering->setFrameRate(target);
+    else qWarning("Native WebView: screen refresh rate unavailable; keeping SDK rate");
+
+    // Count texture notifications at the source without queuing a GUI event per frame.
+    auto frames = std::make_shared<std::atomic<unsigned>>(0);
+    QObject::connect(rendering, &Aurora::WebView::IRendering::viewTextureReady, item, [frames]() {
+        frames->fetch_add(1, std::memory_order_relaxed);
+    }, Qt::DirectConnection);
+    auto *sample = new QTimer(item);
+    sample->setInterval(2000);
+    auto clock = std::make_shared<QElapsedTimer>();
+    auto track = [item, frames, clock, sample]() {
+        sample->stop();
+        if (item->isVisible()) {
+            frames->store(0, std::memory_order_relaxed);
+            clock->start();
+            sample->start();
+        }
+    };
+    QObject::connect(sample, &QTimer::timeout, item, [frames, clock, target, idleReported = false]() mutable {
+        const qint64 ms = clock->restart();
+        const unsigned count = frames->exchange(0, std::memory_order_relaxed);
+        if (!count && idleReported) return;
+        idleReported = !count;
+        if (ms > 0) qInfo("Native WebView frames: textures=%u elapsed_ms=%lld target=%d",
+                          count, static_cast<long long>(ms), target);
+    });
+    QObject::connect(item, &QQuickItem::visibleChanged, sample, track);
+    track();
+}
+
+static Aurora::WebView::IInputExtension *inputExtension(QObject *item)
+{
+    auto *view = item->property("webViewImpl").value<Aurora::WebView::WebView *>();
+    return view && view->isValid() ? view->inputExtension() : nullptr;
+}
+
+static bool sendNativeWebViewTouch(QObject *item, NativeWebViewTouchPhase phase,
+                                   int pointer, double x, double y)
+{
+    auto *input = inputExtension(item);
+    if (!input) return false;
+
+    Aurora::WebView::TouchEvent event;
+    event.id = pointer;
+    event.x = x;
+    event.y = y;
+    switch (phase) {
+    case NativeWebViewTouchPhase::Press:
+        event.type = Aurora::WebView::TouchEventType::Press;
+        break;
+    case NativeWebViewTouchPhase::Move:
+        event.type = Aurora::WebView::TouchEventType::Move;
+        break;
+    case NativeWebViewTouchPhase::Release:
+        event.type = Aurora::WebView::TouchEventType::Release;
+        break;
+    case NativeWebViewTouchPhase::Cancelled:
+        event.type = Aurora::WebView::TouchEventType::Canceled;
+        break;
+    }
+    input->sendTouchEvent(event);
+    return true;
+}
+
+void installNativeWebViewGpuCheck()
+{
+    nativeWebViewProfileHandler() = requestGlobalCefCookiesAfterStartup;
+    nativeWebViewTouchSender() = sendNativeWebViewTouch;
+    nativeWebViewInputSource() = [](QObject *item) -> QObject * {
+        return inputExtension(item);
+    };
+    nativeWebViewGpuCheck() = [](QObject *item) {
+        auto *view = item->property("webViewImpl").value<Aurora::WebView::WebView *>();
+        auto *rendering = view ? view->renderingExtension() : nullptr;
+        auto *quickItem = qobject_cast<QQuickItem *>(item);
+        if (!quickItem || !rendering || !rendering->isAccelerated()) return false;
+        configureRendering(quickItem, rendering);
+        return true;
+    };
+}

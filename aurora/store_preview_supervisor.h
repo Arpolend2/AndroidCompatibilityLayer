@@ -20,6 +20,7 @@ public:
     bool start(QString *error);
     void stop();
 signals:
+    void processCreated(QProcess *process);
     void finished(int code, bool crashed);
 private:
     bool launch(QString *error);

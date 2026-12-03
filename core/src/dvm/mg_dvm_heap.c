@@ -46,6 +46,7 @@ typedef struct block {
     i32 cls;                           /* index into k_classes; -1: not in use yet */
     u32 cell, ncells, used, bump;      /* bytes a cell, cells it holds, cells in use, cells handed out from the start */
     u32 recip;                         /* 2^32 / cell, rounded up: a cell's index without a division (cell_index) */
+    u32 swept;                         /* the last sweep (g_sweep_epoch) that went over it, or began after it was made */
     u8 *first;                         /* the first cell */
     free_cell *free;                   /* cells given back, to hand out again */
     bool bare;                         /* a spare block whose memory past its first page went back to the host */
@@ -53,20 +54,23 @@ typedef struct block {
     struct block *next;                /* the next block of the same class that has room */
     u32 inuse[BITMAP_WORDS];
     /*
-     * The marks, BITMAP_WORDS of them, in memory of the arena's own outside its pages (add_arena): the collector writes them
-     * while it marks alongside the app, and a page of the arena written then is one it looks at again (the write watch).
+     * Mark and pending-reference bitmaps, stored outside the watched arena pages; and the objects made while a collection
+     * marks alongside the app (fresh), which the runtime may still fill without a barrier: those wait for the second stop,
+     * while the changed ones (pending) may be looked at before it (mg_dvm_heap_preclean).
      */
-    u32 *mark;
+    u32 *mark, *pending, *fresh;
 } block;
 #define MARK_BYTES (BITMAP_WORDS * sizeof(u32))
 
 typedef struct large {
     u8 *start;
     size_t size;
-    volatile i32 mark;
+    volatile i32 mark, pending, fresh;
 } large;
 
 static mg_lock g_heap_lock = MG_LOCK_INIT;
+/* Concurrent marking looks up objects while allocations can grow the sorted arena list; trimming waits for marking. */
+static mg_lock g_arenas_lock = MG_LOCK_INIT;
 /*
  * The list of large objects, for the collector's threads that mark while the app makes them (mg_dvm_heap_alloc_black):
  * held over a lookup and its mark, and over an insertion, which moves the list's entries and may move the list.
@@ -93,19 +97,66 @@ static u64 g_black_bytes;
 static u32 g_objects;                  /* cells in use and large objects */
 /* No mark is set: from a sweep, which clears every block's as it goes, until a marking starts (mg_dvm_heap_clear_marks). */
 static bool g_marks_clear = true;
+/*
+ * A sweep alongside the app goes on (mg_dvm_heap_sweep_begin): a cell made meanwhile in a block it has not swept yet is
+ * made marked, and so kept. Each sweep has its number; a block made or swept since it began has it.
+ */
+static bool g_sweeping;
+static u32 g_sweep_epoch;
 static mg_addr g_lo = ~(mg_addr)0, g_hi;   /* every object lies in [g_lo, g_hi) */
 
 /*
  * Which arena an address is in, without a search: the arena that starts in each megabyte of 32-bit addresses (an arena is
  * a megabyte long, so no two start in the same one), and an address is in the one that starts in its own megabyte, below
  * it, or in the one that starts in the megabyte before. The collector asks for every reference it follows and every word
- * of the stacks it scans; the binary search over Yandex Maps' 160 arenas took eight steps each time. Arenas above 4 GB (a
- * 64-bit host's) are not in it, and those hosts search (g_arenas_high).
+ * of the stacks it scans; the binary search over Yandex Maps' 160 arenas took eight steps each time.
+ *
+ * A 64-bit host's arenas lie above 4 GB (KVADRA_T's at 0x7f........), and there the same is kept in pages of 16384
+ * megabytes (16 GB), each made when the first arena starts in it and never given back, so that it too is read without a
+ * lock. Before, each such address took the arenas' lock and that search: the four markers, the app's write barrier and
+ * the stack scans all queued for one mutex. An arena past 2^48 (no host maps one unasked), or one whose page could not be
+ * had, is searched for under the lock (g_arenas_unindexed).
  */
 #define ARENA_SHIFT 20
 _Static_assert(ARENA_SIZE == 1u << ARENA_SHIFT, "an arena is a megabyte");
-static u8 *g_arena_starting[1u << (32 - ARENA_SHIFT)];
-static bool g_arenas_high;
+#define LOW_MEGABYTES (1u << (32 - ARENA_SHIFT))
+static u8 *g_arena_starting[LOW_MEGABYTES];
+#if UINTPTR_MAX > 0xffffffffu
+#define HIGH_PAGE_SHIFT 14
+#define TABLE_MEGABYTES ((u64)1 << (48 - ARENA_SHIFT))
+static u8 *volatile *volatile g_arena_high[TABLE_MEGABYTES >> HIGH_PAGE_SHIFT];
+#else
+#define TABLE_MEGABYTES ((u64)LOW_MEGABYTES)
+#endif
+static volatile i32 g_arenas_unindexed;
+
+/* Where the arena starting in megabyte `m` is kept, NULL past the tables; `make`, with the arenas' lock held: its page made. */
+static inline u8 *volatile *starting_slot(u64 m, bool make)
+{
+    if (m < LOW_MEGABYTES) return (u8 *volatile *)&g_arena_starting[m];
+#if UINTPTR_MAX > 0xffffffffu
+    if (m < TABLE_MEGABYTES) {
+        u8 *volatile *page = g_arena_high[m >> HIGH_PAGE_SHIFT];
+        if (!page && make) {
+            page = (u8 *volatile *)calloc((size_t)1 << HIGH_PAGE_SHIFT, sizeof(*page));
+            if (!page) return NULL;
+            /* (Its zeros seen before it is.) */
+            mg_atomic_fence();
+            g_arena_high[m >> HIGH_PAGE_SHIFT] = page;
+        }
+        return page ? &page[m & (((u64)1 << HIGH_PAGE_SHIFT) - 1)] : NULL;
+    }
+#else
+    (void)make;
+#endif
+    return NULL;
+}
+
+static inline u8 *starting_in(u64 m)
+{
+    u8 *volatile *s = starting_slot(m, false);
+    return s ? *s : NULL;
+}
 
 static void widen(mg_addr start, size_t size)
 {
@@ -131,7 +182,7 @@ static void classes_init(void)
 static bool add_arena(void)
 {
     u8 *a = NULL;
-    u32 *marks, error = 0;
+    u32 *maps, error = 0;
     u32 i, at;
     bool unwatched = false;
     /*
@@ -148,7 +199,7 @@ static bool add_arena(void)
         g_watch_tried = true;
         g_watch = a != NULL;
         mg_info("heap: %s", g_watch ? "the arenas' pages are watched for writes: the collector can mark alongside the app"
-                                    : "the host does not watch the arenas' pages for writes: every collection stops the app while it marks");
+                                    : "the host does not watch the arenas' pages for writes: concurrent marking uses reference write barriers");
     } else if (g_watch && !a) {
         static volatile i32 said;
         if (mg_atomic_add(&said, 1) < 4)
@@ -158,17 +209,19 @@ static bool add_arena(void)
     }
     if (!a) a = (u8 *)mg_mem_alloc(ARENA_SIZE);
     if (!a) return false;
-    marks = (u32 *)calloc(ARENA_BLOCKS, MARK_BYTES);
-    if (!marks) {
+    maps = (u32 *)calloc(ARENA_BLOCKS * 3, MARK_BYTES);
+    if (!maps) {
         mg_mem_release(a, ARENA_SIZE);
         return false;
     }
+    mg_lock_acquire(&g_arenas_lock);
     if (g_narenas == g_arenas_cap) {
         u32 cap = g_arenas_cap ? g_arenas_cap * 2 : 64;
         u8 **grown = (u8 **)realloc(g_arenas, sizeof(*grown) * cap);
         if (!grown) {
+            mg_lock_release(&g_arenas_lock);
             mg_mem_release(a, ARENA_SIZE);
-            free(marks);
+            free(maps);
             return false;
         }
         g_arenas = grown;
@@ -177,8 +230,13 @@ static bool add_arena(void)
     for (at = g_narenas; at > 0 && g_arenas[at - 1] > a; at--) g_arenas[at] = g_arenas[at - 1];
     g_arenas[at] = a;
     g_narenas++;
-    if ((u64)(mg_addr)a + ARENA_SIZE <= ((u64)1 << 32)) g_arena_starting[(u32)((mg_addr)a >> ARENA_SHIFT)] = a;
-    else g_arenas_high = true;
+    {
+        u8 *volatile *s = (u64)(mg_addr)a + ARENA_SIZE <= (TABLE_MEGABYTES << ARENA_SHIFT)
+                              ? starting_slot((u64)(mg_addr)a >> ARENA_SHIFT, true) : NULL;
+        if (s) *s = a;
+        else mg_atomic_xchg(&g_arenas_unindexed, 1);
+    }
+    mg_lock_release(&g_arenas_lock);
     g_reserved += ARENA_SIZE;
     widen((mg_addr)a, ARENA_SIZE);
     /* Spare blocks are handed out lowest first. */
@@ -187,7 +245,9 @@ static bool add_arena(void)
         b->magic = BLOCK_MAGIC;
         b->cls = -1;
         b->unwatched = unwatched;
-        b->mark = marks + (size_t)(i - 1) * BITMAP_WORDS;
+        b->mark = maps + (size_t)(i - 1) * BITMAP_WORDS;
+        b->pending = maps + (ARENA_BLOCKS + (size_t)(i - 1)) * BITMAP_WORDS;
+        b->fresh = maps + (2 * ARENA_BLOCKS + (size_t)(i - 1)) * BITMAP_WORDS;
         b->next = g_spare;
         g_spare = b;
     }
@@ -206,27 +266,34 @@ static bool arena_empty(u8 *a)
 /* Arena `i` of the sorted list given back to the host, an empty one: off the lists first (the caller makes the spare list again). */
 static void arena_release(u32 i)
 {
-    u8 *a = g_arenas[i];
+    u8 *a;
     u32 k;
+    mg_lock_acquire(&g_arenas_lock);
+    a = g_arenas[i];
     for (k = 0; k < ARENA_BLOCKS; k++) {
         block *b = (block *)(void *)(a + (size_t)k * BLOCK_SIZE);
         if (b->bare) g_bare -= BLOCK_SIZE - MG_PAGE;
     }
     /* (The marks of its sixteen blocks are one allocation, the first block's: add_arena.) */
     free(((block *)(void *)a)->mark);
-    if ((u64)(mg_addr)a + ARENA_SIZE <= ((u64)1 << 32)) g_arena_starting[(u32)((mg_addr)a >> ARENA_SHIFT)] = NULL;
+    {
+        u8 *volatile *s = starting_slot((u64)(mg_addr)a >> ARENA_SHIFT, false);
+        if (s && *s == a) *s = NULL;
+    }
     memmove(&g_arenas[i], &g_arenas[i + 1], sizeof(*g_arenas) * (g_narenas - i - 1));
     g_narenas--;
+    mg_lock_release(&g_arenas_lock);
     g_reserved -= ARENA_SIZE;
     g_released++;
     mg_mem_release(a, ARENA_SIZE);
 }
 
 /*
- * The spare list made again, every spare block on it lowest first, and past the first SPARE_COMMITTED of them each one's
- * memory after its header's page given back to the host (see the top). With the heap's lock held.
+ * The spare list made again, every spare block on it lowest first, and, `decommit`, past the first SPARE_COMMITTED of them
+ * each one's memory after its header's page given back to the host (see the top). With the heap's lock held: a sweep
+ * alongside the app gives that memory back after, the heap unlocked (mg_dvm_heap_spare_decommit).
  */
-static void spare_list_made(void)
+static void spare_list_made(bool decommit)
 {
     block *b;
     u32 i, k, n = 0;
@@ -238,6 +305,7 @@ static void spare_list_made(void)
             b->next = g_spare;
             g_spare = b;
         }
+    if (!decommit) return;
     for (b = g_spare; b; b = b->next)
         if (!b->bare && ++n > SPARE_COMMITTED && mg_mem_decommit((u8 *)b + MG_PAGE, BLOCK_SIZE - MG_PAGE)) {
             b->bare = true;
@@ -258,7 +326,8 @@ u32 mg_dvm_heap_trim(u64 keep)
         spare -= ARENA_BLOCKS;
         released++;
     }
-    if (released) spare_list_made();
+    /* (Only arenas went: the blocks past the committed ones were given back already, by the sweep or after it.) */
+    if (released) spare_list_made(false);
     return released;
 }
 
@@ -290,6 +359,7 @@ static block *new_block(int c)
     b->used = b->bump = 0;
     b->first = (u8 *)b + header;
     b->free = NULL;
+    b->swept = g_sweep_epoch;
     memset(b->inuse, 0, sizeof(b->inuse));
     memset(b->mark, 0, MARK_BYTES);
     b->next = g_room[c];
@@ -341,6 +411,9 @@ static void *small_alloc(size_t size)
             do old = (u32)*word;
             while ((u32)mg_atomic_cas(word, (i32)old, (i32)(old | (1u << (index & 31)))) != old);
             g_black_bytes += b->cell;
+        } else if (g_sweeping && b->swept != g_sweep_epoch) {
+            /* Its block not swept yet: marked, or that sweep would take it for dead (its marks change under this lock only). */
+            b->mark[index >> 5] |= 1u << (index & 31);
         }
         b->used++;
         g_objects++;
@@ -381,6 +454,8 @@ static void *large_alloc(size_t size)
     g_large[lo].start = p;
     g_large[lo].size = size;
     g_large[lo].mark = g_black ? 1 : 0;
+    g_large[lo].pending = 0;
+    g_large[lo].fresh = 0;
     if (g_black) g_black_bytes += size;
     g_nlarge++;
     mg_lock_release(&g_large_lock);
@@ -396,31 +471,39 @@ void *mg_dvm_heap_alloc(size_t size)
     return size <= MAX_SMALL ? small_alloc(size) : large_alloc(size);
 }
 
-/* The block an address is in, or NULL. With the heap's lock held. */
+/* The block an address is in, or NULL. */
 static inline block *block_in(u8 *a, mg_addr p)
 {
     block *b = (block *)(void *)(a + ((p - (mg_addr)a) / BLOCK_SIZE) * BLOCK_SIZE);
     return b->magic == BLOCK_MAGIC && b->cls >= 0 ? b : NULL;
 }
 
+/* Without a lock but for an arena past the tables (see g_arena_starting). */
 static block *block_of(mg_addr p)
 {
-    u32 lo = 0, hi = g_narenas;
-    if ((u64)p < ((u64)1 << 32)) {
-        u32 m = (u32)(p >> ARENA_SHIFT);
-        u8 *a = g_arena_starting[m];
-        if (a && p >= (mg_addr)a) return block_in(a, p);
-        a = m ? g_arena_starting[m - 1] : NULL;
-        if (a && p < (mg_addr)a + ARENA_SIZE) return block_in(a, p);
-        if (!g_arenas_high) return NULL;
-    }
+    u32 lo, hi;
+    u64 m = (u64)p >> ARENA_SHIFT;
+    u8 *a = starting_in(m);
+    if (a && p >= (mg_addr)a) return block_in(a, p);
+    a = m ? starting_in(m - 1) : NULL;
+    if (a && p < (mg_addr)a + ARENA_SIZE) return block_in(a, p);
+    /* (Set once, before any object of such an arena is made, as its blocks' headers are: a plain read, no line shared for writing.) */
+    if (!g_arenas_unindexed) return NULL;
+    mg_lock_acquire(&g_arenas_lock);
+    lo = 0;
+    hi = g_narenas;
     while (lo < hi) {
         u32 mid = (lo + hi) / 2;
         mg_addr a = (mg_addr)g_arenas[mid];
         if (p < a) hi = mid;
         else if (p >= a + ARENA_SIZE) lo = mid + 1;
-        else return block_in(g_arenas[mid], p);
+        else {
+            block *b = block_in(g_arenas[mid], p);
+            mg_lock_release(&g_arenas_lock);
+            return b;
+        }
     }
+    mg_lock_release(&g_arenas_lock);
     return NULL;
 }
 
@@ -458,6 +541,21 @@ static large *large_at(const void *p)
         u32 mid = (lo + hi) / 2;
         if ((const u8 *)p < g_large[mid].start) hi = mid;
         else if ((const u8 *)p > g_large[mid].start) lo = mid + 1;
+        else return &g_large[mid];
+    }
+    return NULL;
+}
+
+/* The large object containing `p`, or NULL. With the lock held. */
+static large *large_containing(const void *p)
+{
+    u32 lo = 0, hi = g_nlarge;
+    mg_addr at = (mg_addr)p;
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        mg_addr start = (mg_addr)g_large[mid].start;
+        if (at < start) hi = mid;
+        else if (at >= start + g_large[mid].size) lo = mid + 1;
         else return &g_large[mid];
     }
     return NULL;
@@ -514,6 +612,196 @@ bool mg_dvm_heap_set_mark_shared(void *o)
         mg_lock_release(&g_large_lock);
         return set;
     }
+}
+
+/* Bit `index` of a block's side bitmap set, with a compare-and-swap (the app's threads set them at once). */
+static void side_bit_set(u32 *map, u32 index)
+{
+    volatile i32 *word = (volatile i32 *)&map[index >> 5];
+    u32 bit = 1u << (index & 31), old;
+    for (;;) {
+        old = (u32)*word;
+        if (old & bit) return;
+        if ((u32)mg_atomic_cas(word, (i32)old, (i32)(old | bit)) == old) return;
+    }
+}
+
+/* The object containing `p` noted in the side bitmap `fresh` or `pending`; false when `p` is in no object of the heap. */
+static bool note(void *p, bool fresh)
+{
+    block *b;
+    if (!p || (mg_addr)p < g_lo || (mg_addr)p >= g_hi) return false;
+    b = block_of((mg_addr)p);
+    if (b) {
+        u32 index, bit;
+        if ((u8 *)p < b->first) return false;
+        index = cell_index(b, (size_t)((u8 *)p - b->first));
+        bit = 1u << (index & 31);
+        if (index >= b->bump || !(b->inuse[index >> 5] & bit)) return false;
+        side_bit_set(fresh ? b->fresh : b->pending, index);
+        return true;
+    } else {
+        large *l;
+        bool found;
+        mg_lock_acquire(&g_large_lock);
+        l = large_containing(p);
+        if (l) {
+            if (fresh) l->fresh = 1;
+            else l->pending = 1;
+        }
+        found = l != NULL;
+        mg_lock_release(&g_large_lock);
+        return found;
+    }
+}
+
+/*
+ * An object whose reference slot is written while the app runs alongside a collection. Its current references are
+ * followed again before the second stop (mg_dvm_heap_preclean) or at it, whether or not marking already reached it.
+ */
+bool mg_dvm_heap_note_pending(void *slot) { return note(slot, false); }
+
+/* An object made while the app runs alongside a collection: followed at the second stop, never before (see block). */
+bool mg_dvm_heap_note_fresh(void *o) { return note(o, true); }
+
+/*
+ * With the heap locked and mutators stopped: clear each pending and fresh bit and give its object to the collector. No
+ * queue can overflow; there is one side bit per possible small object and one bit per large object. `fresh_count`: how
+ * many of them were made while it marked.
+ */
+u32 mg_dvm_heap_each_pending(void (*fn)(void *o, void *user), void *user, u32 *fresh_count)
+{
+    u32 i, count = 0, fresh = 0;
+    for (i = 0; i < g_narenas; i++) count += mg_dvm_heap_pending_in(i, fn, user, &fresh);
+    count += mg_dvm_heap_pending_large(fn, user, &fresh);
+    if (fresh_count) *fresh_count = fresh;
+    return count;
+}
+
+/*
+ * The same for arena `i`'s blocks alone, for the collector's threads to share an arena at a time (mg_dvm_heap_arenas); the
+ * fresh ones added to `fresh_count`. A word with no bit is not written: most are, and the heap's every bitmap was written.
+ */
+u32 mg_dvm_heap_pending_in(u32 i, void (*fn)(void *o, void *user), void *user, u32 *fresh_count)
+{
+    u32 k, w, j, count = 0, fresh = 0;
+    if (i >= g_narenas) return 0;
+    for (k = 0; k < ARENA_BLOCKS; k++) {
+        block *b = (block *)(void *)(g_arenas[i] + (size_t)k * BLOCK_SIZE);
+        u32 words, word;
+        if (b->cls < 0) continue;
+        words = (b->bump + 31) / 32;
+        for (w = 0; w < words; w++) {
+            u32 made, bits;
+            if (!(b->pending[w] | b->fresh[w])) continue;
+            made = b->fresh[w] & b->inuse[w];
+            bits = (b->pending[w] | made) & b->inuse[w];
+            b->pending[w] = 0;
+            b->fresh[w] = 0;
+            for (j = 0; bits; j++, bits >>= 1)
+                if (bits & 1) {
+                    word = w * 32 + j;
+                    if (word < b->bump) {
+                        fn(b->first + (size_t)word * b->cell, user);
+                        count++;
+                        if (made & (1u << j)) fresh++;
+                    }
+                }
+        }
+    }
+    *fresh_count += fresh;
+    return count;
+}
+
+/* The same for the large objects alone. */
+u32 mg_dvm_heap_pending_large(void (*fn)(void *o, void *user), void *user, u32 *fresh_count)
+{
+    u32 i, count = 0;
+    for (i = 0; i < g_nlarge; i++)
+        if (g_large[i].pending || g_large[i].fresh) {
+            if (g_large[i].fresh) ++*fresh_count;
+            g_large[i].pending = 0;
+            g_large[i].fresh = 0;
+            fn(g_large[i].start, user);
+            count++;
+        }
+    return count;
+}
+
+/*
+ * The app running, alongside a collection's marking: each object changed so far (pending, not fresh) taken -- its bit
+ * cleared first -- and given to the collector, which follows its references as they are now. A store after that sets the
+ * bit again (the barrier notes its object after the store, mg_dvm_gc_ref_barrier_end), and the second stop follows it
+ * again; a thread stopped between the store and that note is found by its barrier's slot (mg_dvm_gc.c). Arenas may be
+ * added meanwhile (each read under their lock), none taken away (trimming waits for the marking), and nothing is freed.
+ */
+u32 mg_dvm_heap_preclean(void (*fn)(void *o, void *user), void *user)
+{
+    u32 i, k, w, j, count = 0;
+    for (i = 0;; i++) {
+        u8 *a;
+        mg_lock_acquire(&g_arenas_lock);
+        a = i < g_narenas ? g_arenas[i] : NULL;
+        mg_lock_release(&g_arenas_lock);
+        if (!a) break;
+        for (k = 0; k < ARENA_BLOCKS; k++) {
+            block *b = (block *)(void *)(a + (size_t)k * BLOCK_SIZE);
+            u32 words;
+            if (b->cls < 0) continue;
+            words = (b->bump + 31) / 32;
+            for (w = 0; w < words; w++) {
+                u32 bits;
+                if (!b->pending[w]) continue;
+                bits = (u32)mg_atomic_xchg((volatile i32 *)&b->pending[w], 0);
+                /* (The bit cleared before the object is read: see mg_dvm_gc_ref_barrier_end.) */
+                mg_atomic_fence();
+                for (j = 0; bits; j++, bits >>= 1)
+                    if (bits & 1) {
+                        fn(b->first + (size_t)(w * 32 + j) * b->cell, user);
+                        count++;
+                    }
+            }
+        }
+    }
+    /* The large ones a few at a time, the lock not held while they are followed (marking one takes it). */
+    for (;;) {
+        u8 *taken[64];
+        u32 n = 0;
+        mg_lock_acquire(&g_large_lock);
+        for (i = 0; i < g_nlarge && n < MG_COUNT(taken); i++)
+            if (g_large[i].pending) {
+                g_large[i].pending = 0;
+                taken[n++] = g_large[i].start;
+            }
+        mg_lock_release(&g_large_lock);
+        for (i = 0; i < n; i++) fn(taken[i], user);
+        count += n;
+        if (n < MG_COUNT(taken)) break;
+    }
+    return count;
+}
+
+void mg_dvm_heap_clear_pending(void)
+{
+    u32 i, k;
+    for (i = 0; i < g_narenas; i++)
+        for (k = 0; k < ARENA_BLOCKS; k++) {
+            block *b = (block *)(void *)(g_arenas[i] + (size_t)k * BLOCK_SIZE);
+            memset(b->pending, 0, MARK_BYTES);
+            memset(b->fresh, 0, MARK_BYTES);
+        }
+    for (i = 0; i < g_nlarge; i++) g_large[i].pending = g_large[i].fresh = 0;
+}
+
+void mg_dvm_heap_index_lock(void)
+{
+    mg_lock_acquire(&g_arenas_lock);
+    mg_lock_acquire(&g_large_lock);
+}
+void mg_dvm_heap_index_unlock(void)
+{
+    mg_lock_release(&g_large_lock);
+    mg_lock_release(&g_arenas_lock);
 }
 
 bool mg_dvm_heap_is_marked(const void *o)
@@ -806,8 +1094,239 @@ u32 mg_dvm_heap_sweep(void (*dying)(void *o), bool poison, u64 *freed_objects, u
     g_nlarge = kept;
     g_marks_clear = true;
     /* The spare blocks, lowest first; past the first few, their memory past the header's page back to the host. */
-    spare_list_made();
+    spare_list_made(true);
     return workers;
+}
+
+/*
+ * The sweep alongside the app, after a collection's second stop (mg_dvm_heap_sweep_begin, _alongside, _end): the heap
+ * locked only for each block's bitmaps, a word of them at a time, and not while what died is handed to `dying` and its
+ * cells are put on a free list. The sweep after each second stop held the heap's lock throughout, every thread of the app
+ * that made an object waiting meanwhile: 4.7 ms at the median and 24.6 ms at the most in Aurora Store (KVADRA_T, 0.4.0-19),
+ * and more where the arenas' memory went back to the host under it.
+ *
+ * What it can: nothing marks while it goes on, and nothing reaches a dead object (the references to them were cleared, and
+ * the objects to finalize kept, at the second stop), so a dead cell is the sweep's own once its block's bitmaps say it is not
+ * in use; it goes on the block's free list at the block's next lock (sweep_published). A cell made meanwhile in a block not
+ * swept yet is made marked (small_alloc); one made in a block swept already, or made since it began, is not, and the marks
+ * are clear for the next collection when it ends. The large objects are taken off their list at its start.
+ */
+static struct {
+    u8 **arenas;                       /* the arenas at its start: the blocks of one made since are all made since */
+    u32 total;
+    large *dead;                       /* the large objects that died, off their list */
+    u32 ndead;
+    void (*dying)(void *o);
+    bool poison;
+    volatile i32 next, next_large;
+    sweep_share share[MG_DVM_GC_WORKERS];
+} A;
+
+bool mg_dvm_heap_sweep_begin(void (*dying)(void *o), bool poison, u64 *freed_objects, u64 *freed_bytes)
+{
+    u32 i, kept = 0, dead = 0;
+    memset(&A, 0, sizeof(A));
+    *freed_objects = *freed_bytes = 0;
+    for (i = 0; i < g_nlarge; i++)
+        if (!g_large[i].mark) dead++;
+    /* (A copy of the arenas' list: one made meanwhile may move it.) */
+    A.arenas = (u8 **)malloc(sizeof(*A.arenas) * (g_narenas ? g_narenas : 1));
+    A.dead = (large *)malloc(sizeof(*A.dead) * (dead ? dead : 1));
+    if (!A.arenas || !A.dead) {
+        free(A.arenas);
+        free(A.dead);
+        A.arenas = NULL;
+        A.dead = NULL;
+        return false;
+    }
+    memcpy(A.arenas, g_arenas, sizeof(*A.arenas) * g_narenas);
+    A.total = g_narenas * ARENA_BLOCKS;
+    A.dying = dying;
+    A.poison = poison;
+    mg_lock_acquire(&g_large_lock);
+    for (i = 0; i < g_nlarge; i++) {
+        large *l = &g_large[i];
+        if (l->mark) {
+            l->mark = 0;
+            g_large[kept++] = *l;
+            continue;
+        }
+        A.dead[A.ndead++] = *l;
+        g_objects--;
+        g_large_bytes -= l->size;
+        (*freed_objects)++;
+        *freed_bytes += l->size;
+    }
+    g_nlarge = kept;
+    mg_lock_release(&g_large_lock);
+    g_sweep_epoch++;
+    g_sweeping = true;
+    return true;
+}
+
+/* The dead cells of block `b` a worker freed since its last lock, onto the block's free list. With the heap's lock held. */
+static void sweep_published(block *b, free_cell *head, free_cell *tail, u32 n)
+{
+    if (!b || !n) return;
+    if (head) {
+        tail->next = b->free;
+        b->free = head;
+    }
+    b->used -= n;
+    g_objects -= n;
+    g_small_bytes -= (u64)n * b->cell;
+}
+
+static void sweep_alongside_some(void *arg, int worker)
+{
+    sweep_share *s = &A.share[worker];
+    block *last = NULL;
+    free_cell *head = NULL, *tail = NULL;
+    u32 n = 0, dead[BITMAP_WORDS], words, w, j;
+    (void)arg;
+    for (;;) {
+        u32 at = (u32)(mg_atomic_add(&A.next, 1) - 1);
+        block *b;
+        if (at >= A.total) break;
+        b = (block *)(void *)(A.arenas[at / ARENA_BLOCKS] + (size_t)(at % ARENA_BLOCKS) * BLOCK_SIZE);
+        /* (Spare at the start: one given a class since was made swept. Read without the lock, as block_of does.) */
+        if (b->cls < 0) continue;
+        words = 0;
+        mg_lock_acquire(&g_heap_lock);
+        sweep_published(last, head, tail, n);
+        if (b->cls >= 0 && b->swept != g_sweep_epoch) {
+            words = (b->bump + 31) / 32;
+            for (w = 0; w < words; w++) {
+                dead[w] = b->inuse[w] & ~b->mark[w];
+                b->inuse[w] &= ~dead[w];
+            }
+            memset(b->mark, 0, MARK_BYTES);
+            b->swept = g_sweep_epoch;
+        }
+        mg_lock_release(&g_heap_lock);
+        last = b;
+        head = tail = NULL;
+        n = 0;
+        for (w = 0; w < words; w++) {
+            u32 d = dead[w];
+            for (j = 0; d; j++, d >>= 1) {
+                u8 *cell;
+                if (!(d & 1)) continue;
+                cell = b->first + (size_t)(w * 32 + j) * b->cell;
+                A.dying(cell);
+                n++;
+                s->objects++;
+                s->bytes += b->cell;
+                if (A.poison) {
+                    /* Not in use, and not on the free list: never handed out again. */
+                    memset(cell, 0xDB, b->cell);
+                } else {
+                    ((free_cell *)(void *)cell)->next = head;
+                    head = (free_cell *)(void *)cell;
+                    if (!tail) tail = head;
+                }
+            }
+        }
+    }
+    if (n) {
+        mg_lock_acquire(&g_heap_lock);
+        sweep_published(last, head, tail, n);
+        mg_lock_release(&g_heap_lock);
+    }
+    for (;;) {
+        u32 at = (u32)(mg_atomic_add(&A.next_large, 1) - 1);
+        large *l;
+        if (at >= A.ndead) break;
+        l = &A.dead[at];
+        A.dying(l->start);
+        if (A.poison) memset(l->start, 0xDB, l->size);
+        else free(l->start);
+    }
+}
+
+u32 mg_dvm_heap_sweep_alongside(u64 *freed_objects, u64 *freed_bytes)
+{
+    u32 workers = (u32)mg_dvm_gc_share(sweep_alongside_some, NULL);
+    int w;
+    for (w = 0; w < MG_DVM_GC_WORKERS; w++) {
+        *freed_objects += A.share[w].objects;
+        *freed_bytes += A.share[w].bytes;
+    }
+    return workers;
+}
+
+void mg_dvm_heap_sweep_end(void)
+{
+    u32 i, k;
+    int cl;
+    /* The lists of blocks with room made again, as after the sweep with the heap locked (mg_dvm_heap_sweep). */
+    for (cl = 0; cl < NCLASSES; cl++) g_room[cl] = NULL;
+    for (i = g_narenas; i-- > 0;)
+        for (k = ARENA_BLOCKS; k-- > 0;) {
+            block *b = (block *)(void *)(g_arenas[i] + (size_t)k * BLOCK_SIZE);
+            if (b->cls < 0) continue;
+            if (b->used == 0 && !A.poison) {
+                b->cls = -1;
+            } else if (b->free || b->bump < b->ncells) {
+                b->next = g_room[b->cls];
+                g_room[b->cls] = b;
+            } else {
+                b->next = NULL;
+            }
+        }
+    g_sweeping = false;
+    g_marks_clear = true;
+    spare_list_made(false);
+    free(A.arenas);
+    free(A.dead);
+    A.arenas = NULL;
+    A.dead = NULL;
+    A.total = A.ndead = 0;
+}
+
+/*
+ * The spare blocks past the first SPARE_COMMITTED still committed given back to the host, past their header's page (see
+ * the top), as the sweep with the heap locked does (spare_list_made): taken off the spare list under the lock, given back
+ * without it, and put back in address order. How many. The heap not locked; by the collector, which no trim can meet.
+ */
+u32 mg_dvm_heap_spare_decommit(void)
+{
+    block *list = NULL, **tail = &list, *b, *prev = NULL, *next, **at;
+    u32 committed = 0, done = 0;
+    mg_lock_acquire(&g_heap_lock);
+    for (b = g_spare; b; b = next) {
+        next = b->next;
+        if (b->bare || ++committed <= SPARE_COMMITTED) {
+            prev = b;
+            continue;
+        }
+        if (prev) prev->next = next;
+        else g_spare = next;
+        b->next = NULL;
+        *tail = b;
+        tail = &b->next;
+    }
+    mg_lock_release(&g_heap_lock);
+    if (!list) return 0;
+    /* (Off every list, and spare: the block is this thread's alone until it is put back.) */
+    for (b = list; b; b = b->next)
+        if (mg_mem_decommit((u8 *)b + MG_PAGE, BLOCK_SIZE - MG_PAGE)) {
+            b->bare = true;
+            done++;
+        }
+    mg_lock_acquire(&g_heap_lock);
+    g_bare += (u64)done * (BLOCK_SIZE - MG_PAGE);
+    at = &g_spare;
+    while (list) {
+        b = list;
+        list = list->next;
+        while (*at && (mg_addr)*at < (mg_addr)b) at = &(*at)->next;
+        b->next = *at;
+        *at = b;
+        at = &b->next;
+    }
+    mg_lock_release(&g_heap_lock);
+    return done;
 }
 
 /*

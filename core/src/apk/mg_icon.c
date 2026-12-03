@@ -1567,7 +1567,7 @@ static void draw_node(ctx *c, const xnode *n, float x, float y, float w, float h
 
 /* ------------------------------------------------------------------ the icon */
 
-u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size)
+static u8 *icon_rgba(const mg_icon_src *src, const char *path, int size, int layer)
 {
     ctx c;
     u8 *out = NULL;
@@ -1584,9 +1584,9 @@ u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size)
             /* Both layers are 108 dp; a launcher shows the 72 in their middle, rounded by its mask. */
             const xnode *b = child_named(x, "background"), *f = child_named(x, "foreground");
             float dp = (float)size / 72.0f, off = -18.0f * dp, whole = 108.0f * dp;
-            if (b) draw_inner(&c, b, off, off, whole, whole, dp);
-            if (f) draw_inner(&c, f, off, off, whole, whole, dp);
-            {
+            if (b && layer != 1) draw_inner(&c, b, off, off, whole, whole, dp);
+            if (f && layer != 2) draw_inner(&c, f, off, off, whole, whole, dp);
+            if (!layer) {
                 shape mask;
                 float radii[4], *cov;
                 for (i = 0; i < 4; i++) radii[i] = (float)size * 0.25f;
@@ -1600,13 +1600,13 @@ u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size)
                 free(cov);
                 sh_free(&mask);
             }
-        } else if (x) {
+        } else if (x && !layer) {
             /* A drawable of its own: its intrinsic size in dp, where it gives one, for its dimensions. */
             float width = number(&c, x, A_WIDTH, 48.0f, 1, 1);
             draw_node(&c, x, 0, 0, (float)size, (float)size, (float)size / (width > 0 ? width : 48.0f));
         }
         xml_free(x);
-    } else {
+    } else if (!layer) {
         image img;
         if (image_read(&c, path, &img)) {
             draw_image(&c, &img, 0, 0, (float)size, (float)size);
@@ -1631,6 +1631,11 @@ u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size)
         return NULL;
     }
     return out;
+}
+
+u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size)
+{
+    return icon_rgba(src, path, size, 0);
 }
 
 static void put32(u8 *p, u32 v)
@@ -1686,6 +1691,16 @@ u8 *mg_png_encode(const u8 *rgba, int width, int height, size_t *png_size)
 u8 *mg_icon_png(const mg_icon_src *src, const char *path, int size, size_t *png_size)
 {
     u8 *rgba = mg_icon_rgba(src, path, size), *png;
+    if (!rgba) return NULL;
+    png = mg_png_encode(rgba, size, size, png_size);
+    free(rgba);
+    return png;
+}
+
+u8 *mg_icon_adaptive_layer_png(const mg_icon_src *src, const char *path, int size,
+                               bool foreground, size_t *png_size)
+{
+    u8 *rgba = icon_rgba(src, path, size, foreground ? 1 : 2), *png;
     if (!rgba) return NULL;
     png = mg_png_encode(rgba, size, size, png_size);
     free(rgba);

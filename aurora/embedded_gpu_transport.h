@@ -1,6 +1,8 @@
 #ifndef ANDROID_COMPATIBILITY_LAYER_EMBEDDED_GPU_TRANSPORT_H
 #define ANDROID_COMPATIBILITY_LAYER_EMBEDDED_GPU_TRANSPORT_H
 
+#include "egl_frame_transport.h"
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
@@ -19,6 +21,7 @@ struct AuroraDmaBufFrame
     quint64 channel = 0;
     quint64 generation = 0;
     bool probeOnly = false;
+    bool sceneResource = false;
     int width = 0;
     int height = 0;
     int fourcc = 0;
@@ -59,6 +62,7 @@ public:
     bool presentGbmTexture(GLuint texture, int width, int height, QString *error,
                            quint64 channel = 0, quint64 generation = 0);
     static bool canExportDmaBuf(QString *error);
+    static bool exportSceneFrame(const AuroraEglFrame &source, AuroraDmaBufFrame *frame, QString *error);
     static QStringList currentGpuCapabilities();
     static QString probeGbmRenderTarget(int width, int height,
         const std::function<bool(const AuroraDmaBufFrame &, QString *)> &verifyParent = {},

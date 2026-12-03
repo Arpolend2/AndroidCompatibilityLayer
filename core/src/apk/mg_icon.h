@@ -28,6 +28,10 @@ u8 *mg_icon_png(const mg_icon_src *src, const char *path, int size, size_t *png_
 /* The same for drawn pixels: R, G, B, A straight, `size` x `size`, malloc'd (for the tests). */
 u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size);
 
+/* Unmasked 72 dp viewport of one layer of an adaptive icon, or NULL. */
+u8 *mg_icon_adaptive_layer_png(const mg_icon_src *src, const char *path, int size,
+                               bool foreground, size_t *png_size);
+
 /* A PNG of R, G, B, A straight pixels, malloc'd. */
 u8 *mg_png_encode(const u8 *rgba, int width, int height, size_t *png_size);
 

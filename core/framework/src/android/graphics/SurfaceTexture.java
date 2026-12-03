@@ -73,7 +73,7 @@ public class SurfaceTexture {
                 mBackCanvas = null;
                 mBack = null;
             }
-            mLocked = false; mTimestamp = timestamp; mPostedAt = System.nanoTime();
+            mLocked = false; mTimestamp = timestamp; mPostedAt = System.nanoTime(); mMeglerGpuAt = 0;
             mLock.notifyAll();
         }
         android.view.View v = meglerView;

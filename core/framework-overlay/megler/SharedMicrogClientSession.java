@@ -14,6 +14,8 @@ public final class SharedMicrogClientSession implements AutoCloseable {
     private final SharedMicrogClientRouter router;
     private final SharedMicrogAccounts.Channel accounts;
     private boolean closed;
+    int pullPendingDeliveries() { return router.pullPendingDeliveries(); }
+    boolean pendingDeliveryFailed() { return router.pendingDeliveryFailed(); }
 
     private SharedMicrogClientSession(BinderBridge bridge, SharedMicrogClientRouter router, SharedMicrogAccounts.Channel accounts) {
         this.bridge = bridge;

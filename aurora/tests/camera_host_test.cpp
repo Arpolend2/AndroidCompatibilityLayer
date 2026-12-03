@@ -1,10 +1,17 @@
-// Build this file alone with Qt Core, Gui, Multimedia and camera_host.moc.
+// Build with Qt Core, Gui, Multimedia, Multimedia private headers and camera_host.moc.
 #define AURORA_CAMERA_TEST
 #include "../camera_host.cpp"
 
 #include <QCoreApplication>
 #include <QBuffer>
 #include <QPointer>
+#include <QCameraControl>
+#include <QCameraLocksControl>
+#include <QCameraImageCaptureControl>
+#include <QCameraViewfinderSettingsControl2>
+#include <QImageEncoderControl>
+#include <QMediaService>
+#include <private/qmediaserviceprovider_p.h>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -29,11 +36,6 @@ void MEGLER_CB receive(void *context, const megler_camera_frame *frame)
     r->data.assign(frame->y, frame->y + 4);
     r->data.insert(r->data.end(), frame->uv, frame->uv + 2);
     ++r->pictures;
-}
-
-void MEGLER_CB countFrame(void *context, const megler_camera_frame *frame)
-{
-    if (frame) ++*static_cast<int *>(context);
 }
 
 struct BlockingCallback {
@@ -73,6 +75,390 @@ bool MEGLER_CB collectJpeg(void *context, const uint8_t *bytes, size_t size)
     if (!output->accept) return false;
     output->bytes.append(reinterpret_cast<const char *>(bytes), static_cast<int>(size));
     return true;
+}
+
+class TestCameraControl : public QCameraControl {
+public:
+    QCamera::State currentState = QCamera::UnloadedState;
+    QCamera::Status currentStatus = QCamera::UnloadedStatus;
+    QCamera::CaptureModes mode = QCamera::CaptureViewfinder;
+    int stops = 0;
+    int unloads = 0;
+    std::function<void()> onActive;
+    QCamera::State state() const override { return currentState; }
+    QCamera::Status status() const override { return currentStatus; }
+    void setState(QCamera::State value) override {
+        if (value == QCamera::LoadedState) ++stops;
+        if (value == QCamera::UnloadedState) ++unloads;
+        currentState = value;
+        setStatus(value == QCamera::ActiveState ? QCamera::ActiveStatus :
+                  value == QCamera::LoadedState ? QCamera::LoadedStatus : QCamera::UnloadedStatus);
+        emit stateChanged(value);
+        if (value == QCamera::ActiveState && onActive) onActive();
+    }
+    void setStatus(QCamera::Status value) {
+        currentStatus = value;
+        emit statusChanged(value);
+    }
+    QCamera::CaptureModes captureMode() const override { return mode; }
+    void setCaptureMode(QCamera::CaptureModes value) override {
+        mode = value;
+        emit captureModeChanged(value);
+    }
+    bool isCaptureModeSupported(QCamera::CaptureModes) const override { return true; }
+    bool canChangeProperty(PropertyChangeType, QCamera::Status) const override { return false; }
+};
+
+class TestLocksControl : public QCameraLocksControl {
+public:
+    QCamera::LockStatus current = QCamera::Unlocked;
+    int searches = 0;
+    QCamera::LockTypes supportedLocks() const override { return QCamera::LockFocus; }
+    QCamera::LockStatus lockStatus(QCamera::LockType) const override { return current; }
+    void searchAndLock(QCamera::LockTypes) override {
+        ++searches;
+        current = QCamera::Searching;
+        emit lockStatusChanged(QCamera::LockFocus, current, QCamera::UserRequest);
+        QTimer::singleShot(10, this, [this] {
+            current = QCamera::Locked;
+            emit lockStatusChanged(QCamera::LockFocus, current, QCamera::LockAcquired);
+        });
+    }
+    void unlock(QCamera::LockTypes) override {
+        current = QCamera::Unlocked;
+        emit lockStatusChanged(QCamera::LockFocus, current, QCamera::UserRequest);
+    }
+};
+
+class TestCaptureControl : public QCameraImageCaptureControl {
+public:
+    explicit TestCaptureControl(TestCameraControl *camera) : camera(camera) {}
+    TestCameraControl *camera;
+    bool ready = true;
+    bool fail = false;
+    bool disappear = false;
+    int captures = 0;
+    QSize imageSize = QSize(2, 2);
+    bool isReadyForCapture() const override { return ready; }
+    void setReady(bool value) {
+        ready = value;
+        emit readyForCaptureChanged(value);
+    }
+    QCameraImageCapture::DriveMode driveMode() const override { return QCameraImageCapture::SingleImageCapture; }
+    void setDriveMode(QCameraImageCapture::DriveMode) override {}
+    void cancelCapture() override {}
+    int capture(const QString &path) override {
+        ++captures;
+        assert(ready && camera->status() == QCamera::ActiveStatus);
+        assert(camera->captureMode().testFlag(QCamera::CaptureStillImage));
+        const int id = captures;
+        if (fail) {
+            emit error(id, QCameraImageCapture::NotReadyError, QStringLiteral("not ready"));
+        } else if (disappear) {
+            QTimer::singleShot(0, this, [this] { camera->setStatus(QCamera::UnavailableStatus); });
+        } else {
+            QImage image(imageSize, QImage::Format_RGB32);
+            image.fill(Qt::red);
+            emit imageCaptured(id, image);
+            QTimer::singleShot(0, this, [this, path, image, id] {
+                assert(image.save(path, "JPEG"));
+                emit imageSaved(id, path);
+            });
+        }
+        return id;
+    }
+};
+
+class TestViewfinderControl : public QCameraViewfinderSettingsControl2 {
+public:
+    QCameraViewfinderSettings settings;
+    bool writable = true;
+    QList<QCameraViewfinderSettings> supportedViewfinderSettings() const override { return {}; }
+    QCameraViewfinderSettings viewfinderSettings() const override { return settings; }
+    void setViewfinderSettings(const QCameraViewfinderSettings &value) override {
+        if (writable) settings = value;
+    }
+};
+
+class TestImageEncoder : public QImageEncoderControl {
+public:
+    TestImageEncoder(TestCaptureControl *capture, TestViewfinderControl *viewfinder)
+        : capture(capture), viewfinder(viewfinder) {}
+    TestCaptureControl *capture;
+    TestViewfinderControl *viewfinder;
+    QImageEncoderSettings settings;
+    QStringList supportedImageCodecs() const override { return {QStringLiteral("jpeg")}; }
+    QString imageCodecDescription(const QString &) const override { return QStringLiteral("JPEG"); }
+    QList<QSize> supportedResolutions(const QImageEncoderSettings &, bool *continuous) const override {
+        if (continuous) *continuous = false;
+        return {QSize(2, 2)};
+    }
+    QImageEncoderSettings imageSettings() const override { return settings; }
+    void setImageSettings(const QImageEncoderSettings &value) override {
+        assert(capture->camera->state() == QCamera::UnloadedState);
+        settings = value;
+        capture->imageSize = value.resolution();
+        viewfinder->settings.setResolution(value.resolution());
+        capture->setReady(false);
+        QTimer::singleShot(10, capture, [this] { capture->setReady(true); });
+    }
+};
+
+class TestCameraService : public QMediaService {
+public:
+    TestCameraService() : QMediaService(nullptr), capture(&camera), encoder(&capture, &viewfinder) {}
+    TestCameraControl camera;
+    TestLocksControl locks;
+    TestCaptureControl capture;
+    TestViewfinderControl viewfinder;
+    TestImageEncoder encoder;
+    QMediaControl *requestControl(const char *name) override {
+        if (!std::strcmp(name, QCameraControl_iid)) return &camera;
+        if (!std::strcmp(name, QCameraLocksControl_iid)) return &locks;
+        if (!std::strcmp(name, QCameraImageCaptureControl_iid)) return &capture;
+        if (!std::strcmp(name, QImageEncoderControl_iid)) return &encoder;
+        if (!std::strcmp(name, QCameraViewfinderSettingsControl2_iid)) return &viewfinder;
+        return nullptr;
+    }
+    void releaseControl(QMediaControl *) override {}
+};
+
+class TestCameraProvider : public QMediaServiceProvider {
+public:
+    TestCameraService service;
+    QMediaService *requestService(const QByteArray &, const QMediaServiceProviderHint &) override { return &service; }
+    void releaseService(QMediaService *) override {}
+};
+
+void testNativeCaptureStates()
+{
+    TestCameraProvider provider;
+    QMediaServiceProvider *previous = QMediaServiceProvider::defaultServiceProvider();
+    QMediaServiceProvider::setDefaultServiceProvider(&provider);
+    {
+        QCamera device;
+        QCameraImageCapture capture(&device);
+        Surface surface;
+        Received received;
+        Camera camera;
+        camera.device = &device;
+        camera.surface = &surface;
+        camera.imageCapture = &capture;
+        camera.jpegCodec = QStringLiteral("jpeg");
+        camera.pictureSizes.append(QSize(2, 2));
+        camera.observedDefault = true;
+        camera.caps.size_count = 1;
+        camera.caps.sizes[0] = {2, 2, 30, 30};
+        Worker worker;
+        worker.addTestCamera(&camera);
+        device.load();
+        assert(worker.start(&camera, 2, 2, 30, receive, &received));
+        assert(device.captureMode() == QCamera::CaptureStillImage);
+        JpegOutput output;
+        assert(worker.capture(&camera, 2, 2, 90, 0, collectJpeg, &output));
+        assert(provider.service.camera.unloads == 1 && provider.service.camera.stops == 1);
+        assert(!camera.configuringStill);
+        assert(QImage::fromData(output.bytes, "JPEG").size() == QSize(2, 2));
+        assert(device.status() == QCamera::ActiveStatus);
+
+        device.searchAndLock(QCamera::LockFocus);
+        assert(worker.waitForCapture(&camera, 200));
+        assert(device.lockStatus() == QCamera::Locked);
+        assert(worker.capture(&camera, 2, 2, 80, 0, collectJpeg, &output));
+        assert(provider.service.locks.searches == 2 && device.lockStatus() == QCamera::Locked);
+        device.unlock();
+        assert(worker.capture(&camera, 2, 2, 90, 0, collectJpeg, &output));
+        const int configuredUnloads = provider.service.camera.unloads;
+        provider.service.capture.fail = true;
+        assert(!worker.capture(&camera, 2, 2, 90, 0, collectJpeg, &output));
+        provider.service.capture.fail = false;
+        assert(worker.capture(&camera, 2, 2, 90, 0, collectJpeg, &output));
+        assert(provider.service.camera.unloads == configuredUnloads);
+
+        device.stop();
+        device.setCaptureMode(QCamera::CaptureViewfinder);
+        device.start();
+        assert(worker.capture(&camera, 2, 2, 90, 0, collectJpeg, &output));
+        assert(device.captureMode() == QCamera::CaptureStillImage);
+        assert(device.status() == QCamera::ActiveStatus);
+
+        device.stop();
+        device.setCaptureMode(QCamera::CaptureStillImage);
+        device.start();
+        provider.service.capture.setReady(false);
+        QTimer::singleShot(10, &device, [&] {
+            provider.service.camera.setStatus(QCamera::StartingStatus);
+            provider.service.capture.setReady(true);
+            QTimer::singleShot(10, &device, [&] { provider.service.camera.setStatus(QCamera::ActiveStatus); });
+        });
+        assert(worker.waitForCapture(&camera, 200));
+        provider.service.capture.setReady(false);
+        assert(!worker.waitForCapture(&camera, 20));
+
+        provider.service.capture.setReady(true);
+        provider.service.capture.disappear = true;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        assert(!worker.capture(&camera, 2, 2, 90, 0, collectJpeg, &output));
+        assert(elapsed.elapsed() < 1000);
+
+        provider.service.camera.setStatus(QCamera::ActiveStatus);
+        QTimer::singleShot(0, &device, [&] {
+            emit provider.service.camera.error(QCamera::CameraError, QStringLiteral("device lost"));
+        });
+        const int capturesBeforeError = provider.service.capture.captures;
+        elapsed.restart();
+        provider.service.capture.setReady(false);
+        assert(!worker.capture(&camera, 2, 2, 80, 0, collectJpeg, &output));
+        assert(elapsed.elapsed() < 1000);
+        assert(provider.service.capture.captures == capturesBeforeError);
+        assert(!worker.waitFor(&device, QCamera::ActiveStatus, 20));
+    }
+    QMediaServiceProvider::setDefaultServiceProvider(previous);
+}
+
+void testDefaultViewfinderSettings()
+{
+    const QSize nativeSizes[] = {QSize(3840, 2160), QSize(2592, 1944)};
+    const QSize stillSizes[] = {QSize(4224, 3136), QSize(2592, 1944)};
+    for (int i = 0; i < 2; ++i) {
+        TestCameraProvider provider;
+        QMediaServiceProvider *previous = QMediaServiceProvider::defaultServiceProvider();
+        QMediaServiceProvider::setDefaultServiceProvider(&provider);
+        {
+            QCamera device;
+            QCameraImageCapture capture(&device);
+            Surface surface;
+            Received received;
+            Camera camera;
+            camera.device = &device;
+            camera.surface = &surface;
+            camera.imageCapture = &capture;
+            camera.jpegCodec = QStringLiteral("jpeg");
+            camera.pictureSizes.append(stillSizes[i]);
+            if (nativeSizes[i] != stillSizes[i]) camera.pictureSizes.append(nativeSizes[i]);
+            camera.observedDefault = true;
+            camera.defaultViewfinder.setResolution(nativeSizes[i]);
+            camera.defaultViewfinder.setPixelFormat(QVideoFrame::Format_NV12);
+            camera.defaultViewfinder.setMinimumFrameRate(30);
+            camera.defaultViewfinder.setMaximumFrameRate(30);
+            const QSize preview = nativeSizes[i] / 2;
+            camera.caps.size_count = 1;
+            camera.caps.sizes[0] = {preview.width(), preview.height(), 30, 30};
+            Worker worker;
+            device.load();
+            assert(worker.start(&camera, preview.width(), preview.height(), 30, receive, &received));
+            assert(capture.encodingSettings().resolution() == nativeSizes[i]);
+            assert(device.viewfinderSettings() == camera.defaultViewfinder);
+            assert(worker.applyStillSettings(&camera, stillEncoding(camera.jpegCodec, stillSizes[i], 80)));
+            assert(capture.encodingSettings().resolution() == stillSizes[i]);
+            assert(device.viewfinderSettings() == camera.defaultViewfinder);
+            assert(device.status() == QCamera::ActiveStatus);
+
+            worker.stop(&camera);
+            device.unload();
+            provider.service.viewfinder.settings = QCameraViewfinderSettings();
+            assert(worker.start(&camera, preview.width(), preview.height(), 30, receive, &received));
+            assert(device.viewfinderSettings() == camera.defaultViewfinder);
+            assert(capture.encodingSettings().resolution() == nativeSizes[i]);
+            worker.stop(&camera);
+        }
+        QMediaServiceProvider::setDefaultServiceProvider(previous);
+    }
+}
+
+void testReadOnlyViewfinderCapture()
+{
+    const QSize nativeSizes[] = {QSize(3840, 2160), QSize(2592, 1944)};
+    const QSize stillSizes[] = {QSize(4224, 3136), QSize(2592, 1944)};
+    for (int i = 0; i < 2; ++i) {
+        TestCameraProvider provider;
+        QMediaServiceProvider *previous = QMediaServiceProvider::defaultServiceProvider();
+        QMediaServiceProvider::setDefaultServiceProvider(&provider);
+        {
+            QCamera device;
+            QCameraImageCapture capture(&device);
+            Surface surface;
+            Camera camera;
+            camera.device = &device;
+            camera.surface = &surface;
+            camera.imageCapture = &capture;
+            camera.jpegCodec = QStringLiteral("jpeg");
+            camera.observedDefault = true;
+            camera.defaultViewfinder.setResolution(nativeSizes[i]);
+            camera.defaultViewfinder.setPixelFormat(QVideoFrame::Format_NV12);
+            camera.defaultViewfinder.setMinimumFrameRate(30);
+            camera.defaultViewfinder.setMaximumFrameRate(30);
+            camera.pictureSizes.append(stillSizes[i]);
+            if (nativeSizes[i] != stillSizes[i]) camera.pictureSizes.append(nativeSizes[i]);
+            const QSize preview = nativeSizes[i] / 2;
+            camera.caps.size_count = 1;
+            camera.caps.sizes[0] = {preview.width(), preview.height(), 30, 30};
+            provider.service.viewfinder.settings = camera.defaultViewfinder;
+            provider.service.viewfinder.writable = false;
+            auto present = [&] {
+                const QSize size = device.viewfinderSettings().resolution();
+                QVideoFrame frame(size.width() * size.height() * 3 / 2, size,
+                                  size.width(), QVideoFrame::Format_NV12);
+                assert(frame.map(QAbstractVideoBuffer::WriteOnly));
+                std::memset(frame.bits(), 0, frame.mappedBytes());
+                frame.unmap();
+                assert(surface.present(frame));
+            };
+            provider.service.camera.onActive = present;
+            struct Preview {
+                QSize size;
+                int frames = 0;
+                int stopped = 0;
+            } received;
+            received.size = preview;
+            auto receivePreview = [](void *context, const megler_camera_frame *frame) {
+                Preview *state = static_cast<Preview *>(context);
+                if (!frame) { ++state->stopped; return; }
+                assert(QSize(frame->width, frame->height) == state->size);
+                ++state->frames;
+            };
+            Worker worker;
+            worker.addTestCamera(&camera);
+            device.load();
+            assert(worker.start(&camera, preview.width(), preview.height(), 30, receivePreview, &received));
+            assert(device.viewfinderSettings().resolution() == nativeSizes[i]);
+            present();
+            assert(received.frames == 1 && received.stopped == 0);
+            QObject::connect(&capture, &QCameraImageCapture::imageSaved, &device,
+                             [&](int, const QString &) {
+                JpegOutput nested;
+                assert(!worker.capture(&camera, stillSizes[i].width(), stillSizes[i].height(),
+                                       90, 0, collectJpeg, &nested));
+            });
+            JpegOutput output;
+            assert(worker.capture(&camera, stillSizes[i].width(), stillSizes[i].height(),
+                                  90, 0, collectJpeg, &output));
+            assert(QImage::fromData(output.bytes, "JPEG").size() == stillSizes[i]);
+            assert(device.viewfinderSettings().resolution() == nativeSizes[i]);
+            assert(!camera.capturing && !camera.configuringStill);
+            present();
+            assert(received.frames == 2 && received.stopped == 0);
+
+            provider.service.capture.fail = true;
+            JpegOutput failed;
+            assert(!worker.capture(&camera, stillSizes[i].width(), stillSizes[i].height(),
+                                   80, 0, collectJpeg, &failed));
+            assert(failed.bytes.isEmpty());
+            assert(device.viewfinderSettings().resolution() == nativeSizes[i]);
+            present();
+            assert(received.frames == 3 && received.stopped == 0);
+            provider.service.capture.fail = false;
+            JpegOutput retry;
+            assert(worker.capture(&camera, stillSizes[i].width(), stillSizes[i].height(),
+                                  90, 0, collectJpeg, &retry));
+            assert(QImage::fromData(retry.bytes, "JPEG").size() == stillSizes[i]);
+            present();
+            assert(received.frames == 4 && received.stopped == 0);
+            worker.stop(&camera);
+        }
+        QMediaServiceProvider::setDefaultServiceProvider(previous);
+    }
 }
 
 void testStillCaptureHelpers()
@@ -119,88 +505,15 @@ void testStillCaptureHelpers()
     assert(!forwardJpeg(&refused, 0, collectJpeg, &output));
 }
 
-void testViewfinderStill()
-{
-    Surface surface;
-    Received received;
-    QVideoFrame frame(6, QSize(2, 2), 2, QVideoFrame::Format_NV12);
-    assert(frame.map(QAbstractVideoBuffer::WriteOnly));
-    const uint8_t bytes[] = {81, 81, 81, 81, 90, 240};
-    std::memcpy(frame.bits(), bytes, sizeof(bytes));
-    frame.unmap();
-    surface.enable(receive, &received, 2, 2, QSize(2, 2));
-    std::vector<uint8_t> snapshot;
-    assert(!surface.latestSnapshot(QSize(2, 2), &snapshot));
-    assert(surface.present(frame));
-    assert(!surface.latestSnapshot(QSize(4, 2), &snapshot));
-    assert(surface.latestSnapshot(QSize(2, 2), &snapshot));
-    assert(snapshot == std::vector<uint8_t>(bytes, bytes + sizeof(bytes)));
-
-    JpegOutput output;
-    assert(encodeViewfinderJpeg(snapshot, QSize(2, 2), 95, 270, collectJpeg, &output));
-    assert(output.bytes.startsWith(QByteArray::fromHex("ffd8ffe10022")));
-    assert(static_cast<uint8_t>(output.bytes[30]) == 8);
-    const QImage decoded = QImage::fromData(output.bytes, "JPEG");
-    assert(decoded.size() == QSize(2, 2));
-    const QColor color(decoded.pixel(0, 0));
-    assert(color.red() > 200 && color.green() < 60 && color.blue() < 60);
-    assert(!encodeViewfinderJpeg(snapshot, QSize(4, 2), 95, 0, collectJpeg, &output));
-    assert(!encodeViewfinderJpeg(snapshot, QSize(2, 2), 0, 0, collectJpeg, &output));
-    assert(!encodeViewfinderJpeg(snapshot, QSize(2, 2), 95, 45, collectJpeg, &output));
-    output.accept = false;
-    assert(!encodeViewfinderJpeg(snapshot, QSize(2, 2), 95, 0, collectJpeg, &output));
-    Worker worker;
-    Camera camera;
-    camera.surface = &surface;
-    camera.streaming = true;
-    camera.viewfinderStillSize = QSize(2, 2);
-    camera.pictureSizes.append(camera.viewfinderStillSize);
-    worker.addTestCamera(&camera);
-    JpegOutput captured;
-    assert(worker.capture(&camera, 2, 2, 90, 90, collectJpeg, &captured));
-    assert(static_cast<uint8_t>(captured.bytes[30]) == 6);
-    assert(QImage::fromData(captured.bytes, "JPEG").size() == QSize(2, 2));
-    assert(!worker.capture(&camera, 4, 2, 90, 90, collectJpeg, &captured));
-    surface.disable();
-    assert(!surface.latestSnapshot(QSize(2, 2), &snapshot));
-    assert(!worker.capture(&camera, 2, 2, 90, 90, collectJpeg, &captured));
-
-    const int width = 2592, height = 1944;
-    QVideoFrame large(width * height * 3 / 2, QSize(width, height), width, QVideoFrame::Format_NV21);
-    assert(large.map(QAbstractVideoBuffer::WriteOnly));
-    std::memset(large.bits(), 100, width * height);
-    uint8_t *vu = large.bits() + width * height;
-    for (int i = 0; i < width * height / 2; i += 2) {
-        vu[i] = 220;
-        vu[i + 1] = 80;
-    }
-    large.unmap();
-    int delivered = 0;
-    surface.enable(countFrame, &delivered, width / 2, height / 2, QSize(width, height));
-    assert(surface.present(large) && delivered == 1);
-    assert(surface.latestSnapshot(QSize(width, height), &snapshot));
-    assert(snapshot.size() == static_cast<size_t>(width) * height * 3 / 2);
-    assert(snapshot[0] == 100 && snapshot[width * height] == 80 && snapshot[width * height + 1] == 220);
-    JpegOutput fullResolution;
-    assert(encodeViewfinderJpeg(snapshot, QSize(width, height), 90, 90, collectJpeg, &fullResolution));
-    assert(QImage::fromData(fullResolution.bytes, "JPEG").size() == QSize(width, height));
-    assert(static_cast<uint8_t>(fullResolution.bytes[30]) == 6);
-    QVideoFrame changed(width * height * 3 / 8, QSize(width / 2, height / 2),
-                        width / 2, QVideoFrame::Format_NV12);
-    assert(changed.map(QAbstractVideoBuffer::WriteOnly));
-    std::memset(changed.bits(), 128, width * height * 3 / 8);
-    changed.unmap();
-    assert(surface.present(changed) && delivered == 2);
-    assert(!surface.latestSnapshot(QSize(width, height), &snapshot));
-    surface.disable();
-}
 }
 
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     testStillCaptureHelpers();
-    testViewfinderStill();
+    testNativeCaptureStates();
+    testDefaultViewfinderSettings();
+    testReadOnlyViewfinderCapture();
     Surface surface;
     Received r;
     QVideoFrame frame(6, QSize(2, 2), 2, QVideoFrame::Format_NV21);

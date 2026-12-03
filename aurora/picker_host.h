@@ -9,6 +9,7 @@
 
 class PickerCopyThread;
 class QTemporaryDir;
+namespace RuntimeManager { class IntentsInvoker; }
 
 class AuroraPickerHost : public QObject
 {
@@ -41,11 +42,14 @@ signals:
 private slots:
     void dispatch(const QString &token);
     void copyFinished();
+    void openImageOnUi(const QString &token);
 
 private:
     static bool MEGLER_CB pick(void *user, const megler_pick_request *request);
     static int MEGLER_CB permission(void *user, const char *group, bool ask);
+    static bool MEGLER_CB openImage(void *user, unsigned id, const char *path, const char *mime);
     void finish(int status, const QList<QByteArray> &names = {});
+    void finishImage(const QString &token, int status);
 
     QMutex m_mutex;
     QStringList m_deniedPermissions;
@@ -64,6 +68,11 @@ private:
     QTemporaryDir *m_photoTemp = nullptr;
     QString m_photoPath;
     bool m_photoSaved = false;
+    bool m_imageActive = false;
+    quint64 m_imageSerial = 0;
+    unsigned m_imageId = 0;
+    QString m_imagePath;
+    RuntimeManager::IntentsInvoker *m_imageInvoker = nullptr;
 };
 
 #endif

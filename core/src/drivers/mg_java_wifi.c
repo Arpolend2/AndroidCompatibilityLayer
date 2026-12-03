@@ -163,9 +163,9 @@ static mg_jobj *networks_of(const megler_wifi_network *v, int n)
         p[I_PHY] = v[i].phy;
         p[I_ADHOC] = v[i].adhoc;
     }
-    out->u.oarr.v[0] = b;
-    out->u.oarr.v[1] = s;
-    out->u.oarr.v[2] = ints;
+    mg_dvm_ref_store(&out->u.oarr.v[0], b);
+    mg_dvm_ref_store(&out->u.oarr.v[1], s);
+    mg_dvm_ref_store(&out->u.oarr.v[2], ints);
     return out;
 }
 

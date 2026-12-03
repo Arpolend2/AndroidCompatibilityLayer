@@ -12,6 +12,8 @@
 
 #include "../side_mouse_buttons.h"
 #include "../runtime_settings.h"
+#include "../preview_scene_composition.h"
+#include "../preview_scene_transform.h"
 
 #include <cstdio>
 
@@ -20,9 +22,15 @@ class FakeSurface : public QQuickItem
     Q_OBJECT
     Q_PROPERTY(QObject *player MEMBER player)
     Q_PROPERTY(qreal edgeZoneWidth MEMBER edgeZoneWidth)
+    Q_PROPERTY(int pageOrientation MEMBER pageOrientation)
+    Q_PROPERTY(bool backPreview MEMBER backPreview)
+    Q_PROPERTY(bool frozenBackBlur MEMBER frozenBackBlur)
 public:
     QObject *player = nullptr;
     qreal edgeZoneWidth = 0;
+    int pageOrientation = 0;
+    bool backPreview = false;
+    bool frozenBackBlur = false;
 };
 
 class FakeAuthSurface : public QQuickItem
@@ -50,18 +58,52 @@ class FakeMicrog : public QObject
     Q_PROPERTY(bool showStatus READ showStatus CONSTANT)
     Q_PROPERTY(QString status READ status CONSTANT)
     Q_PROPERTY(int backGestureEdgeDp READ edge CONSTANT)
+    Q_PROPERTY(bool closeOnBackGesture READ no CONSTANT)
+    Q_PROPERTY(bool backLeaveToManager READ yes CONSTANT)
+    Q_PROPERTY(bool hasBackPreview READ hasBackPreview NOTIFY backPreviewChanged)
+    Q_PROPERTY(bool hasBlurredCurrentFrame READ hasBlurredCurrentFrame NOTIFY backPreviewChanged)
+    Q_PROPERTY(bool nativeSceneAvailable READ no CONSTANT)
+    Q_PROPERTY(int nativeSceneWidth READ sceneDimension CONSTANT)
+    Q_PROPERTY(int nativeSceneHeight READ sceneDimension CONSTANT)
+    Q_PROPERTY(bool splashPresented READ yes CONSTANT)
 public:
     bool showStatus() const { return false; }
     QString status() const { return QString(); }
     int edge() const { return 32; }
+    bool no() const { return false; }
+    bool yes() const { return true; }
+    bool hasBackPreview() const { return previousFrame; }
+    bool hasBlurredCurrentFrame() const { return blurredFrame; }
+    int sceneDimension() const { return 0; }
+    void setBackPreview(bool available) { previousFrame = available; emit backPreviewChanged(); }
+    void setBlurredCurrentFrame(bool available) { blurredFrame = available; emit backPreviewChanged(); }
+    Q_INVOKABLE bool setStorePageActive(bool active) { paused = !active; ++activityChanges; return true; }
+    Q_INVOKABLE bool requestGestureBack() { ++backs; return true; }
+    Q_INVOKABLE bool captureBackBlurFade() { return blurredFrame && !previousFrame; }
+    Q_INVOKABLE bool hasBackBlurFade() const { return blurredFrame && !previousFrame; }
+    Q_INVOKABLE void clearBackBlurFade() {}
+    Q_INVOKABLE bool hasFrameAfterGestureBack() const { return false; }
+    Q_INVOKABLE void endGestureFrameWait() {}
     Q_INVOKABLE void stop() { ++stops; }
     Q_INVOKABLE void setUiReady(bool) {}
-    Q_INVOKABLE void canceled(const QString &) {}
+    Q_INVOKABLE void canceled(const QString &token) { canceledToken = token; }
     Q_INVOKABLE void selected(const QString &, const QString &) {}
     Q_INVOKABLE void showFailed(const QString &) {}
+    Q_INVOKABLE void attachNativeSceneComposition(QObject *) {}
+    Q_INVOKABLE void detachNativeSceneComposition(QObject *) {}
     int stops = 0;
+    int backs = 0;
+    int activityChanges = 0;
+    bool paused = false;
+    QString canceledToken;
+    bool previousFrame = false;
+    bool blurredFrame = false;
 signals:
-    void showPicker(const QString &, const QStringList &);
+    void backPreviewChanged();
+    void showPicker(const QString &token, const QStringList &filters, bool multiple);
+    void frameChanged();
+    void gestureBackResult(int result);
+    void appBackgrounded();
 };
 
 class FakeProbe : public QObject
@@ -98,7 +140,7 @@ class FakeProbe : public QObject
     Q_PROPERTY(QString microgStatus READ empty CONSTANT)
     Q_PROPERTY(bool microgDownloadActive READ disabled CONSTANT)
     Q_PROPERTY(int microgDownloadProgress READ unknownProgress CONSTANT)
-    Q_PROPERTY(bool officialStoreBusy READ disabled CONSTANT)
+    Q_PROPERTY(bool officialStoreBusy MEMBER officialStoreBusy)
     Q_PROPERTY(QString officialStoreStatus READ empty CONSTANT)
     Q_PROPERTY(bool officialStoreDownloadActive READ disabled CONSTANT)
     Q_PROPERTY(int officialStoreDownloadProgress READ unknownProgress CONSTANT)
@@ -243,7 +285,7 @@ public:
     Q_INVOKABLE void setGoogleServicesGmsApkPath(const QString &value) { m_googleServicesGmsApkPath = value; emit runtimeSettingsChanged(); }
     Q_INVOKABLE void openMicrog() { ++microgOpenCount; setGoogleServicesProvider(QStringLiteral("microg")); }
     Q_INVOKABLE void updateMicrog(const QString &path) { updatePath = path; updateCalled = true; }
-    Q_INVOKABLE void openOfficialStore() { ++storeOpenCount; }
+    Q_INVOKABLE void openOfficialStore() { ++storeOpenCount; activationAtStoreOpen = activationCount; }
     Q_INVOKABLE void activateManager() { ++activationCount; }
     Q_INVOKABLE void updateOfficialStore() {}
     Q_INVOKABLE void updateOfficialStoreFromLocal(const QString &) {}
@@ -263,8 +305,10 @@ public:
     QString updatePath;
     bool updateCalled = false;
     int microgOpenCount = 0;
+    bool officialStoreBusy = false;
     int storeOpenCount = 0;
     int activationCount = 0;
+    int activationAtStoreOpen = 0;
 signals:
     void standaloneRpmError(const QString &appPackage, const QString &message);
     void standaloneInstallOffered(const QString &appPackage, const QString &message);
@@ -281,6 +325,7 @@ signals:
     void rpmChanged();
     void microgDownloadNotification(const QString &message, int percent, bool complete);
     void microgPreviewRequested();
+    void officialStorePreviewRequested();
     void officialStoreDownloadNotification(const QString &message, int percent, bool complete);
     void officialStoreLaunchFailed(const QString &message);
     void managerUpdateChanged();
@@ -497,6 +542,8 @@ int main(int argc, char **argv)
     QGuiApplication app(argc, argv);
     qmlRegisterType<SideMouseButtons>("AndroidCompatibilityLayer.Navigation", 1, 0, "SideMouseButtons");
     qmlRegisterType<FakeSurface>("AndroidCompatibilityLayer.Preview", 1, 0, "PreviewSurface");
+    qmlRegisterType<PreviewSceneComposition>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneComposition");
+    qmlRegisterType<PreviewSceneTransform>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneMatrixTransform");
     qmlRegisterType<FakeAuthSurface>("AndroidCompatibilityLayer.MicroG", 1, 0, "SharedMicrogAuthSurface");
     if (argc != 2 && !(argc == 3 && (QByteArray(argv[2]) == "--permissions-only" ||
                                      QByteArray(argv[2]) == "--rpm-menu-only" ||
@@ -507,6 +554,7 @@ int main(int argc, char **argv)
                                      QByteArray(argv[2]) == "--launch-install-only" ||
                                      QByteArray(argv[2]) == "--cover-only" ||
                                      QByteArray(argv[2]) == "--microg-only" ||
+                                     QByteArray(argv[2]) == "--store-only" ||
                                      QByteArray(argv[2]) == "--manager-update-only" ||
                                      QByteArray(argv[2]) == "--translation-only"))) return 2;
     QTranslator translator;
@@ -515,12 +563,14 @@ int main(int argc, char **argv)
          !app.installTranslator(&translator))) return 1;
     FakeProbe probe;
     FakeMicrog microg;
+    FakeMicrog store;
     FakeAuth auth;
     {
         QQuickView view;
         view.setResizeMode(QQuickView::SizeRootObjectToView);
         view.rootContext()->setContextProperty(QStringLiteral("probe"), &probe);
         view.rootContext()->setContextProperty(QStringLiteral("microgPreview"), &microg);
+        view.rootContext()->setContextProperty(QStringLiteral("storePreview"), &store);
         view.rootContext()->setContextProperty(QStringLiteral("sharedMicrogAuth"), &auth);
         view.resize(480, 854);
         view.setSource(QUrl::fromLocalFile(QString::fromLocal8Bit(argv[1])));
@@ -575,15 +625,25 @@ int main(int argc, char **argv)
             QObject *install = cover->findChild<QObject *>(QStringLiteral("coverInstallApk"));
             QObject *save = cover->findChild<QObject *>(QStringLiteral("coverSaveLog"));
             QObject *store = cover->findChild<QObject *>(QStringLiteral("coverOpenOfficialStore"));
+            QObject *storeWithoutLogs = cover->findChild<QObject *>(QStringLiteral("coverOpenOfficialStoreWithoutLogs"));
             QObject *withLogs = cover->findChild<QObject *>(QStringLiteral("coverActionsWithLogs"));
             QObject *withoutLogs = cover->findChild<QObject *>(QStringLiteral("coverActionsWithoutLogs"));
             QObject *banner = root->findChild<QObject *>(QStringLiteral("coverActionBanner"));
             QObject *storeMenu = root->findChild<QObject *>(QStringLiteral("openOfficialStore"));
-            if (!apps || apps->property("count").toInt() != 7 || !install || !save || !store || !banner ||
+            if (!apps || apps->property("count").toInt() != 7 || !install || !save || !store || !storeWithoutLogs || !banner ||
                 !store->property("iconSource").toUrl().toString().contains(QStringLiteral("cover-aurora-store-")) ||
                 save->property("iconSource").toUrl().toString() != QStringLiteral("image://theme/icon-s-export") ||
-                !storeMenu || !QMetaObject::invokeMethod(storeMenu, "clicked") || probe.storeOpenCount != 1)
+                !storeMenu || !QMetaObject::invokeMethod(storeMenu, "clicked") || probe.storeOpenCount != 1 ||
+                probe.activationCount != 0)
                 return 1;
+            if (!QMetaObject::invokeMethod(storeWithoutLogs, "triggered") ||
+                probe.storeOpenCount != 2 || probe.activationCount != 1 || probe.activationAtStoreOpen != 1)
+                return 1;
+            probe.officialStoreBusy = true;
+            if (!QMetaObject::invokeMethod(storeWithoutLogs, "triggered") ||
+                probe.storeOpenCount != 2 || probe.activationCount != 1)
+                return 1;
+            probe.officialStoreBusy = false;
             auto grid = qobject_cast<QQuickItem *>(apps);
             if (!grid) return 1;
             coverItem->setWidth(480);
@@ -645,11 +705,13 @@ int main(int argc, char **argv)
             if (!withLogs->property("enabled").toBool() || withoutLogs->property("enabled").toBool() ||
                 !QMetaObject::invokeMethod(save, "triggered") || probe.saveLogCount != 1 ||
                 banner->property("previewBody").toString() != probe.saveLogResult) return 1;
+            if (!QMetaObject::invokeMethod(store, "triggered") ||
+                probe.storeOpenCount != 3 || probe.activationCount != 2 || probe.activationAtStoreOpen != 2)
+                return 1;
             probe.setDetailedLogEnabled(false);
             if (withLogs->property("enabled").toBool() || !withoutLogs->property("enabled").toBool() ||
                 !QMetaObject::invokeMethod(save, "triggered") || probe.saveLogCount != 1) return 1;
-            if (!QMetaObject::invokeMethod(store, "triggered") || probe.storeOpenCount != 2) return 1;
-            if (!QMetaObject::invokeMethod(install, "triggered") || probe.activationCount != 1) return 1;
+            if (!QMetaObject::invokeMethod(install, "triggered") || probe.activationCount != 3) return 1;
             QQmlExpression picker(qmlContext(root), root,
                                   QStringLiteral("pageStack.currentPage.title"));
             if (picker.evaluate().toString() != QStringLiteral("Select APK or bundle") || picker.hasError()) return 1;
@@ -700,10 +762,16 @@ int main(int argc, char **argv)
                 return 1;
             }
             probe.setRpmState(false, QString());
+            QQmlExpression allOrientations(qmlContext(root), root,
+                                           QStringLiteral("window.auroraOrientations()"));
+            bool orientationValueOk = false;
+            const int expectedAuroraOrientations =
+                allOrientations.evaluate().toInt(&orientationValueOk);
             if (!install->property("enabled").toBool() || !click(install) ||
                 probe.rpmPackage != QStringLiteral("org.example.second") ||
                 banner->property("visible").toBool() ||
-                root->property("allowedOrientations") != root->property("defaultAllowedOrientations")) {
+                !orientationValueOk ||
+                root->property("allowedOrientations").toInt() != expectedAuroraOrientations) {
                 std::fprintf(stderr, "Install action failed\n");
                 return 1;
             }
@@ -856,6 +924,181 @@ int main(int argc, char **argv)
             if (!returned.evaluate().toBool() || returned.hasError() || microg.stops != 1) return 1;
             return 0;
         }
+        if (argc == 3 && QByteArray(argv[2]) == "--store-only") {
+            probe.setVisible(false);
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(700);
+            QQmlExpression check(qmlContext(root), root,
+                                 QStringLiteral("storePage && pageStack.currentPage === storePage && pageStack.depth === 3"));
+            if (!check.evaluate().toBool() || check.hasError() || store.paused || !store.activityChanges) {
+                std::fprintf(stderr, "Store page did not open: %s\n", qPrintable(check.error().toString()));
+                return 1;
+            }
+            QObject *backPage = root->property("storeBackPage").value<QObject *>();
+            auto *glass = backPage ? backPage->findChild<QQuickItem *>(QStringLiteral("storeBackFallbackGlass")) : nullptr;
+            QObject *backLoader = backPage ? backPage->findChild<QObject *>(QStringLiteral("storeBackPreviewLoader")) : nullptr;
+            const auto glassFillsPage = [&]() {
+                return glass && glass->property("requested").toBool() && glass->parentItem() &&
+                       glass->width() > 0 && glass->height() > 0 &&
+                       glass->width() == glass->parentItem()->width() &&
+                       glass->height() == glass->parentItem()->height();
+            };
+            if (!backLoader || backLoader->property("active").toBool() || !glassFillsPage() ||
+                glass->height() <= glass->width()) {
+                std::fprintf(stderr, "Store must use full-page glass without a saved portrait frame\n");
+                return 1;
+            }
+            store.setBackPreview(true);
+            QCoreApplication::processEvents();
+            QObject *savedSurface = backLoader->property("item").value<QObject *>();
+            auto *backSurface = qobject_cast<FakeSurface *>(savedSurface);
+            if (glass->property("requested").toBool() || !backLoader->property("active").toBool() ||
+                !backSurface || !backSurface->backPreview || backSurface->player != &store) {
+                std::fprintf(stderr, "Store glass replaced the saved previous frame\n");
+                return 1;
+            }
+            store.setBlurredCurrentFrame(true);
+            store.setBackPreview(false);
+            QCoreApplication::processEvents();
+            if (glass->property("requested").toBool() ||
+                backLoader->property("item").value<QObject *>() != savedSurface) {
+                std::fprintf(stderr, "Store blurred current frame must retain the preview surface\n");
+                return 1;
+            }
+            store.setBlurredCurrentFrame(false);
+            QCoreApplication::processEvents();
+            if (!glassFillsPage() || backLoader->property("active").toBool()) return 1;
+            backPage->setProperty("navigationError", true);
+            QCoreApplication::processEvents();
+            if (glass->property("requested").toBool() || backLoader->property("active").toBool()) return 1;
+            backPage->setProperty("navigationError", false);
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(100);
+            if (!check.evaluate().toBool() || check.hasError() || store.stops) {
+                std::fprintf(stderr, "Store page did not reopen: %s, stops=%d\n",
+                             qPrintable(check.error().toString()), store.stops);
+                return 1;
+            }
+            emit store.showPicker(QStringLiteral("store-picker"), QStringList(), false);
+            QTest::qWait(700);
+            QQmlExpression picker(qmlContext(root), root,
+                                  QStringLiteral("pageStack.depth === 4 && pageStack.currentPage !== storePage"));
+            if (!picker.evaluate().toBool() || picker.hasError()) {
+                std::fprintf(stderr, "Store picker did not open: %s\n", qPrintable(picker.error().toString()));
+                return 1;
+            }
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(700);
+            if (!check.evaluate().toBool() || store.canceledToken != QLatin1String("store-picker")) {
+                std::fprintf(stderr, "Store picker was not canceled on return\n");
+                return 1;
+            }
+            view.resize(854, 480);
+            if (QQuickItem *rootItem = qobject_cast<QQuickItem *>(root))
+                rootItem->setSize(QSizeF(854, 480));
+            QObject *storePage = root->property("storePage").value<QObject *>();
+            QQuickItem *pageItem = qobject_cast<QQuickItem *>(storePage);
+            if (!pageItem) return 1;
+            QTest::qWait(100);
+            QQmlExpression landscape(qmlContext(root), root,
+                QStringLiteral("storePage.width > storePage.height && "
+                               "storePage.allowedOrientations === window.auroraOrientations()"));
+            auto *surface = storePage->findChild<QQuickItem *>(QStringLiteral("embeddedPreviewSurface"));
+            if (!landscape.evaluate().toBool() || landscape.hasError() || !surface ||
+                surface->width() != pageItem->width() || surface->height() != pageItem->height()) {
+                std::fprintf(stderr, "Store page did not adapt to landscape: %s\n",
+                             qPrintable(landscape.error().toString()));
+                return 1;
+            }
+            emit store.showPicker(QStringLiteral("landscape-picker"), QStringList(), false);
+            QTest::qWait(700);
+            QQmlExpression landscapePicker(qmlContext(root), root,
+                QStringLiteral("pageStack.depth === 4 && pageStack.currentPage !== storePage && "
+                               "pageStack.currentPage.width > pageStack.currentPage.height && "
+                               "pageStack.currentPage.allowedOrientations === window.auroraOrientations()"));
+            if (!landscapePicker.evaluate().toBool() || landscapePicker.hasError()) {
+                QQmlExpression details(qmlContext(root), root,
+                    QStringLiteral("pageStack.depth + ' ' + pageStack.currentPage.width + 'x' + "
+                                   "pageStack.currentPage.height + ' orientations=' + allowedOrientations"));
+                std::fprintf(stderr, "Store picker did not adapt to landscape: %s (%s)\n",
+                             qPrintable(landscapePicker.error().toString()), qPrintable(details.evaluate().toString()));
+                return 1;
+            }
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(700);
+            if (!check.evaluate().toBool() || store.canceledToken != QLatin1String("landscape-picker")) {
+                std::fprintf(stderr, "Landscape Store picker was not canceled on return\n");
+                return 1;
+            }
+            QQmlExpression back(qmlContext(root), root, QStringLiteral("pageStack.navigateBack(PageStackAction.Animated)"));
+            back.evaluate();
+            if (back.hasError() || store.stops) {
+                std::fprintf(stderr, "Store page stopped during back transition: %s, stops=%d\n",
+                             qPrintable(back.error().toString()), store.stops);
+                return 1;
+            }
+            QTest::qWait(800);
+            if (store.backs != 1 || store.stops || store.paused) {
+                std::fprintf(stderr, "Store Back was not sent, or stopped Store: backs=%d stops=%d\n",
+                             store.backs, store.stops);
+                return 1;
+            }
+            if (!glassFillsPage() || !glass->isVisible() || glass->width() <= glass->height()) {
+                std::fprintf(stderr, "Store fallback glass did not fill the visible landscape Back page\n");
+                return 1;
+            }
+            emit store.gestureBackResult(0);
+            emit store.frameChanged();
+            QTest::qWait(5500);
+            if (!check.evaluate().toBool() || store.stops || store.paused) {
+                std::fprintf(stderr, "Handled Store Back did not return to Store\n");
+                return 1;
+            }
+            back.evaluate();
+            QTest::qWait(800);
+            if (store.backs != 2 || back.hasError()) return 1;
+            emit store.gestureBackResult(1);
+            QTest::qWait(800);
+            QQmlExpression returned(qmlContext(root), root,
+                                    QStringLiteral("!storePage && !storeBackPage && pageStack.depth === 1"));
+            if (!returned.evaluate().toBool() || returned.hasError() || store.stops || !store.paused) {
+                std::fprintf(stderr, "Store did not return to manager: %s, stops=%d paused=%d\n",
+                             qPrintable(returned.error().toString()), store.stops, store.paused);
+                return 1;
+            }
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(700);
+            if (!check.evaluate().toBool() || store.stops || store.paused) {
+                std::fprintf(stderr, "Store did not resume after returning to manager\n");
+                return 1;
+            }
+            back.evaluate();
+            QTest::qWait(800);
+            emit store.showPicker(QStringLiteral("during-back"), QStringList(), false);
+            QTest::qWait(700);
+            if (!picker.evaluate().toBool() || store.backs != 3) {
+                std::fprintf(stderr, "Store picker did not interrupt Back frame wait\n");
+                return 1;
+            }
+            emit store.gestureBackResult(0);
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(700);
+            if (!check.evaluate().toBool() || store.canceledToken != QLatin1String("during-back") ||
+                store.backs != 3) {
+                std::fprintf(stderr, "Returning from Store picker incorrectly sent Back\n");
+                return 1;
+            }
+            emit store.showPicker(QStringLiteral("background-picker"), QStringList(), false);
+            QTest::qWait(700);
+            emit store.appBackgrounded();
+            QTest::qWait(800);
+            if (!returned.evaluate().toBool() || store.stops || !store.paused ||
+                store.canceledToken != QLatin1String("background-picker")) {
+                std::fprintf(stderr, "Late Store background did not dismiss picker and return to manager\n");
+                return 1;
+            }
+            return 0;
+        }
         if (argc == 3 && QByteArray(argv[2]) == "--detailed-log-only") {
             auto prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
             if (!prompt || !prompt->parentItem()) return 1;
@@ -869,8 +1112,8 @@ int main(int argc, char **argv)
             if (!button || button->property("text").toString() !=
                 QString::fromUtf8("Добавить установочный пакет") || !notes ||
                 !notes->property("text").toString().contains(
-                    QString::fromUtf8("GPU-ускорение интерфейса Aurora Store и настроек microG")) ||
-                notes->property("text").toString().count(QLatin1Char('\n')) != 2) return 1;
+                    QString::fromUtf8("Добавлена новая GPU-сцена")) ||
+                notes->property("text").toString().count(QLatin1Char('\n')) != 5) return 1;
             return 0;
         }
         auto prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
@@ -962,8 +1205,13 @@ int main(int argc, char **argv)
             return 1;
         }
         probe.setVisible(false);
-        if (prompt->isVisible() ||
-            root->property("allowedOrientations") != root->property("defaultAllowedOrientations")) return 1;
+        QQmlExpression allOrientations(qmlContext(root), root,
+                                       QStringLiteral("window.auroraOrientations()"));
+        bool orientationValueOk = false;
+        const int expectedAuroraOrientations =
+            allOrientations.evaluate().toInt(&orientationValueOk);
+        if (prompt->isVisible() || !orientationValueOk ||
+            root->property("allowedOrientations").toInt() != expectedAuroraOrientations) return 1;
         QObject *appsRepeater = root->findChild<QObject *>(QStringLiteral("installedAppsRepeater"));
         QQuickItem *appItem = nullptr;
         if (appsRepeater)

@@ -1556,12 +1556,38 @@ int mg_signal_send(mg_gthread *t, int sig)
     return 0;
 }
 
+/* A futex wait, or a sleep with no word (addr NULL), as the collector's safe region (mg_gblocking): it touches nothing of Java's. */
+typedef struct gwaiting {
+    volatile i32 *addr;
+    i32 expect;
+    u64 ns;
+    bool ok;
+} gwaiting;
+
+static void gwaited(void *arg)
+{
+    gwaiting *w = (gwaiting *)arg;
+    if (w->addr) w->ok = mg_futex_wait(w->addr, w->expect, w->ns);
+    else mg_sleep_ns(w->ns);
+}
+
+static bool gwait_held(volatile i32 *addr, i32 expect, u64 ns)
+{
+    gwaiting w;
+    w.addr = addr;
+    w.expect = expect;
+    w.ns = ns;
+    w.ok = true;
+    mg_gblocking(gwaited, &w);
+    return w.ok;
+}
+
 bool mg_gwait(volatile i32 *addr, i32 expect, u64 timeout_ns)
 {
     mg_gthread *t = mg_gthread_self();
     bool ok = true;
     t->sig_wait_addr = addr;
-    if (!mg_signals_ready(t)) ok = mg_futex_wait(addr, expect, timeout_ns);
+    if (!mg_signals_ready(t)) ok = gwait_held(addr, expect, timeout_ns);
     t->sig_wait_addr = NULL;
     if (mg_signals_ready(t)) mg_signals_check();
     return ok;
@@ -1573,7 +1599,7 @@ void mg_gsleep(u64 ns)
     u64 end;
     /* A short one is over before anyone would be kept waiting, and keeps the host's better timer. */
     if (ns < 3000000ull) {
-        mg_sleep_ns(ns);
+        gwait_held(NULL, 0, ns);
         if (mg_signals_ready(t)) mg_signals_check();
         return;
     }
@@ -1587,7 +1613,7 @@ void mg_gsleep(u64 ns)
         }
         now = mg_time_monotonic_ns();
         if (now >= end) return;
-        mg_futex_wait(&t->sig_park, park, end - now);
+        gwait_held(&t->sig_park, park, end - now);
     }
 }
 
@@ -1662,7 +1688,7 @@ static int g_sigsuspend(const gulong *set)
         i32 park = t->sig_park;
         mg_signals_check();
         if (t->sig_handled != before) break;
-        mg_futex_wait(&t->sig_park, park, 0);
+        gwait_held(&t->sig_park, park, 0);
     }
     t->sig_blocked = saved;
     if (mg_signals_ready(t)) mg_signals_check();

@@ -24,6 +24,22 @@ typedef enum {
     AURORA_EGL_FRAME_CONTEXT_LOST
 } AuroraEglFrameResult;
 
+typedef struct {
+    EGLDisplay display;
+    EGLContext context;
+    EGLint config_id;
+} AuroraEglCaptureContext;
+
+/* Zero-initialize before use. Serialize captures/releases; the context is unbound
+   on return and can be reused by another producer thread. Release before its
+   display is terminated. Exported images retain independent texture storage. */
+void aurora_egl_capture_context_release(AuroraEglCaptureContext *capture);
+AuroraEglFrameResult aurora_egl_frame_capture_cached(AuroraEglCaptureContext *capture,
+                                                      EGLDisplay display, EGLSurface surface,
+                                                      int width, int height, int opaque,
+                                                      AuroraEglFrame *frame,
+                                                      char *failure, size_t failure_size);
+
 /* A non-empty failure buffer receives the first rejected capture step. */
 /* The caller owns a READY frame and must release it, including on failure.
    opaque makes alpha 1 without changing RGB; otherwise alpha is preserved. */

@@ -1,7 +1,7 @@
 // Overlay of core/framework/src/android/content/res/ResTable.java (tools/build-framework.sh).
 // It differs in how a resource is found by its name (identifier and indexNames, and the map they keep), and it can say the
-// sizes its configurations are made for (meglerSizeBuckets, for a change of the screen's size: megler.Screen); the rest is
-// the original's, unchanged.
+// sizes its configurations are made for (meglerSizeBuckets, for a change of the screen's size: megler.Screen), and decodes
+// UTF-8 pool strings directly from array-backed buffers; the rest is the original's, unchanged.
 //
 // Why. The original answers the first Resources.getIdentifier of a package by indexing the whole package: every entry of
 // every configuration of every type, each put into one map twice, as "type/name" and with its dots turned to underscores.
@@ -71,9 +71,7 @@ public final class ResTable {
                 int n = b.get(p) & 255; p += (n & 0x80) != 0 ? 2 : 1;
                 n = b.get(p) & 255;
                 if ((n & 0x80) != 0) { n = ((n & 0x7f) << 8) | (b.get(p + 1) & 255); p += 2; } else p++;
-                byte[] d = new byte[n];
-                for (int k = 0; k < n; k++) d[k] = b.get(p + k);
-                s = new String(d, java.nio.charset.StandardCharsets.UTF_8);
+                s = decodeUtf8(b, p, n);
             } else {
                 int n = b.getShort(p) & 0xffff; p += 2;
                 if ((n & 0x8000) != 0) { n = ((n & 0x7fff) << 16) | (b.getShort(p) & 0xffff); p += 2; }
@@ -83,6 +81,23 @@ public final class ResTable {
             }
             cache[i] = s;
             return s;
+        }
+        private static String decodeUtf8(ByteBuffer b, int p, int n) {
+            boolean inside = p >= 0 && p <= b.limit() && n <= b.limit() - p;
+            byte[] d;
+            int o = 0;
+            if (b.hasArray() && inside) { d = b.array(); o = b.arrayOffset() + p; }
+            else {
+                d = new byte[n];
+                // Megler: a mapped table (megler.Native.mapApkFile) is copied in one Memory.peekByteArray, not a ByteBuffer.get call per byte
+                if (inside) { ByteBuffer v = b.duplicate(); v.position(p); v.get(d, 0, n); }
+                else for (int k = 0; k < n; k++) d[k] = b.get(p + k);
+            }
+            // Megler: names are nearly always ASCII, which the native StringFactory.newStringFromBytes makes, not the UTF-8 decoder in Java
+            int k = 0;
+            while (k < n && d[o + k] >= 0) k++;
+            if (k == n) return new String(d, 0, o, n);
+            return new String(d, o, n, java.nio.charset.StandardCharsets.UTF_8);
         }
     }
 
@@ -102,6 +117,83 @@ public final class ResTable {
         ResTable specSrc;
         final ArrayList<TypeChunk> configs = new ArrayList<>();
         HashMap<String, Integer> names;     /* Megler: entry name -> id for this type alone, made on first use (see the top of the file) */
+        private java.util.WeakHashMap<Config, MatchedConfigs> matching;
+        private java.lang.ref.WeakReference<Config> lastMatchingConfig;
+        private MatchedConfigs lastMatchedConfigs;
+        private static final class MatchedConfigs {
+            final int size;
+            final TypeChunk[] chunks;
+            MatchedConfigs(int size, TypeChunk[] chunks) { this.size = size; this.chunks = chunks; }
+        }
+        /** A type's configurations are appended on split merge; the device config is immutable. */
+        synchronized TypeChunk[] matching(Config cfg) {
+            int size = configs.size();
+            java.lang.ref.WeakReference<Config> lastConfig = lastMatchingConfig;
+            MatchedConfigs lastMatch = lastMatchedConfigs;
+            if (lastMatch != null && lastMatch.size == size && lastConfig != null && lastConfig.get() == cfg)
+                return lastMatch.chunks;
+            if (matching == null) matching = new java.util.WeakHashMap<>();
+            MatchedConfigs cached = matching.get(cfg);
+            if (cached != null && cached.size == size) {
+                lastMatchingConfig = new java.lang.ref.WeakReference<>(cfg);
+                lastMatchedConfigs = cached;
+                return cached.chunks;
+            }
+            ArrayList<TypeChunk> chunks = new ArrayList<>();
+            for (int i = 0; i < size; i++) {
+                TypeChunk tc = configs.get(i);
+                if (cfg.matches(tc.cfg)) chunks.add(tc);
+            }
+            TypeChunk[] result = chunks.toArray(new TypeChunk[chunks.size()]);
+            MatchedConfigs resultMatch = new MatchedConfigs(size, result);
+            matching.put(cfg, resultMatch);
+            lastMatchingConfig = new java.lang.ref.WeakReference<>(cfg);
+            lastMatchedConfigs = resultMatch;
+            return result;
+        }
+        /**
+         * Megler: the entry find chose for each entry number under one device configuration (NO_ENTRY: none), kept while
+         * the type has the same configurations and name. Layout inflation asks for the same theme references once for every view.
+         * Read and written under the type's lock alone: the DVM gives volatile and final fields no memory barriers, its
+         * monitors (the host's mutex) do, and an entry seen before its fields on ARM64 would choose another resource.
+         */
+        static final class Choices {
+            final int size;
+            final String name;
+            final Entry[] entries;
+            Choices(int size, String name, int count) { this.size = size; this.name = name; entries = new Entry[count]; }
+        }
+        private static final class LastChoices {
+            final Config cfg;
+            final Choices choices;
+            LastChoices(Config cfg, Choices choices) { this.cfg = cfg; this.choices = choices; }
+        }
+        private LastChoices lastChoices;
+        private java.util.WeakHashMap<Config, Choices> choices;
+        /** The caller holds this type's lock. */
+        Choices choices(Config cfg) {
+            int size = configs.size();
+            LastChoices last = lastChoices;
+            if (last != null && last.cfg == cfg && last.choices.size == size && last.choices.name == name) return last.choices;
+            if (choices == null) choices = new java.util.WeakHashMap<>();
+            Choices c = choices.get(cfg);
+            if (c == null || c.size != size || c.name != name) {
+                c = new Choices(size, name, entryLimit(size));
+                choices.put(cfg, c);
+            }
+            lastChoices = new LastChoices(cfg, c);
+            return c;
+        }
+        private int entryLimit(int size) {
+            int n = specCount;
+            for (int i = 0; i < size; i++) {
+                TypeChunk tc = configs.get(i);
+                int count = tc.entryCount;
+                if (tc.sparse && count > 0) count = (tc.src.b.getShort(tc.indexStart + 4 * (count - 1)) & 0xffff) + 1;
+                if (count > n) n = count;
+            }
+            return Math.min(n, 0x10000);
+        }
     }
     public static final class Package {
         public int id;
@@ -199,8 +291,10 @@ public final class ResTable {
                 if (ot == null) continue;
                 Type t = p.types[i];
                 if (t == null) { p.types[i] = ot; continue; }
-                t.configs.addAll(ot.configs);
-                t.names = null;
+                synchronized (t) {
+                    t.configs.addAll(ot.configs);
+                    t.names = null;
+                }
             }
         }
     }
@@ -260,6 +354,40 @@ public final class ResTable {
         Type t = p.types[(id >>> 16) & 255];
         if (t == null) return null;
         int e = id & 0xffff;
+        // A single configuration is chosen without the type's lock, as cheaply as the cache would give it.
+        if (t.configs.size() == 1) return choose(t, e, id, cfg);
+        Entry r;
+        synchronized (t) {
+            Entry[] chosen = t.choices(cfg).entries;
+            if (e >= chosen.length) return choose(t, e, id, cfg);
+            r = chosen[e];
+            if (r == null) {
+                r = choose(t, e, id, cfg);
+                chosen[e] = r == null ? NO_ENTRY : r;
+                return r == null ? null : copy(r);
+            }
+        }
+        if (!sChoiceHitReported) reportChoiceHit();
+        return r == NO_ENTRY ? null : copy(r);
+    }
+    private static boolean sChoiceHitReported;
+    private static void reportChoiceHit() {
+        sChoiceHitReported = true;
+        try {
+            android.util.Log.i("MeglerResources", "ACL resources: entry choice cache hit");
+        } catch (UnsatisfiedLinkError hostTest) {
+            // Host tests have no native log.
+        }
+    }
+    /** Type.choices' mark for an entry that has no configuration suiting the device. */
+    private static final Entry NO_ENTRY = new Entry();
+    private static Entry copy(Entry o) {
+        Entry r = new Entry();
+        r.off = o.off; r.flags = o.flags; r.key = o.key; r.density = o.density; r.typeChunk = o.typeChunk; r.specFlags = o.specFlags;
+        r.src = o.src;
+        return r;
+    }
+    private Entry choose(Type t, int e, int id, Config cfg) {
         boolean older = (id >>> 24) != 1 && cfg.d[Config.SDK] < Config.REPORTED_SDK;
         /*
          * An app's layout, menu or XML document is chosen for the API level its code is told, 34, where its other resources are
@@ -279,8 +407,7 @@ public final class ResTable {
              * A resource of the app's that it has only for API levels above the platform resources' (font-v29, values-v31
              * alone), or a style it has there and leaves empty for the older levels (no parent, no items): the app sees
              * SDK_INT 34 and asks for it, and Android 9's choice has none, so the newest that suits the levels the app was told
-             * of is taken. What such a resource names of Android 12's system colours is those colours
-             * (android.content.res.Resources, meglerValue and meglerBag), not what Android 9 has under their numbers. Where
+             * of is taken. Its references are resolved from the loaded resource tables without synthetic colours. Where
              * a resource has a choice of Android 9's level with something in it, that one is still taken (the head of
              * Resources). Apple Music's toolbar text asks for its SF Pro font, which it has in font-v29 alone, and ended at
              * its start on "Resource ID #0x7f090009". Niagara Launcher applies its style MaterialYou to its theme once
@@ -310,9 +437,14 @@ public final class ResTable {
     /** The configuration of type t that has entry e and suits cfg best, or null. */
     private TypeChunk pick(Type t, int e, Config cfg) {
         TypeChunk best = null;
-        for (int i = 0, n = t.configs.size(); i < n; i++) {
-            TypeChunk tc = t.configs.get(i);
-            if (!cfg.matches(tc.cfg) || entryOffset(tc, e) < 0) continue;
+        if (t.configs.size() == 1) {
+            TypeChunk only = t.configs.get(0);
+            return cfg.matches(only.cfg) && entryOffset(only, e) >= 0 ? only : null;
+        }
+        TypeChunk[] candidates = t.matching(cfg);
+        for (int i = 0; i < candidates.length; i++) {
+            TypeChunk tc = candidates[i];
+            if (entryOffset(tc, e) < 0) continue;
             if (best == null || cfg.isBetter(tc.cfg, best.cfg)) best = tc;
         }
         return best;

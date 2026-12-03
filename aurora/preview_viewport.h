@@ -1,6 +1,8 @@
 #ifndef ANDROID_COMPATIBILITY_LAYER_AURORA_PREVIEW_VIEWPORT_H
 #define ANDROID_COMPATIBILITY_LAYER_AURORA_PREVIEW_VIEWPORT_H
 
+#include <QPointF>
+#include <QRectF>
 #include <QSize>
 #include <QtGlobal>
 
@@ -22,6 +24,31 @@ inline PreviewViewport previewViewport(qreal width, qreal height, qreal pixelRat
     }
     const qreal scale = qMin(qreal(qMin(w, h)) / 480, qreal(qMax(w, h)) / 800);
     return {QSize(w, h), qMax(1, qRound(160 * scale))};
+}
+
+inline QRectF previewSceneTarget(qreal surfaceWidth, qreal surfaceHeight, int sceneWidth, int sceneHeight)
+{
+    if (surfaceWidth <= 0 || surfaceHeight <= 0 || sceneWidth <= 0 || sceneHeight <= 0)
+        return QRectF();
+    const qreal scale = qMin(surfaceWidth / sceneWidth, surfaceHeight / sceneHeight);
+    const qreal width = sceneWidth * scale;
+    const qreal height = sceneHeight * scale;
+    return QRectF((surfaceWidth - width) / 2, (surfaceHeight - height) / 2, width, height);
+}
+
+inline bool previewScenePoint(const QRectF &target, const QPointF &point, int sceneWidth, int sceneHeight,
+                              bool requireInside, QPointF *scenePoint)
+{
+    if (!scenePoint || target.isEmpty() || sceneWidth <= 0 || sceneHeight <= 0)
+        return false;
+    if (requireInside && !target.contains(point))
+        return false;
+    const qreal scale = target.width() / sceneWidth;
+    if (scale <= 0)
+        return false;
+    scenePoint->setX(qBound(qreal(0), (point.x() - target.left()) / scale, qreal(sceneWidth - 1)));
+    scenePoint->setY(qBound(qreal(0), (point.y() - target.top()) / scale, qreal(sceneHeight - 1)));
+    return true;
 }
 
 #endif

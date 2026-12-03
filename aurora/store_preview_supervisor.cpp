@@ -50,6 +50,7 @@ bool StorePreviewSupervisor::launch(QString *error)
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("ANDROID_COMPATIBILITY_LAYER_STORE_RESTART_SOCKET"), m_server.fullServerName());
     process->setProcessEnvironment(env);
+    emit processCreated(process);
     connect(process, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
             this, [this, process](int code, QProcess::ExitStatus status) {
         if (m_process != process) return;

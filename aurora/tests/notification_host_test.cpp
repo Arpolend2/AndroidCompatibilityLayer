@@ -21,6 +21,11 @@ public slots:
     uint Notify(const QString &app, uint replaces, const QString &, const QString &title,
                 const QString &body, const QStringList &, const QVariantMap &hints, int timeout)
     {
+        ++m_notifyCount;
+        if (m_failNotify) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.Failed"), QStringLiteral("test notify failure"));
+            return 0;
+        }
         if (m_replaceOnNotify) {
             m_replaceOnNotify = false;
             QDBusConnection bus = QDBusConnection::sessionBus();
@@ -57,6 +62,11 @@ public slots:
 
     void CloseNotification(uint id)
     {
+        ++m_closeCount;
+        if (m_failClose) {
+            sendErrorReply(QStringLiteral("org.freedesktop.DBus.Error.Failed"), QStringLiteral("test close failure"));
+            return;
+        }
         QJsonObject record;
         record.insert(QStringLiteral("closed"), int(id));
         std::puts(QJsonDocument(record).toJson(QJsonDocument::Compact).constData());
@@ -65,6 +75,9 @@ public slots:
     }
 
     void Dismiss(uint id) { emit NotificationClosed(id, 2); }
+    void SetFailures(bool notify, bool close) { m_failNotify = notify; m_failClose = close; }
+    int NotifyCount() const { return m_notifyCount; }
+    int CloseCount() const { return m_closeCount; }
 
 signals:
     void NotificationClosed(uint id, uint reason);
@@ -72,6 +85,10 @@ signals:
 private:
     uint m_next = 40;
     bool m_replaceOnNotify = false;
+    bool m_failNotify = false;
+    bool m_failClose = false;
+    int m_notifyCount = 0;
+    int m_closeCount = 0;
 
 public:
     explicit NotificationService(bool replaceOnNotify = false) : m_replaceOnNotify(replaceOnNotify) {}
@@ -88,7 +105,10 @@ static QJsonObject record(QProcess &process)
 {
     while (!process.canReadLine())
         if (!process.waitForReadyRead(5000)) return {};
-    return QJsonDocument::fromJson(process.readLine()).object();
+    const QByteArray line = process.readLine();
+    const QJsonDocument parsed = QJsonDocument::fromJson(line);
+    if (!parsed.isObject()) std::fprintf(stderr, "invalid service record: %s\n", line.constData());
+    return parsed.object();
 }
 
 static bool require(bool ok, const char *reason)
@@ -259,8 +279,177 @@ int main(int argc, char **argv)
     policy = record(service);
     if (!require(policy.value("replaces").toInt() == quietId && policy.value("timeout").toInt() == -1,
                  "completion clears ongoing timeout")) return 1;
+    const auto visible = [&](NotificationHost &target, int id, int visibility, const char *title) {
+        const megler_notification_host h = target.host();
+        return h.send_visible(h.user, pkg, nullptr, id, title, "Body", 0, 100, 25, false,
+                              MEGLER_NOTIFICATION_IMPORTANCE_HIGH, false, visibility);
+    };
+    if (!require(visible(host, 50, 1, "Public"), "public cover post")) return 1;
+    record(service);
+    QVariantList cover = host.coverNotifications();
+    if (!require(cover.size() == 1 && cover.first().toMap().value("title").toString() == "Public" &&
+                 cover.first().toMap().value("progress").toInt() == 25 &&
+                 cover.first().toMap().value("progressMax").toInt() == 100,
+                 "public cover data")) return 1;
+    if (!require(visible(host, 50, 0, "Private"), "private replacement")) return 1;
+    record(service);
+    if (!require(host.coverNotifications().isEmpty(), "private update removes cover data")) return 1;
+    if (!require(visible(host, 50, -1, "Secret"), "secret replacement")) return 1;
+    record(service);
+    if (!require(host.coverNotifications().isEmpty(), "secret data excluded")) return 1;
+    if (!require(visible(host, 50, 1, "Public again"), "public replacement")) return 1;
+    record(service);
+    if (!require(send(MEGLER_NOTIFICATION_CANCEL, pkg, nullptr, 50), "cover cancel")) return 1;
+    record(service);
+    if (!require(host.coverNotifications().isEmpty(), "cancel removes cover data")) return 1;
+
+    NotificationHost failures;
+    const megler_notification_host failureCallbacks = failures.host();
+    int coverChanges = 0;
+    QObject::connect(&failures, &NotificationHost::coverNotificationsChanged, [&] { ++coverChanges; });
+    const auto setFailures = [](bool notify, bool close) {
+        QDBusMessage message = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("/org/freedesktop/Notifications"),
+            QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("SetFailures"));
+        message << notify << close;
+        return QDBusConnection::sessionBus().call(message).type() == QDBusMessage::ReplyMessage;
+    };
+    const auto serviceCount = [](const QString &name) {
+        const QDBusMessage message = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("/org/freedesktop/Notifications"),
+            QStringLiteral("org.freedesktop.Notifications"), name);
+        const QDBusMessage reply = QDBusConnection::sessionBus().call(message);
+        return reply.type() == QDBusMessage::ReplyMessage && reply.arguments().size() == 1
+            ? reply.arguments().first().toInt() : -1;
+    };
+    if (!require(visible(failures, 60, 1, "Public to hide"), "failure test public post")) return 1;
+    record(service);
+    if (!require(visible(failures, 60, 1, "Public to hide"), "failure test public update")) return 1;
+    const int privateId = record(service).value("replaces").toInt();
+    if (!require(visible(failures, 61, 1, "Other public"), "failure test second post")) return 1;
+    record(service);
+    if (!require(!failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_CANCEL_ALL,
+                                       "org.example.other", nullptr, 0, nullptr, nullptr) &&
+                 failures.coverNotifications().size() == 2,
+                 "foreign cancellation cannot clear cover data")) return 1;
+    QCoreApplication::processEvents();
+    int previousChanges = coverChanges;
+    if (!require(setFailures(true, false), "enable notify failure")) return 1;
+    if (!require(!visible(failures, 60, 0, "Private"), "private update reports notify failure")) return 1;
+    QCoreApplication::processEvents();
+    cover = failures.coverNotifications();
+    if (!require(cover.size() == 1 && cover.first().toMap().value("title").toString() == "Other public" &&
+                 coverChanges > previousChanges, "failed private update removes only its cover entry and signals")) return 1;
+    if (!require(setFailures(false, false) && visible(failures, 60, 0, "Private"),
+                 "retry private update")) return 1;
+    if (!require(privateId && record(service).value("replaces").toInt() == privateId,
+                 "failed notify retains system notification id")) return 1;
+    if (!require(visible(failures, 61, 1, "Other public"), "failure test second update")) return 1;
+    const int cancelId = record(service).value("replaces").toInt();
+    if (!require(visible(failures, 62, 1, "Keep public"), "failure test third post")) return 1;
+    record(service);
+    QCoreApplication::processEvents();
+    previousChanges = coverChanges;
+    if (!require(setFailures(false, true), "enable close failure")) return 1;
+    if (!require(!failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_CANCEL,
+                                        pkg, nullptr, 61, nullptr, nullptr),
+                 "cancel reports close failure")) return 1;
+    QCoreApplication::processEvents();
+    cover = failures.coverNotifications();
+    if (!require(cover.size() == 1 && cover.first().toMap().value("title").toString() == "Keep public" &&
+                 coverChanges > previousChanges, "failed cancel removes only its cover entry and signals")) return 1;
+    if (!require(setFailures(false, false) &&
+                 failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_CANCEL,
+                                       pkg, nullptr, 61, nullptr, nullptr), "retry cancel")) return 1;
+    if (!require(cancelId && record(service).value("closed").toInt() == cancelId,
+                 "failed close retains system notification id")) return 1;
+    QCoreApplication::processEvents();
+    previousChanges = coverChanges;
+    if (!require(setFailures(false, true) &&
+                 !failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_CANCEL_ALL,
+                                        pkg, nullptr, 0, nullptr, nullptr), "cancel all reports close failures")) return 1;
+    QCoreApplication::processEvents();
+    if (!require(failures.coverNotifications().isEmpty() && coverChanges > previousChanges,
+                 "failed cancel all clears cover and signals")) return 1;
+    if (!require(setFailures(false, false) &&
+                 failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_CANCEL_ALL,
+                                       pkg, nullptr, 0, nullptr, nullptr), "retry cancel all")) return 1;
+    const int firstClosed = record(service).value("closed").toInt();
+    const int secondClosed = record(service).value("closed").toInt();
+    if (!require(firstClosed && secondClosed && firstClosed != secondClosed &&
+                 (firstClosed == privateId || secondClosed == privateId),
+                 "failed cancel all retains both system ids")) return 1;
+    if (!require(visible(failures, 65, 1, "Invalidate"), "invalidation post")) return 1;
+    record(service);
+    if (!require(visible(failures, 65, 1, "Invalidate"), "invalidation update")) return 1;
+    const int invalidatedSystemId = record(service).value("replaces").toInt();
+    if (!require(visible(failures, 66, 1, "Unaffected"), "invalidation second post")) return 1;
+    record(service);
+    QCoreApplication::processEvents();
+    previousChanges = coverChanges;
+    if (!require(setFailures(true, true), "enable failures before invalidation")) return 1;
+    const int notifyCount = serviceCount(QStringLiteral("NotifyCount"));
+    const int closeCount = serviceCount(QStringLiteral("CloseCount"));
+    if (!require(notifyCount >= 0 && closeCount >= 0 &&
+                 failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_INVALIDATE_COVER,
+                                       pkg, nullptr, 65, nullptr, nullptr), "local cover invalidation")) return 1;
+    if (!require(serviceCount(QStringLiteral("NotifyCount")) == notifyCount &&
+                 serviceCount(QStringLiteral("CloseCount")) == closeCount,
+                 "invalidation does not call Notify or CloseNotification")) return 1;
+    QCoreApplication::processEvents();
+    cover = failures.coverNotifications();
+    if (!require(cover.size() == 1 && cover.first().toMap().value("title").toString() == "Unaffected" &&
+                 coverChanges > previousChanges, "invalidation removes only matching cover entry")) return 1;
+    if (!require(setFailures(false, false) && visible(failures, 65, 1, "Restored"),
+                 "post after local invalidation")) return 1;
+    if (!require(invalidatedSystemId && record(service).value("replaces").toInt() == invalidatedSystemId,
+                 "local invalidation leaves system notification id intact")) return 1;
+
+    NotificationHost background;
+    if (!require(visible(background, 51, 1, "Background"), "background post")) return 1;
+    record(service);
+    if (!require(background.coverNotifications().size() == 1 && host.coverNotifications().isEmpty(),
+                 "separate host does not share background state")) return 1;
+    if (!require(visible(host, 52, 1, "Before owner loss"), "owner loss post")) return 1;
+    record(service);
+    if (!require(visible(host, 52, 1, "Before dismissal"), "cover update")) return 1;
+    const uint coverId = uint(record(service).value("replaces").toInt());
+    QDBusMessage dismissCover = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("/org/freedesktop/Notifications"),
+        QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("Dismiss"));
+    dismissCover << coverId;
+    if (!require(coverId && QDBusConnection::sessionBus().call(dismissCover).type() == QDBusMessage::ReplyMessage,
+                 "dismiss cover notification")) return 1;
+    QEventLoop closeEvents;
+    QTimer::singleShot(100, &closeEvents, &QEventLoop::quit);
+    closeEvents.exec();
+    if (!require(host.coverNotifications().isEmpty(), "dismissal removes cover data")) return 1;
+    if (!require(visible(host, 52, 1, "Before owner loss"), "repost before owner loss")) return 1;
+    record(service);
+    QDBusMessage getOwner = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"), QStringLiteral("GetNameOwner"));
+    getOwner << QStringLiteral("org.freedesktop.Notifications");
+    const QDBusMessage ownerReply = QDBusConnection::sessionBus().call(getOwner);
+    if (!require(ownerReply.type() == QDBusMessage::ReplyMessage && ownerReply.arguments().size() == 1,
+                 "read notification owner")) return 1;
+    const QString owner = ownerReply.arguments().first().toString();
+    if (!require(QMetaObject::invokeMethod(&host, "notificationOwnerChanged", Qt::DirectConnection,
+            Q_ARG(QString, QStringLiteral("org.freedesktop.Notifications")), Q_ARG(QString, owner),
+            Q_ARG(QString, QStringLiteral(":replacement"))) && host.coverNotifications().isEmpty(),
+            "owner replacement signal removes cover data")) return 1;
+    if (!require(visible(host, 53, 1, "Before owner loss"), "post after owner change")) return 1;
+    record(service);
     service.terminate();
     if (!require(service.waitForFinished(5000), "final service stop")) return 1;
+    if (!require(failureCallbacks.send(failureCallbacks.user, MEGLER_NOTIFICATION_INVALIDATE_COVER,
+                                       pkg, nullptr, 65, nullptr, nullptr),
+                 "local invalidation succeeds without notification service")) return 1;
+    QEventLoop ownerEvents;
+    QTimer::singleShot(100, &ownerEvents, &QEventLoop::quit);
+    ownerEvents.exec();
+    if (!require(host.coverNotifications().isEmpty() && background.coverNotifications().isEmpty(),
+                 "owner loss removes cover data without a subsequent post")) return 1;
     if (!require(startService(service, QStringLiteral("--service-switch")), "switch service start")) return 1;
     QProcess replacement;
     replacement.start(QCoreApplication::applicationFilePath(), {QStringLiteral("--service-wait")});
@@ -274,6 +463,7 @@ int main(int argc, char **argv)
                  recovered.value("body").toString() == QLatin1String("Recovered") &&
                  recovered.value("replaces").toInt(-1) == 0,
                  "notification retried with new owner")) return 1;
+    if (!require(host.coverNotifications().isEmpty(), "owner replacement clears old cover data")) return 1;
     replacement.terminate();
     if (!require(replacement.waitForFinished(5000), "replacement service stop")) return 1;
     service.terminate();

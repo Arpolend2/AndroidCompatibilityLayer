@@ -20,6 +20,7 @@
 #include <stdlib.h>
 
 #include "../bionic/mg_bionic.h"
+#include "../dvm/mg_dvm.h"
 #include "../host/mg_host.h"
 #include "mg_jni_loop.h"
 
@@ -409,7 +410,7 @@ static void set_array(mg_jcall *c)
     const walker *w = (const walker *)c->self->native;
     u32 n = w ? w->s->count : 0, i;
     mg_jobj *arr = mg_jni_new_object_array("java/lang/Object", n);
-    for (i = 0; i < n; i++) arr->u.oarr.v[i] = walker_item(w, i);
+    for (i = 0; i < n; i++) mg_dvm_ref_store(&arr->u.oarr.v[i], walker_item(w, i));
     c->ret.l = arr;
 }
 static void it_has_next(mg_jcall *c)

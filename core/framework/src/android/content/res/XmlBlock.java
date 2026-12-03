@@ -57,6 +57,7 @@ public final class XmlBlock {
         private final java.util.ArrayList<int[]> nsStack = new java.util.ArrayList<>();
         private boolean pendingEndAfterEmpty;
         public Resources mRes;
+        int mMeglerResourceId;
 
         private String str(int i) { return i < 0 ? null : strings.get(i); }
         public int next() throws XmlPullParserException {

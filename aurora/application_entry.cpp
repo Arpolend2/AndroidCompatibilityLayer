@@ -1,7 +1,9 @@
 #include "shared_microg_worker.h"
 #include "microg_watchdog.h"
 #include "preview_text.h"
+#include "preview_theme_icon.h"
 #include "embedded_gpu_transport.h"
+#include "standalone_background.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -63,12 +65,19 @@ struct SharedMicrogPresentation {
 int runApplication(int argc, char **argv, bool reportWebViewAvailable);
 
 #ifdef ACL_WITH_REPORT_WEBVIEW
+#include "native_webview_gpu.h"
 void initReportWebView(int argc, char **argv);
+// The Aurora SDK links libcef but does not install its C headers. Entries 4..7 are
+// Chromium's major, minor, build and patch, available even in a --preview child without CEF initialization.
+extern "C" int cef_version_info(int entry);
 #endif
 
 int main(int argc, char **argv)
 {
     disableGStreamerSegtrap();
+    standalone_background_natives(false, nullptr, nullptr);
+    if (argc > 1 && std::strcmp(argv[1], "--standalone-background") == 0)
+        return runStandaloneBackground(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "--shared-microg-worker") == 0) {
         bool gpu = false;
         for (int i = 2; i < argc; ++i)
@@ -106,6 +115,7 @@ int main(int argc, char **argv)
             return 1;
         }
         megler_gfx_host graphics = previewGraphics();
+        previewInstallThemeIcons();
         SharedMicrogPresentation presentation;
         bool gpuTransport = false;
         if (gpu) {
@@ -131,17 +141,27 @@ int main(int argc, char **argv)
     if (argc > 1 && std::strcmp(argv[1], "--microg-watchdog") == 0)
         return runMicrogWatchdog(argc, argv);
 #ifdef ACL_WITH_REPORT_WEBVIEW
+    // This binary links the system WebView. Only manager processes and standalone apps found at RPM time to use
+    // android.webkit.WebView run it; other standalone apps get the CEF-free runtime instead.
     const char *mode = argc > 1 ? argv[1] : "";
-    const bool reportWebViewAvailable =
-        std::strcmp(mode, "--preview") != 0 &&
-        std::strcmp(mode, "--standalone") != 0 &&
+    const bool standalone = std::strcmp(mode, "--standalone") == 0;
+    const bool preview = std::strcmp(mode, "--preview") == 0;
+    const bool engine =
+        !preview &&
         std::strcmp(mode, "--build-standalone") != 0 &&
         std::strcmp(mode, "--unpack-bundle") != 0 &&
         std::strcmp(mode, "--unpack-store-bundle") != 0 &&
         std::strcmp(mode, "--unpack-store-xapk") != 0;
-    if (reportWebViewAvailable)
+    if (engine) {
         initReportWebView(argc, argv);
-    return runApplication(argc, argv, reportWebViewAvailable);
+        installNativeWebViewGpuCheck();
+    }
+    // Apps run in --preview children of a WebView-capable parent, which shows their WebViews, or in a standalone app.
+    if (standalone || preview)
+        megler_set_webview_engine_version(cef_version_info(4), cef_version_info(5),
+                                         cef_version_info(6), cef_version_info(7));
+    megler_set_webview_available(standalone || preview);
+    return runApplication(argc, argv, engine && !standalone);
 #else
     return runApplication(argc, argv, false);
 #endif

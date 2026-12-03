@@ -5,6 +5,7 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QMutexLocker>
+#include <QMetaObject>
 #include <QThread>
 #include <QVariant>
 
@@ -97,6 +98,25 @@ NotificationHost::NotificationHost(QObject *parent) : QObject(parent)
             QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("NotificationClosed"),
             this, SLOT(notificationClosed(uint,uint,QDBusMessage))))
         qWarning("Cannot subscribe to system notification closures.");
+    if (!QDBusConnection::sessionBus().connect(
+            QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
+            QStringLiteral("org.freedesktop.DBus"), QStringLiteral("NameOwnerChanged"),
+            this, SLOT(notificationOwnerChanged(QString,QString,QString))))
+        qWarning("Cannot subscribe to system notification owner changes.");
+}
+
+void NotificationHost::notificationOwnerChanged(const QString &name, const QString &oldOwner, const QString &newOwner)
+{
+    if (name != QLatin1String("org.freedesktop.Notifications") || oldOwner == newOwner) return;
+    QMutexLocker lock(&m_mutex);
+    if (oldOwner.isEmpty() || oldOwner != m_owner) return;
+    m_owner.clear();
+    m_ids.clear();
+    if (!m_coverNotifications.isEmpty()) {
+        m_coverNotifications.clear();
+        coverChanged();
+        qInfo("ACL notification cover: public data removed");
+    }
 }
 
 void NotificationHost::notificationClosed(uint id, uint, const QDBusMessage &message)
@@ -104,7 +124,10 @@ void NotificationHost::notificationClosed(uint id, uint, const QDBusMessage &mes
     QMutexLocker lock(&m_mutex);
     if (message.service() != m_owner) return;
     for (auto it = m_ids.begin(); it != m_ids.end();) {
-        if (it.value() == id) it = m_ids.erase(it);
+        if (it.value() == id) {
+            if (m_coverNotifications.remove(it.key())) coverChanged();
+            it = m_ids.erase(it);
+        }
         else ++it;
     }
 }
@@ -115,7 +138,22 @@ megler_notification_host NotificationHost::host()
     result.user = this;
     result.send = send;
     result.send_detailed = sendDetailed;
+    result.send_visible = sendVisible;
     return result;
+}
+
+QVariantList NotificationHost::coverNotifications() const
+{
+    QMutexLocker lock(&m_mutex);
+    QVariantList result;
+    for (auto it = m_coverNotifications.cbegin(); it != m_coverNotifications.cend(); ++it)
+        result.append(it.value());
+    return result;
+}
+
+void NotificationHost::coverChanged()
+{
+    QMetaObject::invokeMethod(this, "coverNotificationsChanged", Qt::QueuedConnection);
 }
 
 bool MEGLER_CB NotificationHost::send(void *user, int operation, const char *package,
@@ -133,14 +171,23 @@ bool MEGLER_CB NotificationHost::sendDetailed(void *user, const char *package, c
                                                                    importance, silent);
 }
 
+bool MEGLER_CB NotificationHost::sendVisible(void *user, const char *package, const char *tag, int id,
+                                             const char *title, const char *body, int flags, int max,
+                                             int progress, bool indeterminate, int importance, bool silent,
+                                             int visibility)
+{
+    return user && static_cast<NotificationHost *>(user)->process(MEGLER_NOTIFICATION_POST, package, tag, id,
+                                                                   title, body, flags, max, progress, indeterminate,
+                                                                   importance, silent, visibility);
+}
+
 bool NotificationHost::process(int operation, const char *package, const char *tag, int id,
                                const char *title, const char *body, int flags, int max,
-                               int progress, bool indeterminate, int importance, bool silent)
+                               int progress, bool indeterminate, int importance, bool silent, int visibility)
 {
     if (!package || !*package || !bounded(package, 255) || !bounded(tag, 1024) ||
-        !bounded(title, 4096) || !bounded(body, 16384) ||
         (operation != MEGLER_NOTIFICATION_POST && operation != MEGLER_NOTIFICATION_CANCEL &&
-         operation != MEGLER_NOTIFICATION_CANCEL_ALL)) {
+         operation != MEGLER_NOTIFICATION_CANCEL_ALL && operation != MEGLER_NOTIFICATION_INVALIDATE_COVER)) {
         qWarning("Invalid Android notification request.");
         return false;
     }
@@ -151,11 +198,34 @@ bool NotificationHost::process(int operation, const char *package, const char *t
         qWarning("Android notification package changed within the process.");
         return false;
     }
+    const QPair<QString, int> key(tag ? QStringLiteral("1") + QString::fromUtf8(tag)
+                                     : QStringLiteral("0"), id);
+    bool removed = false;
+    if (operation == MEGLER_NOTIFICATION_CANCEL_ALL) {
+        removed = !m_coverNotifications.isEmpty();
+        m_coverNotifications.clear();
+    } else if (operation == MEGLER_NOTIFICATION_CANCEL || operation == MEGLER_NOTIFICATION_INVALIDATE_COVER ||
+               (operation == MEGLER_NOTIFICATION_POST && visibility != 1)) {
+        removed = m_coverNotifications.remove(key) != 0;
+    }
+    if (removed) {
+        coverChanged();
+        qInfo("ACL notification cover: public data removed");
+    }
+    if (!bounded(title, 4096) || !bounded(body, 16384)) {
+        qWarning("Invalid Android notification request.");
+        return false;
+    }
     m_package = app;
+    if (operation == MEGLER_NOTIFICATION_INVALIDATE_COVER) return true;
     QString ownerError;
     QString ownerMessage;
     QString owner = notificationOwner(&ownerError, &ownerMessage);
     if (owner.isEmpty()) {
+        if (!m_coverNotifications.isEmpty()) {
+            m_coverNotifications.clear();
+            coverChanged();
+        }
         if (!ownerError.isEmpty()) {
             const QByteArray name = ownerError.toUtf8();
             const QByteArray message = singleLine(ownerMessage).toUtf8();
@@ -172,10 +242,12 @@ bool NotificationHost::process(int operation, const char *package, const char *t
     }
     if (owner != m_owner) {
         m_ids.clear();
+        if (!m_coverNotifications.isEmpty()) {
+            m_coverNotifications.clear();
+            coverChanged();
+        }
         m_owner = owner;
     }
-    const QPair<QString, int> key(tag ? QStringLiteral("1") + QString::fromUtf8(tag)
-                                     : QStringLiteral("0"), id);
     if (operation == MEGLER_NOTIFICATION_POST) {
         auto current = m_ids.find(key);
         if (current == m_ids.end() && m_ids.size() >= MaxNotifications) {
@@ -220,6 +292,10 @@ bool NotificationHost::process(int operation, const char *package, const char *t
                 owner = retryOwner;
                 m_owner = retryOwner;
                 m_ids.clear();
+                if (!m_coverNotifications.isEmpty()) {
+                    m_coverNotifications.clear();
+                    coverChanged();
+                }
                 isUpdate = false;
                 reply = call(makeMessage(owner, 0));
             }
@@ -259,6 +335,17 @@ bool NotificationHost::process(int operation, const char *package, const char *t
             return false;
         }
         m_ids.insert(key, notificationId);
+        if (visibility == 1) {
+            QVariantMap item;
+            item.insert(QStringLiteral("title"), QString::fromUtf8(title ? title : ""));
+            item.insert(QStringLiteral("body"), QString::fromUtf8(body ? body : ""));
+            item.insert(QStringLiteral("progressMax"), max);
+            item.insert(QStringLiteral("progress"), progress);
+            item.insert(QStringLiteral("indeterminate"), indeterminate);
+            m_coverNotifications.insert(key, item);
+            coverChanged();
+            qInfo("ACL notification cover: public data updated");
+        }
         if (!replaces) qInfo("ACL notification: posted");
         return true;
     }

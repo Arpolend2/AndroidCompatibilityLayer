@@ -55,14 +55,26 @@ state is intentionally retained and further droidmedia openings are disabled
 for the process. This does not bound third-party decoder creation or start.
 Actual hardware decoding, callbacks, EOS, Sailjail access and the target
 library's stop/join behavior remain unverified on an Aurora device.
-The MPP backend requests timed output, handles info-change and EOS, copies
-8-bit linear NV12 out of mapped MPP buffers and brackets CPU reads with
-`DMA_BUF_IOCTL_SYNC` read-start/read-end. Unsupported formats, inaccessible
+The MPP backend requests timed output and handles info-change and EOS. The
+NV12 GPU provider is not currently registered: presentation fallback and
+device-side behavior remain unverified, so production uses the CPU path.
+The pending GPU path, when one compatible GPU Canvas host is available,
+attempts to import linear NV12
+DMA-BUF planes and convert them into a GPU-owned RGBA snapshot. The first
+frame of each layout is read back and checked against the CPU conversion;
+unsupported imports or mismatches use the CPU NV12 path. This is a GPU copy,
+not zero-copy presentation, and a GPU completion wait protects the MPP buffer
+from reuse. If completion cannot be established after submission, the decoder
+and frame are retained until process exit, the decoder reports an error, and
+GPU video capture is disabled for the process. This protects the buffer at
+the cost of retaining resources in that failure case.
+The CPU path copies 8-bit linear NV12 out of mapped MPP buffers and brackets
+CPU reads with `DMA_BUF_IOCTL_SYNC` read-start/read-end. Unsupported formats, inaccessible
 DMA-BUF synchronization, MPP errors and EOS without any decoded picture
 trigger replay before the first picture or an error afterwards. If optional
 color metadata is unavailable, the path assumes limited range and chooses
-BT.601 below 720 lines, BT.709 otherwise. The NV12 frame goes through the existing CPU
-BGRA conversion; there is no MPP DMA-BUF/EGLImage zero-copy presentation.
+BT.601 below 720 lines, BT.709 otherwise. The GPU import and its effect on
+playback have not yet been verified with real MPP buffers on the device.
 MPP 10-bit output is not handled by this path and falls back before first
 picture. The public codec interface currently exposes no VP9 decoder.
 The test overlay identifies the selected MPP decoder, its first frame and
@@ -73,6 +85,40 @@ frames, asynchronous errors and the pre-output replay limit. The create call
 combines creation and configuration, so its failure cannot identify either
 step more precisely. These diagnostics do not identify a Sailjail denial
 without additional device logs.
+The overlay also reports GPU captures and CPU fallbacks per interval; these
+counts do not establish presentation FPS or successful display.
+For video performance, the detailed log and test overlay include periodic
+NV12-to-BGRA conversion timings and separate Surface and SurfaceTexture post
+timings. Conversion samples are grouped by thread, with the last frame's
+dimensions; post counts are attempts, including failed ones. The first sample
+is reported immediately and subsequent samples are grouped over at least
+three seconds. Post time measures the CPU-side call, not display presentation
+or video FPS; GPU-frame paths bypass these CPU conversion and post samples.
+CPU Surface video additionally reports per-stage totals and maxima for lock,
+clearing and drawing the frame, and unlock/post, in microseconds. Stage samples
+include only completed posts, and include setup between lock and clear even
+when the clear is skipped; they do not measure display presentation. Stages
+are logged every three seconds.
+Separate slow-operation summaries count calls strictly over 10 ms in each
+reporting interval. MPP counts include a separate `decode_put_packet` timing
+and slow empty polls; push/pull timings overlap other operations and should not
+be added together. Counts are diagnostic, not proof of display stutter.
+CPU SurfaceView video redraws the entire surface, so it skips copying
+the previous frame into the next back buffer. Its decoded bitmap starts opaque
+black and decoded pixels are opaque, so a frame covering the whole owned surface
+does not need a separate clear. Other producers still clear as before. A subsequent
+ordinary canvas lock still receives the previous frame. SurfaceView keeps a
+canvas per buffer, and the GPU Canvas avoids an inapplicable offscreen GPU-copy
+attempt for scaled CPU bitmaps. The benefit on a device remains to be measured.
+Video bitmap diagnostics are scoped to MediaCodec's synchronous Canvas draw.
+The host reports per-thread callback counts by GPU, CPU and other paths, the
+total and maximum callback time, and counts over 10 ms. For the ordinary GPU
+QPainter path it also sums preparation, painter setup, drawImage, painter end,
+GPU write synchronization and callback cleanup separately. These are CPU-side
+wall timings: drawImage can include upload or driver work, and GPU execution
+and display presentation may occur later. The host callback total excludes
+Java and core work outside the callback; compare it with the existing video
+draw stage rather than summing them.
 MediaCodec supplies a presentation timestamp but no decoding timestamp; the
 FFmpeg packets retain that PTS and leave DTS unknown. For normalized Annex B
 video the bridge marks packets whose first VCL NAL is an H.264 or HEVC IDR.
@@ -85,8 +131,8 @@ MP4, Matroska, MPEG-TS, AAC and MP3. The older ticket-based media host remains
 available when the private demuxer cannot open a file. The packet decoder
 supports H.264, HEVC, AAC and MP3; unsupported codecs and DRM are rejected.
 Input access units are limited to 1 MiB; untimed demuxed packets are rejected.
-Video buffers are CPU NV12 or RGBA and
-SurfaceTexture presentation uses a copy, not a GPU decoder surface. Apps
+Video buffers may be CPU NV12 or RGBA, or an MPP GPU snapshot when supported.
+SurfaceTexture presentation uses a snapshot, not a GPU decoder surface. Apps
 with their own decoders can bypass both paths.
 
 For FFmpeg 7 fallback, prepare matching libavcodec 61/libavutil 59 headers:
@@ -140,8 +186,9 @@ library to exercise dynamic loading, NV12 copy, EOS and fallback. They do
 not verify real hardware or Sailjail access.
 
 `python tools/test-media-codec-errors.py --output <empty-directory>` checks
-the Java wrapper's synchronous and asynchronous failure handling with JVM
-host doubles; it requires a JDK and does not exercise a device decoder.
+the Java wrapper's synchronous and asynchronous failure handling and Surface
+video buffer handoff with JVM host doubles; it requires a JDK and does not
+exercise a device decoder.
 With FFmpeg 7 headers configured, the
 `android_compatibility_layer_codec_ffmpeg7_fallback_test` target uses a
 nonexistent private directory and exercises FFmpeg 7 with the same assets.

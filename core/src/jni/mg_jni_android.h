@@ -21,8 +21,10 @@ mg_jobj *mg_jni_android_display(void);
 mg_jobj *mg_jni_android_app_info(void);
 /* Fills a DisplayMetrics object's fields. */
 void mg_jni_android_fill_metrics(mg_jobj *metrics);
-/* Where the app's native libraries are, as Android would have unpacked them ("/data/app/<package>-1/lib/arm"). */
+/* Where the app's native libraries are, as Android would have unpacked them for this ABI. */
 const char *mg_jni_android_lib_dir(void);
+/* System.loadLibrary semantics for native-only JNI, with an exception on failure. */
+bool mg_jni_android_load_library(const char *name);
 
 #ifdef __cplusplus
 }

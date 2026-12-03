@@ -13,6 +13,21 @@ The manager and standalone app interface use Russian when the device language
 is Russian and otherwise use English. Android apps choose their own language;
 the Android language setting is independent of the manager interface.
 
+Android text rendered through ACL's host graphics callbacks uses Aurora's
+theme font, including text that requests an app-provided typeface. Measurement
+and native-scene labels use the same family and pixel-size rounding. This can
+change app layouts and replace glyphs supplied by icon fonts. WebView, Flutter
+and other renderers that draw their own text do not use these callbacks and
+are not covered by this substitution. App-rendered images are not affected.
+Restart the app after changing the system theme; runtime font changes are not
+coordinated with Android text layout.
+
+Splash icons use the display's physical pixel size. Aurora Store's vector logo
+is rasterized at that size; standalone apps use their APK's adaptive or vector
+launcher drawable where available, or its highest-density raster, with the same
+Aurora styling as their installed icons. Small raster sources retain their
+original resolution instead of being rewritten as artificially larger images.
+
 At Android runtime startup, the bundled certificate authorities are combined
 with Aurora's extracted server-auth TLS bundle. The p11-kit blacklist and the
 bundled store's known distrust list are excluded. System certificates with an
@@ -49,6 +64,77 @@ when they destroy a service, even if its `onDestroy` does not call the superclas
 Notifications left after a process exit cannot yet be updated or removed by a
 later process. These mappings and their presentation require device verification.
 
+Local PendingIntent alarms now retain bounded descriptors in the application's
+private files and restore them when that Android runtime next starts. Explicit
+broadcast and service targets within the same Android package are supported.
+Updates and cancellations retain PendingIntent identity; stale completion or
+cancellation cannot remove a newer revision. A delivery remains pending until
+all broadcast handlers (including `goAsync().finish()`) finish, or the service's
+`onStartCommand` returns successfully. Failures retain the record for retry.
+Delivery is at-least-once: a process exit after execution but before durable
+acknowledgement can cause the handler to execute again. Arbitrary Parcelable,
+Binder and Serializable extras, activity targets, and listener objects are not
+persisted; unsupported PendingIntent targets/payloads are logged as process-local.
+Generated standalones declare their own RuntimeManager `BackgroundDelivery`
+periodic task. The first normal standalone launch registers it with a 900-second
+interval, 60-second maximum runtime and autostart; registration errors are
+reported and retried while that foreground process is alive. Aurora launches
+the same installed binary with `--standalone-background`, without an Activity
+or window. The entry checks its application/task identity, accepts an empty
+instance ID or its own singleton application ID, uses the minimal Qt font
+platform, and holds the same private-data lock as the foreground runtime.
+A busy foreground runtime defers the task without removing deliveries. Opening
+the GUI while a task owns the lock requests that own task's termination through
+RuntimeManager, without disabling its recurring schedule, then acquires the
+lock before starting another Android runtime. Timeouts and handoff errors are
+reported; no concurrent private-data access or PID polling is used.
+
+Generated standalones also declare a separate `BackgroundAlarm` worker for
+the nearest supported persistent alarm scheduled while the GUI is running.
+It can wake the runtime after the window closes, including for a delay around
+30 seconds. When replacing a running worker, the foreground waits for both a
+successful disable request and the worker's actual stopped state before
+scheduling the latest deadline. The worker and periodic task use the same
+private-data lock and durable delivery/acknowledgement queue as the GUI.
+The worker can wait up to five seconds for an imminent alarm if Aurora starts
+it early. This is not a real-time guarantee, and background execution does not
+automatically rearm a chain of later alarms; those fall back to periodic delivery.
+Deadline changes and delivery completion from Android threads are posted to the
+Qt event loop, rather than scheduling Qt timers on those threads.
+
+The shared microG worker persists `com.google.android.c2dm.intent.RECEIVE`
+messages even after its last client disconnects. Only manager-authorized
+package mappings are accepted; another package's channel cannot acknowledge
+them. A standalone's verified shared client pulls these messages after its
+Application is initialized. Callback receipt is not an ACK: broadcast completion,
+including `goAsync().finish()`, commits deletion. Failed execution or a lost ACK
+retains the message for a later channel, so repeated execution is possible.
+The native task bounds startup and processing to 50 seconds without extending
+the deadline after activation, and reports partial failure if shared microG is
+unavailable; local alarms do not require a running manager
+or microG process (the shared runtime files must still be installed).
+Camera, microphone and audio hosts are not connected by this entry, and its
+task profile omits those hardware permissions.
+
+Periodic delivery is not immediate push: FCM and alarms not reached by the
+nearest-alarm worker can wait at least one 15-minute scheduling interval, and
+Aurora may delay either task further.
+Existing installed standalones need regenerated desktop metadata and the new
+native and framework runtime; updating only the manager does not add their tasks.
+An isolated device probe using an Android receiver and the production delivery
+path posted a notification after GUI exit, acknowledged the alarm and completed
+the worker. It also checked replacement and cancellation. This does not establish
+notification visibility or general application readiness. Wake from deep sleep,
+reboot lifecycle and MCS/FCM transport remain unverified; shared microG was
+unavailable during the probe.
+After an explicitly authorized IDE build/deployment, launch a recreated
+standalone once and confirm `task registered`, schedule a local notification
+and send FCM, then close its window. Confirm `native task started without window`,
+receiver completion and the actual system notification on the device; test
+opening the GUI during delivery and an interrupted delivery/retry separately.
+Successful receiver execution is not proof that the notification daemon
+displayed the requested notification.
+
 When microG is selected, the manager starts and retains its shared worker even
 without an attached client, and retries after a worker failure while the manager
 is running. A RuntimeManager periodic task is registered with a 15-minute
@@ -62,8 +148,9 @@ The watchdog task omits Camera and Audio permissions, which the SDK disallows
 for background tasks; the main application's permissions are unchanged.
 Aurora may suspend or stop the background manager, including after
 the task exits; uninterrupted operation, restart after reboot and permissions
-require device verification. This does not yet deliver FCM to stopped Android
-apps; registration and real push delivery on Aurora remain unverified.
+require device verification. Stopped Android standalones now have the separate
+periodic delivery path described above; real push delivery on Aurora remains
+unverified.
 
 Settings contains a manual manager update check. It includes published GitHub
 prereleases, but not drafts, and downloads only a newer RPM matching the
@@ -205,6 +292,24 @@ Embedded previews exchange CPU fallback pixels through a private file in
 socket still carries the frame notice and ACK; the reader copies the pixels
 before acknowledging them. If shared storage cannot be used, frames travel
 over the socket as before. This CPU transport does not replace GPU rendering.
+Back-history preparation reuses an acknowledged, unchanged CPU image instead
+of transmitting it again; inline retry still resends the image when shared
+storage fails. Standalone native-scene and single GPU Canvas history captures
+are asynchronous. While one is pending, the previous scene or Canvas texture
+remains displayed; a new Canvas texture is copied to a separate pending texture
+and published after capture completes. A capture that has not completed within
+400 ms is abandoned and the held frame is released. Standalone previews normally
+present through the native scene; the direct GPU Canvas path applies only when
+the native scene renderer is not requested. Replaying scene state (save, restore,
+matrix, clip) and queuing bitmap or shape commands do not bind an EGL context.
+Capturing a new bitmap snapshot still needs a current context, but reusing an
+unchanged snapshot does not. Standalone GPU frames with additional
+layers retain the existing capture path. Embedded history preparation is also
+asynchronous, so the activity transition does not wait for the capture; the
+manager commits the history entry and acknowledges it when capture finishes.
+For a single GPU Canvas, the blurred fallback is prepared from an asynchronous
+grab scaled to at most 48×48 and cached when the grab completes, rather than
+capturing the frame during the Back gesture.
 
 GPU diagnostics are explicit, non-installed test targets, not manager launch
 modes. The former manager GPU probe switch has been removed. EGL DMA-BUF,
@@ -257,14 +362,28 @@ Preview orientation and size changes are coalesced in one event-loop turn.
 The runtime receives the final viewport and display rotation together, including
 embedded workers, instead of relaying intermediate width/height or rotation-only
 configurations during a page rotation. This avoids redundant Android relayouts;
-the app still needs to render a frame for the new configuration. Standalone
-Android orientation requests now constrain the standalone window too. Each
+the app still needs to render a frame for the new configuration. All ACL-owned
+windows, pages and dialogs, including standalone runtime errors and Android UI,
+follow Aurora's system orientation policy; Android orientation requests do not
+rotate Aurora windows. Each
 generated standalone RPM contains the runtime executable present at build time;
 updating the manager alone does not establish that an already installed package
 uses the updated executable. Rebuild and reinstall that RPM to test the current
 runtime.
 
-Aurora Store keeps its own window while its Android process restarts. The
+With Aurora's dynamic orientation policy, ACL-owned screens support landscape
+whenever Aurora allows it. An explicit Aurora orientation lock remains
+authoritative.
+
+Aurora Store opens as a page in the manager window while its Android process
+continues to be supervised across restarts. A completed system back gesture
+sends Android Back to the store. If the store requests to go to the background,
+the manager page is restored without stopping the worker. Android is paused
+when the store page is closed and resumed when it is opened again. This behavior
+has not yet been verified on an Aurora device. A later `moveTaskToBack` also requests the manager
+without requiring another gesture. Previous-frame history covers recognized
+Activity and platform Fragment transitions; it does not identify Compose
+navigation screens. The
 supervisor recognizes the ProcessPhoenix default-launcher restart used by
 known versions of the store; other restart intents are not replayed. It limits
 restarts to three per minute, and does not restart after a crash or user close.
@@ -315,8 +434,26 @@ the manager treats it as an ordinary launch, not an APK request.
 The RPM build disables optional test targets to speed up IDE configuration.
 For tests, configure CMake separately with `ANDROID_COMPATIBILITY_LAYER_BUILD_TEST_TARGETS=ON`
 (the default for direct CMake builds), then build the desired test target.
+`android_compatibility_layer_preview_theme_icon_test` requires an active Sailfish
+theme with its icons; it exits 77 when the theme is unavailable. Run it on a
+themed device with `--require-theme` to treat a missing theme as a failure.
 Debug builds use reduced debug information for the bundled SQLite amalgamation
 to limit build time and object size; other sources keep their normal debug info.
+IDE builds from a Git checkout reuse SQLite and private FFmpeg artifacts in
+`.prebuilt-cache` at the source root. The cache is ignored by Git and can be
+removed to reclaim space. Compiler, flags, source and dependency changes
+invalidate entries; incomplete or damaged entries are rebuilt. FFmpeg checks
+the compiler and linker search directories and hashes used inputs. It reruns
+configure before restoring a cached build, and checks for changes on each
+incremental build. If the search paths cannot be checked, FFmpeg is built
+normally. An install preserves the built FFmpeg and fails if its inputs changed;
+run the build again before installing. After changing the SDK, use a clean
+build to recheck SQLite as well. RPM package version and release are removed
+from the library build environment and do not invalidate these caches; values
+passed explicitly in compiler flags or source inputs still affect the key.
+Existing entries remain untouched, but entries made with the previous key
+scheme are not reused. Source archives without a Git checkout build
+both libraries normally.
 
 Logging is off by default. In the Log tab, select **Enable logs** and confirm
 the existing consent dialog to record detailed diagnostics. The warning calls
@@ -339,6 +476,8 @@ are validated as bounded ordinary files, but their contents and claimed
 application identity are not cryptographically authenticated. The manager
 refreshes these snapshots in the Log view. Built-in preview/Store logging
 retains its existing D-Bus transport.
+When the 32-snapshot limit is reached, a new standalone snapshot replaces the
+oldest unlocked valid snapshot. Export logs first if they must be retained.
 
 The Log view shows the combined report in export order. Search filters its
 lines case-insensitively without changing the saved report. The Android window
@@ -395,9 +534,15 @@ storage. The manager initializes the system WebView with the original command
 line before creating Qt's application; CEF subprocesses enter this same early
 initialization rather than launching another manager UI. The report button only
 opens the page and does not initialize CEF again. Preview, import and builder actions again launch the manager binary;
-they load CEF at startup but do not initialize WebView. The CEF-free
+they load CEF at startup but do not initialize Aurora WebView. For the native
+bridge, the manager process owns a preview child's browser; Android apps still
+use their `WebView` API through the Aurora-backed provider described below. The CEF-free
 `/usr/share/ru.androidcompatibilitylayer.appmanager/ru.androidcompatibilitylayer.appmanager.runtime`
-is a non-executable payload copied into new standalone RPMs.
+is a non-executable payload copied into new standalone RPMs. When the RPM is created, the app's base and split DEX files
+are scanned once for `android.webkit.WebView`; nothing is checked at launch. Apps that reference it get the manager's own
+CEF-linked binary as `/usr/bin/<appId>` instead, initialize the system WebView at start, depend on
+`ru.auroraos.webview` and declare `DeviceInfo`; `Internet` and user folders still follow the app's Android permissions.
+A WebView named only in layout XML or loaded from downloaded code is not detected; such an app gets no WebView.
 
 Bundle inspection detects Java bytecode in the base and accepted split APKs,
 including feature splits whose base has no DEX. Native ABI checks still apply.
@@ -480,6 +625,14 @@ shared-texture path only. These are elapsed times, not GPU execution times.
 `readback_cache_*` counts operations satisfied by an up-to-date CPU mirror,
 separately from readback attempts. For filters, compare `readback_cache_filter`
 with `readback_filter` to see how often a readback was skipped.
+Bitmap flush orders submitted drawing without an extra whole-context `glFinish`:
+GPU writes already publish a fence, with synchronous completion on hosts without
+sync support. CPU readback retains the cross-context bitmap wait and synchronous
+`glReadPixels`, but does not drain the whole context with another `glFinish`.
+The core calls the flush and read-back that make a bitmap's CPU pixels current
+(`bm_settle`) without its graphics lock: other threads keep recording and
+drawing other bitmaps meanwhile, and only presenting, copying, flushing or
+freeing that bitmap's canvases waits for it.
 `filter_fallback_mode`, `filter_fallback_blend`, `filter_fallback_self`,
 `filter_fallback_gles` and `filter_fallback_invalid` count why a color-filter
 draw used the CPU path; `filter_draw_errors` records GLES errors after the
@@ -493,8 +646,9 @@ and `SCREEN` use premultiplied GLES blend factors when the selected filter
 preserves source coverage (`CLEAR`, `DST`, `SRC_IN`, `DST_IN`, `DST_OUT`,
 `SRC_ATOP` or `MODULATE`). Other filter/blend combinations, invalid filter
 modes and GLES setup failures retain the CPU fallback. `canvas_copies_gpu`
-counts Canvas copies that sampled a GPU snapshot instead of reading the source
-bitmap back. Integer-aligned 1:1 copies support paint opacity and supported color
+counts Canvas copies that avoid a source readback; `canvas_copies_direct` counts
+the subset that sample a different source bitmap directly. Integer-aligned 1:1
+copies support paint opacity and supported color
 filters and blend modes. Standalone GLES 2 and 3 also support nearest-neighbor
 scaled copies at integer-aligned source and
 destination coordinates when no destination pixel center lands on a source
@@ -508,11 +662,30 @@ nonrectangular or fractional path clips, unsupported paint combinations,
 unsupported context combinations, reversed destination coordinates, and shader
 setup failures (including unavailable fragment high precision) keep the existing
 CPU fallback.
+`GPU direct copy profile` samples one in 32 direct-copy attempts that complete
+successfully and reports
+the summed wall time of preparation, GL state setup, drawing, state restoration
+and synchronization. These are CPU-side elapsed times, not GPU execution times.
+`GPU direct copy restore` breaks the same sampled restoration interval down into
+vertex state, program and texture bindings, raster and blend state, enable
+switches, and framebuffer restoration. The additional clock reads add some
+measurement overhead.
+`GPU direct copy targets` counts sampled successful copies preceded by a
+successful direct copy to the same canvas with no intervening scoped GPU Canvas
+callback, and those whose destination or default framebuffer was already bound.
+Nested scoped callbacks count separately; unscoped operations are not tracked.
+During display-list playback, direct copies may retain the destination
+framebuffer until the end of the frame. The original default draw framebuffer
+is restored before presentation; nested callbacks still restore their own state.
 For Bitmap-aware GPU hosts, a Bitmap's texture persists across Canvas
-operations. Flush orders GPU work without necessarily updating CPU pixels;
+operations. Eligible draws reuse a current source texture without creating a
+temporary Canvas or source framebuffer. Flush orders GPU work without
+necessarily updating CPU pixels;
 CPU pixel access, encoding and operations that need a CPU image materialize
 the current pixels. CPU writes invalidate the GPU copy before its next use.
-GLES 3 shared-context writes use sync fences for cross-context ordering;
+GLES 3 shared-context writes and direct source reads use sync fences for cross-context ordering;
+CPU-to-texture uploads, including the first upload of a new Canvas bitmap, publish the same
+fence instead of draining the context with `glFinish`;
 contexts without sync-object support retain the blocking completion fallback.
 Core self-draws do not force a readback: eligible draws, including overlapping
 copies and standalone GLES 2/3 scaling, use a GPU snapshot; unsupported cases materialize
@@ -559,6 +732,43 @@ installer can access the private storage requires device verification. Each pack
 free space; its signature and standalone launch require device verification.
 Older shortcut RPMs may share app data with the main app.
 
+New standalone and shortcut RPMs render Android app artwork as white,
+translucent tonal shapes over a softly graded square, with safe margins and
+light from the upper left. Artwork with three substantially different colors
+uses a softly blended field sampled from the original palette, even when one
+color dominates the edge. Otherwise a clear chromatic outer background supplies a
+saturated single-color field; when the source has no such background, its
+single-color artwork supplies a matching field, while multicolor artwork
+supplies a spatially sampled field that preserves its gradient instead of
+averaging it. Background selection analyzes a separate copy and can exclude a
+uniform border or chromatic backing from that analysis. White and near-white
+elements are removed throughout the artwork, including interior details; an
+entirely white drawing can therefore disappear. When a white backing is
+recognized, the remaining artwork is enlarged proportionally around its original
+center until the white backing extends just beyond the image; artwork bounds
+only limit this enlargement to avoid cropping. Detection follows the visible
+contour, including rounded backings with transparent corners; a disconnected,
+faint neutral rim may be removed as a backing shadow. This is approximate and
+can also remove similar faint translucent details. Backing edges may therefore
+remain inside the image, especially for rectangular sources. Otherwise the
+original bounds determine position and scale; transparent padding is removed. No extra adaptive
+mask is applied. The brightest remaining color group is opaque white; opacity
+differences between groups are weighted by their original RGB color differences,
+so nearby shades remain close. Each disconnected part of the remaining artwork
+is processed independently, with diagonally touching pixels considered connected.
+Source transparency is preserved. With two color groups within one part the levels
+are 100% and 50%.
+Connected gradual color transitions, including low-range and coarsely sampled
+gradients, are treated as one element, while the
+background still uses their original colors. Detection is approximate and can
+combine adjacent details connected by a gradual transition.
+Very bright background colors are darkened without changing hue and saturation.
+Aurora applies its own launcher shape using `IconMode=Crop`.
+The result is an approximation of the
+[Aurora icon guidelines](https://developer.auroraos.ru/doc/5.2.1/ui_kit/icons),
+not a replacement for a custom-designed icon. Existing installed RPMs are
+unchanged until regenerated and installed.
+
 On a repeat request, the manager reuses its last signed RPM only if its contents
 and generation inputs still match, including the manager RPM version and release,
 APK and splits, launcher, runtime ABI, QML, settings and app permissions. Cache
@@ -599,6 +809,20 @@ are rejected. Opening a bundle inspects it before adding its APKs to the
 library. File association and handling require device
 verification.
 
+Android preview windows provide native application covers with media information
+and up to three actions, when supported by the app; media actions take priority
+over dynamic shortcuts. Covers can also show PUBLIC notification text and
+progress from the current app process, subject to notification and channel
+permissions. Sensitive cover data and actions are hidden when the device is
+locked or its lock state is unknown. With no cover data, an unlocked device and
+a running app with a frame, the preview requests the system window snapshot.
+Custom covers are restored when data arrives or the lock state becomes locked
+or unknown. Android FLAG_SECURE does not prevent this snapshot request.
+Actual snapshot display, freshness and asynchronous clearing on lock require
+device verification; the diagnostic marker confirms only the mode request.
+Background-process notification IPC is not implemented. Dispatching a shortcut
+does not guarantee that its Activity opens.
+
 Android apps run in their own preview windows. Text uses Qt's system fonts
 and glyph outlines. Common filled text uses antialiasing; other text styles
 still use the test renderer. Embedded TrueType and OpenType fonts are
@@ -616,7 +840,19 @@ is received, or for up to five seconds. This is only a best-effort
 approximation: the different frame might be unrelated to Back or already
 in flight. A picker request interrupts the wait. If the image does not change,
 the preview returns to the current frame at timeout without closing the app.
-The primary mouse button is translated to touch, including dragging; the mouse
+The primary mouse button is translated to touch, including dragging. The
+surface also forwards touchscreen contacts with distinct, stable Android
+pointer IDs, including through embedded-preview IPC. Pinch gestures are no
+longer reduced to a single mouse drag. Touch cancellation clears the gesture
+when navigation takes the grab or the surface changes size; touches starting
+at the back-swipe edge remain stealable by Aurora navigation. The touch
+sequence also owns the Qt mouse grab: both keep-grab flags protect contacts
+starting away from the edge, because Qt 5.6 navigation filters can synthesize
+mouse events from touch. Stealing either grab cancels the Android contacts,
+and ending the touch sequence releases the mouse grab. Coordinates use
+the displayed image bounds in portrait and landscape. Synthetic mouse events
+from those touches are ignored to avoid duplicate gestures.
+The mouse
 Back button invokes Android Back. Wheel
 input is approximated by short touch swipes; it works only where an app
 responds to touch scrolling and may not behave like a native mouse wheel.
@@ -624,8 +860,19 @@ Hover, secondary and middle buttons, and Android mouse-specific events are
 not supported. Test physical mouse input on the device.
 Image decoding and encoding use Qt's image codecs, including PNG and JPEG
 when the corresponding plugins are installed.
-The experimental keyboard bridge forwards committed text and editing keys;
-complex input methods and text replacement remain limited.
+Ordinary Android-rendered fields still use the keyboard bridge's committed text
+and editing keys; complex input methods and replacement remain limited there.
+An AlertDialog whose custom view is a direct, single-line platform EditText uses
+a native Silica TextField for up to 32768 UTF-16 code units. Its ordered protocol carries text, selection,
+preedit, revisions and acknowledgements through both preview transports. Android
+Editable, filters and TextWatchers remain authoritative; concurrent application
+insertions survive user replacements. Overlapping edits remove only surviving
+original characters, preserving application insertions as well as new user text.
+Back and dialog buttons wait for pending text, including the last composition;
+IME actions share the same ordered channel. Unsupported fields and changed editor
+types retain the Android-rendered path. The native editor is not yet a general
+replacement for arbitrary EditTexts, custom input callbacks, custom transformations,
+subclasses or multiline controls.
 Audio output uses Qt Multimedia for stereo PCM; device routing, automatic
 recovery and background media policy are not implemented.
 The preview's MediaCodec host currently provides MP3 only, not H.264, H.265
@@ -640,12 +887,16 @@ The host has been exercised in the x86 SDK but not on an Aurora device.
 Android video playback is not yet supported. The shared MediaCodec input normalizer accepts
 Annex-B and 1-, 2- or 4-byte MP4 NAL lengths from avcC/hvcC records for a
 future video decoder; this does not add a decoder or verify device playback.
-ARM64 and ARMv7 builds include Android System WebView in the shared runtime. It is
-separate from Aurora's native WebView, which handles the manager's feedback form.
+ARM64 and ARMv7 builds retain the legacy Android System WebView files in the shared
+runtime. Android applications now use Aurora's native engine through the bridge
+described below; the same engine also handles the manager's feedback form.
 The experimental camera bridge supports CPU-accessible NV12/NV21 preview
 frames. Autofocus, macro focus and torch are available only when the Qt camera
 backend reports the required capabilities. Android Camera and camera2 JPEG
-captures are encoded from preview frames, not full-resolution sensor stills.
+captures use native `QCameraImageCapture` at resolutions reported by the
+backend. Some backends tie the preview resolution to the JPEG setting; the
+requested still resolution is applied for capture, then the preview-compatible
+JPEG setting is restored.
 When Wayland does not report a native screen orientation, the Android display
 uses a portrait reference, consistent with the camera bridge's existing fallback.
 This is an assumption and may be incorrect on a landscape-native device.
@@ -656,6 +907,19 @@ confirmation and cancellation; its still-image quality depends on the device
 backend. Video capture requests are not supported. The camera screen requires
 the QtMultimedia 5.6 QML plugin at runtime. Camera controls, the capture
 screen and multiple selection require verification on a device.
+
+Android `ACTION_VIEW` and `com.android.camera.action.REVIEW` image intents can
+open Aurora's native image handler through RuntimeManager OpenURI when the host
+supplies `open_image`. File and content URIs are read through the Android
+caller's ContentResolver; a bounded copy is published under
+`Pictures/.androidcompatibilitylayer-viewer`, without exposing the provider's
+private path or changing the original. Images are limited to 64 MiB each; the
+cache is limited to 64 files and 256 MiB. Copies survive caller shutdown and are
+pruned after 24 hours on a later request. Read, access, launch and timeout
+failures are reported; a successful OpenURI reply means system acceptance, not
+verified rendering. Explicitly addressed Android handlers remain unchanged.
+Native viewing requires verification on a device.
+
 The experimental Bluetooth LE bridge reads adapter state and discovery results
 from BlueZ over system D-Bus. Aurora's `Bluetooth` permission is required.
 BlueZ's exposed device properties are converted into approximate advertising
@@ -684,9 +948,143 @@ Tablets use two columns and offer even limits, rounding up any odd limit saved
 on a phone.
 Tap an app to open or switch to it.
 Its context menu offers app information, force stop and removal with data.
+Android context menus from registered views use the native menu bridge for
+text items, including submenus and checked states. List long presses retain
+their Android row information; custom view groups can supply their own
+`ContextMenuInfo`. Item drawables are rendered into bounded images and shown
+using Silica icons, preserving their current state and tint. If initial rendering
+fails or the native host is unavailable, the existing Android popup is used;
+an icon rendering failure during an update closes the native menu. Icons
+exceeding the transport budget are omitted without disabling menu actions.
+Custom menu header views and header icons are not supported.
+Compose popup menus use visible accessibility actions inside a declared pane,
+excluding its outside-dismiss scrim and pane lifecycle controls. Anonymous
+clickable containers are traversed rather than treated as a single menu row.
+Structural ancestors do not override the visibility of their accessibility
+children. Empty or delayed semantics keep the Android popup visible and
+recognition remains active until its window is removed; an empty native menu
+is never opened. Model diagnostics contain counts only (nodes, panes,
+containers, rejected rows and candidate rows), not labels. The open request
+records the final row count after transport limits, and QML logs the actual
+popup-open event separately.
+Standard AlertDialog titles can include a static Android drawable, rendered as
+a bounded Silica icon alongside the native dialog. Animated icons, unavailable
+images and oversized payloads retain the Android dialog. The icon is refreshed
+with the dialog state; appearance still requires device verification.
+AndroidX AppCompat and Material Components alert dialogs (including
+MaterialAlertDialogBuilder) use the same native Silica dialog page. They are
+recognised by the AlertController layout ids (`parentPanel`, `contentPanel`,
+`buttonPanel`) rather than class names, so shrunk apps work while their
+resource names remain. Title, message, title icon, positive/negative/neutral
+buttons, plain item lists, single- and multi-choice lists, and a single plain
+`EditText`/`AppCompatEditText`/`TextInputEditText` are carried over; button
+presses and list choices are performed on the Android views, so the app's
+listeners, deferred dismissal and checked states stay authoritative. Changes are
+picked up on the next pre-draw. Links, checkboxes or other controls in a custom
+view, images, progress bars, web views, additional lists, key listeners and
+obfuscated resource names retain the Android dialog; a Back press the app
+consumes without dismissing also returns to it. Appearance and AndroidX
+behaviour on a device still require verification.
+Jetpack Compose `Dialog` and Material 3 `AlertDialog` semantics are also read
+through Compose's accessibility-node provider and displayed on the native
+Silica dialog page. Text, headings, buttons, radio/checkbox choices and simple
+clickable choice rows keep their labels, enabled/checked state and click
+actions. Editors, links, sliders/progress, scrollable or nested interactive
+content, Android views outside the Compose host and unsupported semantics keep
+the Android dialog instead. Semantics that have not arrived yet are retried
+briefly during pre-draw; model changes are synchronized while the native page
+is open. The host tests exercise landscape configuration and action/state
+mapping, but Compose behavior and appearance still require device verification.
+Standard Android time picker dialogs use Silica's TimePickerDialog when their
+content and buttons are unchanged and the picker is enabled. Programmatic
+time or format changes while it is open close the native page and leave the
+Android dialog available. Stale selections or an unavailable native host also
+leave the Android dialog available. Time picker appearance and gesture handling
+still require device verification.
+Standard date picker dialogs use Silica's DatePickerDialog for supported dates.
+Dates outside Android's minimum and maximum cannot be accepted; selections are
+also checked against those bounds before delivery. Silica's calendar still
+allows navigating outside the range. An invalid or stale selection, or a programmatic date or range change,
+closes the native page and leaves the Android dialog available. Closing the
+native dialog waits for page-stack transitions and removes its year-selection
+page first. The nested-page transition and back gesture require device
+verification. Inline DatePicker and TimePicker widgets, custom picker dialogs
+and application-library pickers retain their Android implementation.
+Plain Android Toast messages use Silica's NoticeItem, with Android's short and
+long durations and cancellation. The toast channel is independent of native
+menus and dialogs. Custom views, placement, styled text and oversized messages
+continue to use Android's toast window. NoticeItem is private SDK API and its
+availability and appearance require verification on the device.
+Standard ProgressDialog instances use Silica's BusyIndicator or ProgressBar,
+with Android-owned progress updates and button actions. Custom progress
+drawables and horizontal secondary progress remain in the Android dialog.
+In native scene composition, standard framework ProgressBar widgets also use
+Silica BusyIndicator or ProgressBar. Their Android drawing is retained locally
+when the scene cannot substitute a native control. Custom drawables and tints,
+RTL widgets, subclasses and app-drawn indicators remain unchanged; SeekBar and
+RatingBar are not substituted. The secondary value uses a dimmed native
+ProgressBar underneath the primary one. Device appearance still needs checking.
+AndroidX `SwitchCompat`, together with Material's `SwitchMaterial` and
+`MaterialSwitch` that inherit its drawing, is drawn as Silica's Switch in
+native scene composition (a Silica-style Canvas fallback elsewhere). Its
+`onDraw` is hooked at app start; the switch is placed over SwitchCompat's track
+and thumb bounds, and is on when the thumb is past the middle of the track, so
+drags and animations are followed. Only the drawing is replaced: touch, drag,
+checked state, focus, accessibility, the label and the Android background or
+ripple stay SwitchCompat's. On/off text inside the thumb, empty drawable bounds
+and classes renamed or reshaped by R8 keep the Android drawing; the overlay
+reports `SwitchCompat hook ready`, `native` or `kept Android`. The schema was
+checked against appcompat 1.3.1 and 1.7.0 with Material 1.12.0 on the host (the
+support-library `android.support.v7.widget.SwitchCompat` is hooked by the same
+check but was not inspected); device appearance still needs checking.
+Material Components `LinearProgressIndicator` and `CircularProgressIndicator`
+are drawn as Silica controls in native scene composition: determinate linear
+indicators as ProgressBar, determinate circular ones as a square ProgressCircle
+centred in the view, and indeterminate ones as BusyIndicator sized from the
+indicator's dp size. `BaseProgressIndicator.onDraw` is hooked at app start;
+progress, maximum, indeterminate switching, visibility, touch and accessibility
+stay with the Android view. Show/hide animations, colours, track thickness and
+the wavy shape of Material 1.13 are not reproduced (the Silica controls are flat).
+Inverse tracks (right-to-left, or start-to-end/end-to-start resolved against the
+layout direction), subclasses with their own `onDraw`, hidden or empty drawables
+and indicators drawn outside the native scene keep the Android drawing; so does
+a linear indicator whose direction cannot be read (R8 removed
+`getIndicatorDirection` and the spec has more than one unnamed boolean), and
+classes renamed by R8 are not hooked. The overlay reports `Material progress
+hook ready`, `native requested` (linear, circle or busy) or `kept Android` with
+the reason, and `Silica widget ProgressCircle active` once a circle is shown.
+The schema was checked on the host against Material 1.4.0, 1.6.1, 1.9.0, 1.12.0
+and 1.13.0; device appearance and acceptance of the clipped linear capture
+still need checking.
 The back gesture starts only at the screen edge, allowing horizontal swipes
 elsewhere in the app. Aurora Store uses a 16 dp edge zone; other apps use 32 dp.
+After a completed gesture, the preview waits for the Android Back result, then
+holds for 500 ms after a handled Back result even if the new frame arrives
+earlier. A five-second watchdog releases the preview if the result never arrives.
+A blurred current frame or synthetic glass fallback fades for the full 500 ms
+hold over the live application page, which is shown as soon as the handled
+result arrives; the fade is attached to the current Silica page so it follows
+the Aurora orientation. A Back swipe during the fade is sent after the hold.
+Previous-screen previews are not faded and stay visible for the whole hold.
+`aurora/tests/tst_back_blur_fade.qml` exercises the animation with a stub
+surface; run it with `qmltestrunner -input aurora/tests/tst_back_blur_fade.qml
+-import aurora/tests/qml-stubs` in a Qt GUI environment.
+When neither a previous screen nor a blurred current frame is available, the
+embedded Store and standalone windows share the same synthetic glass background.
+This background is not a captured Android screen and requires no frame readback.
 The first three completed back gestures show a short hint on the previous page.
+The back preview can also retain a presented screen for a platform
+`android.app.FragmentManager` transaction that replaces one visible fragment
+with another in the same container and adds a back-stack entry. It is accepted
+only after the transaction succeeds, with no intervening frame handoff.
+Failed, multi-operation, hidden, headless or other unsupported fragment changes clear
+the previous-screen cache; existing frame-generation and GPU composition guards
+still apply. AndroidX Fragment, WebView and arbitrary in-Activity routers have
+no verified navigation hook here and continue to use the blurred current frame.
+`tools/fragment-navigation-test.ps1` compiles only the changed Java classes and
+runs the real transaction/frame-tracking code with isolated native UI fixtures.
+Pass `-Jdk`, `-FrameworkClasses` (an existing compiled framework) and a new
+`-Output` directory; it does not rebuild the framework DEX or application.
 Apps persist across restarts and run in separate processes with their own data
 directories. Aurora may decline window activation; use the system app switcher
 in that case. Close an app before removing it. Bundle and standalone APK
@@ -697,8 +1095,11 @@ Closing a standalone app window pauses its Android activities. Megler keeps
 that process alive only while it has an active service, scheduled job or alarm,
 and the launcher icon's `Start` intent can reopen the window while the process
 still exists. This state is process-local: Aurora may suspend or terminate the
-process, and jobs or alarms are not restored after termination or reboot. This
-does not provide FCM delivery or guarantee continuous background execution.
+process. Jobs remain process-local; supported own-package alarms are restored
+when that Android runtime next starts. The standalone's nearest-alarm worker and
+separate periodic BackgroundDelivery task can also restore alarms and pull durable shared FCM
+without reopening a window, subject to the scheduling and device limitations
+described above. This does not guarantee continuous background execution.
 Only trusted APKs and bundles should be used: Android app permissions and
 isolation are not implemented, so code can access Megler's Aurora permissions
 and data.
@@ -803,16 +1204,15 @@ These checks do not reproduce the device sandbox or launcher.
 The manager's cover shows the library and offers actions to choose an APK,
 save the log, and open Aurora Store. The library pulley also opens the store.
 Aurora Store is hidden from the manager's library view but remains in the
-underlying library. It runs in a separate preview process and window; reopening
-it activates the existing window. Opening an installed app from this Store window
+underlying library. It runs in a separate preview process on a page in the manager
+window; reopening it reuses the running process. Opening an installed app from this Store page
 queues the launch without waiting on the Store UI thread; the manager still
 handles launch failures, including a missing standalone installation. The
 RPM installation offer follows the current manager page in portrait and
 landscape and keeps both actions visible when the message needs to scroll. The
 immediate callback result indicates that the request was queued, not that the
 app started; a failed or unverified manager reply is logged.
-The desktop entry allows separate multitasking
-covers for the manager and store. Settings allow installing or updating it
+Settings allow installing or updating it
 from GitLab or a local APK. These imports stay in the manager's library even
 when automatic standalone RPM installation is enabled. Signatures are not
 verified. Updates preserve app data and require the store to be closed. The Android store's operation,
@@ -861,10 +1261,115 @@ and notices must be considered before redistributing a package.
 
 ## Android System WebView
 
-The selected backend is Android's `WebViewFactory`, not Aurora's native WebView
-and not the old WKWebView bridge. The abandoned Android-to-QML/Aurora bridge and
-its mock tests have been removed; the independent native diagnostic remains
-documented in `aurora/webview_native_probe.md`.
+Android `WebViewFactory` selects `AuroraWebViewFactoryProvider`. The original
+Android Chromium loader and sources remain present, but are not selected and
+are not an automatic fallback. An unavailable native host is reported explicitly.
+The Java session forwards navigation, load/progress/title callbacks and
+`evaluateJavascript` replies. UI operations 9–11 create, update and close one
+system browser per request ID, including across embedded preview IPC. The browser
+outlives individual scene frames: control 21 mounts it at the Android draw
+position without replaying commands or copying pixels. The CEF-linked launcher
+rejects an unavailable or non-accelerated browser rather than drawing a bitmap.
+Commands arriving during browser startup are queued in order until the system
+profile is ready and the browser accepts its Android User-Agent. Startup has a
+bounded queue and timeout; failure is reported to the Android session.
+Neither scene loading nor ordinary controls import the browser plugin.
+`addJavascriptInterface` and `removeJavascriptInterface` are connected to the
+page through a synchronous bridge; only public, non-static methods annotated
+with `@JavascriptInterface` and scalar `String`, boolean, numeric, or `char`
+arguments/results (plus `void` methods) are exposed. Injection is limited to the main frame, unlike
+Android's usual all-frame behavior. URL navigation callbacks execute on the
+WebView's Looper, while annotated JavaScript interface methods run on the bridge
+thread. Explicit `loadUrl` is not sent back to `shouldOverrideUrlLoading`.
+Only the URL overload is supported: Aurora's filter does not expose HTTP method,
+headers or frame identity, so the bridge does not fabricate a full navigation
+`WebResourceRequest`. Custom URI schemes can be handled by the app's callback;
+the browser itself never launches external handlers or loads host files.
+
+Android `CookieManager` uses the launcher's global CEF 126 cookie store, including
+HttpOnly cookies. Set/get/has, remove-all, remove-session and flush operations
+work before the first WebView and survive its destruction. A single Java worker
+orders mutations, getters and navigation barriers; callbacks return to the
+calling Looper (a null callback does not require one). Profile operation 12 has
+its own correlation IDs and bypasses the Android UI event queue. Native requests
+time out after five seconds and are canceled on host loss; stale host replies
+are discarded. The cookie bridge accepts CEF 126.0.x when Chromium is 126.0.6478;
+Aurora's libcef reports CEF 126.0.0 (commit 3157). Cookie requests wait up to
+four seconds for the global CEF context before failing, below the native
+five-second request timeout. The bridge validates the CEF cookie-structure
+layout against the Aurora aarch64 libcef ABI. Partitioned cookies are rejected
+because this API provides no partition key. The runtime-only binary does not
+link CEF; embedded requests are serviced by the CEF-initialized launcher.
+The separate SDK diagnostic is described in `aurora/webview_native_probe.md`.
+`WebView.onPause()`/`onResume()`, attach/detach and visibility control rendering
+without restarting a hidden or detached view. They do not stop JavaScript timers.
+On attachment, the accelerated WebView requests the display refresh rate (up to
+60 fps). The test overlay reports CEF texture notifications per second while
+the view is visible. This is separate from Qt scene swaps; a static page need
+not produce any new textures.
+Native `KeyboardInput` remains the sole keyboard owner. Android input connections
+forward commit/preedit, selection, deletion and keys as Qt input events, not DOM
+mutations. Editor generations reject stale connections; acknowledged state is
+queried from the focused native Qt editor. Rejected input invalidates only its
+own editor generation; the next native snapshot can reconnect it without
+reusing acknowledged command numbers. If the SDK does not expose such an
+editor through Qt input-method queries, an Android input connection is not
+advertised. Native CEF/keyboard behavior still needs device verification.
+`findAllAsync`, `findNext`, `clearMatches` and zero-based find callbacks use the
+native find API.
+
+The adapter supplies a **mobile Android WebView User-Agent at browser creation**,
+before any app navigation. It uses the guest Android release, model and build
+ID, the `wv` marker, and the Chromium version read from the launcher's linked
+CEF library, without starting a second engine or scanning an APK. An explicit
+`WebSettings.setUserAgentString` override affects only that instance; `null`
+or `""` restores the Android UA, not Aurora's desktop UA. The manager's
+feedback form and the legacy Android provider are unchanged.
+
+All Aurora-backed views use the system browser profile. Per-view setters for
+JavaScript, image loading and third-party cookies do not write global switches
+or prevent navigation. The three getters query Aurora's ready preferences
+directly via the host, even while the Android UI thread is waiting. A lost
+host or a 1.5-second readiness timeout reports an unavailable profile instead
+of reporting a made-up value. Other unsupported setters log the setting name
+once per view, not its value; getters for unobservable engine policies report
+that they are unsupported. No TLS exceptions or host-file access are granted.
+
+WebView commands and native text events use a length-delimited UTF-8 payload
+of up to 1 MiB across embedded preview IPC; other JSON control messages keep
+their 64 KiB cap. Synchronous JavaScript calls and replies also use this binary
+channel, not the small JSON control channel. The Qt thread keeps processing
+events while app callbacks synchronously read cookies/settings. Oversized
+JavaScript results complete the individual callback with `null`. The navigation
+filter admits HTTP(S), `about:blank` and opaque HTML documents, not local
+files; this is not a subresource interceptor or an Android `INTERNET` check.
+
+`postUrl` supports UTF-8 URL-encoded form bodies through a generated form;
+invalid bodies fall back to GET with a warning and JavaScript is required.
+Unsupported Android APIs include custom request headers, HTML base/history
+origins, resource interception, global timer control,
+full history/archive/printing APIs and the Android WebStorage, geolocation,
+service-worker, tracing and WebViewDatabase management interfaces. Native page
+storage is separate from those unsupported Java management APIs. No alternate
+Chromium engine is started to emulate these features.
+
+For isolated checks, run the SDK target `android_compatibility_layer_embedded_preview_test`
+with `--scene-channel-test` and `--webview-profile-ipc-test` separately; the latter
+also checks cookies before browser creation, large synchronous bridge payloads
+and cookie reads inside a bridge callback.
+Run `android_compatibility_layer_webview_host_test`
+with `aurora/tests/webview_host_smoke.qml` and `QML2_IMPORT_PATH` pointing to
+`aurora/tests/webview_qml_modules`. The latter exercises real bridge QML with
+a test browser, not the CEF renderer. `core/tests/webview-session/run.ps1`
+exercises the production Android factory, lifecycle, input and caller-Looper
+callbacks with host doubles. `android_compatibility_layer_cef_cookie_store_test`
+checks CEF callback lifetime, empty stores and cookie operations with a fake C API;
+`android_compatibility_layer_native_webview_input_test` checks real Qt input
+events on a focused Qt editor. Use `QT_QPA_PLATFORM=minimal` in the headless SDK.
+To test synchronous settings/profile reads
+in the Linux SDK without building the app, compile `core/tests/webview-session/profile_test.c`
+and `core/src/host/mg_host_posix.c` with `-std=gnu11 -ffunction-sections
+-fdata-sections -Icore/include -Icore/src -Wl,--gc-sections -pthread` and run the result.
 
 CMake installs the selected Android runtime once, with its ABI marker, into
 `/usr/share/common/ru.androidcompatibilitylayer/appmanager/android-runtime`.
@@ -874,15 +1379,21 @@ key for access; signing or native library loading in an ordinary Aurora sandbox
 still requires verification on a device. Previously generated standalone RPMs
 continue to use their own bundled runtime. New RPMs do not include runtime files,
 but retain their APKs, splits, settings and private storage layout. They record
-the current marker from `aurora/standalone-runtime-abi`; increment it whenever a
-runtime change is incompatible with existing standalone binaries. A missing or
+the current marker from `aurora/standalone-runtime-abi` as `sharedRuntimeAbi`.
+Increment this standalone API version only when a runtime change is incompatible
+with existing standalone binaries. At startup a different shared runtime version
+(older or newer) is rejected before Android starts, with an instruction to
+recreate and reinstall the application from the manager. A missing or
 inaccessible runtime is reported separately from an ABI mismatch. Recreating an
 RPM gives it a new application identity and does not migrate private data.
 Megler mounts the selected root at the guest path `/system`. Rebuilding
 `build/android9/root-arm64-v8a` alone does not update the IDE source runtime.
 
-For Aurora aarch64 the primary ABI is `arm64-v8a` (the bundled
-`lib/libjavacore.so` is ELF64/AArch64). The required provider is a standalone
+### Retained legacy Android provider
+
+The following describes the preserved Android Chromium loader, not the selected
+Aurora provider. For Aurora aarch64 the primary ABI is `arm64-v8a` (the bundled
+`lib/libjavacore.so` is ELF64/AArch64). This loader expects a standalone provider
 APK at `app/webview/webview.apk` inside the selected root, visible to Android as
 `/system/app/webview/webview.apk`. It must contain `classes.dex`, its compiled
 manifest/resources, and `lib/arm64-v8a/<library>` named by manifest metadata
@@ -1031,5 +1542,142 @@ The compatibility layer cannot run arbitrary APKs reliably. Development tests
 remain separate from the application build.
 The experimental port does not yet provide a complete Aurora graphics backend
 or Android application isolation and lifecycle integration.
+
+### Host EGL frame transport benchmark
+
+On a Linux host with EGL and GLES2 development libraries, compile the isolated
+test without building the application:
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  aurora/tests/egl_frame_transport_benchmark.c aurora/egl_frame_transport.c \
+  -o /tmp/acl-egl-frame-benchmark -lEGL -lGLESv2
+EGL_PLATFORM=surfaceless /tmp/acl-egl-frame-benchmark
+```
+
+It verifies RGB and RGBA pbuffer capture, import, alpha and context restoration,
+and keeps an exported image alive while later frames change colour to detect
+accidental texture reuse. It compares a fresh copy context per frame with a
+reusable copy context, including switching its RGB/RGBA configuration, then
+reports mean, p95 and maximum for 120 warmed-up 320×480 captures including import
+and GPU completion. Both non-multisampled RGB8 and RGBA8 configurations
+and EGL image/fence extensions are required. The driver and GLES version are
+printed with the results. This measures EGL transport only: software Mesa
+results are not device FPS and exclude Qt Scene Graph, vsync and application
+rendering.
+
+Production capture reuses only the native EGL copy context, not exported texture
+storage. Each image remains independent until its consumer releases it.
+Producer/consumer EGL fences still protect the source surface and image; the
+successful capture path has no `glFinish`. Captures are serialized per host and
+the cached context is released at host destruction or after capture failure.
+The display must remain initialized until its images and cached context have
+been released. This is not zero-copy or damage-only capture: the current surface
+API does not guarantee ownership of an immutable producer buffer or provide
+damage rectangles. Existing shared-texture and DMA-BUF paths are unchanged.
+
+### Host Scene Graph workload benchmark
+
+The optional `android_compatibility_layer_preview_scene_gpu_benchmark` CMake
+target renders a landscape list with image, text and rectangle commands. It
+checks crop/background pixels and reports actual intercepted draw calls,
+state-setting calls, CPU texture upload bytes and synchronous grab timings over
+90 warmed-up frames. Its first argument optionally saves the final scene PNG.
+Build only that target in an already configured development test build:
+
+```sh
+cmake --build build --target android_compatibility_layer_preview_scene_gpu_benchmark
+LIBGL_ALWAYS_SOFTWARE=1 QT_XCB_GL_INTEGRATION=xcb_egl xvfb-run -a \
+  build/android_compatibility_layer_preview_scene_gpu_benchmark /tmp/scene.png
+```
+
+Image/text textures can use Qt's atlas with atlas-aware crop and vertical-flip
+coordinates. Only provably redundant rectangular clips are detached; paths,
+strokes and partial clips remain intact. Texture alpha still determines the
+opaque material. Host list draw counts and grab timings do not prove device FPS.
+Both benchmarks are `EXCLUDE_FROM_ALL`, not part of the application build.
+
+### Native GPU diagnostics
+
+`Native scene GPU:` is reported every five seconds alongside frame timings in
+the journal and `Documents/NativeSceneFrameMetrics-<pid>.txt`. The test overlay
+shows mean/max draw calls, logical CPU upload bytes per rendered frame and
+mean/max native EGL capture time with failures. `state_calls` counts calls to
+`glBindTexture`, `glUseProgram` and `glScissor`, not unique state transitions.
+Upload counters cover CPU-backed `glTexImage2D`/`glTexSubImage2D` through Qt's
+native EGL resolver: GLES2 byte ALPHA/LUMINANCE/LUMINANCE_ALPHA/RGB/RGBA/BGRA and
+packed 565/4444/5551. They exclude null allocations, row padding, compressed
+uploads, PBO transfers and copies/imports. Unsupported formats increment
+`upload_unknown` and make the overlay label the byte count partial.
+The counters cover synchronization through `afterRendering`, not swap/vsync.
+An uninstrumented backend is shown as `GL counters unavailable`, not zero work.
+Transport bytes represent successfully captured full RGBA frames; transport
+time measures CPU capture submission, not total GPU execution or presentation.
+Device backend hook coverage and steady-state FPS require device verification.
+
+Timing reports run on one worker, with file and journal I/O outside the shared
+counter lock. A slow sink extends the reporting interval without queueing extra
+reports or discarding intervening counters. The `over33` swap counter uses a
+strict 33 ms threshold; swap intervals still include idle/background gaps.
+
+`frame budget:` separately counts every completed Android UI traversal, including
+33-50 ms frames and frames whose detailed `slow frame:` trace was suppressed.
+`over33ms` counts wall times strictly greater than 33,000,000 ns; the test overlay
+shows the count/total and independent wall/layout/draw/host maxima. These are
+traversal costs, not display FPS or deadlines for frames not yet started.
+The existing sampler emits the bounded aggregate about every five seconds,
+including the last partial window after rendering becomes idle. Detailed stack
+sampling stays rate-limited at 50 ms; no log I/O is added to the UI frame path.
+
+Swipe-refresh recognition caches the structural result for shared interfaces as
+well as concrete view classes. Both positive and negative interface results use
+weak class keys, avoiding repeated method/parameter resolution when different
+views implement the same nested-scrolling interface.
+
+AppCompat toolbar discovery checks class hierarchies only for view groups.
+Traversal stops once its node budget is exhausted or multiple candidate bars
+make the result ambiguous; remaining siblings are not visited. Visibility,
+eligibility and the exact-budget boundary keep the same behavior.
+
+GPU Canvas orders cross-context bitmap accesses with `glWaitSync` when available,
+instead of blocking the issuing CPU thread in `glClientWaitSync`. CPU pixel reads
+still wait in `glReadPixels`; resource teardown and backends without server waits
+keep client synchronization. `fence_gpu_orders` (overlay: `GPU queued`) counts
+successful GPU ordering submissions separately from blocking `fence_waits`.
+Neither submission time nor this count measures GPU completion latency.
+
+The immutable scene snapshot owns each captured node's display list and outline
+until replay ends. Playback uses these references without reacquiring the shared
+graphics lock for each list. The snapshot uses the same content predicate as node
+replay and damage tracking. It retains a hidden node's captured state but does not traverse
+its content or read back its GPU bitmaps. A node reached separately through a
+visible branch is still captured, and making a hidden node visible takes effect
+in the next snapshot. When native EGL image sharing is available, a visible
+GPU-backed bitmap is copied to an immutable GPU texture and queued as a native
+scene image, avoiding `glReadPixels` and its CPU wait. The copy is made in the
+host's own offscreen context (bound on demand, as UI-thread callbacks usually
+arrive with it released) and is reused until the bitmap's texture is written
+again, so an unchanged bitmap is not copied or re-imported every frame.
+Unsupported bitmap filters and hosts without EGL image sharing retain the CPU
+readback fallback. A failed GPU copy also falls back to `snapshot_settle_ns`.
+`snapshot_gpu_capture_ns` reports elapsed time spent in the GPU snapshot attempt; it
+does not measure GPU completion. The copy still consumes GPU bandwidth and this
+is not a zero-copy path or a device FPS guarantee.
+
+### Native scene wire
+
+`Native scene wire:` reports scene packets decoded by the embedded manager:
+packet bytes, inline image count/bytes, reused cached image count/bytes,
+evictions, decode time and failures. The test overlay summarizes the same
+values as `Wire/frame`. Wire protocol version 3 sends an image's pixels once
+and references its stable ID in later frames. The sender maintains a bounded
+LRU cache; changes, evictions, transport errors or scene resets cause pixels
+to be sent again or both caches to be cleared. These counters measure packet
+decoding and payload reuse, not GPU rendering or frame presentation.
+In native-scene mode, Back navigation captures the previous scene without
+waiting on the application thread; the scene publication is held only until
+the capture completes or its timeout. `Back preview: snapshot_ms=...` and the
+`Back capture` test-overlay line report capture latency. Other presentation
+paths retain their existing capture behavior.
 
 The repository is licensed under GPL-3.0; see the root `LICENSE`.
