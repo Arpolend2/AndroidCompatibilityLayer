@@ -8,8 +8,6 @@
 
 Лицензия: [GPL-3.0](LICENSE).
 
-## Возможности на экране
-
 ![Библиотека APK](docs/images/acl-library.png)
 
 ![Отдельные окна Android-приложений](docs/images/acl-windows.png)
