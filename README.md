@@ -8,6 +8,15 @@
 
 Лицензия: [GPL-3.0](LICENSE).
 
+## Возможности на экране
+
+![Библиотека APK](docs/images/acl-library.png)
+
+![Отдельные окна Android-приложений](docs/images/acl-windows.png)
+
+![Каталог приложений Aurora Store](docs/images/acl-store.png)
+
+
 ## Возможности
 
 - Импорт APK, APKS и XAPK и создание самостоятельных RPM с выбором разрешений.
