@@ -107,14 +107,19 @@ public final class SharedMicrogPendingDeliveryTest {
         rejected(() -> queue.enqueue(message(A), null, null, false, 11001, A), "spoofed sender accepted");
         rejected(() -> queue.enqueue(message(A).putExtra("unsafe", new java.util.Date()),
                                     null, null, false, -1, null), "unsafe durable extra accepted");
-        queue.enqueue(message(A), null, null, false, -1, null);
+        rejected(() -> queue.enqueue(message(A).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                                    null, null, false, -1, null), "unsupported flag accepted into queue");
+        Intent foreground = message(A).addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+        queue.enqueue(foreground, null, null, false, -1, null);
+        check(foreground.getFlags() == Intent.FLAG_RECEIVER_FOREGROUND, "queue did not mutate sender intent");
         queue.enqueue(message(B), null, null, false, 11000, "com.google.android.gms");
         check(queue.pending(A).size() == 1 && queue.pending(B).size() == 1, "persisted without clients");
     }
     private static void read(File directory) throws Exception {
         SharedMicrogPendingDeliveries queue = new SharedMicrogPendingDeliveries(directory);
         SharedMicrogPendingDeliveries.Message a = queue.pending(A).get(0);
-        check("fixture".equals(a.intent.getStringExtra("google.message_id")), "payload survived process exit");
+        check("fixture".equals(a.intent.getStringExtra("google.message_id")) && a.intent.getFlags() == 0,
+              "payload survived without the foreground scheduling hint");
         rejected(() -> queue.acknowledge(B, a.key, a.revision), "cross-package completion accepted");
         rejected(() -> queue.acknowledge(A, a.key, a.revision + 1), "stale completion accepted");
         check(queue.pending(A).size() == 1, "failed completion retained");
@@ -192,10 +197,14 @@ public final class SharedMicrogPendingDeliveryTest {
         Manifest.Component receiver = new Manifest.Component();
         receiver.name = Receiver.class.getName(); receiver.kind = "receiver";
         receiver.enabled = true; receiver.exported = true;
+        receiver.permission = "com.google.android.c2dm.permission.SEND";
         Manifest.receivers.add(receiver);
+        Intent target = message(A).setComponent(new ComponentName(A, receiver.name));
+        Broadcasts.sendFromSharedWorker(target, null, null, false, -1, null);
+        check(!Broadcasts.hasBackgroundWork(), "ordinary worker broadcast bypassed receiver permission");
         SharedMicrogPendingDeliveries queue = new SharedMicrogPendingDeliveries(directory);
         queue.authorize(A);
-        queue.enqueue(message(A).setComponent(new ComponentName(A, receiver.name)), null, null, false, -1, null);
+        queue.enqueue(new Intent(target).addFlags(Intent.FLAG_RECEIVER_FOREGROUND), null, null, false, -1, null);
         try (SharedMicrogServiceRouter server = route(directory, queue, A);
              SharedMicrogClientRouter client = new SharedMicrogClientRouter(server.root(), Runnable::run, (i,p,a,h,u,n) -> {})) {
             check(client.pullPendingDeliveries() == 1, "callback receipt is not execution ACK");
@@ -203,7 +212,13 @@ public final class SharedMicrogPendingDeliveryTest {
             check(queue.pending(A).size() == 1 && Broadcasts.hasBackgroundWork(), "goAsync retains message");
             Receiver.pending.finish();
             check(client.pullPendingDeliveries() == 0 && !Broadcasts.hasBackgroundWork(), "finish commits receiver ACK");
-            queue.enqueue(message(A).setComponent(new ComponentName(A, receiver.name)), null, null, false, -1, null);
+            receiver.permission = "example.app.permission.PRIVATE";
+            Broadcasts.sendFromSharedWorker(target, null, null, false, -1, null, success -> {
+                check(!success, "durable FCM bypassed an unrelated receiver permission");
+            });
+            check(!Broadcasts.hasBackgroundWork(), "unrelated permission receiver was scheduled");
+            receiver.permission = "com.google.android.c2dm.permission.SEND";
+            queue.enqueue(target, null, null, false, -1, null);
             Handler.reject = true;
             check(client.pullPendingDeliveries() == 1 && client.pendingDeliveryFailed(), "handler refusal fails task");
             check(queue.pending(A).size() == 1, "handler refusal retained FCM");

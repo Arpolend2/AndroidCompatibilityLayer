@@ -132,6 +132,7 @@ class FakeProbe : public QObject
     Q_PROPERTY(QString androidLocale READ androidLocale NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString systemAndroidLocale READ systemAndroidLocale CONSTANT)
     Q_PROPERTY(QString androidTheme READ androidTheme NOTIFY runtimeSettingsChanged)
+    Q_PROPERTY(bool androidUiOnly READ androidUiOnly NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString androidLocation READ androidLocation NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesProvider READ googleServicesProvider NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesGmsApkPath READ googleServicesGmsApkPath NOTIFY runtimeSettingsChanged)
@@ -195,6 +196,7 @@ public:
     QString androidLocale() const { return m_androidLocale; }
     QString systemAndroidLocale() const { return QStringLiteral("ru-RU"); }
     QString androidTheme() const { return m_androidTheme; }
+    bool androidUiOnly() const { return m_androidUiOnly; }
     QString androidLocation() const { return m_androidLocation; }
     QString googleServicesProvider() const { return m_googleServicesProvider; }
     QString googleServicesGmsApkPath() const { return m_googleServicesGmsApkPath; }
@@ -277,6 +279,7 @@ public:
     }
     Q_INVOKABLE void setAndroidLocale(const QString &value) { m_androidLocale = value; emit runtimeSettingsChanged(); }
     Q_INVOKABLE void setAndroidTheme(const QString &value) { m_androidTheme = value; emit runtimeSettingsChanged(); }
+    Q_INVOKABLE void setAndroidUiOnly(bool enabled) { m_androidUiOnly = enabled; emit runtimeSettingsChanged(); }
     Q_INVOKABLE bool validAndroidLocation(const QString &value) const {
         return RuntimeSettings::parseLocation(value.trimmed(), nullptr, nullptr);
     }
@@ -347,6 +350,7 @@ private:
     int m_renderSizeCap = 0;
     QString m_androidLocale = QStringLiteral("en-US");
     QString m_androidTheme;
+    bool m_androidUiOnly = true;
     QString m_androidLocation;
     QString m_googleServicesProvider = QStringLiteral("none");
     QString m_googleServicesGmsApkPath;
@@ -555,6 +559,7 @@ int main(int argc, char **argv)
                                      QByteArray(argv[2]) == "--cover-only" ||
                                      QByteArray(argv[2]) == "--microg-only" ||
                                      QByteArray(argv[2]) == "--store-only" ||
+                                     QByteArray(argv[2]) == "--android-ui-only" ||
                                      QByteArray(argv[2]) == "--manager-update-only" ||
                                      QByteArray(argv[2]) == "--translation-only"))) return 2;
     QTranslator translator;
@@ -582,6 +587,16 @@ int main(int argc, char **argv)
         QTest::qWait(100);
 
         QObject *root = view.rootObject();
+        if (argc == 3 && QByteArray(argv[2]) == "--android-ui-only") {
+            auto *prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
+            if (!prompt || !prompt->parentItem() || !prompt->parentItem()->setProperty("section", 3)) return 1;
+            QCoreApplication::processEvents();
+            auto *toggle = root->findChild<QQuickItem *>(QStringLiteral("androidUiOnly"));
+            if (!toggle || !toggle->property("checked").toBool() || !probe.androidUiOnly() ||
+                !click(toggle) || probe.androidUiOnly() || toggle->property("checked").toBool() ||
+                !click(toggle) || !probe.androidUiOnly() || !toggle->property("checked").toBool()) return 1;
+            return 0;
+        }
         if (argc == 3 && QByteArray(argv[2]) == "--log-search-only") {
             auto *prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
             if (!prompt || !prompt->parentItem() || !prompt->parentItem()->setProperty("section", 2)) return 1;
@@ -1446,6 +1461,15 @@ int main(int argc, char **argv)
             probe.androidTheme() != QStringLiteral("dark") ||
             !otherLocale || !QMetaObject::invokeMethod(otherLocale, "clicked")) {
             std::fprintf(stderr, "Settings controls failed\n");
+            return 1;
+        }
+        QQuickItem *androidUiOnly = root->findChild<QQuickItem *>(QStringLiteral("androidUiOnly"));
+        if (!androidUiOnly || !androidUiOnly->property("checked").toBool() || !probe.androidUiOnly() ||
+            !click(androidUiOnly) || probe.androidUiOnly() ||
+            androidUiOnly->property("checked").toBool() ||
+            !click(androidUiOnly) || !probe.androidUiOnly() ||
+            !androidUiOnly->property("checked").toBool()) {
+            std::fprintf(stderr, "Android elements only switch failed\n");
             return 1;
         }
         QQmlExpression darkTheme(qmlContext(page), page,

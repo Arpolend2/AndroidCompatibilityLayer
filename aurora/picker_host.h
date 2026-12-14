@@ -43,13 +43,16 @@ private slots:
     void dispatch(const QString &token);
     void copyFinished();
     void openImageOnUi(const QString &token);
+    void openUrlOnUi(const QString &uri, qulonglong serial);
 
 private:
     static bool MEGLER_CB pick(void *user, const megler_pick_request *request);
     static int MEGLER_CB permission(void *user, const char *group, bool ask);
     static bool MEGLER_CB openImage(void *user, unsigned id, const char *path, const char *mime);
+    static void MEGLER_CB openUrl(void *user, const char *uri);
     void finish(int status, const QList<QByteArray> &names = {});
     void finishImage(const QString &token, int status);
+    void finishUrl();
 
     QMutex m_mutex;
     QStringList m_deniedPermissions;
@@ -73,6 +76,9 @@ private:
     unsigned m_imageId = 0;
     QString m_imagePath;
     RuntimeManager::IntentsInvoker *m_imageInvoker = nullptr;
+    bool m_urlPending = false;
+    quint64 m_urlSerial = 0;
+    RuntimeManager::IntentsInvoker *m_urlInvoker = nullptr;
 };
 
 #endif

@@ -21,11 +21,26 @@ enum {
     ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_MASK = 28,
     ANDROID_COMPATIBILITY_LAYER_NETWORK_INTERNET = 32,
     ANDROID_COMPATIBILITY_LAYER_NETWORK_VALIDATED = 64,
-    ANDROID_COMPATIBILITY_LAYER_NETWORK_TRUSTED = 128
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_TRUSTED = 128,
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_METERED = 256,
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_METERED = 512,
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_ROAMING = 1024,
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_ROAMING = 2048,
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_RESTRICTED = 4096,
+    ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_VPN = 8192
 };
 
 /* May be called on any thread; pass UNKNOWN when the host stops. */
 MEGLER_API void android_compatibility_layer_network_publish(int snapshot);
+typedef struct android_compatibility_layer_link {
+    unsigned int interface_index;
+    bool has_default_ipv4, has_default_ipv6;
+    uint8_t gateway4[4], gateway6[16]; /* Network order; all zero for an on-link default route. */
+    unsigned int dns_server_count;
+    char dns_servers[8][48];
+} android_compatibility_layer_link;
+/* The link is copied, or cleared when unknown. */
+MEGLER_API void android_compatibility_layer_network_publish_link(int snapshot, const android_compatibility_layer_link *link);
 
 #ifdef __cplusplus
 }

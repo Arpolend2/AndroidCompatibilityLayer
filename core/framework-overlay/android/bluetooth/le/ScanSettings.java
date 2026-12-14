@@ -4,6 +4,10 @@
 // kept the report delay under a name its getter did not read.
 package android.bluetooth.le;
 
+import android.os.BadParcelableException;
+import android.os.Parcel;
+import android.os.Parcelable;
+
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ScanSettings implements android.os.Parcelable {
     private final int mScanMode, mCallbackType, mScanResultType, mMatchMode, mNumOfMatches, mPhy, mRssiThreshold, mScanType;
@@ -52,7 +56,34 @@ public final class ScanSettings implements android.os.Parcelable {
                 + mLegacy + ", phy=" + mPhy + "}";
     }
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel out, int flags) {}
+    @Override public void writeToParcel(Parcel out, int flags) {
+        out.writeInt(mScanMode);
+        out.writeInt(mCallbackType);
+        out.writeInt(mScanResultType);
+        out.writeLong(mReportDelayMillis);
+        out.writeInt(mMatchMode);
+        out.writeInt(mNumOfMatches);
+        out.writeInt(mLegacy ? 1 : 0);
+        out.writeInt(mPhy);
+        out.writeInt(mRssiThreshold);
+        out.writeInt(mScanType);
+    }
+
+    public static final Parcelable.Creator<ScanSettings> CREATOR = new Parcelable.Creator<ScanSettings>() {
+        @Override public ScanSettings createFromParcel(Parcel in) {
+            if (in.dataAvail() < 9 * Integer.BYTES + Long.BYTES)
+                throw new BadParcelableException("Truncated ScanSettings");
+            try {
+                return new Builder().setScanMode(in.readInt()).setCallbackType(in.readInt())
+                        .setScanResultType(in.readInt()).setReportDelay(in.readLong()).setMatchMode(in.readInt())
+                        .setNumOfMatches(in.readInt()).setLegacy(in.readInt() != 0).setPhy(in.readInt())
+                        .setRssiThreshold(in.readInt()).setScanType(in.readInt()).build();
+            } catch (IllegalArgumentException e) {
+                throw new BadParcelableException(e);
+            }
+        }
+        @Override public ScanSettings[] newArray(int size) { return new ScanSettings[size]; }
+    };
 
     public static final class Builder {
         private int scanMode = SCAN_MODE_LOW_POWER, callbackType = CALLBACK_TYPE_ALL_MATCHES, resultType = SCAN_RESULT_TYPE_FULL, matchMode = MATCH_MODE_AGGRESSIVE,
@@ -116,7 +147,6 @@ public final class ScanSettings implements android.os.Parcelable {
     public static final int CALLBACK_TYPE_ALL_MATCHES_AUTO_BATCH = 8;
     public static final int CALLBACK_TYPE_FIRST_MATCH = 2;
     public static final int CALLBACK_TYPE_MATCH_LOST = 4;
-    public static android.os.Parcelable.Creator CREATOR;
     public static final int MATCH_MODE_AGGRESSIVE = 1;
     public static final int MATCH_MODE_STICKY = 2;
     public static final int MATCH_NUM_FEW_ADVERTISEMENT = 2;

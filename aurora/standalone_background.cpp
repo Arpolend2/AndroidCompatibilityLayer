@@ -132,7 +132,7 @@ int runStandaloneBackground(int argc, char **argv)
     Delivery delivery{&app, paths.deniedPermissions};
     delivery.denied << QStringLiteral("camera") << QStringLiteral("microphone");
     const QByteArray data = paths.data.toUtf8(), root = paths.androidRoot.toUtf8(), apk = paths.apk.toUtf8();
-    const QByteArray splits = QFileInfo(paths.apk).absolutePath().toUtf8();
+    const QByteArray splits = paths.splits.toUtf8();
     const QByteArray locale = paths.locale.toUtf8();
     megler_config config = {};
     config.data_dir = data.constData();
@@ -141,6 +141,7 @@ int runStandaloneBackground(int argc, char **argv)
     if (!megler_init(&config)) { qWarning("ACL background: runtime initialization failed"); return 1; }
     previewInstallThemeIcons();
     megler_set_locale(locale.constData());
+    megler_set_native_ui(!paths.androidUiOnly);
     megler_run_config run = {};
     run.apk_path = apk.constData(); run.android_root = root.constData();
     run.splits_dir = splits.constData();
@@ -152,7 +153,7 @@ int runStandaloneBackground(int argc, char **argv)
     if (!paths.deniedPermissions.contains(QStringLiteral("notifications")))
         run.notifications = notifications.host();
     AuroraNetworkHost network;
-    GoogleServicesRuntime services(paths.androidRoot);
+    GoogleServicesRuntime services(paths.androidRoot, sharedRoot);
     std::unique_ptr<SharedMicrogClientChannel> client;
     QTimer deadline;
     deadline.setSingleShot(true);

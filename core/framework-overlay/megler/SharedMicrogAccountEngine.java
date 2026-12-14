@@ -26,8 +26,7 @@ final class SharedMicrogAccountEngine implements SharedMicrogAccounts.Engine {
 
     @Override public AutoCloseable start(int operation, Account account, String tokenType, String[] features,
                                          Bundle options, AccountAuthenticatorResponse response) {
-        boolean add = operation == SharedMicrogAccounts.OP_ADD;
-        if (!add && !Accounts.exists(account)) {
+        if (SharedMicrogAccounts.usesAccount(operation) && !Accounts.exists(account)) {
             response.onError(AccountManager.ERROR_CODE_BAD_ARGUMENTS, "Account is unavailable");
             return null;
         }
@@ -45,7 +44,6 @@ final class SharedMicrogAccountEngine implements SharedMicrogAccounts.Engine {
     private final class Binding implements ServiceConnection, AutoCloseable {
         final Accounts.Authenticator auth;
         final int operation;
-        final boolean add;
         final Account account;
         final String tokenType;
         final String[] features;
@@ -57,7 +55,6 @@ final class SharedMicrogAccountEngine implements SharedMicrogAccounts.Engine {
                 String[] features, Bundle options, AccountAuthenticatorResponse response) {
             this.auth = auth;
             this.operation = operation;
-            this.add = operation == SharedMicrogAccounts.OP_ADD;
             this.account = account;
             this.tokenType = tokenType;
             this.features = features;
@@ -92,6 +89,18 @@ final class SharedMicrogAccountEngine implements SharedMicrogAccounts.Engine {
                         answer = authenticator.addAccount(response, SharedMicrogAccounts.GOOGLE, tokenType, features, options);
                     else if (operation == SharedMicrogAccounts.OP_FEATURES)
                         answer = authenticator.hasFeatures(response, account, features);
+                    else if (operation == SharedMicrogAccounts.OP_CONFIRM)
+                        answer = authenticator.confirmCredentials(response, account, options);
+                    else if (operation == SharedMicrogAccounts.OP_UPDATE)
+                        answer = authenticator.updateCredentials(response, account, tokenType, options);
+                    else if (operation == SharedMicrogAccounts.OP_UPDATE_SUGGESTED)
+                        answer = authenticator.isCredentialsUpdateSuggested(response, account, tokenType);
+                    else if (operation == SharedMicrogAccounts.OP_EDIT)
+                        answer = authenticator.editProperties(response, SharedMicrogAccounts.GOOGLE);
+                    else if (operation == SharedMicrogAccounts.OP_TOKEN_LABEL) {
+                        answer = new Bundle();
+                        answer.putString(AccountManager.KEY_AUTH_TOKEN_LABEL, authenticator.getAuthTokenLabel(tokenType));
+                    }
                     else
                         answer = authenticator.getAuthToken(response, account, tokenType, options);
                     if (answer != null) response.onResult(answer);

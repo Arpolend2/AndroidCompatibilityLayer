@@ -1,4 +1,5 @@
 #include "native_webview_gpu.h"
+#include "native_webview_frame_counter.h"
 #include "cef_cookie_store.h"
 #include <extensions/irendering.h>
 #include <extensions/iinputextension.h>
@@ -10,7 +11,6 @@
 #include <QScreen>
 #include <QTimer>
 #include <QVariant>
-#include <atomic>
 #include <memory>
 
 static void configureRendering(QQuickItem *item, Aurora::WebView::IRendering *rendering)
@@ -22,24 +22,26 @@ static void configureRendering(QQuickItem *item, Aurora::WebView::IRendering *re
     else qWarning("Native WebView: screen refresh rate unavailable; keeping SDK rate");
 
     // Count texture notifications at the source without queuing a GUI event per frame.
-    auto frames = std::make_shared<std::atomic<unsigned>>(0);
-    QObject::connect(rendering, &Aurora::WebView::IRendering::viewTextureReady, item, [frames]() {
-        frames->fetch_add(1, std::memory_order_relaxed);
-    }, Qt::DirectConnection);
+    auto *frames = new NativeWebViewFrameCounter(item);
+    if (!frames->observe(rendering)) {
+        qWarning("Native WebView: viewTextureReady signal unavailable; frame diagnostics disabled");
+        delete frames;
+        return;
+    }
     auto *sample = new QTimer(item);
     sample->setInterval(2000);
     auto clock = std::make_shared<QElapsedTimer>();
     auto track = [item, frames, clock, sample]() {
         sample->stop();
         if (item->isVisible()) {
-            frames->store(0, std::memory_order_relaxed);
+            frames->reset();
             clock->start();
             sample->start();
         }
     };
     QObject::connect(sample, &QTimer::timeout, item, [frames, clock, target, idleReported = false]() mutable {
         const qint64 ms = clock->restart();
-        const unsigned count = frames->exchange(0, std::memory_order_relaxed);
+        const unsigned count = frames->take();
         if (!count && idleReported) return;
         idleReported = !count;
         if (ms > 0) qInfo("Native WebView frames: textures=%u elapsed_ms=%lld target=%d",
@@ -87,6 +89,12 @@ void installNativeWebViewGpuCheck()
 {
     nativeWebViewProfileHandler() = requestGlobalCefCookiesAfterStartup;
     nativeWebViewTouchSender() = sendNativeWebViewTouch;
+    nativeWebViewWheelSender() = [](QObject *item, double x, double y, double vertical, double horizontal) {
+        auto *input = inputExtension(item);
+        if (!input) return false;
+        input->sendWheelEvent(Aurora::WebView::WheelEvent(x, y, qRound(horizontal * 120), qRound(vertical * 120)));
+        return true;
+    };
     nativeWebViewInputSource() = [](QObject *item) -> QObject * {
         return inputExtension(item);
     };

@@ -164,6 +164,22 @@ public final class ResInflate {
             return element(r, p, t);
         } catch (RuntimeException e) { throw e; } catch (Exception e) { Resources.NotFoundException n = new Resources.NotFoundException(p.getPositionDescription() + ": " + e); n.initCause(e); throw n; }
     }
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_INNER_DRAWABLE = new java.util.concurrent.atomic.AtomicBoolean();
+    public static Drawable drawableAtStart(Resources r, XmlPullParser p, Resources.Theme t)
+            throws org.xmlpull.v1.XmlPullParserException, java.io.IOException {
+        if (p.getEventType() != XmlPullParser.START_TAG)
+            throw new org.xmlpull.v1.XmlPullParserException("Expected a drawable start tag", p, null);
+        try {
+            Drawable result = element(r, p, t);
+            if (result != null && REPORTED_INNER_DRAWABLE.compareAndSet(false, true))
+                android.util.Log.i("Megler", "ACL resources: inflated a drawable at its current XML tag");
+            return result;
+        } catch (RuntimeException | org.xmlpull.v1.XmlPullParserException | java.io.IOException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new org.xmlpull.v1.XmlPullParserException("Could not inflate drawable", p, failure);
+        }
+    }
     /** The drawable of the element the parser is on (consumes it). */
     static Drawable element(Resources r, XmlPullParser p, Resources.Theme t) throws Exception {
         String name = p.getName();

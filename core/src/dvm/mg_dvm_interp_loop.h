@@ -9,8 +9,8 @@
  * the frame entered from C returns or throws. Nothing is in flight at those places: no result of a call waits for its
  * move-result, no exception for its move-exception.
  */
-int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret);
-int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
+int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret, bool start_jit);
+int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret, bool start_jit)
 {
     mg_dvm_method *m = f->m;
     const u16 *insns = m->insns;
@@ -23,13 +23,29 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
     int inv_kind = 0;
     u32 inv_idx = 0, inv_count = 0;
     const mg_dvm_reg *inv_argv = NULL;
-    mg_dvm_reg inv_five[5];
+    mg_dvm_reg inv_five[5] = { 0, 0, 0, 0, 0 };
     u16 w;
     /* Instructions executed, given to the thread at each native call and at the way out (mg_dvm_thread_costs). */
     u32 executed = 0;
     result.j = 0;
     t->running = m;
 
+#if !DVM_WATCHED
+    if (start_jit && !pc && f->entry) {
+        u32 next;
+        int ran = mg_dvm_jit_back(t, f, m, regs, 0, &next, &result);
+        if (ran == 3) goto do_return;
+        if (ran) {
+            pc = next;
+            if (ran == 2) {
+                f->pc = pc;
+                goto exception;
+            }
+        }
+    }
+#else
+    (void)start_jit;
+#endif
     for (;;) {
         w = insns[pc];
         executed++;
@@ -89,7 +105,7 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
         case 0x1a: case 0x1b: {                                  /* const-string, const-string/jumbo */
             bool jumbo = (w & 0xFF) == 0x1b;
             u32 idx = jumbo ? (FETCH(1) | (u32)FETCH(2) << 16) : FETCH(1);
-            mg_jobj *s = idx < dex->nstr ? dex->scache[idx] : NULL;
+            mg_jobj *s = mg_dvm_cached_string(dex, idx);
             if (!s) {
                 f->pc = pc;
                 s = mg_dvm_const_string(dex, idx);
@@ -470,7 +486,7 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
         /* A place where the other loop may take over: the invoke is decoded again there, nothing having changed yet. */
         SAFEPOINT(pc);
         f->pc = pc;
-        ref = inv_idx < dex->nmeth ? dex->mcache[inv_idx] : NULL;
+        ref = mg_dvm_cached_method(dex, inv_idx);
         if (!ref || ((ref->flags & DVM_ACC_STATIC) != 0) != (inv_kind == DVM_INVOKE_STATIC)) {
             ref = mg_dvm_resolve_method(dex, inv_idx, inv_kind);
             if (!ref) goto exception;
@@ -494,14 +510,14 @@ int DVM_LOOP(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
             } else {
                 /* Through an interface, or a method an abstract class only inherits from one: by name on the object's class, remembered there. */
                 u32 slot = (u32)(((mg_addr)ref->name >> 3) ^ ((mg_addr)ref->sig >> 5)) % DVM_ICACHE;
-                target = rc->icache[slot];
+                target = mg_dvm_icache_at(rc, slot);
                 if (!target || target->name != ref->name || target->sig != ref->sig) {
                     target = mg_dvm_find_virtual(rc, ref->name, ref->sig);
                     if (!target) {
                         mg_dvm_throw("java/lang/IncompatibleClassChangeError", "%s does not implement %s.%s%s", rc->name, ref->cls->name, ref->name, ref->sig);
                         goto exception;
                     }
-                    rc->icache[slot] = target;
+                    mg_dvm_icache_put(rc, slot, target);
                 }
             }
             break;

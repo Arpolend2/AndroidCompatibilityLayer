@@ -41,7 +41,9 @@ public final class AccessibilityManager {
     public static final int STATE_FLAG_TRACE_A11Y_INTERACTION_CONNECTION_CB_ENABLED = 512;
     public static final int STATE_FLAG_TRACE_A11Y_INTERACTION_CONNECTION_ENABLED = 256;
     public static final int STATE_FLAG_TRACE_A11Y_SERVICE_ENABLED = 2048;
-    public static android.view.accessibility.AccessibilityManager getInstance(android.content.Context p0) { return null; }
+    public static AccessibilityManager getInstance(android.content.Context context) {
+        return (AccessibilityManager) context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE);
+    }
     public static boolean isAccessibilityButtonSupported() { return false; }
     public void addAccessibilityRequestPreparer(android.view.accessibility.AccessibilityRequestPreparer p0) {}
     public void addAccessibilityServicesStateChangeListener(java.util.concurrent.Executor p0, android.view.accessibility.AccessibilityManager.AccessibilityServicesStateChangeListener p1) {}

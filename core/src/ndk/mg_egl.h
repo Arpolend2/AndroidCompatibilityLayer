@@ -66,6 +66,8 @@ bool mg_egl_is_gl_name(const char *name);
  * ("trace-gl"): those are for guest calls. NULL when there is no such function.
  */
 void *mg_egl_host(const char *name);
+/* Android naming for recognizable hardware; other GL strings stay with the active driver's answer. */
+const u8 *mg_egl_android_gl_string(u32 name, const u8 *value, const u8 *(*get)(u32));
 
 /*
  * Where EGL and GLES come from. By default ANGLE's two DLLs; an experimental

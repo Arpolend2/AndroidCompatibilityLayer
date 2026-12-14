@@ -20,6 +20,7 @@
 #include "../ndk/mg_sensors.h"
 #include "../zip/mg_zip.h"
 #include "mg_bluetooth.h"
+#include "mg_nfc.h"
 
 static megler_run_config g_config;
 static char *g_apk_path;
@@ -28,6 +29,7 @@ static char **g_splits;
 static int g_nsplits;
 static char g_error[400];
 static volatile i32 g_active, g_ended, g_frames;
+static volatile i32 g_paused;
 static const mg_driver *g_driver;
 static bool g_started_once;
 static bool g_headless;
@@ -101,6 +103,8 @@ void mg_run_orientation_requested(int requested)
     if (d->orientation) d->orientation(d->user, requested);
 }
 bool mg_run_active(void) { return g_active != 0; }
+bool mg_run_over(void) { return g_ended != 0; }
+bool mg_run_paused(void) { return g_paused != 0; }
 u32 mg_run_frames(void) { return (u32)g_frames; }
 void mg_run_count_frame(void) { mg_atomic_add(&g_frames, 1); }
 
@@ -120,6 +124,7 @@ void mg_run_ended(int status, const char *reason)
     mg_sensors_end();
     /* Its Bluetooth scan stopped and its connections closed (run/mg_bluetooth.c). */
     mg_bluetooth_end();
+    mg_nfc_end();
     mg_info("run: the app has ended (status %d%s%s)", status, reason ? ", " : "", reason ? reason : "");
     if (g_config.on_exit) g_config.on_exit(g_config.user, status, reason);
 }
@@ -768,6 +773,14 @@ static bool start_run(const megler_run_config *config, bool headless)
         mg_apk_info_free(&info);
         return false;
     }
+    {
+        bool nfc_allowed = false;
+        for (i = 0; i < info.npermissions; i++)
+            if (!strcmp(info.permissions[i], "android.permission.NFC") &&
+                (!info.permission_max_sdk[i] || info.permission_max_sdk[i] >= 34))
+                nfc_allowed = true;
+        mg_nfc_set_allowed(nfc_allowed);
+    }
     g_started_once = true;
     g_headless = headless;
     g_config = *config;
@@ -781,6 +794,8 @@ static bool start_run(const megler_run_config *config, bool headless)
                          mg_apk_is_microg(config->apk_path));
     if (g_config.gms_package) mg_info("run: Google Play services go by %s in this app", g_config.gms_package);
     if (g_services_microg) mg_info("run: Google Play services are microG's: their data is the shared folder's services/data-microg");
+    g_config.vending_apk_path = g_services_microg && config->vending_apk_path && config->vending_apk_path[0] &&
+        strcmp(info.package, "com.android.vending") ? mg_strdup(config->vending_apk_path) : NULL;
     g_config.gsf_apk_path = config->gsf_apk_path ? mg_strdup(config->gsf_apk_path) : NULL;
     /* The host's fonts are the caller's until this returns (megler.h), and read by the driver on the app's thread: kept. */
     g_config.host_fonts = NULL;
@@ -805,8 +820,13 @@ static bool start_run(const megler_run_config *config, bool headless)
     g_config.split_apks = (const char *const *)g_splits;
     g_config.split_count = 0;
     for (i = 0; i < g_nsplits; i++) {
+        if (g_config.split_count == MG_APK_MAX_SPLITS) {
+            mg_warn("run: split limit of %d reached; %s is left out", MG_APK_MAX_SPLITS, g_splits[i]);
+            free(g_splits[i]);
+            continue;
+        }
         mg_apk_info *part = (mg_apk_info *)mg_alloc(sizeof(*part));
-        if (g_config.split_count < MG_APK_MAX_SPLITS && mg_apk_read_info(g_splits[i], part) && !strcmp(part->package, info.package) && part->split[0])
+        if (mg_apk_read_info(g_splits[i], part) && !strcmp(part->package, info.package) && part->split[0])
             g_splits[g_config.split_count++] = g_splits[i];
         else free(g_splits[i]);
         free(part);
@@ -867,6 +887,7 @@ static bool start_run(const megler_run_config *config, bool headless)
     if (mg_flag("trace-profile")) mg_bionic_profile_start();
     if (!g_driver->start(&g_config, &info)) {
         mg_atomic_xchg(&g_active, 0);
+        mg_nfc_end();
         if (!g_error[0]) mg_run_set_error("the app did not start");
         mg_apk_info_free(&info);
         return false;
@@ -888,6 +909,168 @@ void mg_run_key(int android_keycode, bool down)
     if (g_active && g_driver && g_driver->key) g_driver->key(android_keycode, down);
 }
 
+void mg_run_key_event(int android_keycode, bool down, int repeat_count, int meta_state, int scan_code)
+{
+    if (!g_active || !g_driver) return;
+    if (g_driver->key_event)
+        g_driver->key_event(android_keycode, down, repeat_count, meta_state, scan_code);
+    else if (g_driver->key)
+        g_driver->key(android_keycode, down);
+}
+
+bool mg_run_scroll_supported(void)
+{
+    return g_active && g_driver && g_driver->scroll;
+}
+
+bool mg_run_scroll(float x, float y, float vertical, float horizontal, int meta_state)
+{
+    if (!mg_run_scroll_supported()) return false;
+    g_driver->scroll(x, y, vertical, horizontal, meta_state);
+    return true;
+}
+
+bool mg_run_hover_supported(void)
+{
+    return g_active && g_driver && g_driver->hover;
+}
+
+bool mg_run_hover(bool leaving, float x, float y, int meta_state)
+{
+    if (!mg_run_hover_supported()) return false;
+    g_driver->hover(leaving, x, y, meta_state);
+    return true;
+}
+
+bool mg_run_mouse_supported(void)
+{
+    return g_active && g_driver && g_driver->mouse;
+}
+
+void mg_run_mouse(int what, float x, float y, float amount)
+{
+    if (mg_run_mouse_supported()) g_driver->mouse(what, x, y, amount);
+}
+
+/*
+ * The shell's input devices (megler_input_device): kept here, across runs, so that an app that starts later finds those said
+ * before it; a change is the driver's news (devices_changed). A game controller's axes as last said are kept with it.
+ */
+#define MAX_INPUT_DEVICES 16
+typedef struct run_device {
+    int id, kind, vendor, product;
+    char name[128];
+    float axes[MEGLER_GAMEPAD_AXES];
+} run_device;
+static mg_lock g_device_lock = MG_LOCK_INIT;
+static run_device g_devices[MAX_INPUT_DEVICES];
+static int g_ndevices;
+
+static const char *device_kind(int kind)
+{
+    return kind == MEGLER_DEVICE_KEYBOARD ? "keyboard" : kind == MEGLER_DEVICE_MOUSE ? "mouse" : kind == MEGLER_DEVICE_GAMEPAD ? "game controller" : "device";
+}
+
+void mg_run_input_device(int id, int kind, bool present, const char *name, int vendor, int product)
+{
+    int i, at = -1;
+    bool changed = false;
+    char clean[128];
+    if (id < 2 || kind < MEGLER_DEVICE_KEYBOARD || kind > MEGLER_DEVICE_GAMEPAD) return;
+    /* (A name is one field of a line: no tabs or line ends in it.) */
+    mg_strlcpy(clean, name && name[0] ? name : device_kind(kind), sizeof(clean));
+    for (i = 0; clean[i]; i++)
+        if (clean[i] == '\t' || clean[i] == '\n' || clean[i] == '\r') clean[i] = ' ';
+    mg_lock_acquire(&g_device_lock);
+    for (i = 0; i < g_ndevices; i++)
+        if (g_devices[i].id == id) at = i;
+    if (!present) {
+        if (at >= 0) {
+            memmove(g_devices + at, g_devices + at + 1, sizeof(g_devices[0]) * (size_t)(g_ndevices - at - 1));
+            g_ndevices--;
+            changed = true;
+        }
+    } else if (at < 0) {
+        if (g_ndevices < MAX_INPUT_DEVICES) {
+            run_device *d = &g_devices[g_ndevices++];
+            memset(d, 0, sizeof(*d));
+            d->id = id;
+            d->kind = kind;
+            d->vendor = vendor;
+            d->product = product;
+            mg_strlcpy(d->name, clean, sizeof(d->name));
+            changed = true;
+        }
+    } else {
+        run_device *d = &g_devices[at];
+        if (d->kind != kind || d->vendor != vendor || d->product != product || strcmp(d->name, clean)) {
+            d->kind = kind;
+            d->vendor = vendor;
+            d->product = product;
+            mg_strlcpy(d->name, clean, sizeof(d->name));
+            changed = true;
+        }
+    }
+    mg_lock_release(&g_device_lock);
+    if (!changed) return;
+    mg_info("input: %s %d (%s, %04x:%04x) %s", device_kind(kind), id, clean, (unsigned)vendor & 0xffff, (unsigned)product & 0xffff,
+            present ? "is there" : "went");
+    if (kind == MEGLER_DEVICE_GAMEPAD && present) mg_note_once("ACL input: listed a game controller as an Android input device");
+    if (g_active && g_driver && g_driver->devices_changed) g_driver->devices_changed();
+}
+
+char *mg_run_input_devices(void)
+{
+    char *out, *p;
+    int i;
+    size_t size = 1;
+    mg_lock_acquire(&g_device_lock);
+    for (i = 0; i < g_ndevices; i++) size += 64 + strlen(g_devices[i].name);
+    out = p = (char *)mg_alloc(size);
+    *p = 0;
+    for (i = 0; i < g_ndevices; i++)
+        p += snprintf(p, size - (size_t)(p - out), "%d\t%d\t%d\t%d\t%s\n", g_devices[i].id, g_devices[i].kind, g_devices[i].vendor,
+                      g_devices[i].product, g_devices[i].name);
+    mg_lock_release(&g_device_lock);
+    return out;
+}
+
+void mg_run_device_key(int device_id, int android_keycode, bool down, int meta_state)
+{
+    if (!g_active || !g_driver) return;
+    if (g_driver->device_key) g_driver->device_key(device_id, android_keycode, down, meta_state);
+    else mg_run_key_event(android_keycode, down, 0, meta_state, 0);
+}
+
+void mg_run_gamepad_axes(int device_id, const float *axes)
+{
+    int i;
+    bool known = false;
+    if (!axes) return;
+    mg_lock_acquire(&g_device_lock);
+    for (i = 0; i < g_ndevices; i++)
+        if (g_devices[i].id == device_id && g_devices[i].kind == MEGLER_DEVICE_GAMEPAD) {
+            memcpy(g_devices[i].axes, axes, sizeof(g_devices[i].axes));
+            known = true;
+        }
+    mg_lock_release(&g_device_lock);
+    if (known && g_active && g_driver && g_driver->gamepad_axes) g_driver->gamepad_axes(device_id);
+}
+
+bool mg_run_gamepad_axes_now(int device_id, float *axes)
+{
+    int i;
+    bool known = false;
+    mg_lock_acquire(&g_device_lock);
+    for (i = 0; i < g_ndevices; i++)
+        if (g_devices[i].id == device_id && g_devices[i].kind == MEGLER_DEVICE_GAMEPAD) {
+            memcpy(axes, g_devices[i].axes, sizeof(g_devices[i].axes));
+            known = true;
+        }
+    mg_lock_release(&g_device_lock);
+    return known;
+}
+
 int mg_run_back(unsigned quiet_ms, unsigned max_ms)
 {
     if (g_active && g_driver && g_driver->back) return g_driver->back(quiet_ms, max_ms);
@@ -900,6 +1083,7 @@ void mg_run_set_paused(bool paused)
 {
     /* Android hands an app in the background no sensor events: the phone's are stopped meanwhile. */
     mg_sensors_set_paused(paused);
+    mg_atomic_xchg(&g_paused, paused ? 1 : 0);
     if (g_active && g_driver && g_driver->set_paused) g_driver->set_paused(paused);
 }
 
@@ -912,5 +1096,22 @@ void mg_run_stop(void)
 {
     if (!g_active) return;
     if (g_driver && g_driver->stop) g_driver->stop();
-    else mg_run_ended(0, "stopped");
+    else mg_run_ended(0, mg_run_stopped_reason());
 }
+
+/* mg_run_stop_because's reason: written once (g_stop_reason_set 1 while it is, 2 after). */
+static char g_stop_reason[400];
+static volatile i32 g_stop_reason_set;
+
+void mg_run_stop_because(const char *why)
+{
+    if (!g_active) return;
+    if (mg_atomic_cas(&g_stop_reason_set, 0, 1) == 0) {
+        mg_strlcpy(g_stop_reason, why && why[0] ? why : "stopped", sizeof(g_stop_reason));
+        mg_atomic_xchg(&g_stop_reason_set, 2);
+        mg_run_set_error("%s", g_stop_reason);
+    }
+    mg_run_stop();
+}
+
+const char *mg_run_stopped_reason(void) { return g_stop_reason_set == 2 ? g_stop_reason : "stopped"; }

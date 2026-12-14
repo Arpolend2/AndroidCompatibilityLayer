@@ -24,6 +24,9 @@ public:
     void setLibraryApps(const QString &contents) { m_libraryApps = contents; }
     void setLaunchHandler(const std::function<void(const QString &, const std::function<void(const QString &)> &)> &handler)
     { m_launchHandler = handler; }
+    using ActivityLaunchHandler = std::function<void(const QString &, const QString &,
+                                                    const std::function<void(const QString &)> &)>;
+    void setActivityLaunchHandler(const ActivityLaunchHandler &handler) { m_activityLaunchHandler = handler; }
 
 public slots:
     Q_SCRIPTABLE Q_NOREPLY void openFile(const QStringList &arguments);
@@ -31,6 +34,7 @@ public slots:
     Q_SCRIPTABLE QString storeResult(const QString &id);
     Q_SCRIPTABLE QString libraryApps();
     Q_SCRIPTABLE QString launchApp(const QString &package);
+    Q_SCRIPTABLE QString launchActivity(const QString &package, const QString &activity);
 #ifdef ACL_STANDALONE_MICROG_DIAGNOSTIC
     Q_SCRIPTABLE QString DiagnosticPing();
 #endif
@@ -49,6 +53,7 @@ private:
     std::function<bool()> m_activationHandler;
     std::function<void(const QString &, const std::function<void(const QString &)> &)> m_launchHandler;
     int m_launchPending = 0;
+    ActivityLaunchHandler m_activityLaunchHandler;
     struct StoreResult { QString value; qint64 time; bool reported; };
     QMap<QString, StoreResult> m_storeResults;
     QString m_libraryApps;

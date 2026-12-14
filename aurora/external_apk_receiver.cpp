@@ -21,6 +21,7 @@
 namespace {
 const char ServiceName[] = "ru.androidcompatibilitylayer.appmanager";
 const char ObjectPath[] = "/ru/androidcompatibilitylayer/appmanager";
+
 }
 
 ExternalApkReceiver::ExternalApkReceiver(QObject *parent)
@@ -224,6 +225,26 @@ QString ExternalApkReceiver::launchApp(const QString &package)
         --m_launchPending;
         if (!bus.send(request.createReply(QVariantList() << result)))
             qWarning("Cannot send the app launch result to the store.");
+    });
+    return QString();
+}
+
+QString ExternalApkReceiver::launchActivity(const QString &package, const QString &activity)
+{
+    static const QRegularExpression valid(QStringLiteral("\\A[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+\\z"));
+    const QByteArray requestBytes = activity.toUtf8();
+    if (!calledFromDBus() || !m_activityLaunchHandler || package.size() > 159 ||
+            !valid.match(package).hasMatch() || activity.isEmpty() || requestBytes.size() >= 200 ||
+            requestBytes.contains('\0') || m_launchPending >= 16)
+        return QStringLiteral("error:Invalid or unavailable activity launch request.");
+    setDelayedReply(true);
+    const QDBusMessage request = message();
+    const QDBusConnection bus = connection();
+    ++m_launchPending;
+    m_activityLaunchHandler(package, activity, [this, bus, request](const QString &result) {
+        --m_launchPending;
+        if (!bus.send(request.createReply(QVariantList() << result)))
+            qWarning("Cannot send the activity launch result.");
     });
     return QString();
 }

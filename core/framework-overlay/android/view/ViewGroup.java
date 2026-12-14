@@ -256,6 +256,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         else if (v.isAttachedToWindow()) v.dispatchDetachedFromWindow();
         removeFromArray(index);
         if (!transitioning) v.mParent = null;
+        if (mHoverChildren != null && mHoverChildren.remove(v))
+            dispatchChildHover(v, mLastHover, MotionEvent.ACTION_HOVER_EXIT);
         onViewRemoved(v);
         if (mOnHierarchy != null) mOnHierarchy.onChildViewRemoved(this, v);
     }
@@ -621,6 +623,65 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     // ---- touch
     public boolean onInterceptTouchEvent(MotionEvent e) { return false; }
     public boolean onInterceptHoverEvent(MotionEvent e) { return false; }
+    private java.util.ArrayList<View> mHoverChildren;
+    private MotionEvent mLastHover;
+    private boolean mHoveredSelf;
+    private int mHoverDispatch;
+
+    private boolean dispatchChildHover(View child, MotionEvent event, int action) {
+        MotionEvent local = toChild(event, child);
+        local.setAction(action);
+        return child.dispatchGenericMotionEvent(local);
+    }
+
+    private boolean dispatchSelfHover(MotionEvent event, int action) {
+        MotionEvent local = MotionEvent.obtain(event);
+        local.setAction(action);
+        return super.dispatchHoverEvent(local);
+    }
+
+    @Override public boolean dispatchHoverEvent(MotionEvent e) {
+        final int action = e.getActionMasked();
+        final int dispatch = ++mHoverDispatch;
+        java.util.ArrayList<View> previous = mHoverChildren;
+        mLastHover = action == MotionEvent.ACTION_HOVER_EXIT ? null : MotionEvent.obtain(e);
+        mHoverChildren = null;
+        boolean handled = false;
+        if (action != MotionEvent.ACTION_HOVER_EXIT && !onInterceptHoverEvent(e)) {
+            // A hover listener may add or remove a child during dispatch.
+            View[] children = java.util.Arrays.copyOf(mChildren, mChildrenCount);
+            for (int i = children.length - 1; i >= 0 && !handled && dispatch == mHoverDispatch; i--) {
+                View child = children[i];
+                if (child == null || child.mParent != this || child.getVisibility() != VISIBLE ||
+                        !isTransformedTouchPointInView(e.getX(), e.getY(), child, null)) continue;
+                boolean continuing = previous != null && previous.remove(child);
+                if (mHoverChildren == null) mHoverChildren = new java.util.ArrayList<>();
+                mHoverChildren.add(child);
+                if (!continuing && action == MotionEvent.ACTION_HOVER_MOVE)
+                    handled = dispatchChildHover(child, e, MotionEvent.ACTION_HOVER_ENTER);
+                if (dispatch == mHoverDispatch && mHoverChildren != null && mHoverChildren.contains(child))
+                    handled |= dispatchChildHover(child, e, action);
+            }
+        }
+        if (previous != null) {
+            for (View child : previous) {
+                boolean exited = dispatchChildHover(child, e, MotionEvent.ACTION_HOVER_EXIT);
+                if (action == MotionEvent.ACTION_HOVER_EXIT) handled |= exited;
+            }
+            if (dispatch != mHoverDispatch) return handled;
+        }
+        boolean hoverSelf = !handled && action != MotionEvent.ACTION_HOVER_EXIT;
+        boolean wasSelf = mHoveredSelf;
+        mHoveredSelf = hoverSelf;
+        if (wasSelf && !hoverSelf) handled |= dispatchSelfHover(e, MotionEvent.ACTION_HOVER_EXIT);
+        if (hoverSelf) {
+            if (!wasSelf && action == MotionEvent.ACTION_HOVER_MOVE)
+                handled = dispatchSelfHover(e, MotionEvent.ACTION_HOVER_ENTER);
+            if (dispatch == mHoverDispatch) handled |= dispatchSelfHover(e, action);
+        }
+        return handled;
+    }
+
     private static final float[] sPt = new float[2];
     /** Whether (x, y) in this group's coordinates falls in the child, and the point in the child's coordinates. */
     protected boolean isTransformedTouchPointInView(float x, float y, View child, PointF outLocal) {
@@ -743,6 +804,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
     @Override public boolean dispatchKeyEventPreIme(KeyEvent e) { return mFocused != null ? mFocused.dispatchKeyEventPreIme(e) : super.dispatchKeyEventPreIme(e); }
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
+        if (meglerIsHover(e)) return super.dispatchGenericMotionEvent(e);
+        if (!e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            if (isFocused() || mFocused == null) return super.dispatchGenericMotionEvent(e);
+            return mFocused.dispatchGenericMotionEvent(e) || super.dispatchGenericMotionEvent(e);
+        }
         float x = e.getX(), y = e.getY();
         for (int i = mChildrenCount - 1; i >= 0; i--) {
             View c = mChildren[i];

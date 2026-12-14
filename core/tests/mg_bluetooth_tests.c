@@ -236,6 +236,36 @@ static void test_end(void)
     CHECK(mg_bluetooth_next(50) == NULL);
 }
 
+static int MEGLER_CB pending_radio(void *user, char *name, int size)
+{
+    if (name && size > 0) name[0] = 0;
+    return *(int *)user;
+}
+
+static void test_pending_state(void)
+{
+    int state = MEGLER_BT_RADIO_UNKNOWN;
+    megler_bluetooth_host host = {0};
+    megler_bluetooth_event event = {0};
+    char name[16];
+    host.user = &state;
+    host.state = pending_radio;
+    mg_bluetooth_set_host(&host);
+    CHECK_INT(mg_bluetooth_state(name, sizeof(name)), MEGLER_BT_RADIO_UNKNOWN);
+    CHECK(!name[0]);
+    state = MEGLER_BT_RADIO_ON;
+    CHECK_INT(mg_bluetooth_state(name, sizeof(name)), MEGLER_BT_RADIO_ON);
+
+    mg_bluetooth_set_host(&host);
+    state = MEGLER_BT_RADIO_UNKNOWN;
+    CHECK_INT(mg_bluetooth_state(NULL, 0), MEGLER_BT_RADIO_UNKNOWN);
+    event.kind = MEGLER_BT_EVENT_STATE;
+    event.value = MEGLER_BT_RADIO_OFF;
+    megler_bluetooth_push(&event);
+    CHECK_INT(mg_bluetooth_state(NULL, 0), MEGLER_BT_RADIO_OFF);
+    mg_bluetooth_end();
+}
+
 int mg_bluetooth_tests_run(mg_test_sink sink, void *user, int *checks)
 {
     t_checks = t_failed = 0;
@@ -248,6 +278,7 @@ int mg_bluetooth_tests_run(mg_test_sink sink, void *user, int *checks)
     test_connection();
     test_flood();
     test_end();
+    test_pending_state();
     /* As it was: no radio, the stand-in as it starts, for the Java apps' runs. */
     mg_bluetooth_set_host(NULL);
     mg_bluetooth_standin_reset();

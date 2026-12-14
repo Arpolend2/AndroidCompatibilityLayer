@@ -66,8 +66,176 @@ static void run_exit_fns(void)
     }
 }
 
+/*
+ * fork, in the process itself. No process here makes another, and the host's process-tracing policy refuses one to trace
+ * its parent, so a child that would is run instead in the parent, first, vfork's way: on the parent's thread and stack,
+ * with the parent's memory, until it ends. The stack the parent had is kept aside and put back when it does, and the
+ * parent is then told the child's pid, which wait4 reports ended as the child ended. The child sees its parent's pid as
+ * 4242, may attach to it with ptrace (stopped with SIGSTOP, as a tracee reports first) and read and write its memory --
+ * the parent's stack as it was at the fork, the rest as it is. libpairipcore.so (Vivino) checks itself so: a child
+ * clone(0)d attaches, copies a word of the parent's frame to another, detaches and exits 0, and the parent, which waited
+ * for it, goes on with the word -- 0, a null pointer it then loads through, where no child had written it.
+ *
+ * Unlike a process of its own the child shares the parent's heap, and a child that never ends holds the parent's thread:
+ * one that goes on making calls for longer than CHILD_LIMIT_NS is ended as SIGKILL ends one. A system call dispatched on a
+ * separate trap or syscall-block stack cannot use this: only a call on the thread's own stack can be kept and restored.
+ * Windows' hosts do not use this emulation.
+ */
+#if MG_GUEST_CODE && !MG_HOST_WINDOWS
+#include <setjmp.h>
+#include <stdlib.h>
+#define FORK_EMULATED 1
+#define PARENT_PID 4242
+#define CHILD_LIMIT_NS 3000000000ull
+#define CHILD_STACK_MAX (8u << 20)
+
+typedef struct fork_child {
+    jmp_buf back;
+    mg_addr lo, hi;       /* the parent's stack at the fork, kept in saved */
+    u8 *saved;
+    int pid;
+    bool attached, stop;  /* attached to the parent with ptrace; its SIGSTOP not yet reported by wait4 */
+    u64 since;
+} fork_child;
+
+typedef struct fork_zombie {
+    int pid, status;
+} fork_zombie;
+
+static MG_THREAD_LOCAL fork_child *t_child;
+static fork_zombie g_zombies[16];
+static int g_nzombies;
+static mg_lock g_zombie_lock = MG_LOCK_INIT;
+static volatile i32 g_last_child = PARENT_PID;
+
+static MG_NOINLINE mg_addr stack_here(void)
+{
+    volatile u8 here = 0;
+    return (mg_addr)&here;
+}
+
+static void zombie_add(int pid, int status)
+{
+    mg_lock_acquire(&g_zombie_lock);
+    if (g_nzombies == (int)MG_COUNT(g_zombies)) {
+        memmove(g_zombies, g_zombies + 1, sizeof(g_zombies) - sizeof(g_zombies[0]));
+        g_nzombies--;
+    }
+    g_zombies[g_nzombies].pid = pid;
+    g_zombies[g_nzombies].status = status;
+    g_nzombies++;
+    mg_lock_release(&g_zombie_lock);
+}
+
+/* An ended child's pid and status, taken (`take`) or only looked at: pid -1 or 0 any; 0 when there is none. */
+static int zombie_find(int pid, int *status, bool take)
+{
+    int found = 0;
+    int i;
+    mg_lock_acquire(&g_zombie_lock);
+    for (i = 0; i < g_nzombies; i++) {
+        if (pid > 0 && g_zombies[i].pid != pid) continue;
+        found = g_zombies[i].pid;
+        if (status) *status = g_zombies[i].status;
+        if (take) {
+            memmove(g_zombies + i, g_zombies + i + 1, sizeof(g_zombies[0]) * (size_t)(g_nzombies - i - 1));
+            g_nzombies--;
+        }
+        break;
+    }
+    mg_lock_release(&g_zombie_lock);
+    return found;
+}
+
+/* The parent's stack from below the fork's frames to the thread's top, kept. */
+static MG_NOINLINE bool fork_keep_stack(fork_child *c)
+{
+    void *lo = NULL, *hi = NULL;
+    mg_addr sp = stack_here() - 1024;
+    mg_gthread *g = mg_gthread_self();
+    mg_thread_stack_bounds(&lo, &hi);
+    if (!lo || sp <= (mg_addr)lo || sp >= (mg_addr)hi) {
+        if (!g || !g->stack_lo || sp <= (mg_addr)g->stack_lo || sp >= (mg_addr)g->stack_hi) return false;
+        lo = g->stack_lo;
+        hi = g->stack_hi;
+    }
+    if ((mg_addr)hi - sp > CHILD_STACK_MAX) return false;
+    c->lo = sp & ~(mg_addr)15;
+    c->hi = (mg_addr)hi;
+    c->saved = (u8 *)malloc((size_t)(c->hi - c->lo));
+    if (!c->saved) return false;
+    memcpy(c->saved, (const void *)c->lo, (size_t)(c->hi - c->lo));
+    return true;
+}
+
+/* 0 in the child, which runs now; the child's pid in the parent, once the child has ended. */
+static MG_NOINLINE int fork_emulated(void)
+{
+    fork_child *volatile c;
+    int pid;
+    if (t_child) {
+        mg_info("guest: fork() in a child of an emulated fork = -1 EAGAIN");
+        mg_set_errno(GE_AGAIN);
+        return -1;
+    }
+    c = (fork_child *)mg_alloc(sizeof(fork_child));
+    c->pid = (int)mg_atomic_add(&g_last_child, 1);
+    if (setjmp(c->back) == 0) {
+        if (!fork_keep_stack(c)) {
+            mg_info("guest: fork() = -1 EAGAIN: the thread's stack is not known");
+            free(c);
+            mg_set_errno(GE_AGAIN);
+            return -1;
+        }
+        c->since = mg_time_monotonic_ns();
+        t_child = c;
+        mg_info("guest: fork() emulated: the child %d runs first, in this process and on this thread", c->pid);
+        return 0;
+    }
+    pid = c->pid;
+    free(c->saved);
+    free(c);
+    return pid;
+}
+
+/* The parent's stack put back, below it, and the parent on from its fork. */
+static MG_NORETURN MG_NOINLINE void child_back(fork_child *c, volatile u8 *below)
+{
+    if (stack_here() + 4096 >= c->lo) mg_fatal("guest: an emulated fork's child ended above its parent's stack");
+    below[0] = 0;
+    memcpy((void *)c->lo, c->saved, (size_t)(c->hi - c->lo));
+    longjmp(c->back, 1);
+}
+
+/* wait4's status of a child that ended: (code << 8) for exit's code, the signal for one that ended it. */
+static MG_NORETURN void child_end(int status)
+{
+    fork_child *c = t_child;
+    mg_addr sp = stack_here();
+    size_t need = sp + 65536 > c->lo ? (size_t)(sp - c->lo) + 65536 : 64;
+    t_child = NULL;
+    mg_info("guest: the emulated fork's child %d ended (status 0x%x); its parent goes on", c->pid, (unsigned)status);
+    zombie_add(c->pid, status);
+    child_back(c, (volatile u8 *)__builtin_alloca(need));
+}
+
+/* A child that has gone on too long is ended as SIGKILL would. */
+static void child_check(void)
+{
+    if (t_child && mg_time_monotonic_ns() - t_child->since > CHILD_LIMIT_NS) {
+        mg_info("guest: the emulated fork's child %d ran %u s: ended", t_child->pid, (unsigned)(CHILD_LIMIT_NS / 1000000000ull));
+        child_end(9);
+    }
+}
+#else
+#define FORK_EMULATED 0
+#endif
+
 static void g_exit(int status)
 {
+#if FORK_EMULATED
+    if (t_child) child_end((status & 0xff) << 8);
+#endif
     mg_info("guest: exit(%d)", status);
     if (mg_guest_exit_hook) mg_guest_exit_hook(status);
     run_exit_fns();
@@ -76,6 +244,9 @@ static void g_exit(int status)
 
 static void g__exit(int status)
 {
+#if FORK_EMULATED
+    if (t_child) child_end((status & 0xff) << 8);
+#endif
     mg_info("guest: _exit(%d)", status);
     if (mg_guest_exit_hook) mg_guest_exit_hook(status);
     _Exit(status);
@@ -83,6 +254,9 @@ static void g__exit(int status)
 
 static void g_abort(void)
 {
+#if FORK_EMULATED
+    if (t_child) child_end(6);
+#endif
     mg_err("guest: abort()");
     if (mg_guest_exit_hook) mg_guest_exit_hook(134);
     abort();
@@ -120,8 +294,19 @@ static void g_cxa_guard_abort(volatile i32 *guard)
     mg_futex_wake(guard, true);
 }
 
+#if FORK_EMULATED
+static int g_getpid(void) { return t_child ? t_child->pid : PARENT_PID; }
+static int g_getppid(void) { return t_child ? PARENT_PID : 1; }
+#else
 static int g_getpid(void) { return 4242; }
 static int g_getppid(void) { return 1; }
+#endif
+void mg_bionic_process_ids(int *pid, int *ppid)
+{
+    *pid = g_getpid();
+    *ppid = g_getppid();
+}
+
 static int g_getuid(void) { return 10100; }
 static int g_fail_nosys(void)
 {
@@ -129,6 +314,32 @@ static int g_fail_nosys(void)
     return -1;
 }
 static int g_zero(void) { return 0; }
+/* getgroups: the process's supplementary groups -- the app's own group alone, as getgid says it; with size 0 how many.
+   .NET's runtime (NativeAOT) asks it as it starts. */
+static int g_getgroups(int size, u32 *list)
+{
+    if (size < 0) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    if (size == 0) return 1;
+    if (!list) {
+        mg_set_errno(GE_FAULT);
+        return -1;
+    }
+    list[0] = (u32)g_getuid();
+    return 1;
+}
+
+static int g_getresid(u32 *real, u32 *effective, u32 *saved)
+{
+    if (!real || !effective || !saved) {
+        mg_set_errno(GE_FAULT);
+        return -1;
+    }
+    *real = *effective = *saved = (u32)g_getuid();
+    return 0;
+}
 
 /* ------------------------------------------------------------ environment */
 
@@ -261,11 +472,11 @@ static long g_sysconf(int name)
     case 0x0027: case 0x0028: return MG_PAGE;      /* _SC_PAGESIZE, _SC_PAGE_SIZE */
     case 0x0060: case 0x0061: return mg_cpu_count();   /* _SC_NPROCESSORS_CONF, _ONLN */
     case 0x0062: {                                 /* _SC_PHYS_PAGES */
-        u64 limit = mg_mem_limit();
+        u64 limit = mg_mem_told();
         return (long)((limit ? limit : 1024ull * 1024 * 1024) / MG_PAGE);
     }
     case 0x0063: {                                 /* _SC_AVPHYS_PAGES */
-        u64 limit = mg_mem_limit(), used = mg_mem_usage();
+        u64 limit = mg_mem_told(), used = mg_mem_usage();
         if (!limit) limit = 1024ull * 1024 * 1024;
         return (long)((limit > used ? limit - used : 0) / MG_PAGE);
     }
@@ -500,22 +711,26 @@ static mg_addr vdso_image(void)
 
 /*
  * What a library's init functions are given (ld/mg_ld.c, mg_ld_init), as bionic's linker gives them what the kernel put
- * on the process's first stack: argv, its NULL, the environment (none) and its NULL, then the auxiliary vector, pairs of
+ * on the process's first stack: argc, argv, its NULL, the environment (none) and its NULL, then the auxiliary vector, pairs of
  * tag and value up to AT_NULL -- getauxval's own, and the vDSO (AT_SYSINFO_EHDR, above). Go's runtime, loaded as a
  * library, finds the vector so, right after envp's NULL, for the page size, the random bytes it starts from and the vDSO;
  * there was what came after a separate array.
  */
-static unsigned long g_getauxval(unsigned long type);
-char **mg_bionic_initial_argv(void)
+static gulong g_getauxval(gulong type);
+mg_addr mg_bionic_initial_stack(void)
 {
-    static mg_addr block[34];
-    static const unsigned long tags[] = { 6 /* AT_PAGESZ */, 15 /* AT_PLATFORM */, 16 /* AT_HWCAP */, 26 /* AT_HWCAP2 */,
+    static const gulong tags[] = { 3 /* AT_PHDR */, 4 /* AT_PHENT */, 5 /* AT_PHNUM */, 8 /* AT_FLAGS */, 9 /* AT_ENTRY */,
+                                          6 /* AT_PAGESZ */, 15 /* AT_PLATFORM */, 16 /* AT_HWCAP */, 26 /* AT_HWCAP2 */,
                                           25 /* AT_RANDOM */, 17 /* AT_CLKTCK */, 23 /* AT_SECURE */, 11, 12, 13, 14 /* uids, gids */,
                                           31 /* AT_EXECFN */ };
-    static int made;
+    static mg_addr block[4 + 2 * MG_COUNT(tags) + 4];
+    static mg_lock lock = MG_LOCK_INIT;
+    static bool made;
+    mg_lock_acquire(&lock);
     if (!made) {
         int n = 0;
         size_t i;
+        block[n++] = 1;                                  /* argc */
         block[n++] = (mg_addr)"app_process";
         block[n++] = 0;                                  /* argv's end */
         block[n++] = 0;                                  /* envp, empty */
@@ -531,10 +746,13 @@ char **mg_bionic_initial_argv(void)
         }
         block[n++] = 0;                                  /* AT_NULL */
         block[n] = 0;
-        made = 1;
+        made = true;
     }
-    return (char **)block;
+    mg_lock_release(&lock);
+    return (mg_addr)block;
 }
+
+char **mg_bionic_initial_argv(void) { return (char **)(mg_bionic_initial_stack() + sizeof(mg_addr)); }
 
 /*
  * That vector as /proc/self/auxv has it: tags and values as longs (32 bits in 32-bit Android), up to AT_NULL's pair and with
@@ -555,12 +773,25 @@ size_t mg_bionic_auxv_words(gulong *out, size_t max)
 }
 
 /* AT_PLATFORM and AT_HWCAP are the processor's: x86's say nothing (its code asks cpuid), arm64's what every ARMv8 has. */
-static unsigned long g_getauxval(unsigned long type)
+static gulong g_getauxval(gulong type)
 {
     switch (type) {
+    case 3: case 4: case 5: case 9: {              /* AT_PHDR, AT_PHENT, AT_PHNUM, AT_ENTRY */
+        const void *phdr;
+        unsigned count;
+        mg_addr entry;
+        if (!mg_ld_executable_info(NULL, &phdr, &count, &entry)) {
+            mg_set_errno(GE_NOENT);
+            return 0;
+        }
+        if (type == 3) return (gulong)(mg_addr)phdr;
+        if (type == 4) return sizeof(ElfW(Phdr));
+        return type == 5 ? count : (gulong)entry;
+    }
+    case 8: return 0;                              /* AT_FLAGS */
     case 6: return MG_PAGE;                        /* AT_PAGESZ */
     case 15:                                       /* AT_PLATFORM */
-        return (unsigned long)(mg_addr)(MG_ARCH_ARM32 ? "v7l" : MG_ARCH_ARM64 ? "aarch64" : MG_ARCH_X86_64 ? "x86_64" : "i686");
+        return (gulong)(mg_addr)(MG_ARCH_ARM32 ? "v7l" : MG_ARCH_ARM64 ? "aarch64" : MG_ARCH_X86_64 ? "x86_64" : "i686");
     case 16:                                       /* AT_HWCAP */
 #if MG_ARCH_ARM32
         /* half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32; without vfpv4, idiva and idivt on a
@@ -572,7 +803,7 @@ static unsigned long g_getauxval(unsigned long type)
 #else
         return 0;
 #endif
-    case 25: return (unsigned long)(mg_addr)g_at_random;   /* AT_RANDOM */
+    case 25: return (gulong)(mg_addr)g_at_random;   /* AT_RANDOM */
     case 26: return 0;                             /* AT_HWCAP2: no ARMv8 crypto claimed */
     case 17: return 100;                           /* AT_CLKTCK */
     case 11: case 12: case 13: case 14: return 10100;   /* AT_UID, AT_EUID, AT_GID, AT_EGID: the app's, as getuid says */
@@ -581,7 +812,7 @@ static unsigned long g_getauxval(unsigned long type)
      * AT_EXECFN: the path the process was started from, a string every Linux process has -- an app's is its zygote's. It was
      * zero, and a caller that takes it for a string (the process's name for a crash report) read through null.
      */
-    case 31: return (unsigned long)(mg_addr)(MG_GUEST_LP64 ? "/system/bin/app_process64" : "/system/bin/app_process32");
+    case 31: return (gulong)(mg_addr)mg_ld_executable_path();
     case 33: return 0;                             /* AT_SYSINFO_EHDR: as before, the vector's own alone (it makes the image) */
     default:
         /* Not in the vector: zero, and ENOENT, as bionic says it. */
@@ -603,6 +834,11 @@ static int g_prctl(int option, unsigned long a, unsigned long b, unsigned long c
     mg_trace("prctl(%d, 0x%lx)", option, a);
     if (option == 0x53564d41) {                                                                                             /* PR_SET_VMA */
         mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    if (option == 0x59616d61) {                                                                                         /* PR_SET_PTRACER */
+        mg_note_once("prctl(PR_SET_PTRACER) refused by the host process-tracing policy");
+        mg_set_errno(GE_PERM);
         return -1;
     }
     if (option == 15 && a) mg_strlcpy(mg_gthread_self()->name, (const char *)(mg_addr)a, sizeof(mg_gthread_self()->name));   /* PR_SET_NAME */
@@ -680,6 +916,7 @@ static bool fault_signal_refused(long sig, long act)
 
 /* (madvise asks whose call it is: Go's runtime gives its heap's pages back by number, bionic/mg_libc_mem.c.) */
 static MG_THREAD_LOCAL mg_addr t_syscall_site;
+static MG_THREAD_LOCAL bool t_syscall_stack_keepable;
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -708,6 +945,14 @@ static void syscall_unanswered(long nr, long a, long b, long c, long d, const vo
     mg_note_once("syscall(%ld) is not supported (0x%lx, 0x%lx, 0x%lx, 0x%lx, from %s+0x%x)", nr, (unsigned long)a, (unsigned long)b, (unsigned long)c,
                  (unsigned long)d, lib ? lib : "the layer", lib ? (unsigned)((const u8 *)from - (const u8 *)base) : 0u);
 }
+
+static int g_wait4(int pid, int *status, int options, void *usage);
+static long ptrace_call(int request, int pid, void *addr, void *data, bool raw);
+static int g_kill(int pid, int sig);
+static int g_fork(void);
+static int g_getcpu(u32 *cpu, u32 *node);
+static int g_tkill(int tid, int sig);
+static int g_tgkill(int tgid, int tid, int sig);
 
 /*
  * syscall(): the handful that code calls by number. ARM EABI numbers. Gecko's mozglue installs its signal handlers with
@@ -751,6 +996,7 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     typedef int (*at_buf_fn)(int, const char *, void *, int);
     typedef int (*at_int_fn)(int, const char *, int, int);
     typedef int (*renameat_fn)(int, const char *, int, const char *);
+    typedef int (*fchownat_fn)(int, const char *, int, int, int);
     typedef long (*readlink_fn)(const char *, char *, size_t);
     typedef goff (*lseek_fn)(int, goff, int);
     typedef i64 (*lseek64_fn)(int, i64, int);
@@ -776,6 +1022,7 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     typedef int (*ftruncate64_fn)(int, i64);
     typedef gssize (*getdents_fn)(int, void *, size_t);
     typedef long (*readlinkat_fn)(int, const char *, char *, size_t);
+    typedef int (*mknodat_fn)(int, const char *, unsigned, gulong);
     typedef int (*utimensat_fn)(int, const char *, const void *, int);
     typedef char *(*getcwd_fn)(char *, size_t);
     typedef int (*buf_fn)(void *);
@@ -805,6 +1052,9 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
         a = args[0]; b = args[1]; c = args[2]; d = args[3]; e = args[4]; f = args[5];
     }
 #endif
+#if FORK_EMULATED
+    child_check();
+#endif
     switch (nr) {
     case 67:                                                                                                  /* sigaction */
         if (fault_signal_refused(a, b)) return -1;
@@ -813,16 +1063,37 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     case 186: return ((sigaltstack_fn)mg_bionic_find("sigaltstack"))((const void *)(mg_addr)a, (void *)(mg_addr)b);  /* sigaltstack */
     case 385: return ((memfd_fn)mg_bionic_find("memfd_create"))((const char *)(mg_addr)a, (unsigned)b);           /* memfd_create */
     case 20: return g_getpid();                                            /* getpid */
+    case 26: return ptrace_call((int)a, (int)b, (void *)(mg_addr)c, (void *)(mg_addr)d, true);                  /* ptrace */
+    case 114: return g_wait4((int)a, (int *)(mg_addr)b, (int)c, (void *)(mg_addr)d);                             /* wait4 */
+    case 37: return g_kill((int)a, (int)b);                                                                      /* kill */
+    /* fork, and clone as fork makes a process (no CLONE_VM or CLONE_THREAD, no stack of its own): see fork_emulated. */
+    case 2: case 190: case 120:                                                                       /* fork, vfork, clone */
+        if ((!t_syscall_site || t_syscall_stack_keepable) && (nr != 120 || (!(a & 0x10100) && !b))) return g_fork();
+        syscall_unanswered(nr, a, b, c, d, t_syscall_site ? (const void *)t_syscall_site : SYSCALL_CALLER());
+        mg_set_errno(GE_NOSYS);
+        return -1;
+    case 1:                                                                                                       /* exit */
+#if FORK_EMULATED
+        if (t_child) child_end(((int)a & 0xff) << 8);
+#endif
+        syscall_unanswered(nr, a, b, c, d, t_syscall_site ? (const void *)t_syscall_site : SYSCALL_CALLER());
+        mg_set_errno(GE_NOSYS);
+        return -1;
+#if FORK_EMULATED
+    case 224: return t_child ? t_child->pid : mg_gthread_self()->tid;      /* gettid */
+#else
     case 224: return mg_gthread_self()->tid;                               /* gettid */
+#endif
     case 240: return mg_g_futex((volatile i32 *)(mg_addr)a, (int)b, (int)c, (const void *)(mg_addr)d);   /* futex */
     case 263: return ((gettime_fn)mg_bionic_find("clock_gettime"))((int)a, (void *)(mg_addr)b);          /* clock_gettime */
     case 192: return (long)(mg_addr)mg_g_mmap2((void *)(mg_addr)a, (size_t)b, (int)c, (int)d, (int)e, (u32)f);   /* mmap2 */
     case 91: return ((munmap_fn)mg_bionic_find("munmap"))((void *)(mg_addr)a, (size_t)b);                         /* munmap */
     case 384: mg_random((void *)(mg_addr)a, (size_t)b); return b;          /* getrandom */
     case 158: mg_thread_yield(); return 0;                                 /* sched_yield */
-    case 238: case 268: return 0;                                          /* tkill, tgkill */
+    case 238: return g_tkill((int)a, (int)b);                                /* tkill */
+    case 268: return g_tgkill((int)a, (int)b, (int)c);                      /* tgkill */
     case 0xF0002: return g_cacheflush(a, b, c);                            /* __ARM_NR_cacheflush */
-    case 345: return 0;                                                    /* getcpu */
+    case 345: return g_getcpu((u32 *)(mg_addr)a, (u32 *)(mg_addr)b);         /* getcpu */
     case 350: return ((timerfd_create_fn)mg_bionic_find("timerfd_create"))((int)a, (int)b);
     case 353: return ((timerfd_settime_fn)mg_bionic_find("timerfd_settime"))((int)a, (int)b, (const void *)(mg_addr)c, (void *)(mg_addr)d);
     case 354: return ((timerfd_gettime_fn)mg_bionic_find("timerfd_gettime"))((int)a, (void *)(mg_addr)b);
@@ -869,9 +1140,12 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     case 195: return ((path_buf_fn)mg_bionic_find("stat64"))((const char *)(mg_addr)a, (void *)(mg_addr)b);         /* stat64 */
     case 196: return ((path_buf_fn)mg_bionic_find("lstat64"))((const char *)(mg_addr)a, (void *)(mg_addr)b);        /* lstat64 */
     case 197: return ((fd_buf_fn)mg_bionic_find("fstat64"))((int)a, (void *)(mg_addr)b);                             /* fstat64 */
-    case 221: return ((fcntl_fn)mg_bionic_find("fcntl"))((int)a, (int)b, (uintptr_t)c);                              /* fcntl64 */
+    case 221: case 55: return mg_bionic_fcntl_at((int)a, (int)b, (uintptr_t)c,                                      /* fcntl64, fcntl */
+        t_syscall_site ? (const void *)t_syscall_site : SYSCALL_CALLER());
     case 322: return ((openat_fn)mg_bionic_find("openat"))((int)a, (const char *)(mg_addr)b, (int)c, (unsigned)d);   /* openat */
     case 323: return ((at_fn)mg_bionic_find("mkdirat"))((int)a, (const char *)(mg_addr)b, (int)c);                   /* mkdirat */
+    case 14: return ((mknodat_fn)mg_bionic_find("mknodat"))(-100, (const char *)(mg_addr)a, (unsigned)b, (gulong)c); /* mknod */
+    case 324: return ((mknodat_fn)mg_bionic_find("mknodat"))((int)a, (const char *)(mg_addr)b, (unsigned)c, (gulong)d); /* mknodat */
     case 327: return ((at_buf_fn)mg_bionic_find("fstatat64"))((int)a, (const char *)(mg_addr)b, (void *)(mg_addr)c, (int)d);  /* fstatat64 */
     case 328: return ((at_fn)mg_bionic_find("unlinkat"))((int)a, (const char *)(mg_addr)b, (int)c);                  /* unlinkat */
     case 329: return ((renameat_fn)mg_bionic_find("renameat"))((int)a, (const char *)(mg_addr)b, (int)c, (const char *)(mg_addr)d);  /* renameat */
@@ -906,7 +1180,6 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     case 220: return ((madvise_fn)mg_bionic_find("madvise"))((void *)(mg_addr)a, (size_t)b, (int)c);                 /* madvise */
     case 219: return ((mincore_fn)mg_bionic_find("mincore"))((void *)(mg_addr)a, (size_t)b, (void *)(mg_addr)c);     /* mincore */
     case 346: return ((epoll_pwait_fn)mg_bionic_find("epoll_pwait"))((int)a, (void *)(mg_addr)b, (int)c, (int)d, (const void *)(mg_addr)e);  /* epoll_pwait */
-    case 55: return ((fcntl_fn)mg_bionic_find("fcntl"))((int)a, (int)b, (uintptr_t)c);                                /* fcntl */
     case 248: ((exit_fn)mg_bionic_find("_exit"))((int)a); return 0;                                                    /* exit_group */
     case 352: {                                                                                     /* fallocate */
         int r;
@@ -972,7 +1245,7 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     case 332: return ((readlinkat_fn)mg_bionic_find("readlinkat"))((int)a, (const char *)(mg_addr)b, (char *)(mg_addr)c, (size_t)d);  /* readlinkat */
     case 94: return ((fd2_fn)mg_bionic_find("fchmod"))((int)a, (int)b);                                                  /* fchmod */
     case 95: case 207: return ((fcntl_fn)mg_bionic_find("fcntl"))((int)a, 1 /* F_GETFD */, 0) < 0 ? -1 : 0;              /* fchown, fchown32 */
-    case 325: return ((at_int_fn)mg_bionic_find("faccessat"))((int)a, (const char *)(mg_addr)b, 0 /* F_OK */, 0);         /* fchownat */
+    case 325: return ((fchownat_fn)mg_bionic_find("fchownat"))((int)a, (const char *)(mg_addr)b, (int)c, (int)d, (int)e); /* fchownat */
     case 333: return ((at_int_fn)mg_bionic_find("fchmodat"))((int)a, (const char *)(mg_addr)b, (int)c, 0);               /* fchmodat: its write bits kept */
     case 348: return ((utimensat_fn)mg_bionic_find("utimensat"))((int)a, (const char *)(mg_addr)b, (const void *)(mg_addr)c, (int)d);  /* utimensat */
     case 266: return ((path_buf_fn)mg_bionic_find("statfs64"))((const char *)(mg_addr)a, (void *)(mg_addr)c);          /* statfs64: path, size, buffer */
@@ -988,6 +1261,9 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
      * here, and a new one taken as setrlimit takes it.
      */
     case 122: return ((buf_fn)mg_bionic_find("uname"))((void *)(mg_addr)a);                                              /* uname */
+    /* umask by number, as Go's syscall.Umask asks: rclone's VFS (Haven's libgojni.so on x64, issue #42) read -ENOSYS as a mask,
+       "37777777732", refused it as no octal mode and ended the app with _exit(1). */
+    case 60: return ((fd_fn)mg_bionic_find("umask"))((int)a);                                                            /* umask */
     /* sysinfo by number, as the libc's own: Geekbench 5's libgeekbench.so has a sysinfo of its own (push {r4, r7}; mov r7, #116;
        svc 0; pop; movs r0, r0; bxpl lr), which returns only when the call gave 0 or more -- Linux's never fails -- and otherwise
        runs on into the function after it (SHA-1's start, which stored to -ENOSYS + 32): "syscall(116) is not supported" and an
@@ -1039,16 +1315,19 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
 mg_addr mg_bionic_syscall_site(void) { return t_syscall_site; }
 
 #if MG_GUEST_CODE && !MG_ARCH_ARM32
-/* A system call by the guest's own number, as an svc of its code makes it (ARM64's traps, mg_core.c): -errno on failure. */
-long mg_bionic_syscall(long nr, const long args[6], mg_addr site)
+/* A system call by the guest's own number: -errno on failure; only a caller on the thread's own stack may keep a fork. */
+long mg_bionic_syscall(long nr, const long args[6], mg_addr site, bool keepable_stack)
 {
     int *err = mg_errno_ptr();
     int saved = *err;
     mg_addr was = t_syscall_site;
+    bool was_keepable = t_syscall_stack_keepable;
     long result;
     t_syscall_site = site;
+    t_syscall_stack_keepable = keepable_stack && site != 0;
     result = g_syscall(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
     t_syscall_site = was;
+    t_syscall_stack_keepable = was_keepable;
     if (result == -1) result = -*err;
     *err = saved;
     return result;
@@ -1074,7 +1353,7 @@ typedef struct g_rlimit {
     gulong cur, max;
 } g_rlimit;
 
-static int rlimit_copy(void *dst, const void *src, size_t size)
+static int syscall_copy_out(const char *name, void *dst, const void *src, size_t size)
 {
     if (!dst) {
         mg_set_errno(GE_FAULT);
@@ -1084,7 +1363,7 @@ static int rlimit_copy(void *dst, const void *src, size_t size)
     {
         int err = mg_mem_copy_to_guest(dst, src, size);
         if (err) {
-            if (err != GE_FAULT) mg_warn("getrlimit: unable to copy result to guest memory (errno %d)", err);
+            if (err != GE_FAULT) mg_warn("%s: unable to copy result to guest memory (errno %d)", name, err);
             mg_set_errno(err);
             return -1;
         }
@@ -1092,6 +1371,19 @@ static int rlimit_copy(void *dst, const void *src, size_t size)
 #else
     memcpy(dst, src, size);
 #endif
+    return 0;
+}
+
+static int g_getcpu(u32 *cpu, u32 *node)
+{
+    if (cpu) {
+        u32 current = (u32)mg_cpu_current();
+        if (syscall_copy_out("getcpu", cpu, &current, sizeof(current)) != 0) return -1;
+    }
+    if (node) {
+        const u32 guest_node = 0;
+        if (syscall_copy_out("getcpu", node, &guest_node, sizeof(guest_node)) != 0) return -1;
+    }
     return 0;
 }
 
@@ -1106,9 +1398,10 @@ static int g_getrlimit(int resource, g_rlimit *r)
 {
     g_rlimit limit;
     limit.cur = limit.max = rlimit_value(resource);
-    return rlimit_copy(r, &limit, sizeof(limit));
+    return syscall_copy_out("getrlimit", r, &limit, sizeof(limit));
 }
 static int g_setrlimit(int resource, const g_rlimit *r) { (void)resource; (void)r; return 0; }
+static int g_getdtablesize(void) { return (int)rlimit_value(7 /* RLIMIT_NOFILE */); }
 /*
  * getrlimit64's limits are 64-bit (rlim64_t), unlimited as RLIM64_INFINITY: getrlimit64 had getrlimit's two 32-bit ones,
  * the upper halves left as they were (Go's syscall package reads the limit on descriptors so as it starts, by number).
@@ -1123,7 +1416,7 @@ static int g_getrlimit64(int resource, g_rlimit64 *r)
     gulong value = rlimit_value(resource);
     g_rlimit64 limit;
     limit.cur = limit.max = value == (gulong)-1 ? ~(u64)0 : value;
-    return rlimit_copy(r, &limit, sizeof(limit));
+    return syscall_copy_out("getrlimit", r, &limit, sizeof(limit));
 }
 static int g_setrlimit64(int resource, const g_rlimit64 *r) { (void)resource; (void)r; return 0; }
 static int g_prlimit(int pid, int resource, const g_rlimit *nl, g_rlimit *old) { (void)pid; (void)nl; return old ? g_getrlimit(resource, old) : 0; }
@@ -1144,21 +1437,13 @@ static int g_getrusage(int who, void *usage)
    host thread's priority (mg_gthread_set_nice); 0 for the caller. Groups and users are left as they are. */
 static int g_getpriority(int which, int who)
 {
-    mg_gthread *t = mg_gthread_self();
-    return which == 0 && (who == 0 || who == t->tid) ? (int)t->nice : 0;
+    int nice = 0;
+    if (which == 0) mg_gthread_thread_nice(who ? who : mg_gthread_self()->tid, NULL, &nice, false);
+    return nice;
 }
 static int g_setpriority(int which, int who, int prio)
 {
-    mg_gthread *t = mg_gthread_self();
-    mg_thread *host;
-    if (which != 0) return 0;
-    if (who == 0 || who == t->tid) {
-        mg_gthread_set_nice(t, prio);
-        return 0;
-    }
-    /* Another thread of the app's: its host thread's priority (its record's nice value is its own to keep). */
-    host = mg_gthread_host_of_tid(who);
-    if (host) mg_thread_set_priority(host, prio <= -16 ? 2 : prio <= -4 ? 1 : prio < 0 ? 0 : prio < 10 ? (mg_app_threads_give_way() ? -1 : 0) : -2);
+    if (which == 0) mg_gthread_thread_nice(who ? who : mg_gthread_self()->tid, NULL, &prio, true);
     return 0;
 }
 static int g_nice(int inc) { (void)inc; return 0; }
@@ -1643,19 +1928,102 @@ int mg_signal_mask(int how, const gulong *set, gulong *old)
 static int g_kill(int pid, int sig)
 {
     mg_trace("kill(%d, %d)", pid, sig);
+#if FORK_EMULATED
+    if (t_child) {
+        /* The child's own signal ends it; one to its parent is not delivered while the parent waits for it to end. */
+        if ((pid == t_child->pid || pid == 0) && sig) child_end(sig & 0x7f);
+        return 0;
+    }
+    if (pid > 0 && pid != PARENT_PID && zombie_find(pid, NULL, false)) return 0;
+#endif
     return (pid == g_getpid() || pid == 0) && sig ? g_raise(sig) : 0;
 }
+static int thread_signal(int tgid, int tid, int sig)
+{
+    int error;
+    if (tid <= 0 || sig < 0 || sig > 64) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+#if FORK_EMULATED
+    if (t_child) {
+        if (tid == t_child->pid && (!tgid || tgid == t_child->pid)) {
+            if (sig) child_end(sig & 0x7f);
+            return 0;
+        }
+        /* The suspended parent shares this host thread with the child. */
+        if ((tid == PARENT_PID || tid == mg_gthread_self()->tid) && (!tgid || tgid == PARENT_PID))
+            return 0;
+        error = GE_SRCH;
+    } else if (tid != PARENT_PID && (!tgid || tgid == tid) && zombie_find(tid, NULL, false)) {
+        return 0;
+    } else
+#endif
+    if (tgid && tgid != g_getpid()) {
+        error = GE_SRCH;
+    } else {
+        if (sig && g_sigs[sig].handler == 0 && tid == mg_gthread_self()->tid) return g_raise(sig);
+        error = mg_gthread_signal_tid(tid, sig);
+    }
+    if (!error) return 0;
+    mg_set_errno(error);
+    return -1;
+}
+
+static int g_tkill(int tid, int sig) { return thread_signal(0, tid, sig); }
 static int g_tgkill(int tgid, int tid, int sig)
 {
-    mg_trace("tgkill(%d, %d, %d)", tgid, tid, sig);
-    return sig ? g_raise(sig) : 0;
+    if (tgid <= 0) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    return thread_signal(tgid, tid, sig);
 }
-/* fork and vfork: no process here makes another (said in the trace: anti-debugging forks to watch its parent). */
+/* fork and vfork: emulated in the process (fork_emulated) where the host allows; elsewhere no process here makes another. */
 static int g_fork(void)
 {
+#if FORK_EMULATED
+    return fork_emulated();
+#else
     mg_trace("fork() = -1 ENOSYS");
     return g_fail_nosys();
+#endif
 }
+static int g_wait4(int pid, int *status, int options, void *usage)
+{
+    const unsigned valid = 0xe000000bu; /* __WCLONE, __WALL, __WNOTHREAD, WCONTINUED, WUNTRACED, WNOHANG */
+    (void)usage;
+    if ((unsigned)options & ~valid) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+#if FORK_EMULATED
+    child_check();
+    if (t_child) {
+        /* The child as its parent's tracer: the parent's stop on attaching, once. */
+        if (t_child->attached && (pid == PARENT_PID || pid == -1 || pid == 0)) {
+            if (t_child->stop) {
+                t_child->stop = false;
+                if (status) *status = 0x137f;                                                           /* stopped by SIGSTOP */
+                return PARENT_PID;
+            }
+            if (options & 1) return 0;                                                                         /* WNOHANG */
+        }
+    } else {
+        int st = 0, ended = pid != PARENT_PID && pid >= -1 ? zombie_find(pid, &st, true) : 0;
+        if (ended) {
+            if (status) *status = st;
+            return ended;
+        }
+    }
+#else
+    (void)pid; (void)status;
+#endif
+    mg_set_errno(GE_CHILD);
+    return -1;
+}
+static int g_waitpid(int pid, int *status, int options) { return g_wait4(pid, status, options, NULL); }
+static int g_wait(int *status) { return g_waitpid(-1, status, 0); }
 static int g_sigprocmask(int how, const gulong *set, gulong *old)
 {
     int e = mg_signal_mask(how, set, old);
@@ -1694,6 +2062,12 @@ static int g_sigsuspend(const gulong *set)
     if (mg_signals_ready(t)) mg_signals_check();
     mg_set_errno(GE_INTR);
     return -1;
+}
+/* pause: that wait with the mask the thread has. (Microsoft OneDrive's libQt.so imports it, and there was none.) */
+static int g_pause(void)
+{
+    gulong blocked = mg_gthread_self()->sig_blocked;
+    return g_sigsuspend(&blocked);
 }
 static int g_sigwait(const gulong *set, int *sig) { (void)set; (void)sig; mg_set_errno(GE_INVAL); return GE_INVAL; }
 
@@ -1828,6 +2202,28 @@ static char *g_mktemp(char *tmpl)
     }
     mg_fd_close(fd);
     return tmpl;
+}
+
+/* tmpnam: a name under the temporary directory that no file has, in the caller's buffer (L_tmpnam bytes) or in one of
+   its own; no file is made, as bionic's makes none. */
+static char *g_tmpnam(char *s)
+{
+    typedef int (*access_fn)(const char *, int);
+    static const char chars[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    static char own[32];
+    access_fn access_ = (access_fn)mg_bionic_find("access");
+    int tries, i;
+    if (!s) s = own;
+    for (tries = 0; tries < 100; tries++) {
+        u8 r[10];
+        char name[11];
+        mg_random(r, 10);
+        for (i = 0; i < 10; i++) name[i] = chars[r[i] % 36];
+        name[10] = 0;
+        snprintf(s, 32, "/data/local/tmp/tmp.%s", name);
+        if (!access_ || access_(s, 0) != 0) return s;
+    }
+    return NULL;
 }
 
 static char *g_mkdtemp(char *tmpl)
@@ -1975,14 +2371,73 @@ static int g_capget(u32 *header, u32 *data)
 /*
  * ptrace: no process here may trace another, nor itself be traced, which is what Android answers an app that is not a
  * debugger of a debuggable app. Crash reporters use it to read the registers of the app's other threads; they take EPERM.
+ * The child of an emulated fork (fork_emulated) may trace its parent: attach (the parent then stopped by SIGSTOP, which
+ * wait4 reports), read and write the parent's words -- its stack as it was at the fork, which the parent gets back with
+ * what was written, and the rest of its memory as it is -- go on and detach. `raw` is the call by number, which writes a
+ * word read to *data; libc's ptrace returns it.
  */
-static long g_ptrace(int request, int pid, void *addr, void *data)
+static long ptrace_call(int request, int pid, void *addr, void *data, bool raw)
 {
+#if FORK_EMULATED
+    fork_child *c = t_child;
+    if (c) {
+        mg_addr at = (mg_addr)addr, word = 0;
+        bool kept;
+        child_check();
+        if (pid != PARENT_PID) {
+            mg_set_errno(GE_SRCH);
+            return -1;
+        }
+        if (request == 16 || request == 0x4206) {                                                  /* ATTACH, SEIZE */
+            c->attached = true;
+            c->stop = request == 16;
+            mg_info("guest: the emulated fork's child %d traces its parent (ptrace %d)", c->pid, request);
+            return 0;
+        }
+        if (!c->attached) {
+            mg_set_errno(GE_SRCH);
+            return -1;
+        }
+        kept = at >= c->lo && at + sizeof(mg_addr) <= c->hi;
+        switch (request) {
+        case 1: case 2:                                                                          /* PEEKTEXT, PEEKDATA */
+            if (kept) memcpy(&word, c->saved + (at - c->lo), sizeof(word));
+            else if (mg_mem_copy_to_guest(&word, (const void *)at, sizeof(word)) != 0) {
+                mg_set_errno(GE_IO);
+                return -1;
+            }
+            if (!raw) return (long)word;
+            if (mg_mem_copy_to_guest(data, &word, sizeof(word)) != 0) {
+                mg_set_errno(GE_FAULT);
+                return -1;
+            }
+            return 0;
+        case 4: case 5:                                                                          /* POKETEXT, POKEDATA */
+            word = (mg_addr)data;
+            if (kept) memcpy(c->saved + (at - c->lo), &word, sizeof(word));
+            else if (mg_mem_copy_to_guest((void *)at, &word, sizeof(word)) != 0) {
+                mg_set_errno(GE_IO);
+                return -1;
+            }
+            return 0;
+        case 7: return 0;                                                                                      /* CONT */
+        case 17:                                                                                             /* DETACH */
+            c->attached = c->stop = false;
+            return 0;
+        default:
+            mg_set_errno(GE_IO);
+            return -1;
+        }
+    }
+#else
+    (void)raw;
+#endif
     (void)addr; (void)data;
     mg_trace("ptrace(%d, %d) = -1 EPERM", request, pid);
     mg_set_errno(GE_PERM);
     return -1;
 }
+static long g_ptrace(int request, int pid, void *addr, void *data) { return ptrace_call(request, pid, addr, data, false); }
 
 /* setpgrp(): bionic's is setpgid(0, 0). */
 static int g_setpgrp(void) { return g_setpgid(0, 0); }
@@ -2040,11 +2495,256 @@ static int g_system(const char *cmd)
 }
 
 /*
- * getopt's globals, which code that parses its own arguments reads (libchrome links them though nothing here runs it as a
- * program). getopt itself is not here.
+ * getopt, getopt_long and getopt_long_only, and their globals optarg, optind, opterr, optopt and optreset: bionic's, which
+ * are OpenBSD's (getopt_long.c), written here to behave as they do. Libraries parse argument vectors of their own with them
+ * -- Apple Music's libmediaplatform.so imports getopt_long, which was missing (0.1.0.826: "1 imports are not provided"),
+ * and libchrome links the globals.
+ *
+ * getopt is POSIX's: it stops at the first argument that is not an option. getopt_long and getopt_long_only permute as
+ * GNU's do -- the arguments that are not options are moved after the options, optind left on the first of them -- unless
+ * the option string begins with '+' or POSIXLY_CORRECT is set; a string that begins with '-' returns each such argument as
+ * the option 1, its text in optarg. "--" ends the options. A long option is "--name", "--name=value" or "--name value", or
+ * any unambiguous abbreviation of the name; getopt_long_only takes "-name" too, a short option where the name is no long
+ * option's. '?' is returned for an unknown option or an ambiguous abbreviation, and for a missing argument too unless the
+ * option string begins with ':' (then ':'); opterr, unless the string begins with ':', has the error said (in the log, where
+ * a program's stderr goes). optind 0, or optreset set, starts the parse over.
  */
 static char *g_optarg;
-static i32 g_optind = 1, g_opterr = 1, g_optopt;
+static i32 g_optind = 1, g_opterr = 1, g_optopt = '?', g_optreset;
+
+typedef struct g_option {
+    const char *name;
+    int has_arg;                    /* no_argument 0, required_argument 1, optional_argument 2 */
+    int *flag;
+    int val;
+} g_option;
+
+#define GETOPT_PERMUTE 1
+#define GETOPT_ALLARGS 2
+#define GETOPT_LONGONLY 4
+
+static const char *g_opt_place = "";            /* where in the current argument the parse is */
+static int g_opt_nonopt_start = -1, g_opt_nonopt_end = -1;
+static int g_opt_posixly = -1;
+
+static void getopt_say(const char *options, const char *fmt, const char *what, int len)
+{
+    if (!g_opterr || *options == ':') return;
+    if (len >= 0) mg_info("%s: %s -- %.*s", g_progname, fmt, len, what);
+    else mg_info("%s: %s -- %s", g_progname, fmt, what);
+}
+
+/* The block of non-options [start, end) and the options after it, up to opt_end, swapped round in place: cycles of swaps. */
+static void getopt_permute(int start, int end, int opt_end, char *const *argv)
+{
+    int nonopts = end - start, opts = opt_end - end, a = nonopts, b = opts, cycles, len, i, j;
+    char **v = (char **)argv;
+    while (b) {
+        int c = a % b;
+        a = b;
+        b = c;
+    }
+    cycles = a;
+    len = (opt_end - start) / cycles;
+    for (i = 0; i < cycles; i++) {
+        int cstart = end + i, pos = cstart;
+        for (j = 0; j < len; j++) {
+            char *swap;
+            if (pos >= end) pos -= nonopts;
+            else pos += opts;
+            swap = v[pos];
+            v[pos] = v[cstart];
+            v[cstart] = swap;
+        }
+    }
+}
+
+/* The long option at g_opt_place (past its dashes): its value or 0 (it set its flag), '?' or ':'; -1 for a short one. */
+static int getopt_long_option(char *const *argv, const char *options, const g_option *longs, int *index, bool short_too, int flags)
+{
+    const char *arg = g_opt_place, *equal = strchr(arg, '=');
+    size_t len = equal ? (size_t)(equal - arg) : strlen(arg);
+    int i, match = -1, bad_arg = *options == ':' ? ':' : '?';
+    bool exact = false, ambiguous = false;
+    g_optind++;
+    if (equal) equal++;
+    for (i = 0; longs[i].name; i++) {
+        if (strncmp(arg, longs[i].name, len)) continue;
+        if (strlen(longs[i].name) == len) {
+            match = i;
+            exact = true;
+            break;
+        }
+        /* A known short option's letter is not an abbreviation of a long one. */
+        if (short_too && len == 1) continue;
+        if (match == -1) match = i;
+        else if ((flags & GETOPT_LONGONLY) || longs[i].has_arg != longs[match].has_arg || longs[i].flag != longs[match].flag
+                 || longs[i].val != longs[match].val)
+            ambiguous = true;
+    }
+    if (!exact && ambiguous) {
+        getopt_say(options, "ambiguous option", arg, (int)len);
+        g_optopt = 0;
+        return '?';
+    }
+    if (match == -1) {
+        if (short_too) {
+            g_optind--;
+            return -1;
+        }
+        getopt_say(options, "unknown option", arg, -1);
+        g_optopt = 0;
+        return '?';
+    }
+    if (longs[match].has_arg == 0 && equal) {
+        getopt_say(options, "option doesn't take an argument", arg, (int)len);
+        g_optopt = longs[match].flag ? 0 : longs[match].val;
+        return bad_arg;
+    }
+    if (longs[match].has_arg == 1 || longs[match].has_arg == 2) {
+        if (equal) g_optarg = (char *)equal;
+        else if (longs[match].has_arg == 1) g_optarg = argv[g_optind++];     /* (the vector's NULL after the last) */
+    }
+    if (longs[match].has_arg == 1 && !g_optarg) {
+        getopt_say(options, "option requires an argument", arg, -1);
+        g_optopt = longs[match].flag ? 0 : longs[match].val;
+        g_optind--;
+        return bad_arg;
+    }
+    if (index) *index = match;
+    if (longs[match].flag) {
+        *longs[match].flag = longs[match].val;
+        return 0;
+    }
+    return longs[match].val;
+}
+
+static int getopt_internal(int argc, char *const *argv, const char *options, const g_option *longs, int *index, int flags)
+{
+    const char *oli;
+    int optchar, bad_arg;
+    bool short_too;
+    if (!options) return -1;
+    if (g_optind == 0) g_optind = g_optreset = 1;
+    if (g_opt_posixly == -1 || g_optreset) g_opt_posixly = g_getenv("POSIXLY_CORRECT") != NULL;
+    if (*options == '-') flags |= GETOPT_ALLARGS;
+    else if (g_opt_posixly || *options == '+') flags &= ~GETOPT_PERMUTE;
+    if (*options == '+' || *options == '-') options++;
+    bad_arg = *options == ':' ? ':' : '?';
+    g_optarg = NULL;
+    if (g_optreset) g_opt_nonopt_start = g_opt_nonopt_end = -1;
+    for (;;) {
+        if (!g_optreset && *g_opt_place) break;
+        g_optreset = 0;
+        if (g_optind >= argc) {                     /* the end of the arguments */
+            g_opt_place = "";
+            if (g_opt_nonopt_end != -1) {
+                getopt_permute(g_opt_nonopt_start, g_opt_nonopt_end, g_optind, argv);
+                g_optind -= g_opt_nonopt_end - g_opt_nonopt_start;
+            } else if (g_opt_nonopt_start != -1) {
+                g_optind = g_opt_nonopt_start;     /* the non-options skipped begin there */
+            }
+            g_opt_nonopt_start = g_opt_nonopt_end = -1;
+            return -1;
+        }
+        g_opt_place = argv[g_optind];
+        if (*g_opt_place != '-' || (g_opt_place[1] == '\0' && !strchr(options, '-'))) {
+            g_opt_place = "";                       /* not an option */
+            if (flags & GETOPT_ALLARGS) {
+                g_optarg = argv[g_optind++];
+                return 1;
+            }
+            if (!(flags & GETOPT_PERMUTE)) return -1;
+            if (g_opt_nonopt_start == -1) {
+                g_opt_nonopt_start = g_optind;
+            } else if (g_opt_nonopt_end != -1) {
+                getopt_permute(g_opt_nonopt_start, g_opt_nonopt_end, g_optind, argv);
+                g_opt_nonopt_start = g_optind - (g_opt_nonopt_end - g_opt_nonopt_start);
+                g_opt_nonopt_end = -1;
+            }
+            g_optind++;
+            continue;
+        }
+        if (g_opt_nonopt_start != -1 && g_opt_nonopt_end == -1) g_opt_nonopt_end = g_optind;
+        /* "-" is an option of its own where the string lists it; "--" ends the options. */
+        if (g_opt_place[1] != '\0' && *++g_opt_place == '-' && g_opt_place[1] == '\0') {
+            g_optind++;
+            g_opt_place = "";
+            if (g_opt_nonopt_end != -1) {
+                getopt_permute(g_opt_nonopt_start, g_opt_nonopt_end, g_optind, argv);
+                g_optind -= g_opt_nonopt_end - g_opt_nonopt_start;
+            }
+            g_opt_nonopt_start = g_opt_nonopt_end = -1;
+            return -1;
+        }
+        break;
+    }
+    /* A long option: "--name", or "-name" for getopt_long_only (where "-n" may be the short option n too). */
+    if (longs && g_opt_place != argv[g_optind] && (*g_opt_place == '-' || (flags & GETOPT_LONGONLY))) {
+        short_too = false;
+        if (*g_opt_place == '-') g_opt_place++;
+        else if (*g_opt_place != ':' && strchr(options, *g_opt_place)) short_too = true;
+        optchar = getopt_long_option(argv, options, longs, index, short_too, flags);
+        if (optchar != -1) {
+            g_opt_place = "";
+            return optchar;
+        }
+    }
+    optchar = (unsigned char)*g_opt_place++;
+    if (optchar == ':' || (optchar == '-' && *g_opt_place != '\0') || !(oli = strchr(options, optchar))) {
+        char letter[2] = { (char)optchar, 0 };
+        if (optchar == '-' && *g_opt_place == '\0') return -1;
+        if (!*g_opt_place) ++g_optind;
+        getopt_say(options, "unknown option", letter, -1);
+        g_optopt = optchar;
+        return '?';
+    }
+    if (longs && optchar == 'W' && oli[1] == ';') {   /* "-W name": a long option */
+        if (*g_opt_place) {
+            /* its name follows at once */
+        } else if (++g_optind >= argc) {
+            g_opt_place = "";
+            getopt_say(options, "option requires an argument", "W", -1);
+            g_optopt = optchar;
+            return bad_arg;
+        } else {
+            g_opt_place = argv[g_optind];
+        }
+        optchar = getopt_long_option(argv, options, longs, index, false, flags);
+        g_opt_place = "";
+        return optchar;
+    }
+    if (*++oli != ':') {                            /* no argument */
+        if (!*g_opt_place) ++g_optind;
+    } else {                                        /* an argument, or an optional one ("x::") */
+        g_optarg = NULL;
+        if (*g_opt_place) {
+            g_optarg = (char *)g_opt_place;
+        } else if (oli[1] != ':') {
+            if (++g_optind >= argc) {
+                char letter[2] = { (char)optchar, 0 };
+                g_opt_place = "";
+                getopt_say(options, "option requires an argument", letter, -1);
+                g_optopt = optchar;
+                return bad_arg;
+            }
+            g_optarg = argv[g_optind];
+        }
+        g_opt_place = "";
+        ++g_optind;
+    }
+    return optchar;
+}
+
+static int g_getopt(int argc, char *const *argv, const char *options) { return getopt_internal(argc, argv, options, NULL, NULL, 0); }
+static int g_getopt_long(int argc, char *const *argv, const char *options, const g_option *longs, int *index)
+{
+    return getopt_internal(argc, argv, options, longs, index, GETOPT_PERMUTE);
+}
+static int g_getopt_long_only(int argc, char *const *argv, const char *options, const g_option *longs, int *index)
+{
+    return getopt_internal(argc, argv, options, longs, index, GETOPT_PERMUTE | GETOPT_LONGONLY);
+}
 
 /* Linux's struct sysinfo: longs, 64 bytes in 32-bit Android (with 8 of padding at the end) and 112 in 64-bit. */
 typedef struct g_sysinfo_buf {
@@ -2072,7 +2772,7 @@ static gulong sysinfo_bytes(u64 n)
 /* sysinfo: the uptime, the memory the app may use and what is free of it. */
 static int g_sysinfo(g_sysinfo_buf *out)
 {
-    u64 limit = mg_mem_limit(), used = mg_mem_usage();
+    u64 limit = mg_mem_told(), used = mg_mem_usage();
     if (!limit) limit = 2048ull << 20;
     memset(out, 0, sizeof(*out));
     out->uptime = (glong)(mg_time_monotonic_ns() / 1000000000ull);
@@ -2199,6 +2899,7 @@ void mg_misc_init(void)
 
 const mg_sym mg_tab_misc[] = {
     MG_DATA("optarg", &g_optarg), MG_DATA("optind", &g_optind), MG_DATA("opterr", &g_opterr), MG_DATA("optopt", &g_optopt), M("sysinfo", g_sysinfo),
+    MG_DATA("optreset", &g_optreset), M("getopt", g_getopt), M("getopt_long", g_getopt_long), M("getopt_long_only", g_getopt_long_only),
     M("__errno", mg_errno_ptr), MG_DATA("__stack_chk_guard", &g_stack_chk_guard), M("__stack_chk_fail", g_stack_chk_fail),
     M("atexit", g_atexit), M("__cxa_atexit", g_cxa_atexit), M("__cxa_thread_atexit_impl", g_cxa_thread_atexit),
     M("__aeabi_atexit", g_aeabi_atexit), M("__cxa_finalize", g_cxa_finalize), M("exit", g_exit), M("_exit", g__exit), M("_Exit", g__exit),
@@ -2206,9 +2907,13 @@ const mg_sym mg_tab_misc[] = {
     M("__cxa_bad_cast", g_cxa_bad_cast), M("__cxa_guard_acquire", g_cxa_guard_acquire), M("__cxa_guard_release", g_cxa_guard_release),
     M("__cxa_guard_abort", g_cxa_guard_abort),
     M("getpid", g_getpid), M("getppid", g_getppid), M("getuid", g_getuid), M("geteuid", g_getuid), M("getgid", g_getuid),
-    M("getegid", g_getuid), M("setuid", g_zero), M("setgid", g_zero), M("setresuid", g_zero), M("setresgid", g_zero), M("setgroups", g_zero), M("getpgrp", g_getpid), M("setsid", g_getpid),
+    M("getegid", g_getuid), M("setuid", g_zero), M("setgid", g_zero), M("setresuid", g_zero), M("setresgid", g_zero), M("setgroups", g_zero), M("getgroups", g_getgroups), M("getpgrp", g_getpid), M("setsid", g_getpid),
+    M("getresuid", g_getresid), M("getresgid", g_getresid),
+    /* The exec family, all of bionic's, ENOSYS: no program is started here. WhatsApp's libessential.so imports execle; a
+       missing one had the loader's stub, which answers 0, and an exec that returns at all says -1 and why. */
     M("fork", g_fork), M("vfork", g_fork), M("execv", g_fail_nosys), M("execve", g_fail_nosys), M("execvp", g_fail_nosys),
-    M("execl", g_fail_nosys), M("execlp", g_fail_nosys), M("wait", g_fail_nosys), M("waitpid", g_fail_nosys), M("system", g_system),
+    M("execl", g_fail_nosys), M("execlp", g_fail_nosys), M("execle", g_fail_nosys), M("execvpe", g_fail_nosys),
+    M("fexecve", g_fail_nosys), M("wait", g_wait), M("waitpid", g_waitpid), M("wait4", g_wait4), M("system", g_system),
     M("getenv", g_getenv), M("setenv", g_setenv), M("unsetenv", g_unsetenv), M("putenv", g_putenv), M("clearenv", g_clearenv),
     M("secure_getenv", g_getenv), MG_DATA("environ", &g_environ),
     M("sysconf", g_sysconf), M("getpagesize", g_getpagesize), M("__getpagesize", g_getpagesize), M("uname", g_uname),
@@ -2221,6 +2926,7 @@ const mg_sym mg_tab_misc[] = {
     M("openlog", g_openlog), M("closelog", g_closelog), M("setlogmask", g_setlogmask), M("syslog", g_syslog), M("vsyslog", g_vsyslog),
     M("process_vm_readv", g_process_vm_readv), M("process_vm_writev", g_process_vm_writev),
     M("getrlimit", g_getrlimit), M("getrlimit64", g_getrlimit64), M("setrlimit", g_setrlimit), M("setrlimit64", g_setrlimit64),
+    M("getdtablesize", g_getdtablesize),
     M("prlimit", g_prlimit), M("prlimit64", g_prlimit64), M("getrusage", g_getrusage),
     M("getpriority", g_getpriority), M("setpriority", g_setpriority), M("nice", g_nice),
     M("qsort", g_qsort), M("bsearch", g_bsearch),
@@ -2229,15 +2935,15 @@ const mg_sym mg_tab_misc[] = {
     M("arc4random", g_arc4random), M("arc4random_uniform", g_arc4random_uniform), M("arc4random_buf", g_arc4random_buf),
     M("getentropy", g_getentropy), M("getrandom", g_getrandom),
     M("sigaction", g_sigaction_fn), M("signal", g_signal), M("bsd_signal", g_signal), M("sysv_signal", g_signal), M("raise", g_raise),
-    M("kill", g_kill), M("killpg", g_killpg), M("tgkill", g_tgkill), M("sigprocmask", g_sigprocmask), M("sigemptyset", g_sigemptyset),
+    M("kill", g_kill), M("killpg", g_killpg), M("tgkill", g_tgkill), M("tkill", g_tkill), M("sigprocmask", g_sigprocmask), M("sigemptyset", g_sigemptyset),
     M("sigfillset", g_sigfillset), M("sigaddset", g_sigaddset), M("sigdelset", g_sigdelset), M("sigismember", g_sigismember),
-    M("sigpending", g_sigpending), M("sigsuspend", g_sigsuspend), M("sigwait", g_sigwait), M("sigaltstack", g_sigaltstack),
+    M("sigpending", g_sigpending), M("sigsuspend", g_sigsuspend), M("pause", g_pause), M("sigwait", g_sigwait), M("sigaltstack", g_sigaltstack),
     M("__libc_current_sigrtmin", g_sigrtmin), M("__libc_current_sigrtmax", g_sigrtmax),
     M("localeconv", g_localeconv), M("setlocale", g_setlocale), M("newlocale", g_newlocale), M("uselocale", g_uselocale),
     M("freelocale", g_freelocale), M("duplocale", g_duplocale), M("nl_langinfo", g_nl_langinfo), M("nl_langinfo_l", g_nl_langinfo),
     M("__ctype_get_mb_cur_max", g_mb_cur_max),
     M("basename", g_basename), M("__gnu_basename", g_basename), M("dirname", g_dirname), M("mkstemp", g_mkstemp),
-    M("mkstemp64", g_mkstemp), M("mktemp", g_mktemp), M("mkdtemp", g_mkdtemp),
+    M("mkstemp64", g_mkstemp), M("mktemp", g_mktemp), M("mkdtemp", g_mkdtemp), M("tmpnam", g_tmpnam),
     M("getpwuid", g_getpwuid), M("getpwnam", g_getpwnam), M("getlogin", g_getlogin),
     M("getpwuid_r", g_getpwuid_r), M("getpwnam_r", g_getpwnam_r), M("getprogname", g_getprogname), MG_DATA("__progname", &g_progname),
     M("getgrgid_r", g_getgrgid_r), M("getgrnam_r", g_getgrnam_r), M("getgrgid", g_getgrgid), M("getgrnam", g_getgrnam), M("initgroups", g_initgroups),

@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $Output | Out-Null
 $xmlStubs = Get-ChildItem (Join-Path $root 'core\framework\stubs\org\xmlpull\v1\*.java') | ForEach-Object { $_.FullName }
 $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'AuroraWebViewInputConnection',
     'AuroraWebSettings', 'WebViewFactory', 'AuroraWebViewFactoryProvider', 'AuroraCookieManager',
-    'CookieManager', 'WebViewFactoryProvider') | ForEach-Object {
+    'CookieManager', 'WebViewFactoryProvider', 'AuroraSupportLib') | ForEach-Object {
         Join-Path $root "core\framework-overlay\android\webkit\$_.java"
     }
 & (Join-Path $Jdk 'bin\javac.exe') -source 8 -target 8 -encoding UTF-8 -cp "$Output;$FrameworkClasses" -d $Output `
@@ -26,6 +26,7 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $root 'core\framework\src\android\app\TimePickerDialog.java') `
     (Join-Path $root 'core\framework\src\android\app\ProgressDialog.java') `
     (Join-Path $root 'core\framework-overlay\megler\UiActions.java') `
+    (Join-Path $root 'core\framework-overlay\megler\NativeUi.java') `
     (Join-Path $root 'core\framework-overlay\megler\AuroraWebViewSession.java') `
     (Join-Path $root 'core\framework-overlay\megler\AuroraWebViewProfile.java') `
     (Join-Path $root 'core\framework-overlay\megler\NativeCompatAppBar.java') `
@@ -52,6 +53,7 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $root 'core\framework-overlay\android\view\View.java') `
     (Join-Path $root 'core\framework-overlay\android\widget\TextView.java') `
     (Join-Path $root 'core\framework\src\android\graphics\drawable\Drawable.java') `
+    (Join-Path $root 'core\framework-overlay\megler\ResInflate.java') `
     (Join-Path $root 'core\framework\src\android\graphics\drawable\VectorDrawable.java') `
     (Join-Path $root 'core\framework-overlay\megler\SystemThemeIcons.java') `
     (Join-Path $root 'core\framework-overlay\android\content\res\AuroraThemeIcons.java') `
@@ -67,6 +69,7 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $root 'core\framework\src\android\widget\Toolbar.java') `
     (Join-Path $root 'core\framework\src\android\widget\Toast.java') `
     (Join-Path $PSScriptRoot 'AuroraSurfaceStyleTest.java') `
+    (Join-Path $PSScriptRoot 'ContextMenuTest.java') `
     (Join-Path $root 'core\framework\src\android\widget\CompoundButton.java') (Join-Path $widget 'Switch.java') `
     (Join-Path $widget 'ProgressBar.java') (Join-Path $root 'core\framework\src\android\widget\AbsSeekBar.java') `
     (Join-Path $root 'core\framework\src\android\widget\SeekBar.java') (Join-Path $PSScriptRoot 'AuroraControlStyleTest.java') `
@@ -89,8 +92,12 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $PSScriptRoot 'MeglerNativeAlertTest.java') `
     (Join-Path $PSScriptRoot 'MeglerComposeAlertTest.java') `
     (Join-Path $root 'core\framework-overlay\megler\Hooks.java') `
+    (Join-Path $root 'core\framework-overlay\megler\ComposeNativeControlStyle.java') `
+    (Join-Path $root 'core\framework-overlay\megler\ComposeSemanticControls.java') `
+    (Join-Path $PSScriptRoot 'ComposeSemanticControlsTest.java') `
     (Join-Path $root 'core\framework-overlay\megler\SwitchCompatStyle.java') `
     (Join-Path $PSScriptRoot 'SwitchCompatStyleTest.java') `
+    (Join-Path $PSScriptRoot 'ComposeNativeControlStyleTest.java') `
     (Join-Path $root 'core\framework-overlay\megler\ProgressIndicatorStyle.java') `
     (Join-Path $PSScriptRoot 'ProgressIndicatorStyleTest.java') `
     (Join-Path $root 'core\framework\src\android\graphics\Region.java') `
@@ -125,6 +132,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.widget.AuroraSurfaceStyleTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.widget.ContextMenuTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$Output;$FrameworkClasses" android.content.res.PlatformDefaultStyleTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.content.res.SwitchPlatformStyleTest
@@ -134,6 +143,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" megler.SwitchCompatStyleTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" megler.ProgressIndicatorStyleTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" megler.ComposeNativeControlStyleTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" megler.ComposeSemanticControlsTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.content.res.ControlGeometryMeasureTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

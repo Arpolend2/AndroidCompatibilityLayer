@@ -1,6 +1,5 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
-import Sailfish.Silica.private 1.0 as SilicaPrivate
 import Aurora.Controls 1.0 as Aurora
 import AndroidCompatibilityLayer.Preview 1.0
 
@@ -267,16 +266,26 @@ Item {
     }
     Component {
         id: nativeRadio
-        SilicaPrivate.CheckBox {
-            anchors.fill: parent
+        TextSwitch {
+            anchors.centerIn: parent
+            width: Theme.dp(52)
+            height: Theme.itemSizeSmall
+            leftMargin: 0
+            scale: parent ? Math.min(1, parent.width / width, parent.height / height) : 1
+            automaticCheck: false
             checked: parent && (parent.itemCommand.flags & 4) !== 0
             enabled: parent && (parent.itemCommand.flags & 1) !== 0
         }
     }
     Component {
         id: nativeCheckBox
-        SilicaPrivate.CheckBox {
-            anchors.fill: parent
+        TextSwitch {
+            anchors.centerIn: parent
+            width: Theme.dp(52)
+            height: Theme.itemSizeSmall
+            leftMargin: 0
+            scale: parent ? Math.min(1, parent.width / width, parent.height / height) : 1
+            automaticCheck: false
             checked: parent && (parent.itemCommand.flags & 4) !== 0
             enabled: parent && (parent.itemCommand.flags & 1) !== 0
         }
@@ -288,6 +297,7 @@ Item {
             minimumValue: 0
             maximumValue: 1
             value: parent ? Math.max(0, Math.min(1, parent.itemCommand.value)) : 0
+            glowEffect: false
             enabled: parent && (parent.itemCommand.flags & 1) !== 0
         }
     }
@@ -366,6 +376,7 @@ Item {
                 minimumValue: 0
                 maximumValue: 1
                 value: widgetProgress.state ? Math.max(0, Math.min(1, widgetProgress.state.secondary)) : 0
+                glowEffect: false
                 opacity: 0.4
                 visible: widgetProgress.state && (widgetProgress.state.flags & 2) === 0 && value > 0
             }
@@ -378,6 +389,8 @@ Item {
                 maximumValue: 1
                 value: widgetProgress.state ? Math.max(0, Math.min(1, widgetProgress.state.value)) : 0
                 indeterminate: widgetProgress.state && (widgetProgress.state.flags & 2) !== 0
+                // Determinate values such as rating bars stay static; only indeterminate progress moves.
+                glowEffect: false
                 enabled: widgetProgress.state && (widgetProgress.state.flags & 1) !== 0
             }
         }

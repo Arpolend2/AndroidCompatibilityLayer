@@ -120,10 +120,18 @@ add_library(acl_runtime_objects OBJECT
     aurora/location_host.h
     aurora/bluetooth_host.cpp
     aurora/bluetooth_host.h
+    aurora/nfc_host.cpp
+    aurora/nfc_host.h
+    aurora/nfc_apdu.h
+    aurora/nfc_type2.h
+    aurora/wifi_host.cpp
+    aurora/wifi_host.h
     aurora/bluetooth_advertisement.cpp
     aurora/bluetooth_advertisement.h
     aurora/network_host.cpp
     aurora/network_host.h
+    aurora/input_devices.cpp
+    aurora/input_devices.h
     aurora/network_connman.h
     aurora/network_snapshot.h
     aurora/official_store_release.cpp
@@ -355,7 +363,9 @@ if(ANDROID_COMPATIBILITY_LAYER_FFMPEG7_INCLUDE_DIR)
     target_link_libraries(acl_ffmpeg7 PRIVATE Qt5::Core)
     target_compile_definitions(acl_runtime_objects PRIVATE ACL_WITH_FFMPEG7_BACKEND)
 endif()
+qt5_wrap_cpp(NATIVE_WEBVIEW_FRAME_COUNTER_MOC aurora/native_webview_frame_counter.h)
 add_executable(${APP_ID} aurora/application_entry.cpp aurora/report_webview.cpp aurora/native_webview_gpu.cpp
+    ${NATIVE_WEBVIEW_FRAME_COUNTER_MOC}
     aurora/native_webview_cookie.cpp aurora/native_webview_cookie.h aurora/cef_cookie_store.cpp aurora/cef_cookie_store.h)
 add_executable(acl-runtime aurora/application_entry.cpp)
 set_target_properties(${APP_ID} acl-runtime PROPERTIES AUTOMOC OFF)
@@ -434,6 +444,9 @@ target_link_libraries(acl_runtime_objects PUBLIC
 
 if(ANDROID_COMPATIBILITY_LAYER_BUILD_TEST_TARGETS)
 find_package(Qt5 COMPONENTS Test REQUIRED)
+add_executable(android_compatibility_layer_native_webview_frame_counter_test EXCLUDE_FROM_ALL
+    aurora/tests/native_webview_frame_counter_test.cpp ${NATIVE_WEBVIEW_FRAME_COUNTER_MOC})
+target_link_libraries(android_compatibility_layer_native_webview_frame_counter_test PRIVATE Qt5::Core pthread)
 add_executable(android_compatibility_layer_report_webview_startup_test EXCLUDE_FROM_ALL
     aurora/tests/report_webview_startup_test.cpp aurora/report_webview.cpp
     aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h)
@@ -543,6 +556,14 @@ add_executable(android_compatibility_layer_gfx_native_test EXCLUDE_FROM_ALL tool
 target_include_directories(android_compatibility_layer_gfx_native_test PRIVATE core/third_party/zlib)
 target_compile_definitions(android_compatibility_layer_gfx_native_test PRIVATE _GNU_SOURCE)
 target_link_libraries(android_compatibility_layer_gfx_native_test PRIVATE m pthread dl)
+
+add_executable(android_compatibility_layer_opensles_recorder_test EXCLUDE_FROM_ALL
+    core/tests/microphone-native/opensles_recorder_test.c ${CORE_SOURCES} ${TEST_SOURCES} ${ZLIB_SOURCES})
+target_include_directories(android_compatibility_layer_opensles_recorder_test PRIVATE core/third_party/zlib)
+target_compile_definitions(android_compatibility_layer_opensles_recorder_test PRIVATE _GNU_SOURCE)
+target_compile_options(android_compatibility_layer_opensles_recorder_test PRIVATE -UNDEBUG)
+target_link_options(android_compatibility_layer_opensles_recorder_test PRIVATE -Wl,--wrap=mg_run_config)
+target_link_libraries(android_compatibility_layer_opensles_recorder_test PRIVATE m pthread dl)
     pkg_check_modules(GPU_CANVAS_TEST_GLES2 REQUIRED glesv2)
     add_executable(android_compatibility_layer_gpu_canvas_test EXCLUDE_FROM_ALL
         aurora/tests/preview_gpu_canvas_test.cpp
@@ -578,6 +599,12 @@ add_dependencies(android_compatibility_layer_jni_load_test jni_load_fixture jni_
 add_executable(android_compatibility_layer_network_host_test EXCLUDE_FROM_ALL
     aurora/tests/network_host_test.cpp aurora/network_host.cpp)
 target_link_libraries(android_compatibility_layer_network_host_test PRIVATE Qt5::Core Qt5::Network Qt5::DBus)
+add_executable(android_compatibility_layer_input_devices_test EXCLUDE_FROM_ALL
+    aurora/tests/input_devices_test.cpp aurora/input_devices.cpp aurora/input_devices.h)
+target_link_libraries(android_compatibility_layer_input_devices_test PRIVATE Qt5::Core)
+add_executable(android_compatibility_layer_wifi_host_test EXCLUDE_FROM_ALL
+    aurora/tests/wifi_host_test.cpp aurora/wifi_host.cpp aurora/wifi_host.h)
+target_link_libraries(android_compatibility_layer_wifi_host_test PRIVATE Qt5::Core Qt5::DBus)
 add_executable(android_compatibility_layer_network_connman_dbus_test EXCLUDE_FROM_ALL
     aurora/tests/network_connman_dbus_test.cpp)
 target_link_libraries(android_compatibility_layer_network_connman_dbus_test PRIVATE Qt5::Core Qt5::DBus)
@@ -589,6 +616,18 @@ target_link_libraries(android_compatibility_layer_location_host_test PRIVATE Qt5
 add_executable(android_compatibility_layer_bluetooth_advertisement_test EXCLUDE_FROM_ALL
     aurora/tests/bluetooth_advertisement_test.cpp aurora/bluetooth_advertisement.cpp)
 target_link_libraries(android_compatibility_layer_bluetooth_advertisement_test PRIVATE Qt5::Core)
+
+add_executable(android_compatibility_layer_bluetooth_host_state_test EXCLUDE_FROM_ALL
+    aurora/tests/bluetooth_host_state_test.cpp aurora/bluetooth_host.cpp aurora/bluetooth_advertisement.cpp)
+target_compile_options(android_compatibility_layer_bluetooth_host_state_test PRIVATE -UNDEBUG)
+target_link_libraries(android_compatibility_layer_bluetooth_host_state_test PRIVATE Qt5::Core Qt5::DBus)
+
+add_executable(android_compatibility_layer_nfc_host_test EXCLUDE_FROM_ALL
+    aurora/tests/nfc_host_test.cpp aurora/nfc_host.cpp aurora/nfc_host.h)
+target_link_libraries(android_compatibility_layer_nfc_host_test PRIVATE Qt5::Core Qt5::DBus)
+add_executable(android_compatibility_layer_nfc_apdu_test EXCLUDE_FROM_ALL aurora/tests/nfc_apdu_test.cpp)
+target_compile_options(android_compatibility_layer_nfc_apdu_test PRIVATE -UNDEBUG)
+target_link_libraries(android_compatibility_layer_nfc_apdu_test PRIVATE Qt5::Core)
 
 pkg_check_modules(DBUS_TEST QUIET dbus-1)
 if(DBUS_TEST_FOUND)
@@ -901,6 +940,13 @@ endif()
 add_executable(android_compatibility_layer_audio_resampling_test EXCLUDE_FROM_ALL aurora/tests/audio_resampling_test.c)
 target_compile_options(android_compatibility_layer_audio_resampling_test PRIVATE -ffunction-sections -fdata-sections)
 target_link_libraries(android_compatibility_layer_audio_resampling_test PRIVATE m -Wl,--gc-sections)
+
+add_executable(android_compatibility_layer_background_sampler_test EXCLUDE_FROM_ALL
+    core/tests/background-sampler/sampler_test.c)
+target_compile_definitions(android_compatibility_layer_background_sampler_test PRIVATE _GNU_SOURCE MEGLER_NO_EMBEDDED_TESTS)
+target_compile_options(android_compatibility_layer_background_sampler_test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+target_link_options(android_compatibility_layer_background_sampler_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(android_compatibility_layer_background_sampler_test PRIVATE pthread)
 
 add_executable(android_compatibility_layer_microphone_host_test EXCLUDE_FROM_ALL
     aurora/tests/microphone_host_test.cpp aurora/microphone_host.cpp)

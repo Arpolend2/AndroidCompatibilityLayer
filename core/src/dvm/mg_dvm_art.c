@@ -25,6 +25,8 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "../apk/mg_apk.h"
+#include "../zip/mg_zip.h"
 #include "../bionic/mg_bionic.h"
 #include "../mg_core.h"
 
@@ -82,7 +84,8 @@ static mg_jvalue get(mg_jobj *o, const char *name)
  * native linker keeps a service's APK by its scope, ld/mg_ld.c); 16 on are child scopes (below), whose loaders are kept here too.
  */
 #define SERVICE_SCOPES 16
-#define MAX_SCOPES MG_LD_MAX_SCOPES
+#define FIRST_ISOLATED_SCOPE MG_LD_MAX_SCOPES
+#define MAX_SCOPES (FIRST_ISOLATED_SCOPE + MG_APK_MAX_SPLITS)
 static mg_jobj *g_service_loaders[MAX_SCOPES];
 static char *g_service_apks[SERVICE_SCOPES]; /* the APK each one opened, by the name the app knows it under */
 /*
@@ -107,10 +110,12 @@ static int g_alias_scopes[MAX_ALIASES];
  * Before, such a module's classes went on the app's one class path, where the app's classes of the same short obfuscated
  * names won: Google Play services 17's ads module called a kk.a of Play Store's (NoSuchMethodError), and 26's modules ended
  * Play Store 53 with "Cannot cast ruh to algy" and a NoSuchMethodError of j$.util.Objects. A loader whose parents reach the
- * app's own and that asks its parent first (an app's plug-in) still puts its classes on the app's path, as before.
+ * app's own and that asks its parent first still puts its classes on the app's path; an app override of loadClass gets
+ * its own child scope so plugin classes can precede the app's.
  */
 static int g_child_parent[MAX_SCOPES];         /* its parent's scope: 0 the app's, -1 the boot class path's alone */
 static bool g_child[MAX_SCOPES], g_child_own_first[MAX_SCOPES];
+static bool g_child_app_libraries[MAX_SCOPES];
 bool mg_dvm_scope_child(int scope, int *parent, bool *own_first)
 {
     if (scope < SERVICE_SCOPES || scope >= MAX_SCOPES || !g_child[scope]) return false;
@@ -123,6 +128,11 @@ int mg_dvm_scope_root(int scope)
     int depth;
     for (depth = 0; depth < MAX_SCOPES && scope >= SERVICE_SCOPES && scope < MAX_SCOPES && g_child[scope]; depth++) scope = g_child_parent[scope];
     return scope > 0 ? scope : 0;
+}
+int mg_dvm_library_scope(int class_scope)
+{
+    /* Isolated features and app plugins use the app's native library namespace. */
+    return class_scope >= 0 && class_scope < FIRST_ISOLATED_SCOPE && !g_child_app_libraries[class_scope] ? class_scope : 0;
 }
 int mg_dvm_loader_scope(mg_jobj *loader) {
     int i;
@@ -159,6 +169,7 @@ int mg_dvm_dex_process_scope(mg_dvm_dex *d)
     if (!d->loader) return 0;
     if (!(parent = loader_parent_field())) return 0;
     for (l = d->loader, depth = 0; l && depth < 16 && !(s = mg_dvm_loader_scope(l)); depth++) l = mg_dvm_slots(l)[parent->slot].l;
+    s = mg_dvm_scope_root(s);
     d->process_scope = (u8)s;
     d->process_scope_known = true;
     return s;
@@ -229,9 +240,21 @@ static bool looks_in_own_files_first(mg_jobj *loader)
     mg_dvm_class *k = mg_dvm_class_of(loader);
     mg_dvm_method *m;
     for (; k; k = k->super) if (!strcmp(k->name, "dalvik/system/DelegateLastClassLoader")) return true;
-    m = mg_dvm_find_virtual(mg_dvm_class_of(loader), "loadClass", "(Ljava/lang/String;Z)Ljava/lang/Class;");
+    m = mg_dvm_find_virtual(mg_dvm_class_of(loader), mg_dvm_intern("loadClass"), mg_dvm_intern("(Ljava/lang/String;Z)Ljava/lang/Class;"));
     mg_dvm_clear_pending();
     return m && m->cls && strcmp(m->cls->name, "java/lang/ClassLoader");
+}
+
+static bool app_load_class(mg_jobj *loader)
+{
+    static const char *const sigs[] = { "(Ljava/lang/String;Z)Ljava/lang/Class;", "(Ljava/lang/String;)Ljava/lang/Class;" };
+    size_t i;
+    for (i = 0; i < MG_COUNT(sigs); i++) {
+        mg_dvm_method *m = mg_dvm_find_virtual(mg_dvm_class_of(loader), mg_dvm_intern("loadClass"), mg_dvm_intern(sigs[i]));
+        mg_dvm_clear_pending();
+        if (m && mg_dvm_class_is_app(m->cls)) return true;
+    }
+    return false;
 }
 /*
  * The child scope a loader's files go in (above): its own once made, `*made` when made now (and to be let go if the file
@@ -243,7 +266,7 @@ static int child_scope_for(mg_jobj *loader, bool *made)
     mg_dvm_field *pf = loader_parent_field();
     mg_dvm_class *k;
     int s = mg_dvm_loader_scope(loader), parent, i, slot = -1;
-    bool delegate_last = false, own_first;
+    bool delegate_last = false, own_first, app_plugin = false;
     *made = false;
     if (s >= SERVICE_SCOPES && g_child[s]) return s;
     if (s > 0 || !pf || !g_dvm.app_loader) return 0;
@@ -251,13 +274,15 @@ static int child_scope_for(mg_jobj *loader, bool *made)
     parent = reached_scope(mg_dvm_slots(loader)[pf->slot].l, 0);
     if (parent > 0 || parent == -1) own_first = looks_in_own_files_first(loader);
     else if (delegate_last) { own_first = true; parent = 0; }
+    else if (parent == 0 && app_load_class(loader)) own_first = app_plugin = true;
     else return 0;
     mg_dvm_lock();
-    for (i = SERVICE_SCOPES; i < MAX_SCOPES && slot < 0; i++)
+    for (i = SERVICE_SCOPES; i < FIRST_ISOLATED_SCOPE && slot < 0; i++)
         if (!g_service_loaders[i]) slot = i;
     if (slot > 0) {
         g_child_parent[slot] = parent;
         g_child_own_first[slot] = own_first;
+        g_child_app_libraries[slot] = app_plugin;
         g_child[slot] = true;
         g_service_loaders[slot] = loader;
     }
@@ -273,6 +298,7 @@ static void child_scope_release(int slot)
 {
     mg_dvm_lock();
     g_child[slot] = false;
+    g_child_app_libraries[slot] = false;
     g_service_loaders[slot] = NULL;
     mg_dvm_unlock();
 }
@@ -326,6 +352,11 @@ N(ServiceClassLoader_openApk) {
     if (scope < SERVICE_SCOPES) g_service_loaders[scope] = c->self;
     mg_dvm_unlock();
     if (scope == SERVICE_SCOPES) { mg_dvm_throw("java/lang/IllegalStateException", "Too many service loaders"); return; }
+    if (c->args[1].z) {
+        int inherited = mg_dvm_add_app_libraries_scope(scope);
+        if (inherited < 0) { mg_dvm_throw("java/io/IOException", "Cannot inherit app shared libraries"); return; }
+        if (inherited) mg_info("ACL runtime: app process inherited shared libraries");
+    }
     host = mg_fs_host_path(path);
     if (!host || (!mg_dvm_add_apk_scope(host, scope) || !mg_ld_add_service_apk(host, scope))) {
         free(host);
@@ -463,6 +494,7 @@ static mg_jobj *make_peer(const char *name, mg_jobj *in_group, bool daemon)
     ctor = mg_dvm_find_method(g_thread_class, "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;IZ)V", false);
     if (!peer || !ctor) return NULL;
     /* Before its constructor runs: the constructor asks for the current thread, and must be given this one. */
+    t->guest_tid = mg_gthread_self()->tid;
     t->peer = peer;
     set_long(peer, "nativePeer", (i64)(mg_addr)t);
     if (mg_atomic_add(&g_thread_count, 1) == 1 && !name) mg_strlcpy(made, "main", sizeof(made));
@@ -491,6 +523,24 @@ static mg_jobj *current_thread(void)
 }
 
 static mg_dvm_thread *thread_of(mg_jobj *peer) { return peer ? (mg_dvm_thread *)(mg_addr)get(peer, "nativePeer").j : NULL; }
+
+int mg_dvm_thread_nice(mg_jobj *peer, int nice, bool change)
+{
+    mg_dvm_thread *t;
+    mg_jobj *lock;
+    bool found;
+    if (!peer) {
+        mg_gthread *self = mg_gthread_self();
+        return mg_gthread_thread_nice(self->tid, self->sig_thread, &nice, change) ? nice : 0;
+    }
+    lock = get(peer, "lock").l;
+    if (!lock) return 0;
+    mg_dvm_monitor_enter(lock);
+    t = thread_of(peer);
+    found = (mg_addr)t > 1 && mg_gthread_thread_nice(t->guest_tid, t->host, &nice, change);
+    mg_dvm_monitor_exit(lock);
+    return found ? nice : 0;
+}
 
 /* The end of a thread as Java sees it: the group forgets it, it is no longer alive, and join() -- a wait on the thread's lock for as long as it is alive -- is told. */
 static void end_peer(mg_jobj *peer)
@@ -564,7 +614,7 @@ static int starting_scope(void)
 static MG_HOSTCB void thread_main(void *arg)
 {
     started_thread *s = (started_thread *)arg;
-    mg_jobj *peer = s->peer, *e;
+    mg_jobj *peer = s->peer, *e, *lock;
     /* The frame stack: a thread's own size, or the whole when it asked for more than 1 MB of stack (deep recursion). */
     mg_dvm_thread *t = mg_dvm_self_sized(s->stack > (1 << 20) ? (s->stack / 4 > DVM_STACK_WORDS ? (size_t)(s->stack / 4) & ~(size_t)0x3FFF : DVM_STACK_WORDS)
                                                               : DVM_STACK_JAVA_WORDS);
@@ -572,10 +622,13 @@ static MG_HOSTCB void thread_main(void *arg)
     t->owner_scope = s->owner_scope;
     free(s);
     /* One of the app's threads from the start: native methods run on it, and the guest's C library must know it. */
-    mg_gthread_self();
+    t->guest_tid = mg_gthread_self()->tid;
     t->peer = peer;
     mg_atomic_add(&g_thread_count, 1);
+    lock = get(peer, "lock").l;
+    if (lock) mg_dvm_monitor_enter(lock);
     set_long(peer, "nativePeer", (i64)(mg_addr)t);
+    if (lock) mg_dvm_monitor_exit(lock);
     if (!mg_dvm_call_virtual(peer, "run", "()V", NULL, NULL)) {
         e = mg_dvm_pending();
         mg_dvm_clear_pending();
@@ -1253,7 +1306,7 @@ N(PhoneTimeZone_getId)
  * before the app's loader is made; mg_dvm_dex_source_added says which they
  * are, by the names the app knows them under.
  */
-#define MAX_SOURCES 32
+#define MAX_SOURCES (MG_APK_MAX_SPLITS + 22)
 static char *g_sources[MAX_SOURCES];
 static volatile i32 g_nsources;
 
@@ -1264,6 +1317,137 @@ void mg_dvm_dex_source_added(const char *guest_path)
     else mg_atomic_add(&g_nsources, -1);
 }
 
+typedef struct isolated_apk {
+    char *guest_path;
+    u64 dev, id;
+    int parent;
+    bool feature, loading;
+} isolated_apk;
+static isolated_apk g_isolated[MG_APK_MAX_SPLITS];
+static int g_nisolated;
+
+bool mg_dvm_isolated_apk_loaded(int index, mg_jobj *loader)
+{
+    bool loaded;
+    if (!loader || index < 0 || index >= g_nisolated) return false;
+    mg_dvm_lock();
+    loaded = g_service_loaders[FIRST_ISOLATED_SCOPE + index] == loader;
+    mg_dvm_unlock();
+    return loaded;
+}
+
+bool mg_dvm_register_isolated_apk(int index, const char *guest_path, const char *host_path, bool feature, int parent)
+{
+    isolated_apk *apk;
+    mg_file *file;
+    int error;
+    bool identified;
+    if (index < 0 || index >= MG_APK_MAX_SPLITS || parent < -1 || parent >= MG_APK_MAX_SPLITS || parent == index) return false;
+    apk = &g_isolated[index];
+    if (apk->guest_path) return false;
+    file = mg_file_open(host_path, MG_O_READ, &error);
+    if (!file) return false;
+    identified = mg_file_id(file, &apk->dev, &apk->id);
+    mg_file_close(file);
+    if (!identified) return false;
+    apk->guest_path = mg_strdup(guest_path);
+    apk->feature = feature;
+    apk->parent = parent;
+    if (g_nisolated <= index) g_nisolated = index + 1;
+    return true;
+}
+
+/* Find mounted names as well as host aliases, without applying Windows path spelling rules on Aurora. */
+static int isolated_apk_index(const char *source, const char *host)
+{
+    u64 dev, id;
+    int i, error;
+    mg_file *file;
+    bool identified;
+    for (i = 0; i < g_nisolated; i++)
+        if (g_isolated[i].guest_path && !strcmp(g_isolated[i].guest_path, source)) return i;
+    if (!host || !(file = mg_file_open(host, MG_O_READ, &error))) return -1;
+    identified = mg_file_id(file, &dev, &id);
+    mg_file_close(file);
+    if (identified)
+        for (i = 0; i < g_nisolated; i++)
+            if (g_isolated[i].guest_path && g_isolated[i].dev == dev && g_isolated[i].id == id) return i;
+    return -1;
+}
+
+static bool open_isolated_apk(int index, const char *host, mg_jobj *loader)
+{
+    isolated_apk *apk = &g_isolated[index];
+    int scope = FIRST_ISOLATED_SCOPE + index;
+    int expected = apk->parent < 0 ? 0 : FIRST_ISOLATED_SCOPE + apk->parent;
+    mg_dvm_field *pf = loader_parent_field();
+    mg_zip zip;
+    char error[128];
+    bool loaded = false;
+    if (!apk->feature || !host || !loader || !pf || !g_dvm.app_loader || loader_on_app_path(loader) ||
+        reached_scope(mg_dvm_slots(loader)[pf->slot].l, 0) != expected) return false;
+    mg_dvm_lock();
+    if (g_service_loaders[scope] == loader) {
+        mg_dvm_unlock();
+        return true;
+    }
+    if (apk->loading || g_service_loaders[scope] || mg_dvm_loader_scope(loader)) {
+        mg_dvm_unlock();
+        return false;
+    }
+    apk->loading = true;
+    mg_dvm_unlock();
+    if (mg_zip_open(&zip, host, error, sizeof(error))) {
+        u64 dev, id;
+        bool matches = mg_file_id(zip.file, &dev, &id) && dev == apk->dev && id == apk->id;
+        bool code = mg_zip_find(&zip, "classes.dex") != NULL;
+        mg_zip_close(&zip);
+        if (matches) loaded = !code || mg_dvm_add_apk_scope(host, scope) > 0;
+    }
+    mg_dvm_lock();
+    if (loaded) {
+        g_child_parent[scope] = expected;
+        g_child_own_first[scope] = false;
+        g_child[scope] = true;
+        g_service_loaders[scope] = loader;
+    }
+    apk->loading = false;
+    mg_dvm_unlock();
+    if (loaded) mg_info("dvm: ACL splits: loaded an isolated feature class scope %d with parent %d", scope, expected);
+    return loaded;
+}
+
+static u32 source_dexes(const char *source, u32 first, int scope, u32 *out, u32 cap)
+{
+    u32 n = 0, i, count = mg_dvm_dex_count();
+    char *host;
+    const char *name, *slash, *back;
+    size_t len;
+    host = mg_fs_host_path(source);
+    if (!host) return 0;
+    slash = strrchr(host, '/');
+    back = strrchr(host, '\\');
+    name = back && (!slash || back > slash) ? back + 1 : slash ? slash + 1 : host;
+    len = strlen(name);
+    if (len >= 4 && !strcmp(name + len - 4, ".dex")) {
+        if (len > 95) len = 95;
+    } else if (len > 60) len = 60;
+    for (i = first; i < count && n < cap; i++) {
+        mg_dvm_dex *dex = mg_dvm_dex_at(i);
+        if (!dex || dex->scope != scope || strncmp(dex->name, name, len) ||
+            (dex->name[len] != '!' && dex->name[len])) continue;
+        out[n++] = i;
+    }
+    if (!n) for (i = 0; i < first && i < count && n < cap; i++) {
+        mg_dvm_dex *dex = mg_dvm_dex_at(i);
+        if (!dex || dex->scope != scope || strncmp(dex->name, name, len) ||
+            (dex->name[len] != '!' && dex->name[len])) continue;
+        out[n++] = i;
+    }
+    free(host);
+    return n;
+}
+
 N(DexFile_openDexFileNative)
 {
     const char *source = mg_dvm_string_utf8(c->args[0].l);
@@ -1272,9 +1456,22 @@ N(DexFile_openDexFileNative)
     size_t n;
     i32 i, known = g_nsources;
     bool there = false;
+    u32 first = mg_dvm_dex_count();
+    mg_dvm_cookie_fields_known();
     if (!source) {
         mg_dvm_throw("java/lang/NullPointerException", "sourceName == null");
         return;
+    }
+    if (g_nisolated) {
+        int split;
+        host = mg_fs_host_path(source);
+        split = isolated_apk_index(source, host);
+        if (split >= 0) there = open_isolated_apk(split, host, c->args[3].l);
+        free(host);
+        if (split >= 0 && !there) {
+            mg_dvm_throw("java/io/IOException", "Cannot open isolated split %s with this class loader", source);
+            return;
+        }
     }
     for (i = 0; i < known && !there; i++) there = !strcmp(g_sources[i], source);
     /* openDexFileNative(sourceName, outputName, flags, loader, elements): a loader other than the app's over a service's APK
@@ -1303,7 +1500,7 @@ N(DexFile_openDexFileNative)
                 /* its native libraries are its APK's (Google Play services' Cronet module: lib/armeabi-v7a/libcronet.<version>.so,
                    stored, which it loads by the path "<apk>!/lib/armeabi-v7a/..."); before, the one of Play Store's own Cronet
                    was taken, and the module stopped on its version */
-                mg_ld_add_service_apk(host, child);
+                if (mg_dvm_library_scope(child) == child) mg_ld_add_service_apk(host, child);
             }
             free(host);
             if (!there) {
@@ -1317,6 +1514,7 @@ N(DexFile_openDexFileNative)
                 mg_dvm_scope_child(child, &parent, &own_first);
                 mg_info("dvm: a %s over %s: scope %d of its own, its %s first, then scope %d", mg_dvm_class_of(c->args[3].l)->name, source,
                         child, own_first ? "own files" : "parent's", parent);
+                if (g_child_app_libraries[child]) mg_info("ACL loader: app plugin class scope created");
             }
         }
     }
@@ -1340,9 +1538,14 @@ N(DexFile_openDexFileNative)
             if (d && d->scope == 0) d->loader = c->args[3].l;
         }
     }
-    /* The cookie is opaque to libcore: an array of one long, as Android's is an array of pointers. */
-    cookie = mg_dvm_new_array("[J", 1);
-    if (cookie) ((i64 *)cookie->u.arr.data)[0] = 1;
+    {
+        u32 index[100], count = source_dexes(source, first, mg_dvm_loader_scope(c->args[3].l), index, MG_COUNT(index));
+        if (!count) {
+            mg_dvm_throw("java/io/IOException", "No registered dex files for dex location %s", source);
+            return;
+        }
+        cookie = mg_dvm_cookie_new(index, count);
+    }
     c->ret.l = cookie;
 }
 
@@ -1383,10 +1586,8 @@ static void in_memory_dex(mg_jcall *c, const u8 *bytes, i64 limit, i32 start, i3
         mg_dvm_throw("java/io/IOException", "the buffer is not a DEX file this runtime can read (%s, %u bytes)", label, (unsigned)n);
         return;
     }
-    cookie = mg_dvm_new_array("[J", 1);
-    /* Negative cookies identify an in-memory file; positive 1 is the original
-       shared file path. Its parent must not define the child's memory classes. */
-    if (cookie) ((i64 *)cookie->u.arr.data)[0] = -(i64)index - 1;
+    mg_dvm_cookie_fields_known();
+    cookie = mg_dvm_cookie_new(&index, 1);
     c->ret.l = cookie;
 }
 
@@ -1423,13 +1624,13 @@ N(DexFile_defineClassNative)
     size_t i;
     int scope = mg_dvm_loader_scope(c->args[1].l); /* defineClassNative(name, loader, cookie, dexFile) */
     if (!name || strlen(name) >= sizeof(internal)) return;
-    if (cookie && cookie->kind == MG_J_PRIM_ARRAY && cookie->u.arr.etype == 'J' && cookie->u.arr.len == 1) {
-        i64 id = ((i64 *)cookie->u.arr.data)[0];
-        if (id < 0 && id >= -(i64)mg_dvm_dex_count()) {
-            memory = mg_dvm_dex_at((u32)(-id - 1));
-            if (!memory || strncmp(memory->name, "in-memory DEX ", 14)) return;
+    if (cookie && cookie->kind == MG_J_PRIM_ARRAY && cookie->u.arr.etype == 'J' && cookie->u.arr.len == 2) {
+        memory = mg_dvm_cookie_dex(cookie, 1);
+        if (memory && !strncmp(memory->name, "in-memory DEX ", 14)) {
             if (memory->loader && memory->loader != c->args[1].l) return;
             memory->loader = c->args[1].l;
+        } else {
+            memory = NULL;
         }
     }
     for (i = 0; name[i]; i++) internal[i] = name[i] == '.' ? '/' : name[i];

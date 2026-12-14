@@ -519,6 +519,7 @@ public final class SharedMicrogClientSessionTest {
         SharedMicrogIdentity.startWorker();
         SharedMicrogIdentity.add(1, "fixture.client", 11001);
         AtomicReference<Long> batchBackReference = new AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger bulkCalls = new java.util.concurrent.atomic.AtomicInteger();
         java.nio.file.Path providerFile = java.nio.file.Files.createTempFile("shared-microg-provider-", ".test");
         try (Transport transport = new Transport()) {
             ProviderInfo info = new ProviderInfo();
@@ -541,6 +542,21 @@ public final class SharedMicrogClientSessionTest {
                 @Override public Uri insert(Uri uri, android.content.ContentValues values) {
                     return Uri.parse(uri.toString() + "/" + values.getAsInteger("count"));
                 }
+                @Override public Uri insert(Uri uri, android.content.ContentValues values, Bundle extras) {
+                    check("fixture.client".equals(getCallingPackage()), "mutation uses the authenticated package");
+                    return Uri.withAppendedPath(insert(uri, values), extras == null ? "null" : extras.getString("input"));
+                }
+                @Override public int update(Uri uri, android.content.ContentValues values, Bundle extras) {
+                    return values.getAsInteger("count") + extras.getInt("delta");
+                }
+                @Override public int delete(Uri uri, Bundle extras) { return extras.getInt("delta"); }
+                @Override public int bulkInsert(Uri uri, android.content.ContentValues[] rows) {
+                    check("fixture.client".equals(getCallingPackage()), "bulk insert uses the authenticated package");
+                    check(rows.length == 2 && rows[0].getAsInteger("count") == 3 &&
+                        "second".equals(rows[1].getAsString("name")), "bulk insert preserves row data and order");
+                    bulkCalls.incrementAndGet();
+                    return 1;
+                }
                 @Override public int delete(Uri uri, String selection, String[] args) { return args == null ? 0 : args.length; }
                 @Override public int update(Uri uri, android.content.ContentValues values, String selection,
                         String[] args) {
@@ -552,6 +568,16 @@ public final class SharedMicrogClientSessionTest {
                         throws java.io.FileNotFoundException {
                     return android.os.ParcelFileDescriptor.open(providerFile.toFile(),
                         android.os.ParcelFileDescriptor.parseMode(mode));
+                }
+                @Override public android.content.res.AssetFileDescriptor openAssetFile(Uri uri, String mode)
+                        throws java.io.FileNotFoundException {
+                    return new android.content.res.AssetFileDescriptor(openFile(uri, mode), 0, 3);
+                }
+                @Override public android.content.res.AssetFileDescriptor openTypedAssetFile(Uri uri, String mime,
+                        Bundle options) throws java.io.FileNotFoundException {
+                    check("text/plain".equals(mime) && "fixture".equals(options.getString("key")),
+                        "typed asset parameters reach the provider");
+                    return openAssetFile(uri, "r");
                 }
                 @Override public Bundle call(String method, String arg, Bundle extras) {
                     Bundle result = new Bundle();
@@ -596,6 +622,34 @@ public final class SharedMicrogClientSessionTest {
             Uri inserted = android.content.ContentResolver.self().insert(uri, values);
             check(inserted != null && inserted.toString().endsWith("/3"),
                   "provider insert preserves supported ContentValues");
+            input.putInt("delta", 5);
+            android.content.ContentResolver mutationResolver = android.content.ContentResolver.self();
+            check(mutationResolver.insert(uri, values, input).toString().endsWith("/3/value") &&
+                    mutationResolver.update(uri, values, input) == 8 && mutationResolver.delete(uri, input) == 5,
+                  "resolver delegates Bundle mutation overloads to the worker");
+            android.content.ContentValues second = new android.content.ContentValues();
+            second.put("name", "second");
+            android.content.ContentValues[] rows = { values, second };
+            check(android.content.ContentResolver.self().bulkInsert(uri, rows) == 1 && bulkCalls.get() == 1,
+                  "resolver invokes the provider's bulk insert once and preserves its result");
+            try (android.content.ContentProviderClient client =
+                    android.content.ContentResolver.self().acquireContentProviderClient(uri)) {
+                check(client.insert(uri, values, null).toString().endsWith("/3/null") &&
+                        client.update(uri, values, input) == 8 && client.delete(uri, input) == 5,
+                      "provider client preserves Bundle overloads including explicit null extras");
+                check(client.bulkInsert(uri, rows) == 1 && bulkCalls.get() == 2,
+                      "provider client uses the same bulk insert route");
+                boolean invalidRows = false;
+                try { client.bulkInsert(uri, new android.content.ContentValues[] { values, null }); }
+                catch (IllegalStateException expected) { invalidRows = expected.getCause() instanceof IllegalArgumentException; }
+                check(invalidRows && bulkCalls.get() == 2, "invalid rows do not partially execute");
+                android.content.ContentValues blob = new android.content.ContentValues();
+                blob.put("data", new byte[262144]);
+                boolean oversized = false;
+                try { client.bulkInsert(uri, new android.content.ContentValues[] { blob, blob }); }
+                catch (IllegalStateException expected) { oversized = expected.getCause() instanceof IllegalArgumentException; }
+                check(oversized && bulkCalls.get() == 2, "aggregate payload limit is enforced before execution");
+            }
             check(android.content.ContentResolver.self().update(uri, values, null, new String[] { "a" }) == 2 &&
                     android.content.ContentResolver.self().delete(uri, null, new String[] { "a", "b" }) == 2,
                   "provider update and delete results cross the channel");
@@ -704,6 +758,36 @@ public final class SharedMicrogClientSessionTest {
             byte[] appended = java.nio.file.Files.readAllBytes(providerFile);
             check(appended.length == written.length + 1 && appended[written.length] == 123,
                   "provider output stream preserves append mode");
+            for (int code : new int[] { SharedMicrogServiceRouter.PROVIDER_OPEN_ASSET,
+                    SharedMicrogServiceRouter.PROVIDER_OPEN_TYPED_ASSET }) {
+                Parcel open = Parcel.obtain(), openReply = Parcel.obtain();
+                Parcel read = Parcel.obtain(), readReply = Parcel.obtain();
+                Parcel close = Parcel.obtain(), closeReply = Parcel.obtain();
+                try {
+                    open.writeString(authority);
+                    open.writeString(uri.toString());
+                    if (code == SharedMicrogServiceRouter.PROVIDER_OPEN_TYPED_ASSET) {
+                        open.writeString("text/plain");
+                        Bundle opts = new Bundle();
+                        opts.putString("key", "fixture");
+                        open.writeBundle(opts);
+                    } else open.writeString("r");
+                    check(transport.serverRouter.root().transact(code, open, openReply, 0), "asset stream opens");
+                    openReply.readException();
+                    int streamId = openReply.readInt();
+                    check(streamId > 0 && openReply.readLong() == 3, "asset stream length is preserved");
+                    read.writeInt(streamId);
+                    transport.serverRouter.root().transact(SharedMicrogServiceRouter.PROVIDER_READ_STREAM, read, readReply, 0);
+                    readReply.readException();
+                    check(java.util.Arrays.equals(new byte[] { 0, 1, 2 }, readReply.createByteArray()),
+                        "asset stream fallback returns the bounded range");
+                    close.writeInt(streamId);
+                    transport.serverRouter.root().transact(SharedMicrogServiceRouter.PROVIDER_CLOSE_STREAM, close, closeReply, 0);
+                    closeReply.readException();
+                } finally {
+                    open.recycle(); openReply.recycle(); read.recycle(); readReply.recycle(); close.recycle(); closeReply.recycle();
+                }
+            }
             boolean writeRejected = false;
             try { android.content.ContentResolver.self().openFileDescriptor(uri, "w"); }
             catch (UnsupportedOperationException expected) { writeRejected = true; }

@@ -483,14 +483,15 @@ ApplicationWindow {
             BackFallbackGlass {
                 objectName: "storeBackFallbackGlass"
                 requested: !storeBackPage.navigationError &&
-                           !(storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame)
+                           (storePreview.androidUiOnly === true ||
+                            !(storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame))
                 darkTheme: window.systemDark
                 accentColor: window.systemAccent
             }
             Loader {
                 objectName: "storeBackPreviewLoader"
                 anchors.fill: parent
-                active: !storeBackPage.navigationError &&
+                active: !storeBackPage.navigationError && storePreview.androidUiOnly !== true &&
                         (storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame)
                 sourceComponent: Component {
                     PreviewSurface { backPreview: true; player: storePreview }
@@ -1346,6 +1347,14 @@ ApplicationWindow {
                                 MenuItem { objectName: "themeLight"; text: qsTr("Light"); onClicked: probe.setAndroidTheme("light") }
                                 MenuItem { objectName: "themeDark"; text: qsTr("Dark"); onClicked: probe.setAndroidTheme("dark") }
                             }
+                        }
+                        TextSwitch {
+                            objectName: "androidUiOnly"
+                            text: qsTr("Android elements only")
+                            description: qsTr("Turn off all native Aurora elements, including the Aurora WebView: apps show their own Android controls, dialogs and menus and use the Android WebView. Applies when an app is next opened; recreate standalone RPMs. The Android WebView (Chromium) ships in the app's shared Android runtime.")
+                            checked: probe.androidUiOnly
+                            automaticCheck: false
+                            onClicked: probe.setAndroidUiOnly(!checked)
                         }
                         ComboBox {
                             objectName: "androidLocation"

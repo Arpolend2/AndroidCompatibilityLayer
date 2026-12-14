@@ -89,7 +89,7 @@ public abstract class CompoundButton extends Button implements Checkable {
     }
     private boolean auroraChoiceEligible() {
         Drawable d = mButtonDrawable;
-        if (d == null) return false;
+        if (d == null || !megler.NativeUi.enabled()) return false;
         boolean checkbox = this instanceof CheckBox, radio = this instanceof RadioButton;
         boolean subclass = checkbox && getClass() != CheckBox.class || radio && getClass() != RadioButton.class;
         return (checkbox || radio) && (subclass || mAuroraPlatformButton && mButtonTint == null
@@ -118,6 +118,7 @@ public abstract class CompoundButton extends Button implements Checkable {
      * the checked state. False, with nothing drawn, when the drawables do not give the switch a place.
      */
     public final boolean meglerDrawNativeSwitch(Canvas c, Drawable first, Drawable second) {
+        if (!megler.NativeUi.enabled()) return false;
         android.graphics.Rect a = first != null && !first.getBounds().isEmpty() ? first.getBounds() : null;
         android.graphics.Rect b = second != null && !second.getBounds().isEmpty() ? second.getBounds() : null;
         if (a == null && b == null) return false;

@@ -75,7 +75,7 @@ public abstract class AbsSeekBar extends ProgressBar {
     private float trackWidth() { return getWidth() - getPaddingLeft() - getPaddingRight() - 2 * mThumbOffset; }
     private boolean auroraSeekBarEligible() {
         boolean subclass = this instanceof SeekBar && getClass() != SeekBar.class;
-        return (getClass() == SeekBar.class || subclass) && !isIndeterminate()
+        return megler.NativeUi.enabled() && (getClass() == SeekBar.class || subclass) && !isIndeterminate()
                 && getLayoutDirection() != LAYOUT_DIRECTION_RTL && mThumb != null
                 && (subclass || mAuroraPlatformThumb && meglerPlatformProgressUsable()
                     && mThumbTint == null && mThumb.getColorFilter() == null

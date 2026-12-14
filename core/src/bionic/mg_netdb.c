@@ -19,6 +19,7 @@
  * an Android phone gives them: lo, wlan0, eth0, rmnet0.
  */
 #include "mg_net.h"
+#include "mg_fd.h"
 
 #include <stdio.h>
 
@@ -455,6 +456,12 @@ static g_protoent *g_getprotobynumber(int number)
 
 /* ------------------------------------------------------------- interfaces */
 
+bool mg_net_format_address(const mg_sockaddr *addr, char *out, u32 size)
+{
+    int family = addr->family == MG_AF_INET ? G_AF_INET : addr->family == MG_AF_INET6 ? G_AF_INET6 : 0;
+    return family != 0 && g_inet_ntop(family, addr->addr, out, size) != NULL;
+}
+
 static bool is_loopback_v6(const u8 *a)
 {
     static const u8 one[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -790,6 +797,251 @@ int mg_net_if_ioctl(unsigned request, void *arg)
     return 0;
 }
 
+/* ---------------------------------------------------------- NETLINK_ROUTE
+ *
+ * What Linux's kernel answers on a socket of AF_NETLINK, NETLINK_ROUTE (the
+ * socket is mg_net.c's): the list of links (RTM_GETLINK) and the list of
+ * addresses (RTM_GETADDR). That is how a program lists the interfaces where
+ * the C library gives it no getifaddrs -- Android's has one from API 24 on
+ * only -- so Dart's dart:io (NetworkInterface.list of every Flutter app), Go's
+ * net.Interfaces and Chromium's own getifaddrs all speak it themselves.
+ * LocalSend, a Flutter app, could not learn its own address without it
+ * ("SocketException: Failed listing interfaces").
+ *
+ * A message is Linux's, in the machine's byte order: a struct nlmsghdr (its
+ * length, type, flags, sequence number and port, 16 bytes), the header of its
+ * kind (struct ifinfomsg, struct ifaddrmsg), and attributes -- a length and a
+ * type of 16 bits each, the value, zeros up to four bytes. The lists are the
+ * ones getifaddrs gives above. Nothing else is answered: one link asked for by
+ * its index, the routes and the neighbours, which Android would tell, are
+ * EOPNOTSUPP (the log says so once), and what would change anything is EPERM,
+ * as an app is told on Android.
+ */
+
+#define G_NLMSG_ERROR 2
+#define G_NLMSG_DONE 3
+#define G_NLM_F_REQUEST 1
+#define G_NLM_F_MULTI 2
+#define G_NLM_F_ACK 4
+#define G_NLM_F_DUMP 0x300             /* NLM_F_ROOT | NLM_F_MATCH: the kernel takes either of them for "the whole list" */
+#define G_RTM_BASE 16
+#define G_RTM_NEWLINK 16
+#define G_RTM_GETLINK 18
+#define G_RTM_NEWADDR 20
+#define G_RTM_GETADDR 22
+#define G_IFLA_ADDRESS 1
+#define G_IFLA_BROADCAST 2
+#define G_IFLA_IFNAME 3
+#define G_IFLA_MTU 4
+#define G_IFLA_OPERSTATE 16
+#define G_IFA_ADDRESS 1
+#define G_IFA_LOCAL 2
+#define G_IFA_LABEL 3
+#define G_IFA_BROADCAST 4
+#define G_IFA_CACHEINFO 6
+#define G_IFA_FLAGS 8
+#define G_IFA_F_PERMANENT 0x80
+
+/*
+ * A datagram of the answer holds as many messages as fit, as Linux's do. (Linux fills up to a page; a reader whose buffer is
+ * smaller loses the rest of the datagram, and Dart's is 2048 bytes.) A message of a list is no longer than NL_MESSAGE.
+ */
+enum { NL_DATAGRAM = 2048, NL_MESSAGE = 128 };
+
+typedef struct nl_out {
+    void (*put)(void *to, const u8 *msg, u32 len);
+    void *to;
+    u32 n;
+    u8 buf[NL_DATAGRAM];
+} nl_out;
+
+static void nl_flush(nl_out *o)
+{
+    if (o->n) o->put(o->to, o->buf, o->n);
+    o->n = 0;
+}
+
+/* One more message of the datagram being filled, which goes out first when it has no room for it. */
+static void nl_add(nl_out *o, const u8 *m, u32 len)
+{
+    if (o->n + len > sizeof(o->buf)) nl_flush(o);
+    memcpy(o->buf + o->n, m, len);
+    o->n += len;
+}
+
+static void nl_head(u8 *m, u32 len, u16 type, u16 flags, u32 seq, u32 pid)
+{
+    mg_wr32(m, len);
+    mg_wr16(m + 4, type);
+    mg_wr16(m + 6, flags);
+    mg_wr32(m + 8, seq);
+    mg_wr32(m + 12, pid);
+}
+
+/* An attribute at the message's end, *n: its length and type, the value, and zeros up to four bytes. */
+static void nl_attr(u8 *m, u32 *n, u16 type, const void *value, u32 len)
+{
+    u8 *p = m + *n;
+    u32 padded = (len + 3) & ~3u;
+    memset(p, 0, 4 + padded);
+    mg_wr16(p, (u16)(4 + len));
+    mg_wr16(p + 2, type);
+    memcpy(p + 4, value, len);
+    *n += 4 + padded;
+}
+
+static void nl_attr32(u8 *m, u32 *n, u16 type, u32 value)
+{
+    u8 v[4];
+    mg_wr32(v, value);
+    nl_attr(m, n, type, v, 4);
+}
+
+/* RTM_NEWLINK: an interface. Its length. */
+static u32 nl_link(u8 *m, const mg_gif *f, u32 seq, u32 pid)
+{
+    u8 ll[20], all[8];
+    /* IF_OPER_UNKNOWN is what Linux says of its loopback; the others are IF_OPER_UP or IF_OPER_DOWN. */
+    u8 state = (u8)(f->host.kind == MG_IF_LOOPBACK ? 0 : (f->host.flags & MG_IFF_RUNNING) ? 6 : 2);
+    u32 n = 32, hw;
+    link_addr(f, ll);
+    hw = ll[11] < 8 ? ll[11] : 8;
+    /* struct ifinfomsg: the family (none), the hardware's type, the index, the flags, and which of them changed (none). */
+    memset(m + 16, 0, 16);
+    mg_wr16(m + 18, mg_rd16(ll + 8));
+    mg_wr32(m + 20, f->host.index);
+    mg_wr32(m + 24, mg_net_if_flags(f));
+    nl_attr(m, &n, G_IFLA_IFNAME, f->name, (u32)strlen(f->name) + 1);
+    nl_attr(m, &n, G_IFLA_OPERSTATE, &state, 1);
+    nl_attr32(m, &n, G_IFLA_MTU, f->host.mtu);
+    if (hw) {
+        /* The hardware's address, and the one that reaches every station of the link (a loopback's are zeros). */
+        nl_attr(m, &n, G_IFLA_ADDRESS, ll + 12, hw);
+        memset(all, f->host.kind == MG_IF_LOOPBACK ? 0 : 0xFF, sizeof(all));
+        nl_attr(m, &n, G_IFLA_BROADCAST, all, hw);
+    }
+    nl_head(m, n, G_RTM_NEWLINK, G_NLM_F_MULTI, seq, pid);
+    return n;
+}
+
+/* RTM_NEWADDR: the address `k` of an interface. Its length. */
+static u32 nl_addr(u8 *m, const mg_gif *f, int k, u32 seq, u32 pid)
+{
+    const u8 *a = f->host.addrs[k].addr.addr;
+    bool v6 = f->host.addrs[k].addr.family == MG_AF_INET6;
+    int prefix = f->host.addrs[k].prefix, j;
+    u8 cache[16], scope;
+    u32 n = 24;
+    /* RT_SCOPE_HOST for the machine's own address, RT_SCOPE_LINK for a link-local one, RT_SCOPE_UNIVERSE for the rest. */
+    if (v6) scope = (u8)(is_loopback_v6(a) ? 254 : (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) ? 253 : 0);
+    else scope = (u8)(a[0] == 127 ? 254 : (a[0] == 169 && a[1] == 254) ? 253 : 0);
+    /* struct ifaddrmsg: the family, the prefix's length, the flags (permanent: no lifetime is known here), the scope, the interface's index. */
+    m[16] = (u8)(v6 ? G_AF_INET6 : G_AF_INET);
+    m[17] = (u8)prefix;
+    m[18] = G_IFA_F_PERMANENT;
+    m[19] = scope;
+    mg_wr32(m + 20, f->host.index);
+    nl_attr(m, &n, G_IFA_ADDRESS, a, v6 ? 16 : 4);
+    if (!v6) {
+        /* IPv4's: the address once more as the local one (IFA_ADDRESS is the far end's on a point-to-point link), the broadcast address, the interface's name. */
+        nl_attr(m, &n, G_IFA_LOCAL, a, 4);
+        if (f->host.flags & MG_IFF_BROADCAST) {
+            u8 mask[16], bc[4];
+            mask_of(MG_AF_INET, prefix, mask);
+            for (j = 0; j < 4; j++) bc[j] = (u8)(a[j] | (u8)~mask[j]);
+            nl_attr(m, &n, G_IFA_BROADCAST, bc, 4);
+        }
+        nl_attr(m, &n, G_IFA_LABEL, f->name, (u32)strlen(f->name) + 1);
+    }
+    nl_attr32(m, &n, G_IFA_FLAGS, G_IFA_F_PERMANENT);
+    /* struct ifa_cacheinfo: preferred and valid for ever; when it was made and last changed is not known. */
+    memset(cache, 0, sizeof(cache));
+    mg_wr32(cache, 0xFFFFFFFFu);
+    mg_wr32(cache + 4, 0xFFFFFFFFu);
+    nl_attr(m, &n, G_IFA_CACHEINFO, cache, sizeof(cache));
+    nl_head(m, n, G_RTM_NEWADDR, G_NLM_F_MULTI, seq, pid);
+    return n;
+}
+
+/* NLMSG_ERROR, a datagram of its own: the errno, negative (0: an acknowledgement), and the request -- whole with an error, its header alone with none. */
+static void nl_error(nl_out *o, const u8 *h, u32 len, int e, u32 seq, u32 pid)
+{
+    u32 echoed = e ? len : 16, total = 20 + echoed, padded = (total + 3) & ~3u;
+    u8 *m = (u8 *)mg_alloc(padded);
+    nl_head(m, total, G_NLMSG_ERROR, 0, seq, pid);
+    mg_wr32(m + 16, (u32)-e);
+    memcpy(m + 20, h, echoed);
+    nl_flush(o);
+    o->put(o->to, m, padded);
+    free(m);
+}
+
+void mg_net_rtnetlink(const u8 *req, u32 n, u32 pid, void (*put)(void *to, const u8 *msg, u32 len), void *to)
+{
+    nl_out o;
+    mg_gif *list = NULL;
+    int count = -1, i, k, v6;          /* (the interfaces are asked for once, when the first list is wanted) */
+    u8 m[NL_MESSAGE];
+    u32 at = 0;
+    o.put = put;
+    o.to = to;
+    o.n = 0;
+    while (at + 16 <= n) {
+        const u8 *h = req + at;
+        u32 len = mg_rd32(h), seq = mg_rd32(h + 8);
+        u16 type = mg_rd16(h + 4), flags = mg_rd16(h + 6);
+        int e = 0, sent = 0;
+        bool listed = false;
+        if (len < 16 || len > n - at) break;
+        /* (What is no request, a control message, and a request too short to say its family are passed over, as the kernel passes them.) */
+        if ((flags & G_NLM_F_REQUEST) && type >= G_RTM_BASE && len > 16) {
+            int family = h[16];
+            if (((type - G_RTM_BASE) & 3) != 2) {
+                /* RTM_NEW*, RTM_DEL*, RTM_SET*: not an app's to do. */
+                e = GE_PERM;
+            } else if ((type == G_RTM_GETLINK || type == G_RTM_GETADDR) && (flags & G_NLM_F_DUMP)) {
+                if (count < 0) {
+                    count = mg_net_interfaces_android(&list);
+                    if (count < 0) count = 0;
+                }
+                if (type == G_RTM_GETLINK) {
+                    for (i = 0; i < count; i++, sent++) nl_add(&o, m, nl_link(m, &list[i], seq, pid));
+                } else {
+                    /* IPv4's of every interface, then IPv6's in datagrams of their own, as the kernel goes through its families; one family alone when the request names it. */
+                    for (v6 = 0; v6 < 2; v6++) {
+                        if (family == (v6 ? G_AF_INET : G_AF_INET6)) continue;
+                        for (i = 0; i < count; i++) {
+                            for (k = 0; k < list[i].host.naddrs; k++) {
+                                if (list[i].host.addrs[k].addr.family != (v6 ? MG_AF_INET6 : MG_AF_INET)) continue;
+                                nl_add(&o, m, nl_addr(m, &list[i], k, seq, pid));
+                                sent++;
+                            }
+                        }
+                        nl_flush(&o);
+                    }
+                }
+                /* NLMSG_DONE ends the list, in a datagram of its own: the list's outcome, 0. */
+                nl_flush(&o);
+                nl_head(m, 20, G_NLMSG_DONE, G_NLM_F_MULTI, seq, pid);
+                mg_wr32(m + 16, 0);
+                nl_add(&o, m, 20);
+                nl_flush(&o);
+                listed = true;
+                if (mg_net_trace_wanted())
+                    mg_net_trace("netlink: %s listed (family %d asked): %d messages", type == G_RTM_GETLINK ? "the links" : "the addresses", family, sent);
+            } else {
+                e = GE_OPNOTSUPP;
+                mg_note_once("network: NETLINK_ROUTE was asked what is not answered here (message type %u, flags 0x%x); the app is told EOPNOTSUPP", (unsigned)type,
+                             (unsigned)flags);
+            }
+        }
+        if (e || (!listed && (flags & G_NLM_F_ACK))) nl_error(&o, h, len, e, seq, pid);
+        at += (len + 3) & ~3u;
+    }
+    nl_flush(&o);
+    free(list);
+}
+
 /* -------------------------------------------------------------- resolving */
 
 /* What needs no network: "localhost" and its kin, as Android's /system/etc/hosts has them. 0: not one of them; else how many addresses. */
@@ -1057,6 +1309,307 @@ static int g_android_getaddrinfofornet(const char *node, const char *service, co
     return g_getaddrinfo(node, service, hints, res);
 }
 
+#define NET_HANDLE_MAGIC 0xcafed00du
+#define G_ENONET 64
+
+static int network_handle_error(u64 handle)
+{
+    u32 id;
+    if (!handle) return 0;
+    id = (u32)(handle >> 32);
+    if ((u32)handle != NET_HANDLE_MAGIC || !id) return GE_INVAL;
+    return id == mg_net_default_id() ? 0 : G_ENONET;
+}
+
+static int g_android_getaddrinfofornetwork(u64 network, const char *node, const char *service,
+                                          const g_addrinfo *hints, g_addrinfo **res)
+{
+    int error = network_handle_error(network);
+    if (error) {
+        if (res) *res = NULL;
+        mg_set_errno(error);
+        return G_EAI_SYSTEM;
+    }
+    if (network) mg_note_once("ACL network: resolved through the active network handle");
+    return g_getaddrinfo(node, service, hints, res);
+}
+
+static mg_lock g_network_selection_lock = MG_LOCK_INIT;
+static u64 g_proc_network, g_proc_dns_network;
+
+/* The single exposed bearer already uses the host route; there is no netd socket mark to set. */
+static int g_android_setsocknetwork(u64 network, int fd)
+{
+    int error = network_handle_error(network);
+    if (error) {
+        mg_set_errno(error);
+        return -1;
+    }
+    if (mg_net_check_inet_socket(fd) < 0) return -1;
+    if (network) mg_note_once("ACL network: accepted the default bearer for a guest socket");
+    return 0;
+}
+
+static int set_process_network(u64 network, u64 *selection)
+{
+    int error = network_handle_error(network);
+    if (error) {
+        mg_set_errno(error);
+        return -1;
+    }
+    mg_lock_acquire(&g_network_selection_lock);
+    *selection = network;
+    mg_lock_release(&g_network_selection_lock);
+    if (network) mg_note_once("ACL network: recorded a guest default-bearer selection");
+    return 0;
+}
+
+static int get_process_network(u64 *out, const u64 *selection)
+{
+    u64 network;
+    mg_lock_acquire(&g_network_selection_lock);
+    network = *selection;
+    mg_lock_release(&g_network_selection_lock);
+    if (!out || mg_mem_copy_to_guest(out, &network, sizeof(network)) != 0) {
+        mg_set_errno(GE_FAULT);
+        return -1;
+    }
+    return 0;
+}
+
+static int g_android_setprocnetwork(u64 network) { return set_process_network(network, &g_proc_network); }
+static int g_android_getprocnetwork(u64 *out) { return get_process_network(out, &g_proc_network); }
+static int g_android_setprocdns(u64 network) { return set_process_network(network, &g_proc_dns_network); }
+static int g_android_getprocdns(u64 *out) { return get_process_network(out, &g_proc_dns_network); }
+
+#if defined(__linux__) && !defined(MG_CORE_ELF)
+enum { DNS_HEADER = 12, DNS_REQUEST_MAX = 3060, DNS_ANSWER_MAX = 65535, DNS_IN_FLIGHT_MAX = 8 };
+enum { DNS_POLLIN = 0x01, DNS_POLLHUP = 0x10, DNS_POLLRDNORM = 0x40, DNS_POLLRDHUP = 0x2000 };
+static volatile i32 g_dns_in_flight;
+
+typedef struct dns_job {
+    volatile i32 refs, closed;
+    int klass, type, length;
+    bool no_retry;
+    u8 *wire;
+    u32 wire_length, cursor;
+    u8 input[];                      /* The query packet or the domain's terminated name. */
+} dns_job;
+
+static void dns_release(dns_job *job)
+{
+    if (mg_atomic_add(&job->refs, -1) != 0) return;
+    free(job->wire);
+    free(job);
+}
+
+static void dns_put32(u8 *out, u32 value)
+{
+    out[0] = (u8)(value >> 24);
+    out[1] = (u8)(value >> 16);
+    out[2] = (u8)(value >> 8);
+    out[3] = (u8)value;
+}
+
+static int dns_guest_error(int error)
+{
+    switch (error) {
+    case MG_NE_AGAIN: return GE_AGAIN;
+    case MG_NE_INVAL: return GE_INVAL;
+    case MG_NE_CONNREFUSED: return GE_CONNREFUSED;
+    case MG_NE_TIMEDOUT: return GE_TIMEDOUT;
+    case MG_NE_NETUNREACH: return GE_NETUNREACH;
+    case MG_NE_MSGSIZE: return GE_MSGSIZE;
+    case MG_NE_OPNOTSUPP: return GE_OPNOTSUPP;
+    default: return GE_IO;
+    }
+}
+
+static MG_HOSTCB void dns_worker(void *arg)
+{
+    dns_job *job = arg;
+    if (!mg_atomic_add(&job->closed, 0)) {
+        u8 *wire = mg_alloc(DNS_ANSWER_MAX + 8);
+        int error;
+        int n = mg_net_dns_exchange(job->length ? NULL : (const char *)job->input, job->klass, job->type,
+                                    job->length ? job->input : NULL, job->length, wire + 8, DNS_ANSWER_MAX,
+                                    job->no_retry, &error);
+        u32 length = n < 0 ? 4 : (u32)n + 8;
+        dns_put32(wire, n < 0 ? (u32)-dns_guest_error(error) : wire[11] & 15u);
+        if (n >= 0) dns_put32(wire + 4, (u32)n);
+        wire = mg_realloc(wire, length);
+        mg_fd_lock();
+        job->wire = wire;
+        job->wire_length = length;
+        mg_fd_notify_locked();
+        mg_fd_unlock();
+    }
+    mg_atomic_add(&g_dns_in_flight, -1);
+    dns_release(job);
+}
+
+static i32 dns_read(void *obj, void *out, u32 bytes, bool nonblock)
+{
+    dns_job *job = obj;
+    u32 remaining;
+    if (!bytes) return 0;
+    if (!out) { mg_set_errno(GE_FAULT); return -1; }
+    mg_fd_lock();
+    while (!job->wire) {
+        int error = nonblock ? GE_AGAIN : mg_fd_wait_locked(0) == MG_FD_INTERRUPTED ? GE_INTR : 0;
+        if (error) {
+            mg_fd_unlock();
+            mg_set_errno(error);
+            return -1;
+        }
+    }
+    remaining = job->wire_length - job->cursor;
+    if (bytes > remaining) bytes = remaining;
+    memcpy(out, job->wire + job->cursor, bytes);
+    job->cursor += bytes;
+    mg_fd_unlock();
+    return (i32)bytes;
+}
+
+static int dns_poll(void *obj, int events)
+{
+    dns_job *job = obj;
+    (void)events;
+    return job->wire ? DNS_POLLIN | DNS_POLLRDNORM | DNS_POLLRDHUP | DNS_POLLHUP : 0;
+}
+
+static i32 dns_write(void *obj, const void *buf, u32 bytes, bool nonblock)
+{
+    (void)obj; (void)buf; (void)bytes; (void)nonblock;
+    mg_set_errno(GE_PIPE);
+    return -1;
+}
+
+static int dns_readable(void *obj)
+{
+    dns_job *job = obj;
+    int size;
+    mg_fd_lock();
+    size = (int)(job->wire_length - job->cursor);
+    mg_fd_unlock();
+    return size;
+}
+
+static void dns_close(void *obj)
+{
+    dns_job *job = obj;
+    mg_atomic_xchg(&job->closed, 1);
+    dns_release(job);
+}
+
+static const mg_fd_ops k_dns_ops = {
+    .read = dns_read, .write = dns_write, .poll = dns_poll, .readable = dns_readable, .close = dns_close,
+    .file_type = 0140000u, .announces = true
+};
+
+static int dns_start(const void *input, size_t size, int length, int klass, int type, u32 flags)
+{
+    dns_job *job;
+    mg_thread *thread;
+    int fd;
+    if (mg_atomic_add(&g_dns_in_flight, 1) > DNS_IN_FLIGHT_MAX) {
+        mg_atomic_add(&g_dns_in_flight, -1);
+        return -GE_AGAIN;
+    }
+    job = mg_alloc(sizeof(*job) + size);
+    memset(job, 0, sizeof(*job));
+    job->refs = 2;
+    job->length = length;
+    job->klass = klass;
+    job->type = type;
+    job->no_retry = (flags & 1u) != 0;
+    memcpy(job->input, input, size);
+    thread = mg_thread_start(dns_worker, job, 128u << 10, "dns resolver");
+    if (!thread) {
+        free(job);
+        mg_atomic_add(&g_dns_in_flight, -1);
+        return -GE_AGAIN;
+    }
+    mg_thread_detach(thread);
+    fd = mg_fd_register_with(&k_dns_ops, job, 2 | 02000000);
+    if (fd < 0) {
+        int error = *mg_errno_ptr();
+        dns_close(job);
+        return -error;
+    }
+    mg_note_once("ACL network: started a pollable host DNS query");
+    return fd;
+}
+
+static int g_android_res_nquery(u64 network, const char *name, int klass, int type, u32 flags)
+{
+    size_t length;
+    if (network_handle_error(network)) return -G_ENONET;
+    if (!name || klass < 0 || klass > 65535 || type < 0 || type > 65535) return -GE_INVAL;
+    length = strnlen(name, 256);
+    if (!length || length == 256) return -GE_MSGSIZE;
+    return dns_start(name, length + 1, 0, klass, type, flags);
+}
+
+static int g_android_res_nsend(u64 network, const u8 *query, size_t length, u32 flags)
+{
+    if (network_handle_error(network)) return -G_ENONET;
+    if (length > DNS_REQUEST_MAX) return -GE_MSGSIZE;
+    if (!query || length < DNS_HEADER + 5 || (query[2] & 0x80) || query[4] != 0 || query[5] != 1) return -GE_INVAL;
+    return dns_start(query, length, (int)length, 0, 0, flags);
+}
+
+static i32 dns_read_result(dns_job *job, void *data, u32 size, bool nonblock)
+{
+    i32 n;
+    do { n = dns_read(job, data, size, nonblock); } while (n < 0 && *mg_errno_ptr() == GE_INTR);
+    return n < 0 ? -*mg_errno_ptr() : n != (i32)size ? -GE_IO : n;
+}
+
+static i32 dns_read_number(dns_job *job, i32 *value, bool nonblock)
+{
+    u8 bytes[4];
+    i32 n = dns_read_result(job, bytes, 4, nonblock);
+    if (n > 0) *value = (i32)(((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) | ((u32)bytes[2] << 8) | bytes[3]);
+    return n;
+}
+
+static int g_android_res_nresult(int fd, int *rcode, u8 *answer, size_t size)
+{
+    void *held;
+    int flags;
+    bool nonblock;
+    i32 code, length, result;
+    dns_job *job = mg_fd_ext_hold(fd, &k_dns_ops, &held, &flags);
+    if (!job) return -*mg_errno_ptr();
+    nonblock = (flags & 04000) != 0;
+    result = dns_read_number(job, &code, nonblock);
+    if (result > 0) {
+        if (code < 0) result = code;
+        else {
+            if (rcode) *rcode = code;
+            result = dns_read_number(job, &length, nonblock);
+            if (result > 0) {
+                if (length < DNS_HEADER) result = -GE_IO;
+                else if ((size_t)length > size) result = -GE_MSGSIZE;
+                else result = dns_read_result(job, answer, (u32)length, nonblock);
+            }
+        }
+    }
+    mg_fd_close_held(fd, held);
+    mg_fd_let_go(held);
+    return result;
+}
+
+static void g_android_res_cancel(int fd)
+{
+    void *held;
+    if (!mg_fd_ext_hold(fd, &k_dns_ops, &held, NULL)) return;
+    mg_fd_close_held(fd, held);
+    mg_fd_let_go(held);
+}
+#endif
+
 static const char *g_gai_strerror(int code) { return eai_text(code); }
 
 static int g_getnameinfo(const void *sa, u32 salen, char *host, size_t hostlen, char *serv, size_t servlen, int flags)
@@ -1321,6 +1874,14 @@ static const u8 g_in6addr_loopback[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 const mg_sym mg_tab_netdb[] = {
     MG_DATA("in6addr_any", g_in6addr_any), MG_DATA("in6addr_loopback", g_in6addr_loopback),
     MG_WRAP("res_search", g_res_search), MG_WRAP("getaddrinfo", g_getaddrinfo), MG_WRAP("android_getaddrinfofornet", g_android_getaddrinfofornet), MG_WRAP("freeaddrinfo", g_freeaddrinfo),
+    MG_WRAP("android_getaddrinfofornetwork", g_android_getaddrinfofornetwork),
+    MG_WRAP("android_setsocknetwork", g_android_setsocknetwork),
+    MG_WRAP("android_setprocnetwork", g_android_setprocnetwork), MG_WRAP("android_getprocnetwork", g_android_getprocnetwork),
+    MG_WRAP("android_setprocdns", g_android_setprocdns), MG_WRAP("android_getprocdns", g_android_getprocdns),
+#if defined(__linux__) && !defined(MG_CORE_ELF)
+    MG_WRAP("android_res_nquery", g_android_res_nquery), MG_WRAP("android_res_nsend", g_android_res_nsend),
+    MG_WRAP("android_res_nresult", g_android_res_nresult), MG_WRAP("android_res_cancel", g_android_res_cancel),
+#endif
     MG_WRAP("gai_strerror", g_gai_strerror), MG_WRAP("getnameinfo", g_getnameinfo),
     MG_WRAP("gethostbyname", g_gethostbyname), MG_WRAP("gethostbyname2", g_gethostbyname2), MG_WRAP("gethostbyname_r", g_gethostbyname_r),
     MG_WRAP("gethostbyname2_r", g_gethostbyname2_r), MG_WRAP("android_gethostbynamefornet", g_android_gethostbynamefornet),

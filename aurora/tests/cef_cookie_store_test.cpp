@@ -176,6 +176,36 @@ int main(int argc, char **argv)
     loop.exec();
     check(completions == 0 && bool(pending), "startup request was not dispatched when CEF became ready");
     success();
-    qInfo("CEF cookie store: async lifetime, empty store, HttpOnly, ordering, deletion, flush, ABI and startup guards OK");
+    auto afterStartup = [](const QJsonObject &value) {
+        completions = 0;
+        result = QJsonObject();
+        requestGlobalCefCookiesAfterStartup(value, [](const QJsonObject &reply) { ++completions; result = reply; });
+    };
+    auto wait = [](int ms) {
+        QEventLoop retryLoop;
+        QTimer::singleShot(ms, &retryLoop, SLOT(quit()));
+        retryLoop.exec();
+    };
+    completeSet = true;
+    accepted = false;
+    afterStartup(set);
+    check(completions == 0 && !pending && managerRefs == 0, "write refused before CEF context was reported instead of retried");
+    accepted = true;
+    wait(kCookieStartupPollMs + 50);
+    check(completions == 0 && bool(pending), "refused write was not retried");
+    success();
+    check(result.value("value").toBool() && !result.contains(QLatin1String(kCefNotAccepted)), "retried write result");
+    completeSet = false;
+    afterStartup(set);
+    success();
+    check(!result.value("value").toBool(), "cookie rejected by CEF rules was retried");
+    completeSet = true;
+    accepted = false;
+    afterStartup(get);
+    wait(kCookieStartupWaitMs + 2 * kCookieStartupPollMs);
+    check(completions == 1 && !result.value("ok").toBool() && !result.contains(QLatin1String(kCefNotAccepted)),
+          "permanently refused request did not fail at the startup deadline");
+    accepted = true;
+    qInfo("CEF cookie store: async lifetime, empty store, HttpOnly, ordering, deletion, flush, ABI, startup and refusal-retry guards OK");
     return 0;
 }

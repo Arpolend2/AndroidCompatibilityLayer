@@ -6,4 +6,5 @@ public final class Native {
     public static void setPackageName(String value) { packageName = value; }
     public static int[] battery() { throw new UnsupportedOperationException("No battery in this fixture"); }
     public static String batteryTechnology() { throw new UnsupportedOperationException("No battery in this fixture"); }
+    public static String[] dnsServers() { throw new UnsupportedOperationException("No resolver in this fixture"); }
 }

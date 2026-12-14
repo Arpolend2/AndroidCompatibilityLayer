@@ -14,5 +14,7 @@ int main()
     assert(microgPreviewPaths(base, QStringLiteral("/runtime"), chosen, chosen, data));
     assert(!microgPreviewPaths(base, QStringLiteral("/runtime"), QString(), chosen, data));
     assert(!microgPreviewPaths(base, QStringLiteral("/runtime"), chosen, chosen, base));
+    assert(!microgPreviewPaths(base, QStringLiteral("/runtime"), chosen, chosen,
+                                base + QStringLiteral("/services/shared-microg-worker")));
     assert(!microgPreviewPaths(QString(), QStringLiteral("/runtime"), chosen, chosen, data));
 }

@@ -82,6 +82,7 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
                 | (megler.Manifest.extractNativeLibs ? FLAG_EXTRACT_NATIVE_LIBS : 0);   /* Qt looks for its plugins in nativeLibraryDir then */
             a.metaData = megler.GooglePackages.ownMetaData(a.packageName, megler.Manifest.appMetaData);
             a.appComponentFactory = megler.Manifest.appComponentFactory;
+            if (megler.Splits.isolated()) a.privateFlags |= PRIVATE_FLAG_ISOLATED_SPLIT_LOADING;
             a.uid = android.os.Process.myUid();
             sSelf = a;
         }
@@ -259,7 +260,7 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
     public android.graphics.drawable.Drawable loadDefaultIcon(android.content.pm.PackageManager p0) { return null; }
     public java.lang.CharSequence loadDescription(android.content.pm.PackageManager p0) { return null; }
     public void maybeUpdateHiddenApiEnforcementPolicy(int p0) {}
-    public boolean requestsIsolatedSplitLoading() { return false; }
+    public boolean requestsIsolatedSplitLoading() { return (privateFlags & PRIVATE_FLAG_ISOLATED_SPLIT_LOADING) != 0; }
     public void setAppClassNamesByProcess(android.util.ArrayMap p0) {}
     public void setBaseCodePath(java.lang.String p0) { meglerFill = megler.Fill.put(meglerFill, "BaseCodePath", p0); }
     public void setBaseResourcePath(java.lang.String p0) { meglerFill = megler.Fill.put(meglerFill, "BaseResourcePath", p0); }

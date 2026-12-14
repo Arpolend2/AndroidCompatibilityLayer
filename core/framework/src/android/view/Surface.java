@@ -8,9 +8,9 @@ public class Surface implements android.os.Parcelable {
     public static final int ROTATION_0 = 0, ROTATION_90 = 1, ROTATION_180 = 2, ROTATION_270 = 3;
     public static class OutOfResourcesException extends RuntimeException { public OutOfResourcesException() {} public OutOfResourcesException(String s) { super(s); } }
     interface Producer { Canvas lock(Rect dirty); void post(Canvas c); boolean valid(); }
-    Producer mProducer;
+    volatile Producer mProducer;
     /** The SurfaceView this surface belongs to (EGL draws where it is). */
-    public SurfaceView meglerView;
+    public volatile SurfaceView meglerView;
     private boolean mReleased;
     public Surface() {}
     /** The SurfaceTexture this surface feeds, when made on one. */
@@ -23,9 +23,25 @@ public class Surface implements android.os.Parcelable {
             public boolean valid() { return t.meglerValid(); }
         };
     }
-    public Surface(SurfaceControl c) {}
+    private SurfaceControl mMeglerControl;
+    public Surface(SurfaceControl c) { copyFrom(c); }
+    public void copyFrom(SurfaceControl c) {
+        synchronized (SurfaceControl.sMeglerTree) {
+            if (mMeglerControl != null && mMeglerControl != c) mMeglerControl.meglerForget(this);
+            mMeglerControl = c;
+            meglerTexture = null;
+            if (c != null) c.meglerUse(this);
+            meglerFollow(c);
+        }
+    }
+    void meglerFollow(SurfaceControl c) {
+        SurfaceView view = c != null ? c.meglerView : null;
+        mProducer = view != null ? view.getHolder().getSurface().mProducer : null;
+        meglerView = view;
+    }
     public boolean isValid() { return !mReleased && (mProducer == null || mProducer.valid()); }
     public void release() { mReleased = true; }
+    void meglerRevive() { mReleased = false; }
     public Canvas lockCanvas(Rect dirty) throws OutOfResourcesException, IllegalArgumentException { if (mProducer == null) throw new IllegalStateException("Surface has no buffer to draw into"); return mProducer.lock(dirty); }
     public Canvas lockHardwareCanvas() { return lockCanvas(null); }
     public void unlockCanvasAndPost(Canvas c) { if (mProducer != null) mProducer.post(c); }
@@ -59,7 +75,6 @@ public class Surface implements android.os.Parcelable {
     public void allocateBuffers() {}
     public void attachAndQueueBufferWithColorSpace(android.hardware.HardwareBuffer p0, android.graphics.ColorSpace p1) {}
     public void copyFrom(android.graphics.BLASTBufferQueue p0) {}
-    public void copyFrom(android.view.SurfaceControl p0) {}
     public void createFrom(android.view.SurfaceControl p0) {}
     public void destroy() {}
     public android.graphics.Point getDefaultSize() { return null; }

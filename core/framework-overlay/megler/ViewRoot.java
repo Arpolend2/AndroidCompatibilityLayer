@@ -99,6 +99,9 @@ public final class ViewRoot implements ViewParent {
     private static int[] sInsets = { 0, 0, 0, 0 };     /* left, top, right, bottom: the notch / status bar and home indicator areas */
     private static int sImeBottom;
     private static ViewRoot sTouchTarget;
+    private static ViewRoot sHoverTarget;
+    private static MotionEvent sLastHover;
+    private static boolean sReportedHover;
 
     final View mView;
     WindowManager.LayoutParams mLp;
@@ -257,6 +260,7 @@ public final class ViewRoot implements ViewParent {
     private void nativeMenu(boolean hidden) {
         if (mNativeMenu == hidden || mRemoved) return;
         mNativeMenu = hidden;
+        if (hidden && sHoverTarget == this) clearHover();
         fullRedraw((hidden ? "a popup shown as a native menu: " : "a popup shown again: ") + windowName());
         scheduleFrame();
     }
@@ -269,6 +273,7 @@ public final class ViewRoot implements ViewParent {
         boolean hadFocus = mHasFocus;
         sRoots.remove(this);
         if (sTouchTarget == this) sTouchTarget = null;
+        if (sHoverTarget == this) clearHover();
         mView.meglerDetach();
         mObserver.meglerAttached(false);
         if (hadFocus) {
@@ -324,6 +329,7 @@ public final class ViewRoot implements ViewParent {
         }
         if (!any) return;
         if (sTouchTarget != null && sTouchTarget.mOwnerStopped) sTouchTarget = null;
+        if (sHoverTarget != null && sHoverTarget.mOwnerStopped) clearHover();
         refocus();
         fullRedraw("an activity's windows hidden or shown again");
         scheduleFrame();
@@ -345,6 +351,7 @@ public final class ViewRoot implements ViewParent {
         }
         if (!any) return;
         if (sTouchTarget != null && sTouchTarget.mOwnerStopped) sTouchTarget = null;
+        if (sHoverTarget != null && sHoverTarget.mOwnerStopped) clearHover();
         refocus();
         fullRedraw("a finished activity's windows hidden");
         scheduleFrame();
@@ -702,7 +709,7 @@ public final class ViewRoot implements ViewParent {
                 h.postAtFrontOfQueue(() -> { sayStall(asked, "the main thread answers"); answered.countDown(); });
                 boolean ok = false;
                 try { ok = answered.await(2, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException e) { return; }
-                if (!ok) sayStall(asked, "the main thread does not answer in 2 s");
+                if (!ok) sayStall(asked, "the main thread does not answer in 2 s; its queue: " + h.getLooper().getQueue().meglerPending(8));
             }
         }, "megler-frame-watch");
         sWatch.setDaemon(true);
@@ -729,7 +736,7 @@ public final class ViewRoot implements ViewParent {
     public static void hostHidden(boolean hidden) {
         if (sHostHidden == hidden) return;
         sHostHidden = hidden;
-        if (hidden) return;
+        if (hidden) { clearHover(); return; }
         fullRedraw("the app's window is on the screen again");
         scheduleFrame();
     }
@@ -1379,6 +1386,7 @@ public final class ViewRoot implements ViewParent {
     /** A touch in screen coordinates, to the window it is for. */
     public static boolean dispatchTouch(MotionEvent e) {
         int am = e.getActionMasked();
+        if (am == MotionEvent.ACTION_DOWN) clearHover();
         HeldTouch.update(e);
         if (am == MotionEvent.ACTION_DOWN || sTouchTarget == null || sTouchTarget.mRemoved) {
             sTouchTarget = null;
@@ -1424,13 +1432,76 @@ public final class ViewRoot implements ViewParent {
         }
         return false;
     }
-    public static boolean dispatchGeneric(MotionEvent e) {
+    private boolean acceptsGeneric() {
+        return !mRemoved && !mOwnerStopped && !mNativeMenu && mView.getVisibility() == View.VISIBLE;
+    }
+
+    private static ViewRoot pointerRoot(float x, float y, boolean hover) {
         for (int i = sRoots.size() - 1; i >= 0; i--) {
             ViewRoot r = sRoots.get(i);
-            if (r.mOwnerStopped || r.mView.getVisibility() != View.VISIBLE) continue;
-            MotionEvent l = MotionEvent.obtain(e);
-            l.offsetLocation(-r.mX, -r.mY);
-            return r.mView.dispatchGenericMotionEvent(l);
+            if (!r.acceptsGeneric() || (r.mLp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) continue;
+            if (x >= r.mX && y >= r.mY && x < r.mX + r.mW && y < r.mY + r.mH) return r;
+            boolean modal = (r.mLp.flags & (WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)) == 0;
+            if (modal) return hover ? null : r;
+        }
+        return null;
+    }
+
+    private boolean dispatchPointer(MotionEvent e, int action) {
+        MotionEvent local = MotionEvent.obtain(e);
+        local.offsetLocation(-mX, -mY);
+        local.setAction(action);
+        return mView.dispatchGenericMotionEvent(local);
+    }
+
+    private static boolean endHover(MotionEvent e) {
+        ViewRoot previous = sHoverTarget;
+        sHoverTarget = null;
+        sLastHover = null;
+        return previous != null && previous.dispatchPointer(e, MotionEvent.ACTION_HOVER_EXIT);
+    }
+
+    private static void clearHover() {
+        if (sLastHover != null) endHover(sLastHover);
+    }
+
+    private static boolean dispatchHover(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_HOVER_EXIT) return endHover(e);
+        if (sHostHidden) return false;
+        ViewRoot next = pointerRoot(e.getRawX(), e.getRawY(), true);
+        boolean handled = false;
+        if (next != sHoverTarget) {
+            endHover(e);
+            // An exit listener may close or open a window.
+            next = pointerRoot(e.getRawX(), e.getRawY(), true);
+            if (next == null) return false;
+            sHoverTarget = next;
+            sLastHover = MotionEvent.obtain(e);
+            handled = next.dispatchPointer(e, MotionEvent.ACTION_HOVER_ENTER);
+        }
+        if (next != null && sHoverTarget == next && action == MotionEvent.ACTION_HOVER_MOVE) {
+            sLastHover = MotionEvent.obtain(e);
+            handled |= next.dispatchPointer(e, action);
+        }
+        if (handled && !sReportedHover) {
+            sReportedHover = true;
+            android.util.Log.i("Megler", "ACL input: a guest view handled mouse hover");
+        }
+        return handled;
+    }
+
+    public static boolean dispatchGeneric(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (e.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)) {
+            if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE ||
+                    action == MotionEvent.ACTION_HOVER_EXIT) return dispatchHover(e);
+            ViewRoot r = pointerRoot(e.getRawX(), e.getRawY(), false);
+            return r != null && r.dispatchPointer(e, action);
+        }
+        for (int i = sRoots.size() - 1; i >= 0; i--) {
+            ViewRoot r = sRoots.get(i);
+            if (r.acceptsGeneric() && r.focusable()) return r.mView.dispatchGenericMotionEvent(e);
         }
         return false;
     }

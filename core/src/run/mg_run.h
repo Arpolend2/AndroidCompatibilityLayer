@@ -13,14 +13,39 @@ bool mg_run_start(const megler_run_config *config);
 bool mg_run_start_headless(const megler_run_config *config);
 bool mg_run_is_headless(void);
 bool mg_run_active(void);
+bool mg_run_over(void);
+bool mg_run_paused(void);
 const char *mg_run_last_error(void);
 void mg_run_set_error(const char *fmt, ...) MG_PRINTF(1, 2);
 void mg_run_touch(int phase, int pointer_id, float x, float y);
 void mg_run_key(int android_keycode, bool down);
+void mg_run_key_event(int android_keycode, bool down, int repeat_count, int meta_state, int scan_code);
+bool mg_run_scroll_supported(void);
+bool mg_run_scroll(float x, float y, float vertical, float horizontal, int meta_state);
+bool mg_run_hover_supported(void);
+bool mg_run_hover(bool leaving, float x, float y, int meta_state);
+bool mg_run_mouse_supported(void);
+void mg_run_mouse(int what, float x, float y, float amount);
+/* megler_input_device, megler_device_key, megler_gamepad_axes: the shell's keyboards, mice and game controllers (megler.h). */
+void mg_run_input_device(int id, int kind, bool present, const char *name, int vendor, int product);
+void mg_run_device_key(int device_id, int android_keycode, bool down, int meta_state);
+void mg_run_gamepad_axes(int device_id, const float *axes);
+/* The devices said, a line each -- "id<TAB>kind<TAB>vendor<TAB>product<TAB>name" -- as a new string (free it). */
+char *mg_run_input_devices(void);
+/* A game controller's axes as last said (MEGLER_GAMEPAD_AXES of them): false where no game controller has that id. */
+bool mg_run_gamepad_axes_now(int device_id, float *axes);
 int mg_run_back(unsigned quiet_ms, unsigned max_ms);
 void mg_run_set_paused(bool paused);
 void mg_run_set_focused(bool focused);
 void mg_run_stop(void);
+/*
+ * mg_run_stop for a reason of Megler's own (a graphics device lost for good: ndk/mg_egl.c): the reason is megler_last_error's,
+ * and the drivers end the app with it (on_exit's reason) where a stop says "stopped" (mg_run_stopped_reason). Nothing where no
+ * app runs.
+ */
+void mg_run_stop_because(const char *why);
+/* What an app stopped is ended with: mg_run_stop_because's reason, else "stopped". */
+const char *mg_run_stopped_reason(void);
 u32 mg_run_frames(void);
 
 /*

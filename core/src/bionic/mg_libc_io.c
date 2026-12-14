@@ -17,6 +17,7 @@
 #include <stdio.h>
 
 #include "../elf/mg_elf.h"
+#include "../ld/mg_ld.h"
 #include "../mg_core.h"
 #include "mg_fd.h"
 #include "mg_camera_storage_path.h"
@@ -217,6 +218,70 @@ static const char *font_ext(const char *path)
     return ".ttf";
 }
 
+/* Whether a font's langs (tags with spaces between) have this tag. */
+static bool font_langs_have(const char *langs, const char *tag)
+{
+    size_t n = strlen(tag);
+    const char *p = langs;
+    while (p && *p) {
+        if (!strncmp(p, tag, n) && (p[n] == ' ' || !p[n])) return true;
+        p = strchr(p, ' ');
+        if (p) p++;
+    }
+    return false;
+}
+
+/*
+ * Android's own file names for the fonts of Chinese, Japanese and Korean, which apps open by path to draw such text
+ * themselves (FreeType), each the host's font of that language. Shattered Pixel Dungeon (libGDX's FreeType) looks for
+ * NotoSansCJK-Regular.ttc, then NotoSansSC-Regular.otf or NotoSansHans-Regular.otf, NotoSansJP-Regular.otf,
+ * NotoSansKR-Regular.otf and the fallback DroidSansFallback.ttf (Android 6's names), found none, and drew no Chinese at
+ * all (issue #25). A name of a single font is opened at its first face: the host's file is given as it is -- a collection
+ * too, whose first face is its family's (Microsoft YaHei for Microsoft YaHei UI, its second). NotoSansCJK-Regular.ttc is
+ * not given: it is one collection of the four, and apps open it at the face of their language by its number there (0
+ * Japanese, 1 Korean, 2 Simplified Chinese, 3 Traditional), which no file of the host's has -- Shattered Pixel Dungeon
+ * opens its face 2, which Microsoft YaHei's collection of two has not, and FreeType's refusal would end the game where
+ * the names below give it its fonts.
+ */
+static const struct {
+    const char *lang, *name;
+} k_android_font_names[] = {
+    { "zh-Hans", "NotoSansSC-Regular.otf" }, { "zh-Hans", "NotoSansHans-Regular.otf" },
+    { "zh-Hant", "NotoSansTC-Regular.otf" }, { "zh-Hant", "NotoSansHant-Regular.otf" },
+    { "ja", "NotoSansJP-Regular.otf" }, { "ko", "NotoSansKR-Regular.otf" },
+    /* Android's fallback for these before 7, the first of the four the host has. */
+    { "", "DroidSansFallback.ttf" }, { "", "DroidSansFallbackFull.ttf" },
+};
+static const char *const k_fallback_langs[] = { "zh-Hans", "zh-Hant", "ja", "ko" };
+static const mount *mount_of(const char *g);
+static char *host_of_normal(const char *g);
+
+/* Each of those names under <guest_root>/fonts, unless the root has a file of its own by that name. */
+static void mount_android_font_names(const char *guest_root, const mg_fs_font *fonts, int count)
+{
+    size_t i, k;
+    int j;
+    for (i = 0; i < MG_COUNT(k_android_font_names); i++) {
+        const char *path = NULL;
+        char *guest, *host;
+        const mount *m;
+        mg_stat st;
+        for (k = 0; k < MG_COUNT(k_fallback_langs) && !path; k++) {
+            const char *lang = k_android_font_names[i].lang[0] ? k_android_font_names[i].lang : k_fallback_langs[k];
+            for (j = 0; j < count && !path; j++)
+                if (fonts[j].path && font_langs_have(fonts[j].langs, lang)) path = fonts[j].path;
+            if (k_android_font_names[i].lang[0]) break;
+        }
+        if (!path) continue;
+        guest = mg_sprintf("%s/fonts/%s", guest_root, k_android_font_names[i].name);
+        m = mount_of(guest);
+        host = m && !strcmp(m->guest, guest) ? NULL : host_of_normal(guest);
+        if (!host || !mg_path_stat(host, &st, NULL)) mount_put(guest, path, MOUNT_READ_ONLY | MOUNT_HOST_FILE);
+        free(host);
+        free(guest);
+    }
+}
+
 int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made, const mg_fs_font *fonts, int count, char *said, size_t said_size)
 {
     static const char end[] = "</familyset>";
@@ -226,6 +291,7 @@ int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made,
     char *out, *guest;
     bool found = false;
     int i, used = 0;
+    mg_fs_font *usable;
     if (said && said_size) said[0] = 0;
     if (!guest_root || !list || !made || !fonts || count <= 0) return 0;
     xml = mg_file_read_all(list, &size);
@@ -243,6 +309,7 @@ int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made,
     }
     cap = size + (size_t)count * 320 + 160;
     out = (char *)mg_alloc(cap);
+    usable = (mg_fs_font *)mg_alloc((size_t)count * sizeof(*usable));
     memcpy(out, xml, head);
     n = head;
     n += (size_t)snprintf(out + n, cap - n, "    <!-- The host's own fonts (megler_run_config.host_fonts). -->\n");
@@ -261,9 +328,10 @@ int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made,
         if (said && said_n + 2 < said_size)
             said_n += (size_t)snprintf(said + said_n, said_size - said_n, "%s%s", used ? ", " : "", f->langs);
         if (said && said_n >= said_size) said_n = said_size - 1;
-        used++;
+        usable[used++] = *f;
     }
     if (!used) {
+        free(usable);
         free(out);
         free(xml);
         return 0;
@@ -289,7 +357,9 @@ int mg_fs_host_fonts(const char *guest_root, const char *list, const char *made,
         guest = mg_sprintf("%s/etc/fonts.xml", guest_root);
         mount_put(guest, made, MOUNT_READ_ONLY);
         free(guest);
+        mount_android_font_names(guest_root, usable, used);
     }
+    free(usable);
     return used;
 }
 
@@ -527,6 +597,42 @@ static char *normalize(const char *path)
     return out;
 }
 
+#define APPS_DIR "/data/app/"
+#define APPS_DIR_LEN 10
+static char *(*g_apk_find)(const char *package, void *user);
+static void *g_apk_user;
+static mg_lock g_apk_lock = MG_LOCK_INIT;
+
+void mg_fs_other_apks(char *(*find)(const char *package, void *user), void *user)
+{
+    mg_lock_acquire(&g_apk_lock);
+    g_apk_find = find;
+    g_apk_user = user;
+    mg_lock_release(&g_apk_lock);
+}
+
+static bool other_apk_mount(const char *g)
+{
+    const char *name = g + APPS_DIR_LEN, *end = strchr(name, '/');
+    size_t n = end ? (size_t)(end - name) : strlen(name);
+    char package[160], *guest, *host;
+    bool mounted = false;
+    if (n < 3 || n - 2 >= sizeof(package) || name[n - 2] != '-' || name[n - 1] != '1') return false;
+    memcpy(package, name, n - 2);
+    package[n - 2] = 0;
+    if (!strcmp(package, g_package)) return false;
+    guest = mg_sprintf(APPS_DIR "%s-1/base.apk", package);
+    mg_lock_acquire(&g_apk_lock);
+    if (g_apk_find && !mount_find(guest) && (host = g_apk_find(package, g_apk_user)) != NULL) {
+        mount_put(guest, host, MOUNT_READ_ONLY);
+        free(host);
+        mounted = true;
+    }
+    mg_lock_release(&g_apk_lock);
+    free(guest);
+    return mounted;
+}
+
 static const mount *mount_longest(const char *g)
 {
     const mount *best = NULL;
@@ -553,6 +659,8 @@ static const mount *mount_of(const char *g)
         others_mount();
         best = mount_longest(g);
     }
+    if (g_apk_find && (!best || best->glen < APPS_DIR_LEN) && !strncmp(g, APPS_DIR, APPS_DIR_LEN) && other_apk_mount(g))
+        best = mount_longest(g);
     return best;
 }
 
@@ -696,22 +804,18 @@ static void smaps_details(textbuf *t, u32 size, int prot)
 #define G_SYSTEM_LIB "/system/lib/"
 #endif
 
-/*
- * A loaded library's segments, as the kernel's maps has them: addresses of eight hex digits at least, as many as they take.
- * The app's own libraries are its APK's (/data/app/<package>-1/lib/<isa>/), and Android's own, which the runtime loads from
- * its root (libjavacore.so, libicuuc.so, libcrypto.so and the rest: mg_ld_load_runtime), the system's, where Android keeps
- * them. They were all named the app's: Zona (package 573) looks in maps for libraries in its folder that its APK does not
- * have, called Android's eight "EXTRA .SO FOUND", and was then served the same decoy video for every film.
- */
-static int maps_one(mg_addr bias, const char *name, const void *phdr, unsigned phnum, void *user)
+char *mg_fs_lib_path(const char *name, bool system)
+{
+    return system ? mg_sprintf(G_SYSTEM_LIB "%s", name) :
+                    mg_sprintf("/data/app/%s-1/lib/" G_LIB_ISA "/%s", g_package, name);
+}
+
+static int maps_one(mg_addr bias, const char *path, const void *phdr, unsigned phnum, void *user)
 {
     maps_out *o = (maps_out *)user;
     textbuf *t = o->t;
     const ElfW(Phdr) *ph = (const ElfW(Phdr) *)phdr;
-    const mg_lib *lib = NULL;
     unsigned i;
-    for (i = 0; i < phnum && !lib; i++)
-        if (ph[i].p_type == PT_LOAD) lib = mg_ld_lib_of((const void *)(bias + (mg_addr)ph[i].p_vaddr));
     for (i = 0; i < phnum; i++) {
         mg_addr lo, hi;
         if (ph[i].p_type != PT_LOAD) continue;
@@ -719,11 +823,38 @@ static int maps_one(mg_addr bias, const char *name, const void *phdr, unsigned p
         hi = (mg_addr)MG_ALIGN_UP(ph[i].p_vaddr + ph[i].p_memsz, MG_PAGE);
         tb_add(t, "%08llx-%08llx %c%c%cp %08llx 103:01 %u ", (unsigned long long)(bias + lo), (unsigned long long)(bias + hi), (ph[i].p_flags & PF_R) ? 'r' : '-',
                (ph[i].p_flags & PF_W) ? 'w' : '-', (ph[i].p_flags & PF_X) ? 'x' : '-', (unsigned long long)MG_ALIGN_DOWN(ph[i].p_offset, MG_PAGE), 1000 + i);
-        if (lib && mg_ld_lib_is_runtime(lib)) tb_add(t, G_SYSTEM_LIB "%s\n", name);
-        else tb_add(t, "/data/app/%s-1/lib/" G_LIB_ISA "/%s\n", g_package, name);
+        tb_add(t, "%s\n", path);
         if (o->details) smaps_details(t, (u32)(hi - lo), (int)ph[i].p_flags);
     }
     return 0;
+}
+
+static const char *proc_comm(void)
+{
+    size_t n = strlen(g_package);
+    return n > 15 && strchr(g_package, '.') && !strchr(g_package, '@') ? g_package + n - 15 : g_package;
+}
+
+static void proc_self_stat(textbuf *t)
+{
+    const mg_addr stack = mg_bionic_initial_stack();
+    const char *arg0 = mg_bionic_initial_argv()[0];
+    const mg_addr args_end = (mg_addr)arg0 + strlen(arg0) + 1;
+    const u64 rss = mg_mem_usage();
+    mg_addr start = 0, end = 0;
+    int pid, ppid;
+    if (mg_ld_executable_info(&start, NULL, NULL, NULL)) end = start + MG_PAGE;
+    mg_bionic_process_ids(&pid, &ppid);
+    tb_add(t, "%d (%.15s) R %d %d %d 0 -1 0 0 0 0 0", pid, proc_comm(), ppid, pid, pid);  /* 1..13 */
+    tb_add(t, " %llu 0 0 0 20 0 1 0 %llu %llu %llu %llu",                                 /* 14..25 */
+           (unsigned long long)(mg_process_cpu_ns() / 10000000ull),
+           (unsigned long long)(mg_bionic_process_start_ns() / 10000000ull), (unsigned long long)rss,
+           (unsigned long long)(rss / MG_PAGE), (unsigned long long)(MG_GUEST_LP64 ? ~0ull : 0xffffffffull));
+    tb_add(t, " %llu %llu %llu 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0",                        /* 26..44 */
+           (unsigned long long)start, (unsigned long long)end, (unsigned long long)stack);
+    tb_add(t, " 0 0 0 %llu %llu %llu %llu 0\n",                                            /* 45..52 */
+           (unsigned long long)(mg_addr)arg0, (unsigned long long)args_end,
+           (unsigned long long)args_end, (unsigned long long)args_end);
 }
 
 static int g_open(const char *path, int flags, int mode);
@@ -951,7 +1082,7 @@ static char *synthetic(const char *g, size_t *size)
         tb_add(&t, "Hardware\t: Qualcomm Technologies, Inc MSM\nRevision\t: 0000\nSerial\t\t: 0000000000000000\n");
 #endif
     } else if (!strcmp(g, "/proc/meminfo")) {
-        u64 limit = mg_mem_limit(), used = mg_mem_usage();
+        u64 limit = mg_mem_told(), used = mg_mem_usage(); /* (the flag memory-<MB>'s, else the process's limit) */
         if (!limit) limit = 1024ull * 1024 * 1024;
         tb_add(&t, "MemTotal:       %u kB\nMemFree:        %u kB\nMemAvailable:   %u kB\nBuffers:        0 kB\nCached:         0 kB\n"
                    "SwapTotal:      0 kB\nSwapFree:       0 kB\n",
@@ -983,16 +1114,25 @@ static char *synthetic(const char *g, size_t *size)
     } else if (!strcmp(g, "/proc/self/cmdline")) {
         tb_add(&t, "%s", g_package);
         t.n++;                 /* the terminating NUL is part of the file */
+    } else if (!strcmp(g, "/proc/self/statm")) {
+        /* The process's sizes in pages, the kernel's seven: size, resident, shared, text, lib (0 since Linux 2.6), data and
+           dirty (0 likewise), as status says them in kilobytes (VmExe 20 kB: 5 pages). 2GIS's updater reads it. */
+        const u32 pages = (u32)(mg_mem_usage() >> 12);
+        tb_add(&t, "%u %u 0 5 0 %u 0\n", pages, pages, pages);
+    } else if (!strcmp(g, "/proc/self/stat")) {
+        proc_self_stat(&t);
     } else if (!strcmp(g, "/proc/self/status")) {
         /* The memory lines as the kernel writes them: what the process uses (Windows' count of it) is its resident and
            anonymous size, and its high-water mark the most it has been seen to use. Google Play services' memory metric
            reads VmHWM, and "failed to find: VmHWM" when it was not there (package 576). */
         static volatile u32 hwm_kb;
         u32 rss = (u32)(mg_mem_usage() >> 10), hwm;
+        int pid, ppid;
         if (rss > hwm_kb) hwm_kb = rss;
         hwm = hwm_kb > rss ? hwm_kb : rss;
-        tb_add(&t, "Name:\t%.15s\nState:\tR (running)\nTgid:\t4242\nPid:\t4242\nPPid:\t1\nTracerPid:\t0\nUid:\t10100\t10100\t10100\t10100\n"
-                   "Gid:\t10100\t10100\t10100\t10100\n", g_package);
+        mg_bionic_process_ids(&pid, &ppid);
+        tb_add(&t, "Name:\t%.15s\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t10100\t10100\t10100\t10100\n"
+                   "Gid:\t10100\t10100\t10100\t10100\n", proc_comm(), pid, pid, ppid);
         tb_add(&t, "VmPeak:\t%8u kB\nVmSize:\t%8u kB\nVmLck:\t%8u kB\nVmPin:\t%8u kB\nVmHWM:\t%8u kB\nVmRSS:\t%8u kB\n"
                    "RssAnon:\t%8u kB\nRssFile:\t%8u kB\nRssShmem:\t%8u kB\nVmData:\t%8u kB\nVmStk:\t%8u kB\nVmExe:\t%8u kB\n"
                    "VmLib:\t%8u kB\nVmPTE:\t%8u kB\nVmPMD:\t%8u kB\nVmSwap:\t%8u kB\nThreads:\t1\n",
@@ -1012,6 +1152,9 @@ static char *synthetic(const char *g, size_t *size)
         if (atoi(g + 27) >= cpus) return NULL;
         if (!strcmp(leaf, "cpuinfo_max_freq") || !strcmp(leaf, "scaling_max_freq") || !strcmp(leaf, "scaling_cur_freq")) tb_add(&t, "1800000\n");
         else if (!strcmp(leaf, "cpuinfo_min_freq") || !strcmp(leaf, "scaling_min_freq")) tb_add(&t, "300000\n");
+        /* (The governor of a frequency that is the highest there is at every read, as these leaves say this one is: the
+           kernel's "performance", which keeps it there. CPU-Z shows the governor, and logged FileNotFoundException for it.) */
+        else if (!strcmp(leaf, "scaling_governor")) tb_add(&t, "performance\n");
         else return NULL;
     } else if ((rest = cpu_file(g, &i)) != NULL && (!strncmp(rest, "topology/", 9) || !strcmp(rest, "cpu_capacity"))) {
         /* A processor's place among the others, for code that spreads its threads over the cores by these files: one package
@@ -1038,7 +1181,7 @@ static char *synthetic(const char *g, size_t *size)
 
 /* ----------------------------------------------------- open descriptions */
 
-enum { OBJ_FILE = 1, OBJ_MEM, OBJ_NULL, OBJ_RANDOM, OBJ_PIPE_R, OBJ_PIPE_W, OBJ_EVENT, OBJ_LOG, OBJ_EPOLL, OBJ_DIRFD, OBJ_EXT, OBJ_TIMER, OBJ_INOTIFY };
+enum { OBJ_FILE = 1, OBJ_MEM, OBJ_NULL, OBJ_RANDOM, OBJ_PIPE_R, OBJ_PIPE_W, OBJ_EVENT, OBJ_LOG, OBJ_EPOLL, OBJ_DIRFD, OBJ_EXT, OBJ_TIMER, OBJ_INOTIFY, OBJ_FIFO };
 
 #define PIPE_CAP 65536u
 
@@ -1046,6 +1189,10 @@ typedef struct pipe_buf {
     u8 data[PIPE_CAP];
     u32 head, count;
     int readers, writers;
+    i32 writes;                    /* writes that put something in it, under g_io_lock: each an edge for EPOLLET (epoll_check) */
+    mg_file *node;
+    struct pipe_buf *next;
+    u32 read_opens, write_opens;
 } pipe_buf;
 
 typedef struct epoll_item {
@@ -1065,10 +1212,14 @@ typedef struct gobj {
     int flags;                     /* the guest's O_* flags */
     mg_file *file;
     char *path;                    /* guest path, for files and directories */
+    const mg_lib *db_locker;        /* First caller image of a database lock; protected by g_io_lock. */
+    bool db_sqlite, db_warned;
     u8 *mem;
     size_t mem_size;
     u64 pos;
     pipe_buf *pipe;
+    u32 fifo_seen;
+    unsigned fifo_mode;
     u64 counter;                   /* eventfd */
     bool semaphore;
     /* timerfd: when it next expires, on the monotonic clock (0: disarmed); its interval; the expirations not read yet */
@@ -1081,7 +1232,7 @@ typedef struct gobj {
     int nitems, epoll_next;
     const mg_fd_ops *ops;          /* OBJ_EXT: another module's object (a socket) */
     void *ext;
-    volatile i32 io_seq;           /* OBJ_EXT: the app's calls on it that have ended (epoll_check, EPOLLET) */
+    volatile i32 io_seq;           /* OBJ_EXT: the app's calls on it that have ended; OBJ_EVENT: its writes (epoll_check, EPOLLET) */
     /* OBJ_MEM made as shared memory (mg_fd_shm_create): writable, resized by ftruncate, and the protection mmap allows. */
     bool shm;
     int shm_prot;
@@ -1111,6 +1262,60 @@ typedef struct gobj {
 #define G_O_TRUNC 01000
 #define G_O_APPEND 02000
 #define G_O_NONBLOCK 04000
+
+static bool pipe_reads(const gobj *o)
+{
+    return o->type == OBJ_PIPE_R || (o->type == OBJ_FIFO && (o->flags & G_O_ACCMODE) != 1);
+}
+
+static bool pipe_writes(const gobj *o)
+{
+    return o->type == OBJ_PIPE_W || (o->type == OBJ_FIFO && (o->flags & G_O_ACCMODE) != 0);
+}
+
+static pipe_buf *g_fifo_pipes;
+static mg_lock g_fifo_fs_lock = MG_LOCK_INIT;
+static const char k_fifo_marker[] = "\x89Megler FIFO\r\n\x1a\n";
+#define FIFO_NODE_SIZE (sizeof(k_fifo_marker) - 1 + 2)
+
+static bool fifo_private(const char *g)
+{
+    const mount *private = mount_longest(g_internal), *target = mount_longest(g);
+    if (!private || !target || !private->host || !target->host
+        || target->link || target->other || target->read_only || target->host_file) return false;
+    if (!strcmp(private->host, target->host)) return true;
+    return !strcmp(target->guest, "/tmp") || !strcmp(target->guest, "/data/local/tmp");
+}
+
+static mg_file *fifo_node_locked(const char *g, const char *h, const mg_stat *st, unsigned *mode)
+{
+    unsigned char bytes[FIFO_NODE_SIZE];
+    mg_stat current;
+    mg_file *f = NULL;
+    if (!h || st->is_dir || (st->size && st->size != FIFO_NODE_SIZE) ||
+        !fifo_private(g) || mg_path_is_foreign(h)) return NULL;
+    if (!mg_path_stat(h, &current, NULL) || current.is_dir || current.size != FIFO_NODE_SIZE) return NULL;
+    f = mg_file_open(h, MG_O_READ, NULL);
+    if (!f) return NULL;
+    if (mg_file_pread(f, bytes, sizeof(bytes), 0, NULL) != (i64)sizeof(bytes)
+        || memcmp(bytes, k_fifo_marker, sizeof(k_fifo_marker) - 1) != 0 || bytes[sizeof(bytes)-1] > 1) {
+        mg_file_close(f);
+        return NULL;
+    }
+    *mode = bytes[sizeof(bytes)-2] | ((unsigned)bytes[sizeof(bytes)-1] << 8);
+    return f;
+}
+
+static mg_file *fifo_node(const char *g, const char *h, const mg_stat *st, unsigned *mode)
+{
+    mg_file *node;
+    mg_lock_acquire(&g_fifo_fs_lock);
+    node = fifo_node_locked(g, h, st, mode);
+    mg_lock_release(&g_fifo_fs_lock);
+    return node;
+}
+
+static int fifo_open(gobj *o, mg_file *node);
 /* (The one of these that is the processor's: ARM's and arm64's 040000, the x86s' 0200000, where 040000 is O_DIRECT.) */
 #define G_O_DIRECTORY (MG_ARCH_X86_64 || MG_ARCH_X86 ? 0200000 : 040000)
 #define G_O_CLOEXEC 02000000
@@ -1312,22 +1517,37 @@ static void obj_destroy(gobj *o)
     free(o);
 }
 
+static pipe_buf *pipe_drop_locked(gobj *o)
+{
+    pipe_buf *p = o->pipe;
+    if (pipe_reads(o)) p->readers--;
+    if (pipe_writes(o)) p->writers--;
+    wake_for(o);
+    if (p->readers || p->writers) return NULL;
+    if (p->node) {
+        pipe_buf **link = &g_fifo_pipes;
+        while (*link != p) link = &(*link)->next;
+        *link = p->next;
+    }
+    return p;
+}
+
+static void pipe_free(pipe_buf *p)
+{
+    if (p && p->node) mg_file_close(p->node);
+    free(p);
+}
+
 static void fd_put(gobj *o)
 {
     bool last;
     pipe_buf *p = NULL;
     mg_lock_acquire(&g_io_lock);
     last = mg_atomic_add(&o->refs, -1) == 0;
-    if (last && o->pipe) {
-        p = o->pipe;
-        if (o->type == OBJ_PIPE_R) p->readers--;
-        else p->writers--;
-        if (p->readers || p->writers) p = NULL;
-        wake_for(o);
-    }
+    if (last && o->pipe) p = pipe_drop_locked(o);
     mg_lock_release(&g_io_lock);
     if (last) {
-        free(p);
+        pipe_free(p);
         obj_destroy(o);
     }
 }
@@ -1403,6 +1623,26 @@ int mg_fd_open_host(const char *host_path, int host_flags)
     fd = fd_new(o);
     if (fd < 0) obj_destroy(o);
     return fd;
+}
+
+int mg_fd_lock_file(int fd, unsigned wait_ms)
+{
+    gobj *o = fd_get(fd);
+    if (!o) return GE_BADF;
+    int error = MG_E_ACCESS;
+    if (o->type == OBJ_FILE && (o->flags & G_O_ACCMODE) != 0) {
+        u64 deadline = mg_time_monotonic_ns() + 1000000ull * wait_ms;
+        do {
+            if (mg_file_lock_required(o->file, &error)) {
+                fd_put(o);
+                return 0;
+            }
+            if (error != MG_E_BUSY || mg_time_monotonic_ns() >= deadline) break;
+            mg_sleep_ns(10000000ull);
+        } while (true);
+    }
+    fd_put(o);
+    return mg_errno_of(error);
 }
 
 #if !defined(_WIN32) && !defined(MG_CORE_ELF)
@@ -1492,6 +1732,96 @@ static void file_said(const char *what, const char *path, long result, const voi
 #endif
 #define FILE_SAID(what, path, result) file_said(what, path, (long)(result), FILE_CALLER())
 
+static volatile i32 g_db_lines, g_db_saw_unnamed;
+
+/* Primary database or its WAL, SHM index, or rollback journal. */
+static int db_kind(const char *path)
+{
+    static const char *const db[] = { ".db", ".sqlite", ".sqlite3" };
+    static const char *const aux[] = { "-wal", "-shm", "-journal" };
+    size_t i, n, base;
+    if (!path) return 0;
+    n = base = strlen(path);
+    for (i = 0; i < MG_COUNT(aux); i++) {
+        size_t len = strlen(aux[i]);
+        if (n > len && !memcmp(path + n - len, aux[i], len)) {
+            base -= len;
+            break;
+        }
+    }
+    for (i = 0; i < MG_COUNT(db); i++) {
+        size_t len = strlen(db[i]);
+        if (base > len && !memcmp(path + base - len, db[i], len)) return base == n ? 1 : 2;
+    }
+    return 0;
+}
+
+static bool db_line(void)
+{
+    i32 n = mg_atomic_add(&g_db_lines, 0);
+    while (n < 40) {
+        i32 was = mg_atomic_cas(&g_db_lines, n, n + 1);
+        if (was == n) return true;
+        n = was;
+    }
+    return false;
+}
+
+static bool db_is_file(const gobj *o)
+{
+    bool sqlite;
+    if (!o->path) return false;
+    if (db_kind(o->path)) return true;
+    mg_lock_acquire(&g_io_lock);
+    sqlite = o->db_sqlite;
+    mg_lock_release(&g_io_lock);
+    return sqlite;
+}
+
+static void db_check_write(const gobj *o, u32 want, i64 got, int err)
+{
+    if (got < (i64)want && db_is_file(o) && db_line())
+        mg_warn("sqlite io: write of %u bytes to %s returned %lld (errno %d)",
+                (unsigned)want, o->path, (long long)got, got < 0 ? mg_errno_of(err) : 0);
+}
+
+typedef struct db_snapshot {
+    u64 dev, id;
+    int opened;
+} db_snapshot;
+
+static db_snapshot db_open_at(const char *host, const char *guest)
+{
+    db_snapshot at = {0};
+    int i, kind = db_kind(guest);
+    if (!host || kind == 2 || (!kind && !mg_atomic_add(&g_db_saw_unnamed, 0)) ||
+        !mg_path_file_id(host, &at.dev, &at.id)) return at;
+    mg_lock_acquire(&g_io_lock);
+    for (i = 0; i < MAX_FDS; i++) {
+        const gobj *o = g_fds[i];
+        u64 dev, id;
+        if (o && o->type == OBJ_FILE && (kind == 1 || o->db_sqlite) &&
+            mg_file_id(o->file, &dev, &id) && dev == at.dev && id == at.id) at.opened++;
+    }
+    mg_lock_release(&g_io_lock);
+    return at;
+}
+
+static bool db_still_at(db_snapshot at, const char *host)
+{
+    u64 dev, id;
+    return mg_path_file_id(host, &dev, &id) && dev == at.dev && id == at.id;
+}
+
+static bool db_unlink(const char *host, const char *guest, int *err)
+{
+    db_snapshot at = db_open_at(host, guest);
+    if (!mg_path_remove(host, err)) return false;
+    if (at.opened && !db_still_at(at, host) && db_line())
+        mg_warn("sqlite io: %s unlinked with %d open descriptor(s)", guest, at.opened);
+    return true;
+}
+
 /*
  * A file opened over and over: the first 200 opens of one path within 10 s are said once, with the Java frames of the
  * thread that opened it last (mg_core_thread_detail), as an app's loop shows itself (Google Play services read its module
@@ -1561,9 +1891,12 @@ static int g_open(const char *path, int flags, int mode)
         o->mem_size = n;
         o->type = OBJ_MEM;
     } else {
-        bool is_dir, asked = true, read_only = false, existed = true;
+        bool is_dir, asked = true, read_only = false, existed = true, guarded;
+        mg_file *node = NULL;
         int why = 0;
         h = host_of_normal(g);
+        guarded = h && fifo_private(g) && !mg_path_is_foreign(h);
+        if (guarded) mg_lock_acquire(&g_fifo_fs_lock);
         /*
          * Whether it is a directory decides the rest, and an ordinary path is asked first. A foreign one is not: asking costs it a
          * call to whoever owns it (on a phone, Windows' broker), and so does opening. It is opened as a file, and the answer to
@@ -1577,6 +1910,7 @@ static int g_open(const char *path, int flags, int mode)
         } else if (mg_path_stat(h, &st, NULL)) {
             is_dir = st.is_dir;
             read_only = st.read_only;
+            if (guarded) node = fifo_node_locked(g, h, &st, &o->fifo_mode);
         } else {
             /* (A directory that is only the way to a mount is one with nothing of the host's behind it.) */
             is_dir = leads_to_mount(g);
@@ -1587,7 +1921,17 @@ static int g_open(const char *path, int flags, int mode)
         if (!why && !is_dir && acc && read_only) why = GE_ACCES;
         /* Nor is a file of the host's own, which Android has on a file system mounted read-only (/system). */
         if (!why && !is_dir && (acc || (flags & (G_O_TRUNC | G_O_CREAT))) && in_fixed_file(g)) why = GE_ROFS;
-        if (!why && !is_dir) {
+        if (!why && node) {
+            if ((flags & (G_O_CREAT | G_O_EXCL)) == (G_O_CREAT | G_O_EXCL)) why = GE_EXIST;
+            else if (acc == G_O_ACCMODE) why = GE_INVAL;
+            else if ((acc != 1 && !(o->fifo_mode & 0400)) || (acc != 0 && !(o->fifo_mode & 0200))) why = GE_ACCES;
+            else {
+                mg_lock_release(&g_fifo_fs_lock);
+                guarded = false;
+                why = fifo_open(o, node);
+                node = NULL;
+            }
+        } else if (!why && !is_dir) {
             if (acc == 0) hf = MG_O_READ;
             else if (acc == 1) hf = MG_O_WRITE;
             else hf = MG_O_READ | MG_O_WRITE;
@@ -1604,6 +1948,8 @@ static int g_open(const char *path, int flags, int mode)
             if (acc) why = GE_ISDIR;
             else o->type = OBJ_DIRFD;
         }
+        if (guarded) mg_lock_release(&g_fifo_fs_lock);
+        if (node) mg_file_close(node);
         free(h);
         if (why) {
             obj_destroy(o);
@@ -1619,7 +1965,7 @@ static int g_open(const char *path, int flags, int mode)
     }
     fd = fd_new(o);
     if (fd < 0) {
-        obj_destroy(o);
+        fd_put(o);
         return -1;
     }
     if (flags & G_O_CLOEXEC) g_cloexec[fd] = 1;
@@ -1652,7 +1998,7 @@ static int g_creat(const char *path, int mode) { return g_open(path, 1 | G_O_CRE
 static int g_open_2(const char *path, int flags) { return g_open(path, flags, 0); }
 static int g_openat_2(int dirfd, const char *path, int flags) { return g_openat(dirfd, path, flags, 0); }
 
-static int g_close(int fd)
+static int close_selected(int fd, const gobj *held)
 {
     gobj *o;
     io_init();
@@ -1662,7 +2008,8 @@ static int g_close(int fd)
     }
     mg_lock_acquire(&g_io_lock);
     o = g_fds[fd];
-    g_fds[fd] = NULL;
+    if (held && o != held) o = NULL;
+    else g_fds[fd] = NULL;
     mg_lock_release(&g_io_lock);
     if (!o) {
         mg_set_errno(GE_BADF);
@@ -1670,6 +2017,13 @@ static int g_close(int fd)
     }
     fd_put(o);
     return 0;
+}
+
+static int g_close(int fd) { return close_selected(fd, NULL); }
+int mg_fd_close_held(int fd, void *held)
+{
+    if (!held) { mg_set_errno(GE_BADF); return -1; }
+    return close_selected(fd, held);
 }
 
 /* ------------------------------------------------------------ read, write */
@@ -1825,9 +2179,12 @@ static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
     case OBJ_RANDOM:
         mg_random(buf, n);
         return (i32)n;
-    case OBJ_PIPE_R: {
+    case OBJ_PIPE_R: case OBJ_FIFO: {
         pipe_buf *p = o->pipe;
         u32 got = 0;
+        if (!pipe_reads(o)) { mg_set_errno(GE_BADF); return -1; }
+        if (o->type == OBJ_FIFO && positioned) { mg_set_errno(GE_SPIPE); return -1; }
+        if (o->type == OBJ_FIFO && !n) return 0;
         mg_lock_acquire(&g_io_lock);
         while (!p->count) {
             if (!p->writers) {
@@ -1839,7 +2196,11 @@ static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
                 mg_set_errno(GE_AGAIN);
                 return -1;
             }
-            io_wait_for(o, 0);
+            if (io_wait_for(o, 0) == MG_FD_INTERRUPTED && o->type == OBJ_FIFO) {
+                mg_lock_release(&g_io_lock);
+                mg_set_errno(GE_INTR);
+                return -1;
+            }
         }
         while (got < n && p->count) {
             ((u8 *)buf)[got++] = p->data[p->head];
@@ -1938,6 +2299,7 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
     }
     case OBJ_FILE:
         r = positioned ? mg_file_pwrite(o->file, buf, n, offset, &err) : mg_file_write(o->file, buf, n, &err);
+        db_check_write(o, n, r, err);
         if (r < 0) {
             mg_set_errno(mg_errno_of(err));
         } else if (r > 0 && mg_mem_file_copies()) {
@@ -1969,30 +2331,47 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
         mg_lock_release(&g_io_lock);
         return (i32)n;
     }
-    case OBJ_PIPE_W: {
+    case OBJ_PIPE_W: case OBJ_FIFO: {
         pipe_buf *p = o->pipe;
-        u32 put = 0;
+        u32 put = 0, sequenced = 0;
+        bool fifo = o->type == OBJ_FIFO;
+        if (!pipe_writes(o)) { mg_set_errno(GE_BADF); return -1; }
+        if (fifo && positioned) { mg_set_errno(GE_SPIPE); return -1; }
         mg_lock_acquire(&g_io_lock);
         while (put < n) {
             if (!p->readers) {
                 mg_lock_release(&g_io_lock);
+                if (fifo) {
+                    mg_signal_send(mg_gthread_self(), 13); /* SIGPIPE */
+                    mg_signals_check();
+                }
                 mg_set_errno(GE_PIPE);
                 return put ? (i32)put : -1;
             }
-            if (p->count == PIPE_CAP) {
+            if (p->count == PIPE_CAP || (fifo && n <= 4096 && PIPE_CAP - p->count < n - put)) {
                 if (o->flags & G_O_NONBLOCK) {
                     mg_lock_release(&g_io_lock);
                     if (put) return (i32)put;
                     mg_set_errno(GE_AGAIN);
                     return -1;
                 }
+                if (fifo && put != sequenced) {
+                    p->writes++;
+                    sequenced = put;
+                }
                 wake_for(o);
-                io_wait_for(o, 0);
+                if (io_wait_for(o, 0) == MG_FD_INTERRUPTED && fifo) {
+                    mg_lock_release(&g_io_lock);
+                    if (put) return (i32)put;
+                    mg_set_errno(GE_INTR);
+                    return -1;
+                }
                 continue;
             }
             p->data[(p->head + p->count) % PIPE_CAP] = ((const u8 *)buf)[put++];
             p->count++;
         }
+        if (put != sequenced) p->writes++;
         wake_for(o);
         mg_lock_release(&g_io_lock);
         return (i32)put;
@@ -2006,6 +2385,7 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
         memcpy(&v, buf, 8);
         mg_lock_acquire(&g_io_lock);
         o->counter += v;
+        o->io_seq++;
         wake_for(o);
         mg_lock_release(&g_io_lock);
         return 8;
@@ -2092,6 +2472,7 @@ i32 mg_fd_held_pwrite(void *held, const void *buf, u32 n, u64 offset)
     if (!o) return -1;
     if (o->type != OBJ_FILE) return obj_write(o, buf, n, true, offset);
     r = mg_file_pwrite(o->file, buf, n, offset, &err);
+    db_check_write(o, n, r, err);
     if (r < 0) mg_set_errno(mg_errno_of(err));
     return (i32)r;
 }
@@ -2359,7 +2740,11 @@ static int g_ftruncate64(int fd, i64 size)
         return r;
     }
     if (o->type != OBJ_FILE) mg_set_errno(GE_INVAL);
-    else if (!mg_file_truncate(o->file, (u64)size, &err)) mg_set_errno(mg_errno_of(err));
+    else if (!mg_file_truncate(o->file, (u64)size, &err)) {
+        if (db_is_file(o) && db_line())
+            mg_warn("sqlite io: cannot resize %s to %lld bytes (errno %d)", o->path, (long long)size, mg_errno_of(err));
+        mg_set_errno(mg_errno_of(err));
+    }
     else r = 0;
     if (!r && g_ino_watches) ino_path(o->path, G_IN_MODIFY, 0, false);
     fd_put(o);
@@ -2382,7 +2767,8 @@ static int g_posix_fadvise(int fd, goff offset, goff len, int advice) { return g
 static int g_fsync(int fd)
 {
     WITH_FD(fd, o, -1)
-    if (o->type == OBJ_FILE) mg_file_sync(o->file);
+    if (o->type == OBJ_FILE && !mg_file_sync(o->file) && (o->flags & G_O_ACCMODE) && db_is_file(o) && db_line())
+        mg_warn("sqlite io: cannot flush %s (fsync still returns 0)", o->path);
     fd_put(o);
     return 0;
 }
@@ -2440,6 +2826,7 @@ typedef struct g_stat {
 #endif
 
 #define G_S_IFREG 0100000u
+#define G_S_IFLNK 0120000u
 #define G_S_IFDIR 0040000u
 #define G_S_IFCHR 0020000u
 #define G_S_IFIFO 0010000u
@@ -2484,6 +2871,17 @@ static void fill_special(g_stat *out, u32 mode, u64 size, const char *gpath)
     out->st_mode = mode;
 }
 
+static void fill_fifo(g_stat *out, const mg_stat *st, const char *path, unsigned mode)
+{
+    fill_stat(out, st, path);
+    out->st_mode = G_S_IFIFO | (st->read_only ? mode & ~0222u : mode);
+    out->st_size = out->st_blocks = 0;
+    out->st_ino = st->id ? st->id : out->st_ino;
+#if !MG_GUEST_LP64
+    out->st_ino32 = (u32)out->st_ino;
+#endif
+}
+
 /*
  * ashmem's character device, misc 10:58 here: /dev/ashmem, and every region of shared memory, which is what
  * ASharedMemory_create gives on Android. libcutils' ashmem code (Chromium has a copy) takes a descriptor for a region only
@@ -2496,6 +2894,9 @@ static void fill_ashmem(g_stat *out, u64 size, const char *gpath)
     out->st_rdev = G_ASHMEM_RDEV;
 }
 
+static int g_fstat(int fd, g_stat *out);
+static int fd_link_number(const char *path);
+
 static int g_stat_path(const char *path, g_stat *out)
 {
     char *g, *h;
@@ -2506,6 +2907,11 @@ static int g_stat_path(const char *path, g_stat *out)
     if (!path || !*path) {
         mg_set_errno(GE_NOENT);
         return -1;
+    }
+    /* A descriptor's link in /proc/self/fd, followed: what the descriptor is (fstat), as Linux follows it. */
+    if (!strncmp(path, "/proc/", 6) && strstr(path, "/fd/")) {
+        int fd = fd_link_number(path);
+        if (fd >= 0) return g_fstat(fd, out);
     }
     g = normalize(path);
     if (!strncmp(g, "/dev/", 5) && (!strcmp(g, "/dev/null") || !strcmp(g, "/dev/zero") || !strcmp(g, "/dev/urandom") || !strcmp(g, "/dev/random"))) {
@@ -2539,10 +2945,74 @@ static int g_stat_path(const char *path, g_stat *out)
         free(g);
         return -1;
     }
-    fill_stat(out, &st, g);
+    {
+        unsigned mode;
+        mg_file *node = fifo_node(g, h, &st, &mode);
+        if (node && mg_file_stat(node, &st)) fill_fifo(out, &st, g, mode);
+        else fill_stat(out, &st, g);
+        if (node) mg_file_close(node);
+    }
     free(h);
     free(g);
     return 0;
+}
+
+/*
+ * The links of /proc/self/fd (under the process's number and /proc/thread-self too, which normalize makes /proc/self): the
+ * number of the descriptor `path` names, or -1 for any other path.
+ */
+static int fd_link_number(const char *path)
+{
+    char *g = path && *path ? normalize(path) : NULL;
+    int fd = -1;
+    if (g && !strncmp(g, "/proc/self/fd/", 14) && g[14]) {
+        const char *p = g + 14;
+        long v = 0;
+        for (; *p >= '0' && *p <= '9' && v < 1000000; p++) v = v * 10 + (*p - '0');
+        if (!*p) fd = (int)v;
+    }
+    free(g);
+    return fd;
+}
+
+/*
+ * The one symbolic link there is: the process's executable, /proc/self/exe (and under the process's number, and
+ * /proc/thread-self), which readlink, below, reads -- and those of the descriptors in /proc/self/fd (fd_link).
+ */
+static bool is_exe_link(const char *path)
+{
+    char *g = path && *path ? normalize(path) : NULL;
+    bool is = g && !strcmp(g, "/proc/self/exe");
+    free(g);
+    return is;
+}
+
+/*
+ * lstat, which does not follow a link: of that one, a link's answer, as Linux gives it for a /proc link (all may follow
+ * it, its size 0); of anything else, stat's. It said "no such file" of a link readlink read. Dart's runtime
+ * (Platform.resolvedExecutable) asks lstat whether /proc/self/exe is a link before it reads it, takes its own -1 for a
+ * length, and copies that many bytes: LocalSend's Flutter engine ended there, in memcpy, three seconds into its start.
+ * (What the link names is no file here: stat, which follows it, finds none.)
+ */
+static int g_lstat_path(const char *path, g_stat *out)
+{
+    int fd = fd_link_number(path);
+    if (is_exe_link(path)) {
+        fill_special(out, G_S_IFLNK | 0777, 0, "/proc/self/exe");
+        return 0;
+    }
+    if (fd >= 0) {
+        /* (a descriptor's link, of a descriptor that is open: Linux's are lrwx------, 64 bytes) */
+        gobj *o = fd_get(fd);
+        if (!o) {
+            mg_set_errno(GE_NOENT);
+            return -1;
+        }
+        fd_put(o);
+        fill_special(out, G_S_IFLNK | 0700, 64, path);
+        return 0;
+    }
+    return g_stat_path(path, out);
 }
 
 static int g_fstat(int fd, g_stat *out)
@@ -2565,6 +3035,10 @@ static int g_fstat(int fd, g_stat *out)
         break;
     case OBJ_DIRFD: fill_special(out, G_S_IFDIR | 0771, 4096, o->path); break;
     case OBJ_PIPE_R: case OBJ_PIPE_W: fill_special(out, G_S_IFIFO | 0600, 0, "pipe"); break;
+    case OBJ_FIFO:
+        if (mg_file_stat(o->pipe->node, &st)) fill_fifo(out, &st, o->path, o->fifo_mode);
+        else { mg_set_errno(GE_IO); r = -1; }
+        break;
     case OBJ_EXT:
         if (o->ops->file_type) {
             fill_special(out, o->ops->file_type | 0777, 0, "ext");
@@ -2577,25 +3051,20 @@ static int g_fstat(int fd, g_stat *out)
     return r;
 }
 
+static char *path_at(int dirfd, const char *path);
+
 static int g_fstatat(int dirfd, const char *path, g_stat *out, int flags)
 {
-    (void)flags;
-    if (dirfd != -100 && path && path[0] != '/') {
-        gobj *d = fd_get(dirfd);
-        char *full;
-        int r;
-        if (!d || !d->path) {
-            if (d) fd_put(d);
-            mg_set_errno(GE_BADF);
-            return -1;
-        }
-        full = mg_sprintf("%s/%s", d->path, path);
-        fd_put(d);
-        r = g_stat_path(full, out);
-        free(full);
-        return r;
-    }
-    return g_stat_path(path, out);
+    char *full;
+    int r;
+    if ((flags & 0x1000) && path && !*path) return dirfd == -100 ? g_stat_path(".", out) : g_fstat(dirfd, out);
+    if (dirfd == -100 || (path && path[0] == '/'))
+        return (flags & 0x100) ? g_lstat_path(path, out) : g_stat_path(path, out);
+    full = path_at(dirfd, path);
+    if (!full) return -1;
+    r = (flags & 0x100) ? g_lstat_path(full, out) : g_stat_path(full, out);
+    free(full);
+    return r;
 }
 
 /*
@@ -2773,13 +3242,51 @@ static void ino_removed(const char *g, bool dir)
     ino_self(g, G_IN_DELETE_SELF, dir);
 }
 
-PATH_OP(g_unlink, GE_BUSY, mg_path_remove(h, &err), ino_removed(g, false))
+PATH_OP(g_unlink, GE_BUSY, db_unlink(h, g, &err), ino_removed(g, false))
 PATH_OP(g_rmdir, GE_BUSY, mg_path_rmdir(h, &err), ino_removed(g, true))
 PATH_OP(mkdir_host, GE_EXIST, mg_path_mkdir(h, &err), ino_path(g, G_IN_CREATE, 0, true))
 
+static char *path_at(int dirfd, const char *path)
+{
+    gobj *d;
+    char *full = NULL;
+    if (!path || !*path) {
+        mg_set_errno(path ? GE_NOENT : GE_FAULT);
+        return NULL;
+    }
+    if (dirfd == -100 || path[0] == '/') return mg_strdup(path);
+    d = fd_get(dirfd);
+    if (!d) {
+        mg_set_errno(GE_BADF);
+        return NULL;
+    }
+    if (d->type == OBJ_DIRFD && d->path) full = mg_sprintf("%s/%s", d->path, path);
+    fd_put(d);
+    if (!full) mg_set_errno(GE_NOTDIR);
+    return full;
+}
+
 static int g_mkdir(const char *path, int mode) { (void)mode; return mkdir_host(path); }
-static int g_mkdirat(int dirfd, const char *path, int mode) { (void)dirfd; (void)mode; return mkdir_host(path); }
-static int g_unlinkat(int dirfd, const char *path, int flags) { (void)dirfd; return (flags & 0x200) ? g_rmdir(path) : g_unlink(path); }
+static int g_mkdirat(int dirfd, const char *path, int mode)
+{
+    char *full = path_at(dirfd, path);
+    int r = full ? g_mkdir(full, mode) : -1;
+    free(full);
+    return r;
+}
+static int g_unlinkat(int dirfd, const char *path, int flags)
+{
+    char *full;
+    int r;
+    if (flags & ~0x200) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    full = path_at(dirfd, path);
+    r = !full ? -1 : (flags & 0x200) ? g_rmdir(full) : g_unlink(full);
+    free(full);
+    return r;
+}
 
 static int g_remove(const char *path)
 {
@@ -2796,6 +3303,7 @@ static int g_rename(const char *from, const char *to)
     int err = 0, why;
     bool ok, replaced = false;
     mg_stat st;
+    db_snapshot source = {0}, target = {0};
     if (!from || !*from || !to || !*to) {
         mg_set_errno(GE_NOENT);
         return -1;
@@ -2806,11 +3314,28 @@ static int g_rename(const char *from, const char *to)
     if (!why) why = fixed_name(gb, GE_BUSY);
     a = why ? NULL : host_of_normal(ga);
     b = why ? NULL : host_of_normal(gb);
+    if (a && b && fifo_private(ga) && (!fifo_private(gb) || mg_path_is_foreign(b)) &&
+        mg_path_stat(a, &st, NULL)) {
+        unsigned mode;
+        mg_file *node = fifo_node(ga, a, &st, &mode);
+        if (node) {
+            mg_file_close(node);
+            why = GE_XDEV;
+        }
+    }
     /* (Whether a name is replaced, for the watches of what it named: asked only when there are watches.) */
     if (g_ino_watches && a && b && strcmp(ga, gb)) replaced = mg_path_stat(b, &st, NULL);
+    if (!why && a && b && strcmp(a, b)) {
+        source = db_open_at(a, ga);
+        target = db_open_at(b, gb);
+    }
     /* (Between a link and anything else the host layer says EXDEV, as between two file systems: the app copies and removes.) */
-    ok = a && b && mg_path_rename(a, b, &err);
+    ok = !why && a && b && mg_path_rename(a, b, &err);
     if (!ok) mg_set_errno(why ? why : a && b ? mg_errno_of(err) : GE_ACCES);
+    if (ok && source.opened && db_still_at(source, b) && !db_still_at(source, a) && db_line())
+        mg_warn("sqlite io: %s renamed to %s with %d open descriptor(s)", ga, gb, source.opened);
+    if (ok && target.opened && !db_still_at(target, b) && db_line())
+        mg_warn("sqlite io: %s replaced by %s with %d open descriptor(s)", gb, ga, target.opened);
     if (ok && g_ino_watches && strcmp(ga, gb)) ino_renamed(ga, gb, mg_path_stat(b, &st, NULL) && st.is_dir, replaced);
     free(ga);
     free(gb);
@@ -2818,12 +3343,22 @@ static int g_rename(const char *from, const char *to)
     free(b);
     return ok ? 0 : -1;
 }
-static int g_renameat(int d1, const char *from, int d2, const char *to) { (void)d1; (void)d2; return g_rename(from, to); }
+static int g_renameat(int d1, const char *from, int d2, const char *to)
+{
+    char *a = path_at(d1, from), *b = a ? path_at(d2, to) : NULL;
+    int r = a && b ? g_rename(a, b) : -1;
+    free(a);
+    free(b);
+    return r;
+}
 
 static int g_truncate(const char *path, goff size)
 {
-    int fd = g_open(path, 1, 0), r;
-    if (fd < 0) return -1;
+    int fd = g_open(path, 1 | G_O_NONBLOCK, 0), r;
+    if (fd < 0) {
+        if (*mg_errno_ptr() == GE_NXIO) mg_set_errno(GE_INVAL);
+        return -1;
+    }
     r = g_ftruncate(fd, size);
     g_close(fd);
     return r;
@@ -2885,11 +3420,60 @@ static char *g_realpath(const char *path, char *out)
     return out;
 }
 
+/*
+ * What a descriptor's link in /proc/self/fd names, as Linux says it: the path a file or a folder was opened by, a pipe's,
+ * socket's or anonymous inode's kind (with a number of the pipe's or socket's own), /dev/null for the standard streams an
+ * app's process has; -1 with ENOENT for a number that is no open descriptor, which has no link. Apps read it to know what
+ * they opened: MT Manager's protection library opens its own APK by a system call of its own and reads that descriptor's
+ * link to see that it is the APK the package manager names; with EINVAL, the answer for every link but the executable's,
+ * it registered none of its native methods, and the first of its classes whose static initialiser is one ended the app
+ * (issue #36).
+ */
+static gssize fd_link(int fd, char *buf, size_t n)
+{
+    char made[64];
+    const char *text = NULL;
+    size_t len;
+    gobj *o = fd_get(fd);
+    if (!o) {
+        mg_set_errno(GE_NOENT);
+        return -1;
+    }
+    switch (o->type) {
+    case OBJ_FILE: case OBJ_DIRFD: case OBJ_MEM: case OBJ_FIFO: text = o->path; break;
+    case OBJ_RANDOM: text = "/dev/urandom"; break;
+    case OBJ_PIPE_R: case OBJ_PIPE_W:
+        snprintf(made, sizeof(made), "pipe:[%u]", (unsigned)(((mg_addr)o->pipe >> 4) & 0x7fffffff));
+        text = made;
+        break;
+    case OBJ_EVENT: text = "anon_inode:[eventfd]"; break;
+    case OBJ_EPOLL: text = "anon_inode:[eventpoll]"; break;
+    case OBJ_TIMER: text = "anon_inode:[timerfd]"; break;
+    case OBJ_INOTIFY: text = "anon_inode:inotify"; break;
+    case OBJ_EXT:
+        if (o->ops && o->ops->file_type == 0140000u) {
+            snprintf(made, sizeof(made), "socket:[%u]", (unsigned)(((mg_addr)o->ext >> 4) & 0x7fffffff));
+            text = made;
+        }
+        break;
+    default: break;
+    }
+    if (!text) text = "/dev/null";
+    len = strlen(text);
+    if (len > n) len = n;
+    memcpy(buf, text, len);
+    fd_put(o);
+    return (gssize)len;
+}
+
 static gssize g_readlink(const char *path, char *buf, size_t n)
 {
+    int fd;
+    /* A descriptor's link in /proc/self/fd (fd_link). */
+    if (path && !strncmp(path, "/proc/", 6) && strstr(path, "/fd/") && (fd = fd_link_number(path)) >= 0) return fd_link(fd, buf, n);
     /* The one link code reads: its own executable, the zygote of the ABI's width. */
-    if (path && !strcmp(path, "/proc/self/exe")) {
-        const char *exe = MG_GUEST_LP64 ? "/system/bin/app_process64" : "/system/bin/app_process32";
+    if (is_exe_link(path)) {
+        const char *exe = mg_ld_executable_path();
         size_t len = strlen(exe);
         if (len > n) len = n;
         memcpy(buf, exe, len);
@@ -2908,14 +3492,44 @@ static int g_fail_link(const char *a, const char *b)
     mg_set_errno(GE_PERM);
     return -1;
 }
-/*
- * And their *at forms, which Flutter's engine (dart:io) imports: as this file's other *at calls, the path as it is, its
- * directory descriptor not looked at. Each was missing, and its first call would have ended in the unresolved stub.
- */
-static gssize g_readlinkat(int dirfd, const char *path, char *buf, size_t n) { (void)dirfd; return g_readlink(path, buf, n); }
-static int g_symlinkat(const char *target, int dirfd, const char *path) { (void)dirfd; return g_fail_link(target, path); }
-/* linkat: link's answer, there being no second name for a file here (Discord's libappmodules.so imports it). */
-static int g_linkat(int fromfd, const char *from, int tofd, const char *to, int flags) { (void)fromfd; (void)tofd; (void)flags; return g_fail_link(from, to); }
+static gssize g_readlinkat(int dirfd, const char *path, char *buf, size_t n)
+{
+    char *full = path_at(dirfd, path);
+    gssize r = full ? g_readlink(full, buf, n) : -1;
+    free(full);
+    return r;
+}
+
+/* Creating links is still unsupported; validate the directory arguments before returning EPERM. */
+static int g_symlinkat(const char *target, int dirfd, const char *path)
+{
+    char *full = path_at(dirfd, path);
+    int r = full ? g_fail_link(target, full) : -1;
+    free(full);
+    return r;
+}
+static int g_linkat(int fromfd, const char *from, int tofd, const char *to, int flags)
+{
+    char *a = path_at(fromfd, from), *b = a ? path_at(tofd, to) : NULL;
+    int r = a && b ? g_fail_link(a, b) : -1;
+    (void)flags;
+    free(a);
+    free(b);
+    return r;
+}
+
+/* Guest ownership is fixed. Like fchown, validate the target without changing host ownership. */
+static int g_fchownat(int dirfd, const char *path, int uid, int gid, int flags)
+{
+    g_stat st;
+    (void)uid;
+    (void)gid;
+    if (flags & ~(0x100 | 0x1000)) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    return g_fstatat(dirfd, path, &st, flags);
+}
 /*
  * chroot: an app may not change its root: the kernel's answer to a process without CAP_SYS_CHROOT is EPERM, after ENOENT
  * or ENOTDIR for a path that is not a directory, which it looks up before it asks who is calling. (Android's own filter
@@ -2930,7 +3544,10 @@ static int g_chroot(const char *path)
     return -1;
 }
 
-static int g_umask(int mask) { (void)mask; return 022; }
+/* The process's mask for new files' modes: the one asked for kept, the one before returned, as Linux's. Nothing here takes
+   it from a mode, a file's mode being only its write bits here (fchmodat). */
+static volatile i32 g_umask_now = 022;
+static int g_umask(int mask) { return (int)mg_atomic_xchg(&g_umask_now, mask & 0777); }
 /* The checked forms a library built with _FORTIFY_SOURCE calls: the same, the buffer's size being the caller's business. */
 static int g_umask_chk(int mask) { return g_umask(mask); }
 static gssize g_pread64_chk(int fd, void *buf, size_t n, i64 offset, size_t buf_size)
@@ -2947,6 +3564,11 @@ static gssize g_pwrite64_chk(int fd, const void *buf, size_t n, i64 offset, size
 {
     (void)buf_size;
     return g_pwrite64(fd, buf, n, offset);
+}
+static gssize g_pwrite_chk(int fd, const void *buf, size_t n, goff offset, size_t buf_size)
+{
+    (void)buf_size;
+    return g_pwrite(fd, buf, n, offset);
 }
 static gssize g_readlink_chk(const char *path, char *buf, size_t n, size_t buf_size)
 {
@@ -3034,7 +3656,6 @@ static int g_fallocate(int fd, int mode, goff offset, goff len) { return g_fallo
  * (A long -1, which is the int -1 too: splice's and getxattr's results are ssize_t.)
  */
 static glong g_io_nosys(void) { mg_set_errno(GE_NOSYS); return -1; }
-static int g_io_perm(void) { mg_set_errno(GE_PERM); return -1; }
 static glong g_io_notsup(void) { mg_set_errno(GE_OPNOTSUPP); return -1; }
 /* And no descriptor is a terminal. */
 static int g_io_notty(void) { mg_set_errno(GE_NOTTY); return -1; }
@@ -3090,6 +3711,30 @@ static MG_HOSTCB void dir_add(const char *name, bool is_dir, void *user)
     d->count++;
 }
 
+typedef struct fifo_listing {
+    g_dir *dir;
+    const char *guest, *host;
+} fifo_listing;
+
+static MG_HOSTCB void fifo_dir_entry(const char *name, const mg_stat *st, void *user)
+{
+    fifo_listing *listing = (fifo_listing *)user;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return;
+    dir_add(name, st->is_dir, listing->dir);
+    if (!st->is_dir && (st->size == FIFO_NODE_SIZE || !st->size)) {
+        unsigned mode;
+        char *guest = mg_sprintf("%s/%s", listing->guest, name);
+        char *host = mg_sprintf("%s/%s", listing->host, name);
+        mg_file *node = fifo_node(guest, host, st, &mode);
+        if (node) {
+            listing->dir->types[listing->dir->count - 1] = 1; /* DT_FIFO */
+            mg_file_close(node);
+        }
+        free(host);
+        free(guest);
+    }
+}
+
 /*
  * One name directly below the directory `g` that is there because of a mount
  * or an alias: `below` is that mount's (or alias's) path and `host` what the
@@ -3140,7 +3785,10 @@ static g_dir *g_opendir(const char *path)
     d->fd = -1;
     dir_add(".", true, d);
     dir_add("..", true, d);
-    listed = h && mg_path_list(h, dir_add, d, &err);
+    if (h && (fifo_private(g) || !strcmp(g, g_internal)) && !mg_path_is_foreign(h)) {
+        fifo_listing listing = { d, g, h };
+        listed = mg_path_list_stat(h, fifo_dir_entry, &listing, &err);
+    } else listed = h && mg_path_list(h, dir_add, d, &err);
     free(h);
     /* A directory that is only the way to a mount has no folder of the host's to list, and is one all the same. */
     if (!listed && !leads_to_mount(g)) {
@@ -3316,6 +3964,14 @@ static int g_scandir(const char *path, g_dirent ***out, mg_addr filter, mg_addr 
     return n;
 }
 
+static int g_scandirat(int dirfd, const char *path, g_dirent ***out, mg_addr filter, mg_addr compare)
+{
+    char *full = path_at(dirfd, path);
+    int r = full ? g_scandir(full, out, filter, compare) : -1;
+    free(full);
+    return r;
+}
+
 static int g_alphasort(const g_dirent **a, const g_dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
 
 /*
@@ -3456,6 +4112,111 @@ static int g_pipe2(int fds[2], int flags)
 
 static int g_pipe(int fds[2]) { return g_pipe2(fds, 0); }
 
+/* The open backing file identifies the node even if its directory entry is renamed or replaced. */
+static int fifo_open(gobj *o, mg_file *node)
+{
+    pipe_buf *p, *gone = NULL;
+    int acc = o->flags & G_O_ACCMODE, why = 0;
+    bool nonblock = (o->flags & G_O_NONBLOCK) != 0;
+    io_init();
+    mg_lock_acquire(&g_io_lock);
+    for (p = g_fifo_pipes; p && !mg_file_same(p->node, node); p = p->next) {}
+    if (acc == 1 && nonblock && (!p || !p->readers)) {
+        mg_lock_release(&g_io_lock);
+        mg_file_close(node);
+        return GE_NXIO;
+    }
+    if (!p) {
+        p = (pipe_buf *)mg_alloc(sizeof(*p));
+        p->node = node;
+        node = NULL;
+        p->next = g_fifo_pipes;
+        g_fifo_pipes = p;
+    }
+    o->pipe = p;
+    o->type = OBJ_FIFO;
+    if (pipe_reads(o)) { p->readers++; p->read_opens++; }
+    if (pipe_writes(o)) { p->writers++; p->write_opens++; }
+    wake_for(o);
+    if (acc == 0 && !p->writers && nonblock) o->fifo_seen = p->write_opens;
+    if ((acc == 0 && !p->writers && !nonblock) || (acc == 1 && !p->readers)) {
+        const u32 *opens = acc == 0 ? &p->write_opens : &p->read_opens;
+        u32 was = *opens;
+        while (*opens == was) {
+            if (io_wait_for(o, 0) == MG_FD_INTERRUPTED && *opens == was) {
+                why = GE_INTR;
+                break;
+            }
+        }
+    }
+    if (why) {
+        gone = pipe_drop_locked(o);
+        o->pipe = NULL;
+        o->type = 0;
+    }
+    mg_lock_release(&g_io_lock);
+    if (node) mg_file_close(node);
+    pipe_free(gone);
+    return why;
+}
+
+static int make_node(const char *path, unsigned mode)
+{
+    unsigned type = mode & 0170000u;
+    char *g, *h = NULL;
+    int err = 0, why;
+    if (!path || !*path) { mg_set_errno(path ? GE_NOENT : GE_FAULT); return -1; }
+    if (type && type != G_S_IFIFO && type != G_S_IFREG) { mg_set_errno(GE_PERM); return -1; }
+    g = normalize(path);
+    why = fixed_name(g, GE_EXIST);
+    if (!why && type == G_S_IFIFO && !fifo_private(g)) why = GE_PERM;
+    if (!why) {
+        h = host_of_normal(g);
+        if (!h || mg_path_is_foreign(h)) why = GE_ACCES;
+    }
+    if (!why) {
+        mg_file *f;
+        mg_lock_acquire(&g_fifo_fs_lock);
+        f = mg_file_open(h, MG_O_WRITE | MG_O_CREATE | MG_O_EXCL, &err);
+        if (!f) why = mg_errno_of(err);
+        else {
+            if (type == G_S_IFIFO) {
+                unsigned char bytes[FIFO_NODE_SIZE];
+                i64 written;
+                unsigned permissions = mode & 0777u & ~(unsigned)mg_atomic_add(&g_umask_now, 0);
+                memcpy(bytes, k_fifo_marker, sizeof(k_fifo_marker) - 1);
+                bytes[sizeof(bytes)-2] = (u8)permissions;
+                bytes[sizeof(bytes)-1] = (u8)(permissions >> 8);
+                written = mg_file_write(f, bytes, sizeof(bytes), &err);
+                if (written != (i64)sizeof(bytes)) why = written < 0 ? mg_errno_of(err) : GE_NOSPC;
+            }
+            mg_file_close(f);
+            if (why) mg_path_remove(h, NULL);
+        }
+        mg_lock_release(&g_fifo_fs_lock);
+    }
+    if (!why && g_ino_watches) ino_path(g, G_IN_CREATE, 0, false);
+    free(h);
+    free(g);
+    if (!why) return 0;
+    mg_set_errno(why);
+    return -1;
+}
+
+static int g_mknod(const char *path, unsigned mode, gulong dev) { (void)dev; return make_node(path, mode & 0177777u); }
+static int g_mkfifo(const char *path, unsigned mode) { return make_node(path, (mode & 0777u) | G_S_IFIFO); }
+static int g_mknodat(int dirfd, const char *path, unsigned mode, gulong dev)
+{
+    char *full = path_at(dirfd, path);
+    int r = full ? g_mknod(full, mode, dev) : -1;
+    free(full);
+    return r;
+}
+static int g_mkfifoat(int dirfd, const char *path, unsigned mode)
+{
+    return g_mknodat(dirfd, path, (mode & 0777u) | G_S_IFIFO, 0);
+}
+
 int mg_fd_shm_create(const char *name, u64 size)
 {
     gobj *o;
@@ -3512,10 +4273,25 @@ i64 mg_fd_shm_size(int fd)
     return r;
 }
 
-/* memfd_create (API 30, and the system call before it): shared memory with a name. */
+/*
+ * memfd_create (API 30, and the system call before it): shared memory with a name. Flags other than MFD_CLOEXEC,
+ * MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL and MFD_EXEC are refused with EINVAL, as Linux refuses unknown ones (huge pages,
+ * MFD_HUGETLB, are not had here), and so is a name longer than Linux's 249 bytes. Chrome's Mojo asks memfd_create("", ~0)
+ * whether the kernel has it and CHECKs that the answer is EINVAL (or ENOSYS): the descriptor made there ended Chrome 158 as
+ * its first channel started, "[FATAL:mojo/core/channel_linux.cc:947] Check failed: . : Success (0)" (packages 757, 759).
+ */
 static int g_memfd_create(const char *name, unsigned flags)
 {
-    int fd = mg_fd_shm_create(name, 0);
+    int fd;
+    if (!name) {
+        mg_set_errno(GE_FAULT);
+        return -1;
+    }
+    if ((flags & ~(0x1u | 0x2u | 0x8u | 0x10u)) || strlen(name) > 249) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    fd = mg_fd_shm_create(name, 0);
     if (fd >= 0 && (flags & 1)) g_cloexec[fd] = 1;   /* MFD_CLOEXEC */
     return fd;
 }
@@ -4040,11 +4816,61 @@ static int g_dup3(int fd, int nfd, int flags)
 }
 static int g_dup2(int fd, int nfd) { return g_dup3(fd, nfd, 0); }
 
+static void db_lock_requested(gobj *o, int cmd, const void *lock, const void *caller)
+{
+    bool wide = MG_GUEST_LP64 || cmd == 13 || cmd == 14 || cmd == 37 || cmd == 38;
+    /* Bionic's 64-bit offset is aligned to 8 except on x86 ILP32, where it is aligned to 4. */
+    size_t offset = wide && !MG_ARCH_X86 ? 8 : 4;
+    u8 prefix[16];
+    int kind, i;
+    bool known, sqlite;
+    u64 start;
+    const mg_lib *lib, *other = NULL;
+    if (!lock || !o->path) return;
+    kind = db_kind(o->path);
+    if (kind == 2) return;
+    mg_lock_acquire(&g_io_lock);
+    known = o->db_locker != NULL;
+    mg_lock_release(&g_io_lock);
+    if (known || !mg_mem_read_small(prefix, lock, kind ? 4 : offset + (wide ? 8 : 4)) ||
+        mg_rd16(prefix) > 1 || mg_rd16(prefix + 2) > 2) return;
+    sqlite = !kind && mg_rd16(prefix + 2) == 0;
+    if (sqlite) {
+        start = mg_rd32(prefix + offset);
+        if (wide) start |= (u64)mg_rd32(prefix + offset + 4) << 32;
+        sqlite = start >= 0x40000000u && start < 0x40000200u;
+    }
+    if (!kind && !sqlite) return;
+    lib = caller ? mg_ld_lib_of((const void *)MG_CODE_ADDR((mg_addr)caller)) : NULL;
+    mg_lock_acquire(&g_io_lock);
+    if (sqlite) {
+        o->db_sqlite = true;
+        mg_atomic_xchg(&g_db_saw_unnamed, 1);
+    }
+    /* Loaded images are retained by the linker. The pointer distinguishes copies in different scopes. */
+    if (lib && !o->db_locker) {
+        o->db_locker = lib;
+        for (i = 0; i < MAX_FDS; i++) {
+            gobj *x = g_fds[i];
+            if (x && x->type == OBJ_FILE && x->db_locker && x->db_locker != lib &&
+                mg_file_same(o->file, x->file)) {
+                if (!x->db_warned) other = x->db_locker;
+                x->db_warned = o->db_warned = true;
+                break;
+            }
+        }
+    }
+    mg_lock_release(&g_io_lock);
+    if (other && db_line())
+        mg_warn("sqlite io: %s received locks from %s (scope %d) and %s (scope %d); both requests were granted",
+                o->path, mg_ld_lib_name(other), mg_ld_lib_scope(other), mg_ld_lib_name(lib), mg_ld_lib_scope(lib));
+}
+
 /*
  * fcntl's third argument is an int or a pointer, as the command has it, and is taken here as wide as a pointer: an int
  * is its low half (on the 64-bit ABIs a caller leaves the rest of the register as it was).
  */
-static int g_fcntl(int fd, int cmd, uintptr_t parg)
+int mg_bionic_fcntl_at(int fd, int cmd, uintptr_t parg, const void *caller)
 {
     int r = 0, arg = (int)parg;
     WITH_FD(fd, o, -1)
@@ -4087,10 +4913,20 @@ static int g_fcntl(int fd, int cmd, uintptr_t parg)
             mg_wr16((u8 *)parg, 2);
         }
         break;
-    default: break;                                /* setting locks, and the rest: granted */
+    case 6: case 7:                                /* F_SETLK, F_SETLKW */
+    case 13: case 14:                              /* F_SETLK64, F_SETLKW64 (ILP32) */
+    case 37: case 38:                              /* F_OFD_SETLK, F_OFD_SETLKW */
+        if (o->type == OBJ_FILE) db_lock_requested(o, cmd, (const void *)parg, caller);
+        break;
+    default: break;                                /* granted, as lock requests are */
     }
     fd_put(o);
     return r;
+}
+
+static int g_fcntl(int fd, int cmd, uintptr_t parg)
+{
+    return mg_bionic_fcntl_at(fd, cmd, parg, FILE_CALLER());
 }
 
 /*
@@ -4145,7 +4981,7 @@ static int g_ioctl(int fd, unsigned request, void *arg)
     if (request == 0x541B) {                       /* FIONREAD */
         int n = 0;
         mg_lock_acquire(&g_io_lock);
-        if (o->type == OBJ_PIPE_R) n = (int)o->pipe->count;
+        if (o->type == OBJ_PIPE_R || o->type == OBJ_FIFO) n = (int)o->pipe->count;
         else if (o->type == OBJ_MEM) n = (int)(o->mem_size > o->pos ? o->mem_size - o->pos : 0);
         else if (o->type == OBJ_INOTIFY) n = (int)o->ino_bytes;   /* the records queued, as read() would give them */
         mg_lock_release(&g_io_lock);
@@ -4204,6 +5040,16 @@ static int ready_locked(gobj *o, int events)
     case OBJ_PIPE_W:
         if (o->pipe->count < PIPE_CAP) r |= G_POLLOUT;
         if (!o->pipe->readers) r |= G_POLLERR;
+        break;
+    case OBJ_FIFO:
+        if (pipe_reads(o)) {
+            if (o->pipe->count) r |= G_POLLIN;
+            if (!o->pipe->writers && o->pipe->write_opens != o->fifo_seen) r |= G_POLLHUP;
+        }
+        if (pipe_writes(o)) {
+            if (o->pipe->count < PIPE_CAP) r |= G_POLLOUT;
+            if (!o->pipe->readers) r |= G_POLLERR;
+        }
         break;
     case OBJ_EVENT:
         if (o->counter) r |= G_POLLIN;
@@ -4555,6 +5401,20 @@ typedef struct epoll_ctx {
     int max;
 } epoll_ctx;
 
+/*
+ * What tells an edge-triggered item that something new came, with g_io_lock held: a socket's the app's calls on it that
+ * have ended (see epoll_check); an eventfd's and a pipe's reading end's the writes into them. Linux wakes an EPOLLET
+ * waiter at every write into an eventfd or a pipe, whether or not it could be read already, and a program may count on it:
+ * mio, the event loop of Rust's tokio, wakes its loop by writing to an eventfd it never reads, registered edge-triggered.
+ * Here only the first write was reported, the counter being readable from then on: the loop slept in epoll_wait until a
+ * socket or a timer woke it, and Pebrel's SSH sessions took keys late and timed out every 10 to 30 seconds (issue #31).
+ */
+static i32 edge_seq(const gobj *o)
+{
+    if (pipe_reads(o)) return o->pipe->writes;
+    return o->io_seq;
+}
+
 static int epoll_check(void *ctx, bool *looks_itself)
 {
     epoll_ctx *c = (epoll_ctx *)ctx;
@@ -4578,12 +5438,12 @@ static int epoll_check(void *ctx, bool *looks_itself)
         now = ready_locked(o, (int)(it->events & G_EPOLL_EVENTS));
         /* Read or written since its report: it may have been emptied and filled again between two looks, a new edge on
            Linux. Reported again -- an edge-triggered app takes one report too many, never one too few. */
-        if (it->seq != o->io_seq) it->last = 0;
+        if (it->seq != edge_seq(o)) it->last = 0;
         fresh = (it->events & G_EPOLLET) ? now & ~it->last : now;
         it->last &= now;
         if (!fresh) continue;
         it->last = now;
-        it->seq = o->io_seq;
+        it->seq = edge_seq(o);
         c->out[got].events = (u32)now;
         c->out[got].data = it->data;
         got++;
@@ -4613,7 +5473,19 @@ static int g_epoll_pwait(int epfd, g_epoll_event *out, int max, int timeout_ms, 
 
 static int g_epoll_wait(int epfd, g_epoll_event *out, int max, int timeout_ms) { return g_epoll_pwait(epfd, out, max, timeout_ms, NULL); }
 
-static int g_eventfd(unsigned initial, int flags) { return mg_fd_eventfd(initial, flags); }
+/*
+ * eventfd and eventfd2: flags other than EFD_SEMAPHORE, EFD_NONBLOCK and EFD_CLOEXEC are refused with EINVAL, as Linux
+ * refuses them. Chrome's Mojo asks eventfd2(0, ~0) whether the kernel has eventfd, and CHECKs that the answer is EINVAL (or
+ * ENOSYS): an eventfd made there ended Chrome 158 as its first channel started (mojo/core/channel_linux.cc).
+ */
+static int g_eventfd(unsigned initial, int flags)
+{
+    if ((unsigned)flags & ~(1u | G_O_NONBLOCK | G_O_CLOEXEC)) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    return mg_fd_eventfd(initial, flags);
+}
 /* The counter's eight bytes read or written, 0 or -1, as bionic's eventfd_read and eventfd_write (Zalo's libz3rdparty.so). */
 static int g_eventfd_read(int fd, u64 *value) { return g_read(fd, value, 8) == 8 ? 0 : -1; }
 static int g_eventfd_write(int fd, u64 value) { return g_write(fd, &value, 8) == 8 ? 0 : -1; }
@@ -4819,12 +5691,17 @@ static int g_futimes(int fd, const void *times)
     guest_times(times, true, &a, &m);
     return set_times(fd, NULL, a, m);
 }
-/* (And futimesat, which libcore's natives look up by name: Yandex Maps' log said it was not there.) */
+/*
+ * (And futimesat, which libcore's natives look up by name: Yandex Maps' log said it was not there.) A path of NULL is the
+ * file of `dirfd` itself, as Linux's futimesat has it: libcore's UnixNativeDispatcher.futimes is futimesat(fd, NULL, times),
+ * which java.nio.file.Files.setLastModifiedTime goes through, and that was taken for the current folder's descriptor
+ * (AT_FDCWD), which is no file's: every such call failed with EBADF, "Bad file descriptor" (issue #78).
+ */
 static int g_futimesat(int dirfd, const char *path, const void *times)
 {
     i64 a, m;
     guest_times(times, true, &a, &m);
-    return set_times(path ? dirfd : -100, path, a, m);
+    return set_times(dirfd, path, a, m);
 }
 /* utime: a struct utimbuf, two time_t of whole seconds. */
 static int g_utime(const char *path, const void *times)
@@ -4857,6 +5734,7 @@ static int g_open_2_said(const char *path, int flags) { int r = g_open_2(path, f
 static int g_openat_said(int dirfd, const char *path, int flags, int mode) { int r = g_openat(dirfd, path, flags, mode); FILE_SAID("openat", path, r); return r; }
 static int g_openat_2_said(int dirfd, const char *path, int flags) { int r = g_openat_2(dirfd, path, flags); FILE_SAID("openat", path, r); return r; }
 static int g_stat_said(const char *path, g_stat *out) { int r = g_stat_path(path, out); FILE_SAID("stat", path, r); return r; }
+static int g_lstat_said(const char *path, g_stat *out) { int r = g_lstat_path(path, out); FILE_SAID("lstat", path, r); return r; }
 static int g_fstatat_said(int dirfd, const char *path, g_stat *out, int flags) { int r = g_fstatat(dirfd, path, out, flags); FILE_SAID("fstatat", path, r); return r; }
 static int g_access_said(const char *path, int mode) { int r = g_access(path, mode); FILE_SAID("access", path, r); return r; }
 static int g_faccessat_said(int dirfd, const char *path, int mode, int flags) { int r = g_faccessat(dirfd, path, mode, flags); FILE_SAID("faccessat", path, r); return r; }
@@ -4872,10 +5750,14 @@ const mg_sym mg_tab_io[] = {
     IO("read", g_read), IO("write", g_write), IO("__read_chk", g_read), IO("__write_chk", g_write),
     IO("pread", g_pread), IO("pread64", g_pread64), IO("pwrite", g_pwrite), IO("pwrite64", g_pwrite64),
     IO("__pread_chk", g_pread_chk), IO("__pread64_chk", g_pread64_chk), IO("__umask_chk", g_umask_chk),
-    IO("__pwrite64_chk", g_pwrite64_chk), IO("__readlink_chk", g_readlink_chk),
+    IO("__pwrite64_chk", g_pwrite64_chk), IO("__pwrite_chk", g_pwrite_chk), IO("__readlink_chk", g_readlink_chk),
     IO("sendfile", g_sendfile), IO("sendfile64", g_sendfile64), IO("posix_fallocate64", g_posix_fallocate64), IO("splice", g_io_nosys),
-    IO("mkfifo", g_io_perm), IO("mknod", g_io_perm), IO("pathconf", g_pathconf), IO("fpathconf", g_fpathconf),
+    IO("mkfifo", g_mkfifo), IO("mkfifoat", g_mkfifoat), IO("mknod", g_mknod), IO("mknodat", g_mknodat),
+    IO("pathconf", g_pathconf), IO("fpathconf", g_fpathconf),
     IO("getxattr", g_io_notsup), IO("setxattr", g_io_notsup), IO("listxattr", g_io_notsup), IO("removexattr", g_io_notsup),
+    /* (By descriptor and of a link itself, the same answer: Google Play services' libAppDataSearch.so imports the first.) */
+    IO("fgetxattr", g_io_notsup), IO("fsetxattr", g_io_notsup), IO("flistxattr", g_io_notsup), IO("fremovexattr", g_io_notsup),
+    IO("lgetxattr", g_io_notsup), IO("lsetxattr", g_io_notsup), IO("llistxattr", g_io_notsup), IO("lremovexattr", g_io_notsup),
     IO("inotify_init", g_inotify_init), IO("inotify_init1", g_inotify_init1), IO("inotify_add_watch", g_inotify_add_watch),
     IO("inotify_rm_watch", g_inotify_rm_watch),
     /* (close_range is for a child about to exec, and no child is started here.) */
@@ -4885,7 +5767,7 @@ const mg_sym mg_tab_io[] = {
     IO("ftruncate", g_ftruncate), IO("ftruncate64", g_ftruncate64), IO("truncate", g_truncate),
     IO("posix_fadvise", g_posix_fadvise), IO("posix_fadvise64", g_posix_fadvise64), IO("posix_fallocate", g_posix_fallocate), IO("fallocate", g_fallocate), IO("fallocate64", g_fallocate64),
     IO("fsync", g_fsync), IO("fdatasync", g_fsync), IO("sync", g_sync),
-    IO("stat", g_stat_said), IO("stat64", g_stat_said), IO("lstat", g_stat_said), IO("lstat64", g_stat_said),
+    IO("stat", g_stat_said), IO("stat64", g_stat_said), IO("lstat", g_lstat_said), IO("lstat64", g_lstat_said),
     IO("fstat", g_fstat), IO("fstat64", g_fstat), IO("fstatat", g_fstatat_said), IO("fstatat64", g_fstatat_said),
     IO("access", g_access_said), IO("faccessat", g_faccessat_said),
     IO("statfs", g_statfs_fn), IO("statfs64", g_statfs_fn), IO("fstatfs", g_fstatfs_fn), IO("fstatfs64", g_fstatfs_fn),
@@ -4899,10 +5781,11 @@ const mg_sym mg_tab_io[] = {
     IO("utimes", g_utimes), IO("lutimes", g_utimes), IO("futimes", g_futimes), IO("link", g_fail_link), IO("symlink", g_fail_link),
     IO("readlinkat", g_readlinkat_said), IO("symlinkat", g_symlinkat), IO("linkat", g_linkat), IO("chroot", g_chroot), IO("utimensat", g_utimensat), IO("futimens", g_futimens), IO("futimesat", g_futimesat),
     IO("umask", g_umask), IO("flock", g_flock),
-    IO("fchown", g_ok_fd),
+    IO("fchown", g_ok_fd), IO("fchownat", g_fchownat),
     IO("opendir", g_opendir_said), IO("fdopendir", g_fdopendir), IO("readdir", g_readdir), IO("readdir64", g_readdir),
     IO("readdir_r", g_readdir_r), IO("readdir64_r", g_readdir_r), IO("closedir", g_closedir), IO("rewinddir", g_rewinddir),
     IO("telldir", g_telldir), IO("seekdir", g_seekdir), IO("dirfd", g_dirfd), IO("scandir", g_scandir), IO("scandir64", g_scandir),
+    IO("scandirat", g_scandirat), IO("scandirat64", g_scandirat),
     IO("ftw", g_ftw_fn), IO("ftw64", g_ftw_fn), IO("nftw", g_nftw), IO("nftw64", g_nftw),
     IO("alphasort", g_alphasort), IO("alphasort64", g_alphasort), IO("getdents64", g_getdents64),
     IO("pipe", g_pipe), IO("pipe2", g_pipe2), IO("eventfd", g_eventfd), IO("memfd_create", g_memfd_create),

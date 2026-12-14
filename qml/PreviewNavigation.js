@@ -99,7 +99,10 @@ function update() {
             fallbackFadeKind = ""
             blurFadeCaptured = false
             frameReceivedDuringWait = false
-            if (!player.hasBackPreview) {
+            if (player.androidUiOnly === true) {
+                console.info("Back preview: Android elements only, glass instead of frame preview")
+                fallbackFadeKind = "glass"
+            } else if (!player.hasBackPreview) {
                 if (player.hasBlurredCurrentFrame)
                     blurFadeCaptured = player.captureBackBlurFade()
                 else

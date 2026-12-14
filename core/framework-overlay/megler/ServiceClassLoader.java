@@ -6,7 +6,7 @@ public final class ServiceClassLoader extends ClassLoader {
     private final String apk;
     private final String libraries;
     public ServiceClassLoader(String apk) throws java.io.IOException {
-        this(apk, null);
+        this(apk, null, false);
     }
     /**
      * A scope over an app's own APK for another of its processes (megler.Processes), whose native libraries are the app's, in its
@@ -16,12 +16,17 @@ public final class ServiceClassLoader extends ClassLoader {
      * install ended in error 1000 (package 574).
      */
     public ServiceClassLoader(String apk, String libraries) throws java.io.IOException {
+        this(apk, libraries, true);
+    }
+    private ServiceClassLoader(String apk, String libraries, boolean appProcess) throws java.io.IOException {
         super(null);
         this.apk = apk;
         this.libraries = libraries;
-        scope = openApk(apk);
+        scope = openApk(apk, appProcess);
     }
-    private native int openApk(String apk) throws java.io.IOException;
+    /** The core's class scope number of this loader (Native.thrownInService reports the same number). */
+    public int scope() { return scope; }
+    private native int openApk(String apk, boolean appProcess) throws java.io.IOException;
     private native Class<?> findClassNative(String name) throws ClassNotFoundException;
     @Override protected synchronized Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         // Native lookup delegates to the shared platform, then this package's DEX files.

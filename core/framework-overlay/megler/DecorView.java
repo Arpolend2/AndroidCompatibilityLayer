@@ -355,6 +355,11 @@ public final class DecorView extends FrameLayout {
         return mFallback;
     }
     @Override public void draw(Canvas c) {
+        View taken = mWindow.meglerTakenSurfaceView();
+        if (taken != null && taken.getParent() == this) {
+            drawChild(c, taken, getDrawingTime());
+            return;
+        }
         if (mBackground != null) {
             mBackground.setBounds(0, 0, getWidth(), getHeight());
             mBackground.draw(c);
@@ -378,6 +383,7 @@ public final class DecorView extends FrameLayout {
 
     // ---- events
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        if (mWindow.meglerTakenInput(e)) return true;
         Window.Callback cb = mWindow.getCallback();
         if (e.getActionMasked() == MotionEvent.ACTION_OUTSIDE || (mCloseOnTouchOutside && e.getActionMasked() == MotionEvent.ACTION_DOWN && outside(e))) {
             if (cb != null && !mWindow.isDestroyed()) cb.dispatchTouchEvent(e);
@@ -387,10 +393,12 @@ public final class DecorView extends FrameLayout {
     }
     private boolean outside(MotionEvent e) { return e.getX() < 0 || e.getY() < 0 || e.getX() >= getWidth() || e.getY() >= getHeight(); }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (mWindow.meglerTakenInput(e)) return true;
         Window.Callback cb = mWindow.getCallback();
         return cb != null && !mWindow.isDestroyed() ? cb.dispatchKeyEvent(e) : super.dispatchKeyEvent(e);
     }
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
+        if (mWindow.meglerTakenInput(e)) return true;
         Window.Callback cb = mWindow.getCallback();
         return cb != null && !mWindow.isDestroyed() ? cb.dispatchGenericMotionEvent(e) : super.dispatchGenericMotionEvent(e);
     }
@@ -405,8 +413,8 @@ public final class DecorView extends FrameLayout {
     }
     public boolean superDispatchGenericMotionEvent(MotionEvent e) { return super.dispatchGenericMotionEvent(e); }
     @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (mNativeCompatAppBar != null) mNativeCompatAppBar.focusChanged(f); Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onWindowFocusChanged(f); }
-    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); if (mWindow.meglerIsActivityWindow()) { if (mNativeCompatAppBar == null) mNativeCompatAppBar = new NativeCompatAppBar(this, mWindow); mNativeCompatAppBar.attach(); } Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onAttachedToWindow(); }
-    @Override protected void onDetachedFromWindow() { if (mNativeCompatAppBar != null) mNativeCompatAppBar.detach(); if (mContextMenu != null) mContextMenu.close(); if (mAppBarGesture != null) mAppBarGesture.cancel(); if (mPulley != null) mPulley.close(); super.onDetachedFromWindow(); Window.Callback cb = mWindow.getCallback(); if (cb != null) cb.onDetachedFromWindow(); }
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); mWindow.meglerAttached(); if (mWindow.meglerIsActivityWindow()) { if (mNativeCompatAppBar == null) mNativeCompatAppBar = new NativeCompatAppBar(this, mWindow); mNativeCompatAppBar.attach(); } Window.Callback cb = mWindow.getCallback(); if (cb != null && !mWindow.isDestroyed()) cb.onAttachedToWindow(); }
+    @Override protected void onDetachedFromWindow() { mWindow.meglerDetached(); if (mNativeCompatAppBar != null) mNativeCompatAppBar.detach(); if (mContextMenu != null) mContextMenu.close(); if (mAppBarGesture != null) mAppBarGesture.cancel(); if (mPulley != null) mPulley.close(); super.onDetachedFromWindow(); Window.Callback cb = mWindow.getCallback(); if (cb != null) cb.onDetachedFromWindow(); }
     public Window getWindowMegler() { return mWindow; }
     @Override public boolean showContextMenuForChild(View original) {
         if (mContextMenu == null) mContextMenu = new ContextMenuController(getContext(), mWindow.getCallback());

@@ -18,6 +18,7 @@ static int g_system_handle;
 #define G_RTLD_DEFAULT ((void *)(mg_addr)0xFFFFFFFFu)
 #define G_RTLD_NEXT ((void *)(mg_addr)0xFFFFFFFEu)
 #define G_RTLD_NEXT64 ((void *)~(mg_addr)0)
+#define G_RTLD_GLOBAL (MG_GUEST_LP64 ? 0x100 : 2)
 
 static MG_THREAD_LOCAL char g_dlerror[200];
 static MG_THREAD_LOCAL bool g_dlerror_set;
@@ -102,7 +103,6 @@ static void *g_dlopen(const char *name, int flags)
     const char *base;
     mg_lib *lib;
     char *own;
-    (void)flags;
     mg_trace("dlopen(%s)", name ? name : "(null)");
     if (!name) return G_RTLD_DEFAULT;
     base = strrchr(name, '/');
@@ -124,7 +124,7 @@ static void *g_dlopen(const char *name, int flags)
     lib = mg_ld_find_lib(base);
     if (!lib && (own = mg_dl_own_library(name, NULL)) != NULL) {
         /* A file of the app's own, by its path: that file, as bionic opens it. */
-        lib = mg_ld_load_file(own);
+        lib = mg_ld_load_file_at(own, name);
         free(own);
     } else if (!lib) {
         if (!mg_ld_has_lib(base)) {
@@ -139,6 +139,7 @@ static void *g_dlopen(const char *name, int flags)
         set_error("dlopen failed: \"%s\" could not be loaded", name);
         return NULL;
     }
+    if (flags & G_RTLD_GLOBAL) mg_ld_make_global(lib);
     mg_ld_init(lib);
     return lib;
 }
@@ -238,6 +239,7 @@ static void *g_android_dlopen_ext(const char *name, int flags, const void *info)
             }
         }
     }
+    if (flags & G_RTLD_GLOBAL) mg_ld_make_global(lib);
     mg_ld_init(lib);
     return lib;
 }
@@ -290,7 +292,7 @@ static int g_dladdr(const void *addr, g_dl_info *info)
 {
     const char *lib = NULL, *sym;
     const void *sym_addr = NULL, *base = NULL;
-    sym = mg_ld_symbol_at(addr, &lib, &sym_addr, &base);
+    sym = mg_ld_dladdr(addr, &lib, &sym_addr, &base);
     if (!lib) return 0;
     info->dli_fname = lib;
     info->dli_fbase = base;

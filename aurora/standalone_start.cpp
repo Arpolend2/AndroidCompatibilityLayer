@@ -15,15 +15,34 @@ StandaloneStart::StandaloneStart(QObject *parent)
         finish(false, tr("The app launch request timed out."));
     });
     connect(m_invoker, &RuntimeManager::IntentsInvoker::replyReceived, this,
-            [this](const QJsonObject &, const RuntimeManager::Error &error) {
+            [this](const QJsonObject &result, const RuntimeManager::Error &error) {
         QString message = error ? error.message() : QString();
         if (error && message.isEmpty())
             message = tr("The app launch request failed.");
-        finish(!error, message);
+        if (!error && m_activity && result.value(QStringLiteral("activityAccepted")) != QJsonValue(true))
+            message = tr("The target app did not accept the activity request.");
+        finish(!error && message.isEmpty(), message);
     });
 }
 
 bool StandaloneStart::start(const QString &appId, QString *error)
+{
+    return submit(appId, QJsonObject(), error);
+}
+
+bool StandaloneStart::startActivity(const QString &appId, const QString &activity, QString *error)
+{
+    const QByteArray bytes = activity.toUtf8();
+    if (activity.isEmpty() || bytes.size() >= 200 || bytes.contains('\0')) {
+        if (error) *error = tr("Invalid activity request.");
+        return false;
+    }
+    QJsonObject params;
+    params.insert(QStringLiteral("activity"), activity);
+    return submit(appId, params, error);
+}
+
+bool StandaloneStart::submit(const QString &appId, const QJsonObject &params, QString *error)
 {
     static const QRegularExpression validId(
         QStringLiteral("\\Aru\\.androidcompatibilitylayer\\.Android[0-9a-f]{24}\\z"));
@@ -32,12 +51,13 @@ bool StandaloneStart::start(const QString &appId, QString *error)
         return false;
     }
     if (error) error->clear();
+    m_activity = params.contains(QStringLiteral("activity"));
     m_started = true;
     QJsonObject hints;
     hints.insert(QStringLiteral("preferredHandler"), appId);
     hints.insert(QStringLiteral("onlyPreferred"), true);
     m_timeout->start(30000);
-    m_invoker->invoke(QStringLiteral("Start"), hints, QJsonObject());
+    m_invoker->invoke(QStringLiteral("Start"), hints, params);
     return true;
 }
 

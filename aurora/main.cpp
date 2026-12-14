@@ -44,6 +44,7 @@
 #include "application_executables.h"
 #include "camera_host.h"
 #include "bluetooth_host.h"
+#include "nfc_host.h"
 #include "diagnostic_log.h"
 #include "log_channel.h"
 #include "error_log.h"
@@ -63,6 +64,7 @@
 #include "splash_icon_provider.h"
 #include "standalone_app_mapping.h"
 #include "network_host.h"
+#include "input_devices.h"
 #include "microg_preview_paths.h"
 #include "apk_store.h"
 #include "preview.h"
@@ -227,7 +229,7 @@ static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
         return false;
 
     const QString servicesDirectory = QDir(appData).filePath(QStringLiteral("services"));
-    const QString dataDirectory = QDir(servicesDirectory).filePath(QStringLiteral("shared-microg-worker"));
+    const QString dataDirectory = QDir(servicesDirectory).filePath(QStringLiteral("data"));
     const QString appsDirectory = QDir(appData).filePath(QStringLiteral("apps"));
     if (!QDir().mkpath(dataDirectory) || !QDir().mkpath(appsDirectory) ||
         QFileInfo(appData).isSymLink() || QFileInfo(servicesDirectory).isSymLink() ||
@@ -1159,6 +1161,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         const StoreWorkerTeardownMarker previewDestroyed{traceStoreWorkerExit, "preview player destroyed"};
         PreviewPlayer preview(androidRoot, data, apk);
         preview.setCloseOnExit(standalone || storePreview);
+        preview.setSharedMicrogRoot(sharedLogRoot);
         if (embedded) {
             preview.setCpuPresentationOnly(true);
             AuroraPickerHost *picker = new AuroraPickerHost;
@@ -1210,12 +1213,14 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             preview.setAudio(audio);
             const StoreWorkerTeardownMarker networkDestroyed{traceStoreWorkerExit, "network host destroyed"};
             AuroraNetworkHost network;
+            AuroraInputDevices inputDevices;
             const int result = app->exec();
             if (storePreview) qInfo("Aurora Store worker: event loop exited, shutting down hosts.");
             auroraLocationShutdown();
             network.shutdown();
             picker->stop();
             auroraBluetoothShutdown();
+            auroraNfcShutdown();
             auroraSensorShutdown();
             auroraCameraShutdown();
             auroraMicrophoneShutdown();
@@ -1244,10 +1249,10 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         }
         if (standalone) {
             preview.setSharedMicrog(standalonePathsValue.sharedMicrog);
-            preview.setSharedMicrogModulePath(SharedMicrogModule::path(sharedLogRoot));
             preview.setStandaloneSettings(standalonePathsValue.locale, standalonePathsValue.theme,
                                           standalonePathsValue.location);
             preview.setDeniedPermissions(standalonePathsValue.deniedPermissions);
+            preview.setNativeUi(!standalonePathsValue.androidUiOnly);
         }
         qRegisterMetaType<PreviewSceneEglFramePtr>("PreviewSceneEglFramePtr");
         qmlRegisterType<PreviewSurface>("AndroidCompatibilityLayer.Preview", 1, 0, "PreviewSurface");
@@ -1362,13 +1367,26 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         AuroraAudioOutput *audio = new AuroraAudioOutput;
         preview.setAudio(audio);
         AuroraNetworkHost network;
+        AuroraInputDevices inputDevices;
         RuntimeManager::RuntimeDispatcher *standaloneDispatcher = nullptr;
         bool standaloneRuntimeStarted = false;
         if (standalone) {
             standaloneDispatcher = RuntimeManager::RuntimeDispatcher::instance();
             standaloneDispatcher->registerIntent(QStringLiteral("Start"),
-                [&preview, &view](const QJsonObject &, const RuntimeManager::RuntimeDispatcher::HandlerCb &reply) {
-                    reply(QJsonObject());
+                [&preview, &view](const QJsonObject &params, const RuntimeManager::RuntimeDispatcher::HandlerCb &reply) {
+                    QJsonObject result;
+                    if (params.contains(QStringLiteral("activity"))) {
+                        const QJsonValue activity = params.value(QStringLiteral("activity"));
+                        const QByteArray request = activity.toString().toUtf8();
+                        if (!activity.isString() || request.isEmpty() || request.size() >= 200 || request.contains('\0')) {
+                            reply(QJsonObject{{QStringLiteral("activityAccepted"), false}});
+                            return;
+                        }
+                        megler_start_activity(request.constData());
+                        qInfo("ACL interapp: activity request queued");
+                        result.insert(QStringLiteral("activityAccepted"), true);
+                    }
+                    reply(result);
                     QTimer::singleShot(0, &preview, [&preview, &view]() {
                         if (view) {
                             view->showFullScreen();
@@ -1400,6 +1418,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         network.shutdown();
         picker->stop();
         auroraBluetoothShutdown();
+        auroraNfcShutdown();
         auroraSensorShutdown();
         auroraCameraShutdown();
         auroraMicrophoneShutdown();
@@ -1453,6 +1472,17 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         probe.reset(new Probe(Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile(),
                               nullptr, &diagnosticLog));
         probe->setSharedMicrogModuleRoot(sharedLogRoot);
+        probe->setSharedMicrogVaultPreviewHandlers(
+            [&activeLifecycle](QString *error) {
+                if (!activeLifecycle) {
+                    if (error) *error = QStringLiteral("The shared microG manager is unavailable.");
+                    return false;
+                }
+                return activeLifecycle->pauseSharedMicrogForVaultPreview(error);
+            },
+            [&activeLifecycle]() {
+                if (activeLifecycle) activeLifecycle->resumeSharedMicrogAfterVaultPreview();
+            });
         probe->setReportWebViewAvailable(reportWebViewAvailable);
         QObject::connect(probe.data(), &Probe::runtimeSettingsChanged, probe.data(), [&]() {
             if (activeLifecycle) {
@@ -1627,7 +1657,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         if (showManager() && probe) probe->offerStandaloneInstall(package, message);
         else qWarning("Cannot show the app installation offer: %s", qPrintable(message));
     });
-    lifecycle.setLaunchHandler([&](const QString &package, const std::function<void(const QString &)> &reply) {
+    const auto launchStandalone = [&](const QString &package, const QString &activity, const std::function<void(const QString &)> &reply) {
         const auto fail = [&](const QString &error) {
             emit lifecycle.standaloneLaunchFailed(package, error);
             reply(QStringLiteral("error:") + error);
@@ -1660,11 +1690,15 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             start->deleteLater();
         });
         QString error;
-        if (!start->start(appId, &error)) {
+        if (!(activity.isEmpty() ? start->start(appId, &error) : start->startActivity(appId, activity, &error))) {
             start->deleteLater();
             fail(error);
         }
+    };
+    lifecycle.setLaunchHandler([launchStandalone](const QString &package, const std::function<void(const QString &)> &reply) {
+        launchStandalone(package, QString(), reply);
     });
+    lifecycle.setActivityLaunchHandler(launchStandalone);
     QObject::connect(&lifecycle, &ManagerLifecycle::fileRequested, [&probe, &lifecycle](const QString &path) {
         QTimer::singleShot(0, &lifecycle, [&probe, path]() {
             if (probe) probe->requestExternalInstall(path);
@@ -1701,7 +1735,8 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         QObject::connect(&libraryTimer, &QTimer::timeout, &lifecycle, [&]() {
             if (libraryWorker) return;
             const QString dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-            libraryWorker = new LibraryAppIndex(dataRoot.isEmpty() ? QString() : QDir(dataRoot).filePath(QStringLiteral("apps")));
+            libraryWorker = new LibraryAppIndex(dataRoot.isEmpty() ? QString() : QDir(dataRoot).filePath(QStringLiteral("apps")),
+                                               QDir(sharedLogRoot).filePath(QStringLiteral("phone-apps")));
             LibraryAppIndex *worker = libraryWorker;
             QObject::connect(worker, &QThread::finished, &lifecycle, [&lifecycle, &libraryWorker, worker]() {
                 libraryWorker = nullptr;

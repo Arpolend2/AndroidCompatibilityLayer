@@ -83,7 +83,8 @@ int main(int argc, char **argv)
     apks[gms.toStdString()] = {"com.google.android.gms", false, true, false};
 
     megler_run_config run = {};
-    GoogleServicesRuntime runtime(directory.path());
+    const QString common = temp.filePath(QStringLiteral("common"));
+    GoogleServicesRuntime runtime(directory.path(), common);
     QString error;
 
     setProvider(QStringLiteral("none"), QString());
@@ -109,8 +110,27 @@ int main(int argc, char **argv)
 
     setProvider(QStringLiteral("microg"), microG);
     if (!runtime.apply(run, &error) || !run.gms_apk_path || microG.toUtf8() != run.gms_apk_path ||
-        run.gsf_apk_path || run.gms_package)
+        run.vending_apk_path || run.gsf_apk_path || run.gms_package)
         return 1;
+
+    const QString bundledCompanion = temp.filePath(QStringLiteral("services/Companion.apk"));
+    const QString imported = SharedMicrogModule::path(common, SharedMicrogModule::Module::Companion);
+    if (!writeFile(bundledCompanion) || !temp.mkpath(QStringLiteral("common/microg")) ||
+        !writeFile(imported)) return 1;
+    apks[bundledCompanion.toStdString()] = {"com.android.vending", false, true, false};
+    apks[imported.toStdString()] = {"com.example.other", false, true, false};
+    if (runtime.apply(run, &error) || error.isEmpty() || run.gms_apk_path || run.vending_apk_path) return 1;
+    apks[imported.toStdString()] = {"com.android.vending", false, true, true};
+    if (runtime.applySharedModule(run, microG, &error) || error.isEmpty() || run.vending_apk_path) return 1;
+    apks[imported.toStdString()].split = false;
+    if (!runtime.apply(run, &error) || imported.toUtf8() != run.vending_apk_path ||
+        !runtime.applySharedModule(run, microG, &error) || imported.toUtf8() != run.vending_apk_path) return 1;
+    setProvider(QStringLiteral("none"), microG);
+    if (!runtime.apply(run, &error) || run.gms_apk_path || run.vending_apk_path) return 1;
+    if (!QFile::remove(imported) || !runtime.applySharedModule(run, microG, &error) ||
+        bundledCompanion.toUtf8() != run.vending_apk_path) return 1;
+    if (!QFile::remove(bundledCompanion) || !runtime.applySharedModule(run, microG, &error) ||
+        !run.gms_apk_path || run.vending_apk_path) return 1;
 
     const QString revanced = temp.filePath(QStringLiteral("revanced.apk"));
     if (!writeFile(revanced)) return 1;

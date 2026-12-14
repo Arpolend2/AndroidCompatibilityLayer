@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "../src/bionic/mg_fd.h"
 #include "../src/drivers/mg_java_gfx.h"
 #include "../src/dvm/mg_dvm.h"
 #include "../src/host/mg_host.h"
@@ -187,7 +188,8 @@ static const char *thrown(void)
 /* android.graphics.Paint.mP as `new Paint()` leaves it: the slots are in mg_java_gfx.c's first comment. */
 enum {
     P_COLOR, P_STYLE, P_STROKE, P_FLAGS, P_CAP, P_JOIN, P_TEXTSIZE, P_ALIGN, P_MITER, P_SHRAD, P_SHDX, P_SHDY, P_SHCOL,
-    P_SCALEX, P_SKEWX, P_LSPACE, P_XFER, P_CFCOLOR, P_CFMODE, P_ALPHA, P_COUNT
+    P_SCALEX, P_SKEWX, P_LSPACE, P_XFER, P_CFCOLOR, P_CFMODE, P_ALPHA, P_BLUR, P_BLURSTYLE, P_COUNT,
+    P_BASE_COUNT = P_BLUR
 };
 
 static mg_jobj *paint(u32 color)
@@ -708,7 +710,9 @@ static void test_native_control_fallback(int kind, int fallback)
         if (kind == MEGLER_GFX_CONTROL_BUSY) CHECK_INT(native_fallback_paths, accepted ? 0 : 1);
     }
     if (kind == MEGLER_GFX_CONTROL_BUSY || kind == MEGLER_GFX_CONTROL_WIDGET_BUSY ||
-        kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS || kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE) {
+        kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS || kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE ||
+        kind == MEGLER_GFX_CONTROL_SWITCH || kind == MEGLER_GFX_CONTROL_RADIO ||
+        kind == MEGLER_GFX_CONTROL_CHECKBOX || kind == MEGLER_GFX_CONTROL_SLIDER) {
         host.begin_native_control_fallback = native_fallback_begin;
         host.end_native_control_fallback = native_fallback_end_capture;
         mg_java_gfx_set_host(&host);
@@ -729,6 +733,37 @@ static void test_native_control_fallback(int kind, int fallback)
             CHECK_INT(native_fallback_rects, 2);
             CHECK_INT(native_fallback_paths, kind == MEGLER_GFX_CONTROL_BUSY ? 1 : 0);
             CHECK_INT(native_fallback_inside, 0);
+        }
+        if (kind == MEGLER_GFX_CONTROL_SWITCH) {
+            i64 scene;
+            say("  native control: scene fallback drops operations outside its clip");
+            recording = call("cvRecord", 2, I(64), I(64)).j;
+            call("cvSave", 1, J(recording));
+            call("cvClipRect", 6, J(recording), F(0), F(0), F(20), F(20), I(1));
+            CHECK(call("cvBeginNativeFallback", 10, J(recording), I(kind), F(0), F(0), F(20), F(20),
+                       F(1), F(0), I(3 | MEGLER_GFX_CONTROL_FALLBACK_SCENE), I(0)).z);
+            call("cvDrawRect", 7, J(recording), F(0), F(0), F(20), F(20), L(paint(0xffff0000u)), J(0));
+            call("cvDrawRect", 7, J(recording), F(30), F(30), F(50), F(50), L(paint(0xff00ff00u)), J(0));
+            call("cvDrawRect", 7, J(recording), F(15), F(15), F(40), F(40), L(paint(0xff0000ffu)), J(0));
+            call("cvEndNativeFallback", 1, J(recording));
+            call("cvRestore", 1, J(recording));
+            call("cvDrawRect", 7, J(recording), F(30), F(30), F(50), F(50), L(paint(0xff00ff00u)), J(0));
+            scene = call("cvEndRecord", 1, J(recording)).j;
+            call("cvFree", 1, J(recording));
+            frame = call("cvRecord", 2, I(64), I(64)).j;
+            call("cvDrawList", 2, J(frame), J(scene));
+            native_fallback_rects = native_fallback_controls = native_fallback_begins = native_fallback_ends = 0;
+            native_fallback_paths = native_fallback_inside = 0;
+            native_fallback_expected_rects = 2;
+            native_fallback_capture_accept = true;
+            call("frame", 7, J(canvas), J(screen), J(frame), I(0), I(0), I(0), I(0));
+            call("frameWait", 0);
+            CHECK_INT(native_fallback_begins, 1);
+            CHECK_INT(native_fallback_ends, 1);
+            CHECK_INT(native_fallback_rects, 3);
+            native_fallback_expected_rects = 1;
+            call("cvFree", 1, J(frame));
+            call("dlFree", 1, J(scene));
         }
         if (kind == MEGLER_GFX_CONTROL_BUSY) {
             recording = call("cvRecord", 2, I(64), I(64)).j;
@@ -1118,6 +1153,10 @@ static void test_drawing(void)
     call("cvDrawRect", 7, J(cv), F(4), F(0), F(6), F(2), L(ints(NULL, 5)), J(0));
     CHECK_HEX(word(bm, 1, 1), 0xFF000000u);
     CHECK_HEX(word(bm, 5, 1), 0xFF000000u);
+    p = mg_dvm_new_array("[I", P_BASE_COUNT);
+    memcpy(ints_of(p), ints_of(red), sizeof(i32) * P_BASE_COUNT);
+    call("cvDrawRect", 7, J(cv), F(8), F(0), F(10), F(2), L(p), J(0));
+    CHECK_HEX(word(bm, 9, 1), 0xFFFF0000u);
     /* Slot 1 is the style and slot 2 the stroke's width, a float's bits: a frame 2 wide round 5..15. */
     erase(bm);
     p = paint(0xFFFF0000u);
@@ -1189,6 +1228,29 @@ static void test_drawing(void)
         call("cvDrawArc", 10, J(cv), F(0), F(0), F(20), F(20), F(0), F(360), Z(false), L(red), J(0));
         CHECK(abs(covered(bm) - round_rect) <= 4);
     }
+    /* Radii too large for a tall rectangle are scaled down together, as Skia's: 10 x 20 with radii of 50 is a capsule, round
+       ends of radius 5 (178 pixels), not the ellipse of each radius cut to half its side (157) -- the Google app's Gemini
+       suggestions. (1, 2) is in the capsule's round end and outside the ellipse. */
+    erase(bm);
+    call("cvDrawRRect", 9, J(cv), F(0), F(0), F(10), F(20), F(50), F(50), L(red), J(0));
+    CHECK(covered(bm) >= 172 && covered(bm) <= 186);
+    CHECK_HEX(word(bm, 1, 2), 0xFFFF0000u);
+    CHECK_HEX(word(bm, 0, 0), 0u);
+    /* So is a path's round rectangle of eight radii: the top corners 50, the bottom ones none -- a round top, square bottom
+       corners. A radius that is not finite makes the corners square, as Skia's. */
+    {
+        static const float tomb[] = { 14, 0, 0, 10, 20, 50, 50, 50, 50, 0, 0, 0, 0, 0 };
+        erase(bm);
+        call("cvDrawPath", 6, J(cv), L(floats(tomb, 14)), I(14), I(0), L(red), J(0));
+        CHECK_HEX(word(bm, 1, 2), 0xFFFF0000u);
+        CHECK_HEX(word(bm, 0, 19), 0xFFFF0000u);
+        CHECK_HEX(word(bm, 9, 19), 0xFFFF0000u);
+        CHECK_HEX(word(bm, 0, 0), 0u);
+        CHECK_HEX(word(bm, 1, 12), 0xFFFF0000u);
+    }
+    erase(bm);
+    call("cvDrawRRect", 9, J(cv), F(0), F(0), F(10), F(10), F(INFINITY), F(5), L(red), J(0));
+    CHECK_INT(covered(bm), 100);
     /* a quarter from three o'clock on, to the centre, is the wedge below and to the right: angles grow clockwise, y being down. */
     erase(bm);
     call("cvDrawArc", 10, J(cv), F(0), F(0), F(20), F(20), F(0), F(90), Z(true), L(red), J(0));
@@ -1751,6 +1813,96 @@ static void test_text(void)
     /* A typeface's handle in a text call is this file's object, and the shell is given its own. */
     CHECK_FLOAT(call("txMeasure", 5, L(s), I(0), I(4), L(p), J(bold)).f, 48);
     call("cvDrawText", 9, J(cv), L(s), I(0), I(1), F(0), F(30), L(p), J(again), J(0));
+    call("cvFree", 1, J(cv));
+    call("bmFree", 1, J(bm));
+    CHECK(thrown()[0] == 0);
+}
+
+/* -------------------------------------------------------------- font files */
+
+static const char *t_scratch;
+
+void mg_gfx_natives_tests_set_scratch(const char *dir) { t_scratch = dir; }
+
+/*
+ * A face from a font file by its guest path (Typeface.createFromFile): the shell reads it through a view, and the same file
+ * asked for again is the same face (Facebook's 20 MB font, read into arrays and copied by the shell each time, held 120 MB
+ * of its addresses); a file changed is read again, but the same bytes written again with another time are the face they
+ * were (Facebook's, a face twice on 0.1.0.877); a file that is no font, or none, is 0.
+ */
+static void test_font_files(void)
+{
+    static const u8 font[16] = { 'O', 'T', 'T', 'O', 0, 1 }, longer[24] = { 0, 1, 0, 0, 0, 2 }, other[16] = { 'O', 'T', 'T', 'O', 0, 2 };
+    char *host, *guest = mg_strdup("/megler-gfx-tests/face.otf");
+    i64 a, b, c2, d;
+    say("  font files: a face through a view of the file, the same face for the same file, another for a changed one");
+    if (!t_scratch) {
+        say("    (no scratch folder: not tested)");
+        free(guest);
+        return;
+    }
+    mg_fs_mount("/megler-gfx-tests", t_scratch);
+    host = mg_sprintf("%s/face.otf", t_scratch);
+    CHECK(mg_file_write_all(host, font, sizeof(font)));
+    a = call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j;
+    b = call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j;
+    CHECK(a != 0);
+    CHECK(b == a);
+    CHECK_INT(call("tfWeight", 1, J(a)).i, 400);
+    CHECK(mg_file_write_all(host, longer, sizeof(longer)));
+    c2 = call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j;
+    CHECK(c2 != 0 && c2 != a);
+    CHECK(call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j == c2);
+    /* The first bytes again, written anew with another time (Facebook's asset store, 0.1.0.877): the face they were. */
+    CHECK(mg_file_write_all(host, font, sizeof(font)));
+    CHECK(mg_path_set_times(host, 1000000000ll, 1000000000ll, NULL));
+    CHECK(call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j == a);
+    CHECK(mg_path_set_times(host, 2000000000ll, 2000000000ll, NULL));
+    CHECK(call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j == a);
+    /* Other bytes of that size are another face; and the first bytes once more, the first face. */
+    CHECK(mg_file_write_all(host, other, sizeof(other)));
+    CHECK(mg_path_set_times(host, 3000000000ll, 3000000000ll, NULL));
+    d = call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j;
+    CHECK(d != 0 && d != a && d != c2);
+    CHECK(mg_file_write_all(host, font, sizeof(font)));
+    CHECK(mg_path_set_times(host, 4000000000ll, 4000000000ll, NULL));
+    CHECK(call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j == a);
+    CHECK(mg_file_write_all(host, "this is not a font", 18));
+    CHECK(call("tfFromFile", 1, L(mg_dvm_new_string(guest))).j == 0);
+    CHECK(call("tfFromFile", 1, L(mg_dvm_new_string("/megler-gfx-tests/none.ttf"))).j == 0);
+    CHECK(call("tfFromFile", 1, L(NULL)).j == 0);
+    mg_path_remove(host, NULL);
+    free(host);
+    free(guest);
+    CHECK(thrown()[0] == 0);
+}
+
+
+/*
+ * A paint's BlurMaskFilter (Paint's P_BLUR, P_BLURSTYLE): what it fills is drawn into a layer the shell blurs. A red bar
+ * blurred by a radius of 4 is red in its middle, faint just outside, nothing far away; without the filter nothing outside;
+ * OUTER keeps only what lies outside the bar.
+ */
+static void test_blur_mask_filter(void)
+{
+    i64 bm = call("bmNew", 2, I(60), I(40)).j, cv = call("cvNew", 1, J(bm)).j;
+    mg_jobj *red = paint(0xFFFF0000u);
+    say("  BlurMaskFilter: a filled shape blurred by the shell, NORMAL and OUTER");
+    erase(bm);
+    call("cvDrawRect", 7, J(cv), F(15), F(10), F(45), F(30), L(red), J(0));
+    CHECK(exactly(bm, 15, 10, 45, 30));
+    ints_of(red)[P_BLUR] = (i32)mg_fb(4);
+    erase(bm);
+    call("cvDrawRect", 7, J(cv), F(15), F(10), F(45), F(30), L(red), J(0));
+    CHECK(word(bm, 30, 20) >> 24 >= 250);
+    CHECK(word(bm, 30, 31) >> 24 > 0 && word(bm, 30, 31) >> 24 < 200);
+    CHECK(word(bm, 13, 20) >> 24 > 0 && word(bm, 13, 20) >> 24 < 200);
+    CHECK(word(bm, 2, 2) == 0 && word(bm, 58, 38) == 0);
+    ints_of(red)[P_BLURSTYLE] = 2;
+    erase(bm);
+    call("cvDrawRect", 7, J(cv), F(15), F(10), F(45), F(30), L(red), J(0));
+    CHECK(word(bm, 30, 20) >> 24 == 0);
+    CHECK(word(bm, 30, 31) >> 24 > 0);
     call("cvFree", 1, J(cv));
     call("bmFree", 1, J(bm));
     CHECK(thrown()[0] == 0);
@@ -4397,7 +4549,8 @@ static void test_lists(void)
         CHECK(exactly(a, 4, 4, 14, 14));
         /* A colour filter on the layer's paint: drawn through a bitmap of the node with that paint, as before, and the bitmap gone afterwards. */
         {
-            mg_jobj *lp = paint(0xFF000000u), *f = floats(NULL, 20), *k = ints(NULL, 5);
+            mg_jobj *lp = mg_dvm_new_array("[I", P_BASE_COUNT), *f = floats(NULL, 20), *k = ints(NULL, 5);
+            memcpy(ints_of(lp), ints_of(paint(0xFF000000u)), sizeof(i32) * P_BASE_COUNT);
             ints_of(lp)[P_CFCOLOR] = (i32)0xFF00FF00u;
             ints_of(lp)[P_CFMODE] = 5;
             floats_of(f)[0] = floats_of(f)[1] = 4;
@@ -4716,7 +4869,7 @@ int mg_gfx_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     say("megler.Gfx's native methods, over the stand-in");
     /* One entry for each native method megler/Gfx.java declares. */
     for (e = mg_java_gfx_natives(); e->cls; e++) n += strcmp(e->cls, "megler/Gfx") == 0 && e->sig && e->fn;
-    CHECK_INT(n, 81);
+    CHECK_INT(n, 82);
     mg_java_gfx_set_host(mg_gfx_standin());
     mg_java_gfx_stats(&bytes0, &count0);
     test_bitmaps();
@@ -4737,6 +4890,10 @@ int mg_gfx_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     test_native_control_fallback(MEGLER_GFX_CONTROL_WIDGET_BUSY, 0);
     test_native_control_fallback(MEGLER_GFX_CONTROL_WIDGET_PROGRESS, 0);
     test_native_control_fallback(MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_SWITCH, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_RADIO, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_CHECKBOX, 0);
+    test_native_control_fallback(MEGLER_GFX_CONTROL_SLIDER, 0);
     test_native_control_fallback(MEGLER_GFX_CONTROL_BUTTON, MEGLER_GFX_CONTROL_FALLBACK_COLOR);
     test_native_control_fallback(MEGLER_GFX_CONTROL_BUTTON, MEGLER_GFX_CONTROL_FALLBACK_SHAPE);
     test_native_control_fallback(MEGLER_GFX_CONTROL_TEXT_FIELD, MEGLER_GFX_CONTROL_FALLBACK_UNDERLINE);
@@ -4747,6 +4904,8 @@ int mg_gfx_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     test_drawing();
     test_paint();
     test_text();
+    test_font_files();
+    test_blur_mask_filter();
     test_shaders();
     test_paths();
     test_lists();

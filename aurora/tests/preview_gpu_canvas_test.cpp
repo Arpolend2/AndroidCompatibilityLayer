@@ -11,6 +11,7 @@
 #include "../../core/tests/mg_gfx_standin.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QImage>
@@ -1207,34 +1208,75 @@ int nativeTypedSceneCommandOnly()
                 submitted[2].type == PreviewSceneCommand::FallbackEnd &&
                 submitted[3].type == PreviewSceneCommand::Rectangle,
                 "busy marker, original drawing and following graphics retain their order") && ok;
-    for (int kind : {MEGLER_GFX_CONTROL_WIDGET_BUSY, MEGLER_GFX_CONTROL_WIDGET_PROGRESS,
+    for (int kind : {MEGLER_GFX_CONTROL_SWITCH, MEGLER_GFX_CONTROL_RADIO,
+                     MEGLER_GFX_CONTROL_CHECKBOX, MEGLER_GFX_CONTROL_SLIDER,
+                     MEGLER_GFX_CONTROL_WIDGET_BUSY, MEGLER_GFX_CONTROL_WIDGET_PROGRESS,
                      MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE}) {
         host.begin_scene_frame(host.user, canvas, 32, 24);
         const float value = kind == MEGLER_GFX_CONTROL_WIDGET_BUSY ? 24
-                          : kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ? 0.25f : 0.6f;
+                          : kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ? 0.25f
+                          : kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE ? 0.6f
+                          : kind == MEGLER_GFX_CONTROL_SWITCH || kind == MEGLER_GFX_CONTROL_CHECKBOX ? 1
+                          : kind == MEGLER_GFX_CONTROL_RADIO ? 1
+                          : kind == MEGLER_GFX_CONTROL_SLIDER ? 0.65f : 0;
         const float secondary = kind == MEGLER_GFX_CONTROL_WIDGET_BUSY ? 1
                               : kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ? 0.75f : 0;
+        const int flags = MEGLER_GFX_CONTROL_ENABLED |
+            ((kind == MEGLER_GFX_CONTROL_SWITCH || kind == MEGLER_GFX_CONTROL_RADIO ||
+              kind == MEGLER_GFX_CONTROL_CHECKBOX) && value > 0 ? MEGLER_GFX_CONTROL_CHECKED : 0);
         ok = expect(host.begin_native_control_fallback(host.user, canvas, kind,
                                                        1, 2, 20, 10, value, secondary,
-                                                       MEGLER_GFX_CONTROL_ENABLED, 0),
-                    "widget progress captures its Android drawing") && ok;
+                                                       flags, 0),
+                    "native control captures its Android drawing") && ok;
         host.draw_rect(host.user, canvas, 1, 2, 8, 9, &paint, nullptr);
         host.end_native_control_fallback(host.user, canvas);
         ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 3 &&
                     submitted[0].controlKind == kind && submitted[0].controlValue == value &&
-                    submitted[0].controlSecondary == secondary && submitted[0].hasRecordedFallback &&
+                    submitted[0].controlSecondary == secondary && submitted[0].controlFlags == flags &&
+                    submitted[0].hasRecordedFallback &&
                     submitted[1].type == PreviewSceneCommand::Rectangle &&
                     submitted[2].type == PreviewSceneCommand::FallbackEnd,
-                    "widget progress retains its values and ordered fallback") && ok;
+                    "native control retains its values and ordered fallback") && ok;
     }
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_SWITCH,
+                                                   2, 2, 10, 6, 1, 0,
+                                                   MEGLER_GFX_CONTROL_ENABLED | MEGLER_GFX_CONTROL_FALLBACK_SCENE, 0),
+                "scene fallback begins") && ok;
+    host.draw_rect(host.user, canvas, 0, 0, 20, 10, &paint, nullptr);
+    host.draw_rect(host.user, canvas, 3, 3, 8, 7, &paint, nullptr);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 10, &paint, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 5 &&
+                submitted[0].type == PreviewSceneCommand::Rectangle &&
+                submitted[1].type == PreviewSceneCommand::Control &&
+                submitted[1].controlFlags == MEGLER_GFX_CONTROL_ENABLED && submitted[1].hasRecordedFallback &&
+                submitted[2].rect == QRectF(3, 3, 5, 4) && submitted[3].rect == QRectF(0, 0, 20, 10) &&
+                submitted[4].type == PreviewSceneCommand::FallbackEnd,
+                "scene fallback keeps only leading covering background under the native control") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_CHECKBOX,
+                                                   2, 2, 10, 6, 0, 0,
+                                                   MEGLER_GFX_CONTROL_ENABLED | MEGLER_GFX_CONTROL_FALLBACK_SCENE, 0),
+                "scene fallback with text begins") && ok;
+    host.draw_text(host.user, canvas, text, 2, 3, 6, &paint, nullptr, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() >= 2 &&
+                submitted[0].type == PreviewSceneCommand::Control && submitted[0].hasRecordedFallback &&
+                submitted.last().type == PreviewSceneCommand::FallbackEnd,
+                "scene fallback replaces the control whatever the app drew inside it") && ok;
     host.begin_scene_frame(host.user, canvas, 32, 24);
     ok = expect(!host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
                                                     1, 2, 20, 20, 1.1f, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
                 !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
                                                     1, 2, 20, 20, 0.5f, 1, MEGLER_GFX_CONTROL_ENABLED, 0) &&
                 !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
-                                                    1, 2, 0, 20, 0.5f, 0, MEGLER_GFX_CONTROL_ENABLED, 0),
-                "progress circle rejects invalid fraction, secondary and size") && ok;
+                                                    1, 2, 0, 20, 0.5f, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_SWITCH,
+                                                    1, 2, 20, 10, 1.1f, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
+                !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_SLIDER,
+                                                    1, 2, 20, 10, 0.5f, 0.1f, MEGLER_GFX_CONTROL_ENABLED, 0),
+                "native controls reject invalid values, secondary and size") && ok;
     host.present_scene_frame(host.user, canvas, 32, 24);
     host.begin_scene_frame(host.user, canvas, 32, 24);
     ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_BUSY,
@@ -1444,10 +1486,12 @@ int nativeTypedSceneCommandOnly()
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-typed")) {
+        QCoreApplication app(argc, argv);
+        return nativeTypedSceneCommandOnly();
+    }
     QGuiApplication app(argc, argv);
     const bool expectGpuOrdering = argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--gpu-fence-ordering");
-    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-typed"))
-        return nativeTypedSceneCommandOnly();
     if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-path"))
         return nativeScenePathCommandOnly();
     if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-rect-clip"))
@@ -1979,7 +2023,7 @@ int main(int argc, char **argv)
     const float layerBounds[] = {2, 2, 60, 60};
     bool filteredPixelsMatch = true;
     bool filteredDrawStayedGpu = true;
-    for (int filterMode = MEGLER_GFX_BLEND_CLEAR; filterMode <= MEGLER_GFX_BLEND_LIGHTEN; ++filterMode) {
+    for (int filterMode = MEGLER_GFX_BLEND_CLEAR; filterMode <= MEGLER_GFX_BLEND_MULTIPLY; ++filterMode) {
         tintPaint.filter_mode = filterMode;
         shapeTint.filter_mode = filterMode;
         host.draw_color(host.user, filteredGpuCanvas, background, MEGLER_GFX_BLEND_SRC);
@@ -2207,7 +2251,7 @@ int main(int argc, char **argv)
             {2, 2, 128, MEGLER_GFX_BLEND_SRC_IN, MEGLER_GFX_BLEND_DST_OUT, 255},
             {2, 3, 255, -1, MEGLER_GFX_BLEND_SCREEN, 255}
         };
-        for (int mode = MEGLER_GFX_BLEND_CLEAR; mode <= MEGLER_GFX_BLEND_LIGHTEN; ++mode) {
+        for (int mode = MEGLER_GFX_BLEND_CLEAR; mode <= MEGLER_GFX_BLEND_MULTIPLY; ++mode) {
             cases.append(CopyCase{1, 1, 128, mode, MEGLER_GFX_BLEND_SRC_OVER, 203});
             cases.append(CopyCase{2, 2, 128, mode, MEGLER_GFX_BLEND_SRC_OVER, 203});
         }
@@ -2570,7 +2614,7 @@ int main(int argc, char **argv)
         };
         const float blendDestination[] = {5, 6, 20, 15};
         for (const int blend : rectangularBlends) {
-            for (int filter = MEGLER_GFX_BLEND_CLEAR; filter <= MEGLER_GFX_BLEND_LIGHTEN; ++filter) {
+            for (int filter = MEGLER_GFX_BLEND_CLEAR; filter <= MEGLER_GFX_BLEND_MULTIPLY; ++filter) {
                 copyPaint.blend = blend;
                 copyPaint.filter_mode = filter;
                 copyPaint.filter_color = 0x80e04020u;
@@ -2699,7 +2743,7 @@ int main(int argc, char **argv)
     host.draw_color(host.user, filteredGpuCanvas, background, MEGLER_GFX_BLEND_SRC);
     cpuHost->draw_color(cpuHost->user, filteredCpuCanvas, background, MEGLER_GFX_BLEND_SRC);
     megler_gfx_paint fallbackPaint = tintPaint;
-    fallbackPaint.filter_mode = MEGLER_GFX_BLEND_LIGHTEN + 1;
+    fallbackPaint.filter_mode = MEGLER_GFX_BLEND_MULTIPLY + 1;
     host.draw_rect(host.user, filteredGpuCanvas, 5, 5, 20, 20, &fallbackPaint, nullptr);
     cpuHost->draw_rect(cpuHost->user, filteredCpuCanvas, 5, 5, 20, 20, &fallbackPaint, nullptr);
     fallbackPaint.filter_mode = MEGLER_GFX_BLEND_SRC_IN;

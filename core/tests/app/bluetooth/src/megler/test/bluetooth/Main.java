@@ -233,6 +233,7 @@ public class Main extends Activity {
             return answered && r != null && r.length == 2 && r[0] == PackageManager.PERMISSION_GRANTED && r[1] == PackageManager.PERMISSION_GRANTED
                     && checkSelfPermission(BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
         });
+        step("discovery", this::discovery);
         step("names", () -> {
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             BluetoothDevice old = adapter.getRemoteDevice(OLD);
@@ -392,6 +393,42 @@ public class Main extends Activity {
         });
         unregisterReceiver(bonds);
         Log.i(T, "done ok=" + ok + " failed=" + failed);
+    }
+
+    private boolean discovery() throws InterruptedException {
+        final BlockingQueue<Intent> events = new LinkedBlockingQueue<>();
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) { events.add(intent); }
+        };
+        registerReceiver(receiver, filter(BluetoothAdapter.ACTION_DISCOVERY_STARTED, BluetoothDevice.ACTION_FOUND, BluetoothAdapter.ACTION_DISCOVERY_FINISHED));
+        try {
+            if (!adapter.startDiscovery() || !adapter.startDiscovery() || !adapter.isDiscovering()) return false;
+            boolean started = false, found = false;
+            long until = System.currentTimeMillis() + 10000;
+            while (!found && System.currentTimeMillis() < until) {
+                Intent intent = events.poll(1, TimeUnit.SECONDS);
+                if (intent == null) continue;
+                if (BluetoothAdapter.ACTION_DISCOVERY_STARTED.equals(intent.getAction())) {
+                    if (started) return false;
+                    started = true;
+                } else if (BluetoothDevice.ACTION_FOUND.equals(intent.getAction())) {
+                    BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                    if (device != null && MESHCORE.equals(device.getAddress())) {
+                        found = started && intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, (short) 0) == -50;
+                    }
+                }
+            }
+            if (!found || !adapter.cancelDiscovery() || adapter.isDiscovering()) return false;
+            while (System.currentTimeMillis() < until) {
+                Intent intent = events.poll(1, TimeUnit.SECONDS);
+                if (intent != null && BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(intent.getAction()))
+                    return adapter.cancelDiscovery();
+            }
+            return false;
+        } finally {
+            adapter.cancelDiscovery();
+            unregisterReceiver(receiver);
+        }
     }
 
     private static IntentFilter filter(String... actions) {

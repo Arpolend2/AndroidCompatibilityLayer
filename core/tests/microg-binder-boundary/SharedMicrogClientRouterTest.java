@@ -175,11 +175,21 @@ public final class SharedMicrogClientRouterTest {
               "preserved".equals(root.lastIntent.getStringExtra("request")),
               "full bind intent is preserved");
         router.unbind(connection);
+        Intent identified = new Intent(ACTION).setPackage(PACKAGE).setIdentifier("first");
+        check(router.bind(identified, connection), "identified intent is routed");
+        check("first".equals(root.lastIntent.getIdentifier()), "identifier uses full bind protocol");
+        router.unbind(connection);
+        identified.setIdentifier("second");
+        check(router.bind(identified, connection), "different identifier is routed");
+        check("second".equals(root.lastIntent.getIdentifier()), "different identifier is preserved");
+        router.unbind(connection);
+        identified.setIdentifier(new String(new char[4097]).replace('\0', 'x'));
+        check(!SharedMicrogClientRouter.canRoute(identified), "oversized identifier rejected");
         Intent selected = new Intent(ACTION).setPackage(PACKAGE);
         selected.setSelector(new Intent("example.selector"));
         check(!SharedMicrogClientRouter.canRoute(selected) &&
               !router.bind(selected, connection), "unsupported fields are rejected, not discarded");
-        check(root.binds == count + 1, "unsupported requests never reach the root");
+        check(root.binds == count + 3, "unsupported requests never reach the root");
         router.close();
     }
 

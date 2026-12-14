@@ -82,6 +82,10 @@ void mg_dvm_set_app_loader(mg_jobj *loader);
  * that was not named here is read then, and its classes join the path.
  */
 void mg_dvm_dex_source_added(const char *guest_path);
+/* Install metadata before any app class loader opens its files. Indices are in APK manifest order. */
+bool mg_dvm_register_isolated_apk(int index, const char *guest_path, const char *host_path, bool feature, int parent);
+bool mg_dvm_isolated_apk_loaded(int index, mg_jobj *loader);
+int mg_dvm_library_scope(int class_scope);
 
 /* Whether libcore's own native libraries are loaded (mg_dvm_start_android loads them where they are and can run). */
 bool mg_dvm_libcore_natives(void);
@@ -107,6 +111,8 @@ bool mg_dvm_running(void);
 bool mg_dvm_add_dex(const void *data, size_t size, const char *label);
 /* The same for a .dex file read whole. */
 bool mg_dvm_add_dex_file(const char *path);
+/* Add an app class-path library and retain its bytes for the app's process scopes. */
+bool mg_dvm_add_app_library_file(const char *path);
 /* Every classesN.dex of an APK or a jar (mg_dvm_apk.c; needs zip/mg_zip.c). Returns how many were added. */
 int mg_dvm_add_apk(const char *path);
 
@@ -319,6 +325,7 @@ typedef struct mg_dvm_stats {
        vtables, the DEX files' own tables (each index's cache), and names (interned, and the lazily viewed files' pools). */
     u64 meta_classes, meta_methods, meta_fields, meta_vtables, meta_dex, meta_names;
     u64 meta_pools;                    /* the class names of DEX files registered and not viewed yet, copied */
+    u64 meta_dex_caches;               /* of meta_dex, the caches' tables and pages */
     u32 strings_interned;
 } mg_dvm_stats;
 void mg_dvm_get_stats(mg_dvm_stats *out);

@@ -231,6 +231,7 @@ static void field_get(mg_jcall *c, char want)
     char kind = f->type[0] == '[' ? 'L' : f->type[0];
     if (!place) return;
     v = *place;
+    if (kind == 'L' && mg_dvm_cookie_field(f)) mg_dvm_cookie_seen(c->args[0].l, v.l);
     if (want == 'L') c->ret.l = box(kind, v);
     else if (kind == 'L' || !widen(kind, v, want, &c->ret)) mg_dvm_throw("java/lang/IllegalArgumentException", "Not a primitive field of a type that widens to %c: %s", want, f->name);
 }

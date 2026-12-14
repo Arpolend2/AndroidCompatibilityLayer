@@ -216,7 +216,7 @@ static const u8 k_field_type[7] = { T_INT, T_WIDE, T_OBJECT, T_BOOLEAN, T_BYTE, 
 static bool instance_field(emitter *e, const mg_dvm_method *m, u32 pc, u32 op, u32 a4, u32 b4, u32 idx)
 {
     mg_dvm_dex *d = m->cls->dex;
-    mg_dvm_field *fld = idx < d->nfield ? d->fcache[idx] : NULL;
+    mg_dvm_field *fld = mg_dvm_cached_field(d, idx);
     bool store = op >= 0x59;
     u32 off;
     if (!fld || (fld->flags & DVM_ACC_STATIC)) return false;
@@ -234,7 +234,7 @@ static bool instance_field(emitter *e, const mg_dvm_method *m, u32 pc, u32 op, u
 static bool static_field(emitter *e, const mg_dvm_method *m, u32 pc, u32 op, u32 aa, u32 idx)
 {
     mg_dvm_dex *d = m->cls->dex;
-    mg_dvm_field *fld = idx < d->nfield ? d->fcache[idx] : NULL;
+    mg_dvm_field *fld = mg_dvm_cached_field(d, idx);
     bool store = op >= 0x67;
     if (op == 0x69) {
         emit_runtime(e, pc);
@@ -310,7 +310,7 @@ static void fast_invoke(emitter *e, const mg_dvm_method *m, u32 pc)
     u32 op = w & 0xFF, idx = insns[pc + 1], count, desc, kind;
     bool range = op >= 0x74, known;
     int ik = (int)(op - (range ? 0x74u : 0x6eu));
-    const mg_dvm_method *ref = idx < d->nmeth ? d->mcache[idx] : NULL;
+    const mg_dvm_method *ref = mg_dvm_cached_method(d, idx);
     if (g_fast_calls < 0) {
         g_fast_calls = !mg_flag("no-fast-calls");
         mg_info("jit: %s", g_fast_calls ? "calls into compiled code go the quick way where they can (mg_dvm_jit_fast)"
@@ -376,7 +376,7 @@ static bool dear_call(const mg_dvm_method *m, u32 pc)
     mg_dvm_dex *d = m->cls->dex;
     u32 op = m->insns[pc] & 0xFF, idx = m->insns[pc + 1];
     int kind = (int)(op - (op >= 0x74 ? 0x74u : 0x6eu));
-    const mg_dvm_method *ref = idx < d->nmeth ? d->mcache[idx] : NULL;
+    const mg_dvm_method *ref = mg_dvm_cached_method(d, idx);
     if (!ref || !ref->insns || ref->intrinsic || (ref->cls->flags & DVM_ACC_INTERFACE)) return false;
     if (kind == DVM_INVOKE_VIRTUAL ? !((ref->flags | ref->cls->flags) & DVM_ACC_FINAL) : kind != DVM_INVOKE_STATIC && kind != DVM_INVOKE_DIRECT)
         return false;
@@ -416,7 +416,7 @@ static bool inline_call(emitter *e, const mg_dvm_method *m, u32 pc)
         p.self = insns[pc + 2] & 0xFu;
         p.value = ((u32)insns[pc + 2] >> 4) & 0xFu;
     }
-    p.target = idx < d->nmeth ? d->mcache[idx] : NULL;
+    p.target = mg_dvm_cached_method(d, idx);
     if (!p.target || ((p.target->flags & DVM_ACC_STATIC) != 0) != (p.kind == DVM_INVOKE_STATIC)) return false;
     if ((p.target->cls->flags & DVM_ACC_INTERFACE) || p.target->stub || p.target->hooked) return false;
     if (p.kind == DVM_INVOKE_STATIC ? p.target->cls->state != DVM_CS_INITIALIZED : !p.count) return false;
@@ -466,7 +466,7 @@ static bool inline_call(emitter *e, const mg_dvm_method *m, u32 pc)
 static void compile_type_test(emitter *e, const mg_dvm_method *m, u32 pc, u32 op, u32 vo, u32 vd, u32 idx)
 {
     mg_dvm_dex *d = m->cls->dex;
-    mg_dvm_class *c = idx < d->ntype ? d->tcache[idx] : NULL;
+    mg_dvm_class *c = mg_dvm_cached_type(d, idx);
     if (!c) emit_runtime(e, pc);
     else emit_type_test(e, pc, op == 0x20, vo, vd, c);
 }
@@ -506,7 +506,7 @@ static bool compile_insn(emitter *e, const mg_dvm_method *m, u32 pc)
     case 0x1a: case 0x1b: {                                      /* const-string, /jumbo: one already made (interned, never freed) */
         mg_dvm_dex *d = m->cls->dex;
         u32 idx = op == 0x1a ? F(1) : F(1) | F(2) << 16;
-        mg_jobj *s = idx < d->nstr ? d->scache[idx] : NULL;
+        mg_jobj *s = mg_dvm_cached_string(d, idx);
         if (!s) return false;
         emit_const_object(e, aa, s);
         return true;

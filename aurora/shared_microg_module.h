@@ -8,14 +8,17 @@
 #include <QSaveFile>
 
 namespace SharedMicrogModule {
-inline QString path(const QString &sharedRoot)
+enum class Module { GmsCore, Companion };
+
+inline QString path(const QString &sharedRoot, Module module = Module::GmsCore)
 {
     return sharedRoot.isEmpty() ? QString() :
-        QDir(sharedRoot).filePath(QStringLiteral("microg/GmsCore.apk"));
+        QDir(sharedRoot).filePath(module == Module::Companion ? QStringLiteral("microg/Companion.apk")
+                                                              : QStringLiteral("microg/GmsCore.apk"));
 }
 
 inline bool publish(const QString &source, const QString &sharedRoot, QString *error,
-                    QByteArray *digest = nullptr)
+                    QByteArray *digest = nullptr, Module module = Module::GmsCore)
 {
     if (error) error->clear();
     if (digest) digest->clear();
@@ -23,7 +26,7 @@ inline bool publish(const QString &source, const QString &sharedRoot, QString *e
         if (error) *error = message;
         return false;
     };
-    const QString destination = path(sharedRoot);
+    const QString destination = path(sharedRoot, module);
     const QFileInfo sourceInfo(source), targetInfo(destination);
     if (destination.isEmpty() || !sourceInfo.isFile() || sourceInfo.isSymLink() ||
         sourceInfo.size() <= 0 || sourceInfo.size() > 512LL * 1024 * 1024 ||

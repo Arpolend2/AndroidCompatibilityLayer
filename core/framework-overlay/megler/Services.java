@@ -71,6 +71,29 @@ public final class Services {
 
     public static boolean sharedMicrogRequired() { return SharedMicrogClientStartup.required(); }
 
+    static void startSharedMicrogSignIn(Intent intent, ClassLoader loader, SharedMicrogSignIn.Completion result) {
+        SharedMicrogClientRouter shared = sSharedMicrogRouter;
+        if (shared == null) throw new IllegalStateException("The shared microG client channel is unavailable.");
+        shared.startSignIn(intent, loader, result);
+    }
+
+    static void startSharedMicrogAccountUi(String token, android.accounts.IAccountAuthenticatorResponse response)
+            throws android.os.RemoteException {
+        SharedMicrogAccounts.currentClient().launchAccountUi(token, response);
+    }
+
+    public static boolean sharedGeocoderPresent() {
+        SharedMicrogClientRouter shared = sSharedMicrogRouter;
+        if (shared == null) throw new IllegalStateException("The shared microG client channel is unavailable.");
+        return shared.geocoderPresent();
+    }
+
+    public static android.location.IGeocodeProvider sharedGeocoder() {
+        SharedMicrogClientRouter shared = sSharedMicrogRouter;
+        if (shared == null) throw new IllegalStateException("The shared microG client channel is unavailable.");
+        return shared.geocoder();
+    }
+
     public static boolean registerSharedMicrogObserver(android.net.Uri uri, boolean descendants,
             android.database.ContentObserver observer) {
         if (uri == null || uri.getAuthority() == null || !uri.getAuthority().startsWith("com.google."))
@@ -115,7 +138,8 @@ public final class Services {
     /** Started services and app-owned bindings; excludes services created only to run a job. */
     public static boolean hasBackgroundWork() {
         synchronized (sStarted) { if (!sStarted.isEmpty() || sPendingStarts != 0) return true; }
-        synchronized (sBound) { return !sBound.isEmpty(); }
+        synchronized (sBound) { if (!sBound.isEmpty()) return true; }
+        return HostedApps.hasBackgroundWork();
     }
     private static Manifest.Component find(Intent i) {
         String pkg = i.getComponent() == null ? i.getPackage() : i.getComponent().getPackageName();
@@ -132,8 +156,9 @@ public final class Services {
                 s = (Service) process.classLoader().loadClass(c.name).getDeclaredConstructor().newInstance();
                 s.meglerAttach(process.application());
             } else {
-                s = AppRunner.componentFactory().instantiateService(AppRunner.classLoader(), c.name, null);
-                s.meglerAttach(AppRunner.application() != null ? AppRunner.application() : ContextImpl.app());
+                ClassLoader loader = Splits.loaderOf(c);
+                s = AppRunner.componentFactory().instantiateService(loader, c.name, null);
+                s.meglerAttach(Splits.contextOf(AppRunner.application() != null ? AppRunner.application() : ContextImpl.app(), c));
             }
             synchronized (sRunning) { sRunning.put(c.name, s); }
             s.onCreate();
@@ -167,7 +192,7 @@ public final class Services {
         Manifest.Component c = find(i);
         if (c == null) {
             if (completion != null) completion.finished(false);
-            return null;
+            return completion == null ? HostedApps.start(from, i) : null;
         }
         synchronized (sStarted) { sPendingStarts++; }
         AppRunner.backgroundWorkChanged();
@@ -179,6 +204,10 @@ public final class Services {
                     Service s = create(c);
                     s.onStartCommand(Processes.forLoader(i, s.getClass().getClassLoader()), 0, id);
                     success = true;
+                }
+                catch (Processes.Exited e) {
+                    synchronized (sStarted) { sStarted.remove(c.name); }
+                    throw e;
                 }
                 catch (Throwable t) {
                     synchronized (sStarted) { sStarted.remove(c.name); }
@@ -230,7 +259,8 @@ public final class Services {
         if (shared != null) return shared.stopService(i);
         if (MicroG.stop(i)) return true;
         Manifest.Component c = find(i);
-        if (c == null || !sRunning.containsKey(c.name)) return false;
+        if (c == null) return HostedApps.stop(i);
+        if (!sRunning.containsKey(c.name)) return false;
         MicroG.onMain(() -> {
             Service s;
             synchronized (sRunning) { s = sRunning.remove(c.name); }
@@ -242,7 +272,8 @@ public final class Services {
     }
     /** Service.stopSelfResult: true when the service stops, false when a later start keeps it or it is not running. */
     public static boolean stopSelf(Service s, int id) {
-        int hosted = MicroG.stopSelf(s, id);
+        int hosted = HostedApps.stopSelf(s, id);
+        if (hosted < 0) hosted = MicroG.stopSelf(s, id);
         if (hosted >= 0) return hosted > 0;
         String k = null;
         synchronized (sRunning) { for (java.util.Map.Entry<String, Service> e : sRunning.entrySet()) if (e.getValue() == s) k = e.getKey(); }
@@ -259,6 +290,8 @@ public final class Services {
     public static boolean bind(Context from, Intent i, ServiceConnection conn) {
         SharedMicrogClientRouter shared = sharedRouter(i);
         if (shared != null) return shared.bind(i, conn);
+        // (the text-to-speech engine, a system package's service made in this process: megler.Speech, upstream 5367b12d)
+        if (Speech.bind(from, i, conn)) return true;
         if (MicroG.bind(from, i, conn)) return true;
         final IBinder play = PlayStore.bind(i);
         if (play != null) {
@@ -267,7 +300,7 @@ public final class Services {
             return true;
         }
         Manifest.Component c = find(i);
-        if (c == null) return false;
+        if (c == null) return HostedApps.bind(from, i, conn);
         new Handler(Looper.getMainLooper()).post(() -> {
             try {
                 Service s = create(c);
@@ -276,7 +309,10 @@ public final class Services {
                 AppRunner.backgroundWorkChanged();
                 ComponentName cn = new ComponentName(Native.packageName(), c.name);
                 if (b != null) conn.onServiceConnected(cn, b); else conn.onNullBinding(cn);
-            } catch (Throwable t) { android.util.Log.e("Megler", "binding " + c.name + " failed", t); }
+            }
+            // (its process called exit: megler.Processes.exiting, which the main thread's Looper goes on past)
+            catch (Processes.Exited e) { throw e; }
+            catch (Throwable t) { android.util.Log.e("Megler", "binding " + c.name + " failed", t); }
         });
         return true;
     }
@@ -286,10 +322,47 @@ public final class Services {
             shared.unbind(conn);
             return;
         }
-        if (!MicroG.unbind(conn)) {
+        if (!Speech.unbind(conn) && !MicroG.unbind(conn) && !HostedApps.unbind(conn)) {
             synchronized (sBound) { sBound.remove(conn); }
             AppRunner.backgroundWorkChanged();
         }
+    }
+
+    /**
+     * Process `p` of the app's ended (megler.Processes.end): its services are gone without onDestroy, as Android kills a
+     * process, and their clients in other processes are told onServiceDisconnected on the main thread; a client's later
+     * bind or start makes the service again in a fresh process.
+     */
+    static void ended(Processes.Scope p) {
+        java.util.ArrayList<String> gone = new java.util.ArrayList<>();
+        synchronized (sRunning) {
+            java.util.Iterator<java.util.Map.Entry<String, Service>> it = sRunning.entrySet().iterator();
+            while (it.hasNext()) {
+                java.util.Map.Entry<String, Service> e = it.next();
+                if (Processes.isOf(e.getValue().getClass().getClassLoader(), p.classLoader())) { gone.add(e.getKey()); it.remove(); }
+            }
+        }
+        if (gone.isEmpty()) return;
+        synchronized (sStarted) { sStarted.removeAll(gone); }
+        java.util.ArrayList<java.util.Map.Entry<ServiceConnection, String>> told = new java.util.ArrayList<>();
+        synchronized (sBound) {
+            java.util.Iterator<java.util.Map.Entry<ServiceConnection, String>> it = sBound.entrySet().iterator();
+            while (it.hasNext()) {
+                java.util.Map.Entry<ServiceConnection, String> e = it.next();
+                if (!gone.contains(e.getValue())) continue;
+                it.remove();
+                if (!Processes.isOf(e.getKey().getClass().getClassLoader(), p.classLoader())) told.add(e);
+            }
+        }
+        for (java.util.Map.Entry<ServiceConnection, String> e : told) {
+            ServiceConnection conn = e.getKey();
+            ComponentName cn = new ComponentName(Native.packageName(), e.getValue());
+            MicroG.onMain(() -> {
+                try { conn.onServiceDisconnected(cn); }
+                catch (Throwable t) { android.util.Log.e("Megler", "onServiceDisconnected of " + cn.getClassName() + " failed", t); }
+            });
+        }
+        AppRunner.backgroundWorkChanged();
     }
 
     public static void setSharedMicrogClientRouter(SharedMicrogClientRouter router) {

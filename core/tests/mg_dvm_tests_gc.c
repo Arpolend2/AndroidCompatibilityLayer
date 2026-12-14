@@ -299,6 +299,53 @@ static void test_gc_alongside(void)
     g_along = NULL;
 }
 
+typedef struct explicit_gc_test {
+    volatile i32 ready, go, failed;
+} explicit_gc_test;
+
+static MG_HOSTCB void explicit_gc_main(void *p)
+{
+    explicit_gc_test *test = (explicit_gc_test *)p;
+    int i;
+    mg_dvm_self();
+    mg_atomic_add(&test->ready, 1);
+    while (!test->go) mg_thread_yield();
+    for (i = 0; i < 3; i++)
+        if (!mg_dvm_gc("System.gc", NULL)) mg_atomic_add(&test->failed, 1);
+}
+
+static void test_explicit_gc(void)
+{
+    explicit_gc_test test = { 0, 0, 0 };
+    mg_thread *threads[2];
+    u64 before = 0, after = 0;
+    int i, started = 0;
+    say("the collector: explicit concurrent collections and fallback");
+    mg_dvm_gc_alongside_wait();
+    mg_dvm_gc_set_alongside(true);
+    before = mg_dvm_gc_alongside_cycles();
+    for (i = 0; i < 2; i++) {
+        threads[i] = mg_thread_start(explicit_gc_main, &test, (size_t)256 << 10, "explicit-gc");
+        CHECK(threads[i] != NULL);
+        if (threads[i]) started++;
+    }
+    while (test.ready < started) mg_thread_yield();
+    CHECK(mg_dvm_gc("allocation", NULL));
+    mg_atomic_xchg(&test.go, 1);
+    for (i = 0; i < 2; i++) if (threads[i]) mg_thread_join(threads[i]);
+    mg_dvm_gc_alongside_wait();
+    after = mg_dvm_gc_alongside_cycles();
+    CHECK_INT(test.failed, 0);
+    CHECK(after >= before + (u64)(3 * started));
+    mg_dvm_lock();
+    CHECK(mg_dvm_gc("System.gc", NULL));
+    mg_dvm_unlock();
+    CHECK(mg_dvm_gc_alongside_cycles() == after);
+    mg_dvm_gc_set_alongside(false);
+    CHECK(mg_dvm_gc("System.gc", NULL));
+    CHECK(mg_dvm_gc_alongside_cycles() == after);
+}
+
 /*
  * Blocks a collection leaves empty go back to the host past the first 8 MB of them (mg_dvm_heap.c): 40 MB of small arrays
  * made and let go, then collected without the tests' poison (which keeps every freed cell from use), leave the heap's
@@ -630,6 +677,168 @@ static void test_gc_heap_near_live(void)
     mg_dvm_gc_set_poison(true);
 }
 
+static mg_jobj *g_arena_growth_held;
+
+typedef struct {
+    mg_jobj *probe;
+    volatile i32 stop, looks, misses;
+} arena_growth_probe;
+
+static MG_HOSTCB void lookup_held_array(void *arg)
+{
+    arena_growth_probe *p = arg;
+    while (!mg_atomic_add(&p->stop, 0)) {
+        if (!mg_dvm_heap_in_block(p->probe)) mg_atomic_add(&p->misses, 1);
+        mg_atomic_add(&p->looks, 1);
+    }
+}
+
+static void test_gc_arena_lookup_during_growth(void)
+{
+    enum { COUNT = 24000 };
+    arena_growth_probe p = { 0 };
+    mg_dvm_heap_info before, after;
+    mg_thread *reader = NULL;
+    int i, start_looks = 0;
+    say("the heap: a held array remains indexed during arena growth");
+    mg_dvm_gc_alongside_wait();
+    mg_dvm_gc_set_min_budget(128u << 20);
+    g_arena_growth_held = mg_dvm_new_array("[Ljava/lang/Object;", COUNT);
+    CHECK(g_arena_growth_held != NULL);
+    if (!g_arena_growth_held) goto cleanup;
+    mg_dvm_add_root(&g_arena_growth_held);
+    for (i = 0; i < 32; i++) {
+        mg_jobj *o = mg_dvm_new_array("[I", 256);
+        if (!o) break;
+        mg_dvm_ref_store(&g_arena_growth_held->u.oarr.v[i], o);
+        if ((mg_addr)o > (mg_addr)p.probe) p.probe = o;
+    }
+    CHECK(i == 32 && mg_dvm_heap_in_block(p.probe));
+    if (i != 32) goto cleanup;
+    reader = mg_thread_start(lookup_held_array, &p, (size_t)256 << 10, "arena lookup");
+    CHECK(reader != NULL);
+    if (!reader) goto cleanup;
+    for (i = 0; i < 100 && !mg_atomic_add(&p.looks, 0); i++) mg_sleep_ns(1000000ull);
+    start_looks = mg_atomic_add(&p.looks, 0);
+    mg_dvm_heap_stats(&before);
+    for (i = 32; i < COUNT; i++) {
+        mg_jobj *o = mg_dvm_new_array("[I", 256);
+        if (!o) break;
+        mg_dvm_ref_store(&g_arena_growth_held->u.oarr.v[i], o);
+    }
+    mg_dvm_heap_stats(&after);
+    CHECK(i == COUNT && after.arenas > before.arenas);
+    CHECK(start_looks > 0 && mg_atomic_add(&p.looks, 0) > start_looks);
+    mg_atomic_xchg(&p.stop, 1);
+    mg_thread_join(reader);
+    CHECK_INT(p.misses, 0);
+cleanup:
+    g_arena_growth_held = NULL;
+    mg_dvm_gc_set_min_budget(1u << 20);
+    CHECK(mg_dvm_gc("test arena lookup, let go", NULL));
+}
+
+typedef struct dex_cache_race {
+    void *volatile *volatile table[1];
+    volatile i32 start;
+    int values[8];
+} dex_cache_race;
+
+typedef struct dex_cache_worker {
+    dex_cache_race *race;
+    u32 index;
+} dex_cache_worker;
+
+static MG_HOSTCB void dex_cache_worker_main(void *p)
+{
+    dex_cache_worker *worker = (dex_cache_worker *)p;
+    while (!worker->race->start) mg_thread_yield();
+    mg_dvm_cache_put(worker->race->table, worker->index, &worker->race->values[worker->index]);
+}
+
+static void test_dex_caches_paged(void)
+{
+    void *volatile *volatile table[2] = {NULL, NULL};
+    int first, last;
+    u64 before = mg_dvm_dex_cache_bytes();
+    dex_cache_race race;
+    dex_cache_worker workers[8];
+    mg_thread *threads[8];
+    int i;
+    memset(&race, 0, sizeof(race));
+    say("DEX caches: pages and concurrent publication");
+    CHECK(mg_dvm_cache_at(table, 33, 0) == NULL);
+    CHECK(mg_dvm_cache_at(table, 33, 33) == NULL);
+    mg_dvm_cache_put(table, 0, &first);
+    CHECK(mg_dvm_cache_at(table, 33, 0) == &first);
+    CHECK(mg_dvm_cache_at(table, 33, 31) == NULL);
+    CHECK(mg_dvm_dex_cache_bytes() == before + sizeof(void *) * DVM_CACHE_PAGE);
+    mg_dvm_cache_put(table, 31, &last);
+    CHECK(mg_dvm_cache_at(table, 33, 31) == &last);
+    CHECK(mg_dvm_dex_cache_bytes() == before + sizeof(void *) * DVM_CACHE_PAGE);
+    mg_dvm_cache_put(table, 32, &last);
+    CHECK(mg_dvm_cache_at(table, 33, 32) == &last);
+    CHECK(mg_dvm_dex_cache_bytes() == before + 2 * sizeof(void *) * DVM_CACHE_PAGE);
+    for (i = 0; i < 8; i++) {
+        workers[i].race = &race;
+        workers[i].index = (u32)i;
+        threads[i] = mg_thread_start(dex_cache_worker_main, &workers[i], 0, "dex-cache");
+        CHECK(threads[i] != NULL);
+    }
+    mg_atomic_xchg(&race.start, 1);
+    for (i = 0; i < 8; i++) {
+        if (!threads[i]) continue;
+        mg_thread_join(threads[i]);
+        CHECK(mg_dvm_cache_at(race.table, 8, (u32)i) == &race.values[i]);
+    }
+    CHECK(mg_dvm_dex_cache_bytes() == before + 3 * sizeof(void *) * DVM_CACHE_PAGE);
+}
+
+typedef struct icache_race {
+    mg_dvm_class cls;
+    mg_dvm_method methods[8];
+    volatile i32 start;
+} icache_race;
+
+typedef struct icache_worker {
+    icache_race *race;
+    u32 index;
+} icache_worker;
+
+static MG_HOSTCB void icache_worker_main(void *p)
+{
+    icache_worker *worker = (icache_worker *)p;
+    while (!worker->race->start) mg_thread_yield();
+    mg_dvm_icache_put(&worker->race->cls, worker->index, &worker->race->methods[worker->index]);
+}
+
+static void test_lazy_icache(void)
+{
+    icache_race race;
+    icache_worker workers[8];
+    mg_thread *threads[8];
+    int i;
+    memset(&race, 0, sizeof(race));
+    say("interface cache: lazy concurrent publication");
+    CHECK(race.cls.icache == NULL);
+    CHECK(mg_dvm_icache_at(&race.cls, 0) == NULL);
+    for (i = 0; i < 8; i++) {
+        workers[i].race = &race;
+        workers[i].index = (u32)i;
+        threads[i] = mg_thread_start(icache_worker_main, &workers[i], 0, "interface-cache");
+        CHECK(threads[i] != NULL);
+    }
+    mg_atomic_xchg(&race.start, 1);
+    for (i = 0; i < 8; i++) {
+        if (!threads[i]) continue;
+        mg_thread_join(threads[i]);
+        CHECK(mg_dvm_icache_at(&race.cls, (u32)i) == &race.methods[i]);
+    }
+    CHECK(mg_dvm_icache_at(&race.cls, 8) == NULL);
+    mg_dvm_icache_put(&race.cls, DVM_ICACHE, &race.methods[1]);
+    CHECK(mg_dvm_icache_at(&race.cls, 0) == &race.methods[1]);
+}
+
 void test_gc(void)
 {
     mg_jobj *small = mg_dvm_new_array("[B", 10), *mid = mg_dvm_new_array("[I", 300), *big = mg_dvm_new_array("[J", 2000);
@@ -653,11 +862,15 @@ void test_gc(void)
     test_gc_collect();
     test_gc_parallel();
     test_gc_alongside();
+    test_explicit_gc();
     /* Where the objects so far were made (the samples of every 256 KB a thread makes), said and forgotten: and so said again with nothing new. */
     mg_dvm_made_say();
     mg_dvm_made_say();
     test_gc_gives_back();
+    test_dex_caches_paged();
+    test_lazy_icache();
     test_gc_class_report();
     test_gc_budget_by_free_memory();
     test_gc_heap_near_live();
+    test_gc_arena_lookup_during_growth();
 }

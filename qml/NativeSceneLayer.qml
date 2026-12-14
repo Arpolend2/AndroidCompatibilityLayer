@@ -1,6 +1,5 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
-import Sailfish.Silica.private 1.0 as SilicaPrivate
 import AndroidCompatibilityLayer.Preview 1.0
 
 Item {
@@ -203,16 +202,26 @@ Item {
     }
     Component {
         id: nativeRadio
-        SilicaPrivate.CheckBox {
-            anchors.fill: parent
+        TextSwitch {
+            anchors.centerIn: parent
+            width: Theme.dp(52)
+            height: Theme.itemSizeSmall
+            leftMargin: 0
+            scale: parent ? Math.min(1, parent.width / width, parent.height / height) : 1
+            automaticCheck: false
             checked: parent && (parent.itemCommand.flags & 4) !== 0
             enabled: parent && (parent.itemCommand.flags & 1) !== 0
         }
     }
     Component {
         id: nativeCheckBox
-        SilicaPrivate.CheckBox {
-            anchors.fill: parent
+        TextSwitch {
+            anchors.centerIn: parent
+            width: Theme.dp(52)
+            height: Theme.itemSizeSmall
+            leftMargin: 0
+            scale: parent ? Math.min(1, parent.width / width, parent.height / height) : 1
+            automaticCheck: false
             checked: parent && (parent.itemCommand.flags & 4) !== 0
             enabled: parent && (parent.itemCommand.flags & 1) !== 0
         }
@@ -224,6 +233,7 @@ Item {
             minimumValue: 0
             maximumValue: 1
             value: parent ? Math.max(0, Math.min(1, parent.itemCommand.value)) : 0
+            glowEffect: false
             enabled: parent && (parent.itemCommand.flags & 1) !== 0
         }
     }

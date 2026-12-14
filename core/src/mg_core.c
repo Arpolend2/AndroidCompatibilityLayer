@@ -281,6 +281,28 @@ static MG_HOSTCB void x18_said(mg_addr pc, mg_addr x18, mg_addr teb, u32 thread,
 }
 #endif
 
+#if !MG_HOST_WINDOWS
+static bool read_gecko_crash_reason(char *reason, size_t size)
+{
+    const void *symbol = mg_ld_sym(NULL, "gMozCrashReason");
+    mg_addr address;
+    size_t i = 0;
+    if (!symbol || !mg_mem_read_small(&address, symbol, sizeof(address)) || !address) return false;
+    while (i < size - 1) {
+        /* Don't read across a page boundary before checking for the terminating NUL. */
+        size_t count = 16 - (address & 15);
+        if (count > size - 1 - i) count = size - 1 - i;
+        if (!mg_mem_read_small(reason + i, (const void *)address, count)) return false;
+        if (memchr(reason + i, 0, count)) return reason[0] != 0;
+        if (address > ~(mg_addr)0 - count) return false;
+        i += count;
+        address += count;
+    }
+    reason[i] = 0;
+    return true;
+}
+#endif
+
 static MG_HOSTCB bool on_fault(mg_fault *f)
 {
     const char *lib = NULL, *sym;
@@ -322,8 +344,9 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
             mg_fault_resume_at(f, target);
             return true;
         }
-        /* A thread-pointer read left as the file has it, stopped at its breakpoint: the guest's thread pointer. */
-        if (f->kind == MG_FAULT_BREAKPOINT && mg_patch_tp_target(pc, &reg, &target)) {
+        /* A watched instruction and a replacement UDF are different fault sources. */
+        if (f->kind == MG_FAULT_BREAKPOINT ? mg_patch_tp_target(pc, &reg, &target)
+                                          : mg_patch_tp_trap_target(pc, f->cpsr, &reg, &target)) {
             f->regs[reg] = (u32)(mg_addr)mg_guest_tp_get();
             mg_fault_resume_at(f, target);
             return true;
@@ -338,7 +361,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
             long args[6];
             int i;
             for (i = 0; i < 6; i++) args[i] = (long)f->regs[i];
-            f->regs[0] = (mg_addr)mg_bionic_syscall((long)f->regs[8], args, pc);
+            f->regs[0] = (mg_addr)mg_bionic_syscall((long)f->regs[8], args, pc, false);
             mg_fault_resume_at(f, target);
             return true;
         }
@@ -396,7 +419,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
         args[3] = (long)f->regs[6];
         args[4] = (long)f->regs[7];
         args[5] = (long)f->regs[5];
-        f->regs[0] = (mg_addr)mg_bionic_syscall((long)nr, args, pc);
+        f->regs[0] = (mg_addr)mg_bionic_syscall((long)nr, args, pc, false);
         if (!mg_atomic_xchg(&said, 1)) mg_info("int 0x80 in an app's code: each one is a fault, made a system call in its place (the first, %u)", (unsigned)nr);
         mg_fault_resume_at(f, pc + 2);
         return true;
@@ -444,11 +467,20 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
              * A Gecko app's crash on purpose: MOZ_CRASH puts its reason in mozglue's gMozCrashReason and then writes to
              * address 0 (a Rust panic in Gecko ends so too, its message the reason).
              */
+#if MG_HOST_WINDOWS
             const char *const *reason = (const char *const *)mg_ld_sym(NULL, "gMozCrashReason");
             if (reason && *reason) {
                 size_t n = strlen(report);
                 snprintf(report + n, sizeof(report) - n, "\n  MOZ_CRASH: %.300s", *reason);
             }
+#else
+            char reason[301];
+            if (read_gecko_crash_reason(reason, sizeof(reason))) {
+                size_t n = strlen(report);
+                mg_err("MOZ_CRASH: %s", reason);
+                snprintf(report + n, sizeof(report) - n, "\n  MOZ_CRASH: %s", reason);
+            }
+#endif
         }
         if (lib && mg_ld_lib_of((const void *)(pc - 18)) == mg_ld_lib_of((const void *)pc)
             && mg_ld_lib_of((const void *)(pc + 16)) == mg_ld_lib_of((const void *)pc)) {

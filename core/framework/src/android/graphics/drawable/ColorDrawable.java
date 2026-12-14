@@ -6,7 +6,8 @@ public class ColorDrawable extends Drawable {
     private int mBase, mUse;
     private int mAlpha = 255;
     private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    public ColorDrawable() { this(0); }
+    // The transparent default must not call an override before the subclass has been initialized.
+    public ColorDrawable() {}
     public ColorDrawable(int c) { setColor(c); }
     public int getColor() { return mUse; }
     public void setColor(int c) { if (mBase != c || mUse == 0 && c != 0) { mBase = c; update(); invalidateSelf(); } }

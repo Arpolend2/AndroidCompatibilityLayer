@@ -240,6 +240,30 @@ static i32 jit_mix(i32 n, i32 k)
 
 static mg_jobj *jit_array(const char *cls, i32 len) { return mg_dvm_new_array(cls, len); }
 
+#if MG_DVM_JIT
+static mg_addr *jit_stale_object;
+static void jit_stale_remember(mg_jcall *call) { *jit_stale_object = (mg_addr)call->args[0].l; }
+static void jit_stale_forget(mg_jcall *call) { (void)call; }
+static MG_NOINLINE void jit_clear_old_stack(void)
+{
+    volatile u8 bytes[16384];
+    size_t i;
+    for (i = 0; i < sizeof(bytes); i++) bytes[i] = 0;
+}
+static void jit_stale_probe(mg_jcall *call)
+{
+    mg_dvm_gc_result result;
+    jit_clear_old_stack();
+    call->ret.i = mg_dvm_gc_census(&result) ? mg_dvm_gc_marked((mg_jobj *)*jit_stale_object) : -1;
+}
+static const mg_jhle jit_stale_natives[] = {
+    { "t/Jit", "staleRemember", "(Ljava/lang/Object;)V", jit_stale_remember },
+    { "t/Jit", "staleForget", "(I)V", jit_stale_forget },
+    { "t/Jit", "staleProbe", "()Z", jit_stale_probe },
+    { NULL, NULL, NULL, NULL }
+};
+#endif
+
 /* What t.Jit's call, long and switch loops return, computed here with Java's arithmetic. */
 static i32 jit_call_kinds(i32 n)
 {
@@ -439,6 +463,17 @@ static void test_jit(void)
     flags = jit_array("[Z", 7);
     CHECK(ints && bytes && chars && shorts && flags);
     if (!ints || !bytes || !chars || !shorts || !flags) return;
+#if MG_DVM_JIT
+    jit_stale_object = (mg_addr *)malloc(sizeof(*jit_stale_object));
+    CHECK(jit_stale_object != NULL);
+    if (jit_stale_object) {
+        mg_dvm_register(jit_stale_natives);
+        CHECK_INT(call("t/Jit", "staleFrame", "()I").i, 0);
+        CHECK_STR(thrown(), "");
+        free(jit_stale_object);
+        jit_stale_object = NULL;
+    }
+#endif
     /* Every loop compiled, those of calls that cost more compiled too (MG_DVM_JIT_CALL_WORK): the measure is seen last. */
     g_dvm_jit_call_work = 0;
     /* Filled by the compiled loop at k = 1000: ints i*1000, bytes, chars and shorts their truncations. */
@@ -553,6 +588,22 @@ static void test_jit(void)
     A[0].l = mg_dvm_new_string("compiled code reads this string");
     CHECK_INT(call("t/Jit", "intrinsics", "(Ljava/lang/String;)I").i, jit_intrinsics("compiled code reads this string"));
     CHECK_STR(thrown(), "");
+    {
+#if MG_DVM_JIT
+        mg_dvm_costs before, after;
+        mg_dvm_thread_costs(&before);
+#endif
+        A[0].l = chars;
+        CHECK_INT(call("t/Jit", "newStrings", "([C)I").i, 8000);
+        CHECK_STR(thrown(), "");
+#if MG_DVM_JIT
+        mg_dvm_thread_costs(&after);
+        CHECK(after.executed - before.executed < 100);
+#endif
+        A[0].l = NULL;
+        call("t/Jit", "newStrings", "([C)I");
+        CHECK(strstr(thrown(), "java.lang.NullPointerException") != NULL);
+    }
     /* Trivial methods called from a compiled loop, done in the code: an override and a null object go by the call instead. */
     {
         u32 in_place = g_dvm_jit_in_place;
@@ -622,6 +673,14 @@ static void test_jit(void)
         mg_dvm_method *minus = c ? mg_dvm_find_method(c, "minusOne", "(I)I", true) : NULL;
         CHECK(sum && sum->jit && mg_dvm_jit_entry(sum->jit, 0));
         CHECK(minus && minus->jit && mg_dvm_jit_entry(minus->jit, 0));
+    }
+    {
+        mg_dvm_costs before, after;
+        mg_dvm_thread_costs(&before);
+        A[0].i = 7;
+        CHECK_INT(call("t/Jit", "minusOne", "(I)I").i, -1);
+        mg_dvm_thread_costs(&after);
+        CHECK_INT(after.executed - before.executed, 0);
     }
     /*
      * The measure of calls as the JIT has it (mg_dvm_jit.c, worth_entering): a loop whose turns are mostly a call of a
@@ -797,6 +856,7 @@ int mg_dvm_tests_run(const mg_dvm_test_config *config, mg_test_sink sink, void *
         test_language();
         test_runtime(config->fixtures);
         if (config->scratch) test_lazy_dex(config->fixtures, config->scratch);
+        test_scope_own(config->fixtures);
         test_gc();
         test_jni(config->guest_dir, config->fixtures);
         if (!g_libcore) test_d8(config->fixtures);            /* on libcore that program has been run already, with the other */

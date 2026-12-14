@@ -2,6 +2,7 @@
 #include "../store_preview_supervisor.h"
 #include "../audio_output.h"
 #include "../bluetooth_host.h"
+#include "../wifi_host.h"
 #include "../camera_host.h"
 #include "../install_request_host.h"
 #include "../location_host.h"
@@ -24,6 +25,7 @@ extern "C" {
 #include <QFile>
 #include <QDBusUnixFileDescriptor>
 #include <QGuiApplication>
+#include <QHoverEvent>
 #include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QMouseEvent>
@@ -242,6 +244,8 @@ static bool testSceneBackpressure()
 static bool testMultitouch()
 {
     struct Touch { int phase, pointer; QPointF position; };
+    struct Wheel { QPointF position; float vertical, horizontal; int meta; };
+    struct Hover { bool leaving; QPointF position; int meta; };
     class Player : public PreviewPlayer {
     public:
         Player() : PreviewPlayer(QStringLiteral("."), QStringLiteral(".")), image(400, 800, QImage::Format_RGB32) {}
@@ -253,8 +257,22 @@ static bool testMultitouch()
             return true;
         }
         void setViewport(qreal, qreal, qreal, int = -1) override {}
+        bool scroll(float x, float y, float vertical, float horizontal, int meta) override
+        {
+            if (!nativeWheel) return false;
+            wheels.push_back(Wheel{QPointF(x, y), vertical, horizontal, meta});
+            return true;
+        }
+        bool hover(bool leaving, float x, float y, int meta) override
+        {
+            hovers.push_back(Hover{leaving, QPointF(x, y), meta});
+            return true;
+        }
         QImage image;
         std::vector<Touch> touches;
+        std::vector<Wheel> wheels;
+        std::vector<Hover> hovers;
+        bool nativeWheel = false;
     } player;
     class Surface : public PreviewSurface {
     public:
@@ -263,6 +281,8 @@ static bool testMultitouch()
         using PreviewSurface::mousePressEvent;
         using PreviewSurface::mouseReleaseEvent;
         using PreviewSurface::wheelEvent;
+        using PreviewSurface::hoverMoveEvent;
+        using PreviewSurface::hoverLeaveEvent;
     };
     QQuickRenderControl renderControl;
     QQuickWindow window(&renderControl);
@@ -396,12 +416,60 @@ static bool testMultitouch()
     send(QEvent::TouchEnd, {point(20, Qt::TouchPointReleased, 100, 50)});
     if (player.touches.size() != 4 || player.touches.back().phase != 2) return false;
     player.touches.clear();
+    player.nativeWheel = true;
+    const auto mouseWheel = [&](QPointF local) {
+        QWheelEvent event(local, local, QPoint(10, -20), QPoint(), 0, Qt::Vertical,
+                          Qt::NoButton, Qt::ShiftModifier | Qt::ControlModifier);
+        surface.wheelEvent(&event);
+        return event.isAccepted();
+    };
+    surface.setWidth(400);
+    surface.setHeight(200);
+    player.image = QImage(800, 200, QImage::Format_RGB32);
+    if (mouseWheel(QPointF(90, 30)) || !mouseWheel(QPointF(90, 90))) return false;
+    surface.setWidth(200);
+    surface.setHeight(400);
+    player.image = QImage(200, 800, QImage::Format_RGB32);
+    if (mouseWheel(QPointF(30, 90)) || !mouseWheel(QPointF(90, 90))) return false;
+    if (!player.touches.empty() || player.wheels.size() != 2 ||
+        player.wheels[0].position != QPointF(180, 80) ||
+        player.wheels[1].position != QPointF(80, 180) ||
+        player.wheels[1].vertical != -0.5f || player.wheels[1].horizontal != 0.25f ||
+        player.wheels[1].meta != (MEGLER_META_SHIFT | MEGLER_META_CTRL)) return false;
+    surface.setWidth(400);
+    surface.setHeight(200);
+    player.image = QImage(800, 400, QImage::Format_RGB32);
     window.setGeometry(0, 0, 400, 200);
     surface.setParentItem(window.contentItem());
     window.contentItem()->setVisible(true);
     windowDelivery = true;
+    const auto mouseMove = [&](QPointF p, Qt::MouseEventSource source) {
+        QMouseEvent move(QEvent::MouseMove, p, p, p, Qt::NoButton, Qt::NoButton, Qt::AltModifier, source);
+        QCoreApplication::sendEvent(&window, &move);
+    };
+    mouseMove(QPointF(90, 90), Qt::MouseEventSynthesizedByQt);
+    if (!player.hovers.empty() || !player.touches.empty()) return false;
+    mouseMove(QPointF(100, 50), Qt::MouseEventNotSynthesized);
+    if (player.hovers.empty() || player.hovers.back().leaving ||
+        player.hovers.back().position != QPointF(200, 100) || player.hovers.back().meta != MEGLER_META_ALT ||
+        !player.touches.empty()) return false;
+    surface.setWidth(420);
+    if (!player.hovers.back().leaving || player.hovers.back().position != QPointF(200, 100)) return false;
+    surface.setWidth(400);
+    player.image = QImage(800, 200, QImage::Format_RGB32);
+    const auto hover = [&](QPointF p) {
+        QHoverEvent event(QEvent::HoverMove, p, p, Qt::AltModifier);
+        surface.hoverMoveEvent(&event);
+        return event.isAccepted();
+    };
+    if (hover(QPointF(90, 30)) || !hover(QPointF(90, 90)) || player.hovers.back().position != QPointF(180, 80))
+        return false;
+    if (hover(QPointF(90, 30)) || !player.hovers.back().leaving) return false;
+    player.image = QImage(800, 400, QImage::Format_RGB32);
+    if (!hover(QPointF(90, 90))) return false;
     send(QEvent::TouchBegin, {point(20, Qt::TouchPointPressed, 100, 50),
                              point(30, Qt::TouchPointPressed, 300, 150)});
+    if (!player.hovers.back().leaving || hover(QPointF(90, 90))) return false;
     if (player.touches.size() != 2 || player.touches[0].pointer == player.touches[1].pointer) {
         std::fprintf(stderr, "Qt TouchBegin delivered %zu contacts\n", player.touches.size());
         return false;
@@ -498,6 +566,18 @@ static bool testMultitouch()
         }
     }
     surface.setParentItem(window.contentItem());
+    const auto hoverCount = player.hovers.size();
+    {
+        Surface disappearing;
+        disappearing.setWidth(400);
+        disappearing.setHeight(200);
+        disappearing.setPlayer(&player);
+        disappearing.setParentItem(window.contentItem());
+        QHoverEvent move(QEvent::HoverMove, QPointF(100, 50), QPointF(100, 50), Qt::NoModifier);
+        disappearing.hoverMoveEvent(&move);
+        if (!move.isAccepted()) return false;
+    }
+    if (player.hovers.size() != hoverCount + 2 || !player.hovers.back().leaving) return false;
     return true;
 }
 
@@ -588,6 +668,7 @@ extern "C" void megler_set_paused(bool paused)
 }
 extern "C" bool megler_set_camera_storage_alias(const char *, bool) { return true; }
 extern "C" bool megler_set_camera_capture_host(const megler_camera_capture_host *) { return true; }
+extern "C" void megler_nfc_set_host(const megler_nfc_host *) {}
 extern "C" bool megler_set_activity_frame_observer(void *user, megler_activity_frame_observer observer)
 {
     historyObserverUser = user;
@@ -610,6 +691,7 @@ int takeSharedMicrogStream(QDBusUnixFileDescriptor *, QString *error)
     return -1;
 }
 extern "C" void megler_set_locale(const char *) {}
+extern "C" void megler_set_native_ui(bool) {}
 extern "C" void megler_set_theme(uint32_t, bool) {}
 extern "C" bool megler_run(const megler_run_config *run)
 {
@@ -668,6 +750,12 @@ extern "C" void megler_touch(int phase, int, float x, float)
     if (phase == 0) output("touch");
 }
 extern "C" void megler_key(int, bool) {}
+extern "C" bool megler_mouse_supported() { return false; }
+extern "C" void megler_mouse(int, float, float, float) {}
+extern "C" bool megler_scroll_supported() { return false; }
+extern "C" bool megler_scroll(float, float, float, float, int) { return false; }
+extern "C" bool megler_hover_supported() { return false; }
+extern "C" bool megler_hover(bool, float, float, int) { return false; }
 extern "C" int megler_back(unsigned, unsigned)
 {
     if (!gestureIpcMode) return MEGLER_BACK_TAKEN;
@@ -831,6 +919,8 @@ void auroraMicrophoneStop() {}
 void previewInstallThemeIcons() {}
 megler_camera_capture_host auroraCameraCaptureHost() { return {}; }
 megler_bluetooth_host auroraBluetoothHost() { return {}; }
+megler_nfc_host auroraNfcHost() { return {}; }
+megler_wifi_host auroraWifiHost() { return {}; }
 megler_sensor_host auroraSensorHost() { return {}; }
 megler_location_host auroraLocationHost() { return {}; }
 bool auroraLocationSetFixedLocation(double, double, float) { return true; }
@@ -1359,12 +1449,29 @@ int main(int argc, char **argv)
                 output(event.constData());
                 return true;
             }
+            bool scroll(float x, float y, float vertical, float horizontal, int meta) override
+            {
+                const QByteArray event = QStringLiteral("wheel:%1:%2:%3:%4:%5")
+                    .arg(x).arg(y).arg(vertical).arg(horizontal).arg(meta).toLatin1();
+                output(event.constData());
+                return true;
+            }
+            bool hover(bool leaving, float x, float y, int meta) override
+            {
+                const QByteArray event = QStringLiteral("hover:%1:%2:%3:%4")
+                    .arg(int(leaving)).arg(x).arg(y).arg(meta).toLatin1();
+                output(event.constData());
+                return true;
+            }
         } player;
         AuroraPickerHost picker;
         EmbeddedPreviewChild bridge(&player, &picker);
         QString error;
         if (!bridge.connectTo(QString::fromLocal8Bit(argv[2]), &error)) return 1;
-        QTimer::singleShot(50, &player, &PreviewPlayer::frameChanged);
+        QTimer::singleShot(50, &player, [&]() {
+            emit player.pointerCapabilitiesChanged(true, true);
+            emit player.frameChanged();
+        });
         QTimer::singleShot(500, &app, &QCoreApplication::quit);
         return app.exec();
     }
@@ -1372,14 +1479,25 @@ int main(int argc, char **argv)
         QProcess process;
         EmbeddedPreview preview;
         preview.setCpuFrameTransportOnly();
+        preview.setBackLeaveToManager(true);
         QString error;
         if (!preview.listen(&process, &error)) return 1;
+        if (preview.scroll(10, 20, -0.5f, 0.25f, MEGLER_META_SHIFT) ||
+            preview.hover(false, 10, 20, MEGLER_META_SHIFT)) return 1;
         bool sent = false, failed = false, finished = false;
         QObject::connect(&preview, &EmbeddedPreview::frameChanged, [&]() {
             if (sent || preview.frame().isNull()) return;
             sent = true;
             const bool delivered = preview.touch(0, 10, 20) && preview.touch(0, 30, 40, 7) &&
-                preview.touch(1, 50, 60, 7) && preview.touch(2, 50, 60, 7) && preview.touch(3, 10, 20);
+                preview.touch(1, 50, 60, 7) && preview.touch(2, 50, 60, 7) && preview.touch(3, 10, 20) &&
+                preview.scroll(30, 40, -0.5f, 0.25f, MEGLER_META_SHIFT) &&
+                preview.scroll(30, 40, 1, 0, 4) &&
+                preview.hover(false, 120.5f, 40, MEGLER_META_ALT) &&
+                preview.hover(false, 120.5f, 40, 4) &&
+                preview.hover(true, 120.5f, 40, MEGLER_META_ALT) &&
+                preview.setStorePageActive(false) &&
+                !preview.hover(false, 90, 80, 0) &&
+                preview.setStorePageActive(true);
             if (!delivered) failed = true;
         });
         QObject::connect(&process, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
@@ -1400,8 +1518,11 @@ int main(int argc, char **argv)
         const QByteArray events = process.readAllStandardOutput();
         if (!sent || failed || !events.contains("pointer:0:1:10:20\n") ||
             !events.contains("pointer:0:7:30:40\n") || !events.contains("pointer:1:7:50:60\n") ||
-            !events.contains("pointer:2:7:50:60\n") || !events.contains("pointer:3:1:10:20\n")) {
-            std::fprintf(stderr, "Embedded pointer transport failed: %s\n", events.constData());
+            !events.contains("pointer:2:7:50:60\n") || !events.contains("pointer:3:1:10:20\n") ||
+            !events.contains("wheel:30:40:-0.5:0.25:1\n") || events.count("wheel:") != 1 ||
+            !events.contains("hover:0:120.5:40:2\nhover:1:120.5:40:2\n") || events.count("hover:") != 2) {
+            std::fprintf(stderr, "Embedded pointer transport failed:\n%s\nWorker stderr:\n%s\n",
+                         events.constData(), process.readAllStandardError().constData());
             return 1;
         }
         return 0;

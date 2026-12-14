@@ -126,6 +126,22 @@ public class ScrollView extends FrameLayout {
         }
         return mIsBeingDragged;
     }
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        if (isEnabled() && event.getActionMasked() == MotionEvent.ACTION_SCROLL &&
+                event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            int delta = Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    * ViewConfiguration.get(getContext()).getScaledVerticalScrollFactor());
+            if (delta != 0) {
+                int next = (int) Math.max(0, Math.min(getScrollRange(), (long) mScrollY - delta));
+                if (next != mScrollY) {
+                    super.scrollTo(mScrollX, next);
+                    return true;
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent ev) {
         if (mVelocityTracker == null) mVelocityTracker = VelocityTracker.obtain();
         MotionEvent vtev = MotionEvent.obtain(ev);

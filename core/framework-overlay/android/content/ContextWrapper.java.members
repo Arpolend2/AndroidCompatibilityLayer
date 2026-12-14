@@ -27,7 +27,7 @@
     // stack was full. Android's wrapper asks its base, whose answer is another context.
     @Override public Context createAttributionContext(String tag) { return b().createAttributionContext(tag); }
     @Override public Context createContext(ContextParams params) { return b().createContext(params); }
-    @Override public Context createContextForSplit(String split) { return b().createContextForSplit(split); }
+    @Override public Context createContextForSplit(String split) throws PackageManager.NameNotFoundException { return b().createContextForSplit(split); }
     @Override public ComponentName startForegroundService(Intent service) { return b().startForegroundService(service); }
     @Override public void sendBroadcast(Intent intent, String receiverPermission) { b().sendBroadcast(intent, receiverPermission); }
     @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission) { b().sendOrderedBroadcast(intent, receiverPermission); }

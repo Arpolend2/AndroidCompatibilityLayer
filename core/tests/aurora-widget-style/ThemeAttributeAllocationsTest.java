@@ -55,6 +55,19 @@ public final class ThemeAttributeAllocationsTest {
 
         int[] attrs = new int[64];
         for (int i = 0; i < attrs.length; i++) attrs[i] = FIRST + i * 7;
+        TypedArray active = theme.obtainStyledAttributes(attrs);
+        TypedArray concurrent = theme.obtainStyledAttributes(attrs);
+        check(active != concurrent, "an active TypedArray was reused");
+        active.recycle();
+        concurrent.recycle();
+        TypedArray reused = theme.obtainStyledAttributes(new int[attrs.length]);
+        if (Boolean.parseBoolean(System.getProperty("megler.typedarray.pool", "true")))
+            check(reused == active, "a recycled TypedArray was not reused");
+        check(reused.length() == attrs.length && !reused.hasValue(0), "reused TypedArray retained prior values");
+        reused.recycle();
+        TypedArray resized = theme.obtainStyledAttributes(new int[] { FIRST + 600 });
+        check(resized.length() == 1 && !resized.hasValue(0), "resized TypedArray retained prior values");
+        resized.recycle();
         for (int i = 0; i < 10000; i++) theme.obtainStyledAttributes(attrs).recycle();
         com.sun.management.ThreadMXBean bean =
                 (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();

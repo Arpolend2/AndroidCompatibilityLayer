@@ -58,6 +58,8 @@ New-Item -ItemType Directory -Path $fcm | Out-Null
     "$PSScriptRoot\..\..\framework-overlay\megler\PersistentDeliveryQueue.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\PersistentIntent.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\SharedMicrogPendingDeliveries.java" `
+    "$PSScriptRoot\..\..\framework-overlay\megler\SharedMicrogGeocoder.java" `
+    "$PSScriptRoot\..\..\framework-overlay\megler\SharedMicrogSignIn.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\SharedMicrogConnections.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\SharedMicrogServiceRouter.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\SharedMicrogClientRouter.java" `

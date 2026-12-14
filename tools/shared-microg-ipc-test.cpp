@@ -504,6 +504,8 @@ int main(int argc, char **argv)
         QDBusPendingReply<QDBusUnixFileDescriptor> duplicateChannel(waitFor(openChannel(other2)));
         check(duplicateChannel.isError() && duplicateChannel.error().type() == QDBusError::LimitsExceeded &&
               channelCalls == 3, "one channel per caller");
+        check(!object.setChannelRequestsEnabled(false, &error) && !error.isEmpty(),
+              "vault preview cannot start while app channels are active");
         const quint64 firstChannelId = channelId;
         object.releaseChannel(channelSender, firstChannelId);
         check(::read(clientFd, &byte, 1) == 0, "server release revokes client stream");
@@ -537,6 +539,14 @@ int main(int argc, char **argv)
         ::close(firstServerFd);
         ::close(serverFd);
         setProvider(QStringLiteral("microg"));
+        check(object.setChannelRequestsEnabled(false, &error) && error.isEmpty(),
+              "pause new app channels for vault preview");
+        const int beforeVaultPause = channelCalls;
+        QDBusPendingReply<QDBusUnixFileDescriptor> pausedChannel(waitFor(openChannel(other2)));
+        check(pausedChannel.isError() && channelCalls == beforeVaultPause,
+              "app channels remain blocked while settings use the vault");
+        check(object.setChannelRequestsEnabled(true, &error) && error.isEmpty(),
+              "resume app channels after vault preview");
         reopened = QDBusPendingReply<QDBusUnixFileDescriptor>(waitFor(openChannel(other2)));
         check(!reopened.isError(), "open channel after re-enabling microG");
         received = reopened.value();

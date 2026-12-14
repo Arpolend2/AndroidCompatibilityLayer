@@ -5,7 +5,8 @@
 // the paired ones, the old startLeScan, and the phone's name as its own. Its address is Android's for every app since
 // Android 6, 02:00:00:00:00:00. It cannot turn the radio on: an app's enable() (one that targets Android 12 or older) and
 // its ACTION_REQUEST_ENABLE (megler.AppRunner) show the phone's Bluetooth settings, where the user turns it on; disable()
-// is refused, as for an app on Android 13. What there is not: classic Bluetooth (inquiry, RFCOMM and L2CAP sockets, the
+// is refused, as for an app on Android 13. Discovery reports LE advertisements, but not classic Bluetooth inquiry. What
+// there is not: classic Bluetooth (RFCOMM and L2CAP sockets, the
 // audio profiles), advertising (no peripheral role: getBluetoothLeAdvertiser is null, as on a device without it).
 //
 // Why. The stub's adapter said off and null to everything: MeshCore's app (flutter_blue_plus) told its user to turn
@@ -132,10 +133,80 @@ public final class BluetoothAdapter {
     public boolean disable(boolean persist) { return false; }
     public boolean disableBLE() { return false; }
 
-    /* Classic Bluetooth's inquiry: not there. */
-    public boolean startDiscovery() { return false; }
-    public boolean cancelDiscovery() { return true; }
-    public boolean isDiscovering() { return false; }
+    private static final long DISCOVERY_MS = 12000;
+    private static final android.os.Handler sDiscoveryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static ScanCallback sDiscovery;
+    private static BluetoothLeScanner sDiscoveryScanner;
+    private static final HashSet<Long> sDiscoveryFound = new HashSet<>();
+
+    public boolean startDiscovery() {
+        megler.Bluetooth.enforce("android.permission.BLUETOOTH_SCAN", "BluetoothAdapter.startDiscovery");
+        BluetoothLeScanner scanner = getBluetoothLeScanner();
+        if (scanner == null) return false;
+        synchronized (BluetoothAdapter.class) {
+            if (sDiscovery != null) return true;
+            sDiscoveryFound.clear();
+            final ScanCallback callback = new ScanCallback() {
+                @Override public void onScanResult(int callbackType, ScanResult result) {
+                    BluetoothDevice device = result.getDevice();
+                    if (device == null) return;
+                    synchronized (BluetoothAdapter.class) {
+                        if (sDiscovery != this || !sDiscoveryFound.add(device.meglerBits())) return;
+                        Intent intent = new Intent(BluetoothDevice.ACTION_FOUND);
+                        intent.putExtra(BluetoothDevice.EXTRA_DEVICE, device);
+                        intent.putExtra(BluetoothDevice.EXTRA_RSSI, (short) result.getRssi());
+                        ScanRecord record = result.getScanRecord();
+                        String name = record != null ? record.getDeviceName() : null;
+                        if (name != null) intent.putExtra(BluetoothDevice.EXTRA_NAME, name);
+                        megler.Broadcasts.send(megler.AppRunner.application(), intent);
+                    }
+                }
+
+                @Override public void onScanFailed(int errorCode) {
+                    android.util.Log.w("Megler", "Bluetooth discovery scan failed: " + errorCode);
+                    discoveryEnded(this);
+                }
+            };
+            sDiscovery = callback;
+            sDiscoveryScanner = scanner;
+            try {
+                scanner.startScan(new ArrayList<ScanFilter>(),
+                    new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback);
+            } catch (RuntimeException error) {
+                sDiscovery = null;
+                sDiscoveryScanner = null;
+                throw error;
+            }
+            android.util.Log.i("Megler", "ACL bluetooth: discovery uses LE scan");
+            megler.Broadcasts.send(megler.AppRunner.application(), new Intent(ACTION_DISCOVERY_STARTED));
+            sDiscoveryHandler.postDelayed(() -> discoveryEnded(callback), DISCOVERY_MS);
+        }
+        return true;
+    }
+
+    public boolean cancelDiscovery() {
+        megler.Bluetooth.enforce("android.permission.BLUETOOTH_SCAN", "BluetoothAdapter.cancelDiscovery");
+        synchronized (BluetoothAdapter.class) {
+            if (sDiscovery != null) discoveryEnded(sDiscovery);
+        }
+        return true;
+    }
+
+    public boolean isDiscovering() {
+        megler.Bluetooth.enforce("android.permission.BLUETOOTH_SCAN", "BluetoothAdapter.isDiscovering");
+        synchronized (BluetoothAdapter.class) { return sDiscovery != null; }
+    }
+
+    private static void discoveryEnded(ScanCallback callback) {
+        synchronized (BluetoothAdapter.class) {
+            if (sDiscovery != callback) return;
+            BluetoothLeScanner scanner = sDiscoveryScanner;
+            sDiscovery = null;
+            sDiscoveryScanner = null;
+            scanner.stopScan(callback);
+            megler.Broadcasts.send(megler.AppRunner.application(), new Intent(ACTION_DISCOVERY_FINISHED));
+        }
+    }
     public int getScanMode() { return isEnabled() ? SCAN_MODE_CONNECTABLE : SCAN_MODE_NONE; }
 
     public boolean isMultipleAdvertisementSupported() { return false; }
@@ -211,7 +282,12 @@ public final class BluetoothAdapter {
             sTold = now;
         }
         if (before == now) return;
-        if (now != STATE_ON) BluetoothLeScanner.meglerRadioOff();
+        if (now != STATE_ON) {
+            synchronized (BluetoothAdapter.class) {
+                if (sDiscovery != null) discoveryEnded(sDiscovery);
+            }
+            BluetoothLeScanner.meglerRadioOff();
+        }
         int between = now == STATE_ON ? STATE_TURNING_ON : STATE_TURNING_OFF;
         android.content.Context app = megler.AppRunner.application();
         broadcast(app, between, before);

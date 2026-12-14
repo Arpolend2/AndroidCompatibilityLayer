@@ -77,7 +77,7 @@ public class AlertDialog extends Dialog implements DialogInterface {
     @Override protected void onCreate(Bundle s) { super.onCreate(s); build(); }
     @Override public void show() {
         super.show();
-        if (!isShowing() || mNativeRequest != 0 || getClass() != AlertDialog.class
+        if (!megler.NativeUi.enabled() || !isShowing() || mNativeRequest != 0 || getClass() != AlertDialog.class
                 || (mView != null && (!(mView instanceof EditText)
                     || !megler.NativeTextSession.eligible((EditText) mView) || mAdapter != null))
                 || mViewLayout != 0 || mCustomTitle != null

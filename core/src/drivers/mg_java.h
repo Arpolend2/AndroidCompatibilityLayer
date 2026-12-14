@@ -24,6 +24,7 @@ bool mg_java_set_shared_microg_client(int host_fd, int uid, int pid, const char 
 void mg_java_close_shared_microg_client(void);
 const mg_jhle *mg_java_shared_microg_client_natives(void);
 const mg_jhle *mg_java_shared_microg_fd_natives(void);
+const mg_jhle *mg_java_input_queue_natives(void);
 const mg_jhle *mg_java_surface_texture_natives(void);
 #if !defined(_WIN32) && !defined(MG_CORE_ELF)
 #define MG_JAVA_FD_MAX 16
@@ -77,6 +78,7 @@ void mg_java_set_insets(int left, int top, int right, int bottom);
 void mg_java_set_theme(uint32_t accent_argb, bool night);
 /* The active Aurora theme's background, for the next app to read as it starts. */
 void mg_java_set_theme_background(uint32_t background_argb);
+void mg_java_set_native_ui(bool enabled);
 bool mg_java_background_work_active(void);
 
 /* mg_java_sqlite.c: megler.Sqlite's native methods, on the SQLite compiled into the core -- or, in a build without it, their refusal. */
@@ -147,6 +149,7 @@ bool mg_jlocation_last(megler_location *fix);
 const mg_jhle *mg_java_sensors_natives(void);
 /* megler.Bluetooth: the phone's Bluetooth LE radio behind android.bluetooth, over run/mg_bluetooth.c (mg_java_bluetooth.c). */
 const mg_jhle *mg_java_bluetooth_natives(void);
+const mg_jhle *mg_java_nfc_natives(void);
 /*
  * megler.WifiNative: the phone's Wi-Fi behind android.net.wifi.WifiManager, over the shell's (megler_wifi_host;
  * mg_java_wifi.c). The host is copied; NULL or one left zero has no Wi-Fi. The same without Java for the tests: whether the

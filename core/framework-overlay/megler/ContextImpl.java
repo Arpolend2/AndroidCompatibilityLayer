@@ -23,6 +23,7 @@ public final class ContextImpl extends Context {
     private static Resources sResources;
     private final Resources mResources;
     private final boolean mDeviceProtected;
+    private ClassLoader mClassLoader;
     private Resources.Theme mTheme;
     private int mThemeId;
 
@@ -75,7 +76,7 @@ public final class ContextImpl extends Context {
         }
         return mTheme;
     }
-    @Override public ClassLoader getClassLoader() { return AppRunner.classLoader(); }
+    @Override public ClassLoader getClassLoader() { return mClassLoader != null ? mClassLoader : AppRunner.classLoader(); }
     @Override public String getPackageName() { return Native.packageName(); }
     @Override public ApplicationInfo getApplicationInfo() { return ApplicationInfo.self(); }
     @Override public String getPackageResourcePath() { return getApplicationInfo().sourceDir; }
@@ -91,10 +92,18 @@ public final class ContextImpl extends Context {
     @Override public boolean isDeviceProtectedStorage() { return mDeviceProtected; }
     @Override public boolean isCredentialProtectedStorage() { return !mDeviceProtected; }
     @Override public Context createDeviceProtectedStorageContext() {
-        return mDeviceProtected ? this : new ContextImpl(mResources, true);
+        return mDeviceProtected ? this : copy(true, mClassLoader);
     }
     @Override public Context createCredentialProtectedStorageContext() {
-        return mDeviceProtected ? new ContextImpl(mResources, false) : this;
+        return mDeviceProtected ? copy(false, mClassLoader) : this;
+    }
+    private ContextImpl copy(boolean deviceProtected, ClassLoader loader) {
+        ContextImpl c = new ContextImpl(mResources, deviceProtected);
+        c.mClassLoader = loader;
+        return c;
+    }
+    @Override public Context createContextForSplit(String split) throws PackageManager.NameNotFoundException {
+        return Splits.isolated() ? copy(mDeviceProtected, Splits.classLoader(split)) : this;
     }
     @Override public File getDir(String name, int mode) { return dir("app_" + name); }
     @Override public File getExternalFilesDir(String type) {

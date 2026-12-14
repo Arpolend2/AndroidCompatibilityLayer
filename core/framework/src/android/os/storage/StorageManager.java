@@ -78,7 +78,9 @@ public class StorageManager {
     public static boolean checkPermissionAndCheckOp(android.content.Context p0, boolean p1, int p2, int p3, java.lang.String p4, java.lang.String p5, int p6) { return false; }
     public static java.lang.String convert(java.util.UUID p0) { return null; }
     public static java.util.UUID convert(java.lang.String p0) { return null; }
-    public static android.os.storage.StorageManager from(android.content.Context p0) { return null; }
+    public static StorageManager from(android.content.Context context) {
+        return (StorageManager) context.getSystemService(android.content.Context.STORAGE_SERVICE);
+    }
     public static android.util.Pair getPrimaryStoragePathAndSize() { return null; }
     public static android.os.storage.StorageVolume getPrimaryVolume(android.os.storage.StorageVolume[] p0) { return null; }
     public static android.os.storage.StorageVolume getStorageVolume(java.io.File p0, int p1) { return null; }

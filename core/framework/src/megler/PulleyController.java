@@ -30,7 +30,7 @@ public final class PulleyController {
     }
 
     private boolean eligible() {
-        if (!mWindow.meglerIsActivityWindow() || mWindow.isFloating() || mWindow.isDestroyed()
+        if (!NativeUi.enabled() || !mWindow.meglerIsActivityWindow() || mWindow.isFloating() || mWindow.isDestroyed()
                 || mWindow.getCallback() == null || mDecor.actionBarView() != null || mRegisteredBar) return false;
         View content = mDecor.findViewById(android.R.id.content);
         return content != null && !containsAppBar(content);

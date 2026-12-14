@@ -2257,22 +2257,29 @@ bool mg_mmap_fix_fault(mg_addr address, bool write, bool exec, mg_addr pc)
  * The page already has the access the fault wanted: another thread repaired it meanwhile -- two threads touching the same
  * pages given back at once, the second's fault handled after the first had committed them again (Play Store's WebView ended
  * so, PartitionAlloc writing a slot span's free list on two threads) -- and the instruction is to run again. Three times
- * running at the same address on a thread is no race: the fault is then the app's.
+ * running at the same address on a thread is no race: the fault is then the app's. Running: each fault within 50 ms of the
+ * one before, the instruction run again in between. Faults further apart are races of their own, each repaired, and were
+ * counted together: Chrome's renderer writes the same word of a slot span each time its pages are given back and taken
+ * again, about once a second, and the fourth such race in Speedometer was taken for the app's fault -- its page committed
+ * and writable -- and ended the renderer (HP Elite x3, 0.1.0.798, at 4faf9bfc; the same address had been repaired so before).
  */
 static MG_THREAD_LOCAL mg_addr t_retried_at;
+static MG_THREAD_LOCAL u64 t_retried_ns;
 static MG_THREAD_LOCAL int t_retries;
 static bool now_accessible(const u8 *page, mg_addr address, bool write)
 {
     bool committed = false;
     int prot = -2;
+    u64 now;
     if (!mg_mem_page_state(page, &committed, &prot) || !committed) return false;
     if (!(prot == MG_PROT_RW || (!write && (prot == MG_PROT_R || prot == MG_PROT_RX)))) return false;
-    if (t_retried_at == address && ++t_retries > 3) return false;
-    if (t_retried_at != address) {
+    now = mg_time_monotonic_ns();
+    if (t_retried_at != address || now - t_retried_ns > 50000000ull) {
         t_retried_at = address;
-        t_retries = 1;
+        t_retries = 0;
     }
-    return true;
+    t_retried_ns = now;
+    return ++t_retries <= 3;
 }
 
 /*

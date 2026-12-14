@@ -21,6 +21,7 @@
 #include "../src/bionic/mg_bionic.h"
 #include "../src/host/mg_host.h"
 #include "../src/ndk/mg_egl.h"
+#include "../src/ndk/mg_ndk.h"
 #include "../src/run/mg_run.h"
 #include "mg_gfx_tests.h"
 #include "mg_gl_standin.h"
@@ -807,6 +808,14 @@ static void test_calls(void)
     CHECK(!strcmp(text_of(GL20("glGetString", "(I)Ljava/lang/String;", 1, I(0x1F00)).l), "Megler"));
     CHECK(!strcmp(text_of(GL20("glGetString", "(I)Ljava/lang/String;", 1, I(0x1F02)).l), "OpenGL ES 2.0 (stand-in)"));
     CHECK(!strcmp(text_of(call("GLES10", "glGetString", "(I)Ljava/lang/String;", 1, I(0x1F01)).l), "stand-in for OpenGL ES"));
+    mg_gl_standin_set_identity("ANGLE (Mesa, Vulkan 1.3.250 (Turnip Adreno (TM) 740), Vulkan)", "Google Inc. (Mesa)");
+    CHECK(!strcmp(text_of(call("GLES10", "glGetString", "(I)Ljava/lang/String;", 1, I(0x1F01)).l), "Adreno (TM) 740"));
+    CHECK(!strcmp(text_of(GL20("glGetString", "(I)Ljava/lang/String;", 1, I(0x1F00)).l), "Qualcomm"));
+    CHECK(!strcmp(text_of(GL20("glGetString", "(I)Ljava/lang/String;", 1, I(0x1F02)).l), "OpenGL ES 2.0 (stand-in)"));
+    mg_gl_standin_set_identity("llvmpipe (LLVM 17.0, 256 bits)", "Mesa/X.org");
+    CHECK(!strcmp(text_of(GL20("glGetString", "(I)Ljava/lang/String;", 1, I(0x1F01)).l), "llvmpipe (LLVM 17.0, 256 bits)"));
+    CHECK(!strcmp(text_of(GL20("glGetString", "(I)Ljava/lang/String;", 1, I(0x1F00)).l), "Mesa/X.org"));
+    mg_gl_standin_set_identity(NULL, NULL);
     /* Floats in as floats, through the function itself (no adapter): what the stand-in received is read back as a pixel. */
     GL20("glClearColor", "(FFFF)V", 4, F(0.25f), F(0.5f), F(0.75f), F(1.0f));
     GL20("glClear", "(I)V", 1, I(0x4000));
@@ -1039,6 +1048,66 @@ static struct {
     u8 pixels[4 * 4 * 4];
     int calls;
 } native_frame;
+
+typedef struct {
+    mg_nwindow window;
+    int current_width, current_height;
+} resize_window;
+
+static void *resize_window_create(mg_nwindow *w, void *const *configs, int count)
+{
+    return count > 0 && configs[0] ? w : NULL;
+}
+
+static void *resize_window_handle(void *surface, int *width, int *height)
+{
+    resize_window *w = surface;
+    if (width) *width = w->current_width;
+    if (height) *height = w->current_height;
+    return w;
+}
+
+static void resize_window_destroy(void *surface) { (void)surface; }
+
+static void test_window_size_before_swap(void)
+{
+    static const mg_nwindow_ops ops = {
+        .egl_create = resize_window_create,
+        .egl_handle = resize_window_handle,
+        .egl_destroy = resize_window_destroy,
+    };
+    void *(*get_display)(void *) = (void *(*)(void *))mg_egl_resolve("eglGetDisplay");
+    unsigned (*choose)(void *, const int *, void **, int, int *) =
+        (unsigned (*)(void *, const int *, void **, int, int *))mg_egl_resolve("eglChooseConfig");
+    void *(*create)(void *, void *, mg_nwindow *, const int *) =
+        (void *(*)(void *, void *, mg_nwindow *, const int *))mg_egl_resolve("eglCreateWindowSurface");
+    unsigned (*query)(void *, void *, int, int *) =
+        (unsigned (*)(void *, void *, int, int *))mg_egl_resolve("eglQuerySurface");
+    unsigned (*destroy)(void *, void *) = (unsigned (*)(void *, void *))mg_egl_resolve("eglDestroySurface");
+    resize_window w = { .window = { .refs = 1, .width = 360, .height = 640, .ops = &ops },
+                        .current_width = 360, .current_height = 640 };
+    static const int attrs[] = { 0x3033, 1, 0x3040, 4, 0x3038 };
+    void *d = get_display(NULL), *config = NULL, *surface;
+    int count = 0, width = 0, height = 0;
+    say("Native EGL window queries follow a portrait-to-landscape resize before swap");
+    CHECK(d && choose(d, attrs, &config, 1, &count) && count == 1);
+    if (!d || !config) return;
+    surface = create(d, config, &w.window, NULL);
+    CHECK(surface != NULL);
+    if (!surface) return;
+    CHECK(query(d, surface, 0x3057, &width) && width == 360);
+    CHECK(query(d, surface, 0x3056, &height) && height == 640);
+    w.window.width = 640;
+    w.window.height = 360;
+    CHECK(query(d, surface, 0x3057, &width) && width == 640);
+    CHECK(query(d, surface, 0x3056, &height) && height == 360);
+    w.window.buffer_width = 320;
+    w.window.buffer_height = 180;
+    CHECK(query(d, surface, 0x3057, &width) && width == 320);
+    CHECK(query(d, surface, 0x3056, &height) && height == 180);
+    CHECK(destroy(d, surface));
+    CHECK(w.window.refs == 1);
+}
 
 static void MEGLER_CB native_present(void *user, const void *pixels, int width, int height, int stride)
 {
@@ -2117,6 +2186,7 @@ int mg_gl_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     test_version();
     test_context_versions();
     test_context_es1();
+    test_window_size_before_swap();
     test_native_frame();
     test_hardware_buffers();
     test_webview_display();

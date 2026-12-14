@@ -25,6 +25,7 @@
 #include "../src/apk/mg_json.h"
 #include "../src/mg_base.h"
 #include "../src/host/mg_host.h"
+#include "../src/ld/mg_ld.h"
 #include "../src/zip/mg_zip.h"
 #include "mg_tests.h"
 #include "zlib.h"
@@ -150,7 +151,7 @@ typedef struct zip_out {
         u32 crc, size, csize;
         u16 method;                    /* 0 stored; 8 deflated (zip_add_big) */
         u64 offset;
-    } e[32];
+    } e[100];
     int n;
 } zip_out;
 
@@ -169,7 +170,7 @@ static void zip_add(zip_out *z, const char *name, const u8 *data, u32 size)
     u8 h[30];
     u32 crc = (u32)crc32(crc32(0L, Z_NULL, 0), data, size);
     size_t nlen = strlen(name);
-    if (z->n >= 32) return;
+    if (z->n >= (int)MG_COUNT(z->e)) return;
     memset(h, 0, sizeof(h));
     put32(h, 0x04034b50u);
     put16(h + 4, 20);
@@ -202,7 +203,7 @@ static bool zip_add_big(zip_out *z, const char *name, bool deflated, const u8 *h
     u32 crc = (u32)crc32(0L, Z_NULL, 0), at;
     z_stream s;
     int err = 0;
-    bool ok = zeros && z->n < 32 && head_n <= tail_at && tail_at + tail_n <= total;
+    bool ok = zeros && z->n < (int)MG_COUNT(z->e) && head_n <= tail_at && tail_at + tail_n <= total;
     memset(&s, 0, sizeof(s));
     if (ok && deflated) ok = deflateInit2(&s, 6, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK;
     /* The bytes in order: the CRC over all of them, and deflated as they come. */
@@ -308,6 +309,202 @@ static void zip_end(zip_out *z)
     put32(end + 16, (u32)start);
     zip_write(z, end, sizeof(end));
     mg_file_close(z->f);
+}
+
+static u8 *split_element(u8 *p, u32 tag, const u32 (*attrs)[3], u32 count)
+{
+    u32 i;
+    put16(p, 0x0102);
+    put16(p + 2, 16);
+    put32(p + 4, 36 + 20 * count);
+    put32(p + 12, 0xffffffffu);
+    put32(p + 16, 0xffffffffu);
+    put32(p + 20, tag);
+    put16(p + 24, 20);
+    put16(p + 26, 20);
+    put16(p + 28, count);
+    p += 36;
+    for (i = 0; i < count; i++, p += 20) {
+        put32(p, 0xffffffffu);
+        put32(p + 4, attrs[i][0]);
+        put32(p + 8, attrs[i][1] == 3 ? attrs[i][2] : 0xffffffffu);
+        put16(p + 12, 8);
+        p[15] = (u8)attrs[i][1];
+        put32(p + 16, attrs[i][2]);
+    }
+    return p;
+}
+
+static u8 *split_element_end(u8 *p, u32 tag)
+{
+    put16(p, 0x0103);
+    put16(p + 2, 16);
+    put32(p + 4, 24);
+    put32(p + 12, 0xffffffffu);
+    put32(p + 16, 0xffffffffu);
+    put32(p + 20, tag);
+    return p + 24;
+}
+
+static size_t split_manifest(u8 *out, const char *split, bool isolated, bool feature, const char *parent)
+{
+    enum { MANIFEST, PACKAGE, PACKAGE_VALUE, SPLIT, SPLIT_VALUE, ISOLATED, FEATURE, CONFIG, USES, NAME, PARENT };
+    const char *strings[] = { "manifest", "package", "megler.test.many", "split", split ? split : "",
+                              "isolatedSplits", "isFeatureSplit", "configForSplit", "uses-split", "name", parent ? parent : "" };
+    u32 count = MG_COUNT(strings), i, nattrs = 0;
+    u32 attrs[4][3];
+    u8 *pool = out + 8, *text = pool + 28 + count * 4, *p = text;
+    put16(out, 3);
+    put16(out + 2, 8);
+    put16(pool, 1);
+    put16(pool + 2, 28);
+    put32(pool + 8, count);
+    put32(pool + 16, 0x100);
+    put32(pool + 20, (u32)(text - pool));
+    for (i = 0; i < count; i++) {
+        size_t len = strlen(strings[i]);
+        put32(pool + 28 + 4 * i, (u32)(p - text));
+        *p++ = (u8)len;
+        *p++ = (u8)len;
+        memcpy(p, strings[i], len + 1);
+        p += len + 1;
+    }
+    while ((p - out) % 4) *p++ = 0;
+    put32(pool + 4, (u32)(p - pool));
+    put16(p, 0x0180);
+    put16(p + 2, 8);
+    put32(p + 4, 8 + 4 * count);
+    put32(p + 8 + 4 * ISOLATED, 0x0101054b);
+    put32(p + 8 + 4 * FEATURE, 0x0101055b);
+    put32(p + 8 + 4 * NAME, 0x01010003);
+    p += 8 + 4 * count;
+    attrs[nattrs][0] = PACKAGE; attrs[nattrs][1] = 3; attrs[nattrs++][2] = PACKAGE_VALUE;
+    if (split) {
+        attrs[nattrs][0] = SPLIT; attrs[nattrs][1] = 3; attrs[nattrs++][2] = SPLIT_VALUE;
+    }
+    if (isolated) {
+        attrs[nattrs][0] = ISOLATED; attrs[nattrs][1] = 0x12; attrs[nattrs++][2] = 1;
+    }
+    if (feature) {
+        attrs[nattrs][0] = FEATURE; attrs[nattrs][1] = 0x12; attrs[nattrs++][2] = 1;
+    } else if (parent) {
+        attrs[nattrs][0] = CONFIG; attrs[nattrs][1] = 3; attrs[nattrs++][2] = PARENT;
+    }
+    p = split_element(p, MANIFEST, attrs, nattrs);
+    if (feature && parent) {
+        const u32 dependency[][3] = { { NAME, 3, PARENT } };
+        p = split_element(p, USES, dependency, 1);
+        p = split_element_end(p, USES);
+    }
+    p = split_element_end(p, MANIFEST);
+    put32(out + 4, (u32)(p - out));
+    return (size_t)(p - out);
+}
+
+static void test_many_splits(const char *scratch)
+{
+    char *dir = mg_sprintf("%s/many-splits", scratch), *bundle = mg_sprintf("%s/input.apks", dir);
+    char *part = mg_sprintf("%s/part.apk", dir), *base = mg_sprintf("%s/base.apk", dir);
+    char *splits = mg_sprintf("%s/splits", dir), *json, **paths = NULL;
+    zip_out *z = (zip_out *)mg_alloc(sizeof(*z)), *apk = (zip_out *)mg_alloc(sizeof(*apk));
+    mg_apk_info *info = (mg_apk_info *)mg_alloc(sizeof(*info));
+    int i, n, err = 0;
+    say("a bundle with 97 feature splits keeps and reads the first 96");
+    CHECK(mg_path_mkdirs(dir));
+    z->f = mg_file_open(bundle, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &err);
+    CHECK(z->f != NULL);
+    if (!z->f) goto done;
+    for (i = -1; i < 97; i++) {
+        char name[32], entry[48];
+        u8 manifest[768] = { 0 }, *data;
+        size_t size;
+        snprintf(name, sizeof(name), "feature_%02d", i);
+        if (i < 0) mg_strlcpy(entry, "base.apk", sizeof(entry));
+        else snprintf(entry, sizeof(entry), "split_%s.apk", name);
+        memset(apk, 0, sizeof(*apk));
+        apk->f = mg_file_open(part, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &err);
+        CHECK(apk->f != NULL);
+        if (!apk->f) break;
+        zip_add(apk, "AndroidManifest.xml", manifest, (u32)split_manifest(manifest, i < 0 ? NULL : name, false, i >= 0, NULL));
+        zip_end(apk);
+        data = mg_file_read_all(part, &size);
+        CHECK(data != NULL);
+        if (!data) break;
+        zip_add(z, entry, data, (u32)size);
+        free(data);
+    }
+    zip_end(z);
+    json = megler_bundle_unpack(bundle, base, splits, 320, "en", NULL, NULL);
+    CHECK(json && strstr(json, "\"ok\":true"));
+    megler_free(json);
+    n = mg_apk_list_splits(splits, &paths);
+    CHECK(n == 96);
+    if (mg_apk_read_app(base, (const char *const *)paths, n, splits, info)) {
+        CHECK(info->nsplits == 96);
+        CHECK(!strcmp(info->splits[95], "feature_95"));
+    } else CHECK(false);
+    mg_apk_free_list(paths, n);
+done:
+    remove_tree(dir);
+    free(info);
+    free(apk);
+    free(z);
+    free(splits);
+    free(base);
+    free(part);
+    free(bundle);
+    free(dir);
+}
+
+static bool write_split_apk(const char *path, const char *split, bool isolated, bool feature, const char *parent)
+{
+    u8 manifest[768] = { 0 };
+    zip_out *z = (zip_out *)mg_alloc(sizeof(*z));
+    bool ok;
+    z->f = mg_file_open(path, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, NULL);
+    ok = z->f != NULL;
+    if (ok) {
+        zip_add(z, "AndroidManifest.xml", manifest, (u32)split_manifest(manifest, split, isolated, feature, parent));
+        zip_end(z);
+    }
+    free(z);
+    return ok;
+}
+
+static void test_isolated_split_graph(const char *scratch)
+{
+    char *dir = mg_sprintf("%s/isolated-split-graph", scratch);
+    char *base = mg_sprintf("%s/base.apk", dir), *browser = mg_sprintf("%s/browser.apk", dir);
+    char *child = mg_sprintf("%s/child.apk", dir), *config = mg_sprintf("%s/config.apk", dir);
+    const char *splits[] = { config, child, browser };
+    mg_apk_info *info = (mg_apk_info *)mg_alloc(sizeof(*info));
+    bool ready = mg_path_mkdirs(dir) && write_split_apk(base, NULL, true, false, NULL) &&
+                 write_split_apk(browser, "browser", false, true, NULL) &&
+                 write_split_apk(child, "child", false, true, "browser") &&
+                 write_split_apk(config, "child.config.en", false, false, "child");
+    say("isolated split dependencies, independent of APK order");
+    CHECK(ready);
+    if (ready) {
+        CHECK(mg_apk_read_app(base, splits, 3, NULL, info));
+        CHECK(info->isolated_splits && info->nsplits == 3);
+        CHECK(!info->split_feature[0] && info->split_parent[0] == 1);
+        CHECK(info->split_feature[1] && info->split_parent[1] == 2);
+        CHECK(info->split_feature[2] && info->split_parent[2] == -1);
+        CHECK(!mg_apk_read_app(base, splits, 2, NULL, info) && strstr(info->error, "missing feature"));
+        CHECK(write_split_apk(browser, "browser", false, true, "child"));
+        CHECK(!mg_apk_read_app(base, splits, 3, NULL, info) && strstr(info->error, "cyclic dependency"));
+        CHECK(write_split_apk(browser, "child", false, true, NULL));
+        CHECK(!mg_apk_read_app(base, splits, 3, NULL, info) && strstr(info->error, "more than once"));
+        CHECK(write_split_apk(base, NULL, false, false, NULL));
+        CHECK(mg_apk_read_app(base, splits, 3, NULL, info) && !info->isolated_splits);
+    }
+    remove_tree(dir);
+    free(info);
+    free(config);
+    free(child);
+    free(browser);
+    free(base);
+    free(dir);
 }
 
 /* A bundle of some of the APKs of another (their names there, and the names they get in this one). */
@@ -897,6 +1094,72 @@ done:
     free(splits);
 }
 
+static bool write_scope_apk(const char *path, const char *library, const u8 *data, u32 size)
+{
+    zip_out *z = (zip_out *)mg_alloc(sizeof(*z));
+    bool ok;
+    z->f = mg_file_open(path, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, NULL);
+    ok = z->f != NULL;
+    if (ok) {
+        zip_add(z, library, data, size);
+        zip_end(z);
+    }
+    free(z);
+    return ok;
+}
+
+static void test_scope_libraries(const char *java_dir, const char *scratch)
+{
+    char *dir = mg_sprintf("%s/scope-libraries", scratch);
+    char *base = mg_sprintf("%s/base.apk", dir), *split = mg_sprintf("%s/split.apk", dir);
+    char *other = mg_sprintf("%s/other.apk", dir), *disk = mg_sprintf("%s/libscope_disk.so", dir);
+    char *alias = mg_sprintf("%s/./base.apk", dir), *fixture = mg_sprintf("%s/libt_unres.so", java_dir);
+    char *base_entry = mg_sprintf("lib/%s/libscope_base.so", MG_GUEST_ABI);
+    char *split_entry = mg_sprintf("lib/%s/libscope_split.so", MG_GUEST_ABI);
+    const u8 byte = 0;
+    size_t elf_size = 0;
+    u8 *elf = mg_file_read_all(fixture, &elf_size);
+    const u8 *data = elf ? elf : &byte;
+    size_t size = elf ? elf_size : 1;
+    bool ready;
+    int previous;
+    say("same-app scopes see split APKs and library directories, unrelated APKs do not");
+    ready = size <= UINT32_MAX && mg_path_mkdirs(dir) &&
+            write_scope_apk(base, base_entry, &byte, 1) &&
+            write_scope_apk(split, split_entry, data, (u32)size) &&
+            write_scope_apk(other, base_entry, &byte, 1) &&
+            mg_file_write_all(disk, data, size) && mg_ld_add_apk(base) && mg_ld_add_apk(split) &&
+            mg_ld_add_service_apk(alias, 15) && mg_ld_add_service_apk(other, 16);
+    CHECK(ready);
+    if (ready) {
+        u64 entry_size;
+        u32 crc;
+        bool stored;
+        mg_ld_add_search_dir(dir);
+        CHECK(mg_ld_has_lib("libscope_split.so") && mg_ld_has_lib("libscope_disk.so"));
+        previous = mg_ld_set_scope(15);
+        CHECK(mg_ld_has_lib("libscope_base.so") && mg_ld_has_lib("libscope_disk.so"));
+        CHECK(mg_ld_apk_lib_entry("libscope_split.so", &entry_size, &crc, &stored) && entry_size == size && stored);
+        if (elf) {
+            CHECK(mg_ld_load("libscope_split.so") != NULL);
+            CHECK(mg_ld_load("libscope_disk.so") != NULL);
+        } else {
+            say("  (no %s: actual ELF loading checks are left out)", fixture);
+        }
+        mg_ld_set_scope(16);
+        CHECK(mg_ld_has_lib("libscope_base.so"));
+        CHECK(!mg_ld_has_lib("libscope_split.so") && !mg_ld_has_lib("libscope_disk.so"));
+        if (elf) {
+            CHECK(mg_ld_load("libscope_split.so") == NULL);
+            CHECK(mg_ld_load("libscope_disk.so") == NULL);
+        }
+        mg_ld_set_scope(previous);
+    }
+    free(elf); free(fixture); free(alias);
+    free(split_entry); free(base_entry);
+    free(disk); free(other); free(split); free(base); free(dir);
+}
+
 int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *real_dir)
 {
     static const char *const bip_kept[] = { "config.armeabi_v7a", "config.xxhdpi", "config.xxxhdpi" };
@@ -918,6 +1181,8 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
     test_app_bundle(java_dir, scratch, megler_data_dir(), false);
     test_app_bundle(java_dir, scratch, megler_data_dir(), true);
     test_odd_bundles(java_dir, scratch);
+    test_many_splits(scratch);
+    test_isolated_split_graph(scratch);
     {
         static const char *const flutter[] = { "libflutter.so", "libapp.so" }, *const gdx[] = { "libgdx.so", "libgdx-freetype.so", "libdexprotector.so" };
         static const char *const cocos[] = { "libcocos2dcpp.so" }, *const sdl[] = { "libSDL2.so", "libmain.so" };
@@ -938,6 +1203,7 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
         for (i = 0; i < (int)MG_COUNT(real); i++) test_real(real_dir, scratch, &real[i]);
     else
         say("(no folder of real bundles was named: BiP, MangaDex and Magnit are left out)");
+    test_scope_libraries(java_dir, scratch);
     say("%d checks, %d failed", g_checks, g_failed);
     return g_failed;
 }

@@ -329,7 +329,7 @@ long mg_arm64_syscall_call(const mg_addr *frame, mg_addr back, mg_addr *block, l
 #endif
     for (i = 0; i < 6; i++) args[i] = (long)frame[i];
     mg_core_count_svc(on_block != 0);
-    result = mg_bionic_syscall((long)frame[8], args, site);
+    result = mg_bionic_syscall((long)frame[8], args, site, !on_block);
 #if defined(MG_CORE_ELF)
     if (made && tp[1]) {
         mg_gthread *g = (mg_gthread *)tp[1];

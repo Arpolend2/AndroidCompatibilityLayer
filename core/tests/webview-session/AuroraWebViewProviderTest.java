@@ -19,6 +19,70 @@ import org.json.JSONObject;
 
 public final class AuroraWebViewProviderTest {
     private static void check(boolean ok, String why) { if (!ok) throw new AssertionError(why); }
+
+    interface ProviderBoundary { void addWebMessageListener(String name, String[] rules, java.lang.reflect.InvocationHandler listener); }
+    interface MessageBoundary { String getData(); }
+    interface ReplyBoundary { void postMessage(String data); }
+    interface FactoryBoundary { String[] getSupportedFeatures(); java.lang.reflect.InvocationHandler createWebView(WebView view); }
+
+    private static void webMessageListener(WebView view) throws Exception {
+        try {
+            webMessageListenerChecks(view);
+        } catch (Exception | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RuntimeException(t);
+        }
+    }
+    /** androidx.webkit WebViewCompat.addWebMessageListener through the glue, as YouTube's consent page uses it. */
+    private static void webMessageListenerChecks(WebView view) throws Throwable {
+        java.lang.reflect.InvocationHandler factory =
+                org.chromium.support_lib_glue.SupportLibReflectionUtil.createWebViewProviderFactory();
+        String[] features = (String[]) factory.invoke(null, FactoryBoundary.class.getMethod("getSupportedFeatures"), null);
+        check(java.util.Arrays.asList(features).contains("WEB_MESSAGE_LISTENER"), "glue lacks WEB_MESSAGE_LISTENER");
+        java.lang.reflect.InvocationHandler glue = (java.lang.reflect.InvocationHandler) factory.invoke(null,
+                FactoryBoundary.class.getMethod("createWebView", WebView.class), new Object[]{view});
+        final java.util.List<Object[]> received = new ArrayList<>();
+        java.lang.reflect.InvocationHandler listener = new java.lang.reflect.InvocationHandler() {
+            @Override public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] a) {
+                if ("onPostMessage".equals(m.getName())) received.add(a);
+                return null;
+            }
+        };
+        java.lang.reflect.Method add = ProviderBoundary.class.getMethods()[0];
+        String[] rules = {"https://consent.youtube.com", "https://*.youtube.com"};
+        glue.invoke(null, add, new Object[]{"youtubewebview", rules, listener});
+        JSONObject command = new JSONObject(Native.uiPayload);
+        check("addWebMessageListener".equals(command.getString("action"))
+                && "youtubewebview".equals(command.getString("name")) && command.getJSONArray("rules").length() == 2,
+                "listener was not installed in the page");
+        boolean rejected = false;
+        try { glue.invoke(null, add, new Object[]{"youtubewebview", rules, listener}); } catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "duplicate listener name accepted");
+        rejected = false;
+        try { glue.invoke(null, add, new Object[]{"bad", new String[]{"https://x.test/path"}, listener}); } catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "origin rule with a path accepted");
+        AuroraWebViewProvider provider = (AuroraWebViewProvider) view.getWebViewProvider();
+        provider.webMessageListener("youtubewebview", "evil", "https://evil.test", true);
+        provider.webMessageListener("youtubewebview", "bare", "https://youtube.com", true);
+        check(received.isEmpty(), "message from a disallowed origin delivered");
+        provider.webMessageListener("youtubewebview", "{\"consent\":1}", "https://m.youtube.com", true);
+        check(received.size() == 1, "page message not delivered");
+        Object[] call = received.get(0);
+        java.lang.reflect.InvocationHandler message = (java.lang.reflect.InvocationHandler) call[1];
+        check(call[0] == view && "https://m.youtube.com".equals(String.valueOf(call[2])) && Boolean.TRUE.equals(call[3])
+                && "{\"consent\":1}".equals(message.invoke(null, MessageBoundary.class.getMethod("getData"), null)),
+                "page message arguments wrong");
+        ((java.lang.reflect.InvocationHandler) call[4]).invoke(null, ReplyBoundary.class.getMethod("postMessage", String.class),
+                new Object[]{"ack"});
+        command = new JSONObject(Native.uiPayload);
+        check("replyWebMessageListener".equals(command.getString("action")) && "ack".equals(command.getString("data")),
+                "reply did not reach the page");
+        provider.removeWebMessageListener("youtubewebview");
+        check("removeWebMessageListener".equals(new JSONObject(Native.uiPayload).getString("action")), "listener not removed");
+        provider.webMessageListener("youtubewebview", "late", "https://m.youtube.com", true);
+        check(received.size() == 1, "message delivered after removal");
+    }
     private static void cookieCallbackThread(CookieManager cookies) throws Exception {
         java.util.concurrent.atomic.AtomicBoolean correct = new java.util.concurrent.atomic.AtomicBoolean();
         java.util.concurrent.atomic.AtomicReference<Looper> loop = new java.util.concurrent.atomic.AtomicReference<>();
@@ -66,9 +130,41 @@ public final class AuroraWebViewProviderTest {
             return true;
         }
     }
+    private static void resetNativeUi() throws Exception {
+        java.lang.reflect.Method reset = megler.NativeUi.class.getDeclaredMethod("reset");
+        reset.setAccessible(true);
+        reset.invoke(null);
+    }
+
+    // "Android elements only": the factory must take the retained Chromium loader (here the host has no
+    // /system/app/webview/webview.apk, so it stops at the package check) and never the Aurora provider.
+    private static void androidElementsOnlyRoutesToChromium() throws Exception {
+        Native.nativeUi = false;
+        resetNativeUi();
+        try {
+            boolean apk = new java.io.File(WebViewFactory.WEBVIEW_APK).isFile();
+            check(WebViewFactory.isWebViewSupported() == apk, "Android WebView support must follow the provider APK");
+            check(WebViewFactory.getCurrentWebViewPackage() == null, "Aurora package reported in Android WebView mode");
+            if (!apk) {
+                try {
+                    WebViewFactory.getProvider();
+                    throw new AssertionError("Android WebView mode selected a provider without webview.apk");
+                } catch (UnsupportedOperationException expected) {
+                    check(String.valueOf(expected.getMessage()).contains("no WebView package"),
+                            "Android WebView mode did not take the Chromium loader: " + expected.getMessage());
+                }
+                check(Native.uiId == 0, "Android WebView mode opened an Aurora browser");
+            }
+        } finally {
+            Native.nativeUi = true;
+            resetNativeUi();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Native.acceptUiRequest = true;
         Looper.prepareMainLooper();
+        androidElementsOnlyRoutesToChromium();
         check(WebViewFactory.getProvider() instanceof AuroraWebViewFactoryProvider, "production factory still selects Chromium");
         CookieManager cookies = CookieManager.getInstance();
         check(cookies == CookieManager.getInstance() && Native.uiId == 0, "cookie singleton created a hidden browser");
@@ -185,6 +281,7 @@ public final class AuroraWebViewProviderTest {
         channel[0].postMessage(new WebMessage("reply"));
         check("postWebMessagePort".equals(new JSONObject(Native.uiPayload).getString("action")),
                 "WebMessagePort did not send to the page");
+        webMessageListener(view);
         view.clearCache(false);
         check("clearCache".equals(new JSONObject(Native.uiPayload).getString("action")), "cache clear command");
         view.onPause();
@@ -206,6 +303,17 @@ public final class AuroraWebViewProviderTest {
         check(canvas.count == 1 && canvas.id == id, "GPU-only draw with stable request ID");
         check(view.onTouchEvent(MotionEvent.obtain(1, 2, MotionEvent.ACTION_DOWN, 13, 27, 0))
                 && new JSONObject(Native.uiPayload).getString("phase").equals("begin"), "Android touch forwarding");
+        check(view.onGenericMotionEvent(MotionEvent.meglerScroll(7, 13, 27, -0.5f, 0.25f, 0)),
+                "native browser rejected the mouse wheel");
+        JSONObject wheel = new JSONObject(Native.uiPayload);
+        check("wheel".equals(wheel.getString("action")) && wheel.getDouble("x") == 13 &&
+                wheel.getDouble("y") == 27 && wheel.getDouble("vertical") == -0.5 &&
+                wheel.getDouble("horizontal") == 0.25, "browser wheel lost local coordinates or axes");
+        check(view.onGenericMotionEvent(MotionEvent.meglerScroll(8, 13, 27, 0.5f, 0, android.view.KeyEvent.META_SHIFT_ON)),
+                "native browser rejected Shift+wheel");
+        wheel = new JSONObject(Native.uiPayload);
+        check(wheel.getDouble("vertical") == 0 && wheel.getDouble("horizontal") == 0.5,
+                "native browser did not redirect Shift+wheel to the horizontal axis");
         session.onText("{\"type\":\"editorState\",\"editable\":true,\"generation\":1,\"sequence\":0,"
                 + "\"text\":\"abcd\",\"start\":2,\"end\":2,\"inputType\":1}");
         android.view.inputmethod.EditorInfo editor = new android.view.inputmethod.EditorInfo();

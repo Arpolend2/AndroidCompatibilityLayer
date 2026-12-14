@@ -592,6 +592,19 @@ public class AccountManager {
 
     private Result<Bundle> sharedGoogleRequest(Account account, String tokenType, String[] features, Bundle options,
             boolean add, AccountManagerCallback<Bundle> callback, Handler handler) {
+        return sharedGoogleRequest(add, callback, handler, (client, response) -> add
+            ? client.add(tokenType, features, options(options), response)
+            : features != null
+                ? client.hasFeatures(account, features, options(options), response)
+                : client.token(account, tokenType, options(options), response));
+    }
+
+    private interface SharedAccountCall {
+        int start(megler.SharedMicrogAccounts.Client client, IAccountAuthenticatorResponse response) throws RemoteException;
+    }
+
+    private Result<Bundle> sharedGoogleRequest(boolean add, AccountManagerCallback<Bundle> callback, Handler handler,
+            SharedAccountCall call) {
         Result<Bundle> result = new Result<>(callback, handler);
         try {
             megler.SharedMicrogAccounts.Client client = megler.SharedMicrogAccounts.currentClient();
@@ -610,11 +623,7 @@ public class AccountManager {
                 @Override public void onRequestContinued() { }
                 @Override public void onError(int code, String message) { result.fail(error(code, "Shared account request failed")); }
             };
-            final int id = add
-                ? client.add(tokenType, features, options(options), response)
-                : features != null
-                    ? client.hasFeatures(account, features, options(options), response)
-                    : client.token(account, tokenType, options(options), response);
+            final int id = call.start(client, response);
             result.onCancel(() -> {
                 try { client.cancel(id); }
                 catch (RemoteException e) { throw new IllegalStateException("Shared account cancellation failed", e); }
@@ -661,7 +670,8 @@ public class AccountManager {
         if (accountType == null) throw new IllegalArgumentException("accountType is null");
         final Bundle o = options(addAccountOptions);
         if (isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(accountType))
-            return sharedGoogleRequest(null, authTokenType, requiredFeatures, o, true, callback, handler);
+            return sharedGoogleRequest(true, callback, handler, (client, response) ->
+                client.add(authTokenType, requiredFeatures, options(o), activity == null, response));
         return session(accountType, activity, callback, handler, (a, r) -> a.addAccount(r, accountType, authTokenType, requiredFeatures, o), null, true);
     }
     public AccountManagerFuture<Bundle> addAccountAsUser(String accountType, String authTokenType, String[] requiredFeatures, Bundle addAccountOptions,
@@ -721,6 +731,9 @@ public class AccountManager {
             Handler handler) {
         check(account);
         final Bundle o = options(options);
+        if (isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(account.type))
+            return sharedGoogleRequest(false, callback, handler, (client, response) ->
+                client.confirmCredentials(account, o, response));
         return session(account.type, activity, callback, handler, (a, r) -> a.confirmCredentials(r, account, o), null);
     }
     public AccountManagerFuture<Bundle> confirmCredentialsAsUser(Account account, Bundle options, Activity activity, AccountManagerCallback<Bundle> callback,
@@ -731,10 +744,15 @@ public class AccountManager {
             AccountManagerCallback<Bundle> callback, Handler handler) {
         check(account);
         final Bundle o = options(options);
+        if (isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(account.type))
+            return sharedGoogleRequest(false, callback, handler, (client, response) ->
+                client.updateCredentials(account, authTokenType, o, response));
         return session(account.type, activity, callback, handler, (a, r) -> a.updateCredentials(r, account, authTokenType, o), null);
     }
     public AccountManagerFuture<Bundle> editProperties(String accountType, Activity activity, AccountManagerCallback<Bundle> callback, Handler handler) {
         if (accountType == null) throw new IllegalArgumentException("accountType is null");
+        if (isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(accountType))
+            return sharedGoogleRequest(false, callback, handler, (client, response) -> client.editProperties(response));
         return session(accountType, activity, callback, handler, (a, r) -> a.editProperties(r, accountType), null);
     }
 
@@ -762,17 +780,22 @@ public class AccountManager {
     public AccountManagerFuture<String> getAuthTokenLabel(String accountType, String authTokenType, AccountManagerCallback<String> callback, Handler handler) {
         if (accountType == null) throw new IllegalArgumentException("accountType is null");
         if (authTokenType == null) throw new IllegalArgumentException("authTokenType is null");
-        Result<Bundle> inner = session(accountType, null, null, null, (a, r) -> {
-            Bundle b = new Bundle();
-            b.putString(KEY_AUTH_TOKEN_LABEL, a.getAuthTokenLabel(authTokenType));
-            return b;
-        }, null);
+        Result<Bundle> inner = isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(accountType)
+            ? sharedGoogleRequest(false, null, null, (client, response) -> client.tokenLabel(authTokenType, response))
+            : session(accountType, null, null, null, (a, r) -> {
+                Bundle b = new Bundle();
+                b.putString(KEY_AUTH_TOKEN_LABEL, a.getAuthTokenLabel(authTokenType));
+                return b;
+            }, null);
         return map(inner, callback, handler, b -> b.getString(KEY_AUTH_TOKEN_LABEL));
     }
     public AccountManagerFuture<Boolean> isCredentialsUpdateSuggested(Account account, String statusToken, AccountManagerCallback<Boolean> callback,
             Handler handler) {
         check(account);
-        Result<Bundle> inner = session(account.type, null, null, null, (a, r) -> a.isCredentialsUpdateSuggested(r, account, statusToken), null);
+        Result<Bundle> inner = isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(account.type)
+            ? sharedGoogleRequest(false, null, null, (client, response) ->
+                client.isCredentialsUpdateSuggested(account, statusToken, response))
+            : session(account.type, null, null, null, (a, r) -> a.isCredentialsUpdateSuggested(r, account, statusToken), null);
         return map(inner, callback, handler, b -> b.getBoolean(KEY_BOOLEAN_RESULT));
     }
 
@@ -786,7 +809,9 @@ public class AccountManager {
         final ArrayList<Account> have = new ArrayList<>();
         final int[] left = { all.length };
         for (Account a : all) {
-            Result<Bundle> one = session(type, null, null, null, (auth, r) -> auth.hasFeatures(r, a, features), null);
+            Result<Bundle> one = isSharedClient() && megler.SharedMicrogAccounts.GOOGLE.equals(type)
+                ? sharedGoogleRequest(a, null, features, null, false, null, null)
+                : session(type, null, null, null, (auth, r) -> auth.hasFeatures(r, a, features), null);
             one.then(() -> {
                 if (one.error() != null) {
                     out.fail(one.error());
@@ -813,6 +838,7 @@ public class AccountManager {
         final Result<Bundle> out = new Result<>(callback, handler);
         final Result<Account[]> found = (Result<Account[]>) getAccountsByTypeAndFeatures(accountType, features, null, null);
         found.then(() -> {
+            if (found.error() != null) { out.fail(found.error()); return; }
             Account[] accounts = found.valueOrNull();
             Result<Bundle> next;
             if (accounts != null && accounts.length > 0) {

@@ -23,6 +23,8 @@ Item {
         function find(text, forward, matchCase, next) { mock.lastFind = [text, forward, matchCase, next] }
         function stopFinding(clear) { mock.findCleared = clear }
     }
+    property bool loading: false
+    signal documentAvailable()
     signal loadingProgressChanged(real progress)
     signal loadStart()
     signal loadFinished(int httpStatusCode)
@@ -30,9 +32,12 @@ Item {
     signal rendererTerminated()
     function canGoBack() { return false }
     function canGoForward() { return false }
+    function stopLoad() {}
     function stopRender() { renderStopped = true }
     function startRender() { renderStopped = false }
     function runJavaScript(script, callback, error) {
+        // Aurora's Q_INVOKABLE has no default arguments: QML throws when either callback is missing.
+        if (arguments.length !== 3) throw new Error("Insufficient arguments")
         ++scriptCalls
         lastRunScript = script
         success = callback

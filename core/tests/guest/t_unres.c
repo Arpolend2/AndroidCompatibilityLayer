@@ -3,7 +3,7 @@
  * each in the library's line as it loads, once, however many relocations ask for it.
  *
  * libt_unres.so: two functions, one of them asked for by its PLT slot and by a pointer in a table too, and a variable asked
- * for through the GOT and by a pointer in the table.
+ * for through the GOT and by a pointer in the table; and weak imports, below.
  * libt_unres_many.so (MANY): forty functions of long names, more than the line has room for: it names the first and says
  * how many more.
  */
@@ -19,6 +19,16 @@ int t_unres_call_one(int x) { return mg_absent_one(x) + 7; }
 int t_unres_call_two(void) { return mg_absent_two() + 9; }
 int *t_unres_data(void) { return &mg_absent_data; }
 void *const *t_unres_pointers(void) { return t_unres_table; }
+
+/*
+ * A weak import nobody provides is 0 and named in a line of its own as the library loads; a thread_local's initializer
+ * (_ZTH...), 0 by design, is not named.
+ */
+extern int mg_absent_weak(int x) __attribute__((weak));
+extern void _ZTHN2mg6absentE(void) __attribute__((weak));
+
+int t_unres_weak(int x) { return mg_absent_weak ? mg_absent_weak(x) : -1; }
+int t_unres_tls_init(void) { return _ZTHN2mg6absentE != 0; }
 #else
 #define ABSENT(n)                                                                     \
     extern int mg_absent_function_whose_name_is_rather_long_number_##n(void);        \

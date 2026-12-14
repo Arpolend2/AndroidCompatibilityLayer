@@ -240,7 +240,8 @@ public final class AppRunner {
     }
 
     // ---- input from Megler
-    /** events: [n, then n x (phase, id, xbits, ybits), optional n x (timeLow, timeHigh)] -- phase 0 down, 1 move, 2 up, 3 cancel; 4 key (id = code, x = down); 5 back; 6 host pause (id 1) / resume (0); 7 text waiting; 8 insets changed; 9 web view events waiting */
+    /** events: [n, then n x (phase, id, xbits, ybits), n x (timeLow, timeHigh), n x (extra0, extra1)].
+     * For keys, ybits is repeat count and the extras are meta state and scan code. */
     private static void deliver(int[] ev) {
         int n = ev[0];
         for (int k = 0; k < n; k++) {
@@ -254,7 +255,11 @@ public final class AppRunner {
                 if (phase == 9) { Web.deliver(); continue; }
                 if (phase == 4) {
                     long t = SystemClock.uptimeMillis();
-                    KeyEvent ke = new KeyEvent(t, t, ev[3 + 4 * k] != 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, id, 0);
+                    int extra = 1 + 6 * n + 2 * k;
+                    KeyEvent ke = new KeyEvent(t, t,
+                            ev[3 + 4 * k] != 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, id,
+                            ev[4 + 4 * k], ev[extra], android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, ev[extra + 1],
+                            KeyEvent.FLAG_FROM_SYSTEM, android.view.InputDevice.SOURCE_KEYBOARD);
                     if (!InputMethods.key(ke)) ViewRootDispatch.key(ke);
                     continue;
                 }

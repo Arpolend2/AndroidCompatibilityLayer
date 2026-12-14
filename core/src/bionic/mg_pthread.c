@@ -203,6 +203,17 @@ static int g_cond_timedwait_monotonic(volatile i32 *c, volatile i32 *m, const g_
 {
     return cond_wait(c, m, until(abs, true), true);
 }
+/*
+ * Android 11's: the deadline on the clock named, CLOCK_REALTIME (0) or CLOCK_MONOTONIC (1), whatever the condition was made
+ * with; another clock is EINVAL, as bionic's. Microsoft Word's libmso20android.so imports it (issue #47), and its call came
+ * back from the stub at once, a wait that never waited.
+ */
+static int g_cond_clockwait(volatile i32 *c, volatile i32 *m, int clock, const g_timespec *abs)
+{
+    if (clock != 0 && clock != 1) return G_EINVAL;
+    if (!abs) return cond_wait(c, m, 0, false);
+    return cond_wait(c, m, until(abs, clock == 1), true);
+}
 static int g_cond_timedwait_relative(volatile i32 *c, volatile i32 *m, const g_timespec *rel)
 {
     return cond_wait(c, m, ns_of(rel), true);
@@ -504,6 +515,7 @@ static void thread_finish(mg_gthread *t)
     }
     run_key_destructors(t);
     mg_trace("thread %d has ended", (int)t->tid);
+    mg_gthread_hide_tid(t->tid);
     mg_signals_thread_gone(t);
     t->sig_thread = NULL;
     mg_tls_thread_exit();
@@ -546,6 +558,7 @@ static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *a
     t->host = mg_thread_start(thread_main, t, stack + MG_STACK_FAULT_ROOM, "guest");
     if (!t->host) {
         mg_gthread_release_tid(t->tid);
+        mg_signals_thread_gone(t);
         free(t);
         *out = NULL;
         return G_EAGAIN;
@@ -697,7 +710,7 @@ static void g_cleanup_pop(g_cleanup *c, int execute)
 
 static int g_sched_yield(void) { mg_thread_yield(); return 0; }
 static int g_sched_get_priority(int policy) { (void)policy; return 0; }
-static int g_sched_getcpu(void) { return 0; }
+static int g_sched_getcpu(void) { return mg_cpu_current(); }
 static int g_sched_setaffinity(int pid, size_t n, const void *mask) { (void)pid; (void)n; (void)mask; return 0; }
 static int g_sched_getaffinity(int pid, size_t n, u8 *mask)
 {
@@ -730,6 +743,19 @@ static int g_sched_cpucount(size_t size, const u8 *set)
         for (; b; b &= (u8)(b - 1)) n++;
     }
     return n;
+}
+/* CPU_ALLOC and CPU_FREE (bionic's __sched_cpualloc, __sched_cpufree): a cpu_set_t for `count` processors from the app's
+   own malloc, whole words of bits as bionic's CPU_ALLOC_SIZE has it. .NET's runtime (NativeAOT) asks one as it starts. */
+static void *g_sched_cpualloc(size_t count)
+{
+    void *(*alloc)(size_t) = (void *(*)(size_t))mg_bionic_find("malloc");
+    const size_t bits = 8 * sizeof(void *);
+    return alloc ? alloc((count + bits - 1) / bits * sizeof(void *)) : NULL;
+}
+static void g_sched_cpufree(void *set)
+{
+    void (*release)(void *) = (void (*)(void *))mg_bionic_find("free");
+    if (release) release(set);
 }
 static int g_sched_setscheduler(int pid, int policy, const void *param) { (void)pid; (void)policy; (void)param; return 0; }
 static int g_sched_setparam(int pid, const void *param) { (void)pid; (void)param; return 0; }
@@ -777,7 +803,7 @@ const mg_sym mg_tab_pthread[] = {
     PT("mutexattr_setpshared", g_mutexattr_setpshared), PT("mutexattr_getpshared", g_mutexattr_getpshared),
     PT("mutexattr_setprotocol", g_attr_long_set), PT("mutexattr_getprotocol", g_attr_long_get),
     PT("cond_wait", g_cond_wait), PT("cond_timedwait", g_cond_timedwait), PT("cond_timedwait_monotonic_np", g_cond_timedwait_monotonic),
-    PT("cond_timedwait_monotonic", g_cond_timedwait_monotonic), PT("cond_timedwait_relative_np", g_cond_timedwait_relative),
+    PT("cond_timedwait_monotonic", g_cond_timedwait_monotonic), PT("cond_timedwait_relative_np", g_cond_timedwait_relative), PT("cond_clockwait", g_cond_clockwait),
     PT("cond_timeout_np", g_cond_timeout_np), PT("cond_signal", g_cond_signal), PT("cond_broadcast", g_cond_broadcast),
     PT("cond_init", g_cond_init), PT("cond_destroy", g_cond_destroy), PT("condattr_init", g_condattr_init),
     PT("condattr_destroy", g_condattr_destroy), PT("condattr_setclock", g_condattr_setclock), PT("condattr_getclock", g_condattr_getclock),
@@ -810,6 +836,7 @@ const mg_sym mg_tab_pthread[] = {
     MG_WRAP("sched_yield", g_sched_yield), MG_WRAP("sched_get_priority_max", g_sched_get_priority),
     MG_WRAP("sched_get_priority_min", g_sched_get_priority), MG_WRAP("sched_getcpu", g_sched_getcpu),
     MG_WRAP("pthread_getcpuclockid", g_pthread_getcpuclockid), MG_WRAP("sched_setaffinity", g_sched_setaffinity), MG_WRAP("sched_getaffinity", g_sched_getaffinity), MG_WRAP("__sched_cpucount", g_sched_cpucount),
+    MG_WRAP("__sched_cpualloc", g_sched_cpualloc), MG_WRAP("__sched_cpufree", g_sched_cpufree),
     MG_WRAP("sched_setscheduler", g_sched_setscheduler), MG_WRAP("sched_getscheduler", g_sched_getscheduler),
     MG_WRAP("sched_getparam", g_sched_getparam), MG_WRAP("sched_setparam", g_sched_setparam),
     MG_END

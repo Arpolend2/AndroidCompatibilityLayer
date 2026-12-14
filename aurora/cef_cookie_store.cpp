@@ -228,6 +228,7 @@ public:
         if (m_completed.exchange(true, std::memory_order_acq_rel)) return;
         if (m_completion) m_completion(success);
     }
+    void discard() { m_completed.store(true, std::memory_order_release); }
 
 private:
     static SetCookieCallback *fromBase(cef_base_ref_counted_t *base)
@@ -265,6 +266,16 @@ bool compatibleCefVersion()
 QJsonObject cookieResult(bool ok, const QJsonValue &value = QJsonValue())
 {
     return {{QStringLiteral("ok"), ok}, {QStringLiteral("value"), value}};
+}
+
+const char kCefNotAccepted[] = "cefNotAccepted";
+
+// CEF exposes its global manager before the browser context exists and then refuses calls with 0.
+QJsonObject cefNotAcceptedResult()
+{
+    QJsonObject result = cookieResult(false);
+    result.insert(QLatin1String(kCefNotAccepted), true);
+    return result;
 }
 
 template<class Api> class ProfileCallback
@@ -340,8 +351,11 @@ int64_t toCefTime(const QDateTime &dateTime)
 
 }
 
-bool setGlobalCefCookie(const QString &url, const QString &setCookie,
-                        const std::function<void(bool)> &completion)
+namespace {
+
+// With notAccepted set, a refused or unavailable store reports through it instead of completion.
+bool setGlobalCefCookieImpl(const QString &url, const QString &setCookie,
+                            const std::function<void(bool)> &completion, bool *notAccepted)
 {
     NativeWebViewCookie parsed;
     if (!parseNativeWebViewCookie(url, setCookie, &parsed) || !compatibleCefVersion()) {
@@ -356,6 +370,10 @@ bool setGlobalCefCookie(const QString &url, const QString &setCookie,
     if (!manager || manager->base.size < requiredSize || !manager->set_cookie
             || !manager->base.release) {
         if (manager && manager->base.release) manager->base.release(&manager->base);
+        if (notAccepted) {
+            *notAccepted = true;
+            return false;
+        }
         if (completion) completion(false);
         qWarning("Native WebView cookie store unavailable");
         return false;
@@ -382,9 +400,22 @@ bool setGlobalCefCookie(const QString &url, const QString &setCookie,
     SetCookieCallback *callback = new SetCookieCallback(completion);
     const int accepted = manager->set_cookie(manager, &cefUrlValue, &cookie, callback->transferToCef());
     manager->base.release(&manager->base);
-    if (!accepted) callback->complete(false);
+    if (!accepted && notAccepted) {
+        *notAccepted = true;
+        callback->discard();
+    } else if (!accepted) {
+        callback->complete(false);
+    }
     SetCookieCallback::release(&callback->api()->base);
     return accepted != 0;
+}
+
+}
+
+bool setGlobalCefCookie(const QString &url, const QString &setCookie,
+                        const std::function<void(bool)> &completion)
+{
+    return setGlobalCefCookieImpl(url, setCookie, completion, nullptr);
 }
 
 void requestGlobalCefCookies(const QJsonObject &request,
@@ -397,9 +428,12 @@ void requestGlobalCefCookies(const QJsonObject &request,
             completion(cookieResult(false));
             return;
         }
-        setGlobalCefCookie(request.value(QStringLiteral("url")).toString(),
-                           request.value(QStringLiteral("value")).toString(),
-                           [completion](bool success) { completion(cookieResult(true, success)); });
+        bool notAccepted = false;
+        setGlobalCefCookieImpl(request.value(QStringLiteral("url")).toString(),
+                               request.value(QStringLiteral("value")).toString(),
+                               [completion](bool success) { completion(cookieResult(true, success)); },
+                               &notAccepted);
+        if (notAccepted) completion(cefNotAcceptedResult());
         return;
     }
     const bool get = action == QLatin1String("getCookie");
@@ -419,8 +453,8 @@ void requestGlobalCefCookies(const QJsonObject &request,
             || !manager->visit_url_cookies || !manager->visit_all_cookies
             || !manager->delete_cookies || !manager->flush_store) {
         if (manager && manager->base.release) manager->base.release(&manager->base);
-        qWarning("Native WebView cookie store unavailable");
-        completion(cookieResult(false));
+        if (manager) qWarning("Native WebView cookie store unavailable");
+        completion(manager ? cookieResult(false) : cefNotAcceptedResult());
         return;
     }
     if (get || has || sessions) {
@@ -429,7 +463,7 @@ void requestGlobalCefCookies(const QJsonObject &request,
             if (sessions && result.value(QStringLiteral("ok")).toBool() && result.value(QStringLiteral("value")).toBool()) {
                 requestGlobalCefCookies({{QStringLiteral("action"), QStringLiteral("flushCookies")}},
                     [completion, result](const QJsonObject &flushed) {
-                        completion(flushed.value(QStringLiteral("ok")).toBool() ? result : cookieResult(false));
+                        completion(flushed.value(QStringLiteral("ok")).toBool() ? result : flushed);
                     });
             } else completion(result);
         };
@@ -457,7 +491,7 @@ void requestGlobalCefCookies(const QJsonObject &request,
         const int accepted = get ? manager->visit_url_cookies(manager, &addressValue, 1, visitor->transferToCef())
                                  : manager->visit_all_cookies(manager, visitor->transferToCef());
         manager->base.release(&manager->base);
-        if (!accepted) visitor->finish(cookieResult(false));
+        if (!accepted) visitor->finish(cefNotAcceptedResult());
         visitor->release();
     } else if (remove) {
         typedef ProfileCallback<cef_delete_cookies_callback_t> Callback;
@@ -467,7 +501,7 @@ void requestGlobalCefCookies(const QJsonObject &request,
         };
         const int accepted = manager->delete_cookies(manager, nullptr, nullptr, callback->transferToCef());
         manager->base.release(&manager->base);
-        if (!accepted) callback->finish(cookieResult(false));
+        if (!accepted) callback->finish(cefNotAcceptedResult());
         callback->release();
     } else {
         typedef ProfileCallback<cef_completion_callback_t> Callback;
@@ -477,7 +511,7 @@ void requestGlobalCefCookies(const QJsonObject &request,
         };
         const int accepted = manager->flush_store(manager, callback->transferToCef());
         manager->base.release(&manager->base);
-        if (!accepted) callback->finish(cookieResult(false));
+        if (!accepted) callback->finish(cefNotAcceptedResult());
         callback->release();
     }
 }
@@ -520,6 +554,45 @@ bool globalCookieStoreAvailable()
 
 void scheduleCookieStartupPoll();
 
+// Retries only CEF's synchronous "not accepted" refusals; rejected cookies and completed operations pass through.
+void requestGlobalCefCookiesWithRetry(const QJsonObject &request,
+                                      const std::function<void(const QJsonObject &)> &completion,
+                                      qint64 deadline, qint64 firstAttempt)
+{
+    requestGlobalCefCookies(request, [request, completion, deadline, firstAttempt](const QJsonObject &reply) {
+        CookieStartupGate &gate = cookieStartupGate();
+        const QString action = request.value(QStringLiteral("action")).toString();
+        if (!reply.value(QLatin1String(kCefNotAccepted)).toBool()) {
+            if (firstAttempt >= 0)
+                qInfo("Native WebView: CEF cookie %s accepted after %lld ms retry", qPrintable(action),
+                      static_cast<long long>(gate.clock.elapsed() - firstAttempt));
+            completion(reply);
+            return;
+        }
+        const qint64 now = gate.clock.elapsed();
+        if (now >= deadline) {
+            qWarning("Native WebView: CEF cookie store refused %s for %lld ms", qPrintable(action),
+                     static_cast<long long>(firstAttempt >= 0 ? now - firstAttempt : 0));
+            completion(cookieResult(false));
+            return;
+        }
+        if (firstAttempt < 0)
+            qInfo("Native WebView: CEF cookie store not accepting %s yet, retrying", qPrintable(action));
+        const qint64 started = firstAttempt >= 0 ? firstAttempt : now;
+        QTimer::singleShot(kCookieStartupPollMs, QCoreApplication::instance(),
+                           [request, completion, deadline, started]() {
+            requestGlobalCefCookiesWithRetry(request, completion, deadline, started);
+        });
+    });
+}
+
+void requestGlobalCefCookiesWithRetry(const QJsonObject &request,
+                                      const std::function<void(const QJsonObject &)> &completion,
+                                      qint64 deadline)
+{
+    requestGlobalCefCookiesWithRetry(request, completion, deadline, -1);
+}
+
 void drainCookieStartupQueue()
 {
     CookieStartupGate &gate = cookieStartupGate();
@@ -533,7 +606,7 @@ void drainCookieStartupQueue()
         StartupCookieRequest pending = std::move(gate.queue.front());
         gate.queue.pop_front();
         if (gate.ready) {
-            requestGlobalCefCookies(pending.request, pending.completion);
+            requestGlobalCefCookiesWithRetry(pending.request, pending.completion, pending.deadline);
         } else {
             qWarning("Native WebView: CEF cookie store not ready after %d ms", kCookieStartupWaitMs);
             pending.completion(cookieResult(false));
@@ -559,9 +632,13 @@ void requestGlobalCefCookiesAfterStartup(const QJsonObject &request,
                                         const std::function<void(const QJsonObject &)> &completion)
 {
     CookieStartupGate &gate = cookieStartupGate();
-    if (!compatibleCefVersion()
-            || (gate.queue.empty() && (gate.ready || (gate.ready = globalCookieStoreAvailable())))) {
+    if (!gate.clock.isValid()) gate.clock.start();
+    if (!compatibleCefVersion()) {
         requestGlobalCefCookies(request, completion);
+        return;
+    }
+    if (gate.queue.empty() && (gate.ready || (gate.ready = globalCookieStoreAvailable()))) {
+        requestGlobalCefCookiesWithRetry(request, completion, gate.clock.elapsed() + kCookieStartupWaitMs);
         return;
     }
     if (gate.queue.size() >= kCookieStartupQueueLimit) {
@@ -569,8 +646,7 @@ void requestGlobalCefCookiesAfterStartup(const QJsonObject &request,
         completion(cookieResult(false));
         return;
     }
-    if (gate.queue.empty() || !gate.clock.isValid()) {
-        gate.clock.start();
+    if (gate.queue.empty()) {
         qInfo("Native WebView: waiting for CEF cookie store");
     }
     gate.queue.push_back({request, completion, gate.clock.elapsed() + kCookieStartupWaitMs});

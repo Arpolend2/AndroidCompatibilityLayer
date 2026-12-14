@@ -8,14 +8,22 @@
 typedef struct mg_svc_site {
     mg_addr pc;               /* bit 0: Thumb */
     struct mg_svc_site *next;
-    /* Left as the file has it, a hardware breakpoint on it (mg_patch.c, "left as the file has it"): an svc, or a
-       thread-pointer read into tp_reg (-1 for an svc, patched or not). */
+    /* A hardware breakpoint on the original instruction, or an instruction replaced by a trap.
+       tp_reg is the destination of a thread-pointer read and is -1 for an svc. */
     bool watched;
     i8 tp_reg;
 } mg_svc_site;
 
+typedef struct mg_ld_link_map {
+    mg_addr bias;
+    const char *path;
+    const ElfW(Dyn) *dynamic;
+    struct mg_ld_link_map *next, *prev;
+} mg_ld_link_map;
+
 struct mg_lib {
     char *name, *soname;
+    char *guest_path;
     u8 *map;                   /* the whole reservation: island, image, island; or, placed, the image and what follows it */
     size_t map_size;
     /*
@@ -61,6 +69,7 @@ struct mg_lib {
 
     bool has_tls;
     bool tls_ready;            /* its initial data relocated: threads' blocks are given it (mg_tls_ready) */
+    bool tls_dynamic;          /* no static offset; allocated per thread on first access */
     mg_addr tls_offset;        /* of this library's block from the guest thread pointer */
     mg_addr tls_filesz, tls_memsz, tls_align;
     u32 tls_module;
@@ -73,11 +82,15 @@ struct mg_lib {
     bool relocated, sealed, inited, initing;
     int service_scope;         /* service loader namespace; zero for the client and boot */
     bool runtime;              /* one of Android's own (mg_ld_load_runtime), not the app's: the two never see each other */
+    bool global;               /* visible across loads in this library's namespace */
     bool go;                   /* one of Go's: its build ID note (mg_ld_lib_is_go) */
     mg_ld_stats stats;
     /* Its imports nothing provides, each once (stats.unresolved of them): their names in its string table, for the log. */
     const char **unresolved;
     u32 unresolved_cap;
+    /* Its weak imports nothing provides, 0 (stats.weak_absent of them), likewise. */
+    const char **weak_absent;
+    u32 weak_absent_cap;
     mg_svc_site *svc_sites;    /* immutable once executable; only our registered traps may resume */
     /*
      * Its executable sections (.text, .plt...), [start, end) by address, from the file's section headers when they agree
@@ -94,8 +107,11 @@ struct mg_lib {
      */
     mg_addr (*data)[2];
     int ndata;
+    mg_ld_link_map debug_link;
     mg_lib *next;
 };
+
+void mg_ld_debug_publish(mg_lib *lib);
 
 /*
  * `size` bytes of island within `reach` bytes of `near` (0 reach: anywhere),

@@ -61,10 +61,18 @@ typedef struct mg_gif {
  * that are down) are left out. When the host will not list them, the loopback alone (and the log says so once).
  */
 int mg_net_interfaces_android(mg_gif **out);
+bool mg_net_format_address(const mg_sockaddr *addr, char *out, u32 size);
+u32 mg_net_default_id(void); /* Zero when no default network is published. */
+int mg_net_check_inet_socket(int fd); /* 0 for an IPv4/IPv6 socket, -1 with guest errno otherwise. */
 /* Android's IFF_* flags of an interface. */
 u32 mg_net_if_flags(const mg_gif *f);
 /* The ioctls that ask about interfaces (SIOCGIFCONF, SIOCGIFFLAGS and the rest): 0, -1 with errno set, or -2 for a request that is not one of them. */
 int mg_net_if_ioctl(unsigned request, void *arg);
+/*
+ * NETLINK_ROUTE (mg_netdb.c): what Linux's kernel answers the messages an app sent it on a socket of AF_NETLINK, `put` called
+ * once for each datagram of the answer, in their order. `pid`: the socket's port number, which every answer carries.
+ */
+void mg_net_rtnetlink(const u8 *req, u32 n, u32 pid, void (*put)(void *to, const u8 *msg, u32 len), void *to);
 
 #ifdef __cplusplus
 }

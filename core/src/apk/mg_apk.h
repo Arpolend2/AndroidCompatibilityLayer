@@ -15,8 +15,8 @@ typedef struct mg_apk_meta {
 /* android:screenOrientation of the launcher activity, reduced to what a shell can act on before the app runs. */
 enum { MG_APK_UNSPECIFIED = 0, MG_APK_LANDSCAPE, MG_APK_PORTRAIT };
 
-/* As many split APKs as an app is read with (the Java driver opens ten of them: drivers/mg_java.c). */
-#define MG_APK_MAX_SPLITS 16
+/* Maximum app splits kept by bundle unpacking and opened by the runtime. */
+#define MG_APK_MAX_SPLITS 96
 /* As many of the permissions a manifest asks for as are kept: Google Play services asks for some two hundred, an app for fifty. */
 #define MG_APK_MAX_PERMISSIONS 256
 
@@ -80,16 +80,20 @@ typedef struct mg_apk_info {
      * feature it belongs to (configForSplit); a feature split says so (android:isFeatureSplit). These are empty and false
      * for a base or a whole APK.
      */
-    char split[96], config_for_split[96];
-    bool feature_split;
+    char split[96], config_for_split[96], uses_split[96];
+    bool feature_split, uses_split_declared;
     /*
      * A base's: whether it says it is not whole without splits -- android:isSplitRequired, android:requiredSplitTypes (which
      * kinds, as "base__abi,base__density"), Google Play's com.android.vending.splits.required -- and those kinds.
      */
     bool split_required;
     char required_split_types[160];
+    bool isolated_splits;
     /* The splits the app was read with (mg_apk_read_app), by their names, in the order given. */
     char splits[MG_APK_MAX_SPLITS][96];
+    bool split_feature[MG_APK_MAX_SPLITS];
+    /* For isolated splits: a feature's parent or a configuration's owner, indexed in splits; -1 is the base. */
+    int split_parent[MG_APK_MAX_SPLITS];
     int nsplits;
     /* What the unpacking of the bundle the app came in left out (its record, core/src/apk/mg_bundle.h): the splits' names. */
     char left_out[32][96];
@@ -108,7 +112,7 @@ bool mg_apk_gms_name(const char *package);
  * splits are installed -- the base's manifest, the native libraries of every APK, the icon wherever the densest picture
  * of it is. A split that is another app's or no split at all is left out and noted. `record_dir`, when not NULL, is a
  * folder megler_bundle_unpack made, whose record says what of the bundle was left out: a bundle's splits for other
- * processors count as the app's ABIs. False only when the base cannot be read.
+ * processors count as the app's ABIs. False if the base cannot be read or the isolated split graph is invalid.
  */
 bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplits, const char *record_dir, mg_apk_info *info);
 /* The split APKs in a folder: its .apk files, sorted by name, as malloc'd paths in a malloc'd array (free each, then it). */

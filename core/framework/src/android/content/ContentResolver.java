@@ -1,11 +1,23 @@
 package android.content;
 
+import android.content.res.AssetFileDescriptor;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.ParcelFileDescriptor;
+import android.os.UserHandle;
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
 
 /** Content by URI: the app's own providers (by authority), files, and the app's resources. */
 public class ContentResolver {
@@ -15,7 +27,28 @@ public class ContentResolver {
         QUERY_ARG_SQL_SORT_ORDER = "android:query-arg-sql-sort-order", EXTRA_SIZE = "android.content.extra.SIZE";
     public static final int NOTIFY_SYNC_TO_NETWORK = 1, NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS = 2, SYNC_OBSERVER_TYPE_SETTINGS = 1;
     private static final HashMap<String, ContentProvider> sProviders = new HashMap<>();
-    private static final ArrayList<Object[]> sObservers = new ArrayList<>();
+    private static final ArrayList<ObserverRegistration> sObservers = new ArrayList<>();
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_OBSERVERS = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_DESCRIPTOR = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final class ObserverRegistration {
+        final String authority;
+        final List<String> path;
+        final boolean descendants;
+        final ContentObserver observer;
+        ObserverRegistration(Uri uri, boolean descendants, ContentObserver observer) {
+            authority = uri.getAuthority();
+            path = uri.getPathSegments();
+            this.descendants = descendants;
+            this.observer = observer;
+        }
+        boolean matches(String changedAuthority, List<String> changed, int flags) {
+            if (!Objects.equals(authority, changedAuthority)) return false;
+            for (int i = 0, n = Math.min(path.size(), changed.size()); i < n; i++)
+                if (!path.get(i).equals(changed.get(i))) return false;
+            if (path.size() < changed.size()) return descendants;
+            return !descendants || (flags & NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS) == 0;
+        }
+    }
     private static ContentResolver sSelf;
     private final Context mContext;
     public ContentResolver(Context c) { mContext = c; }
@@ -39,6 +72,7 @@ public class ContentResolver {
         /* the phone's text messages and calls that came while the app ran (megler.Phone) */
         if ("sms".equals(a)) return megler.Phone.SMS;
         if ("call_log".equals(a)) return megler.Phone.CALL_LOG;
+        if (megler.ContactsProvider.AUTHORITY.equals(a)) return megler.ContactsProvider.INSTANCE;
         /* the WebView's developer-mode flags, which the WebView DevTools app would provide (megler.WebViewFlags) */
         ContentProvider web = megler.WebViewFlags.provider(a);
         if (web != null) return web;
@@ -55,7 +89,7 @@ public class ContentResolver {
         String a = u == null ? null : u.getAuthority();
         if (a == null) return null;
         switch (a) {
-        case "media": case "com.android.contacts": case "contacts": case "com.android.calendar": case "call_log": case "sms": case "mms":
+        case "media": case "contacts": case "com.android.calendar": case "call_log": case "sms": case "mms":
         case "mms-sms": case "downloads": case "user_dictionary": case "com.android.externalstorage.documents": case "com.android.providers.media.documents":
         case "com.android.providers.downloads.documents": case "telephony": case "icc":
             return new android.database.MatrixCursor(proj != null ? proj : new String[] { "_id" });
@@ -72,14 +106,30 @@ public class ContentResolver {
     }
     public String[] getStreamTypes(Uri u, String filter) { return null; }
     public final Uri insert(Uri u, ContentValues v) { ContentProvider p = provider(u); return p == null ? null : p.insert(u, v); }
-    public final Uri insert(Uri u, ContentValues v, Bundle extras) { return insert(u, v); }
+    public final Uri insert(Uri u, ContentValues v, Bundle extras) {
+        return megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u).insert(u, v, extras) : insert(u, v);
+    }
     public final int update(Uri u, ContentValues v, String sel, String[] args) { ContentProvider p = provider(u); return p == null ? 0 : p.update(u, v, sel, args); }
     public final int delete(Uri u, String sel, String[] args) { ContentProvider p = provider(u); return p == null ? 0 : p.delete(u, sel, args); }
-    public final int bulkInsert(Uri u, ContentValues[] v) { int n = 0; for (ContentValues c : v) if (insert(u, c) != null) n++; return n; }
+    public final int bulkInsert(Uri u, ContentValues[] v) {
+        if (megler.Services.isSharedMicrogAuthority(u)) return requireSharedProvider(u).bulkInsert(u, v);
+        if (u != null && megler.ContactsProvider.AUTHORITY.equals(u.getAuthority())) {
+            ContentProvider p = provider(u);
+            if (p instanceof megler.ContactsProvider) return p.bulkInsert(u, v);
+        }
+        int n = 0;
+        for (ContentValues c : v) if (insert(u, c) != null) n++;
+        return n;
+    }
+    private static ContentProvider requireSharedProvider(Uri uri) {
+        ContentProvider provider = provider(uri);
+        if (provider == null) throw new IllegalArgumentException("Unknown shared microG provider");
+        return provider;
+    }
     /*
      * A batch of operations, to the provider of the authority, as Android's: it was null whatever the batch, and Viber's
      * reset of its data built it of operations that were null too. An authority no provider here has -- the phone's
-     * contacts, another app's -- is answered as a provider of no rows answers: deletes and updates of nothing, an assertion
+     * those of another app -- is answered as a provider of no rows answers: deletes and updates of nothing, an assertion
      * of none, an insert that fails (OperationApplicationException, which the caller must catch); Android names it unknown
      * with an IllegalArgumentException only where no app of the phone provides it.
      */
@@ -150,7 +200,10 @@ public class ContentResolver {
         if (p != null) return p.openFile(u, mode);
         throw new java.io.FileNotFoundException("No content provider: " + u);
     }
-    public final android.os.ParcelFileDescriptor openFileDescriptor(Uri u, String mode, android.os.CancellationSignal c) throws java.io.FileNotFoundException { return openFileDescriptor(u, mode); }
+    public final ParcelFileDescriptor openFileDescriptor(Uri u, String mode, CancellationSignal cancellation) throws FileNotFoundException {
+        if (cancellation != null) cancellation.throwIfCanceled();
+        return reportDescriptor(openFileDescriptor(u, mode));
+    }
     public final android.content.res.AssetFileDescriptor openAssetFileDescriptor(Uri u, String mode) throws java.io.FileNotFoundException {
         ContentProvider p = provider(u);
         if (p != null) return p.openAssetFile(u, mode);
@@ -162,45 +215,124 @@ public class ContentResolver {
         if (p != null) return p.openTypedAssetFile(u, mime, o);
         return openAssetFileDescriptor(u, "r");
     }
+    public ParcelFileDescriptor openFile(Uri uri, String mode, CancellationSignal cancellation) throws FileNotFoundException {
+        return openFileDescriptor(uri, mode, cancellation);
+    }
+    public AssetFileDescriptor openAssetFile(Uri uri, String mode, CancellationSignal cancellation) throws FileNotFoundException {
+        return openAssetFileDescriptor(uri, mode, cancellation);
+    }
+    public AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode, CancellationSignal cancellation) throws FileNotFoundException {
+        if (cancellation != null) cancellation.throwIfCanceled();
+        return reportDescriptor(openAssetFileDescriptor(uri, mode));
+    }
+    public AssetFileDescriptor openTypedAssetFile(Uri uri, String mime, Bundle options, CancellationSignal cancellation) throws FileNotFoundException {
+        return openTypedAssetFileDescriptor(uri, mime, options, cancellation);
+    }
+    public AssetFileDescriptor openTypedAssetFileDescriptor(Uri uri, String mime, Bundle options, CancellationSignal cancellation) throws FileNotFoundException {
+        if (cancellation != null) cancellation.throwIfCanceled();
+        return reportDescriptor(openTypedAssetFileDescriptor(uri, mime, options));
+    }
+    private static <T> T reportDescriptor(T descriptor) {
+        if (descriptor != null && REPORTED_DESCRIPTOR.compareAndSet(false, true))
+            android.util.Log.i("Megler", "ACL content: opened a cancellation-aware descriptor");
+        return descriptor;
+    }
     public final void registerContentObserver(Uri u, boolean descendants, ContentObserver o) {
+        Objects.requireNonNull(u, "Observer URI");
+        Objects.requireNonNull(o, "ContentObserver");
         if (megler.Services.registerSharedMicrogObserver(u, descendants, o)) return;
         meglerRegisterLocalObserver(u, descendants, o);
     }
     public final void meglerRegisterLocalObserver(Uri u, boolean descendants, ContentObserver o) {
-        synchronized (sObservers) { sObservers.add(new Object[] { u, descendants, o }); }
+        ObserverRegistration registration = new ObserverRegistration(u, descendants, Objects.requireNonNull(o, "ContentObserver"));
+        synchronized (sObservers) { sObservers.add(registration); }
     }
     public final void unregisterContentObserver(ContentObserver o) {
         megler.Services.unregisterSharedMicrogObserver(o);
         meglerUnregisterLocalObserver(o);
     }
     public final void meglerUnregisterLocalObserver(ContentObserver o) {
-        synchronized (sObservers) { for (int i = sObservers.size() - 1; i >= 0; i--) if (sObservers.get(i)[2] == o) sObservers.remove(i); }
+        synchronized (sObservers) { for (int i = sObservers.size() - 1; i >= 0; i--) if (sObservers.get(i).observer == o) sObservers.remove(i); }
     }
     public void notifyChange(Uri u, ContentObserver observer) { notifyChange(u, observer, true); }
     public void notifyChange(Uri u, ContentObserver observer, boolean sync) {
+        Objects.requireNonNull(u, "Changed URI");
         if (megler.Services.isSharedMicrogAuthority(u)) {
             megler.Services.notifySharedMicrogChange(u, observer);
             return;
         }
-        meglerNotifyLocalChange(u, observer);
+        notifyLocalChanges(Collections.singletonList(u), observer, Collections.emptyList(), sync ? NOTIFY_SYNC_TO_NETWORK : 0);
     }
     public void meglerNotifyLocalChange(Uri u, ContentObserver observer) {
-        ArrayList<ContentObserver> excluded = new ArrayList<>();
-        if (observer != null) excluded.add(observer);
-        meglerNotifyLocalChangeExcluding(u, excluded);
+        meglerNotifyLocalChangeExcluding(u, observer == null ? Collections.emptyList() : Collections.singletonList(observer));
     }
-    public void meglerNotifyLocalChangeExcluding(Uri u, java.util.List<ContentObserver> excluded) {
-        ArrayList<Object[]> list; synchronized (sObservers) { list = new ArrayList<>(sObservers); }
-        String us = u.toString();
-        for (Object[] e : list) {
-            String os = e[0].toString();
-            if (!excluded.contains(e[2]) && (us.equals(os) || ((Boolean) e[1] && us.startsWith(os)))) ((ContentObserver) e[2]).dispatchChange(false, u);
+    public void meglerNotifyLocalChangeExcluding(Uri u, List<ContentObserver> excluded) {
+        notifyLocalChanges(Collections.singletonList(u), null, excluded, 0);
+    }
+    private static void notifyLocalChanges(Collection<Uri> uris, ContentObserver origin, List<ContentObserver> excluded, int flags) {
+        ArrayList<ObserverRegistration> registrations;
+        synchronized (sObservers) { registrations = new ArrayList<>(sObservers); }
+        boolean wantsSelf = origin != null && origin.deliverSelfNotifications();
+        IdentityHashMap<ContentObserver, LinkedHashSet<Uri>> deliveries = new IdentityHashMap<>();
+        ArrayList<ContentObserver> ordered = new ArrayList<>();
+        for (Uri uri : uris) {
+            String authority = uri.getAuthority();
+            List<String> path = uri.getPathSegments();
+            for (ObserverRegistration registration : registrations) {
+                ContentObserver recipient = registration.observer;
+                if ((!wantsSelf && recipient == origin) || excluded.contains(recipient) ||
+                        !registration.matches(authority, path, flags)) continue;
+                LinkedHashSet<Uri> selected = deliveries.get(recipient);
+                if (selected == null) {
+                    selected = new LinkedHashSet<>();
+                    deliveries.put(recipient, selected);
+                    ordered.add(recipient);
+                }
+                selected.add(uri);
+            }
         }
+        if (!ordered.isEmpty() && uris.size() > 1 && REPORTED_OBSERVERS.compareAndSet(false, true))
+            android.util.Log.i("Megler", "ACL content: dispatched a batch of local observer changes");
+        for (ContentObserver recipient : ordered)
+            recipient.dispatchChange(recipient == origin, new ArrayList<>(deliveries.get(recipient)), flags);
     }
     public void notifyChange(Uri u, ContentObserver observer, int flags) {
-        if (flags != 0 && megler.Services.isSharedMicrogAuthority(u))
-            throw new UnsupportedOperationException("Shared microG notification flags are unsupported.");
-        notifyChange(u, observer, true);
+        Objects.requireNonNull(u, "Changed URI");
+        if (megler.Services.isSharedMicrogAuthority(u)) {
+            if (flags != 0) throw new UnsupportedOperationException("Shared microG notification flags are unsupported.");
+            megler.Services.notifySharedMicrogChange(u, observer);
+        } else notifyLocalChanges(Collections.singletonList(u), observer, Collections.emptyList(), flags);
+    }
+    public void notifyChange(Uri u, ContentObserver observer, int flags, int user) {
+        requireOwner(user);
+        notifyOwnerChanges(Collections.singletonList(u), observer, flags);
+    }
+    public void notifyChange(Uri u, ContentObserver observer, boolean sync, int user) {
+        notifyChange(u, observer, sync ? NOTIFY_SYNC_TO_NETWORK : 0, user);
+    }
+    public void notifyChange(Iterable<Uri> uris, ContentObserver observer, int flags) {
+        notifyOwnerChanges(uris, observer, flags);
+    }
+    public void notifyChange(Collection<Uri> uris, ContentObserver observer, int flags) {
+        notifyOwnerChanges(uris, observer, flags);
+    }
+    public void notifyChange(Uri[] uris, ContentObserver observer, int flags, int user) {
+        requireOwner(user);
+        notifyOwnerChanges(Arrays.asList(uris), observer, flags);
+    }
+    private static void notifyOwnerChanges(Iterable<Uri> uris, ContentObserver observer, int flags) {
+        ArrayList<Uri> local = new ArrayList<>();
+        for (Uri change : uris) {
+            Objects.requireNonNull(change, "Changed URI");
+            if (megler.Services.isSharedMicrogAuthority(change))
+                throw new UnsupportedOperationException("Shared microG batch and user-scoped notifications are unsupported.");
+            local.add(change);
+        }
+        notifyLocalChanges(local, observer, Collections.emptyList(), flags);
+    }
+    private static void requireOwner(int user) {
+        if (user != 0 && user != UserHandle.USER_CURRENT && user != UserHandle.USER_CURRENT_OR_SELF)
+            throw new IllegalArgumentException("Only the guest owner supports content notifications: " + user);
     }
     public void takePersistableUriPermission(Uri u, int flags) {}
     public void releasePersistableUriPermission(Uri u, int flags) {}
@@ -355,7 +487,9 @@ public class ContentResolver {
     public void cancelSync(android.net.Uri p0) {}
     public android.net.Uri canonicalizeOrElse(android.net.Uri p0) { return null; }
     public int checkUriPermission(android.net.Uri p0, int p1, int p2) { return 0; }
-    public int delete(android.net.Uri p0, android.os.Bundle p1) { return 0; }
+    public int delete(Uri u, Bundle extras) {
+        return megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u).delete(u, extras) : 0;
+    }
     public android.content.AttributionSource getAttributionSource() { return null; }
     public java.lang.String getAttributionTag() { return null; }
     public android.os.Bundle getCache(android.net.Uri p0) { return null; }
@@ -367,31 +501,23 @@ public class ContentResolver {
     public android.graphics.drawable.Drawable getTypeDrawable(java.lang.String p0) { return null; }
     public android.content.ContentResolver.MimeTypeInfo getTypeInfo(java.lang.String p0) { return null; }
     public int getUserId() { return 0; }
-    public void notifyChange(android.net.Uri p0, android.database.ContentObserver p1, int p2, int p3) {
-        if (megler.Services.isSharedMicrogAuthority(p0)) throw new UnsupportedOperationException("Shared microG user-scoped notifications are unsupported.");
-    }
-    public void notifyChange(android.net.Uri p0, android.database.ContentObserver p1, boolean p2, int p3) {
-        if (megler.Services.isSharedMicrogAuthority(p0)) throw new UnsupportedOperationException("Shared microG user-scoped notifications are unsupported.");
-    }
-    public void notifyChange(java.lang.Iterable p0, android.database.ContentObserver p1, int p2) {}
-    public void notifyChange(java.util.Collection p0, android.database.ContentObserver p1, int p2) {}
-    public void notifyChange(android.net.Uri[] p0, android.database.ContentObserver p1, int p2, int p3) {}
-    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri p0, java.lang.String p1, android.os.CancellationSignal p2) { return null; }
-    public android.content.res.AssetFileDescriptor openAssetFileDescriptor(android.net.Uri p0, java.lang.String p1, android.os.CancellationSignal p2) { return null; }
-    public android.os.ParcelFileDescriptor openFile(android.net.Uri p0, java.lang.String p1, android.os.CancellationSignal p2) { return null; }
-    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri p0, java.lang.String p1, android.os.Bundle p2, android.os.CancellationSignal p3) { return null; }
-    public android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri p0, java.lang.String p1, android.os.Bundle p2, android.os.CancellationSignal p3) { return null; }
     public void putCache(android.net.Uri p0, android.os.Bundle p1) {}
     public boolean refresh(android.net.Uri p0, android.os.Bundle p1, android.os.CancellationSignal p2) { return false; }
-    public void registerContentObserver(android.net.Uri p0, boolean p1, android.database.ContentObserver p2, int p3) {
-        if (megler.Services.isSharedMicrogAuthority(p0)) throw new UnsupportedOperationException("Shared microG user-scoped observers are unsupported.");
+    public void registerContentObserver(Uri uri, boolean descendants, ContentObserver observer, int user) {
+        requireOwner(user);
+        Objects.requireNonNull(uri, "Observer URI");
+        if (megler.Services.isSharedMicrogAuthority(uri))
+            throw new UnsupportedOperationException("Shared microG user-scoped observers are unsupported.");
+        meglerRegisterLocalObserver(uri, descendants, observer);
     }
-    public void registerContentObserverAsUser(android.net.Uri p0, boolean p1, android.database.ContentObserver p2, android.os.UserHandle p3) {
-        if (megler.Services.isSharedMicrogAuthority(p0)) throw new UnsupportedOperationException("Shared microG user-scoped observers are unsupported.");
+    public void registerContentObserverAsUser(Uri uri, boolean descendants, ContentObserver observer, UserHandle user) {
+        registerContentObserver(uri, descendants, observer, user.getIdentifier());
     }
     public int resolveUserId(android.net.Uri p0) { return 0; }
     public void takePersistableUriPermission(java.lang.String p0, android.net.Uri p1, int p2) {}
-    public int update(android.net.Uri p0, android.content.ContentValues p1, android.os.Bundle p2) { return 0; }
+    public int update(Uri u, ContentValues values, Bundle extras) {
+        return megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u).update(u, values, extras) : 0;
+    }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public static final class MimeTypeInfo {

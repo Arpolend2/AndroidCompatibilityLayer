@@ -36,6 +36,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$Jdk\bin\javac.exe" -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$Output\framework-stubs;$FrameworkClasses;$jar" `
     -d "$Output\framework-update" "$root\core\framework-overlay\megler\BinderBridge.java" `
     "$root\core\framework-overlay\megler\SharedMicrogServiceRouter.java" `
+    "$root\core\framework-overlay\megler\SharedMicrogSignIn.java" `
     "$root\core\framework-overlay\megler\SharedMicrogIdentity.java" `
     "$root\core\framework-overlay\megler\SharedMicrogConnections.java" `
     "$root\core\framework-overlay\megler\SharedMicrogWorker.java" `
@@ -45,6 +46,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     "$root\core\framework-overlay\megler\Services.java" `
     "$root\core\framework-overlay\megler\PhoneApps.java" `
     "$root\core\framework-overlay\megler\AppRunner.java" `
+    "$root\core\framework-overlay\android\app\Activity.java" `
     "$root\core\framework-overlay\android\content\pm\PackageManager.java" `
     "$root\core\framework-overlay\android\os\Process.java" `
     "$root\core\framework\src\android\os\Binder.java" `

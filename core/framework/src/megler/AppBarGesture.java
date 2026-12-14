@@ -22,7 +22,7 @@ public final class AppBarGesture {
 
     private Toolbar eligibleBar() {
         View view = mDecor.actionBarView();
-        if (!mWindow.meglerIsActivityWindow() || mWindow.isFloating() || mWindow.isDestroyed()
+        if (!NativeUi.enabled() || !mWindow.meglerIsActivityWindow() || mWindow.isFloating() || mWindow.isDestroyed()
                 || !(view instanceof Toolbar) || view.getVisibility() != View.VISIBLE
                 || view.getWidth() <= 0 || view.getHeight() <= 0) return null;
         Toolbar bar = (Toolbar) view;

@@ -41,6 +41,7 @@ public final class NativeCompatAppBar implements ViewTreeObserver.OnPreDrawListe
     }
 
     public void attach() {
+        if (!NativeUi.enabled()) return;
         decor.getViewTreeObserver().addOnPreDrawListener(this);
         compose.attach();
     }
@@ -58,8 +59,8 @@ public final class NativeCompatAppBar implements ViewTreeObserver.OnPreDrawListe
     boolean active() { return request != 0; }
 
     public static boolean suppressesDrawing(View view) {
-        return suppressed.containsKey(view) || (view instanceof android.widget.Toolbar
-                && ((android.widget.Toolbar) view).meglerNativeAppBarReady());
+        return NativeUi.enabled() && (suppressed.containsKey(view) || (view instanceof android.widget.Toolbar
+                && ((android.widget.Toolbar) view).meglerNativeAppBarReady()));
     }
 
     public static void invalidateDrawing(View view) {

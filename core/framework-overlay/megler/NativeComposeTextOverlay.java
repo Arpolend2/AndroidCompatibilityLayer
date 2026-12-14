@@ -27,6 +27,7 @@ public final class NativeComposeTextOverlay {
     private NativeComposeTextOverlay() {}
 
     public static boolean show(View view, InputConnection connection, EditorInfo info) {
+        if (!NativeUi.enabled()) return false;
         if (active != null && active.view == view) return true;
         if (active != null) active.close();
         NativeTextOverlay.closeActive();

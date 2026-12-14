@@ -4,6 +4,7 @@
 
 static int snapshot = -1;
 extern "C" void android_compatibility_layer_network_publish(int value) { snapshot = value; }
+extern "C" void android_compatibility_layer_network_publish_link(int value, const android_compatibility_layer_link *) { snapshot = value; }
 
 int main(int argc, char **argv)
 {
@@ -13,9 +14,11 @@ int main(int argc, char **argv)
     wifi.properties.insert(QStringLiteral("State"), QStringLiteral("online"));
     wifi.properties.insert(QStringLiteral("Type"), QStringLiteral("wifi"));
     wifi.properties.insert(QStringLiteral("Favorite"), true);
+    wifi.properties.insert(QStringLiteral("Ethernet"), QVariantMap{{QStringLiteral("Interface"), QStringLiteral("wlp1s0")}});
     services.append(wifi);
     ConnmanRoute route = connmanRoute(services);
     assert(route.valid && route.online && route.favorite && route.type == QLatin1String("wifi"));
+    assert(route.interfaceName == QLatin1String("wlp1s0"));
     ConnmanService idle;
     idle.properties.insert(QStringLiteral("State"), QStringLiteral("idle"));
     services.append(idle);

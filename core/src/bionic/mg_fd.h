@@ -41,6 +41,8 @@ void mg_fd_let_go(void *held);
 void mg_fd_moved(void *held);
 i64 mg_fd_seek(int fd, i64 offset, int whence);
 int mg_fd_close(int fd);
+/* Close a descriptor only if it still refers to the object held by the caller. */
+int mg_fd_close_held(int fd, void *held);
 /*
  * mmap(MAP_SHARED) of shared memory (ashmem, memfd, ASharedMemory): a view of the same pages as every other mapping of it,
  * at an address of its own. *writable says whether the view may be written; *base and *mapped are what
@@ -60,6 +62,8 @@ void *mg_fd_host_file_map(int fd, u64 offset, size_t len, void **base, size_t *m
 void *mg_fd_shm_map(int fd, u64 offset, size_t len, bool code, bool *writable, void **base, size_t *mapped);
 /* A descriptor on a host file (MG_O_* flags), for handing the guest a file that has no guest path -- the APK itself. */
 int mg_fd_open_host(const char *host_path, int host_flags);
+/* Exclusive lock on byte zero of a local file until its descriptor is closed. Returns a guest errno or zero. */
+int mg_fd_lock_file(int fd, unsigned wait_ms);
 #if !defined(_WIN32) && !defined(MG_CORE_ELF)
 /* Duplicate regular files between guest and host descriptor tables; the caller retains its descriptor. */
 int mg_fd_dup_native_regular(int fd);
@@ -145,7 +149,9 @@ void mg_fs_mount_host_file(const char *guest_path, const char *host_file);
  * root's, with a family for each of `fonts` whose file is there before its end, in their order, as
  *     <family lang="zh-Hans"><font weight="400" style="normal" index="1">host/0.ttc</font></family>
  * It is mounted as <guest_root>/etc/fonts.xml and each font's file as <guest_root>/fonts/host/<n>.<ttf|ttc|otf|otc>
- * (mg_fs_mount_host_file), where n counts the fonts used. Returns how many were used -- 0 with nothing mounted as the
+ * (mg_fs_mount_host_file), where n counts the fonts used; and the first font of Chinese, Japanese and Korean each under
+ * Android's own name of its font for that language as well (<guest_root>/fonts/NotoSansSC-Regular.otf, DroidSansFallback.ttf
+ * and the rest: mg_libc_io.c, k_android_font_names), unless the root has that file. Returns how many were used -- 0 with nothing mounted as the
  * list where there is no list to add to, no font's file is there, or `made` cannot be written -- and, in `said`, their
  * langs for the log. `made` is written only when it does not hold that list already.
  */

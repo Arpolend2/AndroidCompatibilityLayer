@@ -47,51 +47,40 @@ public final class PhoneApps {
         public final String name, target, label;
         public final int icon;
         public final boolean enabled, exported;
-        final java.util.List<Filter> filters;
-        Activity(String name, String target, String label, int icon, boolean enabled, boolean exported, java.util.List<Filter> filters) {
+        final java.util.List<Manifest.Filter> filters;
+        Activity(String name, String target, String label, int icon, boolean enabled, boolean exported, java.util.List<Manifest.Filter> filters) {
             this.name = name; this.target = target; this.label = label; this.icon = icon; this.enabled = enabled; this.exported = exported;
             this.filters = filters;
         }
         boolean launcher() {
-            for (Filter f : filters) if (f.actions.contains(Intent.ACTION_MAIN) && f.categories.contains(Intent.CATEGORY_LAUNCHER)) return true;
+            for (Manifest.Filter f : filters) if (f.actions.contains(Intent.ACTION_MAIN) && f.categories.contains(Intent.CATEGORY_LAUNCHER)) return true;
             return false;
         }
         /** Whether one of its filters takes the intent. */
         boolean takes(Intent i) {
-            for (Filter f : filters) if (f.takes(i)) return true;
+            if (filters.isEmpty()) return false;
+            String type = ActivityIntentMatch.typeOf(i);
+            for (Manifest.Filter f : filters) if (ActivityIntentMatch.matches(f, i, type)) return true;
             return false;
         }
     }
 
-    /** An intent filter as the shell described it: as Android's resolver has it, the action, every category, the data. */
-    static final class Filter {
-        final java.util.List<String> actions, categories, schemes, hosts, types;
-        Filter(java.util.List<String> actions, java.util.List<String> categories, java.util.List<String> schemes, java.util.List<String> hosts,
-               java.util.List<String> types) {
-            this.actions = actions; this.categories = categories; this.schemes = schemes; this.hosts = hosts; this.types = types;
+    private static java.util.List<App> sApps = new java.util.ArrayList<>();
+    public static final class Service {
+        public final String name, label, permission;
+        public final int icon;
+        public final boolean enabled;
+        final java.util.List<Manifest.Filter> filters;
+        Service(String name, String label, String permission, int icon, boolean enabled, java.util.List<Manifest.Filter> filters) {
+            this.name = name; this.label = label; this.permission = permission; this.icon = icon; this.enabled = enabled; this.filters = filters;
         }
         boolean takes(Intent i) {
-            if (i.getAction() != null ? !actions.contains(i.getAction()) : actions.isEmpty()) return false;
-            if (i.getCategories() != null) for (String c : i.getCategories()) if (!categories.contains(c)) return false;
-            android.net.Uri data = i.getData();
-            String type = i.getType(), scheme = data != null ? data.getScheme() : null;
-            if (type == null && scheme == null) return schemes.isEmpty() && types.isEmpty();
-            if (type != null) {
-                boolean typed = false;
-                for (String t : types) if (t.equals(type) || t.equals("*/*") || (t.endsWith("/*") && type.startsWith(t.substring(0, t.length() - 1)))) typed = true;
-                if (!typed) return false;
-            } else if (!types.isEmpty()) return false;
-            if (scheme != null) {
-                // A filter of types alone takes content: and file: data (Android's IntentFilter.matchData).
-                if (schemes.isEmpty()) return type != null && ("content".equals(scheme) || "file".equals(scheme));
-                if (!schemes.contains(scheme)) return false;
-                if (!hosts.isEmpty() && (data.getHost() == null || !hosts.contains(data.getHost()))) return false;
-            }
-            return true;
+            String type = ActivityIntentMatch.typeOf(i);
+            for (Manifest.Filter f : filters) if (ActivityIntentMatch.matches(f, i, type)) return true;
+            return false;
         }
     }
-
-    private static java.util.List<App> sApps = new java.util.ArrayList<>();
+    private static final java.util.HashMap<String, Object[]> sServices = new java.util.HashMap<>();
     private static long sReadAt = -1;
     private static final java.util.HashMap<String, android.graphics.Bitmap> sIcons = new java.util.HashMap<>();
     /* The activities read for each app, with the version they were read at: read again for another version. */
@@ -231,11 +220,10 @@ public final class PhoneApps {
                     list = new java.util.ArrayList<>();
                     for (int k = 0; k < acts.length(); k++) {
                         org.json.JSONObject o = acts.getJSONObject(k);
-                        java.util.ArrayList<Filter> filters = new java.util.ArrayList<>();
+                        java.util.ArrayList<Manifest.Filter> filters = new java.util.ArrayList<>();
                         org.json.JSONArray fs = o.optJSONArray("filters");
                         for (int f = 0; fs != null && f < fs.length(); f++) {
-                            org.json.JSONObject x = fs.getJSONObject(f);
-                            filters.add(new Filter(strings(x, "actions"), strings(x, "categories"), strings(x, "schemes"), strings(x, "hosts"), strings(x, "types")));
+                            filters.add(readFilter(fs.getJSONObject(f)));
                         }
                         list.add(new Activity(o.getString("name"), o.has("target") ? o.getString("target") : null, o.has("label") ? o.getString("label") : null,
                                               (int) o.optLong("icon", 0), o.optBoolean("enabled", true), o.optBoolean("exported", false), filters));
@@ -251,11 +239,126 @@ public final class PhoneApps {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    public static java.util.List<Service> services(App a) {
+        long now = android.os.SystemClock.uptimeMillis();
+        synchronized (sServices) {
+            Object[] had = sServices.get(a.packageName);
+            if (had != null && (Long) had[0] == a.versionCode && (!((java.util.List<Service>) had[1]).isEmpty() || now - (Long) had[2] < 60000))
+                return (java.util.List<Service>) had[1];
+            java.util.ArrayList<Service> list = new java.util.ArrayList<>();
+            byte[] json = Native.appServices(a.packageName);
+            if (json != null) {
+                try {
+                    org.json.JSONArray all = new org.json.JSONObject(new String(json, java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("services");
+                    for (int k = 0; k < all.length(); k++) {
+                        org.json.JSONObject o = all.getJSONObject(k);
+                        java.util.ArrayList<Manifest.Filter> filters = new java.util.ArrayList<>();
+                        org.json.JSONArray fs = o.optJSONArray("filters");
+                        for (int f = 0; fs != null && f < fs.length(); f++) filters.add(readFilter(fs.getJSONObject(f)));
+                        list.add(new Service(o.getString("name"), o.has("label") ? o.getString("label") : null, o.has("permission") ? o.getString("permission") : null,
+                                             (int) o.optLong("icon", 0), o.optBoolean("enabled", true), filters));
+                    }
+                } catch (RuntimeException | org.json.JSONException e) {
+                    android.util.Log.w("Megler", "phone apps: the services of " + a.packageName + " cannot be read: " + e);
+                    list.clear();
+                }
+            }
+            sServices.put(a.packageName, new Object[] { a.versionCode, list, now });
+            return list;
+        }
+    }
+
+    public static Service service(App a, Intent i) {
+        ComponentName c = i.getComponent();
+        if (c == null && i.getAction() == null) return null;
+        String name = c != null ? c.getClassName() : null;
+        if (name != null && name.startsWith(".")) name = a.packageName + name;
+        for (Service s : services(a)) if (name != null ? s.name.equals(name) : s.takes(i)) return s;
+        return null;
+    }
+
+    public static android.content.pm.ServiceInfo serviceInfo(App a, Service s) {
+        android.content.pm.ServiceInfo i = new android.content.pm.ServiceInfo();
+        i.name = s.name;
+        i.packageName = a.packageName;
+        i.nonLocalizedLabel = s.label != null ? s.label : a.label;
+        i.icon = s.icon;
+        i.applicationInfo = applicationInfo(a);
+        i.exported = true;
+        i.enabled = s.enabled;
+        i.permission = s.permission;
+        i.processName = a.packageName;
+        return i;
+    }
+
+    public static java.util.List<ResolveInfo> queryServices(Intent i) {
+        java.util.ArrayList<ResolveInfo> l = new java.util.ArrayList<>();
+        ComponentName c = i.getComponent();
+        String target = c != null ? c.getPackageName() : i.getPackage();
+        if (c == null && i.getAction() == null) return l;
+        if (target != null && (target.equals(Native.packageName()) || GooglePackages.is(target))) return l;
+        for (App a : all()) {
+            if (target != null ? !target.equals(a.packageName) : GooglePackages.is(a.packageName)) continue;
+            String name = c != null ? c.getClassName() : null;
+            if (name != null && name.startsWith(".")) name = a.packageName + name;
+            for (Service s : services(a)) {
+                if (name != null ? !s.name.equals(name) : !s.takes(i)) continue;
+                if (HostedApps.refusal(a, s) != null) continue;
+                ResolveInfo r = new ResolveInfo();
+                r.serviceInfo = serviceInfo(a, s);
+                l.add(r);
+            }
+        }
+        return l;
+    }
+
     private static java.util.List<String> strings(org.json.JSONObject o, String key) throws org.json.JSONException {
         java.util.ArrayList<String> l = new java.util.ArrayList<>();
         org.json.JSONArray a = o.optJSONArray(key);
         for (int k = 0; a != null && k < a.length(); k++) l.add(a.getString(k));
         return l;
+    }
+
+    static Manifest.Filter readFilter(org.json.JSONObject json) throws org.json.JSONException {
+        Manifest.Filter filter = new Manifest.Filter();
+        filter.usesOwnResources = false;
+        filter.actions.addAll(strings(json, "actions"));
+        filter.categories.addAll(strings(json, "categories"));
+        filter.schemes.addAll(strings(json, "schemes"));
+        filter.hosts.addAll(strings(json, "hosts"));
+        filter.mimeTypes.addAll(strings(json, "types"));
+        filter.priority = json.optInt("priority", 0);
+        filter.activityDataIncomplete = json.optBoolean("incompleteData", false);
+        org.json.JSONArray ports = json.optJSONArray("ports");
+        if (ports != null) {
+            if (ports.length() != filter.hosts.size()) filter.activityDataIncomplete = true;
+            for (int i = 0; i < ports.length(); i++) {
+                int port = ports.getInt(i);
+                filter.ports.add(port == -1 ? null : Integer.toString(port));
+            }
+        }
+        if (!readPatterns(json.optJSONArray("paths"), filter.paths)
+                || !readPatterns(json.optJSONArray("ssps"), filter.ssps)) filter.activityDataIncomplete = true;
+        return filter;
+    }
+
+    private static boolean readPatterns(org.json.JSONArray values, java.util.List<android.os.PatternMatcher> out)
+            throws org.json.JSONException {
+        for (int i = 0; values != null && i < values.length(); i++) {
+            org.json.JSONObject entry = values.getJSONObject(i);
+            int kind;
+            switch (entry.getString("kind")) {
+                case "literal": kind = android.os.PatternMatcher.PATTERN_LITERAL; break;
+                case "prefix": kind = android.os.PatternMatcher.PATTERN_PREFIX; break;
+                case "glob": kind = android.os.PatternMatcher.PATTERN_SIMPLE_GLOB; break;
+                case "advanced": kind = android.os.PatternMatcher.PATTERN_ADVANCED_GLOB; break;
+                case "suffix": kind = android.os.PatternMatcher.PATTERN_SUFFIX; break;
+                default: return false;
+            }
+            out.add(new android.os.PatternMatcher(entry.getString("value"), kind));
+        }
+        return true;
     }
 
     /** The activity (or alias) of that name, or null. */
@@ -408,6 +511,13 @@ public final class PhoneApps {
                 for (int k = 0; k < acts.size(); k++) p.activities[k] = activityInfo(a, acts.get(k));
             } else if (a.activity != null) p.activities = new ActivityInfo[] { activityInfo(a, (String) null) };
         }
+        if ((flags & android.content.pm.PackageManager.GET_SERVICES) != 0) {
+            java.util.List<Service> list = services(a);
+            if (!list.isEmpty()) {
+                p.services = new android.content.pm.ServiceInfo[list.size()];
+                for (int k = 0; k < list.size(); k++) p.services[k] = serviceInfo(a, list.get(k));
+            }
+        }
         return p;
     }
 
@@ -420,6 +530,11 @@ public final class PhoneApps {
     /** For an intent for an activity of another app the phone has: that app's package and the activity (null when the intent
      *  names none); for any other intent, null. */
     public static String[] target(Intent i) {
+        String[] reached = reached(i);
+        return reached == null ? null : new String[] { reached[0], reached[1] };
+    }
+
+    private static String[] reached(Intent i) {
         ComponentName c = i.getComponent();
         String target = c != null ? c.getPackageName() : i.getPackage();
         if (target == null || target.equals(Native.packageName())) return null;
@@ -427,18 +542,94 @@ public final class PhoneApps {
         if (a == null) return null;
         String activity = c != null ? c.getClassName() : null;
         if (activity != null && activity.startsWith(".")) activity = target + activity;
-        // An alias has no class: what is started is the activity it stands for, as Android starts it.
+        String component = activity;
         Activity x = activity(a, activity);
         if (x != null && x.target != null) activity = x.target;
-        return new String[] { target, activity };
+        if (activity == null && i.getAction() != null && !Intent.ACTION_MAIN.equals(i.getAction())) {
+            java.util.List<Activity> acts = activities(a);
+            if (acts != null) for (Activity y : acts)
+                if (y.enabled && y.exported && y.takes(i)) { activity = y.target != null ? y.target : y.name; component = y.name; break; }
+        }
+        return new String[] { target, activity, component };
+    }
+
+    private static final String INTENTS = MicroG.SHARED + "/intents";
+    private static int sSent;
+
+    private static String withIntent(String pkg, String activity, Intent i) {
+        try {
+            if (!new java.io.File(MicroG.SHARED).isDirectory())
+                throw new java.io.IOException("services shared folder is unavailable");
+            java.io.File dir = new java.io.File(INTENTS, pkg);
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create intent folder");
+            sweep(dir);
+            String token;
+            synchronized (PhoneApps.class) { token = Integer.toHexString(android.os.Process.myPid()) + "-" + Long.toHexString(System.currentTimeMillis()) + "-" + (++sSent); }
+            if ((activity + "~" + token).getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= 200)
+                throw new java.io.IOException("activity request exceeds Megler's 199-byte limit");
+            byte[] bytes = Flat.intent(i);
+            java.io.File file = new java.io.File(dir, token), tmp = new java.io.File(dir, token + ".new");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) { out.write(bytes); }
+            if (!tmp.renameTo(file)) {
+                if (!tmp.delete()) android.util.Log.w("Megler", "phone apps: cannot remove temporary intent file");
+                throw new java.io.IOException("cannot publish intent file");
+            }
+            android.util.Log.i("ACL", "ACL interapp: Intent file written");
+            return activity + "~" + token;
+        } catch (Exception e) {
+            android.util.Log.w("ACL", "ACL interapp: Intent file write failed");
+            android.util.Log.w("Megler", "phone apps: the intent for " + pkg + "/" + activity + " cannot be written (" + e + "); the activity is asked for without it");
+            return activity;
+        }
+    }
+
+    private static void sweep(java.io.File dir) {
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return;
+        long old = System.currentTimeMillis() - 24 * 3600 * 1000L;
+        for (java.io.File f : files) if (f.lastModified() < old && !f.delete())
+            android.util.Log.w("Megler", "phone apps: cannot remove expired intent file");
+    }
+
+    public static Object[] asked(String request, ClassLoader l) {
+        int at = request.indexOf('~');
+        String cls = at < 0 ? request : request.substring(0, at), token = at < 0 ? null : request.substring(at + 1);
+        Intent i = null;
+        if (token != null && !token.isEmpty() && token.matches("[0-9a-f-]+")) {
+            java.io.File file = new java.io.File(new java.io.File(INTENTS, Native.packageName()), token);
+            try {
+                java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+                    byte[] part = new byte[8192];
+                    for (int n; (n = in.read(part)) > 0; ) bytes.write(part, 0, n);
+                }
+                i = Flat.intent(bytes.toByteArray(), l);
+                android.util.Log.i("ACL", "ACL interapp: Intent file read");
+            } catch (Exception e) {
+                android.util.Log.w("Megler", "phone apps: the intent another app wrote for " + cls + " cannot be read (" + e + ")");
+            }
+            if (file.exists() && !file.delete()) android.util.Log.w("Megler", "phone apps: cannot remove consumed intent file");
+        }
+        if (i == null) i = new Intent();
+        ComponentName reached = i.getComponent();
+        Manifest.Component alias = reached != null && Native.packageName().equals(reached.getPackageName())
+            ? Manifest.activity(reached.getClassName()) : null;
+        boolean viaAlias = alias != null && "activity-alias".equals(alias.kind) && cls.equals(alias.parentActivity);
+        i.setComponent(new ComponentName(Native.packageName(), viaAlias ? alias.name : cls));
+        i.setPackage(null);
+        return new Object[] { cls, i };
     }
 
     /** An intent for an activity of another app the phone has: started by the shell, true; any other intent, false. */
     public static boolean start(Intent i) {
-        String[] t = target(i);
+        String[] t = reached(i);
         if (t == null) return false;
         android.util.Log.i("Megler", "phone apps: starting " + t[0] + (t[1] != null ? "/" + t[1] : ""));
-        if (!Native.launchApp(t[0], t[1])) android.util.Log.w("Megler", "phone apps: " + t[0] + " was not started");
+        Intent sent = t[2] != null && !t[2].equals(t[1]) ? new Intent(i).setComponent(new ComponentName(t[0], t[2])) : i;
+        if (!Native.launchApp(t[0], t[1] == null ? null : withIntent(t[0], t[1], sent))) {
+            android.util.Log.w("Megler", "phone apps: " + t[0] + " was not started");
+            throw new android.content.ActivityNotFoundException("Could not start " + t[0]);
+        }
         return true;
     }
 }

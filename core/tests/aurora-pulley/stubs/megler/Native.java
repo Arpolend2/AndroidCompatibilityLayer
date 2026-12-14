@@ -2,6 +2,7 @@ package megler;
 
 public final class Native {
     public static float density() { return 1f; }
+    public static boolean nativeUiEnabled() { return true; }
     private static int screenWidth = 800, screenHeight = 300;
     public static int screenWidth() { return screenWidth; }
     public static int screenHeight() { return screenHeight; }

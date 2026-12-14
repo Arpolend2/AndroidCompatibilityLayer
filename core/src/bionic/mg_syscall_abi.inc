@@ -44,6 +44,12 @@ static const u16 g_abi_nr[][2] = {
     {53, 288},     /* socketpair */
     {54, 294},     /* setsockopt */
     {55, 295},     /* getsockopt */
+    {56, 120},     /* clone */
+    {57, 2},       /* fork */
+    {58, 190},     /* vfork */
+    {60, 1},       /* exit */
+    {61, 114},     /* wait4 */
+    {62, 37},      /* kill */
     {63, 122},     /* uname */
     {72, 55},      /* fcntl */
     {73, 143},     /* flock */
@@ -58,9 +64,11 @@ static const u16 g_abi_nr[][2] = {
     {89, 85},      /* readlink */
     {91, 94},      /* fchmod */
     {93, 95},      /* fchown */
+    {95, 60},      /* umask */
     {96, 78},      /* gettimeofday */
     {97, 191},     /* ugetrlimit, getrlimit here */
     {99, 116},     /* sysinfo */
+    {101, 26},     /* ptrace */
     {102, 24},     /* getuid */
     {104, 47},     /* getgid */
     {107, 49},     /* geteuid */
@@ -69,6 +77,7 @@ static const u16 g_abi_nr[][2] = {
     {125, 184},    /* capget */
     {126, 185},    /* capset */
     {131, 186},    /* sigaltstack */
+    {133, 14},     /* mknod */
     {137, 266},    /* statfs64, statfs here */
     {138, 267},    /* fstatfs64, fstatfs here */
     {157, 172},    /* prctl */
@@ -90,6 +99,7 @@ static const u16 g_abi_nr[][2] = {
     {255, 318},    /* inotify_rm_watch */
     {257, 322},    /* openat */
     {258, 323},    /* mkdirat */
+    {259, 324},    /* mknodat */
     {260, 325},    /* fchownat */
     {262, 327},    /* fstatat64, newfstatat here */
     {263, 328},    /* unlinkat */
@@ -135,6 +145,7 @@ static const u16 g_abi_nr[][2] = {
     {28, 318},     /* inotify_rm_watch */
     {29, 54},      /* ioctl */
     {32, 143},     /* flock */
+    {33, 324},     /* mknodat */
     {34, 323},     /* mkdirat */
     {35, 328},     /* unlinkat */
     {38, 329},     /* renameat */
@@ -169,13 +180,16 @@ static const u16 g_abi_nr[][2] = {
     {88, 348},     /* utimensat */
     {90, 184},     /* capget */
     {91, 185},     /* capset */
+    {93, 1},       /* exit */
     {94, 248},     /* exit_group */
     {98, 240},     /* futex */
     {101, 162},    /* nanosleep */
     {113, 263},    /* clock_gettime */
+    {117, 26},     /* ptrace */
     {122, 241},    /* sched_setaffinity */
     {123, 242},    /* sched_getaffinity */
     {124, 158},    /* sched_yield */
+    {129, 37},     /* kill */
     {130, 238},    /* tkill */
     {131, 268},    /* tgkill */
     {132, 186},    /* sigaltstack */
@@ -184,6 +198,7 @@ static const u16 g_abi_nr[][2] = {
     {160, 122},    /* uname */
     {163, 191},    /* ugetrlimit, getrlimit here */
     {164, 75},     /* setrlimit */
+    {166, 60},     /* umask */
     {167, 172},    /* prctl */
     {168, 345},    /* getcpu */
     {169, 78},     /* gettimeofday */
@@ -212,12 +227,14 @@ static const u16 g_abi_nr[][2] = {
     {212, 297},    /* recvmsg */
     {214, 45},     /* brk */
     {215, 91},     /* munmap */
+    {220, 120},    /* clone */
     {222, 192},    /* mmap2, mmap here */
     {226, 125},    /* mprotect */
     {232, 219},    /* mincore */
     {233, 220},    /* madvise */
     {242, 366},    /* accept4 */
     {243, 365},    /* recvmmsg */
+    {260, 114},    /* wait4 */
     {261, 369},    /* prlimit64 */
     {267, 373},    /* syncfs */
     {269, 374},    /* sendmmsg */
@@ -226,15 +243,20 @@ static const u16 g_abi_nr[][2] = {
 };
 #elif MG_ARCH_X86
 static const u16 g_abi_nr[][2] = {
+    {1, 1},        /* exit */
+    {2, 2},        /* fork */
     {3, 3},        /* read */
     {4, 4},        /* write */
     {5, 5},        /* open */
     {6, 6},        /* close */
     {10, 10},      /* unlink */
+    {14, 14},      /* mknod */
     {19, 19},      /* lseek */
     {20, 20},      /* getpid */
     {24, 24},      /* getuid */
+    {26, 26},      /* ptrace */
     {33, 33},      /* access */
+    {37, 37},      /* kill */
     {38, 38},      /* rename */
     {39, 39},      /* mkdir */
     {40, 40},      /* rmdir */
@@ -246,6 +268,7 @@ static const u16 g_abi_nr[][2] = {
     {50, 50},      /* getegid */
     {54, 54},      /* ioctl */
     {55, 55},      /* fcntl */
+    {60, 60},      /* umask */
     {63, 63},      /* dup2 */
     {64, 64},      /* getppid */
     {67, 67},      /* sigaction */
@@ -255,8 +278,10 @@ static const u16 g_abi_nr[][2] = {
     {91, 91},      /* munmap */
     {94, 94},      /* fchmod */
     {95, 95},      /* fchown */
+    {114, 114},    /* wait4 */
     {116, 116},    /* sysinfo */
     {118, 118},    /* fsync */
+    {120, 120},    /* clone */
     {122, 122},    /* uname */
     {125, 125},    /* mprotect */
     {140, 140},    /* _llseek */
@@ -274,6 +299,7 @@ static const u16 g_abi_nr[][2] = {
     {184, 184},    /* capget */
     {185, 185},    /* capset */
     {186, 186},    /* sigaltstack */
+    {190, 190},    /* vfork */
     {191, 191},    /* ugetrlimit */
     {192, 192},    /* mmap2 */
     {194, 194},    /* ftruncate64 */
@@ -307,6 +333,7 @@ static const u16 g_abi_nr[][2] = {
     {293, 318},    /* inotify_rm_watch */
     {295, 322},    /* openat */
     {296, 323},    /* mkdirat */
+    {297, 324},    /* mknodat */
     {298, 325},    /* fchownat */
     {300, 327},    /* fstatat64 */
     {301, 328},    /* unlinkat */

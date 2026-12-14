@@ -3,6 +3,7 @@
 #include "../core/tests/mg_gfx_tests.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 int main(void)
 {
@@ -13,6 +14,7 @@ int main(void)
         return 1;
     }
     failed = mg_gfx_tests_run(NULL, NULL, &checks);
+    mg_gfx_natives_tests_set_scratch(getenv("MEGLER_GFX_SCRATCH"));
     failed += mg_gfx_natives_tests_run(NULL, NULL, &checks);
     fprintf(stderr, "%d graphics checks, %d failures.\n", checks, failed);
     return failed != 0 || checks == 0;

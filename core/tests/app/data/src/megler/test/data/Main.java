@@ -6312,8 +6312,24 @@ public class Main extends Activity {
                 f.delete();
             }
             boolean missing = !new File(getFilesDir(), "no-such-file.txt").setLastModified(1500000000000L);
-            detail = said + "missing refused " + missing;
-            return ok && missing;
+            // And through java.nio.file, whose times go by the file's descriptor (futimesat of the descriptor and no path):
+            // that failed with "Bad file descriptor", and MMSpace's unpacking of its image ended (issue #78).
+            File nio = new File(getFilesDir(), "times-nio.txt");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(nio)) { out.write(new byte[] { 'n' }); }
+            String nioSaid;
+            boolean nioOk;
+            try {
+                java.nio.file.Files.setLastModifiedTime(nio.toPath(), java.nio.file.attribute.FileTime.fromMillis(1500000000000L));
+                long now = java.nio.file.Files.getLastModifiedTime(nio.toPath()).toMillis();
+                nioOk = now == 1500000000000L && nio.lastModified() == 1500000000000L;
+                nioSaid = "nio " + now;
+            } catch (java.io.IOException e) {
+                nioOk = false;
+                nioSaid = "nio " + e;
+            }
+            nio.delete();
+            detail = said + "missing refused " + missing + " " + nioSaid;
+            return ok && missing && nioOk;
         });
     }
 

@@ -57,6 +57,53 @@ public final class SharedMicrogAccountsListenerTest {
                     answer.putString(AccountManager.KEY_ACCOUNT_NAME, "fixture.second");
                     answer.putString(AccountManager.KEY_ACCOUNT_TYPE, SharedMicrogAccounts.GOOGLE);
                     response.onResult(answer);
+                } else if (operation == SharedMicrogAccounts.OP_FEATURES) {
+                    if ("fixture.error".equals(features[0])) {
+                        response.onError(AccountManager.ERROR_CODE_NETWORK_ERROR, "fixture failure");
+                    } else {
+                        Bundle answer = new Bundle();
+                        answer.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, "fixture.match".equals(features[0]));
+                        response.onResult(answer);
+                    }
+                } else if (operation == SharedMicrogAccounts.OP_TOKEN) {
+                    Bundle answer = new Bundle();
+                    answer.putString(AccountManager.KEY_ACCOUNT_NAME, account.name);
+                    answer.putString(AccountManager.KEY_ACCOUNT_TYPE, account.type);
+                    answer.putString(AccountManager.KEY_AUTHTOKEN, "fixture-token");
+                    response.onResult(answer);
+                } else if (operation == SharedMicrogAccounts.OP_TOKEN_LABEL) {
+                    check(account == null && features == null, "token label does not select an account");
+                    Bundle answer = new Bundle();
+                    answer.putString(AccountManager.KEY_AUTH_TOKEN_LABEL, "Label for " + tokenType);
+                    if ("fixture.ui".equals(tokenType))
+                        answer.putParcelable(AccountManager.KEY_INTENT, new Intent("fixture.UI"));
+                    response.onResult(answer);
+                } else if (operation == SharedMicrogAccounts.OP_CONFIRM) {
+                    Bundle answer = new Bundle();
+                    answer.putBoolean(AccountManager.KEY_BOOLEAN_RESULT,
+                        "fixture.client".equals(options.getString(AccountManager.KEY_ANDROID_PACKAGE_NAME)) &&
+                        "fixture.account".equals(account.name));
+                    answer.putString(AccountManager.KEY_PASSWORD, "must-not-cross");
+                    response.onResult(answer);
+                } else if (operation == SharedMicrogAccounts.OP_UPDATE) {
+                    Bundle answer = new Bundle();
+                    answer.putString(AccountManager.KEY_ACCOUNT_NAME,
+                        "fixture.wrong".equals(tokenType) ? "fixture.second" : account.name);
+                    answer.putString(AccountManager.KEY_ACCOUNT_TYPE, account.type);
+                    answer.putString(AccountManager.KEY_PASSWORD, "must-not-cross");
+                    response.onResult(answer);
+                } else if (operation == SharedMicrogAccounts.OP_UPDATE_SUGGESTED) {
+                    Bundle answer = new Bundle();
+                    answer.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, "fixture.status".equals(tokenType));
+                    if ("fixture.ui".equals(tokenType))
+                        answer.putParcelable(AccountManager.KEY_INTENT, new Intent("fixture.UI"));
+                    response.onResult(answer);
+                } else if (operation == SharedMicrogAccounts.OP_EDIT) {
+                    check(account == null && tokenType == null, "edit operates on the authenticator");
+                    Bundle answer = new Bundle();
+                    answer.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, true);
+                    answer.putString(AccountManager.KEY_AUTHTOKEN, "must-not-cross");
+                    response.onResult(answer);
                 }
                 return () -> {};
             }
@@ -64,7 +111,9 @@ public final class SharedMicrogAccountsListenerTest {
         Engine engine = new Engine();
         SharedMicrogAccounts.Server server = new SharedMicrogAccounts.Server(engine,
             new SharedMicrogAccounts.Foreground() {
-                @Override public long launch(long channel, Intent intent) { return 0; }
+                @Override public long launch(long channel, Intent intent) {
+                    throw new AssertionError("read-only authenticator queries must not launch UI");
+                }
                 @Override public void dismiss(long channel, long generation) {}
             }, 1, "fixture.client", 11001, 50001);
         Binder root = new Binder() {
@@ -174,7 +223,55 @@ public final class SharedMicrogAccountsListenerTest {
         LinkedBlockingQueue<Account[]> changes = new LinkedBlockingQueue<>();
         android.accounts.OnAccountsUpdateListener changeListener = changes::add;
         try {
+            check("Label for fixture.scope".equals(manager.getAuthTokenLabel(SharedMicrogAccounts.GOOGLE,
+                "fixture.scope", null, null).getResult(5, TimeUnit.SECONDS)), "token label comes from the worker");
+            boolean rejectedLabel = false;
+            try {
+                manager.getAuthTokenLabel(SharedMicrogAccounts.GOOGLE, "fixture.ui", null, null)
+                    .getResult(5, TimeUnit.SECONDS);
+            } catch (android.accounts.AuthenticatorException expected) { rejectedLabel = true; }
+            check(rejectedLabel, "token label rejects authenticator UI");
             check(manager.getAccounts().length == 1, "remote account is available");
+            Account account = manager.getAccounts()[0];
+            Bundle confirmation = manager.confirmCredentials(account, null, null, null, null)
+                .getResult(5, TimeUnit.SECONDS);
+            check(confirmation.getBoolean(AccountManager.KEY_BOOLEAN_RESULT) &&
+                    !confirmation.containsKey(AccountManager.KEY_PASSWORD),
+                  "credential confirmation binds the caller and filters returned secrets");
+            Bundle updated = manager.updateCredentials(account, "fixture.scope", null, null, null, null)
+                .getResult(5, TimeUnit.SECONDS);
+            check(account.name.equals(updated.getString(AccountManager.KEY_ACCOUNT_NAME)) &&
+                    !updated.containsKey(AccountManager.KEY_PASSWORD) && !updated.containsKey(AccountManager.KEY_AUTHTOKEN),
+                  "credential update accepts account fields without requiring a token");
+            check(manager.isCredentialsUpdateSuggested(account, "fixture.status", null, null)
+                .getResult(5, TimeUnit.SECONDS), "credential status token reaches the worker");
+            boolean rejectedStatus = false;
+            try {
+                manager.isCredentialsUpdateSuggested(account, "fixture.ui", null, null).getResult(5, TimeUnit.SECONDS);
+            } catch (android.accounts.AuthenticatorException expected) { rejectedStatus = true; }
+            check(rejectedStatus, "credential status queries reject authenticator UI");
+            Bundle edited = manager.editProperties(SharedMicrogAccounts.GOOGLE, null, null, null)
+                .getResult(5, TimeUnit.SECONDS);
+            check(edited.getBoolean(AccountManager.KEY_BOOLEAN_RESULT) &&
+                    !edited.containsKey(AccountManager.KEY_AUTHTOKEN), "authenticator edit filters unrelated data");
+            Account[] matches = manager.getAccountsByTypeAndFeatures(SharedMicrogAccounts.GOOGLE,
+                new String[] { "fixture.match" }, null, null).getResult(5, TimeUnit.SECONDS);
+            check(matches.length == 1 && "fixture.account".equals(matches[0].name),
+                "features are checked by worker");
+            check(manager.getAccountsByTypeAndFeatures(SharedMicrogAccounts.GOOGLE,
+                new String[] { "fixture.no-match" }, null, null).getResult(5, TimeUnit.SECONDS).length == 0,
+                "accounts without features are filtered");
+            Bundle token = manager.getAuthTokenByFeatures(SharedMicrogAccounts.GOOGLE, "fixture.scope",
+                new String[] { "fixture.match" }, null, null, null, null, null).getResult(5, TimeUnit.SECONDS);
+            check("fixture-token".equals(token.getString(AccountManager.KEY_AUTHTOKEN)),
+                "token by features uses worker account");
+            boolean failed = false;
+            try {
+                manager.getAuthTokenByFeatures(SharedMicrogAccounts.GOOGLE, "fixture.scope",
+                    new String[] { "fixture.error" }, null, null, null, null, null).getResult(5, TimeUnit.SECONDS);
+            } catch (java.io.IOException expected) { failed = true; }
+            check(failed && manager.getAccounts().length == 1,
+                "feature failure is propagated without adding an account");
             manager.addOnAccountsUpdatedListener(listener, null, true);
             Account[] received = next(observed, "immediate listener callback arrives");
             check(received.length == 1 && "fixture.account".equals(received[0].name),
@@ -188,10 +285,17 @@ public final class SharedMicrogAccountsListenerTest {
 
             manager.addOnAccountsUpdatedListener(changeListener, null, false);
             check(changes.poll(300, TimeUnit.MILLISECONDS) == null, "non-immediate listener has no initial callback");
-            Bundle added = manager.addAccount(SharedMicrogAccounts.GOOGLE, null, null, null, null, null, null)
-                                  .getResult(5, TimeUnit.SECONDS);
-            check(added != null && "fixture.second".equals(added.getString(AccountManager.KEY_ACCOUNT_NAME)),
-                  "real worker add result reaches client");
+            Bundle added = manager.getAuthTokenByFeatures(SharedMicrogAccounts.GOOGLE, "fixture.scope",
+                new String[] { "fixture.no-match" }, null, null, null, null, null).getResult(5, TimeUnit.SECONDS);
+            check(added != null && "fixture.second".equals(added.getString(AccountManager.KEY_ACCOUNT_NAME)) &&
+                "fixture-token".equals(added.getString(AccountManager.KEY_AUTHTOKEN)),
+                "worker add and token results reach client");
+            boolean rejectedUpdate = false;
+            try {
+                manager.updateCredentials(account, "fixture.wrong", null, null, null, null)
+                    .getResult(5, TimeUnit.SECONDS);
+            } catch (android.accounts.AuthenticatorException expected) { rejectedUpdate = true; }
+            check(rejectedUpdate, "credential update cannot return another existing worker account");
             check(next(observed, "first listener receives change").length == 2, "first listener sees changed list");
             check(next(changes, "second listener receives change").length == 2, "second listener sees changed list");
 

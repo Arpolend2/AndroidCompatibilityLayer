@@ -167,7 +167,7 @@ static MG_HOSTCB void main_thread(void *arg)
     CALL1(onInputQueueDestroyed, N.queue);
     CALL0(onStop);
     CALL0(onDestroy);
-    mg_run_ended(0, "stopped");
+    mg_run_ended(0, mg_run_stopped_reason());
 }
 
 static bool na_start(const megler_run_config *config, const mg_apk_info *info)
@@ -222,13 +222,92 @@ static bool na_start(const megler_run_config *config, const mg_apk_info *info)
 
 static void na_touch(int phase, int pointer_id, float x, float y) { mg_input_queue_touch(N.queue, phase, pointer_id, x, y); }
 static void na_key(int keycode, bool down) { mg_input_queue_key(N.queue, keycode, down); }
-static void na_set_paused(bool paused) { request(paused ? REQ_PAUSE : REQ_RESUME); }
-static void na_set_focused(bool focused) { request(focused ? REQ_FOCUS : REQ_BLUR); }
+static void na_scroll(float x, float y, float vertical, float horizontal, int meta)
+{
+    mg_input_queue_scroll(N.queue, x, y, vertical, horizontal, meta);
+}
+static void na_hover(bool leaving, float x, float y, int meta) { mg_input_queue_hover(N.queue, leaving, x, y, meta); }
+static void na_set_paused(bool paused)
+{
+    if (paused) mg_input_queue_end_hover(N.queue);
+    request(paused ? REQ_PAUSE : REQ_RESUME);
+}
+static void na_set_focused(bool focused)
+{
+    if (!focused) mg_input_queue_end_hover(N.queue);
+    request(focused ? REQ_FOCUS : REQ_BLUR);
+}
 static void na_stop(void) { request(REQ_STOP); }
 static void na_resize(void) { request(REQ_RESIZE); }
 
+/*
+ * A key of one of the shell's devices (megler_device_key), into the queue with its device, its source (a controller's from
+ * MEGLER_DEVICE_ID_GAMEPADS on: SOURCE_GAMEPAD | SOURCE_KEYBOARD), its meta state and FLAG_FROM_SYSTEM, as Android's
+ * InputReader makes one; a down while it is down its repeat (upstream Megler 071aca6b).
+ */
+static struct { int device, keycode, repeat; i64 down_ns; } g_na_held[16];
+static mg_lock g_na_held_lock = MG_LOCK_INIT;
+static void na_device_key(int device_id, int keycode, bool down, int meta_state)
+{
+    mg_input_desc d;
+    int i, slot = -1;
+    i64 now = (i64)mg_time_monotonic_ns();
+    memset(&d, 0, sizeof(d));
+    d.key = true;
+    d.action = down ? 0 : 1;
+    d.source = device_id >= MEGLER_DEVICE_ID_GAMEPADS ? 0x501 : 0x101;
+    d.device = device_id;
+    d.meta = meta_state;
+    d.flags = 8;                       /* AKEY_EVENT_FLAG_FROM_SYSTEM */
+    d.keycode = keycode;
+    mg_lock_acquire(&g_na_held_lock);
+    for (i = 0; i < 16; i++)
+        if (g_na_held[i].keycode == keycode && g_na_held[i].device == device_id) slot = i;
+    if (down) {
+        if (slot >= 0) {
+            d.repeat = ++g_na_held[slot].repeat;
+            if (d.repeat == 1) d.flags |= 0x80;   /* AKEY_EVENT_FLAG_LONG_PRESS */
+            d.down_ago_ns = now - g_na_held[slot].down_ns;
+        } else {
+            for (i = 0; i < 16 && slot < 0; i++)
+                if (!g_na_held[i].keycode) slot = i;
+            if (slot >= 0) {
+                g_na_held[slot].device = device_id;
+                g_na_held[slot].keycode = keycode;
+                g_na_held[slot].repeat = 0;
+                g_na_held[slot].down_ns = now;
+            }
+        }
+    } else if (slot >= 0) {
+        d.down_ago_ns = now - g_na_held[slot].down_ns;
+        g_na_held[slot].keycode = 0;
+    }
+    mg_lock_release(&g_na_held_lock);
+    mg_input_queue_event(N.queue, &d);
+}
+
+/* A game controller's axes (megler_gamepad_axes): ACTION_MOVE of SOURCE_JOYSTICK, each trigger as LTRIGGER and BRAKE, RTRIGGER and GAS. */
+static void na_gamepad_axes(int device_id)
+{
+    static const int to[MEGLER_GAMEPAD_AXES] = { 0, 1, 11, 14, 17, 18, 15, 16 };   /* X, Y, Z, RZ, LTRIGGER, RTRIGGER, HAT_X, HAT_Y */
+    float axes[MEGLER_GAMEPAD_AXES];
+    mg_input_desc d;
+    int i;
+    if (!mg_run_gamepad_axes_now(device_id, axes)) return;
+    memset(&d, 0, sizeof(d));
+    d.action = 2;
+    d.source = 0x1000010;
+    d.device = device_id;
+    d.pointer_count = 1;
+    for (i = 0; i < MEGLER_GAMEPAD_AXES; i++) d.axes[0][to[i]] = axes[i];
+    d.axes[0][23] = axes[MEGLER_AXIS_LTRIGGER];
+    d.axes[0][22] = axes[MEGLER_AXIS_RTRIGGER];
+    mg_input_queue_event(N.queue, &d);
+}
+
 const mg_driver mg_driver_native_activity = {
-    "native-activity", na_start, na_touch, na_key, na_set_paused, na_set_focused, na_stop, NULL, na_resize,
+    "native-activity", na_start, na_touch, na_key, na_set_paused, na_set_focused, na_stop, NULL, na_resize, na_scroll, na_hover,
+    NULL, NULL, na_device_key, na_gamepad_axes, NULL,
 };
 
 /* ------------------------------------------- what the app calls back with */

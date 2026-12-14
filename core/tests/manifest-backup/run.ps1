@@ -48,3 +48,11 @@ foreach ($variant in @('overlay', 'original')) {
         if ($LASTEXITCODE -ne 0) { throw "regression failed: $variant/$name" }
     }
 }
+$companionManifest = '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.android.vending" android:versionCode="42" android:versionName="companion-fixture"><application><meta-data android:name="fixture" android:value="companion" /></application></manifest>'
+[IO.File]::WriteAllText("$Output\manifest.xml", $companionManifest, [Text.UTF8Encoding]::new($false))
+New-Item -ItemType Directory -Force "$Output\companion-assets" | Out-Null
+[IO.File]::WriteAllBytes("$Output\companion-assets\companion-marker", [byte[]]@(42))
+& $aapt link -o "$Output\companion.apk" -I $android --manifest "$Output\manifest.xml" -A "$Output\companion-assets"
+if ($LASTEXITCODE -ne 0) { throw 'Companion fixture packaging failed' }
+& $java "-Dtest.apk=$Output\default.apk" "-Dtest.companion=$Output\companion.apk" -cp "$Output\classes;$Output\stubs" ManifestBackupTest $Output true companion
+if ($LASTEXITCODE -ne 0) { throw 'Companion package query failed' }

@@ -11,6 +11,9 @@ public final class Native {
     public static String dataDir() { return System.getProperty("java.io.tmpdir"); }
     public static String[] splitPaths() { return null; }
     public static String gmsPackage() { return null; }
+    public static String companionApk() { return System.getProperty("test.companion"); }
+    public static int addApk(String path) { return path.equals(companionApk()) ? 12 : -1; }
+    public static byte[] readApkResourceTable(int apk, String[] languages) { return readApkFile(apk, "resources.arsc"); }
     public static boolean flag(String name) { return false; }
     public static int screenWidth() { return 800; }
     public static int screenHeight() { return 480; }
@@ -21,8 +24,9 @@ public final class Native {
     public static void log(int priority, String tag, String message) { System.err.println(tag + ": " + message); }
     public static java.nio.ByteBuffer mapApkFile(int apk, String name) { return null; }
     public static byte[] readApkFile(int apk, String name) {
-        if (apk != 0) return null;
-        try (ZipFile zip = new ZipFile(apkPath())) {
+        String path = apk == 0 ? apkPath() : apk == 12 ? companionApk() : null;
+        if (path == null) return null;
+        try (ZipFile zip = new ZipFile(path)) {
             ZipEntry entry = zip.getEntry(name);
             if (entry == null) return null;
             try (InputStream in = zip.getInputStream(entry); ByteArrayOutputStream out = new ByteArrayOutputStream()) {

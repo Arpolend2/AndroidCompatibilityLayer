@@ -264,6 +264,14 @@ static void test_exceptions(void)
     CHECK(mg_dvm_get_field(e, "code", &v) && v.i == 9);
     CHECK_INT(mg_dvm_pending_stack(stack, sizeof(stack)), 3);
     CHECK_STR(stack, "  at t.Exc.level3(Exc.java:30)\n  at t.Exc.level2(Exc.java:40)\n  at t.Exc.uncaught(Exc.java:70)\n");
+    {
+        mg_dvm_method *method = mg_dvm_find_method(mg_dvm_find_class("t/Exc"), "level3", "(I)V", true);
+        CHECK(method != NULL && mg_dvm_code_item(method) != NULL);
+        if (method && mg_dvm_code_item(method)) {
+            CHECK(mg_dvm_code_item(method) + 16 == (const u8 *)(const void *)method->insns);
+            CHECK_INT(mg_dvm_rd16(mg_dvm_code_item(method)), method->regs);
+        }
+    }
     CHECK_STR(thrown(), "t.MyExc: deep");
     CHECK_STR(text_of(call("t/Exc", "logged", "()Ljava/lang/String;").l), "23f");
     /* One that another caused: after its own frames "Caused by" and the cause's, the frames both have said as Java says them. */
@@ -363,6 +371,20 @@ static void test_dispatch(void)
     CHECK(rect && square && blob && hollow);
     CHECK_STR(thrown(), "");
     if (!rect || !square || !blob || !hollow) return;
+    {
+        mg_dvm_class *blob_cls = mg_dvm_class_of(blob);
+        mg_dvm_class *area_cls = mg_dvm_find_class("t/HasArea");
+        CHECK(blob_cls->nsfields == 0 && blob_cls->sfields == NULL);
+        CHECK(blob_cls->nifields == 1 && blob_cls->ifields != NULL);
+        CHECK(area_cls != NULL);
+        if (area_cls) {
+            mg_dvm_method *abstract_area = mg_dvm_find_method(area_cls, "area", "()I", false);
+            CHECK(area_cls->ndirect == 0 && area_cls->direct == NULL);
+            CHECK(area_cls->nifields == 0 && area_cls->ifields == NULL);
+            CHECK(area_cls->nvirt != 0 && area_cls->virt != NULL);
+            CHECK(abstract_area != NULL && mg_dvm_code_item(abstract_area) == NULL);
+        }
+    }
     count = call("t/Shape", "count", "()I").i;
     CHECK_INT(count, 2);
 
@@ -396,6 +418,7 @@ static void test_dispatch(void)
     mg_dvm_ref_store(&all->u.oarr.v[3], rect);
     A[0].l = all;
     CHECK_INT(call("t/Shapes", "total", "([Lt/HasArea;)I").i, 12 + 1016 + 5 + 12);
+    CHECK(mg_dvm_class_of(blob)->icache != NULL);
     A[0].l = all;
     CHECK_INT(call("t/Shapes", "total", "([Lt/HasArea;)I").i, 12 + 1016 + 5 + 12);
     CHECK_STR(thrown(), "");

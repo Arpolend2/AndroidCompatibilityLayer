@@ -37,6 +37,9 @@ int mg_core_arm_state(void);
 bool mg_flag(const char *name);
 /* Every flag whose name starts with `prefix`, the rest of its name given to `fn` (mg_api.c). */
 void mg_flags_each(const char *prefix, void (*fn)(const char *rest, void *user), void *user);
+/* The memory the app is told the phone has (/proc/meminfo, sysinfo, sysconf, ActivityManager): the flag memory-<MB>'s, else
+   the process's limit; 0 where neither is known (mg_api.c). */
+u64 mg_mem_told(void);
 void mg_core_set_arm_state(int state);
 
 /* Called with a description of a fault in guest code that nothing could repair, before the process ends. */

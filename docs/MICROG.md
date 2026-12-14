@@ -24,6 +24,21 @@ stopped and live cross-client provider state remain unfinished. A successful Goo
 verdict is not established. Opt-in compatibility profiles, synthetic error
 callbacks and external-keybox attestation are described in the progress report.
 
+On Aurora, select **Google services → microG → Choose microG Companion APK**
+to import a trusted, single-APK `com.android.vending` release. ACL checks the
+package name and split requirements; this is not publisher verification. The
+manager keeps a separate copy beside the shared GmsCore APK. **Remove imported
+copy** removes only that copy, not the selected source or GmsCore. With no
+imported copy, the runtime can use `services/Companion.apk` from the Android
+root if present.
+
+Clients starting with local or shared microG mount the archive read-only.
+`PackageManager` can list the package, read its version and application metadata,
+and open its resources. No Companion launcher, classloader, or Binder services
+are registered. Selecting it does not change Play Integrity handling or send a
+request to Google. Without either archive the existing package behavior remains
+unchanged.
+
 ## Experimental headless runtime
 
 The core exposes `megler_run_headless` to start a Java APK's Application and
@@ -142,10 +157,13 @@ answered it before, and its database never had microG's Android ID.
 
 The shared worker now exposes a per-client Binder account endpoint on the
 manager-authorized channel. It supports listing Google account names, add
-account, get auth token and feature checks. The worker binds microG's
+account, get auth token, get auth token label, feature checks, and credential
+confirmation, update, update-status checks and editing authenticator properties.
+Token-label and update-status
+requests do not open authenticator UI. The worker binds microG's
 authenticator itself; its authenticator Binder and account database are never
 sent to the client. A request can receive only the account name/type, the
-boolean feature result, or the real token returned by the authenticator for
+boolean feature or credential confirmation result, the token label, or the real token returned by the authenticator for
 that request. Passwords and user data are not included. The endpoint bounds
 requests, sanitizes results, rejects unsupported options, times out and
 cancels pending work, and closes requests with the client channel. A two-JVM
@@ -155,7 +173,9 @@ channel; it uses synthetic fixture data, not a Google account or token.
 In shared-client mode, `AccountManager` routes Google operations on that
 endpoint to the worker. Direct credential access and explicit account writes
 are rejected, and unsupported Google authenticator operations fail rather than
-fall back to a local authenticator. Other account types retain the legacy
+fall back to a local authenticator. Account lookups and token requests by
+features also use the worker, and a failed feature check is returned instead
+of starting another account-add request. Other account types retain the legacy
 in-process behavior for supported operations, but shared-client account lists
 contain only worker Google accounts. Account listeners refresh that same
 restricted list on a background thread while registered, polling every two
@@ -163,13 +183,22 @@ seconds and refreshing after an add; failed refreshes are logged and do not
 become empty-list updates.
 Outside shared-client mode the older `accounts.json`
 implementation remains; it is still a shared file and must not be mounted as a
-way to provide worker credentials. The separate microG settings preview and
-worker use separate storage roots, so signing in through settings does not
-populate the worker's account list; there is no automatic credential migration.
+way to provide worker credentials. The shared worker now uses the manager's
+existing microG settings data root (`services/data`), so its
+`/data/megler-services` mount and account database are shared with the settings
+preview too. To
+avoid concurrent access, the manager refuses to open settings while app
+channels are active, blocks new channels, stops the worker for the preview,
+then resumes it after the preview process exits. Existing data in the older
+`services/shared-microg-worker` worker root is not automatically merged.
 Failed account-file writes do not publish or report the attempted change.
 
 Authenticator Intents are launched only inside the microG worker and only for
-an explicit `com.google.android.gms` activity present in its manifest. The
+an explicit `com.google.android.gms` activity present in its manifest. If
+`addAccount` has no caller `Activity`, it returns a one-shot app-local handoff
+Intent; starting that Intent for a result asks the worker to display the
+validated screen and returns only the account name and type. The original
+worker component and credentials are not exposed in the handoff. The
 manager-owned sign-in page receives rendered frames over a separate bounded
 worker channel; touch, Back and soft-keyboard input return only to the active
 worker channel. Frame writes retry socket backpressure and report failure if a
@@ -219,13 +248,22 @@ screen closes. These tests do not run Android's real sign-in Activity or verify
 the rendered/input path on a device. End-to-end Google sign-in and token
 issuance remain unconfirmed until tested on the target device.
 
+Legacy Google Sign-In clients that call `startActivityForResult` for
+`com.google.android.gms.auth.GOOGLE_SIGN_IN` can also use the shared worker.
+The bridge only opens microG's exported `AuthSignInActivity`, verifies that
+the `SignInConfiguration` package matches the manager-authorized channel,
+and returns the account/status result to the initiating activity. It uses the
+same worker and account vault as the authenticator. Arbitrary GmsCore
+activities, Google Sign-In extensions, One Tap, and Credential Manager are
+not covered by this route. OAuth success still requires device verification.
+
 The manager-authorized service root also carries supported full `Intent`
 payloads for public GmsCore service binds and start/stop requests, including
-data, MIME type, categories and Bundle extras whose values the Binder bridge
+data, MIME type, identifier, categories and Bundle extras whose values the Binder bridge
 supports. Supported values include primitive scalars and arrays, string arrays,
 and homogeneous string or integer lists. Unsupported Parcelable extras,
 other list shapes, and file descriptors inside Bundle extras fail closed.
-Selector, clip data, source bounds, identifier, flags, oversized values and
+Selector, clip data, source bounds, flags, oversized values and
 permission-protected services are rejected. Targeted broadcasts from a shared
 client are delivered only to enabled, exported GmsCore manifest receivers
 without a receiver permission. Both ordinary and ordered client-to-worker
@@ -237,7 +275,11 @@ are not automatically discovered. Host and worker-originated broadcasts are
 not subject to this client restriction. Ordinary broadcasts from the worker fan out
 only over active manager-authorized client channels, preserving target package,
 sender identity and receiver-permission filters; manifest receivers must be
-enabled and exported without a required permission. Client-to-worker ordered
+enabled and exported without a required permission. The durable worker-to-client
+FCM receive path also supports exported manifest receivers protected by
+`com.google.android.c2dm.permission.SEND` for the channel's own package only.
+It drops `FLAG_RECEIVER_FOREGROUND` (an Android scheduling hint) and still
+rejects other flags. Client-to-worker ordered
 broadcasts support explicitly named receivers and action-only implicit intents,
 including dynamic receivers explicitly registered as exported, without permission filters,
 options, user or app-op overrides. Their initial and final results cross the
@@ -255,20 +297,35 @@ reported in the log. This path has not been validated on an Aurora device.
 In shared mode, a `com.google.*` content authority is resolved by the worker.
 Only enabled, exported GmsCore providers without read/write or path permissions
 are exposed. Query, call, MIME/stream-type, refresh, canonicalize, insert,
-update and delete results cross the bridge with bounds; cursors are limited to
-1024 rows, 128 columns and 512 KiB. Provider batches support up to 128
+update and delete results cross the bridge with bounds. The Bundle overloads
+of insert, update and delete call the corresponding worker provider methods
+without dropping extras; cursors are limited to
+1024 rows, 128 columns and 512 KiB. `bulkInsert` runs once on the worker
+provider and accepts up to 128 rows and 512 KiB per request. Provider batches support up to 128
 operations with bounded primitive values, blobs and back references; unsupported
 values fail explicitly, and remote exception results preserve a description
 rather than their original exception type. Observer registrations and change
 notifications use per-channel callbacks and are removed on channel shutdown.
 Provider reads and `openOutputStream` writes (`w`, `wt`, `wa`) use 32 KiB chunks
-and a per-channel open-stream limit. These provider operations do not yet
-expose arbitrary writable or random-access file descriptors.
+and a per-channel open-stream limit. On a descriptor-capable channel,
+`openFile`, `openAssetFile` and `openTypedAssetFile` transfer the provider's
+descriptor directly, preserving access mode, reliable error status, and asset
+range offsets and lengths. Without descriptor transport, file and asset reads
+retain the bounded stream fallback; writable `openFile` and `openAssetFile`
+modes are unavailable.
 The worker derives `ContentProvider.getCallingPackage()` from the authenticated
 channel UID, with Binder identity restored after nested calls and exceptions.
 Cross-process notification flags, user-scoped observers and multi-URI
 notification overloads are not implemented; sync-to-network is not forwarded.
 These paths have not yet been validated on an Aurora device.
+
+Shared clients can also use Android's Geocoder through a dedicated worker
+operation. The worker binds only the GMS geocode provider, including a
+non-exported provider, and supplies the channel's package and UID rather than
+trusting client-supplied identity. Coordinate and name lookups preserve locale,
+results and provider errors; requests and result counts are bounded. The
+isolated `SharedMicrogGeocoderTest` exercises the bridge with a synthetic
+provider; real microG geocoding on Aurora remains unverified.
 
 Caller package, UID and PID are passed by the manager to the worker and
 overwritten into authenticator options; they are not cryptographically
@@ -1869,6 +1926,16 @@ said it took too long (package 486). The microG test checks the keys.
 
 ## Aurora compatibility inventory
 
+The shared IPC bridge is not yet functionally equivalent to local Megler
+(`upstream/megler` at `bc39cd0a34c081061c439979a322f933231dbf80`).
+Authenticator operations such as `getAccountRemovalAllowed`,
+`getAccountCredentialsForCloning`, `addAccountFromCredentials`,
+`startAddAccountSession`, `startUpdateCredentialsSession` and `finishSession`
+still have no shared endpoint. Unlike local Megler, the shared bridge does
+not implement `ContentResolver` notification overloads carrying user IDs,
+sync-to-network or cross-process notification flags. These gaps
+are separate from on-device verification of OAuth, FCM and Dynamite modules.
+
 This inventory uses microG v0.3.17.252432, commit
 `32bc8954ff872d0e1a05ddfae81561b6dbecef69`, as a reference. Its
 `settings.gradle` and `play-services-core/build.gradle` describe source modules
@@ -1882,7 +1949,7 @@ The provider remains optional and disabled by default.
 | Advertising/identifier, ads APIs, app set, app invite | Source modules exist; no Aurora API result has been verified. Advertising and app-set identifiers must not be invented by the bridge. |
 | Account authentication, sign-in, Firebase auth, credentials, blockstore, work account and FIDO | The user reported completing microG sign-in on an Aurora tablet. That does not establish app token access, account visibility, passkeys or per-app consent. These require real-device, permission and upstream verification; no account or token is used in the fixture. |
 | Check-in, GServices, phenotype, clearcut, measurement, Firebase dynamic links, compliance | Source and provider/receiver routing exist; these functions and their network or persisted state are not confirmed by the synthetic fixture. Server-dependent behavior depends on upstream services. |
-| GCM/FCM and instance ID | Source includes a persistent MCS network connection. Delivery when a client is stopped needs an authenticated shared service and lifecycle support; the current per-client service instances do not supply this. Registration and message delivery are not verified on Aurora. |
+| GCM/FCM and instance ID | Shared microG queues received messages for authorized clients, including stopped standalones with periodic background delivery. Registration, MCS transport and end-to-end notification display are not verified on Aurora. |
 | Location, places, place reports, maps and panorama | Source modules exist; location, map rendering and geocoding are not verified on Aurora. Do not feed real location or scan data to microG without reliable per-app authorization and user consent; maps and places can also require external providers or network access. |
 | Cast, Nearby, wearable, Thread networking, fitness, vision and ML Kit barcode/face detection | Source modules exist; actual availability varies by build flavor, upstream implementation, hardware, permissions and native libraries. No Aurora end-to-end support is established. |
 | Drive, games, payments/tap-and-pay, identity credentials and Google account features | Modules or client APIs exist, but service implementations, backend authorization and device capabilities vary. No Aurora end-to-end support is established. |
@@ -2214,9 +2281,10 @@ isolated run binds real microG's advertising ID service and common service
 broker, including a request containing a `Feature` array and a nested callback.
 The experimental `SharedMicrogServiceRouter` binds requested GMS actions or
 components rather than selecting pre-bound services, and releases a connection's
-bindings when closed. Its synchronous protocol currently carries only an action
-and component: data, types, categories and extras are not implemented. Caller
-identity is an optional connection property, not part of this protocol. The
+bindings when closed. Its legacy bind protocol carries an action and component;
+the newer intent protocol also carries data, type, identifier, categories and
+supported extras. Caller identity is a connection property, not part of the
+intent. The
 router refuses services that do not resolve to an enabled, exported GMS
 component without a service permission, including an inherited application
 permission. A service with no explicit `exported` is exported when it has an

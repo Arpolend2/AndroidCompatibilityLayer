@@ -19,8 +19,8 @@
 // for it heard nothing until the network changed, which under Megler is never. Asphalt 9 registers one in its activity's
 // onResume and tells its native code the connection's type from that receiver's onReceive and from nowhere else: its native
 // code, never told, took the phone to have no network, never opened a socket, and said "no network" over a loading screen that
-// stood still (package 275), while the game's Java side, which asks ConnectivityManager, reached its server. The intent says
-// what ConnectivityManager says (a connected Wi-Fi network), with the extras Android's has.
+// stood still (package 275), while the game's Java side, which asks ConnectivityManager, reached its server. The intent and
+// Wi-Fi association broadcast now follow the known default bearer, without treating validation as a change of identity.
 //
 // And it differs in who receives a broadcast (send). An intent that names a component goes to that component alone, as on
 // Android: not to the receivers registered at run time, not to the manifest's receivers whose filters list its action.
@@ -53,6 +53,7 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -62,7 +63,10 @@ import java.util.ArrayList;
 public final class Broadcasts {
     private static final ArrayList<Object[]> sReceivers = new ArrayList<>();
     /** The sticky broadcasts Megler keeps, as Android keeps them: one intent for each, the last that was sent. */
-    private static final String[] STICKY = { Intent.ACTION_BATTERY_CHANGED, ConnectivityManager.CONNECTIVITY_ACTION };
+    private static final String[] STICKY = { Intent.ACTION_BATTERY_CHANGED, ConnectivityManager.CONNECTIVITY_ACTION,
+            WifiManager.NETWORK_STATE_CHANGED_ACTION, WifiManager.WIFI_STATE_CHANGED_ACTION };
+    private static volatile int sLastConnectedType = ConnectivityManager.TYPE_NONE;
+    private static boolean sReportedNetworkChange;
     private Broadcasts() {}
     public static Intent register(Context context, BroadcastReceiver r, IntentFilter f) { return register(context, r, f, null); }
     /** A receiver that hears on the thread of `handler` (the main thread when it is null). */
@@ -84,9 +88,16 @@ public final class Broadcasts {
         Intent first = null;
         if (f != null) for (String action : STICKY) {
             if (!f.hasAction(action)) continue;
-            final Intent b = action.equals(Intent.ACTION_BATTERY_CHANGED) ? battery() : connectivity();
+            final Intent b = action.equals(Intent.ACTION_BATTERY_CHANGED) ? battery()
+                    : action.equals(ConnectivityManager.CONNECTIVITY_ACTION) ? connectivity()
+                    : action.equals(WifiManager.WIFI_STATE_CHANGED_ACTION) ? wifiState(context)
+                    : wifiNetwork(ConnectivityManager.meglerNetworkInfo(NetworkNative.snapshot(), ConnectivityManager.TYPE_NONE));
             /* A sticky broadcast reaches the receiver it was registered with as any broadcast does: later, on its thread, if it is still registered then. Each the filter takes; the first is the value. */
-            if (r != null) on.post(() -> { if (registered(r)) r.onReceive(context, b); });
+            if (r != null) {
+                Intent delivered = action.equals(Intent.ACTION_BATTERY_CHANGED) || action.equals(WifiManager.WIFI_STATE_CHANGED_ACTION)
+                        ? b : copyNetworkIntent(b);
+                on.post(() -> { if (registered(r)) r.onReceive(context, delivered); });
+            }
             if (first == null) first = b;
         }
         return first;
@@ -132,13 +143,105 @@ public final class Broadcasts {
     }
     /** The network as Android's sticky CONNECTIVITY_ACTION says it: the one ConnectivityManager reports, with the same extras. */
     public static Intent connectivity() {
-        NetworkInfo info = new ConnectivityManager().getActiveNetworkInfo();
+        long snapshot = NetworkNative.snapshot();
+        return connectivity(ConnectivityManager.meglerNetworkInfo(snapshot, sLastConnectedType), snapshot);
+    }
+    private static Intent connectivity(NetworkInfo info, long snapshot) {
         Intent b = new Intent(ConnectivityManager.CONNECTIVITY_ACTION);
         b.putExtra(ConnectivityManager.EXTRA_NETWORK_INFO, info);
-        b.putExtra(ConnectivityManager.EXTRA_NETWORK_TYPE, info != null ? info.getType() : ConnectivityManager.TYPE_NONE);
-        if (info == null || !info.isConnected()) b.putExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, true);
-        b.putExtra(ConnectivityManager.EXTRA_INET_CONDITION, info != null && info.isConnected() ? 100 : 0);
+        b.putExtra(ConnectivityManager.EXTRA_NETWORK_TYPE, info.getType());
+        if (!info.isConnected()) b.putExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, true);
+        // NetworkNative snapshot: legacy shells or an explicitly validated active bearer.
+        b.putExtra(ConnectivityManager.EXTRA_INET_CONDITION, info.isConnected() && ((snapshot & 3) == 3 || (snapshot & 64) != 0) ? 100 : 0);
         return b;
+    }
+    private static boolean wifiConnected(NetworkInfo info) {
+        return info.isConnected() && info.getType() == ConnectivityManager.TYPE_WIFI;
+    }
+    /** NETWORK_STATE_CHANGED_ACTION as the Wi-Fi network is now (after WifiManager.connect). */
+    public static Intent wifiNetwork() {
+        return wifiNetwork(ConnectivityManager.meglerNetworkInfo(NetworkNative.snapshot(), ConnectivityManager.TYPE_NONE));
+    }
+    private static Intent wifiNetwork(NetworkInfo info) {
+        Intent b = new Intent(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+        b.putExtra(WifiManager.EXTRA_NETWORK_INFO, wifiConnected(info) ? info
+                : ConnectivityManager.meglerNetworkInfo(0, ConnectivityManager.TYPE_WIFI));
+        return b;
+    }
+    private static Intent copyNetworkIntent(Intent original) {
+        Intent copy = new Intent(original);
+        NetworkInfo info = (NetworkInfo) original.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK_INFO);
+        if (info != null) copy.putExtra(ConnectivityManager.EXTRA_NETWORK_INFO, new NetworkInfo(info));
+        NetworkInfo other = (NetworkInfo) original.getParcelableExtra(ConnectivityManager.EXTRA_OTHER_NETWORK_INFO);
+        if (other != null) copy.putExtra(ConnectivityManager.EXTRA_OTHER_NETWORK_INFO, new NetworkInfo(other));
+        return copy;
+    }
+    static void startNetworkUpdates(Handler handler) {
+        long initial = NetworkNative.snapshot();
+        sLastConnectedType = ConnectivityManager.meglerNetworkInfo(initial, ConnectivityManager.TYPE_NONE).getType();
+        Runnable poll = new Runnable() {
+            long previous = initial;
+            @Override public void run() {
+                long current = NetworkNative.snapshot();
+                if ((current & 3) != 0 && current != previous) {
+                    long before = previous;
+                    previous = current;
+                    networkChanged(before, current);
+                }
+                if (!handler.postDelayed(this, 500))
+                    android.util.Log.w("MeglerNetwork", "The main looper stopped polling network broadcasts");
+            }
+        };
+        if (!handler.postDelayed(poll, 500))
+            android.util.Log.w("MeglerNetwork", "The main looper rejected network broadcast polling");
+    }
+    static void networkChanged(long before, long current) {
+        NetworkInfo old = ConnectivityManager.meglerNetworkInfo(before, ConnectivityManager.TYPE_NONE);
+        NetworkInfo now = ConnectivityManager.meglerNetworkInfo(current, ConnectivityManager.TYPE_NONE);
+        if (now.isConnected()) sLastConnectedType = now.getType();
+        if (old.isConnected() && now.isConnected() && (before >>> 32) == (current >>> 32)) return;
+        if (old.isConnected()) {
+            NetworkInfo lostInfo = new NetworkInfo(old);
+            lostInfo.setDetailedState(NetworkInfo.DetailedState.DISCONNECTED, null, null);
+            lostInfo.setIsAvailable(false);
+            lostInfo.setFailover(now.isConnected());
+            Intent lost = connectivity(lostInfo, 0);
+            if (now.isConnected()) {
+                lost.removeExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY);
+                lost.putExtra(ConnectivityManager.EXTRA_OTHER_NETWORK_INFO, now);
+                lost.putExtra(ConnectivityManager.EXTRA_IS_FAILOVER, true);
+            }
+            sendNetworkSystem(lost, 24);
+        }
+        if (now.isConnected()) sendNetworkSystem(connectivity(now, current), 24);
+        if (wifiConnected(old) != wifiConnected(now)) sendNetworkSystem(wifiNetwork(now), 26);
+    }
+    private static void sendNetworkSystem(Intent intent, int manifestBelow) {
+        Context app = AppRunner.application();
+        if (app == null) return;
+        ArrayList<Object[]> recipients = targets(app, intent, null, null, false,
+                false, true, false, false, Manifest.targetSdk < manifestBelow);
+        if (!recipients.isEmpty() && !sReportedNetworkChange) {
+            sReportedNetworkChange = true;
+            android.util.Log.i("MeglerNetwork", "ACL network: dispatched a system connectivity broadcast");
+        }
+        deliverTargets(intent, recipients, null, null, true);
+    }
+    /** The Wi-Fi's state as Android's sticky WIFI_STATE_CHANGED_ACTION says it: WifiManager's, the state before it unknown. */
+    public static Intent wifiState(Context context) {
+        Context c = context != null ? context : AppRunner.application();
+        WifiManager wm = c != null ? (WifiManager) c.getApplicationContext().getSystemService(Context.WIFI_SERVICE) : null;
+        Intent b = new Intent(WifiManager.WIFI_STATE_CHANGED_ACTION);
+        b.putExtra(WifiManager.EXTRA_WIFI_STATE, wm != null ? wm.getWifiState() : WifiManager.WIFI_STATE_UNKNOWN);
+        b.putExtra(WifiManager.EXTRA_PREVIOUS_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN);
+        return b;
+    }
+    /** WIFI_STATE_CHANGED_ACTION sent, as the Wi-Fi turns (WifiManager.setWifiEnabled): its state and the one before. */
+    public static void wifiStateChanged(int state, int previous) {
+        Intent b = new Intent(WifiManager.WIFI_STATE_CHANGED_ACTION);
+        b.putExtra(WifiManager.EXTRA_WIFI_STATE, state);
+        b.putExtra(WifiManager.EXTRA_PREVIOUS_WIFI_STATE, previous);
+        send(AppRunner.application(), b);
     }
     public static void unregister(BroadcastReceiver r) { synchronized (sReceivers) { for (int i = sReceivers.size() - 1; i >= 0; i--) if (sReceivers.get(i)[0] == r) sReceivers.remove(i); } }
     private static int sPendingDeliveries;
@@ -192,6 +295,10 @@ public final class Broadcasts {
 
     private static void deliverTargets(Intent i, ArrayList<Object[]> targets, Object[] sender,
                                        DeliveryCompletion completion) {
+        deliverTargets(i, targets, sender, completion, false);
+    }
+    private static void deliverTargets(Intent i, ArrayList<Object[]> targets, Object[] sender,
+                                       DeliveryCompletion completion, boolean copyNetwork) {
         Handler main = new Handler(Looper.getMainLooper());
         java.util.concurrent.atomic.AtomicInteger pending =
             new java.util.concurrent.atomic.AtomicInteger(targets.size());
@@ -204,6 +311,7 @@ public final class Broadcasts {
         // among its extras made again by its own classes, megler.Processes.forLoader.) Each hears it with a PendingResult of
         // its own, as on Android: what goAsync takes, and who sent the broadcast (getSentFromUid) where the sender shared it.
         for (Object[] target : targets) {
+            Intent delivered = copyNetwork ? copyNetworkIntent(i) : i;
             deliveryStarted();
             if (!(target[3] != null ? (Handler) target[3] : main).post(() -> {
                 if (gone(target)) {
@@ -223,7 +331,7 @@ public final class Broadcasts {
                 BroadcastReceiver.PendingResult p = r.meglerBegin(false, 0, null, null, done);
                 try {
                     if (sender != null) p.meglerSentFrom((Integer) sender[0], (String) sender[1]);
-                    r.onReceive((Context) target[2], Processes.forLoader(i, r.getClass().getClassLoader()));
+                    r.onReceive((Context) target[2], Processes.forLoader(delivered, r.getClass().getClassLoader()));
                 } catch (RuntimeException | Error failure) {
                     success.set(false);
                     throw failure;
@@ -429,6 +537,16 @@ public final class Broadcasts {
     }
     private static ArrayList<Object[]> targets(Context from, Intent i, String permission, String also, boolean holdsAlso,
                                                boolean exportedOnly, boolean includeRegistered, boolean actionOnly) {
+        return targets(from, i, permission, also, holdsAlso, exportedOnly, includeRegistered, actionOnly, false);
+    }
+    private static ArrayList<Object[]> targets(Context from, Intent i, String permission, String also, boolean holdsAlso,
+                                               boolean exportedOnly, boolean includeRegistered, boolean actionOnly,
+                                               boolean trustedFcm) {
+        return targets(from, i, permission, also, holdsAlso, exportedOnly, includeRegistered, actionOnly, trustedFcm, true);
+    }
+    private static ArrayList<Object[]> targets(Context from, Intent i, String permission, String also, boolean holdsAlso,
+                                               boolean exportedOnly, boolean includeRegistered, boolean actionOnly,
+                                               boolean trustedFcm, boolean includeManifest) {
         final Context ctx = AppRunner.application() != null ? AppRunner.application() : from;
         ArrayList<Object[]> targets = new ArrayList<>();
         /* Receivers registered at run time hear implicit intents only: one that names a component is for that component. */
@@ -450,8 +568,10 @@ public final class Broadcasts {
                     targets.add(e);
                 }
             }
-        for (Manifest.Component c : Manifest.match(Manifest.receivers, i)) {
-            if (exportedOnly && (!c.exported || (c.permission != null && !c.permission.isEmpty()))) continue;
+        if (includeManifest) for (Manifest.Component c : Manifest.match(Manifest.receivers, i)) {
+            if (exportedOnly && (!c.exported || (c.permission != null && !c.permission.isEmpty() &&
+                    !(trustedFcm && SharedMicrogPendingDeliveries.SEND_PERMISSION.equals(c.permission)))))
+                continue;
             if (actionOnly && !hasActionOnlyFilter(c, i)) continue;
             if (!enabled(ctx, c) || !allowed(ctx, permission, also, holdsAlso)) continue;
             // A receiver assigned to another Android process needs that process's
@@ -467,7 +587,11 @@ public final class Broadcasts {
                 android.util.Log.i("Megler", "receiver " + c.name + " belongs to process " + c.process + "; not dispatched in the main process");
                 continue;
             }
-            try { targets.add(new Object[] { AppRunner.componentFactory().instantiateReceiver(AppRunner.classLoader(), c.name, i), null, ctx, null, manifestPriority(c, i) }); } catch (Throwable t) { android.util.Log.w("Megler", "receiver " + c.name + ": " + t); }
+            try {
+                Context target = Splits.contextOf(ctx, c);
+                targets.add(new Object[] { AppRunner.componentFactory().instantiateReceiver(Splits.loaderOf(c), c.name, i),
+                        null, target, null, manifestPriority(c, i) });
+            } catch (Throwable t) { android.util.Log.w("Megler", "receiver " + c.name + ": " + t); }
         }
         sortTargets(targets);
         return targets;
@@ -530,7 +654,9 @@ public final class Broadcasts {
         }
         Context context = AppRunner.application();
         if (context == null) throw new IllegalStateException("Shared microG client Application is unavailable.");
-        ArrayList<Object[]> targets = targets(context, intent, permission, also, holdsAlso, true, true);
+        boolean trustedFcm = completion != null && SharedMicrogPendingDeliveries.isFcm(intent) &&
+            ownPackage.equals(SharedMicrogPendingDeliveries.target(intent));
+        ArrayList<Object[]> targets = targets(context, intent, permission, also, holdsAlso, true, true, false, trustedFcm);
         final Object[] sender = uid == -1 ? null : new Object[] { uid, packageName };
         deliverTargets(intent, targets, sender, completion);
     }

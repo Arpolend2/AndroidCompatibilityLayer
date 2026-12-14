@@ -35,6 +35,8 @@ public final class Processes {
         public final String name;
         final ClassLoader loader;
         Application app;
+        /* Ended (end): the next component of this process starts it again in a fresh scope (of). */
+        volatile boolean dead;
         final Context context;
         Scope(String name, ClassLoader loader) {
             this.name = name;
@@ -86,11 +88,110 @@ public final class Processes {
         if (process == null || process.equals(Native.packageName())) return null;
         Scope s;
         synchronized (sScopes) {
-            if (sScopes.containsKey(process)) return sScopes.get(process);
+            // (one that ended is made again, as Android starts a process that died again: end)
+            if (sScopes.containsKey(process) && (sScopes.get(process) == null || !sScopes.get(process).dead))
+                return sScopes.get(process);
             s = make(process);
             sScopes.put(process, s);
         }
         return s;
+    }
+
+    /**
+     * What unwinds the thread that called exit in one of the app's other processes (exiting): that process has ended. The main
+     * thread's Looper goes on to its next message, another Looper's thread ends with its loop, and any other thread ends
+     * quietly (megler.AppRunner's uncaught handler).
+     */
+    public static final class Exited extends Error {
+        public final String process;
+        Exited(String process, int status) {
+            super("process " + process + " called exit(" + status + ") and ended, as on Android: the app's other processes go on");
+            this.process = process;
+        }
+    }
+
+    /**
+     * Runtime.exit, System.exit or Runtime.halt, asked by the core's JVM_Exit before it ends the app. Called by code of one of
+     * the app's other processes, it ends that process alone, as Android does, and throws Exited; called by the app's own
+     * process's code it returns, and the app ends. Fennec's Gecko child services call System.exit(0) in onDestroy (upstream
+     * df6b4563).
+     */
+    static void exiting(int status) {
+        Scope s = scopeOf(dalvik.system.VMStack.getClosestUserClassLoader());
+        if (s == null) return;
+        end(s, "its code called exit(" + status + ")");
+        runtimeGoesOn();
+        android.util.Log.i("Megler", "ACL process: another app process exited alone");
+        throw new Exited(s.name, status);
+    }
+
+    /**
+     * A thread of class scope `scope` (Native.thrownInService) ended with an uncaught exception: when the scope is one of the
+     * app's other processes, that process ends, as Android's runtime ends a process whose thread throws to its end, and its
+     * services' clients are told (upstream d09645b6). False for the app's own process and for other hosted scopes.
+     */
+    static boolean endForUncaught(int scope, String thread) {
+        Scope s = scopeOfNumber(scope);
+        return s != null && end(s, "its thread " + thread + " ended with an uncaught exception");
+    }
+
+    /* The scope of class loader `l` (or one under it); null for the app's own process. (As nameOf.) */
+    private static Scope scopeOf(ClassLoader l) {
+        Scope[] named = sNamed;
+        if (l == null || named.length == 0) return null;
+        for (ClassLoader at = l; at != null; at = at.getParent())
+            for (Scope s : named)
+                if (s.loader == at) return s;
+        return null;
+    }
+
+    private static Scope scopeOfNumber(int scope) {
+        if (scope <= 0) return null;
+        for (Scope s : sNamed)
+            if (s.loader instanceof ServiceClassLoader && ((ServiceClassLoader) s.loader).scope() == scope) return s;
+        return null;
+    }
+
+    /**
+     * A process of the app's ends: the next component of it makes a fresh scope with an Application of its own (of), its
+     * services go with it and their clients are told onServiceDisconnected (Services.ended). Threads it started run on, there
+     * being one native process; the scope keeps its name for them. False when it had ended already.
+     */
+    static boolean end(Scope s, String why) {
+        synchronized (s) {
+            if (s.dead) return false;
+            s.dead = true;
+        }
+        android.util.Log.i("Megler", "process " + s.name + " ends: " + why
+            + ", as Android ends that process alone; its services are gone, and the app's other processes go on");
+        Services.ended(s);
+        return true;
+    }
+
+    /** Whether class loader `l` is `scope`'s or under it. */
+    static boolean isOf(ClassLoader l, ClassLoader scope) {
+        for (ClassLoader at = l; at != null; at = at.getParent()) if (at == scope) return true;
+        return false;
+    }
+
+    /*
+     * Runtime.exit marked the runtime as shutting down and ran the shutdown hooks before it reached the core: the mark is taken
+     * off, as the app's process does not end, and the hooks that ran are taken out of the list.
+     */
+    private static void runtimeGoesOn() {
+        try {
+            Runtime r = Runtime.getRuntime();
+            java.lang.reflect.Field down = Runtime.class.getDeclaredField("shuttingDown");
+            down.setAccessible(true);
+            down.setBoolean(r, false);
+            java.lang.reflect.Field hooks = Runtime.class.getDeclaredField("shutdownHooks");
+            hooks.setAccessible(true);
+            Object l = hooks.get(r);
+            if (l instanceof java.util.List)
+                synchronized (l) { ((java.util.List<?>) l).removeIf(t -> t instanceof Thread && ((Thread) t).getState() == Thread.State.TERMINATED); }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            android.util.Log.w("Megler", "the runtime stays marked as shutting down after a process's exit: " + e);
+        }
     }
 
     private static Scope make(String process) {

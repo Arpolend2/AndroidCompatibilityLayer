@@ -13,7 +13,7 @@ public class SearchView extends LinearLayout {
     public interface OnQueryTextListener { boolean onQueryTextSubmit(String query); boolean onQueryTextChange(String newText); }
     public interface OnCloseListener { boolean onClose(); }
     public interface OnSuggestionListener { boolean onSuggestionSelect(int position); boolean onSuggestionClick(int position); }
-    private final EditText mQuery;
+    private final SearchAutoComplete mQuery;
     private final ImageView mSearchIcon;
     private final ImageButton mClose;
     private OnQueryTextListener mOnQuery;
@@ -24,6 +24,7 @@ public class SearchView extends LinearLayout {
     private CharSequence mQueryHint;
     private int mMaxWidth;
     private static boolean sAuroraSearchFocusLogged;
+    private static boolean sSearchIdsLogged;
     public SearchView(Context c) { this(c, null); }
     public SearchView(Context c, AttributeSet a) { this(c, a, android.R.attr.searchViewStyle); }
     public SearchView(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
@@ -36,7 +37,8 @@ public class SearchView extends LinearLayout {
         mSearchIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         mSearchIcon.setClickable(false);
         mSearchIcon.setFocusable(false);
-        mQuery = new EditText(c);
+        mQuery = new SearchAutoComplete(c);
+        mQuery.setId(frameworkId(c, "search_src_text"));
         mQuery.setSingleLine(true);
         mQuery.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         mQuery.addTextChangedListener(new TextWatcher() {
@@ -53,6 +55,12 @@ public class SearchView extends LinearLayout {
             if (mOnQueryFocus != null) mOnQueryFocus.onFocusChange(this, f);
         });
         mClose = new ImageButton(c, null, 0);
+        mClose.setId(frameworkId(c, "search_close_btn"));
+        if (!sSearchIdsLogged) {
+            sSearchIdsLogged = true;
+            android.util.Log.i("SearchView", mQuery.getId() != View.NO_ID && mClose.getId() != View.NO_ID
+                    ? "ACL SearchView: platform ids ready" : "ACL SearchView: platform ids missing");
+        }
         mClose.setBackground(null);
         mClose.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
         mClose.setOnClickListener(v -> { if (mQuery.getText().length() > 0) mQuery.setText(""); else if (mIconifiedByDefault) { if (mOnClose == null || !mOnClose.onClose()) setIconified(true); } });
@@ -62,6 +70,10 @@ public class SearchView extends LinearLayout {
         addView(mClose, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         mClose.setVisibility(GONE);
         setIconified(true);
+    }
+    private static int frameworkId(Context c, String name) {
+        int id = c.getResources().getIdentifier(name, "id", "android");
+        return id != 0 ? id : View.NO_ID;
     }
     private void submit() { String q = mQuery.getText().toString(); if (mOnQuery == null || !mOnQuery.onQueryTextSubmit(q)) { android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE); if (imm != null) imm.hideSoftInputFromWindow(getWindowToken(), 0); } }
     public void setSearchableInfo(android.app.SearchableInfo info) {}
@@ -106,22 +118,11 @@ public class SearchView extends LinearLayout {
         public void readProperties(java.lang.Object p0, android.view.inspector.PropertyReader p1) {}
     }
     public static class SearchAutoComplete extends android.widget.AutoCompleteTextView {
-        private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public SearchAutoComplete(android.content.Context p0) { super(p0); }
         public SearchAutoComplete(android.content.Context p0, android.util.AttributeSet p1) { super(p0, p1); }
         public SearchAutoComplete(android.content.Context p0, android.util.AttributeSet p1, int p2) { super(p0, p1, p2); }
         public SearchAutoComplete(android.content.Context p0, android.util.AttributeSet p1, int p2, int p3) { super(p0, p1, p2, p3); }
-        public boolean checkInputConnectionProxy(android.view.View p0) { return false; }
         public boolean enoughToFilter() { return false; }
-        public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo p0) { return null; }
-        public void onFinishInflate() {}
-        public void onFocusChanged(boolean p0, int p1, android.graphics.Rect p2) {}
-        public boolean onKeyPreIme(int p0, android.view.KeyEvent p1) { return false; }
-        public void onWindowFocusChanged(boolean p0) {}
-        public void performCompletion() {}
-        public void replaceText(java.lang.CharSequence p0) {}
-        public void setThreshold(int p0) { meglerProps.put("Threshold", Integer.valueOf(p0)); }
-        SearchAutoComplete() { this((android.content.Context) null); }
     }
     // ---- end of generated nested classes
 }

@@ -85,11 +85,18 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
     private final java.util.HashMap<Integer, ObserverRegistration> providerObservers = new java.util.HashMap<>();
     private final java.util.HashMap<Integer, OrderedResult> orderedBroadcasts = new java.util.HashMap<>();
     private final IBinder.DeathRecipient deathRecipient = this::rootDied;
+    private SharedMicrogSignIn.Completion pendingSignIn;
+    private ClassLoader signInLoader;
+    private long signInId;
     private final IBinder workerBroadcastReceiver = new Binder() {
         @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
             if (flags != IBinder.FLAG_ONEWAY || reply != null)
                 return false;
+            if (code == SharedMicrogSignIn.RESULT) {
+                receiveSignInResult(data);
+                return true;
+            }
             if (code == SharedMicrogServiceRouter.PENDING_FCM_FROM_WORKER) {
                 String key = data.readString();
                 long revision = data.readLong();
@@ -317,6 +324,84 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
         };
     }
 
+    boolean geocoderPresent() { return SharedMicrogGeocoder.present(root); }
+
+    android.location.IGeocodeProvider geocoder() { return SharedMicrogGeocoder.client(root); }
+
+    void startSignIn(Intent intent, ClassLoader loader, SharedMicrogSignIn.Completion completion) {
+        byte[] payload = SharedMicrogSignIn.request(intent);
+        final long id;
+        synchronized (lock) {
+            if (closed || pendingSignIn != null || signInId == Long.MAX_VALUE)
+                throw new IllegalStateException("Google Sign-In is unavailable");
+            id = ++signInId;
+            pendingSignIn = completion;
+            signInLoader = loader;
+        }
+        Parcel request = Parcel.obtain(), reply = Parcel.obtain();
+        boolean started = false;
+        try {
+            request.writeLong(id);
+            request.writeByteArray(payload);
+            if (!root.transact(SharedMicrogSignIn.START, request, reply, 0))
+                throw new RemoteException("Google Sign-In transaction rejected");
+            reply.readException();
+            if (reply.readInt() != 1 || reply.dataAvail() != 0)
+                throw new IllegalStateException("Google Sign-In screen is unavailable or busy");
+            started = true;
+        } catch (RemoteException failure) {
+            throw new IllegalStateException("Google Sign-In worker is unavailable", failure);
+        } finally {
+            request.recycle();
+            reply.recycle();
+            if (!started) synchronized (lock) {
+                if (id == signInId) {
+                    pendingSignIn = null;
+                    signInLoader = null;
+                }
+            }
+        }
+    }
+
+    private void receiveSignInResult(Parcel data) {
+        long id = data.readLong();
+        final SharedMicrogSignIn.Completion completion;
+        final ClassLoader loader;
+        synchronized (lock) {
+            if (id != signInId || pendingSignIn == null) return;
+            completion = pendingSignIn;
+            loader = signInLoader;
+        }
+        int code = data.readInt();
+        Intent decoded;
+        try {
+            Bundle result = data.readBundle();
+            if (data.dataAvail() != 0) throw new IllegalArgumentException("Trailing Google Sign-In data");
+            decoded = SharedMicrogSignIn.clientResult(result, loader);
+        } catch (RuntimeException | LinkageError failure) {
+            android.util.Log.w("ACL", "Google Sign-In result could not be decoded");
+            code = android.app.Activity.RESULT_CANCELED;
+            decoded = null;
+        }
+        finishSignIn(completion, code, decoded);
+    }
+
+    private void finishSignIn(SharedMicrogSignIn.Completion expected, int code, Intent result) {
+        final SharedMicrogSignIn.Completion completion;
+        synchronized (lock) {
+            if (expected != null && pendingSignIn != expected) return;
+            completion = pendingSignIn;
+            pendingSignIn = null;
+            signInLoader = null;
+        }
+        if (completion != null) {
+            try { callbacks.execute(() -> completion.finish(code, result)); }
+            catch (RuntimeException failure) {
+                android.util.Log.w("ACL", "Google Sign-In callback could not be dispatched");
+            }
+        }
+    }
+
     public static boolean canRoute(Intent intent) {
         if (!canTransfer(intent)) return false;
         if (intent.getPackage() != null && !PACKAGE.equals(intent.getPackage())) return false;
@@ -340,6 +425,7 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
         String className = component == null ? null : component.getClassName();
         String data = intent.getDataString();
         String type = intent.getType();
+        String identifier = intent.getIdentifier();
         java.util.Set<String> categories = intent.getCategories();
         if (categories != null) {
             if (categories.size() > 64) return false;
@@ -353,15 +439,16 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
             (className == null || (!className.isEmpty() && className.length() <= 4096)) &&
             (data == null || data.length() <= 8192) &&
             (type == null || (!type.isEmpty() && type.length() <= 4096)) &&
+            (identifier == null || identifier.length() <= 4096) &&
             (extras == null || extras.size() <= 1024) &&
             intent.getSelector() == null && intent.getClipData() == null &&
-            intent.getSourceBounds() == null && intent.getIdentifier() == null &&
-            intent.getFlags() == 0;
+            intent.getSourceBounds() == null && intent.getFlags() == 0;
     }
 
     private static boolean canUseLegacyBind(Intent intent) {
         return intent.getData() == null && intent.getType() == null &&
-            intent.getCategories() == null && intent.getExtras() == null;
+            intent.getCategories() == null && intent.getExtras() == null &&
+            intent.getIdentifier() == null;
     }
 
     static boolean targetsSharedMicrog(Intent intent) {
@@ -906,6 +993,85 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
         }
     }
 
+    private ParcelFileDescriptor openProviderDescriptor(String authority, Uri uri, String mode)
+            throws FileNotFoundException {
+        validateProviderUri(authority, uri);
+        SharedMicrogServiceRouter.validateDescriptorMode(mode);
+        try {
+            return providerTransact(SharedMicrogServiceRouter.PROVIDER_OPEN_DESCRIPTOR, data -> {
+                data.writeString(authority);
+                data.writeString(uri.toString());
+                data.writeString(mode);
+            }, reply -> {
+                int present = reply.readInt();
+                if (present == 0 && reply.dataAvail() == 0) return null;
+                if (present != 1 || reply.dataAvail() == 0)
+                    throw new IllegalStateException("Invalid provider descriptor reply");
+                ParcelFileDescriptor descriptor = reply.readTypedObject(ParcelFileDescriptor.CREATOR);
+                if (descriptor == null) throw new IllegalStateException("Missing provider descriptor");
+                if (reply.dataAvail() != 0) throw closeDescriptorFailure(descriptor);
+                return descriptor;
+            });
+        } catch (RuntimeException e) {
+            FileNotFoundException failure = new FileNotFoundException("Shared microG provider descriptor could not be opened.");
+            failure.initCause(e);
+            throw failure;
+        }
+    }
+
+    private static IllegalStateException closeDescriptorFailure(ParcelFileDescriptor descriptor) {
+        IllegalStateException failure = new IllegalStateException("Invalid provider descriptor reply");
+        try { descriptor.close(); } catch (IOException e) { failure.addSuppressed(e); }
+        return failure;
+    }
+
+    private AssetFileDescriptor openProviderAssetDescriptor(int code, String authority, Uri uri,
+            String mode, String mimeType, Bundle options) throws FileNotFoundException {
+        validateProviderUri(authority, uri);
+        OpenProviderAsset opened;
+        try {
+            opened = providerTransact(code, data -> {
+                data.writeString(authority);
+                data.writeString(uri.toString());
+                if (code == SharedMicrogServiceRouter.PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR) {
+                    writeProviderString(data, mimeType, 4096);
+                    data.writeBundle(options);
+                } else data.writeString(mode);
+            }, reply -> {
+                int present = reply.readInt();
+                if (present == 0 && reply.dataAvail() == 0) return null;
+                if (present != 1) throw new IllegalStateException("Invalid provider asset reply");
+                ParcelFileDescriptor descriptor = reply.readTypedObject(ParcelFileDescriptor.CREATOR);
+                if (descriptor == null) throw new IllegalStateException("Missing provider asset descriptor");
+                try {
+                    if (reply.dataAvail() < 16) throw new IllegalStateException("Truncated provider asset reply");
+                    long offset = reply.readLong(), length = reply.readLong();
+                    if (offset < 0 || length < -1 || reply.dataAvail() != 0)
+                        throw new IllegalStateException("Invalid provider asset range");
+                    return new OpenProviderAsset(descriptor, offset, length);
+                } catch (RuntimeException e) {
+                    try { descriptor.close(); } catch (IOException closeError) { e.addSuppressed(closeError); }
+                    throw e;
+                }
+            });
+        } catch (RuntimeException e) {
+            FileNotFoundException failure = new FileNotFoundException("Shared microG provider asset could not be opened.");
+            failure.initCause(e);
+            throw failure;
+        }
+        return opened == null ? null : new AssetFileDescriptor(opened.descriptor, opened.offset, opened.length);
+    }
+
+    private static final class OpenProviderAsset {
+        final ParcelFileDescriptor descriptor;
+        final long offset, length;
+        OpenProviderAsset(ParcelFileDescriptor descriptor, long offset, long length) {
+            this.descriptor = descriptor;
+            this.offset = offset;
+            this.length = length;
+        }
+    }
+
     private ProviderFile openProviderFile(int code, String authority, Uri uri, String mode, String mimeType,
                                           Bundle options) throws FileNotFoundException {
         validateProviderUri(authority, uri);
@@ -1004,21 +1170,54 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
         }
         @Override public String getType(Uri uri) { return router.getProviderType(authority, uri); }
         @Override public Uri insert(Uri uri, ContentValues values) {
-            return router.providerTransact(PROVIDER_INSERT, data -> {
-                validateProviderUri(authority, uri);
-                data.writeString(authority);
-                data.writeString(uri.toString());
-                SharedMicrogServiceRouter.writeContentValues(data, values);
-            }, reply -> {
+            return insert(PROVIDER_INSERT, uri, values, null);
+        }
+        @Override public Uri insert(Uri uri, ContentValues values, Bundle extras) {
+            return insert(SharedMicrogServiceRouter.PROVIDER_INSERT_WITH_EXTRAS, uri, values, extras);
+        }
+        private Uri insert(int code, Uri uri, ContentValues values, Bundle extras) {
+            return router.providerTransact(code, data -> writeMutation(data, code, uri, values, extras), reply -> {
                 String result = reply.readString();
                 return result == null ? null : Uri.parse(result);
             });
+        }
+        private void writeMutation(Parcel data, int code, Uri uri, ContentValues values, Bundle extras) {
+            validateProviderUri(authority, uri);
+            data.writeString(authority);
+            data.writeString(uri.toString());
+            if (code != SharedMicrogServiceRouter.PROVIDER_DELETE_WITH_EXTRAS)
+                SharedMicrogServiceRouter.writeContentValues(data, values);
+            if (code != PROVIDER_INSERT) data.writeBundle(extras);
+        }
+        @Override public int bulkInsert(Uri uri, ContentValues[] values) {
+            if (values == null || values.length > SharedMicrogServiceRouter.MAX_BULK_INSERT_ROWS)
+                throw new IllegalArgumentException("Invalid provider bulk insert row count");
+            return router.providerTransact(SharedMicrogServiceRouter.PROVIDER_BULK_INSERT, data -> {
+                validateProviderUri(authority, uri);
+                data.writeString(authority);
+                data.writeString(uri.toString());
+                data.writeInt(values.length);
+                for (ContentValues row : values) {
+                    if (row == null) throw new IllegalArgumentException("Null provider bulk insert row");
+                    SharedMicrogServiceRouter.writeContentValues(data, row);
+                    if (data.dataSize() > SharedMicrogServiceRouter.MAX_BULK_INSERT_BYTES)
+                        throw new IllegalArgumentException("Provider bulk insert exceeds size limit");
+                }
+            }, Parcel::readInt);
         }
         @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
             return router.updateOrDeleteProvider(PROVIDER_UPDATE, authority, uri, values, selection, selectionArgs);
         }
         @Override public int delete(Uri uri, String selection, String[] selectionArgs) {
             return router.updateOrDeleteProvider(PROVIDER_DELETE, authority, uri, null, selection, selectionArgs);
+        }
+        @Override public int update(Uri uri, ContentValues values, Bundle extras) {
+            int code = SharedMicrogServiceRouter.PROVIDER_UPDATE_WITH_EXTRAS;
+            return router.providerTransact(code, data -> writeMutation(data, code, uri, values, extras), Parcel::readInt);
+        }
+        @Override public int delete(Uri uri, Bundle extras) {
+            int code = SharedMicrogServiceRouter.PROVIDER_DELETE_WITH_EXTRAS;
+            return router.providerTransact(code, data -> writeMutation(data, code, uri, null, extras), Parcel::readInt);
         }
         @Override public Bundle call(String method, String arg, Bundle extras) {
             return router.callProvider(authority, Uri.parse("content://" + authority), method, arg, extras);
@@ -1028,15 +1227,24 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
             return call(method, arg, extras);
         }
         @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+            if (BinderBridge.supportsDescriptors(router.root))
+                return router.openProviderDescriptor(authority, uri, mode);
             ProviderFile file = router.openProviderFile(PROVIDER_OPEN_FILE, authority, uri, mode, null, null);
             return file == null ? null : file.descriptor;
         }
         @Override public AssetFileDescriptor openAssetFile(Uri uri, String mode) throws FileNotFoundException {
+            if (BinderBridge.supportsDescriptors(router.root))
+                return router.openProviderAssetDescriptor(SharedMicrogServiceRouter.PROVIDER_OPEN_ASSET_DESCRIPTOR,
+                    authority, uri, mode, null, null);
             ProviderFile file = router.openProviderFile(PROVIDER_OPEN_ASSET, authority, uri, mode, null, null);
             return file == null ? null : new AssetFileDescriptor(file.descriptor, 0, file.length);
         }
         @Override public AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeType, Bundle options)
                 throws FileNotFoundException {
+            if (BinderBridge.supportsDescriptors(router.root))
+                return router.openProviderAssetDescriptor(SharedMicrogServiceRouter.PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR,
+                    authority, uri, "r",
+                    mimeType, options);
             ProviderFile file = router.openProviderFile(PROVIDER_OPEN_TYPED_ASSET, authority, uri, "r", mimeType, options);
             return file == null ? null : new AssetFileDescriptor(file.descriptor, 0, file.length);
         }
@@ -1157,6 +1365,7 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
                 System.err.println("Shared microG channel closed with ordered broadcasts pending.");
             orderedBroadcasts.clear();
         }
+        finishSignIn(null, android.app.Activity.RESULT_CANCELED, null);
         for (Disconnection disconnection : disconnected) {
             try {
                 callbacks.execute(() -> {
@@ -1186,6 +1395,7 @@ public final class SharedMicrogClientRouter implements AutoCloseable {
                 System.err.println("Shared microG channel closed with ordered broadcasts pending.");
             orderedBroadcasts.clear();
         }
+        finishSignIn(null, android.app.Activity.RESULT_CANCELED, null);
         boolean interrupted = Thread.interrupted();
         RuntimeException failure = null;
         try {

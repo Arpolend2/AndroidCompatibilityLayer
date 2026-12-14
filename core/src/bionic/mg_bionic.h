@@ -108,6 +108,7 @@ const mg_sym *mg_sensors_table(void);  /* ndk/mg_sensors.c: ASensorManager and i
 /* The device's API level as native code is told it (the property ro.build.version.sdk, 28 unless a driver has said otherwise). */
 int mg_sdk_level(void);
 const mg_sym *mg_java_ndk_table(void); /* drivers/mg_java_ndk.c: libjnigraphics, on the Java framework's Bitmap; ANativeWindow_fromSurface */
+const mg_sym *mg_camera_ndk_table(void); /* drivers/mg_java_camera_ndk.c: libcamera2ndk's ACameraManager and its cameras' ACameraMetadata */
 
 /*
  * A long double as guest code passes it: a double's bits on 32-bit ARM, where it is a double (softfp); the value
@@ -153,19 +154,23 @@ int *mg_errno_ptr(void);
 /* argv as the kernel lays it out for a process, envp (empty) and the auxiliary vector after it: what a library's init
    functions are given (mg_libc_misc.c). */
 char **mg_bionic_initial_argv(void);
+mg_addr mg_bionic_initial_stack(void);
+void mg_bionic_process_ids(int *pid, int *ppid);
+u64 mg_bionic_process_start_ns(void);
 /* Its auxiliary vector as /proc/self/auxv has it: tags and values as longs, AT_NULL's pair the last; the number of words. */
 size_t mg_bionic_auxv_words(gulong *out, size_t max);
 /* ARM EABI kernel convention: negative errno in r0, guest errno unchanged. The svc's place is regs[15]. */
 u32 mg_bionic_syscall_raw(const u32 *regs);
 #if MG_GUEST_CODE && !MG_ARCH_ARM32
 /* bionic/mg_syscall_abi.c: the guest's call `nr` and its arguments as 32-bit ARM's, -1 for one not handled, -2 for arguments
-   ARM's cannot take. mg_bionic_syscall: a system call by the guest's own number, -errno on failure (ARM64's svc traps,
-   x86_64's syscalls led out); `site` the guest's code that made it (the svc, the piece of island). */
+   ARM's cannot take. mg_bionic_syscall: a system call by the guest's own number, -errno on failure; `site` the guest's code
+   that made it, and `keepable_stack` whether its caller is on the thread's stack that fork emulation can save and restore. */
 long mg_syscall_abi_to_arm(long nr, long a[6]);
-long mg_bionic_syscall(long nr, const long args[6], mg_addr site);
+long mg_bionic_syscall(long nr, const long args[6], mg_addr site, bool keepable_stack);
 #endif
 /* Where in the guest's code the system call this thread is making by number was made (the two above), 0 when none is. */
 mg_addr mg_bionic_syscall_site(void);
+int mg_bionic_fcntl_at(int fd, int cmd, uintptr_t arg, const void *caller);
 void mg_set_errno(int guest_errno);
 /* A host file-layer error (MG_E_*) as a Linux errno. */
 int mg_errno_of(int host_err);
@@ -217,9 +222,11 @@ typedef struct mg_gthread {
 
 /* The calling thread's guest state, made on first use (a host thread that walks into guest code is adopted). */
 mg_gthread *mg_gthread_self(void);
-/* A thread id for `t`, which is the live thread of that id until mg_gthread_release_tid. */
+/* Keep the TID reserved until release, but hide the exiting thread before signal cleanup. */
 i32 mg_gthread_take_tid(mg_gthread *t);
+void mg_gthread_hide_tid(i32 tid);
 void mg_gthread_release_tid(i32 tid);
+int mg_gthread_signal_tid(i32 tid, int sig);
 /* The host thread of the live guest thread whose gettid() is `tid`, or NULL (its processor time, mg_libc_time.c). */
 mg_thread *mg_gthread_host_of_tid(i32 tid);
 /* The host's hardware breakpoints given to the caller and every live guest thread (a library left as the file has it). */
@@ -229,6 +236,8 @@ void mg_gthreads_arm_breakpoints(void);
  * and Process.setThreadPriority set. `t` the caller's own or another's (one whose host thread is gone is only noted).
  */
 void mg_gthread_set_nice(mg_gthread *t, int nice);
+/* Read or change a guest thread's nice under the registry lock; an expected host also checks the TID's identity. */
+bool mg_gthread_thread_nice(i32 tid, mg_thread *expected_host, int *nice, bool change);
 /* The thread of the caller feeds an audio track: it has an audio thread's priority from now on, unless it asked for more. */
 void mg_gthread_feeds_audio(void);
 /*
@@ -354,11 +363,13 @@ void mg_fs_configure(const char *package, const char *internal_dir, const char *
 void mg_fs_shared_storage(const char *shared_dir, const mg_fs_link *links, int count);
 void mg_fs_other_app(const char *package, const char *external_dir);
 void mg_fs_other_apps(void (*find)(void *user), void *user);
+void mg_fs_other_apks(char *(*find)(const char *package, void *user), void *user);
 /* The host path of a guest path, malloc'd; NULL for a path that has no place (it then does not exist). */
 char *mg_fs_host_path(const char *guest_path);
 const char *mg_fs_internal_dir(void);  /* guest paths */
 const char *mg_fs_external_dir(void);
 const char *mg_fs_package(void);
+char *mg_fs_lib_path(const char *name, bool system);
 
 /* Writes what an app wrote into shared file mappings back to their files (mg_libc_mem.c); at the app's end. */
 void mg_mem_write_back(void);

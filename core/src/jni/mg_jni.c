@@ -1794,13 +1794,14 @@ static void static_ref_set(jfield *f, mg_jobj *v)
 #define SET_STATIC_VALUE(f_, member, v_) (static_slot((f_), false)->member = (v_))
 #define SET_STATIC_REF(f_, member, v_) static_ref_set((f_), (v_))
 
-#define FIELD_FAMILY(Name, ctype, member, GET, SETCONV, SET, SET_STATIC)                                      \
+#define FIELD_FAMILY(Name, ctype, member, GET, SETCONV, SET, SET_STATIC, SEEN)                                \
     static ctype j_Get##Name##Field(JNIEnvP e, mg_jobj *o, jfield *f)                                         \
     {                                                                                                         \
         mg_jvalue v;                                                                                          \
         (void)e;                                                                                              \
         v.j = 0;                                                                                              \
         if (o && f) v = *instance_slot(o, f);                                                                 \
+        SEEN(o, f, v);                                                                                        \
         GET(v);                                                                                               \
     }                                                                                                         \
     static void j_Set##Name##Field(JNIEnvP e, mg_jobj *o, jfield *f, ctype value)                             \
@@ -1823,15 +1824,17 @@ static void static_ref_set(jfield *f, mg_jobj *v)
     }
 
 #define SAME(x) (x)
-FIELD_FAMILY(Object, mg_jobj *, l, RET_LREF, mg_jni_ref, SET_REF, SET_STATIC_REF)
-FIELD_FAMILY(Boolean, u8, z, RET_Z, SAME, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Byte, i8, b, RET_B, SAME, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Char, u16, c, RET_C, SAME, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Short, i16, s, RET_S, SAME, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Int, i32, i, RET_I, SAME, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Long, i64, j, RET_J, SAME, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Float, gfloat, f, RET_F, mg_gf, SET_VALUE, SET_STATIC_VALUE)
-FIELD_FAMILY(Double, gdouble, d, RET_D, mg_gd, SET_VALUE, SET_STATIC_VALUE)
+#define UNSEEN(o, f, v) (void)0
+#define COOKIE_SEEN(o, f, v) if ((o) && (f) && (f)->dvm && mg_dvm_cookie_field((f)->dvm)) mg_dvm_cookie_seen((o), (v).l)
+FIELD_FAMILY(Object, mg_jobj *, l, RET_LREF, mg_jni_ref, SET_REF, SET_STATIC_REF, COOKIE_SEEN)
+FIELD_FAMILY(Boolean, u8, z, RET_Z, SAME, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Byte, i8, b, RET_B, SAME, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Char, u16, c, RET_C, SAME, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Short, i16, s, RET_S, SAME, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Int, i32, i, RET_I, SAME, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Long, i64, j, RET_J, SAME, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Float, gfloat, f, RET_F, mg_gf, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
+FIELD_FAMILY(Double, gdouble, d, RET_D, mg_gd, SET_VALUE, SET_STATIC_VALUE, UNSEEN)
 
 /* Strings. */
 static mg_jobj *j_NewString(JNIEnvP e, const u16 *chars, i32 len)
@@ -2154,11 +2157,11 @@ static mg_jobj *l_ExceptionOccurred(JNIEnvP e) { return given_local(j_ExceptionO
 /* ------------------------------------------------------------- the tables */
 
 static void *g_env_table[240];
-static void **g_env = g_env_table;         /* a JNIEnv is a pointer to the table pointer */
+static MG_THREAD_LOCAL void **t_env = g_env_table;  /* a JNIEnv's table pointer belongs to its thread */
 static void *g_vm_table[8];
 static void **g_vm = g_vm_table;
 
-void *mg_jni_env(void) { return &g_env; }
+void *mg_jni_env(void) { return &t_env; }
 void *mg_jni_vm(void) { return &g_vm; }
 
 /*
@@ -2211,6 +2214,7 @@ static i32 vm_Detach(void *vm)
     if (!t_attached) return thread_is_javas() ? G_JNI_OK : G_JNI_ERR;   /* one of Java's own stays what it is */
     mg_dvm_thread_detach();
     t_attached = false;
+    t_env = g_env_table;
     return G_JNI_OK;
 }
 static i32 vm_GetEnv(void *vm, void **env, i32 version)

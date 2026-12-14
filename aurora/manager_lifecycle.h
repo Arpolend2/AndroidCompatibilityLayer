@@ -48,6 +48,8 @@ public:
                                      QString *error);
     void disableSharedMicrogWorker();
     void enableSharedMicrogBackground();
+    bool pauseSharedMicrogForVaultPreview(QString *error);
+    void resumeSharedMicrogAfterVaultPreview();
     static SharedMicrogProviderObject::PackageResolver registryPackageResolver(
         const QString &identityDirectory);
     void setKeepAlive(bool keepAlive);
@@ -74,6 +76,8 @@ public:
     void invalidateAuthenticationViewport();
     void setLaunchHandler(const std::function<void(const QString &, const std::function<void(const QString &)> &)> &handler)
     { m_receiver.setLaunchHandler(handler); }
+    void setActivityLaunchHandler(const ExternalApkReceiver::ActivityLaunchHandler &handler)
+    { m_receiver.setActivityLaunchHandler(handler); }
     static QStringList launchFileArguments(const QStringList &arguments);
     static ForwardResult forwardToRunningManager(const QStringList &arguments, QString *error);
 
@@ -117,6 +121,8 @@ private:
     QTimer m_idle;
     QTimer m_microgRestart;
     bool m_microgBackground = false;
+    bool m_microgVaultPaused = false;
+    bool m_resumeMicrogAfterVault = false;
     ExternalApkReceiver m_receiver;
     SharedMicrogSupervisor m_worker;
     SharedMicrogProviderObject m_provider;

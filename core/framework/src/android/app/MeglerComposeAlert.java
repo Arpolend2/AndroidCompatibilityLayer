@@ -126,7 +126,7 @@ final class MeglerComposeAlert {
     boolean active() { return request != 0; }
 
     void open() {
-        if (request != 0 || !dialog.isShowing() || dialog.meglerHasOnKeyListener()) return;
+        if (!megler.NativeUi.enabled() || request != 0 || !dialog.isShowing() || dialog.meglerHasOnKeyListener()) return;
         decor = dialog.mDecor;
         if (decor == null) return;
         decor.addOnAttachStateChangeListener(detach);

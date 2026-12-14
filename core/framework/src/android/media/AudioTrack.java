@@ -1,5 +1,7 @@
 package android.media;
 
+import android.os.Handler;
+import android.os.Looper;
 import java.nio.ByteBuffer;
 
 /**
@@ -27,8 +29,13 @@ public class AudioTrack implements AudioRouting {
     private byte[] mStatic; private int mStaticLen;
     private Thread mStaticThread;
     private long mBase;
+    private final Looper mInitLooper = Looper.myLooper();
     private OnPlaybackPositionUpdateListener mPosListener;
-    private android.os.Handler mPosHandler;
+    private Handler mPosHandler;
+    private PositionWatch mPosWatch;
+    private boolean mMarkerReached;
+    private long mNextPeriod;
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_POSITION_CALLBACK = new java.util.concurrent.atomic.AtomicBoolean();
     @Deprecated public AudioTrack(int streamType, int sampleRate, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode) { this(streamType, sampleRate, channelConfig, audioFormat, bufferSizeInBytes, mode, 0); }
     @Deprecated public AudioTrack(int streamType, int sampleRate, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode, int sessionId) {
         mRate = sampleRate > 0 ? sampleRate : 44100;
@@ -90,17 +97,104 @@ public class AudioTrack implements AudioRouting {
     public int getPerformanceMode() { return PERFORMANCE_MODE_NONE; }
     public int getAudioSessionId() { return mSession; }
     public boolean isOffloadedPlayback() { return false; }
-    public int getNotificationMarkerPosition() { return mMarker; }
-    public int getPositionNotificationPeriod() { return mPeriod; }
-    public int setNotificationMarkerPosition(int m) { mMarker = m; return SUCCESS; }
-    public int setPositionNotificationPeriod(int p) { mPeriod = p; return SUCCESS; }
+    public synchronized int getNotificationMarkerPosition() { return mMarker; }
+    public synchronized int getPositionNotificationPeriod() { return mPeriod; }
+    public synchronized int setNotificationMarkerPosition(int m) {
+        if (mState == STATE_UNINITIALIZED) return ERROR_INVALID_OPERATION;
+        mMarker = m;
+        mMarkerReached = false;
+        restartPositionWatch();
+        return SUCCESS;
+    }
+    public synchronized int setPositionNotificationPeriod(int p) {
+        if (mState == STATE_UNINITIALIZED) return ERROR_INVALID_OPERATION;
+        mPeriod = p;
+        mNextPeriod = framesPlayed() + p;
+        restartPositionWatch();
+        return SUCCESS;
+    }
     public void setPlaybackPositionUpdateListener(OnPlaybackPositionUpdateListener l) { setPlaybackPositionUpdateListener(l, null); }
-    public void setPlaybackPositionUpdateListener(OnPlaybackPositionUpdateListener l, android.os.Handler h) { mPosListener = l; mPosHandler = h; }
+    public synchronized void setPlaybackPositionUpdateListener(OnPlaybackPositionUpdateListener l, Handler h) {
+        mPosListener = l;
+        mPosHandler = h;
+        restartPositionWatch();
+    }
+    private boolean needsPositionWatch() {
+        return mPosListener != null && mPlayState == PLAYSTATE_PLAYING && mId >= 0
+                && (mPeriod > 0 || (mMarker != 0 && !mMarkerReached));
+    }
+    private void startPositionWatch() {
+        if (mPosWatch != null || !needsPositionWatch()) return;
+        Looper looper = mInitLooper != null ? mInitLooper : Looper.getMainLooper();
+        Handler h = mPosHandler != null ? mPosHandler : looper != null ? new Handler(looper) : null;
+        if (h == null) {
+            android.util.Log.w("AudioTrack", "No looper for playback position notifications");
+            return;
+        }
+        mPosWatch = new PositionWatch(h);
+        mPosWatch.post(0);
+    }
+    private void cancelPositionWatch() {
+        if (mPosWatch != null) {
+            mPosWatch.handler.removeCallbacks(mPosWatch);
+            mPosWatch = null;
+        }
+    }
+    private void restartPositionWatch() {
+        cancelPositionWatch();
+        startPositionWatch();
+    }
+    private final class PositionWatch implements Runnable {
+        final Handler handler;
+        PositionWatch(Handler h) { handler = h; }
+        void post(long delay) {
+            if (!handler.postDelayed(this, delay)) {
+                mPosWatch = null;
+                android.util.Log.w("AudioTrack", "Playback position handler rejected a notification");
+            }
+        }
+        @Override public void run() {
+            boolean marker;
+            int periods = 0;
+            synchronized (AudioTrack.this) {
+                if (mPosWatch != this) return;
+                long head = framesPlayed();
+                marker = mMarker != 0 && !mMarkerReached && head >= Integer.toUnsignedLong(mMarker);
+                if (marker) mMarkerReached = true;
+                if (mPeriod > 0 && head >= mNextPeriod) {
+                    long elapsed = (head - mNextPeriod) / mPeriod + 1;
+                    periods = (int) Math.min(16, elapsed);
+                    mNextPeriod += elapsed * mPeriod;
+                }
+            }
+            // Listener code can pause, release, or replace its handler while receiving a notification.
+            if (marker) notifyListener(true);
+            for (int n = 0; n < periods; n++) if (!notifyListener(false)) break;
+            synchronized (AudioTrack.this) {
+                if (mPosWatch != this) return;
+                if (needsPositionWatch()) post(mPeriod > 0 ? Math.max(5, Math.min(20, mPeriod * 500L / mRate)) : 10);
+                else mPosWatch = null;
+            }
+        }
+        private boolean notifyListener(boolean marker) {
+            OnPlaybackPositionUpdateListener listener;
+            synchronized (AudioTrack.this) {
+                if (mPosWatch != this) return false;
+                listener = mPosListener;
+            }
+            if (REPORTED_POSITION_CALLBACK.compareAndSet(false, true))
+                android.util.Log.i("AudioTrack", "ACL audio: delivered a playback position notification");
+            if (marker) listener.onMarkerReached(AudioTrack.this);
+            else listener.onPeriodicNotification(AudioTrack.this);
+            return true;
+        }
+    }
     private int frameBytes() { return mChannels * AudioFormat.bytesPerSample(mEncoding); }
     private static final boolean TRACE = System.getenv("TL_MEDIA_TRACE") != null;
     private long mTraceAt; private long mWritten;
+    private long framesPlayed() { return mId >= 0 ? megler.Audio.trackPosition(mId) - mBase : 0; }
     public int getPlaybackHeadPosition() {
-        int p = mId >= 0 ? (int) (megler.Audio.trackPosition(mId) - mBase) : 0;
+        int p = (int) framesPlayed();
         if (TRACE && System.currentTimeMillis() - mTraceAt > 1000) { mTraceAt = System.currentTimeMillis(); android.util.Log.d("AudioTrack", "track " + mId + " (" + mRate + " Hz, encoding " + mEncoding + ", " + (mPlayState == PLAYSTATE_PLAYING ? "playing" : "paused") + ") at frame " + p + ", " + mWritten + " bytes written, pending " + (mId >= 0 ? megler.Audio.trackPending(mId) : -1)); }
         return p;
     }
@@ -113,27 +207,37 @@ public class AudioTrack implements AudioRouting {
     public int setAuxEffectSendLevel(float l) { return SUCCESS; }
     public int attachAuxEffect(int id) { return SUCCESS; }
     public int setPresentation(AudioPresentation p) { return SUCCESS; }
-    public void play() {
+    public synchronized void play() {
         if (mState == STATE_UNINITIALIZED) throw new IllegalStateException("play() called on uninitialized AudioTrack.");
         mPlayState = PLAYSTATE_PLAYING;
-        if (mMode == MODE_STATIC) { startStatic(); return; }
-        megler.Audio.trackPlay(mId, true);
+        if (mMode == MODE_STATIC) startStatic();
+        else megler.Audio.trackPlay(mId, true);
+        startPositionWatch();
     }
-    public void pause() { if (mPlayState == PLAYSTATE_PLAYING) { mPlayState = PLAYSTATE_PAUSED; if (mId >= 0) megler.Audio.trackPlay(mId, false); } }
-    public void stop() {
+    public synchronized void pause() {
+        if (mPlayState == PLAYSTATE_PLAYING) {
+            mPlayState = PLAYSTATE_PAUSED;
+            cancelPositionWatch();
+            if (mId >= 0) megler.Audio.trackPlay(mId, false);
+        }
+    }
+    public synchronized void stop() {
         if (mState == STATE_UNINITIALIZED) throw new IllegalStateException("stop() called on uninitialized AudioTrack.");
         mPlayState = PLAYSTATE_STOPPED;
+        cancelPositionWatch();
         if (mStaticThread != null) { mStaticThread.interrupt(); mStaticThread = null; }
         if (mId >= 0) { megler.Audio.trackFlush(mId); megler.Audio.trackPlay(mId, false); mBase = megler.Audio.trackPosition(mId); }
+        mMarkerReached = false;
+        mNextPeriod = mPeriod;
     }
     public void flush() { if (mId >= 0 && mMode == MODE_STREAM) megler.Audio.trackFlush(mId); }
-    public void release() { stop0(); if (mId >= 0) { megler.Audio.trackClose(mId); mId = -1; } mState = STATE_UNINITIALIZED; }
+    public synchronized void release() { stop0(); if (mId >= 0) { megler.Audio.trackClose(mId); mId = -1; } mState = STATE_UNINITIALIZED; }
     private void stop0() { try { if (mState != STATE_UNINITIALIZED) stop(); } catch (IllegalStateException e) {} }
     @Override protected void finalize() throws Throwable { try { release(); } finally { super.finalize(); } }
     private void startStatic() {
-        if (mStaticThread != null) return;
         if (mId < 0) { mId = megler.Audio.trackOpen(mRate, mChannels); applyVolume(); }
         megler.Audio.trackPlay(mId, true);
+        if (mStaticThread != null) return;
         final byte[] data = mStatic; final int len = mStaticLen; final int loops = mLoopCount;
         mStaticThread = new Thread(() -> {
             int left = loops;

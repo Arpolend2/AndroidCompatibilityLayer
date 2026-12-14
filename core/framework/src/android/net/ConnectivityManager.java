@@ -21,8 +21,12 @@ public class ConnectivityManager {
         // ---- end of generated members (NetworkCallback)
     }
     public interface OnNetworkActiveListener { void onNetworkActive(); }
-    private static final Network sNet = new Network();
     private static boolean connected(int s) { return (s & 3) == 2 || (s & 3) == 3; }
+    private static int networkId(long snapshot) { return (int) (snapshot >>> 32); }
+    private static boolean isCurrentNetwork(Network n, long snapshot) {
+        int s = (int) snapshot;
+        return connected(s) && (n != null ? n.getNetId() == networkId(snapshot) : (s & 3) == 3);
+    }
     private static int type(int s) {
         if ((s & 3) == 3 || (s & 28) == 4) return TYPE_WIFI;
         if ((s & 28) == 8) return TYPE_MOBILE;
@@ -30,15 +34,44 @@ public class ConnectivityManager {
         if ((s & 28) == 16) return TYPE_BLUETOOTH;
         return TYPE_NONE;
     }
-    public NetworkInfo getActiveNetworkInfo() { int s = megler.NetworkNative.state(); return connected(s) ? new NetworkInfo(type(s), true) : null; }
-    public NetworkInfo getNetworkInfo(int type) { int s = megler.NetworkNative.state(); return connected(s) && type(s) == type ? new NetworkInfo(type, true) : null; }
-    public NetworkInfo getNetworkInfo(Network n) { int s = megler.NetworkNative.state(); return (s & 3) == 3 ? new NetworkInfo() : n == sNet && connected(s) ? new NetworkInfo(type(s), true) : null; }
+    public NetworkInfo getActiveNetworkInfo() { int s = megler.NetworkNative.state(); return connected(s) ? activeInfo(s) : null; }
+    private static NetworkInfo activeInfo(int state) {
+        NetworkInfo info = new NetworkInfo(type(state), true);
+        info.setRoaming(new NetworkCapabilities(state).isCapabilityKnownAbsent(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING));
+        return info;
+    }
+    /** Builds a broadcast value from the same atomic snapshot that triggered the event. */
+    public static NetworkInfo meglerNetworkInfo(long snapshot, int disconnectedType) {
+        int state = (int) snapshot;
+        return connected(state) ? activeInfo(state) : new NetworkInfo(disconnectedType, false);
+    }
+    public NetworkInfo getNetworkInfo(int type) { int s = megler.NetworkNative.state(); return connected(s) && type(s) == type ? activeInfo(s) : null; }
+    public NetworkInfo getNetworkInfo(Network n) {
+        long snapshot = megler.NetworkNative.snapshot();
+        int s = (int) snapshot;
+        if (!isCurrentNetwork(n, snapshot)) return null;
+        return activeInfo(s);
+    }
     public NetworkInfo[] getAllNetworkInfo() { NetworkInfo n = getActiveNetworkInfo(); return n == null ? new NetworkInfo[0] : new NetworkInfo[] { n }; }
-    public Network getActiveNetwork() { return connected(megler.NetworkNative.state()) ? sNet : null; }
-    public Network[] getAllNetworks() { return getActiveNetwork() == null ? new Network[0] : new Network[] { sNet }; }
-    public NetworkCapabilities getNetworkCapabilities(Network n) { int s = megler.NetworkNative.state(); return ((s & 3) == 3 || (n == sNet && connected(s))) ? new NetworkCapabilities(s) : null; }
-    public LinkProperties getLinkProperties(Network n) { int s = megler.NetworkNative.state(); return ((s & 3) == 3 || (n == sNet && connected(s))) ? new LinkProperties() : null; }
-    public boolean isActiveNetworkMetered() { return (megler.NetworkNative.state() & 3) != 3; }
+    public Network getActiveNetwork() {
+        long snapshot = megler.NetworkNative.snapshot();
+        return connected((int) snapshot) ? new Network(networkId(snapshot)) : null;
+    }
+    public Network[] getAllNetworks() {
+        Network n = getActiveNetwork();
+        return n == null ? new Network[0] : new Network[] { n };
+    }
+    public NetworkCapabilities getNetworkCapabilities(Network n) {
+        long snapshot = megler.NetworkNative.snapshot();
+        return isCurrentNetwork(n, snapshot) ? new NetworkCapabilities((int) snapshot) : null;
+    }
+    public LinkProperties getLinkProperties(Network n) {
+        long snapshot = megler.NetworkNative.snapshot();
+        return isCurrentNetwork(n, snapshot) ? LinkProperties.forNetwork(snapshot) : null;
+    }
+    public boolean isActiveNetworkMetered() {
+        return !new NetworkCapabilities(megler.NetworkNative.state()).hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+    }
     public boolean isDefaultNetworkActive() { return connected(megler.NetworkNative.state()); }
     public int getRestrictBackgroundStatus() { return RESTRICT_BACKGROUND_STATUS_DISABLED; }
     public boolean bindProcessToNetwork(Network n) { return true; }
@@ -55,7 +88,8 @@ public class ConnectivityManager {
         final NetworkRequest request;
         final NetworkCallback callback;
         final android.os.Handler handler;
-        boolean available;
+        Network network;
+        LinkProperties link;
         int snapshot;
         Registration(NetworkRequest request, NetworkCallback callback, android.os.Handler handler) {
             this.request = request; this.callback = callback; this.handler = handler;
@@ -63,19 +97,30 @@ public class ConnectivityManager {
         void post(Runnable action) {
             handler.post(() -> { synchronized (sCallbacks) { if (sCallbacks.get(callback) != this) return; } action.run(); });
         }
-        void update(int s) {
+        void update(long current, LinkProperties properties) {
+            int s = (int) current;
             if ((s & 3) == 0) return;
             NetworkCapabilities caps = new NetworkCapabilities(s);
             boolean match = connected(s) && (request == null || request.canBeSatisfiedBy(caps));
-            if (available && (!match || (snapshot & 28) != (s & 28))) {
-                available = false;
-                post(() -> callback.onLost(sNet));
+            int id = networkId(current);
+            if (network != null && (!match || network.getNetId() != id)) {
+                Network lost = network;
+                network = null;
+                link = null;
+                post(() -> callback.onLost(lost));
             }
-            if (match && !available) {
-                available = true;
-                post(() -> { callback.onAvailable(sNet); callback.onCapabilitiesChanged(sNet, caps); callback.onLinkPropertiesChanged(sNet, new LinkProperties()); callback.onBlockedStatusChanged(sNet, false); });
-            } else if (match && snapshot != s) {
-                post(() -> callback.onCapabilitiesChanged(sNet, caps));
+            if (match && network == null) {
+                Network found = new Network(id);
+                network = found;
+                link = properties;
+                post(() -> { callback.onAvailable(found); callback.onCapabilitiesChanged(found, caps); callback.onLinkPropertiesChanged(found, new LinkProperties(properties)); callback.onBlockedStatusChanged(found, false); });
+            } else if (match) {
+                Network active = network;
+                if (snapshot != s) post(() -> callback.onCapabilitiesChanged(active, caps));
+                if (!properties.hasSameLink(link)) {
+                    link = properties;
+                    post(() -> callback.onLinkPropertiesChanged(active, new LinkProperties(properties)));
+                }
             }
             snapshot = s;
         }
@@ -84,18 +129,21 @@ public class ConnectivityManager {
         public void run() {
             synchronized (sCallbacks) {
                 if (sCallbacks.isEmpty()) return;
-                int s = megler.NetworkNative.state();
-                for (Registration r : sCallbacks.values()) r.update(s);
+                long snapshot = megler.NetworkNative.snapshot();
+                LinkProperties link = connected((int) snapshot) ? LinkProperties.forNetwork(snapshot) : null;
+                for (Registration r : sCallbacks.values()) r.update(snapshot, link);
                 connectivityThread().postDelayed(this, 500);
             }
         }
     };
     private void announce(NetworkRequest r, NetworkCallback cb, android.os.Handler h) {
         if (cb == null) throw new IllegalArgumentException("null network callback");
-        if ((megler.NetworkNative.state() & 3) == 3) {
+        long snapshot = megler.NetworkNative.snapshot();
+        if (r != null && ((int) snapshot & 3) == 3) {
             android.os.Handler handler = h != null ? h : connectivityThread();
-            if (r != null && !r.canBeSatisfiedBy(new NetworkCapabilities())) { handler.post(cb::onUnavailable); return; }
-            handler.post(() -> { cb.onAvailable(sNet); cb.onCapabilitiesChanged(sNet, new NetworkCapabilities()); cb.onLinkPropertiesChanged(sNet, new LinkProperties()); cb.onBlockedStatusChanged(sNet, false); });
+            if (!r.canBeSatisfiedBy(new NetworkCapabilities())) { handler.post(cb::onUnavailable); return; }
+            Network network = new Network(networkId(snapshot));
+            handler.post(() -> { cb.onAvailable(network); cb.onCapabilitiesChanged(network, new NetworkCapabilities()); cb.onLinkPropertiesChanged(network, LinkProperties.forNetwork(snapshot)); cb.onBlockedStatusChanged(network, false); });
             return;
         }
         synchronized (sCallbacks) {
@@ -103,7 +151,15 @@ public class ConnectivityManager {
             boolean first = sCallbacks.isEmpty();
             sCallbacks.put(cb, new Registration(r, cb, h != null ? h : connectivityThread()));
             if (first) connectivityThread().post(sPoll);
-            else connectivityThread().post(() -> { synchronized (sCallbacks) { Registration x = sCallbacks.get(cb); if (x != null) x.update(megler.NetworkNative.state()); } });
+            else connectivityThread().post(() -> {
+                synchronized (sCallbacks) {
+                    Registration x = sCallbacks.get(cb);
+                    if (x != null) {
+                        long current = megler.NetworkNative.snapshot();
+                        x.update(current, connected((int) current) ? LinkProperties.forNetwork(current) : null);
+                    }
+                }
+            });
         }
     }
     private void announce(NetworkCallback cb) { announce(null, cb, null); }
@@ -116,9 +172,11 @@ public class ConnectivityManager {
     /* Android 12's, which Google Play services' network location follows the network by (NetworkConnectionMonitor): as the others, where it did nothing. */
     public void registerBestMatchingNetworkCallback(NetworkRequest r, NetworkCallback cb, android.os.Handler h) { announce(r, cb, h); }
     public void unregisterNetworkCallback(NetworkCallback cb) {
-        if ((megler.NetworkNative.state() & 3) == 3) return;
         synchronized (sCallbacks) {
-            if (sCallbacks.remove(cb) == null) throw new IllegalArgumentException("callback not registered");
+            if (sCallbacks.remove(cb) == null) {
+                if ((megler.NetworkNative.state() & 3) == 3) return;
+                throw new IllegalArgumentException("callback not registered");
+            }
             if (sCallbacks.isEmpty()) connectivityThread().removeCallbacks(sPoll);
         }
     }
@@ -257,7 +315,9 @@ public class ConnectivityManager {
     public static final int TYPE_WIFI_P2P = 13;
     public static final int TYPE_WIMAX = 6;
     public ConnectivityManager(android.content.Context p0, android.net.IConnectivityManager p1) { this(); }
-    public static android.net.ConnectivityManager from(android.content.Context p0) { return null; }
+    public static ConnectivityManager from(android.content.Context context) {
+        return (ConnectivityManager) context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+    }
     public static java.lang.String getCallbackName(int p0) { return null; }
     public static android.util.Range getIpSecNetIdRange() { return null; }
     public static java.lang.String getNetworkTypeName(int p0) { return null; }
@@ -342,10 +402,10 @@ public class ConnectivityManager {
         synchronized (sCallbacks) { r = sCallbacks.get(p1); }
         connectivityThread().postDelayed(() -> {
             synchronized (sCallbacks) {
-                if (sCallbacks.get(p1) != r || r.available) return;
+                if (r == null || sCallbacks.get(p1) != r || r.network != null) return;
                 r.handler.post(() -> {
                     synchronized (sCallbacks) {
-                        if (sCallbacks.get(p1) != r || r.available) return;
+                        if (sCallbacks.get(p1) != r || r.network != null) return;
                         sCallbacks.remove(p1);
                         if (sCallbacks.isEmpty()) connectivityThread().removeCallbacks(sPoll);
                     }

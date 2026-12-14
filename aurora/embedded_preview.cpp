@@ -59,8 +59,18 @@ bool peerIs(QLocalSocket *socket, qint64 pid)
 bool number(const QJsonObject &o, const char *name, double min, double max, double *out)
 {
     const QJsonValue value = o.value(QLatin1String(name));
-    if (!value.isDouble() || value.toDouble() < min || value.toDouble() > max) return false;
-    *out = value.toDouble();
+    const double n = value.toDouble();
+    if (!value.isDouble() || !(n >= min && n <= max)) return false;
+    *out = n;
+    return true;
+}
+
+bool pointerMeta(const QJsonObject &o, int *out)
+{
+    const int known = MEGLER_META_SHIFT | MEGLER_META_ALT | MEGLER_META_CTRL | MEGLER_META_META;
+    double meta;
+    if (!number(o, "meta", 0, known, &meta) || meta != int(meta) || (int(meta) & ~known)) return false;
+    *out = int(meta);
     return true;
 }
 }
@@ -861,6 +871,8 @@ void EmbeddedPreview::acceptPending()
             continue;
         }
         socket->setParent(this);
+        m_remoteScrollSupported = false;
+        m_remoteHoverSupported = false;
         m_channel.attach(socket);
         m_connectionTimer.stop();
         m_server.close();
@@ -934,6 +946,23 @@ bool EmbeddedPreview::touch(int phase, float x, float y, int pointer)
     if (sent)
         mirrorNativeSceneTouch(phase, x, y, pointer);
     return sent;
+}
+
+bool EmbeddedPreview::scroll(float x, float y, float vertical, float horizontal, int metaState)
+{
+    return m_remoteScrollSupported && m_channel.connected() && !m_stopping &&
+           m_channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("scroll")},
+                {QStringLiteral("x"), double(x)}, {QStringLiteral("y"), double(y)},
+                {QStringLiteral("vertical"), double(vertical)}, {QStringLiteral("horizontal"), double(horizontal)},
+                {QStringLiteral("meta"), metaState}});
+}
+
+bool EmbeddedPreview::hover(bool leaving, float x, float y, int metaState)
+{
+    return m_remoteHoverSupported && m_channel.connected() && !m_stopping && !m_remoteWindowPaused &&
+           m_channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("hover")},
+                {QStringLiteral("leaving"), leaving}, {QStringLiteral("x"), double(x)},
+                {QStringLiteral("y"), double(y)}, {QStringLiteral("meta"), metaState}});
 }
 
 void EmbeddedPreview::back()
@@ -1160,6 +1189,17 @@ void EmbeddedPreview::showFailed(const QString &token)
 void EmbeddedPreview::receive(const QJsonObject &message)
 {
     const QString type = message.value(QStringLiteral("type")).toString();
+    if (type == QLatin1String("scrollSupported")) {
+        const QJsonValue supported = message.value(QStringLiteral("supported"));
+        const QJsonValue hover = message.value(QStringLiteral("hover"));
+        if (!supported.isBool() || (!hover.isUndefined() && !hover.isBool())) {
+            qWarning("Invalid embedded pointer capabilities.");
+            return;
+        }
+        m_remoteScrollSupported = supported.toBool();
+        m_remoteHoverSupported = hover.toBool();
+        return;
+    }
     if (type == QLatin1String("nativeUiRequest")
             && message.value(QStringLiteral("operation")).toInt() == webViewReplyOperation) {
         double token;
@@ -1306,6 +1346,10 @@ EmbeddedPreviewChild::EmbeddedPreviewChild(PreviewPlayer *player, AuroraPickerHo
         m_gestureBackRequest = 0;
         command(QStringLiteral("gestureBackResult"), QJsonObject{{QStringLiteral("request"), request},
                 {QStringLiteral("result"), result}});
+    });
+    connect(player, &PreviewPlayer::pointerCapabilitiesChanged, this, [this](bool scroll, bool hover) {
+        command(QStringLiteral("scrollSupported"), QJsonObject{{QStringLiteral("supported"), scroll},
+                {QStringLiteral("hover"), hover}});
     });
     connect(player, &PreviewPlayer::frameChanged, this, [this]() {
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
@@ -1843,6 +1887,28 @@ void EmbeddedPreviewChild::receive(const QJsonObject &message)
             return;
         }
         m_player->touch(int(a), float(b), float(c), int(pointer));
+    } else if (type == QLatin1String("scroll")) {
+        double x, y, vertical, horizontal;
+        int meta;
+        if (!number(message, "x", 0, 8192, &x) || !number(message, "y", 0, 8192, &y) ||
+            !number(message, "vertical", -100000, 100000, &vertical) ||
+            !number(message, "horizontal", -100000, 100000, &horizontal) ||
+            !pointerMeta(message, &meta)) {
+            qWarning("Invalid embedded scroll event.");
+            return;
+        }
+        if (!m_stopping && !m_windowPaused)
+            m_player->scroll(float(x), float(y), float(vertical), float(horizontal), meta);
+    } else if (type == QLatin1String("hover")) {
+        const QJsonValue leaving = message.value(QStringLiteral("leaving"));
+        double x, y;
+        int meta;
+        if (!leaving.isBool() || !number(message, "x", 0, 8192, &x) ||
+            !number(message, "y", 0, 8192, &y) || !pointerMeta(message, &meta)) {
+            qWarning("Invalid embedded hover event.");
+            return;
+        }
+        if (!m_stopping && !m_windowPaused) m_player->hover(leaving.toBool(), float(x), float(y), meta);
     } else if (type == QLatin1String("back")) {
         m_player->back();
     } else if (type == QLatin1String("gestureBack")) {

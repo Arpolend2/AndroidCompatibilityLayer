@@ -178,13 +178,27 @@ final class SharedMicrogConnections implements AutoCloseable {
                     }
                 }, id, packageName, uid, pid);
             router = new SharedMicrogServiceRouter(context, accounts);
+            router.attachGeocoder(packageName, uid);
+            router.attachSignIn(new SharedMicrogSignIn.Server(packageName, AppRunner.classLoader(),
+                new SharedMicrogSignIn.Ui() {
+                    @Override public long show() { return SharedMicrogWorker.showUi(id); }
+                    @Override public void launch(Intent intent, android.content.ComponentName caller,
+                                                 long generation, SharedMicrogSignIn.Completion completion) {
+                        AppRunner.startSharedMicrogActivity(intent, id, generation, caller, completion);
+                    }
+                    @Override public void dismiss(long generation) {
+                        SharedMicrogWorker.dismissUi(id, generation);
+                    }
+                }));
             router.attachPendingDeliveries(deliveries, packageName);
+            BinderBridge.MarkerTransport marker = SharedMicrogFdTransport.available()
+                ? BinderBridge.descriptorTransport(descriptor.getFd()) : null;
+            if (marker != null) router.enableProviderDescriptors();
             bridge = new BinderBridge(new FileInputStream(descriptor.getFileDescriptor()),
                 new FileOutputStream(descriptor.getFileDescriptor()), router.root(), () -> {
                     try { Os.shutdown(descriptor.getFileDescriptor(), SHUT_RDWR); }
                     catch (ErrnoException e) { throw new IOException("socket shutdown failed", e); }
-                }, uid, pid, SharedMicrogFdTransport.available() ?
-                    BinderBridge.descriptorTransport(descriptor.getFd()) : null);
+                }, uid, pid, marker);
             Connection connection = new Connection(id, packageName, descriptor, router, bridge);
             connections.put(id, connection);
             Thread monitor = new Thread(() -> monitor(connection), "megler-microg-channel");

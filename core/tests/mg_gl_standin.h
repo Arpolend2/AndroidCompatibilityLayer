@@ -57,6 +57,8 @@ void mg_gl_standin_stats_get(mg_gl_standin_stats *out);
 void mg_gl_standin_set_dwell(u64 ns);
 /* Back to nothing made and nothing counted; whether GL_EXT_read_format_bgra is listed, and whether version 1 is made. */
 void mg_gl_standin_reset(bool bgra, bool es1);
+/* Temporary driver identity for tests with a current context; NULL uses the stand-in's strings. */
+void mg_gl_standin_set_identity(const char *renderer, const char *vendor);
 /*
  * The graphics processor the stand-in plays, as a Direct3D feature level (0x9100): below 0x9300 -- a Surface RT's or a
  * Surface 2's 9_1 -- eglInitialize makes a display only where it was asked for on WARP (EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE

@@ -87,6 +87,7 @@ public final class ComposeMenuTest {
         int scrollPage;
         int scrollCalls;
         boolean rejectScroll;
+        Runnable onClick;
 
         Semantics(View host) { this.host = host; }
 
@@ -155,6 +156,7 @@ public final class ComposeMenuTest {
             if (action != AccessibilityNodeInfo.ACTION_CLICK || !nodes.containsKey(id)) return false;
             clicked = id;
             clicks++;
+            if (onClick != null) onClick.run();
             return true;
         }
     }
@@ -194,12 +196,16 @@ public final class ComposeMenuTest {
 
         boolean hidden() { return !hides.isEmpty() && hides.get(hides.size() - 1); }
 
-        void frame() {
+        void frame() { frame(100); }
+
+        void frame50ms() { frame(50); }
+
+        private void frame(long elapsed) {
             try {
                 if (menu != null) {
                     Field last = ComposeMenu.class.getDeclaredField("lastUpdateMs");
                     last.setAccessible(true);
-                    last.setLong(menu, android.os.SystemClock.uptimeMillis() - 50);
+                    last.setLong(menu, android.os.SystemClock.uptimeMillis() - elapsed);
                 }
                 getViewTreeObserver().dispatchOnPreDraw();
             } catch (ReflectiveOperationException failure) {
@@ -468,6 +474,14 @@ public final class ComposeMenuTest {
     }
 
     private static void testLateSemantics(Context context) throws Exception {
+        Popup quick = new Popup(context);
+        quick.watch();
+        quick.getViewTreeObserver().dispatchOnPreDraw();
+        row(quick.semantics, ROOT, 1, "Next frame action");
+        quick.getViewTreeObserver().dispatchOnPreDraw();
+        check(quick.hidden(), "rows composed in the very next frame hide Android's popup before it draws, unthrottled");
+        quick.remove();
+
         Popup popup = new Popup(context);
         popup.watch();
         Native.uiOperation = 0;
@@ -711,14 +725,15 @@ public final class ComposeMenuTest {
         AccessibilityNodeInfo item = row(popup.semantics, ROOT, 1, "Share");
         item.setVisibleToUser(false);
         popup.preDraw();
-        check(Native.uiOperation == 0, "rows still transparent (the enter animation) are waited for");
+        check(Native.uiOperation == 0 && popup.hidden(),
+                "an actionable row is hidden from Android even while transparent during its enter animation");
         item.setVisibleToUser(true);
         popup.preDraw();
         check(Native.uiOperation == UiActions.OPEN && popup.hidden(), "the menu opens once its rows show");
         item.setVisibleToUser(false);
         popup.preDraw();
-        check(Native.uiOperation == UiActions.CLOSE && !popup.hidden(),
-                "missing actions close the native menu without leaving the Android popup hidden");
+        check(Native.uiOperation == UiActions.CLOSE && popup.hidden(),
+                "a transparent but still actionable row closes the native menu without exposing Android's popup");
         item.setVisibleToUser(true);
         popup.preDraw();
         check(Native.uiOperation == UiActions.OPEN && popup.hidden(), "rows that show again open it again");
@@ -732,12 +747,12 @@ public final class ComposeMenuTest {
         Native.uiOperation = 0;
 
         popup.frame();
-        check(Native.uiOperation == 0 && !popup.hidden(),
-                "a first partial Compose snapshot does not hide the Android menu");
+        check(Native.uiOperation == 0 && popup.hidden(),
+                "the Android popup is hidden as soon as the first actionable menu snapshot is seen");
         row(popup.semantics, ROOT, 2, "Second");
         popup.frame();
-        check(Native.uiOperation == 0 && !popup.hidden(),
-                "a changed initial snapshot resets menu stabilization");
+        check(Native.uiOperation == 0 && popup.hidden(),
+                "a changed initial snapshot stays hidden while the native model settles");
         popup.frame();
         JSONArray items = model().getJSONArray("items");
         check(Native.uiOperation == UiActions.OPEN && popup.hidden() && items.length() == 2,
@@ -752,12 +767,31 @@ public final class ComposeMenuTest {
         Native.uiOperation = 0;
 
         popup.frame();
-        check(Native.uiOperation == 0 && !popup.hidden(),
-                "an initial semantics snapshot waits before replacing Android's popup");
+        check(Native.uiOperation == 0 && popup.hidden(),
+                "Android's popup is hidden before the delayed native menu opens");
         runOpenSettle(popup.menu);
         check(Native.uiOperation == UiActions.OPEN && popup.hidden()
                 && "Stable".equals(model().getJSONArray("items").getJSONObject(0).getString("title")),
                 "the delayed semantics sample opens the menu without another draw");
+        popup.remove();
+    }
+
+    private static void testNativeMenuPollingAndActionRefresh(Context context) throws Exception {
+        Popup popup = new Popup(context);
+        row(popup.semantics, ROOT, 1, "Before");
+        popup.watch();
+        popup.preDraw();
+        check(Native.uiOperation == UiActions.OPEN && popup.hidden(), "the native menu is open before polling");
+
+        popup.semantics.onClick = () -> popup.semantics.nodes.get(101).setText("After");
+        popup.frame50ms();
+        check(Native.uiOperation == UiActions.OPEN,
+                "the hidden native menu does not republish its model at the old 20-Hz interval");
+        UiActions.deliver(Native.uiId, UiActions.SELECT, 65536);
+        popup.frame();
+        check(Native.uiOperation == UiActions.UPDATE
+                && "After".equals(model().getJSONArray("items").getJSONObject(0).getString("title")),
+                "a native selection forces the changed model into the same next frame");
         popup.remove();
     }
 
@@ -771,6 +805,7 @@ public final class ComposeMenuTest {
         while (frames < 8 && Native.uiOperation == 0) {
             popup.semantics.nodes.get(101).setText("Changing " + frames);
             popup.frame();
+            check(popup.hidden(), "a changing native menu model never exposes the Android popup");
             frames++;
         }
         JSONArray items = model().getJSONArray("items");
@@ -824,7 +859,8 @@ public final class ComposeMenuTest {
         Native.acceptUiRequest = false;
         refused.preDraw();
         Native.acceptUiRequest = true;
-        check(refused.hides.isEmpty(), "a native menu that cannot open leaves Android's popup");
+        check(!refused.hidden() && !refused.hides.isEmpty(),
+                "a native menu that cannot open restores Android's popup after suppressing its transition");
         refused.remove();
 
         Popup paused = new Popup(context);
@@ -873,6 +909,7 @@ public final class ComposeMenuTest {
         testPendingAndExit(context);
         testInitialModelStabilization(context);
         testInitialModelSettlesWithoutRedraw(context);
+        testNativeMenuPollingAndActionRefresh(context);
         testChangingInitialModelHasBoundedWait(context);
         testDismissAndFailure(context);
         System.out.println("ComposeMenu tests passed");

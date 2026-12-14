@@ -1,4 +1,5 @@
 #include "standalone_apk_export.h"
+#include "library_app_index.h"
 #include "manager_identity.h"
 
 #include "install_request_candidate.h"
@@ -446,6 +447,12 @@ void StandaloneApkExport::refreshLibrary()
                 return;
             }
             m_libraryWarned = false;
+            QString descriptionError;
+            if (!LibraryAppIndex::copyDescriptions(QDir(m_sharedRoot).filePath(QStringLiteral("phone-apps")),
+                                                    m_directory.path(), contents, &descriptionError)) {
+                qWarning("APK handoff: cannot update package descriptions: %s", qPrintable(descriptionError));
+                return;
+            }
             const QByteArray data = contents.toUtf8();
             QSaveFile marker(m_directory.path() + QStringLiteral("/apps.txt"));
             if (!marker.open(QIODevice::WriteOnly) || marker.write(data) != data.size() || !marker.commit()) {
@@ -579,9 +586,13 @@ bool MEGLER_CB StandaloneApkExport::openImage(void *u, unsigned id, const char *
     auto self = static_cast<StandaloneApkExport *>(u);
     return self->m_other.open_image(self->m_other.user, id, path, mime);
 }
-bool MEGLER_CB StandaloneApkExport::launch(void *u, const char *pkg, const char *)
+bool MEGLER_CB StandaloneApkExport::launch(void *u, const char *pkg, const char *activity)
 {
     auto self = static_cast<StandaloneApkExport *>(u);
+    if (activity && strnlen(activity, 200) >= 200) {
+        qWarning("ACL interapp: activity request exceeds Megler's 199-byte limit");
+        return false;
+    }
     if (!pkg || strnlen(pkg, 160) >= 160) return false;
     const QString package = QString::fromUtf8(pkg);
     static const QRegularExpression valid(QStringLiteral("\\A[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+\\z"));
@@ -607,7 +618,7 @@ bool MEGLER_CB StandaloneApkExport::launch(void *u, const char *pkg, const char 
             }
         });
     }
-    emit self->launchRequested(package, state);
+    emit self->launchRequested(package, activity ? QString::fromUtf8(activity) : QString(), state);
     if (queued) return true;
     QMutexLocker lock(&state->mutex);
     QElapsedTimer clock;
@@ -623,9 +634,13 @@ bool MEGLER_CB StandaloneApkExport::launch(void *u, const char *pkg, const char 
     return accepted;
 }
 
-void StandaloneApkExport::processLaunch(const QString &package, const StandaloneLaunchResultPtr &state)
+void StandaloneApkExport::processLaunch(const QString &package, const QString &activity, const StandaloneLaunchResultPtr &state)
 {
-    new VerifiedManagerCall(QStringLiteral("launchApp"), QStringList() << package, true,
+    const QString method = activity.isEmpty() ? QStringLiteral("launchApp") : QStringLiteral("launchActivity");
+    QStringList arguments;
+    arguments << package;
+    if (!activity.isEmpty()) arguments << activity;
+    new VerifiedManagerCall(method, arguments, true,
         [this, state](const QString &result, const QString &error) {
             const bool accepted = error.isEmpty() && result == QLatin1String("ok");
             if (!accepted)
@@ -642,6 +657,7 @@ void StandaloneApkExport::processLaunch(const QString &package, const Standalone
             }
         }, this, 40000);
 }
+
 bool MEGLER_CB StandaloneApkExport::uninstall(void *u, const char *pkg) { auto s = static_cast<StandaloneApkExport *>(u); return s->m_other.uninstall_app(s->m_other.user, pkg); }
 int MEGLER_CB StandaloneApkExport::permission(void *u, const char *group, bool ask) { auto s = static_cast<StandaloneApkExport *>(u); return s->m_other.permission(s->m_other.user, group, ask); }
 bool MEGLER_CB StandaloneApkExport::pick(void *u, const megler_pick_request *request) { auto s = static_cast<StandaloneApkExport *>(u); return s->m_other.pick(s->m_other.user, request); }

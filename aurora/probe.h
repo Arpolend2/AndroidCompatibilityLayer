@@ -25,12 +25,14 @@
 #include <QQuickView>
 #include <QScreen>
 #include <QUuid>
+#include <functional>
 
 #include "apk_store.h"
 #include "apk_bundle_install.h"
 #include "external_apk_install.h"
 #include "microg_install.h"
 #include "shared_microg_module.h"
+#include "google_services_runtime.h"
 #include "official_store_download.h"
 #include "manager_update.h"
 #include "preview_sessions.h"
@@ -68,9 +70,11 @@ class Probe : public QObject
     Q_PROPERTY(QString androidLocale READ androidLocale NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString systemAndroidLocale READ systemAndroidLocale CONSTANT)
     Q_PROPERTY(QString androidTheme READ androidTheme NOTIFY runtimeSettingsChanged)
+    Q_PROPERTY(bool androidUiOnly READ androidUiOnly NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString androidLocation READ androidLocation NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesProvider READ googleServicesProvider NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesGmsApkPath READ googleServicesGmsApkPath NOTIFY runtimeSettingsChanged)
+    Q_PROPERTY(QString googleServicesCompanionApkPath READ googleServicesCompanionApkPath NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(bool googleServicesBundled READ googleServicesBundled CONSTANT)
     Q_PROPERTY(bool microgBusy READ microgBusy NOTIFY microgChanged)
     Q_PROPERTY(QString microgStatus READ microgStatus NOTIFY microgChanged)
@@ -104,6 +108,9 @@ class Probe : public QObject
 public:
     void setSharedMicrogModuleRoot(const QString &root) { m_sharedMicrogModuleRoot = root; }
     void setEmbeddedMicrog(EmbeddedEndpoint *embedded) { m_embeddedMicrog = embedded; }
+    void setSharedMicrogVaultPreviewHandlers(const std::function<bool(QString *)> &pause,
+                                             const std::function<void()> &resume)
+    { m_pauseSharedMicrogVault = pause; m_resumeSharedMicrogVault = resume; }
     void setEmbeddedStore(EmbeddedStoreEndpoint *embedded) { m_embeddedStore = embedded; }
     void offerStandaloneInstall(const QString &package, const QString &message)
     {
@@ -116,6 +123,12 @@ public:
           m_microgInstall(microgApkPath()),
           m_diagnosticLog(diagnosticLog)
     {
+        connect(&m_sessions, &PreviewSessions::finished, this,
+                [this](const QString &, const QString &key, int, bool, const QString &) {
+            if (key != QLatin1String("__microg__") || !m_microgVaultPausedForPreview) return;
+            m_microgVaultPausedForPreview = false;
+            if (m_resumeSharedMicrogVault) m_resumeSharedMicrogVault();
+        });
         connect(&m_managerUpdate, &ManagerUpdate::progress, this, [this](int percent) {
             m_managerUpdateProgress = percent;
             m_managerUpdateStatus = tr("Downloading the manager update...");
@@ -517,9 +530,15 @@ public:
     QString androidLocale() const { return RuntimeSettings::selectedLocale(); }
     QString systemAndroidLocale() const { return RuntimeSettings::systemLocaleTag(QLocale::system()); }
     QString androidTheme() const { return RuntimeSettings::theme(); }
+    bool androidUiOnly() const { return RuntimeSettings::androidUiOnly(); }
     QString androidLocation() const { return RuntimeSettings::location(); }
     QString googleServicesProvider() const { return QSettings().value(QStringLiteral("googleServices/provider"), QStringLiteral("none")).toString(); }
     QString googleServicesGmsApkPath() const { return QSettings().value(QStringLiteral("googleServices/gmsApkPath")).toString(); }
+    QString googleServicesCompanionApkPath() const
+    {
+        const QString path = SharedMicrogModule::path(m_sharedMicrogModuleRoot, SharedMicrogModule::Module::Companion);
+        return QFileInfo::exists(path) || QFileInfo(path).isSymLink() ? path : QString();
+    }
     bool microgBusy() const { return m_microgInstall.busy(); }
     QString microgStatus() const { return m_microgStatus; }
     bool microgDownloadActive() const { return m_microgOnline && microgBusy(); }
@@ -718,6 +737,14 @@ public:
         }
         emit runtimeSettingsChanged();
     }
+    Q_INVOKABLE void setAndroidUiOnly(bool enabled)
+    {
+        if (RuntimeSettings::save(RuntimeSettings::androidUiOnlyKey(), enabled))
+            m_runtimeSettingsError.clear();
+        else
+            m_runtimeSettingsError = tr("Could not save the Android elements setting.");
+        emit runtimeSettingsChanged();
+    }
     Q_INVOKABLE void setAndroidTheme(const QString &value)
     {
         if (!RuntimeSettings::validTheme(value))
@@ -756,6 +783,23 @@ public:
     Q_INVOKABLE void setGoogleServicesGmsApkPath(const QString &value)
     {
         saveGoogleSetting(QStringLiteral("googleServices/gmsApkPath"), value);
+    }
+    Q_INVOKABLE void setGoogleServicesCompanionApkPath(const QString &value)
+    {
+        m_runtimeSettingsError.clear();
+        if (value.isEmpty()) {
+            const QString copy = googleServicesCompanionApkPath();
+            if (!copy.isEmpty() && (QFileInfo(QFileInfo(copy).absolutePath()).isSymLink() || !QFile::remove(copy)))
+                m_runtimeSettingsError = tr("Could not remove the managed copy of microG Companion.");
+        } else if (!GoogleServicesRuntime::companionPackage(value, nullptr)) {
+            m_runtimeSettingsError = tr("Choose a standalone microG Companion APK (com.android.vending).");
+        } else {
+            QString error;
+            if (!SharedMicrogModule::publish(value, m_sharedMicrogModuleRoot, &error, nullptr,
+                                              SharedMicrogModule::Module::Companion))
+                m_runtimeSettingsError = tr("Could not import microG Companion: %1").arg(error);
+        }
+        emit runtimeSettingsChanged();
     }
     Q_INVOKABLE void openMicrog()
     {
@@ -1301,11 +1345,26 @@ private:
                 m_microgStatus = tr("Could not switch to microG: %1").arg(error);
             return;
         }
+        bool vaultPaused = false;
+        if (m_pauseSharedMicrogVault) {
+            QString error;
+            if (!m_pauseSharedMicrogVault(&error)) {
+                m_microgStatus = error.isEmpty()
+                    ? tr("Close all Android apps before opening microG settings.")
+                    : tr("Could not open microG settings: %1").arg(error);
+                emit microgChanged();
+                return;
+            }
+            vaultPaused = true;
+        }
         const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        if (base.isEmpty() || !startMicrogPreview(QDir(base).filePath(QStringLiteral("services/data")), path)) {
+        if (base.isEmpty() ||
+            !startMicrogPreview(QDir(base).filePath(QStringLiteral("services/data")), path)) {
+            if (vaultPaused && m_resumeSharedMicrogVault) m_resumeSharedMicrogVault();
             m_microgStatus = tr("Could not start microG. See the app log.");
             return;
         }
+        m_microgVaultPausedForPreview = vaultPaused;
         m_microgStatus = tr("Starting microG; compatibility is not guaranteed.");
         if (m_embeddedMicrog) emit microgPreviewRequested();
     }
@@ -1410,6 +1469,9 @@ private:
     }
     QString m_androidRoot;
     EmbeddedEndpoint *m_embeddedMicrog = nullptr;
+    std::function<bool(QString *)> m_pauseSharedMicrogVault;
+    std::function<void()> m_resumeSharedMicrogVault;
+    bool m_microgVaultPausedForPreview = false;
     EmbeddedStoreEndpoint *m_embeddedStore = nullptr;
     bool m_embeddedStoreRunning = false;
     QProcess m_standaloneRpm;

@@ -5,6 +5,7 @@
 #include <QImage>
 #include <cassert>
 #include <ctime>
+#include <thread>
 #include <utime.h>
 
 namespace {
@@ -28,6 +29,17 @@ extern "C" void megler_pick_done(unsigned id, int status, int count, const char 
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    assert(guestExternalUrl("https://example.test/continue?state=a%2Bb%26c").toEncoded() ==
+           "https://example.test/continue?state=a%2Bb%26c");
+    assert(guestExternalUrl("mailto:").toEncoded() == "mailto:");
+    assert(guestExternalUrl("sms:").toEncoded() == "sms:");
+    assert(guestExternalUrl("file:///tmp/private.txt").isEmpty());
+    assert(guestExternalUrl("intent://launch").isEmpty());
+    assert(guestExternalUrl("https://user:secret@example.test/").isEmpty());
+    assert(guestExternalUrl("https://@example.test/").isEmpty());
+    assert(guestExternalUrl("mailto:///path").isEmpty());
+    assert(guestExternalUrl("https://").isEmpty());
+    assert(guestExternalUrl("https://example.test/\nmalformed").isEmpty());
     QTemporaryDir temporary;
     assert(temporary.isValid());
     const QString pictures = temporary.path() + QStringLiteral("/Pictures with spaces");
@@ -105,5 +117,22 @@ int main(int argc, char **argv)
     timer.start();
     while (replies < 3 && timer.elapsed() < 2000) QCoreApplication::processEvents();
     assert(replies == 3 && outcome == MEGLER_PICK_FAILED);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    assert(host.open_url);
+    host.open_url(host.user, "file:///tmp/private.txt");
+    std::thread guest([&] { host.open_url(host.user, "mailto:"); });
+    guest.join();
+    picker.stop();
+    picker.setUiReady(true);
+    QCoreApplication::sendPostedEvents(&picker, QEvent::MetaCall);
+    assert(picker.findChildren<RuntimeManager::IntentsInvoker *>().isEmpty());
+    host.open_url(host.user, "mailto:");
+    host.open_url(host.user, "sms:");
+    QCoreApplication::sendPostedEvents(&picker, QEvent::MetaCall);
+    const auto urlInvokers = picker.findChildren<RuntimeManager::IntentsInvoker *>();
+    assert(urlInvokers.size() == 1);
+    emit urlInvokers.constFirst()->replyReceived(QJsonObject(), RuntimeManager::Error());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    assert(picker.findChildren<RuntimeManager::IntentsInvoker *>().isEmpty() && replies == 3);
     return 0;
 }

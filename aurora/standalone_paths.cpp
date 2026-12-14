@@ -51,6 +51,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
     const QJsonValue diagnosticsValue = object.value(QStringLiteral("fileDiagnostics"));
     const QJsonValue sharedMicrogValue = object.value(QStringLiteral("sharedMicrog"));
     const QJsonValue webViewValue = object.value(QStringLiteral("webView"));
+    const QJsonValue androidUiOnlyValue = object.value(QStringLiteral("androidUiOnly"));
     QStringList deniedPermissions;
     const ApkStore store(QDir(privateRoot).filePath(QStringLiteral("apps")));
     const QString data = store.dataPath(package);
@@ -66,6 +67,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
         (!diagnosticsValue.isUndefined() && !diagnosticsValue.isBool()) ||
         (!sharedMicrogValue.isUndefined() && !sharedMicrogValue.isBool()) ||
         (!webViewValue.isUndefined() && !webViewValue.isBool()) ||
+        (!androidUiOnlyValue.isUndefined() && !androidUiOnlyValue.isBool()) ||
         (!permissionsValue.isUndefined() && !PermissionSettings::parse(permissionsValue, &deniedPermissions)) ||
         (!locale.isEmpty() && !RuntimeSettings::validLocale(locale)) ||
         !RuntimeSettings::validTheme(theme) ||
@@ -92,6 +94,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
     }
     paths->androidRoot = androidRoot;
     paths->apk = apk;
+    paths->splits = QDir(QFileInfo(apk).absolutePath()).filePath(QStringLiteral("splits"));
     paths->data = data;
     paths->lock = lock;
     paths->displayName = displayName;
@@ -102,6 +105,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
     paths->standaloneSnapshots = snapshotsValue.toBool(false);
     paths->fileDiagnostics = diagnosticsValue.toBool(false);
     paths->webView = webViewValue.toBool(false);
+    paths->androidUiOnly = androidUiOnlyValue.toBool(false);
     // Older exports stored the provider selection at install time; it is not a runtime opt-out.
     paths->sharedMicrog = package != QLatin1String("com.google.android.gms");
     return true;

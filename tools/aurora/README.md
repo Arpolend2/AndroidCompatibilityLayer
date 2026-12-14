@@ -60,6 +60,12 @@ There is no automatic RPM creation or signing step. Build/deploy through the
 Aurora IDE/SDK using the stock spec. Do not package a staged tree with the PR's
 old `0.2.10` specs: they omit the shared runtime, ABI marker and CEF dependency.
 
+The manager's WebView frame diagnostic connects to `viewTextureReady()` by
+name rather than importing `IRendering::staticMetaObject`. If the signal is
+unavailable, only the frame counter is disabled. Stage verification rejects
+the incompatible meta-object import, but this does not establish general
+WebView ABI compatibility on a different device.
+
 For an ARM64 RPM, use one `apptool build --arm64 --nosign --novalidate`
 with the stock spec; a separate preliminary ARM64 build is not needed. Keep
 the APK and runtime inputs described above in the source snapshot. Run

@@ -47,13 +47,23 @@ static void captureIdentityWarning(QtMsgType type, const QMessageLogContext &con
 extern "C" bool mg_apk_read_info(const char *path, mg_apk_info *info)
 {
     QFile file(QString::fromUtf8(path));
-    if (!file.open(QIODevice::ReadOnly) || file.readAll() != "test APK") return false;
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const QByteArray bytes = file.readAll();
+    if (bytes != "test APK" && bytes != "next APK") return false;
     std::memset(info, 0, sizeof(*info));
     std::strcpy(info->package, "org.example.app");
     std::strcpy(info->label, "Example");
-    info->version_code = 42;
+    info->version_code = bytes == "test APK" ? 42 : 43;
     info->runnable = true;
     return true;
+}
+
+extern "C" bool megler_apk_describe_activities(const char *, const char *, const char *out)
+{
+    QFile activities(QDir(QString::fromUtf8(out)).filePath(QStringLiteral("activities.json")));
+    QFile services(QDir(QString::fromUtf8(out)).filePath(QStringLiteral("services.json")));
+    return activities.open(QIODevice::WriteOnly) && activities.write("{\"activities\":[]}") > 0 &&
+           services.open(QIODevice::WriteOnly) && services.write("{\"services\":[]}") > 0;
 }
 
 class Handler : public QObject
@@ -78,6 +88,7 @@ public:
     bool trusted = true;
     QString key = QStringLiteral("test-key");
     QString launched;
+    QString activityRequest;
     QString launchResult = QStringLiteral("ok");
     bool holdLaunchReply = false;
     bool hasDelayedLaunch = false;
@@ -113,8 +124,9 @@ public:
             return true;
         }
         if (message.interface() == QLatin1String("ru.androidcompatibilitylayer.appmanager") &&
-            message.member() == QLatin1String("launchApp")) {
+            (message.member() == QLatin1String("launchApp") || message.member() == QLatin1String("launchActivity"))) {
             launched = message.arguments().value(0).toString();
+            activityRequest = message.arguments().value(1).toString();
             if (holdLaunchReply) {
                 message.setDelayedReply(true);
                 delayedLaunch = message;
@@ -228,10 +240,44 @@ int main(int argc, char **argv)
     QFile indexedFile(indexedApk);
     if (!indexedFile.open(QIODevice::WriteOnly) || indexedFile.write("test APK") != 8) return 1;
     indexedFile.close();
-    LibraryAppIndex addedIndex(indexedRoot);
+    const QString sharedIndex = QDir(root.path()).filePath(QStringLiteral("phone-apps"));
+    const QString componentCache = QDir(root.path()).filePath(QStringLiteral("component-cache"));
+    LibraryAppIndex addedIndex(indexedRoot, sharedIndex);
     addedIndex.start();
     if (!addedIndex.wait(5000) || !addedIndex.error.isEmpty() ||
         !addedIndex.contents.contains(QLatin1String("org.example.app\t\tExample\t\t42\n"))) return 1;
+    const QString describedApp = QDir(sharedIndex).filePath(QStringLiteral("org.example.app"));
+    const QString sharedApk = QDir(describedApp).filePath(QStringLiteral("base.apk"));
+    QFile publishedApk(sharedApk), publishedSource(QDir(describedApp).filePath(QStringLiteral("source.txt")));
+    if (!publishedApk.open(QIODevice::ReadOnly) || publishedApk.readAll() != "test APK" ||
+        !publishedSource.open(QIODevice::ReadOnly) ||
+        publishedSource.readLine() != "description 3\n" ||
+        publishedSource.readLine() != QFile::encodeName(sharedApk) + '\n') return 1;
+    publishedApk.close();
+    publishedSource.close();
+    QString componentError;
+    const QString packages = addedIndex.contents;
+    if (!LibraryAppIndex::copyDescriptions(sharedIndex, componentCache, packages, &componentError) ||
+        !componentError.isEmpty() ||
+        !QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/services.json"))).isFile() ||
+        QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/base.apk"))).exists()) return 1;
+    if (!QFile::remove(QDir(describedApp).filePath(QStringLiteral("services.json"))) ||
+        !LibraryAppIndex::copyDescriptions(sharedIndex, componentCache, packages, &componentError) ||
+        QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/services.json"))).exists()) return 1;
+    if (LibraryAppIndex::copyDescriptions(sharedIndex, componentCache,
+            QStringLiteral("../bad\t\tBad\t1\t1\n"), &componentError) || componentError.isEmpty()) return 1;
+    const QString linkedApp = QDir(sharedIndex).filePath(QStringLiteral("org.example.link"));
+    if (!QFile::link(describedApp, linkedApp) ||
+        LibraryAppIndex::copyDescriptions(sharedIndex, componentCache,
+            QStringLiteral("org.example.link\t\tLink\t1\t1\n"), &componentError)) return 1;
+    if (!indexedFile.open(QIODevice::WriteOnly | QIODevice::Truncate) || indexedFile.write("next APK") != 8) return 1;
+    indexedFile.close();
+    LibraryAppIndex updatedIndex(indexedRoot, sharedIndex);
+    updatedIndex.start();
+    if (!updatedIndex.wait(5000) || !updatedIndex.error.isEmpty() ||
+        !updatedIndex.contents.contains(QLatin1String("org.example.app\t\tExample\t\t43\n")) ||
+        !publishedApk.open(QIODevice::ReadOnly) || publishedApk.readAll() != "next APK") return 1;
+    publishedApk.close();
     if (!indexedFile.open(QIODevice::WriteOnly | QIODevice::Truncate) || indexedFile.write("bad") != 3) return 1;
     indexedFile.close();
     LibraryAppIndex brokenIndex(indexedRoot);
@@ -292,6 +338,16 @@ int main(int argc, char **argv)
         StandaloneApkExport storeExporter(root.path(), root.path(), other, nullptr, QString(),
                                          StandaloneApkExport::QueueLaunch);
         const auto storeCallbacks = storeExporter.host();
+        manager.launched.clear();
+        const char *activity = "org.example.library.Other~abc-12-1";
+        if (!storeCallbacks.launch_app(storeCallbacks.user, "org.example.library", activity) ||
+            !waitUntil([&]() { return manager.activityRequest == QString::fromLatin1(activity); })) {
+            std::fprintf(stderr, "Megler's activity file request was not forwarded unchanged\n");
+            return 1;
+        }
+        QEventLoop activityReply;
+        QTimer::singleShot(100, &activityReply, &QEventLoop::quit);
+        activityReply.exec();
         manager.holdLaunchReply = true;
         NativeLaunch launch;
         launch.host = storeCallbacks;

@@ -86,6 +86,25 @@ static void JVM_Exit(i32 status)
     frames[0] = 0;
     mg_dvm_fault_frames(frames, sizeof(frames));
     mg_warn("java: Runtime.exit(%d)%s", (int)status, frames[0] ? frames : ", from no Java frame");
+    /*
+     * Code of one of the app's other processes (megler.Processes: a class scope of its own) ends that process alone, as Android
+     * ends only the process that calls exit: the framework forgets the process and throws Processes$Exited, which this returns
+     * with, pending, to unwind the thread that called it. Anything else it throws is no reason to stay: the app ends.
+     */
+    if (mg_dvm_class_exists("megler/Processes")) {
+        mg_jvalue arg;
+        mg_jobj *e;
+        arg.j = 0;
+        arg.i = status;
+        if (mg_dvm_call_static("megler/Processes", "exiting", "(I)V", &arg, NULL) && !mg_dvm_pending()) {
+            /* the app's own process: it ends */
+        } else if ((e = mg_dvm_pending()) != NULL && mg_dvm_class_exists("megler/Processes$Exited")
+                   && mg_dvm_is_instance(e, mg_dvm_find_class("megler/Processes$Exited"))) {
+            return;
+        } else {
+            mg_dvm_clear_pending();
+        }
+    }
     ((void (*)(i32))libc("exit"))(status);
 }
 static void *JVM_FindLibraryEntry(void *handle, const char *name) { return ((void *(*)(void *, const char *))libc("dlsym"))(handle, name); }
@@ -130,7 +149,7 @@ static void android_get_LD_LIBRARY_PATH(char *buf, size_t n)
     if (n) mg_strlcpy(buf, "/system/lib", n);
 }
 
-static bool load_native(const char *name_or_path, bool runtime, char *why, size_t why_size);
+static bool load_native(const char *name_or_path, bool runtime, int class_scope, char *why, size_t why_size);
 
 /*
  * Runtime.nativeLoad: System.load and System.loadLibrary. The library is
@@ -153,8 +172,9 @@ static mg_jobj *JVM_NativeLoad(void *env, mg_jobj *path, mg_jobj *loader)
     char why[700];
     (void)env;
     if (!name) return NULL;
-    int previous = mg_ld_set_scope(mg_dvm_loader_scope(loader));
-    bool loaded = load_native(name, loader == NULL, why, sizeof(why));
+    int scope = mg_dvm_loader_scope(loader);
+    int previous = mg_ld_set_scope(mg_dvm_library_scope(scope));
+    bool loaded = load_native(name, loader == NULL, scope, why, sizeof(why));
     mg_ld_set_scope(previous);
     if (loaded) return NULL;
     /* An exception JNI_OnLoad left is not the answer: the reason is. */
@@ -255,7 +275,10 @@ static void java_load_end(mg_lib *lib, bool success, const char *why)
  * unpacked by the app, gave way to the older version's, whose natives were not
  * the new Java's.
  *
- * While JNI_OnLoad runs, the thread says so (onload_*): FindClass in there is
+ * Like dlsym on the loaded handle, JNI_OnLoad is searched in the requested
+ * library and then its dependencies, while the Java load state remains keyed
+ * by the requested library. While JNI_OnLoad runs, the thread says so
+ * (onload_*): FindClass in there is
  * for the loader the library is loaded for. An exception JNI_OnLoad leaves
  * stays pending when the library is otherwise loaded, and is what
  * System.loadLibrary then throws; that too is ART's.
@@ -271,12 +294,12 @@ static void java_load_end(mg_lib *lib, bool success, const char *why)
  * class, which comes before any library's function: the library is loaded
  * (its constructors run, what it needs too) and nothing of it is called.
  */
-static bool load_native(const char *name_or_path, bool runtime, char *why, size_t why_size)
+static bool load_native(const char *name_or_path, bool runtime, int class_scope, char *why, size_t why_size)
 {
 #if MG_GUEST_CODE
     const char *slash = strrchr(name_or_path, '/'), *base = slash ? slash + 1 : name_or_path;
     mg_dvm_thread *t = g_dvm.running ? mg_dvm_self() : NULL;
-    mg_lib *lib = runtime ? mg_ld_find_runtime_lib(base) : mg_ld_find_lib(base);
+    mg_lib *lib = runtime ? mg_ld_find_runtime_lib(base) : mg_ld_find_lib(base), *provider = NULL;
     mg_dvm_frame *was_frame;
     bool was_running, was_app;
     int was_scope;
@@ -294,7 +317,7 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
     } else if ((own = mg_dl_own_library(name_or_path, &other)) != NULL) {
         /* The app's own file, whatever library of its name the APK has (see above). */
         if (other) mg_info("dvm: %s is a build of the app's own, not the APK's %s: it is loaded from that file", name_or_path, base);
-        lib = mg_ld_load_file(own);
+        lib = mg_ld_load_file_at(own, name_or_path);
         free(own);
     } else if (mg_ld_has_lib(base)) {
         lib = mg_ld_load(base);
@@ -302,7 +325,7 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
         char *host = slash ? mg_fs_host_path(name_or_path) : NULL;
         mg_stat st;
         if (host && mg_path_stat(host, &st, NULL) && !st.is_dir && st.size > 0) {
-            lib = mg_ld_load_file(host);
+            lib = mg_ld_load_file_at(host, name_or_path);
         } else {
             snprintf(why, why_size, "dlopen failed: library \"%s\" not found", name_or_path);
             free(host);
@@ -321,14 +344,14 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
         java_load_end(lib, false, why);
         return false;
     }
-    onload = mg_ld_sym(lib, "JNI_OnLoad");
-    if (!onload || mg_ld_lib_of(onload) != lib) {
+    onload = mg_ld_sym_deep(lib, "JNI_OnLoad", &provider);
+    if (!onload || !provider || mg_ld_lib_of(onload) != provider) {
         java_load_end(lib, true, why);
         return true;                                            /* a library need not have one */
     }
     if (!runtime) {
-        void *hook0 = mg_ld_sym(lib, "Java_de_robv_android_xposed_XposedBridge_hook0");
-        if (hook0 && mg_ld_lib_of(hook0) == lib) {
+        void *hook0 = mg_ld_sym(provider, "Java_de_robv_android_xposed_XposedBridge_hook0");
+        if (hook0 && mg_ld_lib_of(hook0) == provider) {
             mg_info("dvm: %s is an Xposed bridge over LSPlant, which needs ART: its JNI_OnLoad is not run, and XposedBridge's natives are the "
                     "runtime's own (mg_dvm_hook.c)",
                     name_or_path);
@@ -344,8 +367,10 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
         t->onload_frame = t->top;
         t->onload_running = true;
         t->onload_app = !runtime;
-        t->onload_scope = runtime ? 0 : mg_ld_scope();
+        t->onload_scope = class_scope;
     }
+    if (!runtime && provider != lib)
+        mg_info("ACL JNI: running dependency initializer %s for %s", mg_ld_lib_name(provider), base);
     version = MG_GFN(i32 (*)(void *, void *), onload)(mg_jni_vm(), NULL);
     if (t) {
         t->onload_frame = was_frame;
@@ -367,6 +392,7 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
     return true;
 #else
     (void)runtime;
+    (void)class_scope;
     snprintf(why, why_size, "dlopen failed: \"%s\" is 32-bit ARM code, which this host does not run", name_or_path);
     mg_note_once("dvm: %s cannot be loaded on this host, which does not run ARM code", name_or_path);
     return false;
@@ -375,13 +401,13 @@ static bool load_native(const char *name_or_path, bool runtime, char *why, size_
 
 bool mg_dvm_load_app_library(const char *name_or_path, char *why, size_t why_size)
 {
-    return load_native(name_or_path, false, why, why_size);
+    return load_native(name_or_path, false, mg_ld_scope(), why, why_size);
 }
 
 bool mg_dvm_load_library(const char *name_or_path)
 {
     char why[700];
-    if (load_native(name_or_path, false, why, sizeof(why))) return true;
+    if (load_native(name_or_path, false, mg_ld_scope(), why, sizeof(why))) return true;
     mg_warn("dvm: %s", why);
     return false;
 }
@@ -390,7 +416,7 @@ bool mg_dvm_load_library(const char *name_or_path)
 static bool load_runtime_library(const char *name)
 {
     char why[700], text[400];
-    bool ok = load_native(name, true, why, sizeof(why));
+    bool ok = load_native(name, true, 0, why, sizeof(why));
     if (!ok) mg_warn("dvm: %s", why);
     if (mg_dvm_pending()) {
         mg_warn("dvm: JNI_OnLoad of %s left %s", name, mg_dvm_describe_pending(text, sizeof(text)) ? text : "an exception");

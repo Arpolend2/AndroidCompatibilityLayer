@@ -4,6 +4,7 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.os.RemoteException;
+import android.content.Intent;
 import megler.BinderBridge;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +47,12 @@ public class BinderBundleBridgeTest {
         Binder service = new Binder() {
             @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                     throws RemoteException {
+                if (code == 5) {
+                    Intent intent = data.readParcelable(Intent.class.getClassLoader());
+                    check("first".equals(intent.getIdentifier()), "intent identifier received");
+                    reply.writeParcelable(intent, 0);
+                    return true;
+                }
                 if (code == 4) {
                     Sample[] values = data.createTypedArray(Sample.CREATOR);
                     check(values.length == 3 && values[0].number == 31 && values[1] == null &&
@@ -161,6 +168,16 @@ public class BinderBundleBridgeTest {
                       returned.getIntegerArrayList("intList").equals(Arrays.asList(1, null, -2)),
                       "primitive values and arrays survive the return trip");
             } finally { data.recycle(); reply.recycle(); }
+
+            Parcel intentData = Parcel.obtain(), intentReply = Parcel.obtain();
+            try {
+                Intent intent = new Intent("example.action")
+                    .setPackage("com.google.android.gms").setIdentifier("first");
+                intentData.writeParcelable(intent, 0);
+                check(bridge.remoteRoot().transact(5, intentData, intentReply, 0), "intent transaction");
+                Intent returned = intentReply.readParcelable(Intent.class.getClassLoader());
+                check("first".equals(returned.getIdentifier()), "intent identifier round trip");
+            } finally { intentData.recycle(); intentReply.recycle(); }
 
             Parcel oversizedPrimitiveArray = Parcel.obtain();
             try {

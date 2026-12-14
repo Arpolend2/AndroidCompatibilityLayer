@@ -43,6 +43,8 @@ class NativeTextInput;
 class NativeWebViewInput;
 class PreviewSurface;
 class QQuickItem;
+class QFocusEvent;
+class QKeyEvent;
 class AuroraAudioOutput;
 class AuroraPickerHost;
 class InstallRequestHost;
@@ -70,6 +72,8 @@ class PreviewPlayer : public QObject
     Q_PROPERTY(int orientationMask READ orientationMask NOTIFY orientationMaskChanged)
     Q_PROPERTY(bool hasBackPreview READ hasBackPreview NOTIFY backPreviewChanged)
     Q_PROPERTY(bool hasBlurredCurrentFrame READ hasBlurredCurrentFrame NOTIFY backPreviewChanged)
+    // "Android elements only": the back gesture shows the synthetic glass instead of Aurora's frame preview.
+    Q_PROPERTY(bool androidUiOnly READ androidUiOnly CONSTANT)
     Q_PROPERTY(QString coverAppName READ coverAppName NOTIFY coverIdentityChanged)
     Q_PROPERTY(QString coverAppIcon READ coverAppIcon NOTIFY coverIdentityChanged)
     Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaChanged)
@@ -109,8 +113,10 @@ public:
     void setCloseToBackground(bool enabled) { m_closeToBackground = enabled; }
     void resumeFromBackground();
     void setSharedMicrog(bool enabled) { m_sharedMicrogEnabled = enabled; }
-    void setSharedMicrogModulePath(const QString &path) { m_sharedMicrogApkUtf8 = path.toUtf8(); }
+    void setSharedMicrogRoot(const QString &root) { m_sharedMicrogRoot = root; }
     void setStandaloneSettings(const QString &locale, const QString &theme, const QString &location);
+    void setNativeUi(bool enabled) { m_auroraElements = enabled; }
+    bool androidUiOnly() const { return !m_auroraElements; }
     void setDeniedPermissions(const QStringList &denied) { m_deniedPermissions = denied; }
     void setSystemTheme(bool dark, const QColor &accent);
     virtual QImage frame() const;
@@ -185,6 +191,11 @@ public:
     std::shared_ptr<PreviewGpuState> gpuState() const { return m_gpuState; }
 #endif
     virtual bool touch(int phase, float x, float y, int pointer = 1);
+    bool mouseSupported() const;
+    bool mouse(int what, float x, float y, float amount);
+    bool physicalKey(int androidKeyCode, bool down, int repeatCount, int metaState, int scanCode);
+    virtual bool scroll(float x, float y, float vertical, float horizontal, int metaState);
+    virtual bool hover(bool leaving, float x, float y, int metaState);
     Q_INVOKABLE virtual void close();
     Q_INVOKABLE virtual void closeToManager();
     Q_INVOKABLE virtual void back();
@@ -210,6 +221,7 @@ public:
     Q_INVOKABLE QObject *nativeWebViewInputSourceFor(int id);
     Q_INVOKABLE bool nativeWebViewInput(int id, const QVariantMap &command);
     Q_INVOKABLE bool nativeWebViewTouch(int id, const QString &phase, int pointer, qreal x, qreal y);
+    Q_INVOKABLE bool nativeWebViewWheel(int id, qreal x, qreal y, qreal vertical, qreal horizontal);
     Q_INVOKABLE void nativeWebViewInputState(int id, bool visible);
     Q_INVOKABLE void nativeWebViewInputRefresh(int id);
     Q_INVOKABLE bool attachNativeTextInput(QObject *editor, int id, const QVariantMap &state);
@@ -231,6 +243,7 @@ signals:
     void windowDeactivationRequested();
     void backPreviewChanged();
     void mediaChanged();
+    void pointerCapabilitiesChanged(bool scroll, bool hover);
     void coverIdentityChanged();
     void coverNotificationsChanged();
     void coverShortcutsChanged();
@@ -278,6 +291,7 @@ private slots:
 
 private:
     virtual bool setBackWindowPaused(bool paused);
+    bool hasCurrentInputFrame();
     static void MEGLER_CB presentPixels(void *user, const void *pixels, int width, int height, int stride);
     static void MEGLER_CB activityFrame(void *user, int generation, int transition);
     void activityFrameChanged(int generation, int transition);
@@ -318,12 +332,13 @@ private:
     QByteArray m_localeUtf8;
     QString m_theme;
     QString m_location;
+    bool m_auroraElements = true;
     QStringList m_deniedPermissions;
     bool m_systemDark = false;
     QColor m_systemAccent;
     QByteArray m_rootUtf8;
     QByteArray m_apkUtf8;
-    QByteArray m_sharedMicrogApkUtf8;
+    QString m_sharedMicrogRoot;
     QByteArray m_splitsUtf8;
     QString m_status;
     QString m_coverAppName;
@@ -527,12 +542,24 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseUngrabEvent() override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void keyReleaseEvent(QKeyEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
+    void hoverEnterEvent(QHoverEvent *event) override;
+    void hoverMoveEvent(QHoverEvent *event) override;
+    void hoverLeaveEvent(QHoverEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 
 private:
+    bool guestPoint(const QPointF &point, bool requireInside, QPointF *out) const;
     bool sendTouch(int phase, const QPointF &point, int pointer = 1);
+    bool sendMouseButtons(int buttons, const QPointF &point);
     void cancelTouches();
+    void cancelPhysicalKeys();
+    void sendHover(QHoverEvent *event);
+    void cancelHover();
     QRectF imageTarget(const QImage &image) const;
     QRectF imageTarget(const QSize &size) const;
     void startWheelGesture();
@@ -550,7 +577,16 @@ private:
     int m_loggedPrimary = -2;
     int m_loggedRotation = -2;
     bool m_pressed = false;
+    bool m_mouseSource = false;
+    bool m_hovering = false;
+    bool m_mouseCanHover = true;
+    QPointer<QQuickWindow> m_hoverWindow;
+    QPointF m_lastHoverPoint;
+    int m_lastHoverMeta = 0;
     QMap<int, int> m_fingers;
+    struct PhysicalKeyState { int repeatCount; int scanCode; };
+    QHash<int, PhysicalKeyState> m_pressedPhysicalKeys;
+    bool m_physicalBackPressed = false;
     bool m_backPressed = false;
     qreal m_edgeZoneWidth = 32;
     QPointF m_lastPoint;

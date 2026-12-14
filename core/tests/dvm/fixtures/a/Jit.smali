@@ -7,6 +7,54 @@
 .class public final Lt/Jit;
 .super Ljava/lang/Object;
 
+.method public static native staleRemember(Ljava/lang/Object;)V
+.end method
+
+.method public static native staleForget(I)V
+.end method
+
+.method public static native staleProbe()Z
+.end method
+
+.method public static staleFrame()I
+    .registers 3
+    const/16 v0, 0x8
+    new-array v0, v0, [B
+    invoke-static {v0}, Lt/Jit;->staleRemember(Ljava/lang/Object;)V
+    const/4 v0, 0x0
+    invoke-static/range {v0 .. v0}, Lt/Jit;->staleForget(I)V
+    const/4 v1, 0x0
+    :loop
+    add-int/lit8 v1, v1, 0x1
+    const/4 v2, 0x2
+    if-lt v1, v2, :loop
+    invoke-static {}, Lt/Jit;->staleProbe()Z
+    move-result v0
+    return v0
+.end method
+
+.method public static newStrings([C)I
+    .registers 7
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/16 v2, 0x64
+    :loop
+    if-ge v1, v2, :done
+    new-instance v3, Ljava/lang/String;
+    move-object v5, v3
+    invoke-direct {v3, p0}, Ljava/lang/String;-><init>([C)V
+    invoke-virtual {v3}, Ljava/lang/String;->length()I
+    move-result v4
+    add-int/2addr v0, v4
+    invoke-virtual {v5}, Ljava/lang/String;->length()I
+    move-result v4
+    add-int/2addr v0, v4
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
 # Sum of a[i] for every i: aget, array-length, if-ge, add-int/2addr, add-int/lit8, goto back.
 .method public static sum([I)I
     .registers 5

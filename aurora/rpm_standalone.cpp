@@ -154,12 +154,12 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
     if (privateData.isEmpty())
         privateData = QDir(appDir.canonicalFilePath()).filePath(QStringLiteral("data"));
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    for (const QByteArray &value : {QByteArray("standalone-rpm-cache-v18"), managerVersion.toUtf8(),
+    for (const QByteArray &value : {QByteArray("standalone-rpm-cache-v19"), managerVersion.toUtf8(),
          package.toUtf8(), label.toUtf8(),
          abi.toUtf8(), RuntimeSettings::selectedLocale().toUtf8(), RuntimeSettings::theme().toUtf8(),
          RuntimeSettings::location().toUtf8(), QJsonDocument(QJsonArray::fromStringList(denied)).toJson(QJsonDocument::Compact),
          QSettings().value(QStringLiteral("googleServices/provider"), QStringLiteral("none")).toString().toUtf8(),
-         QByteArray(fileDiagnostics ? "1" : "0")})
+         QByteArray(fileDiagnostics ? "1" : "0"), QByteArray(RuntimeSettings::androidUiOnly() ? "android-ui" : "native-ui")})
         hashValue(&hash, value);
     QByteArray image;
     QBuffer buffer(&image);
@@ -393,6 +393,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     metadata.insert(QStringLiteral("displayName"), title);
     metadata.insert(QStringLiteral("locale"), RuntimeSettings::selectedLocale());
     metadata.insert(QStringLiteral("theme"), RuntimeSettings::theme());
+    metadata.insert(QStringLiteral("androidUiOnly"), RuntimeSettings::androidUiOnly());
     metadata.insert(QStringLiteral("location"), RuntimeSettings::location());
     metadata.insert(QStringLiteral("deniedPermissions"), QJsonArray::fromStringList(deniedPermissions));
     addBytes(&files, dataRoot + QStringLiteral("/standalone.json"),
@@ -416,6 +417,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
         osPermissions << QStringLiteral("ru.omp.am.Identify@ru.omp.am");
     }
     if (allowedGroups.contains(QStringLiteral("camera"))) osPermissions << QStringLiteral("Camera");
+    if (requests("NFC")) osPermissions << QStringLiteral("NFC");
     if (allowedGroups.contains(QStringLiteral("nearby_devices")) &&
         (requests("BLUETOOTH") || requests("BLUETOOTH_ADMIN") || requests("BLUETOOTH_SCAN") ||
          requests("BLUETOOTH_CONNECT") || requests("BLUETOOTH_ADVERTISE")))

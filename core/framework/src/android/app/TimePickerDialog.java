@@ -35,7 +35,7 @@ public class TimePickerDialog extends AlertDialog implements DialogInterface.OnC
     }
     @Override public void show() {
         super.show();
-        if (!isShowing() || mNativeTimeRequest != 0 || getClass() != TimePickerDialog.class
+        if (!megler.NativeUi.enabled() || !isShowing() || mNativeTimeRequest != 0 || getClass() != TimePickerDialog.class
                 || !meglerNativePickerEligible(mTimePicker) || !mTimePicker.isEnabled()) return;
         mNativeTimeRevision = 1;
         mNativeHour = mTimePicker.getHour();

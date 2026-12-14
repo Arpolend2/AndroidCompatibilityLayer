@@ -80,12 +80,12 @@ struct mg_dvm_dex {
     size_t size;
     u32 nstr, ntype, nproto, nfield, nmeth, ncls;
     u32 str_off, type_off, proto_off, field_off, meth_off, cls_off;
-    /* What each index resolved to, filled as code first uses it. A slot is written once with a value that never changes. */
-    mg_dvm_class *volatile *tcache;
-    mg_dvm_method *volatile *mcache;
-    mg_dvm_field *volatile *fcache;
-    mg_jobj *volatile *scache;         /* constant strings, interned */
-    const char *volatile *pcache;      /* each prototype as a signature, interned */
+    /* Resolutions are stored in pages allocated when first used. */
+    void *volatile *volatile *tcache;
+    void *volatile *volatile *mcache;
+    void *volatile *volatile *fcache;
+    void *volatile *volatile *scache;  /* constant strings, interned */
+    void *volatile *volatile *pcache;  /* each prototype as a signature, interned */
     char name[96];
     bool boot;                         /* part of the boot class path */
     bool app;                          /* added after mg_dvm_app_follows: the app's own, whose classes say they come from its class loader */
@@ -101,6 +101,7 @@ struct mg_dvm_dex {
     u64 map_at;
     size_t map_size;
     u32 checksum;
+    void *art_dexfile;
     char *names;
     size_t names_size;
     u32 cdef_first, cdef_end;          /* the entries of the table of definitions it added, [first, end) */
@@ -110,6 +111,23 @@ struct mg_dvm_dex {
      */
     const char *own;
 };
+
+#define DVM_CACHE_SHIFT 5
+#define DVM_CACHE_PAGE ((u32)1 << DVM_CACHE_SHIFT)
+static inline void *mg_dvm_cache_at(void *volatile *volatile *table, u32 n, u32 idx)
+{
+    void *volatile *page;
+    if (idx >= n) return NULL;
+    page = table[idx >> DVM_CACHE_SHIFT];
+    return page ? page[idx & (DVM_CACHE_PAGE - 1)] : NULL;
+}
+static inline mg_dvm_class *mg_dvm_cached_type(const mg_dvm_dex *d, u32 idx) { return (mg_dvm_class *)mg_dvm_cache_at(d->tcache, d->ntype, idx); }
+static inline mg_dvm_method *mg_dvm_cached_method(const mg_dvm_dex *d, u32 idx) { return (mg_dvm_method *)mg_dvm_cache_at(d->mcache, d->nmeth, idx); }
+static inline mg_dvm_field *mg_dvm_cached_field(const mg_dvm_dex *d, u32 idx) { return (mg_dvm_field *)mg_dvm_cache_at(d->fcache, d->nfield, idx); }
+static inline mg_jobj *mg_dvm_cached_string(const mg_dvm_dex *d, u32 idx) { return (mg_jobj *)mg_dvm_cache_at(d->scache, d->nstr, idx); }
+static inline const char *mg_dvm_cached_proto(const mg_dvm_dex *d, u32 idx) { return (const char *)mg_dvm_cache_at(d->pcache, d->nproto, idx); }
+void mg_dvm_cache_put(void *volatile *volatile *table, u32 idx, const void *v);
+u64 mg_dvm_dex_cache_bytes(void);
 
 /*
  * Fields libcore declares and the runtime owns: they are not in an object's
@@ -159,8 +177,7 @@ struct mg_dvm_method {
     u32 idx;                           /* method_idx in its dex */
     u16 regs, ins, outs, ntries;
     u32 ninsns;
-    const u16 *insns;                  /* NULL: abstract or native */
-    const u8 *code;                    /* the code item */
+    const u16 *insns;                  /* NULL: abstract or native; otherwise 16 bytes into the code item */
     i32 vidx;                          /* vtable slot, or -1 */
     u16 nparams;
     /* One of the library's methods the interpreter does itself when it can (mg_dvm_interp.c, "intrinsics"): its number, or 0. */
@@ -192,6 +209,11 @@ struct mg_dvm_method {
     volatile u32 shape;
     mg_dvm_field *volatile shape_field;
 };
+
+static inline const u8 *mg_dvm_code_item(const mg_dvm_method *m)
+{
+    return m->insns ? (const u8 *)(const void *)m->insns - 16 : NULL;
+}
 
 /*
  * What only a native method needs, apart from the rest of its method so that every other method (most of them, some 450,000
@@ -263,8 +285,9 @@ struct mg_dvm_class {
      * Where interface calls on objects of this class last went, by a hash of
      * the name and signature. One word an entry, so it is read and replaced
      * without a lock; whoever reads one checks its name and signature.
+     * The entries are allocated on the first interface call.
      */
-    mg_dvm_method *volatile icache[DVM_ICACHE];
+    mg_dvm_method *volatile *volatile icache;
     volatile i32 state;
     u32 init_thread;
     mg_jobj *init_error;               /* DVM_CS_FAILED: what its initialisation threw the first time, the cause of every later NoClassDefFoundError */
@@ -295,6 +318,13 @@ struct mg_dvm_class {
     volatile i32 gc_dirty;
     mg_dvm_class *volatile gc_dirty_next;
 };
+
+static inline mg_dvm_method *mg_dvm_icache_at(const mg_dvm_class *c, u32 slot)
+{
+    mg_dvm_method *volatile *ic = c->icache;
+    return ic ? ic[slot] : NULL;
+}
+void mg_dvm_icache_put(mg_dvm_class *c, u32 slot, mg_dvm_method *m);
 
 /*
  * A method being executed. Frames and their registers are carved from the
@@ -368,6 +398,7 @@ struct mg_dvm_thread {
     u64 steps_left;                    /* under a step limit: instructions this call from C may still execute; all ones once it is used up */
     mg_jvalue scratch;                 /* where a field with no slot of its own is read from and written to */
     mg_jobj *peer;                     /* its java.lang.Thread, with libcore: made when first asked for */
+    i32 guest_tid;                     /* bionic ID of the host running that peer, not the Java ID */
     volatile bool interrupted;         /* Thread.interrupt: Object.wait and Thread.sleep end for it and throw (mg_dvm_monitor_interrupt) */
     /*
      * While a library's JNI_OnLoad runs on this thread: the frame that was on
@@ -544,6 +575,7 @@ extern mg_dvm_globals g_dvm;
 void mg_dvm_lock(void);
 bool mg_dvm_try_lock(void);
 void mg_dvm_unlock(void);
+u64 mg_dvm_gc_alongside_cycles(void);
 
 /* ----------------------------------------------------------- mg_dvm_dex.c */
 
@@ -583,6 +615,8 @@ mg_dvm_class *mg_dvm_find_class_scope(const char *name, int scope);
 mg_dvm_class *mg_dvm_find_desc_scope(const char *desc, int scope);
 bool mg_dvm_class_exists_scope(const char *name, int scope);
 bool mg_dvm_add_dex_scope(const void *data, size_t size, const char *label, int scope);
+/* Returns the number inherited, or -1 if a library cannot be registered. */
+int mg_dvm_add_app_libraries_scope(int scope);
 int mg_dvm_add_apk_scope(const char *path, int scope);
 int mg_dvm_loader_scope(mg_jobj *loader);
 /* The service scope a dex's classes are of (mg_dvm_art.c): its own, else that of the first loader in its loader's parents that
@@ -656,6 +690,11 @@ void mg_dvm_each_linked_locked(void (*fn)(mg_dvm_class *c, void *user), void *us
 void mg_dvm_each_linked_part(u32 from, u32 to, void (*fn)(mg_dvm_class *c, void *user), void *user);
 u32 mg_dvm_class_buckets(void);
 mg_dvm_dex *mg_dvm_dex_at(u32 i);
+mg_jobj *mg_dvm_cookie_new(const u32 *dex_index, u32 n);
+void mg_dvm_cookie_fields_known(void);
+bool mg_dvm_cookie_field(const mg_dvm_field *f);
+void mg_dvm_cookie_seen(mg_jobj *dexfile, mg_jobj *cookie);
+mg_dvm_dex *mg_dvm_cookie_dex(mg_jobj *cookie, i32 slot);
 const char *mg_dvm_defined_name(u32 i, mg_dvm_dex **dex);
 
 /* -------------------------------------------------------- mg_dvm_object.c */
@@ -737,6 +776,7 @@ void mg_dvm_stub_called(const mg_dvm_method *caller, mg_dvm_method *m);
  * loop: under qemu-aarch64 that one was not slower, and their speed is the phones' to say. The JIT goes by
  * g_dvm_jit_call_work, which the tests set to 0 to have such loops compiled too.
  */
+#define MG_DVM_JIT_CALL_WEIGHT 4u
 #define MG_DVM_JIT_CALL_WORK ((MG_ARCH_X86 || MG_ARCH_X86_64) ? 8u : 0u)
 extern u32 g_dvm_jit_call_work;
 typedef struct mg_dvm_jit_code mg_dvm_jit_code;
@@ -851,6 +891,7 @@ static inline int mg_dvm_jit_run(mg_dvm_thread *t, mg_dvm_frame *f, mg_dvm_jit_c
     ctx.regs = regs;
     ctx.slow = &g_dvm.slow;
     ctx.pc = 0;
+    ctx.result.j = 0;
     ctx.t = t;
     ctx.f = f;
     r = c->run(&ctx, MG_DVM_JIT_AT(c, at));
@@ -869,7 +910,12 @@ static inline int mg_dvm_jit_back(mg_dvm_thread *t, mg_dvm_frame *f, mg_dvm_meth
         return at ? mg_dvm_jit_run(t, f, c, regs, at, next, res) : 0;
     }
     if (!g_dvm_jit_threshold || (m->jit_state && m->jit_state != 3)) return 0;
-    if (++m->jit_backs < g_dvm_jit_threshold) return 0;
+    {
+        u32 was = m->jit_backs;
+        u32 count = was + (pc ? 1u : MG_DVM_JIT_CALL_WEIGHT);
+        m->jit_backs = (u16)(count > 0xffffu ? 0xffffu : count);
+        if (m->jit_backs < g_dvm_jit_threshold || (!pc && !was)) return 0;
+    }
     return mg_dvm_jit_enter(t, f, m, regs, pc, next, res);
 }
 /* For the collector, with the runtime's lock held: every thread there is, and every interned string. */
@@ -956,6 +1002,8 @@ typedef struct mg_dvm_heap_info {
     u32 large_objects, objects;
 } mg_dvm_heap_info;
 void mg_dvm_heap_stats(mg_dvm_heap_info *out);
+/* Probe an in-use block as concurrent markers do. The caller must prevent trimming the block. */
+bool mg_dvm_heap_in_block(const void *p);
 /* Whether `p` is the start of one of the heap's arenas (the census of the addresses asks whose an allocation is). */
 bool mg_dvm_heap_arena_at(const void *p);
 /* Whether a thread's frame stack, or a segment of one, starts in [base, base + size) (the same census asks). */
@@ -1095,6 +1143,7 @@ mg_jobj *mg_dvm_reflect_backup(mg_dvm_method *m);
  */
 bool mg_dvm_thread_attach(const char *name, mg_jobj *group, bool daemon);
 void mg_dvm_thread_detach(void);
+int mg_dvm_thread_nice(mg_jobj *peer, int nice, bool change);
 /* Whether a class is one of the app's own: from a DEX file added after mg_dvm_app_follows. */
 bool mg_dvm_class_is_app(const mg_dvm_class *c);
 /* mg_dvm_art_annot.c: annotations as reflection reads them. */

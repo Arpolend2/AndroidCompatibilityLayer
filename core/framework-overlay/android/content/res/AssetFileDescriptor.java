@@ -31,7 +31,10 @@ public class AssetFileDescriptor implements Closeable {
     public android.os.Bundle getExtras() { return null; }
     public FileDescriptor getFileDescriptor() { return fd; }
     public long getStartOffset() { return start; }
-    public long getLength() { return length; }
+    public long getLength() {
+        if (length >= 0) return length;
+        return pfd != null ? pfd.getStatSize() : megler.DescriptorStat.fileSize(fd);
+    }
     public long getDeclaredLength() { return length; }
     /** Megler's own: the asset this describes, for players that read it by name. */
     public String meglerAssetName() { return asset; }

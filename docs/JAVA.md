@@ -819,6 +819,14 @@ and opened at version 2, `onUpgrade` once, the column it adds there. `left`
 and `kept`: the app leaves three rows and counts its runs; `tools/build-tests.sh`
 runs it twice, the second time on the data folder of the first, and the
 second run must find the rows of the first and say that it is run 2.
+
+The hidden `SQLiteDatabase.getThreadSession()` API shares the
+database's single connection and reports transactions for the calling
+thread. Its deferred mode and `beginTransactionReadOnly()` use plain
+SQLite `BEGIN`, so a reader does not reserve the write lock. Exclusive
+and immediate transactions retain their existing locking behavior;
+yielding a contended transaction preserves its mode. This is a
+transaction-mode distinction, not a separate read-only connection.
 With the storage's, the battery's and the time zone's steps (below), one
 for a popup list, three for TLS, one for the key store's key pairs ("On
 libcore"), one for the list of decoders (empty every way it is asked for,
@@ -3290,7 +3298,9 @@ no native code or has it for 32-bit ARM.
   before (`AndroidTestBaseUpdater`) or whose manifest asks for
   `android.test.base` or `android.test.runner`. The Java driver does the same
   (`test_base_wanted`), the DEX file `framework/android.test.base.dex` before
-  the APK as the Apache client's is. Facebook's SDK of 2017 to 2019 asserts
+  the APK as the Apache client's is. The app's other process scopes inherit
+  that same library before their APK classes; foreign service scopes do not
+  inherit their client's copy. Facebook's SDK of 2017 to 2019 asserts
   with `junit.framework.Assert` that its activity callbacks are on the main
   thread (`AppEventUtility.assertIsMainThread`): Zombie Road Trip 3.30, which
   targets Android 8, ended at its first activity's `onCreate` on
@@ -3359,9 +3369,34 @@ no native code or has it for 32-bit ARM.
   <the innermost method of the app's own on its stack>), which ends an app on
   Android too". The exception and the cause are cut to 150 bytes each, causes
   in between are left out; the whole of it, with the stack, is in the log.
+- **Other apps on Aurora**: Megler's `Flat` codec keeps the complete launch
+  Intent and result in files under the company shared storage. Only the
+  original `<activity>~<token>` request goes through the existing standalone
+  launch path; a requested activity is the cold-start activity, not a second
+  activity after the launcher. An activity alias remains the Intent's component
+  while its target class runs and returns the result. Intent copies preserve
+  the selector instead of dropping it during alias wrapping. A host acknowledgement
+  accepts the request, not proof that the activity was created.
+  `HostedApps` runs another package's service in the caller process with its
+  own Application, class scope, resources and `hosted/<package>` data. The
+  manager publishes shared APKs and component descriptions in `phone-apps`;
+  `source.txt` supplies the read-only `/data/app/<package>-1/base.apk` mount.
+  Megler's limits remain: base APKs up to 16 MiB, four hosted packages, no
+  Google packages, providers or split-code hosting.
+  Activities of a package already hosted for its services run on the caller's
+  activity stack with that package's Application, class scope, resources and
+  shared preferences. Exported, enabled activities whose permissions the caller
+  requests are available to it; the hosted package can open its own private
+  activities. Launcher requests still open the standalone app, and activities
+  alone never create a host. Hosted activities do not apply launch modes.
+  Exported service descriptions include inherited application permissions
+  and disabled state. BIND_ permissions and permissions the caller does not
+  request are refused; signer-level permission grants are not implemented.
+  Hosted bindings and started services participate in Aurora background
+  lifetime accounting and service cleanup.
 - **The APK's files**: `Native.readApkFile` and the asset calls read the
   app's APK (0), the platform's resources (1: `framework/framework-res.apk` of
-  the root, when it is there) and the app's split APKs (2 to 11:
+  the root, when it is there) and the app's split APKs (2 onward:
   `megler_run_config.splits_dir` and `split_apks`; "Split APKs and bundles"
   below) through `zip/mg_zip.c`; a stored file can also be had as a
   descriptor and an offset. An asset is looked for in the base and then in
@@ -3488,7 +3523,10 @@ name. Native code's `dlopen` of a path takes the same file
 app wrote into a folder no library had come from was "not found". A library
 is loaded once, by its name: a second request finds it and does not run
 `JNI_OnLoad` again, even for another file of that name, of which Android would
-load a second copy. What comes back when it fails is ART's sentence
+load a second copy. The initializer comes from the requested library when it
+exports one, otherwise from its breadth-first `DT_NEEDED` closure; unrelated
+libraries are not consulted. The Java load and `FindClass` context still
+belong to the requested library. What comes back when it fails is ART's sentence
 (`dlopen failed: library "..." not found`, `JNI_ERR returned from JNI_OnLoad in
 "..."`, `Bad JNI version returned from JNI_OnLoad in "...": N`); a library the
 APK does not have at all never gets that far, and is libcore's own
@@ -3710,6 +3748,12 @@ order (its dynamic imports, and the code that calls them, disassembled):
 It never asks the window's width or height, never locks it, and loads only
 OpenGL ES functions with `eglGetProcAddress`.
 
+`SurfaceView.getSurfaceControl()` returns a stable control. A `Surface` made
+on it or a child control follows the view's existing producer. Reparenting
+is deferred until `Transaction.apply()` and propagated to descendants;
+already acquired native windows do not migrate. These controls do not yet
+provide independent layer composition or transaction geometry.
+
 **The window** (`core/src/drivers/mg_java_ndk.c`). For a `Surface` whose
 `meglerView` is a `SurfaceView`, `ANativeWindow_fromSurface` gives a window of
 the view's surface while it has one (NULL before `surfaceCreated` and after
@@ -3849,6 +3893,29 @@ an `.xapk` (APKPure's, which may carry expansion files) or an `.apkm`
 is kept as its base and a folder of its splits, and runs as one app, as
 Android runs an installed app with its splits.
 
+App-owned split manifests contribute activities, services, receivers and
+providers after the base. Own-package component queries retain the declaring
+split's name. By default all split DEX files are on the app's class path.
+With `android:isolatedSplits`, the base loader no longer opens them. Each
+feature has one installed class loader, with the base or its `<uses-split>`
+dependency as parent. A configuration split uses its owner's loader.
+The native APK reader rejects invalid split graphs before startup.
+
+App activities, aliases and main-process services, receivers and providers
+use their feature's loader and context. Split JNI code uses the app's ELF
+namespace; its `JNI_OnLoad` resolves classes through the feature loader.
+Resources remain shared, as in the pinned Megler implementation. This
+does not implement named-process feature instances or `bindIsolatedService`.
+The isolated native regression is
+`bash core/tests/isolated-splits/run-native.sh <Android root> <DEX fixtures>`
+on a Linux host with the matching Android 9 libcore.
+
+On Aurora, hiding the whole hosted window stops its started activities,
+then sends `TRIM_MEMORY_UI_HIDDEN` to local components so they can free UI
+caches. An activity that finishes the last guest window can post a replacement
+during a one-second grace period. A finish requested during host Back and
+explicit host shutdown keep their immediate exit path.
+
 **Unpacking** (`megler_bundle_unpack`, `core/src/apk/mg_bundle.c`). The shell
 copies the picked bundle into its library and has the core unpack it into the
 base's path and a folder beside it, then removes the copy. What is kept is
@@ -3882,7 +3949,7 @@ split added alone is refused as no app.
 one list in `run/mg_run.c`; a split of another app is dropped). The linker
 takes native libraries out of whichever APK has them, so `place_libraries`
 writes the split's into `nativeLibraryDir` as it does the base's. The Java
-driver opens the splits as APKs 2 to 11, mounts each file beside the base as
+driver opens up to 96 splits as APKs 2 onward, mounts each file beside the base as
 `/data/app/<package>-1/split_<name>.apk` and answers those paths to
 `Native.splitPaths`; the framework makes `ApplicationInfo.splitNames` (sorted)
 and `splitSourceDirs` of them, and the app's `PathClassLoader` path. A
@@ -4047,6 +4114,9 @@ framework here. The contract is in `megler.h` (`megler_display_host`,
   overlaid), and `DisplayManager`'s listeners, which were dropped, hear
   `onDisplayChanged` on their handlers. A screen turned upside down changes
   no configuration: only these say it.
+  `getDisplays(null)`, `ALL_INCLUDING_DISABLED` and `BUILT_IN_DISPLAYS` include
+  the main screen, whose `Display.getType()` is `TYPE_INTERNAL`. Presentation,
+  rear and unknown categories return no screens, as in Megler.
 - **Which way up the app wants it.** The activity in front's
   `android:screenOrientation` or `setRequestedOrientation`, "behind" and an
   activity that does not fill the screen and asks nothing (translucent or
@@ -4738,7 +4808,11 @@ What a Java app asks of the phone beyond its window goes to the shell through
   - A file:// APK is handed over as it is. A content:// one, such as an
     androidx `FileProvider`'s, is first copied into the app's cache.
   - A `PackageInstaller` session is real as far as the app sees it. The files
-    written into it are kept in a folder of the app's cache. Committed, it
+    written into it are kept in `.megler-sessions` under the app's private
+    data directory, not in its cache. This lets a later run reopen an
+    unfinished download by the same ID. The runtime excludes concurrent
+    access by another process, expires open sessions after three days on
+    restart, and never retries a session already committed. Committed, it
     hands over its one APK under the app's package name (`<package>.apk`; the
     names Google Play writes, `stream..<package>`, are refused by Megler's
     link for their `..`). Then it waits for the outcome and sends it to the
@@ -4756,6 +4830,9 @@ What a Java app asks of the phone beyond its window goes to the shell through
     - `STATUS_FAILURE` after 30 minutes with neither.
 
     The session is then gone, with its files.
+    Aurora does not provide pre-download approval: `requestUserPreapproval`
+    reports `STATUS_FAILURE_BLOCKED` with `EXTRA_PRE_APPROVAL` and leaves the
+    regular, user-confirmed commit available.
   - Uninstalling is handled the same way: `PackageInstaller.uninstall` (Google
     Play's Uninstall), or `ACTION_DELETE` / `ACTION_UNINSTALL_PACKAGE` of
     `package:<name>`, asks Megler (`megler_system_host.uninstall_app`). An
@@ -4936,8 +5013,13 @@ uid names it (`phone-apps-signatures`).
 
 `android.app.job` (overlaid): the app's jobs are run, once for the app whichever
 instance of `JobScheduler` is asked. A job runs on the main thread once its
-minimum latency has passed; a network it asks for is taken to be there, and
-`JobParameters.getNetwork` is the phone's. Its service is made as the app's
+minimum latency has passed and its content and network constraints are met,
+or when its override deadline expires. The standard network types require
+internet reachability and, where requested, known metering or roaming status.
+An explicit `NetworkRequest` is matched as supplied against the Aurora default
+route. `JobParameters.getNetwork` returns the qualifying route selected at
+dispatch, or `null` if none qualified; losing that route does not stop a
+running job. Its service is made as the app's
 other services are (`megler.Services.service`), and `onStartJob` is called;
 the job ends when that answers false, at `jobFinished`, or when `dequeueWork`
 has no more work; then again after its backoff when it asks to be
@@ -4945,8 +5027,13 @@ rescheduled, after its interval when it repeats, at once when work was
 enqueued meanwhile. Scheduling it again or cancelling it stops it if it runs
 (`onStopJob`). `JobInfo` keeps what its Builder is told (its service,
 transient extras, network type, latency, period, backoff, ...), where it kept
-the id and extras only. Not done: jobs persisted across runs, constraints
-other than the time, content triggers.
+the id and extras only. Jobs with content triggers also wait for a matching
+`ContentResolver` notification, unless their override deadline expires.
+Notifications are batched using the update and maximum delays, and the job
+receives the changed URIs and authorities in `JobParameters`. A retry keeps
+this payload. Observer registrations are removed when a job is cancelled,
+replaced or completed. Jobs are not persisted across runs; power and idle
+constraints are still not enforced.
 
 `megler.Processes`: a component the manifest puts in another process
 (`android:process`) runs in a class scope of the app's own APK
@@ -4988,6 +5075,26 @@ are the app's while it runs. A cursor's content observers hear of a change of
 its notification URI (`AbstractCursor.setNotificationUri` registers with the
 resolver, `ContentObservable.registerObserver` registers at all: both were
 stubs that did nothing, and unregistering an observer threw).
+
+Local content notifications match authority and path segments. An ancestor
+change can notify observers of its children; notifying several URIs delivers
+each observer one deduplicated batch with the original flags. The shared
+microG transport still supports its existing single-URI path only. Descriptor
+overloads accepting a `CancellationSignal` reject cancellation before
+opening; they do not interrupt a provider that is already opening a file.
+
+### Guest contacts
+
+`content://com.android.contacts` uses `.megler_contacts.db` inside the app's
+private data directory. It does not import Aurora contacts or expose another
+app's contacts. The owner app must have `READ_CONTACTS` for queries and photo
+reads and `WRITE_CONTACTS` for changes. Shared microG workers cannot use the
+store. It keeps raw contacts, their data and derived names, groups, sync state
+and deleted rows. The resolver delivers one notification after a batch
+commits, none on rollback. Unsupported schema versions and corruption leave
+the existing files intact. Existing photos are read through private,
+unlinked snapshots; neither writing display photos nor combining separate raw
+contacts is implemented.
 
 ### The media provider: MediaStore
 
@@ -5333,6 +5440,14 @@ android-15.0.0_r36 in the overlay, and behind it Android's System WebView,
 Chromium, loaded from the Android root into the app as a phone loads it. The
 framework's own WebView, written for iOS, sat over a WKWebView (`megler.Web`),
 whose natives answer nothing on Windows: a WebView was a blank rectangle.
+
+On Aurora, the factory still selects native CEF or guest Chromium using the
+existing UI setting. Before initialization, each guest process scope can set
+its own startup suffix; the scope that first initializes the provider supplies
+the suffix exposed to it. Later calls from another scope leave the existing
+provider and its suffix intact. `disableWebView` remains advisory because the
+provider is shared. These guards do not implement per-scope profile isolation
+or change the host CEF profile.
 
 **The default User-Agent without Chromium.** `WebSettings.getDefaultUserAgent`
 asked the WebView's provider, which is all of Chromium loaded: its library and
@@ -6576,7 +6691,7 @@ native code is.
   conscrypt's `SSLEngine` (what Netty and gRPC use) has not been tried.
 - An app in several APKs runs as one ("Split APKs and bundles"), but the
   components declared only in a feature split's manifest are not known, every
-  split is on one class path, and an app is given ten splits at most. Not yet
+  split is on one class path, and an app is given 96 splits at most. Not yet
   tried on a phone.
 - Bytecode cannot call a method of a class only C implements.
 - Thread interruption does not wake a waiting thread. A thread's state is not
@@ -6924,6 +7039,10 @@ on a looper thread of its own and takes it back with `next()`.
   the shared storage, which the framework's own `StorageVolume` describes; a path
   that is no volume is "unknown". And `UUID_DEFAULT` is Android's constant
   (it was null), which is what `getUuidForPath` answers.
+  The hidden `getVolumes()` also describes the private `/data` volume and
+  the primary emulated volume. The latter resolves to the same guest
+  `/storage/emulated/0` path as `StorageVolume`. Neither is backed by a
+  removable `DiskInfo`; `getDisks()` is empty.
 - `android/os/Environment.java`: `getDataDirectory()` is `/data`, as on
   Android; the framework's own file answered the app's own folder, so that the documented
   `new File(getDataDirectory(), "data/" + packageName + ...)` named that
@@ -7130,6 +7249,12 @@ on a looper thread of its own and takes it back with `next()`.
   asks its colours, and Gecko ended on the Java exception (`MOZ_CRASH(JNI
   exception)`). The data app's step "theme-selfref" asks such a theme for its
   colours.
+- `android/content/res/TypedArray.java`: `recycle` clears references and
+  returns one small array per thread to a bounded pool; subsequent style
+  lookups reuse its value objects and arrays. The host allocation test, with
+  64 attributes, went   from 4016 to 48 bytes per call for plain values and
+  from 4112 to 144 for referenced values. It measures allocation, not device
+  layout time; arrays over 256 entries are not pooled.
 - `android/content/res/Resources.java`, besides: the platform's preloaded
   drawables, `sPreloadedDrawables` (a `LongSparseArray` for each layout
   direction) and `sPreloadedColorDrawables`, which Android 7 to 9 keep in
@@ -7146,6 +7271,10 @@ on a looper thread of its own and takes it back with `next()`.
   "preloaded-drawables" does as Instagram does with a platform drawable's key,
   gets its own drawable for it, and the file's again once the element is put
   back.
+- Both `Resources` variants resolve string and text arrays through the same
+  private lookup. A subclass can delegate `getTextArray` to `getStringArray`
+  without being called recursively; references inside the bag and fallback
+  from a missing plural bag use the internal text lookup.
 - `android/content/res/ResourcesImpl.java` (a class the framework did not
   have), `Resources.java` and `android/view/DisplayAdjustments.java` (another):
   what a `Resources` is made of -- its `AssetManager`, configuration and
@@ -7370,6 +7499,19 @@ on a looper thread of its own and takes it back with `next()`.
   `Top` and `Trampoline` what the second `First` provides; `Away` the name
   `Trampoline` gives, a `String` under `EXTRA_REFERRER` passed over), and
   the screen app's launcher activity the system's at each of its four makings.
+
+- `ActivityThread.getInstrumentation()` exposes the process instrumentation.
+  An app can replace `mInstrumentation` during `attachBaseContext` to wrap
+  its Application `onCreate`, Activity creation, and lifecycle callbacks.
+  Hosted microG activities and system screens keep platform callbacks.
+  This does not route `execStartActivity`, providers, or separate-process
+  Applications through the replacement.
+
+- `ResultReceiver` parcels its Binder callback endpoint and dispatches incoming
+  results on the owner's Handler, if supplied. `ComponentName`, `UserHandle`,
+  `Rect`, `RectF`, `PointF`, `Insets` and `SizeF` support direct value round trips
+  through `writeToParcel` and `CREATOR`. These creators do not extend the
+  shared Binder transport's allowlist for values sent inside containers.
 
 - `android/widget/LinearLayout.java`, four statements: what a child with a
   weight and a size of 0 is given when the layout's own size is not exact.
@@ -7644,6 +7786,12 @@ on a looper thread of its own and takes it back with `next()`.
   The data app's step "asset-fd" opens `resources.arsc` (stored) with
   `openNonAssetFd`, detaches the number from its `ParcelFileDescriptor`
   and reads the table's header where the entry starts.
+  `getLength()` returns the declared range when present, otherwise the
+  size of the open regular file obtained through libcore `fstat`. Moving
+  or unlinking the path does not change which file is measured; a pipe or
+  closed descriptor still has unknown length. `getDeclaredLength()` does
+  not change, and media playback and bounded asset streams use the
+  declared value.
 
 - `android/app/ActivityManager.java`, `RecentTaskInfo`, which
   `AppTask.getTaskInfo()` returns: the fields it has from `TaskInfo` on
@@ -8027,12 +8175,18 @@ on a looper thread of its own and takes it back with `next()`.
   `WebViewClient`, `FindActionModeCallback`, `JsDialogHelper` and
   `LegacyErrorStrings` (the platform's own resources found by name in Android
   9's framework-res). `MimeTypeMap`, `URLUtil` and `DateSorter` stay as they
-  were. And four of the framework's own files are taken away
+  were. And three of the framework's own files are taken away
   (`X.java.removed`, a third kind of overlay file: `tools/build-framework.sh`
-  leaves `core/framework`'s `X.java` out): `MeglerSupportLib`, `MeglerWebSettings`,
-  `MeglerWebMessagePort` and `org/chromium/support_lib_glue/SupportLibReflectionUtil`,
-  which would hide the WebView APK's own class of that name, androidx.webkit's
-  way in.
+  leaves `core/framework`'s `X.java` out): `MeglerSupportLib`, `MeglerWebSettings`
+  and `MeglerWebMessagePort`. `org/chromium/support_lib_glue/SupportLibReflectionUtil`
+  is overlaid instead: it returns the native Aurora WebView's androidx.webkit
+  glue (`android/webkit/AuroraSupportLib`, `WEB_MESSAGE_LISTENER` only; see
+  `aurora/README.md`). With the legacy Chromium provider the WebView APK's own
+  class of that name still wins: the class loader (`core/src/dvm/mg_dvm_class.c`,
+  `scope_own`) lets a service scope's own definition of this one class come
+  before the framework's, so `Class.forName(..., WebView.getWebViewClassLoader())`
+  finds Chromium's glue (logged once as "dvm: androidx.webkit glue is the
+  WebView's own").
 - `megler/Web.java`: nothing left but `deliver()`, which `AppRunner` calls for
   input phase 9 and which has nothing to do; the WKWebView host is not used.
   `megler/ViewRoot.java` no longer tells the framework's own WebView that windows

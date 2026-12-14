@@ -14,7 +14,8 @@ public final class Gfx {
         SEMANTIC_BOTTOM_PANEL = 6, SEMANTIC_PANEL_ICON = 7, SEMANTIC_PANEL_ICON_ACTIVE = 8,
         SEMANTIC_PANEL_TEXT = 9, SEMANTIC_PANEL_RIPPLE = 10, SEMANTIC_PANEL_PAGE_TITLE = 11;
     public static final int CONTROL_ENABLED = 1, CONTROL_ACTIVE = 2, CONTROL_CHECKED = 4, CONTROL_RTL = 8,
-        CONTROL_FALLBACK_COLOR = 16, CONTROL_FALLBACK_SHAPE = 32, CONTROL_FALLBACK_UNDERLINE = 64;
+        CONTROL_FALLBACK_COLOR = 16, CONTROL_FALLBACK_SHAPE = 32, CONTROL_FALLBACK_UNDERLINE = 64,
+        CONTROL_FALLBACK_SCENE = 128;
     public static native long bmNew(int w, int h);
     /** A screen-only bitmap handle backed by the native scene, or 0 when unavailable. */
     public static native long bmNewScene(int w, int h);
@@ -75,6 +76,8 @@ public final class Gfx {
     public static native long tfDefault();
     public static native long tfDerive(long tf, int style, int weight);
     public static native long tfFromData(byte[] data);
+    /** A face from a font file by its path, through a view of it; 0 where it cannot be read or is no font (mg_java_gfx.c). */
+    public static native long tfFromFile(String path);
     public static native int tfWeight(long tf);
 
     public static native long shLinear(float x0, float y0, float x1, float y1, int[] colors, float[] pos, int tile);

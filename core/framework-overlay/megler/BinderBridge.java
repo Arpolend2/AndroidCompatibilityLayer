@@ -184,6 +184,11 @@ public final class BinderBridge implements AutoCloseable {
         };
     }
 
+    static boolean supportsDescriptors(IBinder binder) {
+        return binder instanceof BinderBridge.RemoteBinder &&
+            ((RemoteBinder) binder).bridge.markerTransport != null;
+    }
+
     BinderBridge(InputStream in, OutputStream out, IBinder root, Closeable shutdownTransport,
                  int peerUid, int peerPid, MarkerTransport markerTransport) {
         if (in == null || out == null) throw new IllegalArgumentException("Duplex streams required");

@@ -57,5 +57,28 @@ int main(int argc, char **argv)
     CHECK(calls == 3 && !accepted && !result.isEmpty());
     timedInvoker->complete();
     CHECK(calls == 3);
+
+    StandaloneStart activity;
+    auto *activityInvoker = activity.findChild<RuntimeManager::IntentsInvoker *>();
+    QObject::connect(&activity, &StandaloneStart::finished, [&](bool ok, const QString &message) {
+        ++calls; accepted = ok; result = message;
+    });
+    const QString request = QStringLiteral("org.example.Target~abc-12-1");
+    CHECK(!activity.startActivity(id, QString(), &error));
+    CHECK(!activity.startActivity(id, QString(200, QLatin1Char('x')), &error));
+    CHECK(!activity.startActivity(id, QStringLiteral("target") + QChar(0), &error));
+    CHECK(activity.startActivity(id, request, &error));
+    CHECK(activityInvoker->intentParams.value(QStringLiteral("activity")).toString() == request);
+    activityInvoker->completeWithReply(QJsonObject{{QStringLiteral("activityAccepted"), true}});
+    CHECK(calls == 4 && accepted && result.isEmpty());
+
+    StandaloneStart ignoredActivity;
+    auto *ignoredInvoker = ignoredActivity.findChild<RuntimeManager::IntentsInvoker *>();
+    QObject::connect(&ignoredActivity, &StandaloneStart::finished, [&](bool ok, const QString &message) {
+        ++calls; accepted = ok; result = message;
+    });
+    CHECK(ignoredActivity.startActivity(id, QString(199, QLatin1Char('x')), &error));
+    ignoredInvoker->complete();
+    CHECK(calls == 5 && !accepted && !result.isEmpty());
     return 0;
 }

@@ -38,6 +38,14 @@ int main(int argc, char **argv)
     QFile copied(target);
     if (!copied.open(QIODevice::ReadOnly) || copied.readAll() != "other") return 1;
     copied.close();
+    const QString companion = SharedMicrogModule::path(shared, SharedMicrogModule::Module::Companion);
+    if (!writeFile(source, "companion") ||
+        !SharedMicrogModule::publish(source, shared, &error, nullptr, SharedMicrogModule::Module::Companion))
+        return 1;
+    QFile companionCopy(companion);
+    if (!companionCopy.open(QIODevice::ReadOnly) || companionCopy.readAll() != "companion" ||
+        !copied.open(QIODevice::ReadOnly) || copied.readAll() != "other") return 1;
+    copied.close();
     if (SharedMicrogModule::publish(root.filePath(QStringLiteral("missing")), shared, &error) ||
         error.isEmpty()) return 1;
     if (!copied.open(QIODevice::ReadOnly) || copied.readAll() != "other") return 1;

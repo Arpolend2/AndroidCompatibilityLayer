@@ -34,7 +34,10 @@ N(Bt_state) { c->ret.i = mg_bluetooth_state(NULL, 0); }
 N(Bt_name)
 {
     char name[128];
-    mg_bluetooth_state(name, sizeof(name));
+    if (mg_bluetooth_state(name, sizeof(name)) == MEGLER_BT_RADIO_UNKNOWN) {
+        c->ret.l = NULL;
+        return;
+    }
     c->ret.l = mg_dvm_new_string(name);
 }
 /* scan(int mode) */

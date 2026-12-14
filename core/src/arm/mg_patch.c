@@ -141,6 +141,30 @@ static bool patch_tp_read(mg_lib *lib, u8 *site, bool thumb, int reg)
     return a32_b(tr + 8, (mg_addr)tr + 8, (mg_addr)site + 4) && a32_b(site, (mg_addr)site, (mg_addr)tr);
 }
 
+#define TP_TRAP_THUMB_HI 0xF7F0u
+#define TP_TRAP_THUMB_LO 0xA0A8u
+#define TP_TRAP_ARM 0xE7F00AF8u
+
+static bool trap_tp_read(mg_lib *lib, u8 *at, bool thumb, int reg)
+{
+    mg_svc_site *site = (mg_svc_site *)malloc(sizeof(*site));
+    if (!site) return false;
+    site->pc = (mg_addr)at | (thumb ? 1u : 0u);
+    site->watched = false;
+    site->tp_reg = (i8)reg;
+    site->next = lib->svc_sites;
+    lib->svc_sites = site;
+    /* One 32-bit instruction, including when it occupies a slot in a Thumb IT block. */
+    if (thumb) {
+        mg_wr16(at, TP_TRAP_THUMB_HI);
+        mg_wr16(at + 2, TP_TRAP_THUMB_LO);
+    } else {
+        mg_wr32(at, TP_TRAP_ARM);
+    }
+    lib->stats.tp_trapped++;
+    return true;
+}
+
 static void patch_tp_reads(mg_lib *lib, u8 *seg, size_t size)
 {
     size_t i;
@@ -150,7 +174,7 @@ static void patch_tp_reads(mg_lib *lib, u8 *seg, size_t size)
         bool thumb = is_t32_tp_read(site, &reg);
         if (!thumb && ((i & 3) || !is_a32_tp_read(site, &reg))) continue;
         if (!in_code(lib, site, 4)) continue;
-        if (!patch_tp_read(lib, site, thumb, reg)) {
+        if (!patch_tp_read(lib, site, thumb, reg) && !trap_tp_read(lib, site, thumb, reg)) {
             lib->stats.tp_reads_failed++;
             continue;
         }
@@ -454,18 +478,46 @@ bool mg_patch_svc_target(mg_addr pc, mg_addr *target)
     return false;
 }
 
-bool mg_patch_tp_target(mg_addr pc, int *reg, mg_addr *target)
+static const mg_svc_site *tp_site(mg_addr pc, bool watched)
 {
     mg_lib *lib = mg_ld_lib_of((const void *)pc);
-    mg_svc_site *site;
-    if (!lib) return false;
-    for (site = lib->svc_sites; site; site = site->next) {
-        if ((site->pc & ~(mg_addr)1) != pc || site->tp_reg < 0) continue;
-        *reg = site->tp_reg;
-        *target = (pc + 4) | (site->pc & 1);
-        return true;
+    const mg_svc_site *site;
+    if (!lib) return NULL;
+    for (site = lib->svc_sites; site; site = site->next)
+        if ((site->pc & ~(mg_addr)1) == pc && site->tp_reg >= 0 && site->watched == watched) return site;
+    return NULL;
+}
+
+bool mg_patch_tp_target(mg_addr pc, int *reg, mg_addr *target)
+{
+    const mg_svc_site *site = tp_site(pc, true);
+    if (!site) return false;
+    *reg = site->tp_reg;
+    *target = (pc + 4) | (site->pc & 1);
+    return true;
+}
+
+bool mg_patch_tp_trap_target(mg_addr pc, u32 *cpsr, int *reg, mg_addr *target)
+{
+    const mg_svc_site *site = tp_site(pc, false);
+    bool thumb;
+    if (!site || !cpsr) return false;
+    thumb = (site->pc & 1) != 0;
+    if (thumb != ((*cpsr & 0x20u) != 0)) return false;
+    if (thumb) {
+        u32 it;
+        if (mg_rd16((const void *)pc) != TP_TRAP_THUMB_HI || mg_rd16((const void *)(pc + 2)) != TP_TRAP_THUMB_LO)
+            return false;
+        /* Advancing the PC skips one instruction; consume its IT slot as the processor would. */
+        it = ((*cpsr >> 8) & 0xFCu) | ((*cpsr >> 25) & 3u);
+        it = (it & 7u) ? ((it & 0xE0u) | ((it << 1) & 0x1Fu)) : 0;
+        *cpsr = (*cpsr & ~0x0600FC00u) | ((it & 0xFCu) << 8) | ((it & 3u) << 25);
+    } else if (mg_rd32((const void *)pc) != TP_TRAP_ARM) {
+        return false;
     }
-    return false;
+    *reg = site->tp_reg;
+    *target = (pc + 4) | (site->pc & 1);
+    return true;
 }
 
 /* ------------------------------------------------ libraries left as the file has them */
@@ -539,7 +591,7 @@ static void watch_segment(mg_lib *lib, u8 *seg, size_t size)
         if (!in_code(lib, at, 4)) continue;
         if (watch_site(lib, at, thumb, reg)) {
             tp++;
-        } else if (patch_tp_read(lib, at, thumb, reg)) {
+        } else if (patch_tp_read(lib, at, thumb, reg) || trap_tp_read(lib, at, thumb, reg)) {
             lib->stats.tp_reads++;
             patched++;
         } else {

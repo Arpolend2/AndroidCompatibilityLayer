@@ -18,6 +18,7 @@ Item {
     property var cookieResults: []
     property var inputRequests: []
     property var touchRequests: []
+    property var wheelRequests: []
     property bool acceptCookies: true
     property QtObject downloadItem: QtObject {
         property string url: "https://example.test/download"
@@ -41,6 +42,10 @@ Item {
     function nativeWebViewInput(id, command) { inputRequests.push([id, command]); return true }
     function nativeWebViewTouch(id, phase, pointer, x, y) {
         touchRequests.push([id, phase, pointer, x, y])
+        return true
+    }
+    function nativeWebViewWheel(id, x, y, vertical, horizontal) {
+        wheelRequests.push([id, x, y, vertical, horizontal])
         return true
     }
     function nativeWebViewProfileRequest(id, payload) { cookieRequests.push([id, payload]); return acceptCookies }
@@ -71,9 +76,18 @@ Item {
                 open(42)
                 var a = bridge.browsers[41], b = bridge.browsers[42]
                 check(a && b && a !== b, "two distinct browsers")
+                check(a.lastInjectedScript.indexOf("observeFormSubmission") >= 0,
+                      "form submission diagnostics missing without Android interfaces")
+                check(a.lastInjectedScript.indexOf("observePageDiagnostic") >= 0 &&
+                      a.lastInjectedScript.indexOf("unhandledrejection") >= 0 &&
+                      a.lastInjectedScript.indexOf("navigation.addEventListener('navigate'") >= 0 &&
+                      a.lastInjectedScript.indexOf("XMLHttpRequest.prototype.send") >= 0,
+                      "page interaction diagnostics missing")
                 bridge.receive(10, 41, '{"action":"loadUrl","url":"https://example.test/first"}')
                 check(a.startupPending && !a.url && !lost, "navigation was not queued during startup")
                 SDK.PreferenceManager.isReady = true
+                check(SDK.PreferenceManager.thirdPartyCookiesAllowed,
+                      "third-party cookies were not enabled for the Android WebView")
                 SDK.PreferenceManager.acceptUserAgent = false
                 bridge.startBrowser(41)
                 check(a.startupPending && !a.url && !lost, "browser was discarded before accepting its UA")
@@ -99,6 +113,8 @@ Item {
                       "JavaScriptHandler did not synchronously call the Android bridge")
                 bridge.receive(10, 41, '{"action":"removeJavascriptInterface","name":"testBridge"}')
                 check(a.lastInjectedScript.indexOf("testBridge") < 0, "removed interface remained in future page script")
+                check(a.lastInjectedScript.indexOf("observeFormSubmission") >= 0,
+                      "form submission diagnostics lost on interface removal")
                 bridge.receive(10, 41, '{"action":"registerWebMessagePort","port":5,"token":"port-token"}')
                 check(bridge.browsers[41] === a && a.lastInjectedScript.indexOf("__aclWebMessagePorts") >= 0 &&
                       a.lastInjectedScript.indexOf("port-token") >= 0, "WebMessagePort injection missing")
@@ -109,13 +125,30 @@ Item {
                       "WebMessage was not dispatched to the page")
                 bridge.receive(10, 41, '{"action":"unregisterWebMessagePort","port":5,"token":"port-token"}')
                 check(bridge.browsers[41] === a, "WebMessagePort removal discarded browser")
+                bridge.receive(10, 41, JSON.stringify({action: "addWebMessageListener", name: "youtubewebview",
+                                                       rules: ["https://consent.youtube.com", "https://*.youtube.com"]}))
+                check(a.listenerScript.indexOf("youtubewebview") >= 0 &&
+                      a.listenerScript.indexOf("kind:'webMessageListener'") >= 0 &&
+                      a.lastInjectedScript.indexOf("youtubewebview") >= 0 &&
+                      a.lastRunScript.indexOf("youtubewebview") >= 0, "WebMessageListener injection missing")
+                bridge.receive(10, 41, '{"action":"replyWebMessageListener","name":"youtubewebview","data":"ack"}')
+                check(a.lastRunScript.indexOf("__aclReceiveListenerMessage") >= 0 &&
+                      a.lastRunScript.indexOf("ack") >= 0, "WebMessageListener reply missing")
+                bridge.receive(10, 41, '{"action":"removeWebMessageListener","name":"youtubewebview"}')
+                check(a.listenerScript === "" && a.lastInjectedScript.indexOf("youtubewebview") < 0,
+                      "removed WebMessageListener remained in future page script")
+                var listenerRun = a.lastRunScript
+                bridge.receive(10, 41, '{"action":"replyWebMessageListener","name":"youtubewebview","data":"late"}')
+                check(a.lastRunScript === listenerRun, "reply delivered to removed WebMessageListener")
                 bridge.receive(10, 41, '{"action":"readProfile"}')
                 check(!profileReplies.length, "uninitialized preferences returned as effective")
                 SDK.PreferenceManager.isReady = true
                 SDK.PreferenceManager.javascriptEnabled = false
-                SDK.PreferenceManager.thirdPartyCookiesAllowed = true
+                SDK.PreferenceManager.thirdPartyCookiesAllowed = false
+                check(SDK.PreferenceManager.thirdPartyCookiesAllowed,
+                      "third-party cookie policy was not kept enabled")
                 bridge.receive(10, 42, '{"action":"readProfile"}')
-                check(JSON.stringify(profileReplies) === "[[41,3],[42,6]]", "profile read was stale or misrouted")
+                check(JSON.stringify(profileReplies) === "[[41,7],[42,6]]", "profile read was stale or misrouted")
                 bridge.receive(10, 41, '{"action":"evaluateJavaScript","script":"1","callbackId":7}')
                 bridge.receive(10, 41, '{"action":"clearCache"}')
                 check(SDK.BrowsingDataManager.cacheClearCount === 1 &&
@@ -143,9 +176,13 @@ Item {
                 check(JSON.stringify(touchRequests) ===
                       '[[41,"press",5,10,7],[41,"press",9,1,12],[41,"move",9,6,2],[41,"move",5,-1,11],[41,"release",9,500,10],[41,"cancel",5,-1,11]]',
                       "multi-touch: " + JSON.stringify(touchRequests))
+                bridge.receive(10, 41, '{"action":"wheel","x":10,"y":7,"vertical":-0.5,"horizontal":0.25}')
+                check(JSON.stringify(wheelRequests) === '[[41,10,7,-0.5,0.25]]',
+                      "wheel event or one of its axes was not routed to the browser")
+                var scriptCallsBeforeRemount = a.scriptCalls
                 a.parent = a.parking
                 a.parent = test
-                check(a.scriptCalls === 3 && b.scriptCalls === 0, "remount replayed a command")
+                check(a.scriptCalls === scriptCallsBeforeRemount && b.scriptCalls === 0, "remount replayed a command")
                 a.success("one")
                 check(events[0].id === 41 && events[0].result === '"one"', "result encoding")
                 rejectResult = true
@@ -165,6 +202,34 @@ Item {
                 check(!filter.beforeUrlLoad({scheme: "test", url: "test:auth"}, true, false) &&
                       JSON.parse(bridgeCalls[bridgeCalls.length - 1][1]).url === "test:auth",
                       "application did not receive custom-scheme navigation")
+                check(!filter.beforeUrlLoad({scheme: "test", url: "test:other"}, true, false),
+                      "unsupported scheme was accepted when Android did not intercept it")
+                var bHandler
+                for (var h = 0; h < b.children.length; ++h)
+                    if (typeof b.children[h].observeFormSubmission === "function") bHandler = b.children[h]
+                check(bHandler, "form submission handler missing")
+                bHandler.observeFormSubmission(JSON.stringify({method: "post"}))
+                check(!filter.beforeUrlLoad({scheme: "test", url: "test:auth"}, true, false) &&
+                      JSON.parse(bridgeCalls[bridgeCalls.length - 1][1]).url === "test:auth",
+                      "form POST changed the Android navigation callback")
+                bHandler.observePageDiagnostic(JSON.stringify({type: "observer-ready"}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "click"}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "request-error", source: "fetch", status: 0}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "request-error", source: "xmlhttprequest", status: 503}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "script-error"}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "promise-rejected"}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "resource-error"}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "resource-observer-unavailable"}))
+                bHandler.observePageDiagnostic('{"type":"request-error","source":"bad","status":999}')
+                var budget = b.traceBudget
+                bHandler.observePageDiagnostic(JSON.stringify({type: "trace", text: "navigate type=push\nforged"}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "trace", text: 42}))
+                check(b.traceBudget === budget - 1, "page trace was not rate-limited or validated")
+                check(b.safeUrl("https://consent.youtube.com/save?continue=secret#x") ===
+                      "https://consent.youtube.com/save?~" && b.safeUrl("data:text/html,secret") === "data:" &&
+                      b.safeUrl("javascript:alert(1)") === "javascript:", "diagnostic URL leaked private parts")
+                b.tracePopup("tab", {url: "https://example.org/?q", isUserGesture: true, webViewId: 7})
+                b.tracePopup("popup", null)
                 acceptCookies = false
                 bridge.receive(12, 41, '{"action":"getCookie","url":"https://example.test/"}')
                 check(cookieResults.length === 1 && !lost && bridge.browsers[41],

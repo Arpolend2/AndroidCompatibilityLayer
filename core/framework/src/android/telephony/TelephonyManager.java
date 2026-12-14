@@ -41,7 +41,12 @@ public class TelephonyManager {
     public int getNetworkType() { try { return simReady() ? Integer.parseInt(sim()[3]) : NETWORK_TYPE_UNKNOWN; } catch (NumberFormatException e) { return NETWORK_TYPE_UNKNOWN; } }
     public int getDataNetworkType() { return getNetworkType(); }
     /* The call state megler.Phone last told (a call of the phone's history that came in rings, and is idle again). */
-    public int getCallState() { return megler.Phone.callState(); } public int getDataState() { return DATA_DISCONNECTED; } public boolean isNetworkRoaming() { return simReady() && "1".equals(sim()[4]); }
+    public int getCallState() { return megler.Phone.callState(); }
+    public int getDataState() {
+        android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
+        return cm.getNetworkInfo(android.net.ConnectivityManager.TYPE_MOBILE) == null ? DATA_DISCONNECTED : DATA_CONNECTED;
+    }
+    public boolean isNetworkRoaming() { return simReady() && "1".equals(sim()[4]); }
     public String getLine1Number() { return null; } public String getDeviceId() { return null; } public String getImei() { return null; } public String getSubscriberId() { return null; }
     public boolean isVoiceCapable() { return true; } public boolean isSmsCapable() { return true; } public boolean hasCarrierPrivileges() { return false; }
     public int getPhoneCount() { return 1; } public int getActiveModemCount() { return 1; } public void listen(PhoneStateListener l, int events) { megler.Phone.listen(l, null, (events & PhoneStateListener.LISTEN_CALL_STATE) != 0); }
@@ -492,7 +497,9 @@ public class TelephonyManager {
     public static java.lang.String convertPurchaseResultToString(int p0) { return null; }
     public static void disableServiceHandleCaching() {}
     public static void enableServiceHandleCaching() {}
-    public static android.telephony.TelephonyManager from(android.content.Context p0) { return null; }
+    public static TelephonyManager from(android.content.Context context) {
+        return (TelephonyManager) context.getSystemService(android.content.Context.TELEPHONY_SERVICE);
+    }
     public static int[] getAllNetworkTypes() { return null; }
     public static long getAllNetworkTypesBitmask() { return 0L; }
     public static long getBitMaskForNetworkType(int p0) { return 0L; }

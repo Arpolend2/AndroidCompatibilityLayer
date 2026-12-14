@@ -45,7 +45,8 @@ public final class SharedMicrogAccountsTest {
                 Bundle answer = new Bundle();
                 if (operation == SharedMicrogAccounts.OP_FEATURES) {
                     answer.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, true);
-                } else if ("screen".equals(mode) || "screen-hold".equals(mode) || "screen-busy".equals(mode)) {
+                } else if ("screen".equals(mode) || "screen-hold".equals(mode) ||
+                           "screen-busy".equals(mode) || "screen-return".equals(mode)) {
                     if ("screen-busy".equals(mode)) {
                         try { check(firstScreenReady.await(10, TimeUnit.SECONDS), "first screen did not start"); }
                         catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new RuntimeException(e); }
@@ -53,6 +54,22 @@ public final class SharedMicrogAccountsTest {
                     answer.putParcelable(AccountManager.KEY_INTENT,
                         new Intent().setClassName("com.google.android.gms", "fixture.Login"));
                     response.onResult(answer);
+                    if ("screen-return".equals(mode)) {
+                        Thread completion = new Thread(() -> {
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (!screenLaunched.get() && System.nanoTime() < deadline) {
+                                try { Thread.sleep(5); }
+                                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                            }
+                            Bundle result = new Bundle();
+                            result.putString(AccountManager.KEY_ACCOUNT_NAME, "fixture.account");
+                            result.putString(AccountManager.KEY_ACCOUNT_TYPE, SharedMicrogAccounts.GOOGLE);
+                            response.onResult(result);
+                        });
+                        completion.setDaemon(true);
+                        completion.start();
+                        return () -> {};
+                    }
                     if ("screen-hold".equals(mode)) {
                         firstScreenReady.countDown();
                         return () -> { };
@@ -111,8 +128,74 @@ public final class SharedMicrogAccountsTest {
         }
     }
 
+    private static void accountUiDisconnect() throws Exception {
+        android.os.Binder service = new android.os.Binder() {
+            @Override protected boolean onTransact(int code, android.os.Parcel data,
+                                                   android.os.Parcel reply, int flags) {
+                reply.writeNoException();
+                return true;
+            }
+        };
+        SharedMicrogAccounts.Client client = new SharedMicrogAccounts.Client(service);
+        Callback callback = new Callback();
+        client.launchAccountUi("fixture-token", callback);
+        boolean rejected = false;
+        try { client.launchAccountUi("fixture-token", new Callback()); }
+        catch (RemoteException expected) { rejected = true; }
+        check(rejected, "one active UI launch per token");
+        client.close();
+        callback.await();
+        check(callback.error == AccountManager.ERROR_CODE_REMOTE_EXCEPTION,
+            "disconnect finishes the pending UI result");
+    }
+
+    private static void accountUiCompletesDuringLaunch() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<AccountAuthenticatorResponse> authenticator =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        SharedMicrogAccounts.Engine engine = new SharedMicrogAccounts.Engine() {
+            @Override public Account[] accounts() {
+                return new Account[] { new Account("fixture.account", SharedMicrogAccounts.GOOGLE) };
+            }
+            @Override public AutoCloseable start(int operation, Account account, String tokenType, String[] features,
+                    Bundle options, AccountAuthenticatorResponse response) {
+                authenticator.set(response);
+                Bundle result = new Bundle();
+                result.putParcelable(AccountManager.KEY_INTENT,
+                    new Intent().setClassName("com.google.android.gms", "fixture.Login"));
+                response.onResult(result);
+                return () -> {};
+            }
+        };
+        SharedMicrogAccounts.Server server = new SharedMicrogAccounts.Server(engine,
+            new SharedMicrogAccounts.Foreground() {
+                @Override public long launch(long channelId, Intent intent) {
+                    Bundle result = new Bundle();
+                    result.putString(AccountManager.KEY_ACCOUNT_NAME, "fixture.account");
+                    result.putString(AccountManager.KEY_ACCOUNT_TYPE, SharedMicrogAccounts.GOOGLE);
+                    authenticator.get().onResult(result);
+                    return 0;
+                }
+                @Override public void dismiss(long channelId, long generation) { }
+            }, 1, "fixture.client", 11001, 50001);
+        SharedMicrogAccounts.Client client = new SharedMicrogAccounts.Client(server.binder());
+        try {
+            Callback handoff = new Callback();
+            client.add(null, null, null, true, handoff);
+            handoff.await();
+            Intent intent = handoff.result.getParcelable(AccountManager.KEY_INTENT);
+            Callback completion = new Callback();
+            client.launchAccountUi(SharedMicrogAccounts.accountUiToken(intent), completion);
+            completion.await();
+            check(completion.result != null &&
+                "fixture.account".equals(completion.result.getString(AccountManager.KEY_ACCOUNT_NAME)),
+                "completed account result wins a simultaneous failed launch");
+        } finally { client.close(); server.close(); }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 1 && "child".equals(args[0])) { child(); return; }
+        accountUiDisconnect();
+        accountUiCompletesDuringLaunch();
         String javaExe = System.getProperty("java.home") + java.io.File.separator + "bin" + java.io.File.separator + "java";
         Process child = new ProcessBuilder(javaExe, "-cp", System.getProperty("java.class.path"),
             SharedMicrogAccountsTest.class.getName(), "child").redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -132,6 +215,36 @@ public final class SharedMicrogAccountsTest {
                 !add.result.containsKey(AccountManager.KEY_PASSWORD) &&
                 !add.result.containsKey(AccountManager.KEY_AUTHTOKEN), "add result is restricted");
 
+            options.putString("fixture.mode", "screen-return");
+            Callback returnedIntent = new Callback();
+            client.add(null, null, options, true, returnedIntent);
+            returnedIntent.await();
+            Intent proxyIntent = returnedIntent.result == null ? null :
+                returnedIntent.result.getParcelable(AccountManager.KEY_INTENT);
+            check(proxyIntent != null && SharedMicrogAccounts.isAccountUiIntent(proxyIntent) &&
+                proxyIntent.getComponent() == null && proxyIntent.getStringExtra(
+                    "megler.sharedmicrog.accountUiToken") != null,
+                "add without an Activity returns an opaque app-side authenticator intent");
+            String uiToken = SharedMicrogAccounts.accountUiToken(proxyIntent);
+            proxyIntent.putExtra(Intent.EXTRA_REFERRER, android.net.Uri.parse("android-app://fixture.client"));
+            check(uiToken.equals(SharedMicrogAccounts.accountUiToken(proxyIntent)),
+                "Activity-provided referrer does not invalidate the handoff");
+            proxyIntent.putExtra("unexpected", "value");
+            check(SharedMicrogAccounts.accountUiToken(proxyIntent) == null, "unrelated handoff extras are rejected");
+            proxyIntent.removeExtra("unexpected");
+            Callback uiResult = new Callback();
+            client.launchAccountUi(SharedMicrogAccounts.accountUiToken(proxyIntent), uiResult);
+            uiResult.await();
+            check(uiResult.result != null &&
+                "fixture.account".equals(uiResult.result.getString(AccountManager.KEY_ACCOUNT_NAME)) &&
+                !uiResult.result.containsKey(AccountManager.KEY_AUTHTOKEN),
+                "app-launched authenticator screen returns a restricted account result");
+            boolean repeatedUiRejected = false;
+            try { client.launchAccountUi(SharedMicrogAccounts.accountUiToken(proxyIntent), new Callback()); }
+            catch (RemoteException expected) { repeatedUiRejected = true; }
+            check(repeatedUiRejected, "account UI handoff is one-shot");
+
+            options.putString("fixture.mode", "normal");
             Callback token = new Callback();
             client.token(accounts[0], "fixture.scope", options, token);
             token.await();

@@ -20,8 +20,10 @@
     // android.os.BatteryManager, both overlaid here to ask this instead).
     /** level, scale, status, plugged, health, millivolts, tenths of a degree Celsius, present (1 or 0): the numbers of Android's ACTION_BATTERY_CHANGED. */
     public static native int[] battery();
-    /** The calling thread's Android priority (Process.setThreadPriority), -20 to 19: the host thread's after it (core/src/drivers/mg_java.c). */
+    /** The calling thread's guest nice value (-20 to 19), mapped to the host policy where supported. */
     public static native void threadNice(int nice);
+    /** Read or set a live Java thread's guest nice value. A null thread addresses the caller. */
+    public static native int threadPriority(Thread thread, int nice, boolean set);
     /** The SIM as the shell said it (megler_set_cellular): ready (1/0), operator name, MCC+MNC, network type, roaming (1/0),
      *  separated by tabs (core/src/drivers/mg_java.c). */
     public static native String cellular();
@@ -36,10 +38,17 @@
     /** The memory the process may use (the shell's limit; 1 GB where it gives none) and what it uses now, in bytes, as
      *  sysconf's _SC_PHYS_PAGES and /proc/meminfo have them: what ActivityManager.getMemoryInfo tells (core/src/drivers/mg_java.c). */
     public static native long memoryLimit();
-    public static native long memoryInUse();
     public static native int biometricAvailable();
     public static native int biometricVerify(String message);
     public static native void biometricCancel();
+    /** The phone's voices (megler_speech_host, core/src/drivers/mg_java.c), for megler.Speech: a line each, its fields
+     *  separated by tabs -- id, name, BCP 47 language, gender (0 unknown, 1 female, 2 male), 1 for Windows' default voice --
+     *  "" for none and null where the shell has no speech; SSML spoken by a voice, blocking, as 16-bit samples, `info` told
+     *  how it ended (0 made, 1 stopped, -1 failed), the rate, the channels, how many marks came and each mark's number and
+     *  frame; and the synthesis that runs on another thread stopped. */
+    public static native String speechVoices();
+    public static native short[] speechSynthesize(String voice, String ssml, int[] info);
+    public static native void speechStop();
     /** Where the app's sound is to go, as its AudioManager has it: 0 as ever, 1 the earpiece, 2 the loudspeaker, for a
      *  call (megler_audio_host.route, core/src/drivers/mg_java.c). */
     public static native void audioRoute(int route);
@@ -82,6 +91,14 @@
      */
     public static native boolean mainWaitsForMe();
     /**
+     * A number for the wait() the app's main thread stands in -- the same number for as long as it is the same wait, another
+     * for its next -- or 0 when it is in none, or in a wait of {@code notIn}: its message queue, where it waits for the next
+     * message and takes one posted to it. A thread parked (LockSupport, so a CountDownLatch, a Future, a lock) is in a wait of
+     * its Thread's own lock. For megler.MicroG, whose threads wait for the main thread to attach Google Play services'
+     * Application: a main thread that stands in such a wait runs nothing posted to it. 0 on the main thread.
+     */
+    public static native long mainStands(Object notIn);
+    /**
      * The rectangle of the screen's bitmap that the next Gfx.present on this thread has changed, [left, right) x [top, bottom):
      * the rest is as it was in the picture presented before. Told to the shell where it can take it
      * (megler_window_host.present_pixels_part). Called by megler.ViewRoot.drawAll before it presents part of the screen.
@@ -101,6 +118,7 @@
      * android.content.res.Resources keeps an app's resources.arsc so, 49.8 MB of Spotify's that sat in its heap.
      */
     public static native java.nio.ByteBuffer mapApkFile(int apk, String path);
+    public static native int splitCount();
     /** The names of the entries of APK number `apk` that lie under `prefix` ("assets/x/"): a file's own name, a folder's name once. */
     public static native String[] listApkFiles(int apk, String prefix);
     /**
@@ -124,6 +142,8 @@
     public static native void mediaSessionState(int state, long actions);
     /** The host's accent for native controls, ARGB, or 0 when the shell told none (megler_set_theme). */
     public static native int accentColor();
+    /** Whether the app's UI is to be replaced by native Aurora elements and Aurora's WebView (megler_set_native_ui); megler.NativeUi. */
+    public static native boolean nativeUiEnabled();
     /** The active Aurora theme's opaque overlay background in ARGB, or 0 when unavailable. */
     public static native int themeBackgroundColor();
     /** A snapshot of the native light then dark Aurora palettes (megler.h MEGLER_MATERIAL_*), or null before installation. */
@@ -146,6 +166,7 @@
     public static native boolean installApk(String path, String name);
     /** Another app the phone has, started: its package, and its activity's class or null for its launcher activity. */
     public static native boolean launchApp(String packageName, String activity);
+    public static native String requestedActivity();
     /**
      * The apps the phone has (megler_run_config.apps_dir), a line for each: package, launcher activity, label, version name,
      * version code, separated by tabs; null when the shell told none. megler.PhoneApps reads it.
@@ -156,6 +177,7 @@
     /** That app's activities as the shell described them for a launcher (megler_apk_describe_activities): the bytes of its
      *  activities.json, UTF-8; null when there are none (core/src/drivers/mg_java.c). */
     public static native byte[] appActivities(String packageName);
+    public static native byte[] appServices(String packageName);
     /** The picture of that app's icon resource `id` (one its activities name), a PNG; null when there is none. */
     public static native byte[] appResIcon(String packageName, int id);
     /** What Megler last wrote of the APK it was handed under `name` (installApk): installs/<name>.txt of the same folder,
@@ -233,5 +255,11 @@
     /** The name the Google Play services this app hosts go by (megler_run_config.gms_package): com.google.android.gms, or a
      *  microG of another name, ReVanced's MicroG RE's app.revanced.android.gms (megler.GooglePackages.GMS). */
     public static native String gmsPackage();
+    public static native String companionApk();
     /** Request a supervised Aurora Store restart. */
     public static native boolean storeRestart();
+    /** The shell's input devices (megler_input_device), a line each: id, kind (1 keyboard, 2 mouse, 3 game controller), vendor,
+     *  product and name, tab-separated (android.view.InputDevice). */
+    public static native String inputDevices();
+    /** A game controller's sticks, triggers and hat as last said (megler_gamepad_axes, megler.h's MEGLER_AXIS_* order), or null. */
+    public static native float[] gamepadAxes(int device);

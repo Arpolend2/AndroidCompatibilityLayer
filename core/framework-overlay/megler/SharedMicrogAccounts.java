@@ -17,12 +17,17 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.UUID;
 
 /** Restricted per-channel account operations; authenticator binders never leave the worker. */
 public final class SharedMicrogAccounts {
     public static final String GOOGLE = "com.google";
     private static final String DESCRIPTOR = "megler.sharedmicrog.accounts";
-    static final int OP_LIST = 1, OP_ADD = 2, OP_TOKEN = 3, OP_CANCEL = 4, OP_FEATURES = 5;
+    static final int OP_LIST = 1, OP_ADD = 2, OP_TOKEN = 3, OP_CANCEL = 4, OP_FEATURES = 5, OP_TOKEN_LABEL = 6;
+    static final int OP_CONFIRM = 7, OP_UPDATE = 8, OP_UPDATE_SUGGESTED = 9, OP_EDIT = 10;
+    private static final int OP_LAUNCH_UI = 11;
+    private static final String ACCOUNT_UI_ACTION = "megler.action.SHARED_MICROG_ACCOUNT_UI";
+    private static final String ACCOUNT_UI_TOKEN = "megler.sharedmicrog.accountUiToken";
     private static final int MAX_REQUESTS = 32, MAX_ACCOUNTS = 128, MAX_TEXT = 4096;
     private static final long TIMEOUT_SECONDS = 600;
     private static final ScheduledExecutorService TIMEOUTS = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -34,6 +39,19 @@ public final class SharedMicrogAccounts {
     private static final ArrayList<Runnable> channelListeners = new ArrayList<>();
 
     private SharedMicrogAccounts() {}
+
+    public static boolean isAccountUiIntent(Intent intent) {
+        return Client.isAccountUiIntent(intent);
+    }
+
+    public static String accountUiToken(Intent intent) {
+        return Client.accountUiToken(intent);
+    }
+
+    static boolean usesAccount(int operation) {
+        return operation == OP_TOKEN || operation == OP_FEATURES ||
+            operation == OP_CONFIRM || operation == OP_UPDATE || operation == OP_UPDATE_SUGGESTED;
+    }
 
     static Channel install(IBinder root) {
         Channel installed;
@@ -123,6 +141,7 @@ public final class SharedMicrogAccounts {
         private final IBinder remote;
         private final AtomicInteger nextId = new AtomicInteger(1);
         private final HashMap<Integer, Pending> pending = new HashMap<>();
+        private final HashMap<String, IAccountAuthenticatorResponse> pendingUi = new HashMap<>();
         private final ArrayList<Runnable> closeListeners = new ArrayList<>();
         private final IBinder.DeathRecipient death = this::close;
         private boolean closed;
@@ -166,24 +185,56 @@ public final class SharedMicrogAccounts {
 
         public int add(String tokenType, String[] features, Bundle options, IAccountAuthenticatorResponse callback)
                 throws RemoteException {
-            return start(OP_ADD, null, tokenType, features, options, callback);
+            return add(tokenType, features, options, false, callback);
+        }
+
+        public int add(String tokenType, String[] features, Bundle options, boolean returnIntent,
+                       IAccountAuthenticatorResponse callback) throws RemoteException {
+            return start(OP_ADD, null, tokenType, features, options, returnIntent, callback);
         }
 
         public int token(Account account, String tokenType, Bundle options, IAccountAuthenticatorResponse callback)
                 throws RemoteException {
             if (account == null || !GOOGLE.equals(account.type)) throw new IllegalArgumentException("Google account required");
-            return start(OP_TOKEN, account.name, tokenType, null, options, callback);
+            return start(OP_TOKEN, account.name, tokenType, null, options, false, callback);
         }
 
         public int hasFeatures(Account account, String[] features, Bundle options, IAccountAuthenticatorResponse callback)
                 throws RemoteException {
             if (account == null || !GOOGLE.equals(account.type) || features == null || !validFeatures(features))
                 throw new IllegalArgumentException("Google account and valid features required");
-            return start(OP_FEATURES, account.name, null, features, options, callback);
+            return start(OP_FEATURES, account.name, null, features, options, false, callback);
+        }
+
+        public int tokenLabel(String tokenType, IAccountAuthenticatorResponse callback) throws RemoteException {
+            if (!validText(tokenType)) throw new IllegalArgumentException("Valid token type required");
+            return start(OP_TOKEN_LABEL, null, tokenType, null, null, false, callback);
+        }
+
+        public int confirmCredentials(Account account, Bundle options, IAccountAuthenticatorResponse callback)
+                throws RemoteException {
+            if (account == null || !GOOGLE.equals(account.type)) throw new IllegalArgumentException("Google account required");
+            return start(OP_CONFIRM, account.name, null, null, options, false, callback);
+        }
+
+        public int updateCredentials(Account account, String tokenType, Bundle options,
+                                     IAccountAuthenticatorResponse callback) throws RemoteException {
+            if (account == null || !GOOGLE.equals(account.type)) throw new IllegalArgumentException("Google account required");
+            return start(OP_UPDATE, account.name, tokenType, null, options, false, callback);
+        }
+
+        public int isCredentialsUpdateSuggested(Account account, String statusToken,
+                                                 IAccountAuthenticatorResponse callback) throws RemoteException {
+            if (account == null || !GOOGLE.equals(account.type)) throw new IllegalArgumentException("Google account required");
+            return start(OP_UPDATE_SUGGESTED, account.name, statusToken, null, null, false, callback);
+        }
+
+        public int editProperties(IAccountAuthenticatorResponse callback) throws RemoteException {
+            return start(OP_EDIT, null, null, null, null, false, callback);
         }
 
         private int start(int operation, String name, String tokenType, String[] features, Bundle options,
-                          IAccountAuthenticatorResponse callback) throws RemoteException {
+                          boolean returnIntent, IAccountAuthenticatorResponse callback) throws RemoteException {
             if (callback == null) throw new IllegalArgumentException("Account callback is required");
             final int id;
             synchronized (pending) {
@@ -204,9 +255,10 @@ public final class SharedMicrogAccounts {
             try {
                 data.writeInterfaceToken(DESCRIPTOR);
                 data.writeInt(id);
-                if (operation != OP_ADD) data.writeString(name);
+                if (usesAccount(operation)) data.writeString(name);
                 data.writeString(tokenType);
                 if (operation == OP_ADD || operation == OP_FEATURES) data.writeStringArray(features);
+                if (operation == OP_ADD) data.writeInt(returnIntent ? 1 : 0);
                 data.writeTypedObject(options, 0);
                 data.writeStrongBinder(response.asBinder());
                 transact(operation, data, reply);
@@ -227,6 +279,59 @@ public final class SharedMicrogAccounts {
                 data.writeInt(id);
                 transact(OP_CANCEL, data, reply);
             } finally { data.recycle(); reply.recycle(); }
+        }
+
+        public void launchAccountUi(String token, IAccountAuthenticatorResponse callback) throws RemoteException {
+            if (!validText(token) || callback == null) throw new IllegalArgumentException("Account UI request required");
+            synchronized (pending) {
+                if (closed || pendingUi.size() >= MAX_REQUESTS || pendingUi.containsKey(token))
+                    throw new RemoteException("Account UI channel unavailable");
+                pendingUi.put(token, callback);
+            }
+            IAccountAuthenticatorResponse response = new IAccountAuthenticatorResponse.Stub() {
+                @Override public void onResult(Bundle result) { deliverUi(token, result, 0, null); }
+                @Override public void onRequestContinued() { }
+                @Override public void onError(int code, String message) { deliverUi(token, null, code, message); }
+            };
+            Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                data.writeString(token);
+                data.writeStrongBinder(response.asBinder());
+                transact(OP_LAUNCH_UI, data, reply);
+            } catch (RemoteException | RuntimeException e) {
+                synchronized (pending) { pendingUi.remove(token); }
+                throw e;
+            } finally { data.recycle(); reply.recycle(); }
+        }
+
+        private void deliverUi(String token, Bundle result, int code, String message) {
+            IAccountAuthenticatorResponse callback;
+            synchronized (pending) { callback = pendingUi.remove(token); }
+            if (callback == null) return;
+            try {
+                if (result != null) callback.onResult(result);
+                else callback.onError(code, message);
+            } catch (RemoteException e) {
+                System.err.println("Shared microG account UI callback failed");
+            }
+        }
+
+        public static boolean isAccountUiIntent(Intent intent) {
+            return intent != null && ACCOUNT_UI_ACTION.equals(intent.getAction()) &&
+                Native.packageName().equals(intent.getPackage()) && intent.getComponent() == null;
+        }
+
+        public static String accountUiToken(Intent intent) {
+            if (!isAccountUiIntent(intent) || intent.getExtras() == null) return null;
+            Bundle extras = intent.getExtras();
+            for (String key : extras.keySet()) {
+                if (!ACCOUNT_UI_TOKEN.equals(key) && !Intent.EXTRA_REFERRER.equals(key)) return null;
+            }
+            if (extras.containsKey(Intent.EXTRA_REFERRER) &&
+                    !(extras.get(Intent.EXTRA_REFERRER) instanceof android.net.Uri)) return null;
+            String token = intent.getStringExtra(ACCOUNT_UI_TOKEN);
+            return validText(token) ? token : null;
         }
 
         private void transact(int code, Parcel data, Parcel reply) throws RemoteException {
@@ -256,12 +361,15 @@ public final class SharedMicrogAccounts {
 
         @Override public void close() {
             ArrayList<Pending> callbacks;
+            ArrayList<IAccountAuthenticatorResponse> uiCallbacks;
             ArrayList<Runnable> listeners;
             synchronized (pending) {
                 if (closed) return;
                 closed = true;
                 callbacks = new ArrayList<>(pending.values());
                 pending.clear();
+                uiCallbacks = new ArrayList<>(pendingUi.values());
+                pendingUi.clear();
                 listeners = new ArrayList<>(closeListeners);
                 closeListeners.clear();
             }
@@ -275,6 +383,10 @@ public final class SharedMicrogAccounts {
                     System.err.println("Shared microG client account result: failed");
                 try { request.callback.onError(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "Account channel closed"); }
                 catch (RemoteException e) { System.err.println("Shared microG client account callback failed"); }
+            }
+            for (IAccountAuthenticatorResponse callback : uiCallbacks) {
+                try { callback.onError(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "Account channel closed"); }
+                catch (RemoteException e) { System.err.println("Shared microG client account UI callback failed"); }
             }
         }
     }
@@ -298,6 +410,7 @@ public final class SharedMicrogAccounts {
         private final String packageName;
         private final int uid, pid;
         private final HashMap<Integer, Request> pending = new HashMap<>();
+        private final HashMap<String, Request> accountUiRequests = new HashMap<>();
         private boolean closed;
 
         Server(Engine engine, Foreground foreground, long channelId, String packageName, int uid, int pid) {
@@ -315,8 +428,22 @@ public final class SharedMicrogAccounts {
         private final Binder binder = new Binder() {
             @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                     throws RemoteException {
-                if (code != OP_LIST && code != OP_ADD && code != OP_TOKEN &&
-                        code != OP_CANCEL && code != OP_FEATURES) return false;
+                if (code == OP_LAUNCH_UI) {
+                    data.enforceInterface(DESCRIPTOR);
+                    if (flags != 0 || reply == null) throw new RemoteException("Synchronous account UI request required");
+                    String token = data.readString();
+                    IAccountAuthenticatorResponse callback =
+                        IAccountAuthenticatorResponse.Stub.asInterface(data.readStrongBinder());
+                    if (!validText(token) || callback == null || data.dataAvail() != 0)
+                        throw new RemoteException("Invalid account UI request");
+                    Request request;
+                    synchronized (pending) { request = accountUiRequests.get(token); }
+                    if (request == null) throw new RemoteException("Account UI request is unavailable");
+                    request.launchAccountUi(callback);
+                    reply.writeNoException();
+                    return true;
+                }
+                if (code < OP_LIST || code > OP_EDIT) return false;
                 data.enforceInterface(DESCRIPTOR);
                 if (flags != 0 || reply == null) throw new RemoteException("Synchronous account request required");
                 if (code == OP_LIST) {
@@ -348,24 +475,29 @@ public final class SharedMicrogAccounts {
                     reply.writeNoException();
                     return true;
                 }
-                String name = code == OP_TOKEN || code == OP_FEATURES ? data.readString() : null;
+                String name = usesAccount(code) ? data.readString() : null;
                 String tokenType = data.readString();
                 String[] features = code == OP_ADD || code == OP_FEATURES ? data.createStringArray() : null;
+                int rawReturnIntent = code == OP_ADD ? data.readInt() : 0;
+                if (rawReturnIntent != 0 && rawReturnIntent != 1)
+                    throw new RemoteException("Invalid account UI mode");
                 Bundle options = data.readTypedObject(Bundle.CREATOR);
                 IAccountAuthenticatorResponse response = IAccountAuthenticatorResponse.Stub.asInterface(data.readStrongBinder());
                 if (data.dataAvail() != 0) throw new RemoteException("Invalid account request");
-                if (response == null || ((code == OP_TOKEN || code == OP_FEATURES) && !validText(name)) ||
-                        (code == OP_TOKEN && !validText(tokenType)) || (tokenType != null && !validText(tokenType)) ||
+                if (response == null || (usesAccount(code) && !validText(name)) ||
+                        ((code == OP_TOKEN || code == OP_TOKEN_LABEL) && !validText(tokenType)) ||
+                        (tokenType != null && !validText(tokenType)) ||
+                        ((code == OP_TOKEN_LABEL || code == OP_UPDATE_SUGGESTED) && options != null) ||
+                        (code == OP_EDIT && (tokenType != null || options != null)) ||
                         !validFeatures(features) || (code == OP_FEATURES && features == null))
                     throw new RemoteException("Invalid account request");
-                if ((code == OP_TOKEN || code == OP_FEATURES) &&
-                        !containsAccount(engine.accounts(), name))
+                if (usesAccount(code) && !containsAccount(engine.accounts(), name))
                     throw new RemoteException("Google account is unavailable");
                 Bundle safeOptions = copyOptions(options);
                 safeOptions.putString(AccountManager.KEY_ANDROID_PACKAGE_NAME, packageName);
                 safeOptions.putInt(AccountManager.KEY_CALLER_UID, uid);
                 safeOptions.putInt(AccountManager.KEY_CALLER_PID, pid);
-                Request request = new Request(id, code, name, response);
+                Request request = new Request(id, code, name, rawReturnIntent != 0, response);
                 synchronized (pending) {
                     if (closed || pending.size() >= MAX_REQUESTS || pending.containsKey(id))
                         throw new RemoteException("Account request registry unavailable");
@@ -387,16 +519,23 @@ public final class SharedMicrogAccounts {
             final String name;
             final IAccountAuthenticatorResponse response;
             final AccountAuthenticatorResponse authenticatorResponse;
+            final boolean returnIntent;
+            final String uiToken;
             boolean finished;
             long uiGeneration;
             AutoCloseable operation;
             ScheduledFuture<?> timeout;
+            IAccountAuthenticatorResponse uiResponse;
+            boolean uiStarted;
+            Intent screenIntent;
 
-            Request(int id, int operation, String name, IAccountAuthenticatorResponse response) {
+            Request(int id, int operation, String name, boolean returnIntent, IAccountAuthenticatorResponse response) {
                 this.id = id;
                 this.operationCode = operation;
                 this.add = operation == OP_ADD;
                 this.name = name;
+                this.returnIntent = returnIntent && operation == OP_ADD;
+                this.uiToken = this.returnIntent ? UUID.randomUUID().toString() : null;
                 this.response = response;
                 this.authenticatorResponse = new AccountAuthenticatorResponse(new IAccountAuthenticatorResponse.Stub() {
                     @Override public void onResult(Bundle result) { Request.this.result(result); }
@@ -423,7 +562,7 @@ public final class SharedMicrogAccounts {
                 Thread thread = new Thread(() -> {
                     try {
                         synchronized (this) { if (finished) return; }
-                        AutoCloseable started = engine.start(operationCode, add ? null : new Account(name, GOOGLE),
+                        AutoCloseable started = engine.start(operationCode, name == null ? null : new Account(name, GOOGLE),
                             tokenType, features, options, authenticatorResponse);
                         synchronized (this) {
                             if (!finished) { operation = started; return; }
@@ -440,12 +579,55 @@ public final class SharedMicrogAccounts {
             void result(Bundle value) {
                 if (value == null) { fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Invalid authenticator response"); return; }
                 Object screen = value.get(AccountManager.KEY_INTENT);
+                if (operationCode == OP_TOKEN_LABEL) {
+                    if (value.containsKey(AccountManager.KEY_ERROR_CODE)) {
+                        fail(value.getInt(AccountManager.KEY_ERROR_CODE), "Authenticator rejected token label request");
+                        return;
+                    }
+                    Object label = value.get(AccountManager.KEY_AUTH_TOKEN_LABEL);
+                    if (screen != null || !value.containsKey(AccountManager.KEY_AUTH_TOKEN_LABEL) ||
+                            (label != null && (!(label instanceof String) || ((String) label).length() > MAX_TEXT))) {
+                        fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Invalid token label response");
+                        return;
+                    }
+                    Bundle safe = new Bundle();
+                    safe.putString(AccountManager.KEY_AUTH_TOKEN_LABEL, (String) label);
+                    complete(safe, 0, null, Outcome.VALIDATED);
+                    return;
+                }
                 if (screen != null && !(screen instanceof Intent)) {
                     fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Invalid authenticator response");
                     return;
                 }
                 Intent intent = (Intent) screen;
                 if (intent != null) {
+                    if (operationCode == OP_UPDATE_SUGGESTED) {
+                        fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Credential status cannot launch UI");
+                        return;
+                    }
+                    if (returnIntent) {
+                        if (intent.getComponent() == null ||
+                                !"com.google.android.gms".equals(intent.getComponent().getPackageName())) {
+                            fail(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "Authenticator screen is unavailable");
+                            return;
+                        }
+                        Bundle handoff = new Bundle();
+                        handoff.putParcelable(AccountManager.KEY_INTENT, new Intent(ACCOUNT_UI_ACTION)
+                            .setPackage(packageName).putExtra(ACCOUNT_UI_TOKEN, uiToken));
+                        synchronized (this) {
+                            if (finished) return;
+                            screenIntent = intent;
+                            synchronized (pending) {
+                                if (closed) return;
+                                accountUiRequests.put(uiToken, this);
+                            }
+                        }
+                        try { response.onResult(handoff); }
+                        catch (RemoteException e) {
+                            fail(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "Account UI handoff failed");
+                        }
+                        return;
+                    }
                     synchronized (this) {
                         if (finished) return;
                         try {
@@ -467,29 +649,46 @@ public final class SharedMicrogAccounts {
                     fail(value.getInt(AccountManager.KEY_ERROR_CODE), "Authenticator rejected account request");
                     return;
                 }
+                if (operationCode == OP_EDIT) {
+                    Bundle safe = new Bundle();
+                    Object changed = value.get(AccountManager.KEY_BOOLEAN_RESULT);
+                    if (value.containsKey(AccountManager.KEY_BOOLEAN_RESULT)) {
+                        if (!(changed instanceof Boolean)) {
+                            fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Invalid authenticator property result");
+                            return;
+                        }
+                        safe.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, (Boolean) changed);
+                    }
+                    complete(safe, 0, null, Outcome.VALIDATED);
+                    return;
+                }
                 String resultName = value.getString(AccountManager.KEY_ACCOUNT_NAME);
                 String resultType = value.getString(AccountManager.KEY_ACCOUNT_TYPE);
                 String token = value.getString(AccountManager.KEY_AUTHTOKEN);
-                if (operationCode == OP_FEATURES) {
-                    if (!value.containsKey(AccountManager.KEY_BOOLEAN_RESULT)) {
+                if (operationCode == OP_FEATURES || operationCode == OP_CONFIRM ||
+                        operationCode == OP_UPDATE_SUGGESTED) {
+                    Object confirmed = value.get(AccountManager.KEY_BOOLEAN_RESULT);
+                    if (!(confirmed instanceof Boolean)) {
                         fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Invalid authenticator response");
                         return;
                     }
                     Bundle safe = new Bundle();
-                    safe.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, value.getBoolean(AccountManager.KEY_BOOLEAN_RESULT));
+                    safe.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, (Boolean) confirmed);
                     complete(safe, 0, null, Outcome.VALIDATED);
                     return;
                 }
                 if (!validText(resultName) || !GOOGLE.equals(resultType) ||
                         !containsAccount(engine.accounts(), resultName) ||
-                        (!add && (!name.equals(resultName) || token == null || token.isEmpty()))) {
+                        (!add && !name.equals(resultName)) ||
+                        (operationCode == OP_TOKEN && (token == null || token.isEmpty()))) {
                     fail(AccountManager.ERROR_CODE_INVALID_RESPONSE, "Invalid authenticator response");
                     return;
                 }
                 Bundle safe = new Bundle();
                 safe.putString(AccountManager.KEY_ACCOUNT_NAME, resultName);
                 safe.putString(AccountManager.KEY_ACCOUNT_TYPE, GOOGLE);
-                if (!add) safe.putString(AccountManager.KEY_AUTHTOKEN, token);
+                if (operationCode == OP_TOKEN || (operationCode == OP_UPDATE && token != null))
+                    safe.putString(AccountManager.KEY_AUTHTOKEN, token);
                 complete(safe, 0, null, Outcome.VALIDATED);
             }
 
@@ -498,6 +697,35 @@ public final class SharedMicrogAccounts {
             }
 
             void fail(int code, String message, Outcome outcome) { complete(null, code, message, outcome); }
+
+            void launchAccountUi(IAccountAuthenticatorResponse callback) throws RemoteException {
+                Intent intent;
+                synchronized (this) {
+                    if (finished || screenIntent == null || uiResponse != null || uiStarted || uiGeneration != 0)
+                        throw new RemoteException("Account UI request already started or unavailable");
+                    uiResponse = callback;
+                    uiStarted = true;
+                    intent = screenIntent;
+                }
+                long generation;
+                try { generation = foreground.launch(channelId, intent); }
+                catch (RuntimeException e) { generation = 0; }
+                if (generation == 0) {
+                    synchronized (this) {
+                        if (finished) return;
+                        uiStarted = false;
+                        uiResponse = null;
+                    }
+                    throw new RemoteException("Authenticator screen could not be started");
+                }
+                synchronized (this) {
+                    if (finished) {
+                        foreground.dismiss(channelId, generation);
+                        return;
+                    }
+                    uiGeneration = generation;
+                }
+            }
 
             void complete(Bundle value, int code, String message, Outcome outcome) {
                 AutoCloseable toClose;
@@ -511,13 +739,17 @@ public final class SharedMicrogAccounts {
                     dismissGeneration = uiGeneration;
                     uiGeneration = 0;
                 }
-                synchronized (pending) { pending.remove(id, this); }
+                synchronized (pending) {
+                    pending.remove(id, this);
+                    if (uiToken != null) accountUiRequests.remove(uiToken, this);
+                }
                 System.err.println("Shared microG account outcome: operation=" + operationCode + " outcome=" + outcome);
                 closeOperation(toClose);
                 if (dismissGeneration != 0) foreground.dismiss(channelId, dismissGeneration);
                 try {
-                    if (value != null) response.onResult(value);
-                    else response.onError(code, message);
+                    IAccountAuthenticatorResponse target = uiResponse == null ? response : uiResponse;
+                    if (value != null) target.onResult(value);
+                    else target.onError(code, message);
                     System.err.println("Shared microG account callback submitted");
                 } catch (RemoteException e) {
                     System.err.println("Shared microG account response delivery failed");

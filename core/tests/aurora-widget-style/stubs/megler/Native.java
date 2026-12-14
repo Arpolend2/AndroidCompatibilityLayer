@@ -4,6 +4,8 @@ public final class Native {
     public static final java.util.concurrent.BlockingQueue<String> webViewCalls = new java.util.concurrent.LinkedBlockingQueue<>();
     public static final java.util.concurrent.BlockingQueue<String> webViewReplies = new java.util.concurrent.LinkedBlockingQueue<>();
     public static boolean acceptUiRequest;
+    public static boolean nativeUi = true;
+    public static boolean nativeUiEnabled() { return nativeUi; }
     public static int profileFlags = -1;
     public static boolean webViewAvailable() { return true; }
     public static String webViewProfileRequest(String request) { return "{\"ok\":true,\"value\":true}"; }
@@ -29,8 +31,21 @@ public final class Native {
     public static byte[] testPlatformXml;
     public static String packageName() { return "test.package"; }
     public static String dataDir() { return "/tmp/test-package"; }
+    public static int lockSharedPreference(java.io.RandomAccessFile file) throws java.io.IOException {
+        try {
+            return file.getChannel().tryLock() == null ? 16 : 0;
+        } catch (java.nio.channels.OverlappingFileLockException busy) {
+            return 16;
+        }
+    }
+    public static String appsList() { return "MEGLER_INSTALL_STATUS_V1\n"; }
+    public static boolean installApk(String path, String name) { return false; }
+    public static boolean uninstallApp(String packageName) { return false; }
+    public static byte[] appInstall(String name) { return null; }
     public static String apkPath() { return null; }
     public static String[] splitPaths() { return null; }
+    public static int[] isolatedSplitGraph() { return null; }
+    public static boolean isolatedSplitLoaded(int split, ClassLoader loader) { return false; }
     public static float density() { return 1f; }
     public static int screenWidth() { return 800; }
     public static int screenHeight() { return 400; }
@@ -50,7 +65,12 @@ public final class Native {
     public static int paletteTone(int seed, int palette, int tone) {
         return 0xff000000 | (palette << 16) | (tone << 8) | 0x5a;
     }
-    public static long uptimeNanos() { return System.nanoTime(); }
+    public static long testUptimeNanos = -1;
+    public static long uptimeNanos() { return testUptimeNanos < 0 ? System.nanoTime() : testUptimeNanos; }
+    public static int exits;
+    public static void exit() { exits++; }
+    public static void vibrate(long duration) {}
+    public static void setOrientation(int requested) {}
     public static void threadNice(int nice) {}
     public static void log(int priority, String tag, String message) { System.out.println(tag + ": " + message); }
     public static void nativeLooperPrepare() {}
@@ -67,6 +87,7 @@ public final class Native {
     public static void vibrate(int duration) {}
     public static java.nio.ByteBuffer mapApkFile(int apk, String path) { return null; }
     public static byte[] readApkFile(int apk, String path) { return apk == 1 ? testPlatformXml : null; }
+    public static int splitCount() { return 0; }
     public static byte[] readApkResourceTable(int apk, String[] languages) { return null; }
     public static long apkFileLength(int apk, String path) { return -1; }
     public static long apkFileFd(int apk, String path) { return 0; }

@@ -323,7 +323,7 @@ public class Resources {
                 ResTable t = tableOf(0, 0);
                 sApp = t != null ? t : new ResTable(emptyTable());
                 // a Play install's split APKs (config.xxhdpi, config.en, feature splits) carry their own tables for the same package
-                for (int k = 2; k < 12; k++) {
+                for (int k = 2, end = 2 + megler.Native.splitCount(); k < end; k++) {
                     try {
                         ResTable st = tableOf(k, 0);
                         if (st != null) sApp.merge(st);
@@ -337,7 +337,7 @@ public class Resources {
         }
     }
     /*
-     * Megler: the resources.arsc of the core's APK number `apk` (0 the app's, 1 the platform's, 2-11 the app's splits, then
+     * Megler: the resources.arsc of the core's APK number `apk` (0 the app's, 1 the platform's, 2 onward the app's splits, then
      * shared libraries), or null when it has none: read where it lies in the APK when the APK stores it (megler.Native.mapApkFile),
      * as an app built for Android 11 or later must, else into the heap. Spotify's is 49.8 MB, a fifth of its heap on a Lumia
      * 650 when it was read: memory the phone did not have, and a collection every second or two (package 664).
@@ -657,7 +657,8 @@ public class Resources {
 
     // ---- values
     private TypedValue value(int id) { TypedValue v = new TypedValue(); getValue(id, v, true); return v; }
-    public CharSequence getText(int id) {
+    public CharSequence getText(int id) { return textOf(id); }
+    private CharSequence textOf(int id) {
         TypedValue v = value(id);
         if (v.type == TypedValue.TYPE_STRING) return v.string;
         CharSequence s = v.coerceToString();
@@ -669,7 +670,7 @@ public class Resources {
     public String getString(int id, Object... args) { return String.format(mResourcesImpl.mConfiguration.locale, getString(id), args); }
     public CharSequence getQuantityText(int id, int quantity) {
         Bag b = meglerBag(id);
-        if (b == null) return getText(id);
+        if (b == null) return textOf(id);
         int key = quantity == 1 ? 0x01000006 : quantity == 0 ? 0x01000005 : 0x01000004;
         int i = b.indexOf(key);
         if (i < 0) i = b.indexOf(0x01000004);
@@ -679,19 +680,23 @@ public class Resources {
     }
     private CharSequence itemText(Bag b, int i) {
         if (b.types[i] == TypedValue.TYPE_STRING) return b.strings[i];
-        if (b.types[i] == TypedValue.TYPE_REFERENCE) return getText(b.data[i]);
+        if (b.types[i] == TypedValue.TYPE_REFERENCE) return textOf(b.data[i]);
         return TypedValue.coerceToString(b.types[i], b.data[i]);
     }
     public String getQuantityString(int id, int quantity) { return getQuantityText(id, quantity).toString(); }
     public String getQuantityString(int id, int quantity, Object... args) { return String.format(mResourcesImpl.mConfiguration.locale, getQuantityString(id, quantity), args); }
-    public CharSequence[] getTextArray(int id) {
+    public CharSequence[] getTextArray(int id) { return textArrayOf(id); }
+    private static final java.util.concurrent.atomic.AtomicBoolean sReportedSubclassArray = new java.util.concurrent.atomic.AtomicBoolean();
+    private CharSequence[] textArrayOf(int id) {
         Bag b = meglerBag(id);
         if (b == null) throw new NotFoundException("Text array resource ID #0x" + Integer.toHexString(id));
         CharSequence[] r = new CharSequence[b.n];
         for (int i = 0; i < b.n; i++) r[i] = itemText(b, i);
+        if (getClass() != Resources.class && sReportedSubclassArray.compareAndSet(false, true))
+            android.util.Log.i("Megler", "ACL resources: resolved text array in subclass");
         return r;
     }
-    public String[] getStringArray(int id) { CharSequence[] t = getTextArray(id); String[] r = new String[t.length]; for (int i = 0; i < t.length; i++) r[i] = t[i] == null ? null : t[i].toString(); return r; }
+    public String[] getStringArray(int id) { CharSequence[] t = textArrayOf(id); String[] r = new String[t.length]; for (int i = 0; i < t.length; i++) r[i] = t[i] == null ? null : t[i].toString(); return r; }
     public int[] getIntArray(int id) {
         Bag b = meglerBag(id);
         if (b == null) throw new NotFoundException("Int array resource ID #0x" + Integer.toHexString(id));
@@ -709,7 +714,7 @@ public class Resources {
     public TypedArray obtainTypedArray(int id) {
         Bag b = meglerBag(id);
         if (b == null) throw new NotFoundException("Array resource ID #0x" + Integer.toHexString(id));
-        TypedArray a = new TypedArray(this, null, b.n);
+        TypedArray a = TypedArray.obtain(this, null, b.n);
         for (int i = 0; i < b.n; i++) {
             TypedValue v = new TypedValue();
             v.type = b.types[i]; v.data = b.data[i]; v.string = b.strings[i]; v.density = b.dens[i];
@@ -834,7 +839,7 @@ public class Resources {
         byte[] d = megler.Native.readApkFile(apk, path);
         if (d == null && apk == 0) {
             // a split APK may hold it
-            for (int k = 2; k < 12 && d == null; k++) d = megler.Native.readApkFile(k, path);
+            for (int k = 2, end = 2 + megler.Native.splitCount(); k < end && d == null; k++) d = megler.Native.readApkFile(k, path);
         }
         // and another package's split (Google Play services': a density's pictures are in its split alone), as the app's own
         if (d == null && apk != 0 && apk == mResourcesImpl.mAssets.meglerPackageApk())
@@ -847,7 +852,7 @@ public class Resources {
         int apk = apkOf(id);
         if (apk == 0) {
             if (megler.Native.apkFileLength(apk, path) >= 0) return apk;
-            for (int split = 2; split < 12; split++)
+            for (int split = 2, end = 2 + megler.Native.splitCount(); split < end; split++)
                 if (megler.Native.apkFileLength(split, path) >= 0) return split;
             return apk;
         }
@@ -1115,7 +1120,7 @@ public class Resources {
          * this theme and plain references to simple values followed.
          */
         TypedArray obtainStyledAttributes(android.util.AttributeSet set, int[] attrs, int defStyleAttr, int defStyleRes, boolean useTheme) {
-            TypedArray a = new TypedArray(Resources.this, useTheme ? this : null, attrs.length);
+            TypedArray a = TypedArray.obtain(Resources.this, useTheme ? this : null, attrs.length);
             XmlBlock.Parser xp = set instanceof XmlBlock.Parser ? (XmlBlock.Parser) set : null;
             Bag xmlStyle = null, defStyle = null;
             boolean platformDefStyle = useTheme && defStyleAttr != 0 && defStyleRes == 0 &&

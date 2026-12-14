@@ -17,9 +17,9 @@ public class Region {
     /** Band i is {top, bottom, left0, right0, left1, right1, ...}; a band array is never changed once stored. */
     private int[][] bands = EMPTY;
     public Region() {}
-    public Region(Rect r) { set(r); }
-    public Region(int l, int t, int rr, int b) { set(l, t, rr, b); }
-    public Region(Region o) { set(o); }
+    public Region(Rect r) { this(r.left, r.top, r.right, r.bottom); }
+    public Region(int l, int t, int rr, int b) { bands = rect(l, t, rr, b); }
+    public Region(Region o) { bands = o.bands; }
     public static Region obtain() { return new Region(); }
     public static Region obtain(Region other) { return new Region(other); }
     public void recycle() { setEmpty(); }

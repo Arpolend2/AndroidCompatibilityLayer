@@ -23,6 +23,7 @@ final class AuroraControlStyle {
     }
 
     static int minimumControlSize(Context context, int existing) {
+        if (!megler.NativeUi.enabled()) return existing;
         int size = Math.max(existing, (int) Math.ceil(48 * context.getResources().getDisplayMetrics().density));
         if (size > existing && !sGeometryLogged) {
             sGeometryLogged = true;
@@ -55,6 +56,7 @@ final class AuroraControlStyle {
 
     static boolean drawSwitch(Canvas c, Paint p, float left, float top, float width, float height, float density,
                               float position, boolean enabled, boolean highlighted, int accent, int foreground) {
+        if (!megler.NativeUi.enabled()) return false;
         if (c.drawAuroraNativeControl(megler.Gfx.CONTROL_SWITCH, left, top, width, height, position, 0,
                 controlFlags(enabled, highlighted, position > 0.5f, false), accent)) return true;
         float radius = Math.min(16 * density, Math.min(width, height) / 2);
@@ -85,6 +87,7 @@ final class AuroraControlStyle {
 
     static boolean drawRadio(Canvas c, Paint p, float left, float top, float width, float height, float density,
                              boolean checked, boolean enabled, boolean highlighted, int accent, int foreground) {
+        if (!megler.NativeUi.enabled()) return false;
         if (c.drawAuroraNativeControl(megler.Gfx.CONTROL_RADIO, left, top, width, height, checked ? 1 : 0, 0,
                 controlFlags(enabled, highlighted, checked, false), accent)) return true;
         float radius = Math.min(16 * density, Math.min(width, height) / 2);
@@ -106,6 +109,7 @@ final class AuroraControlStyle {
 
     static boolean drawCheckMark(Canvas c, Paint p, float left, float top, float width, float height, float density,
                                  boolean checked, boolean enabled, int accent, int foreground) {
+        if (!megler.NativeUi.enabled()) return false;
         if (c.drawAuroraNativeControl(megler.Gfx.CONTROL_CHECKBOX, left, top, width, height, checked ? 1 : 0, 0,
                 controlFlags(enabled, false, checked, false), accent)) return true;
         float radius = Math.min(12 * density, Math.min(width, height) / 2);
@@ -124,11 +128,13 @@ final class AuroraControlStyle {
 
     static boolean drawProgress(Canvas c, Paint p, float width, float height, float density, float progress,
                                 float secondary, boolean enabled, int accent, int foreground) {
+        if (!megler.NativeUi.enabled()) return false;
         return drawProgress(c, p, width, height, density, progress, secondary, enabled, accent, foreground, true);
     }
 
     static boolean drawProgress(Canvas c, Paint p, float width, float height, float density, float progress,
                                 float secondary, boolean enabled, int accent, int foreground, boolean nativeControl) {
+        if (!megler.NativeUi.enabled()) return false;
         if (nativeControl && c.drawAuroraNativeControl(megler.Gfx.CONTROL_PROGRESS, 0, 0, width, height, progress, secondary,
                 controlFlags(enabled, false, false, false), accent)) return true;
         float thickness = Math.min(height, 6 * density);
@@ -154,6 +160,7 @@ final class AuroraControlStyle {
     static boolean drawSeekBar(Canvas c, Paint p, float left, float width, float centerY,
                                float thumbWidth, float thumbHeight, float density, float progress, float secondary,
                                boolean enabled, boolean highlighted, int accent, int foreground) {
+        if (!megler.NativeUi.enabled()) return false;
         if (c.drawAuroraNativeControl(megler.Gfx.CONTROL_SLIDER, left, centerY - thumbHeight / 2,
                 width, thumbHeight, progress, secondary, controlFlags(enabled, highlighted, false, false), accent))
             return true;
@@ -192,6 +199,7 @@ final class AuroraControlStyle {
 
     static boolean drawButton(Canvas c, Drawable background, float width, float height,
                               boolean enabled, boolean highlighted, int accent) {
+        if (!megler.NativeUi.enabled()) return false;
         if (background == null || width <= 0 || height <= 0) return false;
         Drawable current = background.getClass() == StateListDrawable.class ? background.getCurrent() : background;
         if (background.getColorFilter() != null || background.meglerTintList() != null ||
@@ -240,6 +248,7 @@ final class AuroraControlStyle {
     }
 
     static boolean drawNativeHighlight(Canvas c, float left, float top, float right, float bottom, int accent) {
+        if (!megler.NativeUi.enabled()) return false;
         return right > left && bottom > top &&
                 c.drawAuroraNativeControl(megler.Gfx.CONTROL_BACKGROUND, left, top, right - left, bottom - top,
                         0, 0, controlFlags(true, true, false, false), accent);
@@ -247,6 +256,7 @@ final class AuroraControlStyle {
 
     static boolean drawTextField(Canvas c, Paint p, float width, float height, float density,
                                  boolean enabled, boolean focused, int foreground, int accent) {
+        if (!megler.NativeUi.enabled()) return false;
         float thickness = Math.min(height, (focused ? 2 : 1) * density);
         if (width <= 0 || height <= 0 || density <= 0 || thickness <= 0 ||
                 Float.isNaN(width) || Float.isInfinite(width) || Float.isNaN(height) ||
@@ -267,6 +277,7 @@ final class AuroraControlStyle {
 
     static boolean drawSpinner(Canvas c, Paint p, float width, float height, float indicatorSpace,
                                float density, boolean rtl, boolean enabled, boolean highlighted, int foreground, int accent) {
+        if (!megler.NativeUi.enabled()) return false;
         if (c.drawAuroraNativeControl(megler.Gfx.CONTROL_COMBOBOX, 0, 0, width, height, 0, 0,
                 controlFlags(enabled, highlighted, false, rtl), accent)) return true;
         if (width <= 0 || height <= 0 || density <= 0 || indicatorSpace < 8 * density || indicatorSpace > width)
@@ -292,6 +303,7 @@ final class AuroraControlStyle {
     }
 
     static boolean drawBusy(Canvas c, Paint p, float width, float height, long elapsed, boolean enabled, int color) {
+        if (!megler.NativeUi.enabled()) return false;
         float size = Math.min(width, height);
         if (size <= 0) return false;
         float cx = width / 2, cy = height / 2, orbit = size * 0.34f, dot = size * 0.055f;
@@ -308,6 +320,7 @@ final class AuroraControlStyle {
 
     static boolean drawIndeterminate(Canvas c, Paint p, float width, float height, float density, long elapsed,
                                      boolean enabled, int color) {
+        if (!megler.NativeUi.enabled()) return false;
         float thickness = Math.min(height, 6 * density);
         if (width <= 0 || thickness <= 0) return false;
         float top = (height - thickness) / 2, radius = thickness / 2;

@@ -511,7 +511,9 @@ public class NotificationManager {
     public NotificationManager(android.content.Context p0) {
         mOwnPackage = p0 != null && megler.Native.packageName().equals(p0.getPackageName());
     }
-    public static android.app.NotificationManager from(android.content.Context p0) { return null; }
+    public static NotificationManager from(android.content.Context context) {
+        return (NotificationManager) context.getSystemService(android.content.Context.NOTIFICATION_SERVICE);
+    }
     public static android.app.INotificationManager getService() { return null; }
     public static void invalidateNotificationChannelCache() {}
     public static void invalidateNotificationChannelGroupCache() {}

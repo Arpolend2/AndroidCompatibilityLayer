@@ -15,10 +15,11 @@ public class Canvas {
     private static final Paint sBitmapPaint = null;
 
     public Canvas() {}
-    public Canvas(Bitmap b) { setBitmap(b); }
+    public Canvas(Bitmap b) { attachBitmap(b); }
     public long meglerNative() { return mNative; }
 
-    public void setBitmap(Bitmap b) {
+    public void setBitmap(Bitmap b) { attachBitmap(b); }
+    private void attachBitmap(Bitmap b) {
         if (mNative != 0) { megler.Gfx.cvFree(mNative); mNative = 0; }
         mBitmap = b;
         if (b != null) {
@@ -28,7 +29,7 @@ public class Canvas {
         }
     }
     /** Megler: done with this canvas (its native state is freed; the bitmap is kept). */
-    public void meglerRelease() { setBitmap(null); }
+    public void meglerRelease() { attachBitmap(null); }
     @Override protected void finalize() throws Throwable { if (mNative != 0) megler.Gfx.cvFree(mNative); mNative = 0; super.finalize(); }
 
     public boolean isHardwareAccelerated() { return false; }

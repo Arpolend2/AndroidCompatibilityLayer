@@ -386,7 +386,7 @@ static MG_HOSTCB void unity_main(void *arg)
         call("nativePause", "()Z", NULL);
     }
     if (player_native("nativeDone", NULL)) call("nativeDone", "()Z", NULL);
-    mg_run_ended(0, "stopped");
+    mg_run_ended(0, mg_run_stopped_reason());
 }
 
 /* ------------------------------------------------- the Java the engine calls */
@@ -875,6 +875,9 @@ static const mg_jhle g_unity_java[] = {
     { "android/view/InputDevice", "getDevice", NULL, ret_null },
     { "com/unity3d/player/HFPStatus", "requestHFPStat", NULL, ret_void },
     { "java/lang/Object", "requestHFPStat", NULL, ret_void },
+    /* (Unity 6 clears it as it sets its audio up: there is no Bluetooth hands-free profile to have asked for.) */
+    { "com/unity3d/player/HFPStatus", "clearHFPStat", NULL, ret_void },
+    { "java/lang/Object", "clearHFPStat", NULL, ret_void },
     { "java/lang/StringBuilder", "append", NULL, sb_append },
     { "java/lang/StringBuilder", "toString", NULL, sb_to_string },
     { "android/content/res/AssetManager", "open", NULL, assets_open },
@@ -1329,5 +1332,5 @@ static void un_stop(void) { mg_atomic_xchg(&U.stop, 1); }
 static void un_resize(void) { mg_atomic_xchg(&U.resized, 1); }
 
 const mg_driver mg_driver_unity = {
-    "unity", un_start, un_touch, un_key, un_set_paused, un_set_focused, un_stop, NULL, un_resize,
+    "unity", un_start, un_touch, un_key, un_set_paused, un_set_focused, un_stop, NULL, un_resize, NULL, NULL, NULL, NULL,
 };

@@ -84,7 +84,9 @@ typedef struct {
 
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
+#define PT_INTERP 3
 #define PT_NOTE 4
+#define PT_PHDR 6
 #define PT_TLS 7
 #define PT_GNU_RELRO 0x6474e552u
 #define PT_ARM_EXIDX 0x70000001u
@@ -117,6 +119,7 @@ typedef struct {
 #define DT_REL 17
 #define DT_RELSZ 18
 #define DT_PLTREL 20
+#define DT_DEBUG 21
 #define DT_JMPREL 23
 #define DT_INIT_ARRAY 25
 #define DT_FINI_ARRAY 26
@@ -127,6 +130,8 @@ typedef struct {
 #define DT_RELRSZ 35
 #define DT_RELR 36
 #define DT_GNU_HASH 0x6ffffef5
+#define DT_FLAGS_1 0x6ffffffb
+#define DF_1_GLOBAL 0x2
 #define DT_ANDROID_REL 0x6000000f
 #define DT_ANDROID_RELSZ 0x60000010
 #define DT_ANDROID_RELA 0x60000011

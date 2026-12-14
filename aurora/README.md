@@ -852,12 +852,16 @@ mouse events from touch. Stealing either grab cancels the Android contacts,
 and ending the touch sequence releases the mouse grab. Coordinates use
 the displayed image bounds in portrait and landscape. Synthetic mouse events
 from those touches are ignored to avoid duplicate gestures.
-The mouse
-Back button invokes Android Back. Wheel
-input is approximated by short touch swipes; it works only where an app
-responds to touch scrolling and may not behave like a native mouse wheel.
-Hover, secondary and middle buttons, and Android mouse-specific events are
-not supported. Test physical mouse input on the device.
+The mouse Back button invokes Android Back. Java guests receive wheel input
+as Android mouse scroll events with both axes and modifiers, not as touches.
+Real mouse hover reaches Java views in direct and embedded previews, with exit
+on leaving the displayed frame or when a press takes over. It is not sent by
+touch-generated mouse events or forwarded to NativeActivity, Unity or native CEF.
+The pointer is mapped through the visible surface in either orientation.
+The standard scrolling widgets and native CEF WebView accept these events.
+Backends without a generic wheel route retain the short touch-swipe fallback.
+Hover and secondary and middle buttons are not supported. Physical input on
+an Aurora device is not yet verified.
 Image decoding and encoding use Qt's image codecs, including PNG and JPEG
 when the corresponding plugins are installed.
 Ordinary Android-rendered fields still use the keyboard bridge's committed text
@@ -1056,6 +1060,17 @@ the reason, and `Silica widget ProgressCircle active` once a circle is shown.
 The schema was checked on the host against Material 1.4.0, 1.6.1, 1.9.0, 1.12.0
 and 1.13.0; device appearance and acceptance of the clipped linear capture
 still need checking.
+Compose accessibility-backed check boxes, radio buttons, switches, sliders
+and progress indicators can also request the corresponding Silica controls in
+native scene composition. Recognition is restricted to standard accessibility
+classes, fully visible draw modifiers with bounds matching their semantics,
+and controls without merged text. Buttons, fields, clipped controls and
+unknown semantics retain Compose drawing. The hook wraps only
+the individual Compose draw modifier, leaving its state, accessibility actions
+and Android input in control. RangeInfo values are retained by the framework
+accessibility bridge. Synthetic host tests cover state and range mapping, but
+real Compose draw structure, layout behavior and device appearance have not
+been verified.
 The back gesture starts only at the screen edge, allowing horizontal swipes
 elsewhere in the app. Aurora Store uses a 16 dp edge zone; other apps use 32 dp.
 After a completed gesture, the preview waits for the Android Back result, then
@@ -1120,6 +1135,24 @@ when the RPM is created and cannot be changed afterward; system language,
 theme and location are resolved by the standalone app at each start.
 Changes otherwise take effect the next time an app is opened. The default
 surface size is native.
+**Android elements only** (`runtime/androidUiOnly`, on by default when no
+preference has been saved) turns off
+every native Aurora replacement of the app's UI: native control drawing, menus,
+popups, dialogs and pickers, toasts, app bars and pulley menus, native text
+overlays, Aurora theme icons and Aurora's system WebView. Apps then draw Android's
+own elements and `android.webkit` selects the retained Android Chromium provider
+(see "Retained legacy Android provider"). The value is read once per app process,
+so it applies the next time an app is opened; a running app is not switched.
+Standalone RPMs capture it when created (the RPM cache key includes it); recreate
+the RPM to change it. Some phone services stay Aurora's because the Android
+runtime has no Android counterpart to return to: the keyboard (no Android IME),
+the file, photo and camera pickers (no DocumentsUI, photo picker or camera app;
+`megler.Pickers` answers intents that would otherwise throw
+`ActivityNotFoundException`), the camera hardware backend and notifications.
+The edge-swipe back gesture stays, but its preview shows the synthetic glass
+background instead of a previous-screen or blurred frame (`Back preview: Android
+elements only, glass instead of frame preview`). The app's log records `ACL native-ui: ...`,
+the core log `phone: native Aurora UI is on|off`.
 Device location uses Qt Positioning and the Aurora Location permission.
 Its source, device permissions and updates require verification on Aurora.
 The host permission is shared with the Android guest; it does not provide
@@ -1261,9 +1294,17 @@ and notices must be considered before redistributing a package.
 
 ## Android System WebView
 
-Android `WebViewFactory` selects `AuroraWebViewFactoryProvider`. The original
-Android Chromium loader and sources remain present, but are not selected and
-are not an automatic fallback. An unavailable native host is reported explicitly.
+When **Android elements only** is disabled, Android `WebViewFactory` selects
+`AuroraWebViewFactoryProvider`. The original Android Chromium loader and sources
+remain present but are not an automatic fallback. When **Android elements only**
+is enabled (the default for a new preference), it routes `WebViewFactory` to the retained Android Chromium provider
+(log `ACL native-ui off: Android Chromium WebView provider selected`). Its
+`app/webview/webview.apk` (AOSP Chromium 128, SHA-256-pinned in `CMakeLists.txt`
+for aarch64 and armv7) and plat-support stub are installed with the package into
+the shared runtime `appmanager/android-runtime` used by the manager and current
+standalone RPMs; only a root without that APK (for example an old standalone
+RPM with an embedded runtime) fails WebView creation explicitly.
+An unavailable native host is reported explicitly.
 The Java session forwards navigation, load/progress/title callbacks and
 `evaluateJavascript` replies. UI operations 9–11 create, update and close one
 system browser per request ID, including across embedded preview IPC. The browser
@@ -1285,6 +1326,18 @@ Only the URL overload is supported: Aurora's filter does not expose HTTP method,
 headers or frame identity, so the bridge does not fabricate a full navigation
 `WebResourceRequest`. Custom URI schemes can be handled by the app's callback;
 the browser itself never launches external handlers or loads host files.
+
+AndroidX `WebViewCompat.addWebMessageListener` (feature `WEB_MESSAGE_LISTENER`,
+used e.g. by YouTube's `youtubewebview` consent bridge) is supported through
+the overlay glue `android.webkit.AuroraSupportLib`, returned by
+`org.chromium.support_lib_glue.SupportLibReflectionUtil`. Origin rules are
+validated as on Android and checked both in the page and in Java; string
+messages and `JavaScriptReplyProxy.postMessage` replies are delivered on the
+WebView's Looper. Limitations: main frame only, injection at load start and
+document availability rather than a true document-start script, no
+transferred ports or `ArrayBuffer` payloads, and no other AndroidX features.
+While the legacy Chromium provider is selected, this framework glue hides the
+WebView APK's own glue, so AndroidX features are reported as unavailable.
 
 Android `CookieManager` uses the launcher's global CEF 126 cookie store, including
 HttpOnly cookies. Set/get/has, remove-all, remove-session and flush operations
@@ -1326,14 +1379,17 @@ CEF library, without starting a second engine or scanning an APK. An explicit
 or `""` restores the Android UA, not Aurora's desktop UA. The manager's
 feedback form and the legacy Android provider are unchanged.
 
-All Aurora-backed views use the system browser profile. Per-view setters for
-JavaScript, image loading and third-party cookies do not write global switches
-or prevent navigation. The three getters query Aurora's ready preferences
-directly via the host, even while the Android UI thread is waiting. A lost
-host or a 1.5-second readiness timeout reports an unavailable profile instead
-of reporting a made-up value. Other unsupported setters log the setting name
-once per view, not its value; getters for unobservable engine policies report
-that they are unsupported. No TLS exceptions or host-file access are granted.
+All Aurora-backed views use the system browser profile. The ACL native WebView
+keeps third-party cookies enabled in that shared profile to support apps that
+depend on cross-site consent and authentication flows. This is a global Aurora
+WebView setting rather than a per-view policy; other views using the same
+engine profile receive the same setting. JavaScript and image-loading getters
+query Aurora's ready preferences directly via the host, even while the Android
+UI thread is waiting. A lost host or a 1.5-second readiness timeout reports an
+unavailable profile instead of reporting a made-up value. Other unsupported
+setters log the setting name once per view, not its value; getters for
+unobservable engine policies report that they are unsupported. No TLS
+exceptions or host-file access are granted.
 
 WebView commands and native text events use a length-delimited UTF-8 payload
 of up to 1 MiB across embedded preview IPC; other JSON control messages keep
@@ -1343,6 +1399,12 @@ events while app callbacks synchronously read cookies/settings. Oversized
 JavaScript results complete the individual callback with `null`. The navigation
 filter admits HTTP(S), `about:blank` and opaque HTML documents, not local
 files; this is not a subresource interceptor or an Android `INTERNET` check.
+The Aurora navigation callback does not expose the HTTP method. Form submissions
+are observed for diagnostics only and do not bypass the Android navigation
+callback. Main-frame page diagnostics report trusted clicks, script errors,
+unhandled promise rejections, and failed fetch/XHR resource timing statuses after
+a click. They omit URLs, page text, request bodies and exception messages; request
+timing diagnostics are limited to eight failures within 20 seconds of a click.
 
 `postUrl` supports UTF-8 URL-encoded form bodies through a generated form;
 invalid bodies fall back to GET with a warning and JavaScript is required.
@@ -1391,8 +1453,9 @@ Megler mounts the selected root at the guest path `/system`. Rebuilding
 
 ### Retained legacy Android provider
 
-The following describes the preserved Android Chromium loader, not the selected
-Aurora provider. For Aurora aarch64 the primary ABI is `arm64-v8a` (the bundled
+The following describes the preserved Android Chromium loader, selected when
+**Android elements only** is enabled rather than the Aurora provider.
+For Aurora aarch64 the primary ABI is `arm64-v8a` (the bundled
 `lib/libjavacore.so` is ELF64/AArch64). This loader expects a standalone provider
 APK at `app/webview/webview.apk` inside the selected root, visible to Android as
 `/system/app/webview/webview.apk`. It must contain `classes.dex`, its compiled

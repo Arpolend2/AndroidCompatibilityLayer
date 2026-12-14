@@ -6,6 +6,9 @@ The Android `View` implementation retains accessibility heading and pane-title
 metadata and exposes an accessibility provider supplied by its delegate.
 `AccessibilityNodeInfo` retains virtual-child references, bounds, collection
 metadata and actions, and can dispatch an action to its source provider.
+`RangeInfo` also retains its type, minimum, maximum, and current value,
+including an indeterminate range. This preserves range semantics for future
+Compose progress and slider bridges; it does not substitute their drawing.
 The `Native scene semantics: View metadata available` overlay line means only
 that a View supplied heading/pane metadata or a delegate supplied a provider;
 it does not indicate that a Compose tree was traversed or rendered.
@@ -412,6 +415,17 @@ BusyIndicator (18) and ProgressBar (19) markers and add a ProgressCircle marker
 (20, value in [0, 1], secondary 0) mapped to a square Silica `ProgressCircle`
 centred in the marker rectangle; the Silica scene test checks it in portrait
 and landscape, and the host rejects out-of-range values.
+Compose draw modifiers with matching accessibility bounds can also emit
+existing Silica control markers for check boxes, radio buttons, switches,
+sliders, and determinate or indeterminate progress indicators. The bridge
+requires an exact standard accessibility class and a fully visible, unlabelled
+draw scope whose size matches its semantics bounds; unsupported, clipped,
+merged-label, or unknown nodes keep their Compose drawing. It wraps only the
+individual draw modifier, leaving Compose state, accessibility actions and
+Android input in control. RangeInfo values are retained by the framework
+accessibility bridge. This is host-tested against synthetic semantic cases;
+real Compose layouts, their draw-node structure and device rendering remain
+unverified. Buttons and text fields are not substituted.
 Native EGL/video frames can enter the ordered scene via the existing
 `drawTexture` path when EGLImage capture/import succeeds; the host screenshot
 test exercises a synthetic EGL frame, not the applications' actual media
@@ -474,7 +488,7 @@ input. Bandcamp 1.0.8 was launched on an Aurora device but failed before
 Android startup because the scene did not publish its GLES context. Store
 1.0.0 could not be launched because its desktop ApplicationName still named
 Bandcamp. The later visible device screens do not establish complete drawing,
-input functionality, or Compose native-control coverage; the Bandcamp
+input functionality, or broad Compose native-control coverage; the Bandcamp
 performance comparison above does not establish Store performance. The Store APK copied for analysis had SHA-256
 `8de3fee45516ceff15564606adc63e1032c9460c49521aa0c2fee9065d0424a1`,
 package `com.aurora.store`, version `4.8.5` (versionCode `77`). It was

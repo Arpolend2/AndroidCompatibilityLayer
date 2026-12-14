@@ -20,6 +20,12 @@ public slots:
         service.properties.insert(QStringLiteral("State"), QStringLiteral("online"));
         service.properties.insert(QStringLiteral("Type"), QStringLiteral("wifi"));
         service.properties.insert(QStringLiteral("Favorite"), true);
+        service.properties.insert(QStringLiteral("Metered"), true);
+        service.properties.insert(QStringLiteral("Roaming"), false);
+        service.properties.insert(QStringLiteral("Nameservers"),
+                                  QStringList{QStringLiteral("192.0.2.53"), QStringLiteral("2001:4860:4860::8888")});
+        service.properties.insert(QStringLiteral("Ethernet"),
+                                  QVariantMap{{QStringLiteral("Interface"), QStringLiteral("wlp1s0")}});
         return ConnmanServices() << service;
     }
 };
@@ -50,6 +56,11 @@ int main(int argc, char **argv)
     assert(reply.value().size() == 1);
     const ConnmanRoute route = connmanRoute(reply.value());
     assert(route.valid && route.online && route.favorite && route.type == QLatin1String("wifi"));
+    assert(route.metered.type() == QVariant::Bool && route.metered.toBool());
+    assert(route.roaming.type() == QVariant::Bool && !route.roaming.toBool());
+    assert(route.interfaceName == QLatin1String("wlp1s0"));
+    assert(route.dnsServers == (QStringList() << QStringLiteral("192.0.2.53")
+                                               << QStringLiteral("2001:4860:4860::8888")));
 }
 
 #include "network_connman_dbus_test.moc"

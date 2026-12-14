@@ -98,6 +98,12 @@ static void ctx_getSystemService(mg_jcall *c)
     snprintf(cls, sizeof(cls), "megler/service/%s", name ? name : "unknown");
     c->ret.l = permanent(mg_jni_new_object(cls));
 }
+/*
+ * Activity.getWindowManager(), which has no argument: the window service, as getSystemService("window") gives it. It went to
+ * getSystemService's handler, which took a name from an argument there is not, and handed out "megler/service/unknown",
+ * on which Unity 6's frame pacing asked getDefaultDisplay() and was told null (Muv-Luv Girls Garden X).
+ */
+static void activity_getWindowManager(mg_jcall *c) { c->ret.l = permanent(mg_jni_new_object("megler/service/window")); }
 static void ctx_getClassLoader(mg_jcall *c) { c->ret.l = permanent(mg_jni_new_object("java/lang/ClassLoader")); }
 static void ctx_checkPermission(mg_jcall *c) { c->ret.i = 0; }    /* PERMISSION_GRANTED */
 static void ctx_getIntent(mg_jcall *c) { c->ret.l = permanent(mg_jni_new_object("android/content/Intent")); }
@@ -477,7 +483,7 @@ static const mg_jhle g_android[] = {
     CONTEXT_METHODS("android/content/Context"),
     { "android/app/Activity", "getWindow", NULL, ctx_getWindow },
     { "android/app/Activity", "getIntent", NULL, ctx_getIntent },
-    { "android/app/Activity", "getWindowManager", NULL, ctx_getSystemService },
+    { "android/app/Activity", "getWindowManager", NULL, activity_getWindowManager },
     { "android/app/Activity", "runOnUiThread", NULL, ret_void },
     { "android/app/Activity", "setRequestedOrientation", NULL, activity_setRequestedOrientation },
     { "android/app/Activity", "getRequestedOrientation", NULL, activity_getRequestedOrientation },
@@ -797,6 +803,8 @@ mg_jobj *mg_jni_android_setup(const char *activity_class, const char *package, c
     v.l = permanent(mg_jni_new_string(mg_fs_internal_dir())); mg_jni_set_field(g_app_info, "dataDir", 'L', v);
     v.j = 0; v.i = 28; mg_jni_set_field(g_app_info, "targetSdkVersion", 'I', v);
     v.j = 0; v.i = 28; mg_jni_set_static("android/os/Build$VERSION", "SDK_INT", 'I', v);
+    /* (0 on a release build of Android, as Android 9's is: a preview's revision. Unity 6 reads it beside SDK_INT.) */
+    v.j = 0; v.i = 0; mg_jni_set_static("android/os/Build$VERSION", "PREVIEW_SDK_INT", 'I', v);
     v.j = 0; v.l = permanent(mg_jni_new_string("9")); mg_jni_set_static("android/os/Build$VERSION", "RELEASE", 'L', v);
     v.l = permanent(mg_jni_new_string(mg_sysprop("ro.product.model"))); mg_jni_set_static("android/os/Build", "MODEL", 'L', v);
     v.l = permanent(mg_jni_new_string(mg_sysprop("ro.product.manufacturer"))); mg_jni_set_static("android/os/Build", "MANUFACTURER", 'L', v);

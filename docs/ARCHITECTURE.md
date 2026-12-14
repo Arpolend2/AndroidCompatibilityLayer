@@ -511,16 +511,31 @@ This passes under qemu; the Instagram run on Windows still needs verification.
 ## Loading a library
 
 `ld/mg_ld.c` follows Android's linker where that decides whether a library works: an
-import is looked up first in the importing library's own scope (itself, then its
-`DT_NEEDED` closure breadth-first) and only then in the system; dependencies are
-mapped, relocated and initialised first; initialisers get `(argc, argv, envp)`.
+import can resolve in the namespace's global group (`RTLD_GLOBAL` or
+`DF_1_GLOBAL`), the importing library and its breadth-first `DT_NEEDED` closure,
+or a system shim. A weak import can also bind to the already loaded part of
+its root load group, but never to an unrelated local library. Strong imports
+retain the namespace-wide compatibility fallback. Dependencies are mapped,
+relocated and initialised first; initialisers get `(argc, argv, envp)`.
 
 One reservation holds `[island] image [island]`. Segments are committed read-write,
 filled, relocated (REL, Android's packed APS2, RELR) and patched, and then each gets
 its final protection: text becomes execute-read. Nothing is written to it again.
+Standalone libraries and stored APK entries are read by offset, without
+allocating another buffer as large as the file; compressed APK entries are
+inflated into a buffer. This port still copies and patches the load segments
+before execution rather than demand-refilling the ELF's text.
 That order is what the app container allows: with the `codeGeneration` capability,
 `VirtualProtectFromApp` turns a committed read-write page into an executable one,
 and never both at once.
+
+The guest's synthetic `app_process` metadata is a read-only ELF image. Its
+program headers are shared by the initial stack's auxiliary vector,
+`getauxval`, `/proc/self/auxv`, `/proc/self/maps`, and the first
+`dl_iterate_phdr` entry. `/proc/self/stat` points back to the same initial
+stack. `DT_DEBUG` anchors an append-only list of guest ELF libraries once
+they have been sealed. It does not publish an executable `app_process` file
+or represent the still-direct system shims as mapped ELF libraries.
 
 An island is the library's own bit of executable memory, within a branch's reach
 (16 MB) of its text: the thread-pointer trampolines, the PLT thunks, and a stub for
@@ -813,6 +828,12 @@ EGL is the core's too: its display (made on the layer's service thread), its
 configuration rules (no 10-bit configurations), contexts made without a
 configuration where ANGLE allows it (all but OpenGL ES 1's, below).
 
+On Aurora, recognized Adreno hardware names from Mesa, Turnip or ANGLE are
+presented to apps as `Adreno (TM) <model>` with vendor `Qualcomm`. This only
+changes the two GLES strings; it does not switch drivers or claim a different
+version or extension. Native Chromium/WebView libraries still see the
+driver's original strings.
+
 **The GLES classes** (`android.opengl.GLES10` to `GLES32`) declare 832 native
 methods in the framework. They are mechanical and generated:
 `tools/gles-natives.py` reads the framework's Java declarations and Khronos' C
@@ -1053,6 +1074,9 @@ one size: so the app's `EGLSurface` for such a window is an entry of the
 layer's (`ndk/mg_egl.c`), which stands for the window's pbuffer now; a swap
 that finds the size changed makes a new pbuffer, current in the old one's
 place, and EGL's calls that take a surface are given whichever it stands for.
+For a live view window, `eglQuerySurface(EGL_WIDTH/EGL_HEIGHT)` reads the
+current window buffer geometry, including any `ANativeWindow_setBuffersGeometry`
+override, without waiting for or triggering that swap.
 A `SurfaceTexture`'s `Surface` (a `TextureView`'s) has a window of the texture
 the same way; its EGL surface is a pbuffer on no layer, whose frame is read
 back at each swap and handed to the texture in memory, as Java's EGL on a
@@ -1060,14 +1084,25 @@ back at each swap and handed to the texture in memory, as Java's EGL on a
 
 ## Sound
 
-An app's PCM goes through OpenSL ES buffer queues; `ndk/mg_opensles.c` is the object
+An app's PCM goes through OpenSL ES buffer queues. Each player enforces the
+capacity requested in its buffer-queue locator (up to the mixer's 64 entries),
+and returns `SL_RESULT_BUFFER_INSUFFICIENT` when full. A zero capacity retains
+the compatibility default. `ndk/mg_opensles.c` is the object
 model and `ndk/mg_audio.c` a mixer. Each player is a voice: a queue of the app's own
 buffers in the app's own format. One thread mixes the playing voices to 16-bit
-stereo at 44.1 kHz, ten milliseconds at a time, calls each player's "buffer done"
-callback (where apps queue the next buffer, as from Android's audio thread), and
-hands the result to the shell's output, which paces it. With no output the queues
+stereo at 44.1 kHz, ten milliseconds at a time. A voice gives back each completed buffer
+and invokes its callback without the mixer lock before reading any sample
+from the next buffer. To resample across a boundary it copies the last sample
+before the callback, then reads the next one after it; a callback can refill,
+clear or stop the queue without a stale buffer pointer. The shell's output
+paces the mixer. With no output the queues
 are still consumed in real time, so an app that paces itself by its audio callbacks
 keeps running.
+
+Java `AudioTrack` watches the mixer's consumed-frame position while playing.
+It posts marker and periodic notifications to the listener's Handler, or the
+construction Looper with main-Looper fallback. Pause suspends the watch; stop
+resets its position thresholds, and release cancels pending callbacks.
 
 *Proven:* a guest playing three buffers at 22050 Hz mono through the callback chain
 arrives as the right number of frames at the right level on both channels.
@@ -1700,6 +1735,28 @@ way Windows answered. **Settings › Check the Folders** runs it, and so does a
 package built with `tools/build-appx.sh arm --auto storage`, into
 `megler-auto.log`.
 
+**Named pipes (FIFO).** `mkfifo`, `mkfifoat`, `mknod` and `mknodat` can create
+a persistent FIFO node in the app's private data, not in shared storage or
+foreign paths. The node is identified by its open backing file, not by its
+pathname: renaming it preserves the open pipe, and removing and recreating it
+does not reuse the old pipe. The backing file contains metadata only. Pipe
+contents live in the guest descriptor layer and disappear with the last open
+end. This is not a host FIFO and does not connect separate runtime processes.
+
+Blocking open pairs readers and writers through the guest's interruptible wait
+mechanism. The same descriptor layer handles nonblocking open, EOF, broken
+pipe, `FIONREAD`, `poll`/`select` and epoll. Stat and directory listings report
+the FIFO type. Legacy and `*at` raw syscall numbers are generated from the
+Android NDK ABI headers.
+
+**SQLite I/O diagnostics.** The log includes up to 40 warnings per runtime
+for failed or short writes, failed resize or flush, mutation of an open
+database's path, and locks issued by different loaded images on the same
+file. An extensionless file is recognized when it uses SQLite lock bytes;
+the lock request's guest ABI selects the offset width and alignment.
+Warnings do not change lock or flush semantics. Routine WAL/SHM/journal
+removal is not a warning.
+
 **Watches (inotify).** `inotify_init`, `inotify_init1`, `inotify_add_watch`
 and `inotify_rm_watch`, in the C library and by number, give a descriptor that
 reads the events of what the app's own calls do to the files and directories
@@ -1758,7 +1815,9 @@ datagram's ICMP refusal, as Windows otherwise would on the next receive. A
 refused connection to the machine's own address is refused at once (Windows
 retransmits the opening segment twice first, a second or more). Linux's
 `SO_REUSEADDR` is kept and not given its Windows meaning (which lets a second
-socket take a port another listens on). A failed connection's error is said
+socket take a port another listens on). On Aurora the guest's `SO_REUSEPORT`
+is read and written on the Linux socket; opted-in UDP sockets can share a
+port without admitting an exclusive bind. A failed connection's error is said
 once. A datagram larger than the buffer is cut short and said so with
 `MSG_TRUNC`, where Windows calls it an error.
 
@@ -1769,6 +1828,12 @@ it -- need no network. With no type asked for, every address comes once as a
 datagram entry and once as a stream entry, as bionic gives them.
 `getnameinfo`, the `gethostby*` calls, `inet_pton`/`inet_ntop` (IPv6 written
 as bionic writes it), services and protocols by name are there too.
+
+On Aurora, the native multinetwork calls validate handles against the
+published default bearer; zero selects the system default.
+`android_setsocknetwork` checks the open Internet socket, and the process
+and DNS setters retain separate selections. Neither changes the host routing
+table or pins an interface. Resolver traffic still uses the host resolver.
 
 **Interfaces** are the host's (`GetAdaptersAddresses`) under the names an
 Android phone gives them: `lo`, `wlan0`, `eth0`, `rmnet0`, each with a link

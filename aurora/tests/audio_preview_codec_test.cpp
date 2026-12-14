@@ -3,6 +3,7 @@
 #include "../audio_output.h"
 #include "../camera_host.h"
 #include "../bluetooth_host.h"
+#include "../wifi_host.h"
 #include "../install_request_host.h"
 #include "../picker_host.h"
 #include "../preview_keyboard.h"
@@ -20,6 +21,8 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFocusEvent>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QQuickWindow>
@@ -44,6 +47,8 @@
 
 static bool codecConfigured;
 static std::vector<int> keys;
+struct RecordedPhysicalKey { int code; bool down; int repeat; int meta; int scan; };
+static std::vector<RecordedPhysicalKey> recordedPhysicalKeys;
 static megler_run_config runConfig;
 static bool notifyGuestExit()
 {
@@ -85,6 +90,9 @@ static bool startTestPlayer(PreviewPlayer &player)
 }
 struct RecordedTouch { int phase; int pointer; float x; float y; };
 static std::vector<RecordedTouch> recordedTouches;
+struct RecordedMouse { int what; float x; float y; float amount; };
+static std::vector<RecordedMouse> recordedMice;
+static bool mouseSupported;
 static void *activityFrameUser;
 static megler_activity_frame_observer activityFrameObserver;
 static thread_local int activityFrameGeneration;
@@ -104,9 +112,143 @@ static void captureDiagnostic(QtMsgType, const QMessageLogContext &, const QStri
 class TestSurface : public PreviewSurface
 {
 public:
+    using PreviewSurface::keyPressEvent;
+    using PreviewSurface::keyReleaseEvent;
+    using PreviewSurface::focusOutEvent;
     using PreviewSurface::mousePressEvent;
+    using PreviewSurface::mouseMoveEvent;
     using PreviewSurface::mouseReleaseEvent;
+    using PreviewSurface::mouseUngrabEvent;
 };
+
+static bool checkPhysicalMouseButtons(PreviewPlayer &player)
+{
+    TestSurface surface;
+    surface.setWidth(400);
+    surface.setHeight(400);
+    surface.setPlayer(&player);
+    std::vector<unsigned int> pixels(400 * 400, 0xff000000);
+    runConfig.window.present_pixels(runConfig.window.user, pixels.data(), 400, 400, 400 * 4);
+    mouseSupported = true;
+    recordedTouches.clear();
+    recordedMice.clear();
+
+    QMouseEvent leftDown(QEvent::MouseButtonPress, QPointF(150, 150), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent leftMove(QEvent::MouseMove, QPointF(160, 170), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent leftUp(QEvent::MouseButtonRelease, QPointF(160, 170), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    surface.mousePressEvent(&leftDown);
+    surface.mouseMoveEvent(&leftMove);
+    surface.mouseReleaseEvent(&leftUp);
+    if (recordedMice.size() != 3 || recordedMice[0].what != MEGLER_MOUSE_BUTTONS ||
+        recordedMice[0].amount != MEGLER_BUTTON_PRIMARY || recordedMice[1].amount != MEGLER_BUTTON_PRIMARY ||
+        recordedMice[2].amount != 0 || recordedMice[2].x != 160 || recordedMice[2].y != 170 ||
+        !recordedTouches.empty()) return false;
+
+    recordedMice.clear();
+    QMouseEvent rightAlongside(QEvent::MouseButtonPress, QPointF(150, 150), Qt::RightButton,
+                               Qt::LeftButton | Qt::RightButton, Qt::NoModifier);
+    QMouseEvent middleAlongside(QEvent::MouseButtonPress, QPointF(150, 150), Qt::MiddleButton,
+                                Qt::LeftButton | Qt::RightButton | Qt::MiddleButton, Qt::NoModifier);
+    QMouseEvent rightUpWithOthers(QEvent::MouseButtonRelease, QPointF(150, 150), Qt::RightButton,
+                                  Qt::LeftButton | Qt::MiddleButton, Qt::NoModifier);
+    QMouseEvent middleUpWithLeft(QEvent::MouseButtonRelease, QPointF(150, 150), Qt::MiddleButton,
+                                 Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent leftUpAfterOthers(QEvent::MouseButtonRelease, QPointF(150, 150), Qt::LeftButton,
+                                  Qt::NoButton, Qt::NoModifier);
+    surface.mousePressEvent(&leftDown);
+    surface.mousePressEvent(&rightAlongside);
+    surface.mousePressEvent(&middleAlongside);
+    surface.mouseReleaseEvent(&rightUpWithOthers);
+    surface.mouseReleaseEvent(&middleUpWithLeft);
+    surface.mouseReleaseEvent(&leftUpAfterOthers);
+    const float expected[] = { MEGLER_BUTTON_PRIMARY, MEGLER_BUTTON_PRIMARY | MEGLER_BUTTON_SECONDARY,
+        MEGLER_BUTTON_PRIMARY | MEGLER_BUTTON_SECONDARY | MEGLER_BUTTON_TERTIARY,
+        MEGLER_BUTTON_PRIMARY | MEGLER_BUTTON_TERTIARY, MEGLER_BUTTON_PRIMARY, 0 };
+    if (recordedMice.size() != sizeof(expected) / sizeof(expected[0])) return false;
+    for (size_t i = 0; i < recordedMice.size(); ++i)
+        if (recordedMice[i].amount != expected[i]) return false;
+
+    recordedMice.clear();
+    QMouseEvent forwardDown(QEvent::MouseButtonPress, QPointF(150, 150), Qt::ForwardButton,
+                            Qt::ForwardButton, Qt::NoModifier);
+    surface.mousePressEvent(&forwardDown);
+    surface.mouseUngrabEvent();
+    if (recordedMice.size() != 2 || recordedMice[0].amount != MEGLER_BUTTON_FORWARD ||
+        recordedMice[1].amount != 0) return false;
+
+    mouseSupported = false;
+    recordedMice.clear();
+    recordedTouches.clear();
+    surface.mousePressEvent(&leftDown);
+    surface.mouseReleaseEvent(&leftUp);
+    return recordedMice.empty() && recordedTouches.size() == 2 &&
+        recordedTouches[0].phase == 0 && recordedTouches[1].phase == 2;
+}
+
+static bool checkPhysicalKeyboardKeys(PreviewPlayer &player)
+{
+    TestSurface surface;
+    surface.setPlayer(&player);
+    keys.clear();
+    recordedPhysicalKeys.clear();
+
+    QKeyEvent aDown(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier, 30, 0, 0, QStringLiteral("a"));
+    QKeyEvent aUp(QEvent::KeyRelease, Qt::Key_A, Qt::ControlModifier, 30, 0, 0, QStringLiteral("a"));
+    surface.keyPressEvent(&aDown);
+    surface.keyReleaseEvent(&aUp);
+
+    QKeyEvent bDown(QEvent::KeyPress, Qt::Key_B, Qt::NoModifier, 48, 0, 0, QStringLiteral("b"));
+    QKeyEvent bRepeatUp(QEvent::KeyRelease, Qt::Key_B, Qt::NoModifier, 48, 0, 0, QStringLiteral("b"), true, 1);
+    QKeyEvent bRepeatDown(QEvent::KeyPress, Qt::Key_B, Qt::NoModifier, 48, 0, 0, QStringLiteral("b"), true, 2);
+    QKeyEvent bUp(QEvent::KeyRelease, Qt::Key_B, Qt::NoModifier, 48, 0, 0, QStringLiteral("b"));
+    surface.keyPressEvent(&bDown);
+    surface.keyReleaseEvent(&bRepeatUp);
+    surface.keyPressEvent(&bRepeatDown);
+    surface.keyReleaseEvent(&bUp);
+
+    QKeyEvent leftDown(QEvent::KeyPress, Qt::Key_Left, Qt::ShiftModifier, 105, 0, 0);
+    QKeyEvent leftUp(QEvent::KeyRelease, Qt::Key_Left, Qt::NoModifier, 105, 0, 0);
+    surface.keyPressEvent(&leftDown);
+    QFocusEvent focusLost(QEvent::FocusOut, Qt::OtherFocusReason);
+    surface.focusOutEvent(&focusLost);
+    surface.keyReleaseEvent(&leftUp);
+
+    QKeyEvent tabDown(QEvent::KeyPress, Qt::Key_Tab, Qt::AltModifier | Qt::MetaModifier, 15, 0, 0);
+    QKeyEvent tabUp(QEvent::KeyRelease, Qt::Key_Tab, Qt::AltModifier | Qt::MetaModifier, 15, 0, 0);
+    surface.keyPressEvent(&tabDown);
+    surface.keyReleaseEvent(&tabUp);
+
+    QKeyEvent backDown(QEvent::KeyPress, Qt::Key_Back, Qt::NoModifier, 158, 0, 0);
+    QKeyEvent backUp(QEvent::KeyRelease, Qt::Key_Back, Qt::NoModifier, 158, 0, 0);
+    surface.keyPressEvent(&backDown);
+    surface.keyReleaseEvent(&backUp);
+
+    QKeyEvent interruptedBackDown(QEvent::KeyPress, Qt::Key_Back, Qt::NoModifier, 158, 0, 0);
+    QKeyEvent interruptedBackUp(QEvent::KeyRelease, Qt::Key_Back, Qt::NoModifier, 158, 0, 0);
+    surface.keyPressEvent(&interruptedBackDown);
+    surface.focusOutEvent(&focusLost);
+    surface.keyReleaseEvent(&interruptedBackUp);
+
+    QKeyEvent unknown(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, QStringLiteral("é"));
+    surface.keyPressEvent(&unknown);
+    const std::vector<int> expectedKeys = {29, -29, 30, 30, -30, 21, -21, 61, -61, 4, -4, 4};
+    if (keys != expectedKeys || recordedPhysicalKeys.size() != expectedKeys.size()) return false;
+    const RecordedPhysicalKey expected[] = {
+        {29, true, 0, MEGLER_META_CTRL, 30}, {29, false, 0, MEGLER_META_CTRL, 30},
+        {30, true, 0, 0, 48}, {30, true, 1, 0, 48}, {30, false, 0, 0, 48},
+        {21, true, 0, MEGLER_META_SHIFT, 105}, {21, false, 0, 0, 105},
+        {61, true, 0, MEGLER_META_ALT | MEGLER_META_META, 15},
+        {61, false, 0, MEGLER_META_ALT | MEGLER_META_META, 15},
+        {4, true, 0, 0, 158}, {4, false, 0, 0, 158}, {4, true, 0, 0, 158}
+    };
+    for (size_t i = 0; i < recordedPhysicalKeys.size(); ++i) {
+        const RecordedPhysicalKey &actual = recordedPhysicalKeys[i];
+        if (actual.code != expected[i].code || actual.down != expected[i].down ||
+            actual.repeat != expected[i].repeat || actual.meta != expected[i].meta ||
+            actual.scan != expected[i].scan) return false;
+    }
+    return true;
+}
 
 extern "C" bool megler_init(const megler_config *config)
 {
@@ -150,6 +292,7 @@ extern "C" void mg_java_close_shared_microg_client() {}
 extern "C" void mg_java_media_set_host(const megler_codec_host *) {}
 extern "C" void mg_java_media_set_checked_drain(bool (MEGLER_CB *)(void *, void *)) {}
 extern "C" bool megler_set_camera_capture_host(const megler_camera_capture_host *) { return true; }
+extern "C" void megler_nfc_set_host(const megler_nfc_host *) {}
 extern "C" bool megler_apk_describe_activities(const char *, const char *, const char *) { return false; }
 extern "C" bool megler_background_work_active() { return false; }
 extern "C" void megler_set_paused(bool paused) { pauseCalls.push_back(paused); }
@@ -159,6 +302,7 @@ int takeSharedMicrogStream(QDBusUnixFileDescriptor *, QString *error)
     return -1;
 }
 extern "C" void megler_set_locale(const char *locale) { localeSet = locale; }
+extern "C" void megler_set_native_ui(bool) {}
 extern "C" void megler_set_theme(uint32_t accent, bool dark) { themeAccent = accent; themeDark = dark; }
 extern "C" bool megler_run(const megler_run_config *config)
 {
@@ -191,6 +335,20 @@ extern "C" void megler_touch(int phase, int pointer, float x, float y)
     recordedTouches.push_back({phase, pointer, x, y});
 }
 extern "C" void megler_key(int code, bool down) { keys.push_back(down ? code : -code); }
+extern "C" void megler_key_event(int code, bool down, int repeat, int meta, int scan)
+{
+    keys.push_back(down ? code : -code);
+    recordedPhysicalKeys.push_back({code, down, repeat, meta, scan});
+}
+extern "C" bool megler_mouse_supported() { return mouseSupported; }
+extern "C" void megler_mouse(int what, float x, float y, float amount)
+{
+    recordedMice.push_back({what, x, y, amount});
+}
+extern "C" bool megler_scroll_supported() { return false; }
+extern "C" bool megler_scroll(float, float, float, float, int) { return false; }
+extern "C" bool megler_hover_supported() { return false; }
+extern "C" bool megler_hover(bool, float, float, int) { return false; }
 extern "C" int megler_back(unsigned, unsigned)
 {
     ++backCalls;
@@ -219,6 +377,8 @@ megler_microphone_host auroraMicrophoneHost()
 void auroraMicrophoneStop() { ++microphoneStops; }
 megler_camera_capture_host auroraCameraCaptureHost() { return {}; }
 megler_bluetooth_host auroraBluetoothHost() { return {}; }
+megler_nfc_host auroraNfcHost() { return {}; }
+megler_wifi_host auroraWifiHost() { return {}; }
 megler_sensor_host auroraSensorHost() { return {}; }
 megler_location_host auroraLocationHost() { return {}; }
 bool auroraLocationSetFixedLocation(double lat, double lon, float) { fixedLatitude = lat; fixedLongitude = lon; return true; }
@@ -599,6 +759,20 @@ int main(int argc, char **argv)
     LogChannel log;
     if (!log.available()) return 1;
     qputenv("ANDROID_COMPATIBILITY_LAYER_CORE_LOG_SOCKET", log.path().toLocal8Bit());
+    if (app.arguments().contains(QStringLiteral("--mouse-buttons"))) {
+        PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
+        if (!startTestPlayer(player)) return 1;
+        const bool passed = checkPhysicalMouseButtons(player);
+        std::fprintf(passed ? stdout : stderr, "Physical mouse buttons: %s\n", passed ? "passed" : "FAILED");
+        return passed ? 0 : 1;
+    }
+    if (app.arguments().contains(QStringLiteral("--physical-keyboard"))) {
+        PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
+        if (!startTestPlayer(player)) return 1;
+        const bool passed = checkPhysicalKeyboardKeys(player);
+        std::fprintf(passed ? stdout : stderr, "Physical keyboard keys: %s\n", passed ? "passed" : "FAILED");
+        return passed ? 0 : 1;
+    }
 #if !defined(MG_EXPERIMENTAL_GPU_CANVAS) && !defined(ACL_TEST_ALLOW_NO_NATIVE_SCENE)
     {
         PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));

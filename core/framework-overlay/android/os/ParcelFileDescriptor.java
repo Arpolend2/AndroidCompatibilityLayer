@@ -132,7 +132,10 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
         mClosed = true;
         return fd;
     }
-    public long getStatSize() { return mFile != null ? mFile.length() : -1; }
+    public synchronized long getStatSize() {
+        if (mWrapped != null) return mWrapped.getStatSize();
+        return mClosed ? -1 : megler.DescriptorStat.fileSize(mFd);
+    }
     /** Megler: the file this was opened from (open), or null: what ResourcesProvider.loadFromApk opens the APK by. */
     public File meglerFile() { return mFile; }
     private static ParcelFileDescriptor[] withStatusChannel(ParcelFileDescriptor[] pair) throws IOException {

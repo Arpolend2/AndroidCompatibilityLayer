@@ -1192,6 +1192,17 @@ WINBASEAPI BOOL WINAPI GetThreadContext(HANDLE hThread, LPCONTEXT lpContext);
 WINBASEAPI BOOL WINAPI ReadProcessMemory(HANDLE hProcess, LPCVOID lpBaseAddress, LPVOID lpBuffer, SIZE_T nSize, SIZE_T *lpNumberOfBytesRead);
 #endif
 
+bool mg_mem_read_small(void *dst, const void *src, size_t size)
+{
+#if WINAPI_FAMILY != WINAPI_FAMILY_APP || defined(_M_X64) || defined(_M_ARM64)
+    SIZE_T got = 0;
+    return size <= 16 && ReadProcessMemory(GetCurrentProcess(), src, dst, size, &got) && got == size;
+#else
+    (void)dst; (void)src; (void)size;
+    return false;
+#endif
+}
+
 /*
  * What became of the stops that found a thread with registers not its own (below): how many, how many more stops they
  * took in all and at most, and how many were given up on. Counted, not said: nothing may be logged while a thread is stopped.
@@ -1515,6 +1526,8 @@ void mg_sleep_ns(u64 ns)
     if (!asked && InterlockedExchange(&asked, 1) == 0) finer_timer();
     Sleep(ms);
 }
+
+int mg_cpu_current(void) { return (int)GetCurrentProcessorNumber(); }
 
 int mg_cpu_count(void)
 {
@@ -2813,7 +2826,7 @@ bool mg_file_sync(mg_file *f) { return FlushFileBuffers(f->h) != 0; }
  * locks a database with. They are mandatory -- a range locked by another cannot be read or written through this one --
  * which is why SQLite's lie at 1 GB, past any page it reads or writes.
  */
-bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err)
+static bool file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, bool required, int *err)
 {
     OVERLAPPED at;
     DWORD why;
@@ -2827,9 +2840,19 @@ bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err)
         return false;
     }
     /* (A file system without locks: as if granted.) */
-    if (why == ERROR_INVALID_FUNCTION || why == ERROR_NOT_SUPPORTED) return true;
+    if (!required && (why == ERROR_INVALID_FUNCTION || why == ERROR_NOT_SUPPORTED)) return true;
     if (err) *err = err_of(why);
     return false;
+}
+
+bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err)
+{
+    return file_lock(f, offset, length, exclusive, false, err);
+}
+
+bool mg_file_lock_required(mg_file *f, int *err)
+{
+    return file_lock(f, 0, 1, true, true, err);
 }
 
 void mg_file_unlock(mg_file *f, u64 offset, u64 length)
@@ -2886,6 +2909,48 @@ static bool stat_handle(HANDLE h, mg_stat *st)
 }
 
 bool mg_file_stat(mg_file *f, mg_stat *st) { return stat_handle(f->h, st); }
+
+static bool regular_id(HANDLE h, u64 *device, u64 *id)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !(info.nFileIndexHigh || info.nFileIndexLow)) return false;
+    *device = info.dwVolumeSerialNumber;
+    *id = ((u64)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return true;
+}
+
+bool mg_file_id(mg_file *file, u64 *device, u64 *id)
+{
+    return regular_id(file->h, device, id);
+}
+
+bool mg_path_file_id(const char *path, u64 *device, u64 *id)
+{
+    CREATEFILE2_EXTENDED_PARAMETERS params = {0};
+    wchar_t *w;
+    HANDLE h;
+    bool ok;
+    if (mg_path_is_foreign(path)) return false;
+    w = wide_path(path);
+    params.dwSize = sizeof(params);
+    params.dwFileFlags = FILE_FLAG_OPEN_REPARSE_POINT;
+    h = CreateFile2(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &params);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    ok = regular_id(h, device, id);
+    CloseHandle(h);
+    return ok;
+}
+
+bool mg_file_same(mg_file *a, mg_file *b)
+{
+    BY_HANDLE_FILE_INFORMATION x, y;
+    return GetFileInformationByHandle(a->h, &x) && GetFileInformationByHandle(b->h, &y) &&
+           (x.nFileIndexHigh || x.nFileIndexLow) && x.dwVolumeSerialNumber == y.dwVolumeSerialNumber &&
+           x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
 
 /*
  * chmod's write bits as Windows' read-only attribute: what an app makes read-only stays so across its starts, and Windows

@@ -544,6 +544,16 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Fi
     }
     private static final int[] StateSet_NOTHING = new int[0];
     void positionSelector(View sel) { mSelectorRect.set(sel.getLeft(), sel.getTop(), sel.getRight(), sel.getBottom()); if (sel instanceof SelectionBoundsAdjuster) ((SelectionBoundsAdjuster) sel).adjustListItemSelectionBounds(mSelectorRect); if (mSelector != null) mSelector.setBounds(mSelectorRect); }
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        if (isEnabled() && getHeight() > mPaddingTop + mPaddingBottom &&
+                event.getActionMasked() == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            int delta = Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    * ViewConfiguration.get(getContext()).getScaledVerticalScrollFactor());
+            if (delta != 0 && !trackMotionScroll(delta, delta)) return true;
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent ev) {
         if (!isEnabled()) return isClickable() || isLongClickable();
         if (mVelocityTracker == null) mVelocityTracker = VelocityTracker.obtain();

@@ -1753,6 +1753,10 @@ static mg_cond g_cycle_wake = MG_COND_INIT, g_cycle_done = MG_COND_INIT;
 static volatile bool g_cycle_asked, g_cycle_running;
 static bool g_cycle_thread;
 static u64 g_cycles;
+typedef struct explicit_cycle {
+    bool done, ok;
+} explicit_cycle;
+static explicit_cycle *g_explicit_cycle;
 
 void mg_dvm_gc_set_alongside(bool on) { mg_atomic_xchg(&g_alongside_on, on ? 1 : 0); }
 
@@ -2171,7 +2175,7 @@ static void large_verify(void)
     while (G.overflow) heap_rescan_marked();
 }
 
-static void collect_alongside(void)
+static bool collect_alongside(void)
 {
     /* (tw the write watch started again, tm the marks cleared, tp the written pages' objects followed, td what they reach, tq the references.) */
     u64 t0, t1, t2, t3, t4, t5, t7, tw, tm = 0, tp = 0, td = 0, tq = 0;
@@ -2251,7 +2255,7 @@ static void collect_alongside(void)
         t_collecting = false;
         mg_lock_release(&g_gc_lock);
         stop_failed_said("alongside");
-        return;
+        return false;
     }
     /* Alongside the app: the collection's own thread below the app's threads meanwhile, as its helpers (marker_priority), unless
        the machine is near the end of its memory, or the collection behind. */
@@ -2450,6 +2454,7 @@ static void collect_alongside(void)
     }
     mg_lock_release(&g_gc_lock);
     if (ok && (g_pending_refs || g_nto_finalize)) reference_work();
+    return ok;
 }
 
 static MG_HOSTCB void cycle_main(void *arg)
@@ -2457,25 +2462,30 @@ static MG_HOSTCB void cycle_main(void *arg)
     (void)arg;
     t_cycle = true;
     for (;;) {
+        bool ok;
         mg_lock_acquire(&g_cycle_lock);
         while (!g_cycle_asked) mg_cond_wait(&g_cycle_wake, &g_cycle_lock);
         g_cycle_asked = false;
         g_cycle_running = true;
         mg_lock_release(&g_cycle_lock);
-        collect_alongside();
+        ok = collect_alongside();
         mg_lock_acquire(&g_cycle_lock);
         g_cycle_running = false;
         g_cycles++;
+        if (g_explicit_cycle) {
+            g_explicit_cycle->ok = ok;
+            g_explicit_cycle->done = true;
+            g_explicit_cycle = NULL;
+        }
         mg_cond_broadcast(&g_cycle_done);
         mg_lock_release(&g_cycle_lock);
     }
 }
 
-/* A collection alongside the app asked for, its thread started the first time; false when there is no such thread. */
-static bool cycle_ask(void)
+/* The cycle lock is held while a request and its waiter are registered. */
+static bool cycle_ask_locked(void)
 {
     bool asked = true;
-    mg_lock_acquire(&g_cycle_lock);
     if (!g_cycle_thread) {
         mg_thread *t = mg_thread_start(cycle_main, NULL, (size_t)128 << 10, "gc");
         if (t) {
@@ -2489,6 +2499,15 @@ static bool cycle_ask(void)
         g_cycle_asked = true;
         mg_cond_signal(&g_cycle_wake);
     }
+    return asked;
+}
+
+/* A collection alongside the app asked for, its thread started the first time; false when there is no such thread. */
+static bool cycle_ask(void)
+{
+    bool asked;
+    mg_lock_acquire(&g_cycle_lock);
+    asked = cycle_ask_locked();
     mg_lock_release(&g_cycle_lock);
     return asked;
 }
@@ -2505,6 +2524,15 @@ void mg_dvm_gc_alongside_wait(void)
     mg_lock_acquire(&g_cycle_lock);
     while (g_cycle_running || g_cycle_asked) mg_cond_wait(&g_cycle_done, &g_cycle_lock);
     mg_lock_release(&g_cycle_lock);
+}
+
+u64 mg_dvm_gc_alongside_cycles(void)
+{
+    u64 cycles;
+    mg_lock_acquire(&g_cycle_lock);
+    cycles = g_cycles;
+    mg_lock_release(&g_cycle_lock);
+    return cycles;
 }
 
 /*
@@ -2608,6 +2636,24 @@ bool mg_dvm_gc(const char *reason, mg_dvm_gc_result *out)
         if (made > g_budget + g_budget / 2 || made > times * g_budget) hurry();
         if (made > times * g_budget) mg_dvm_gc_alongside_wait();
         return true;
+    }
+    if (!out && !strcmp(reason, "System.gc") && g_dvm.running && alongside_on() && !addresses_short() &&
+        !mg_dvm_lock_mine() && !t_collecting) {
+        explicit_cycle request = { false, false };
+        bool asked;
+        mg_lock_acquire(&g_cycle_lock);
+        while (g_cycle_running || g_cycle_asked) mg_cond_wait(&g_cycle_done, &g_cycle_lock);
+        asked = cycle_ask_locked();
+        if (asked) {
+            g_explicit_cycle = &request;
+            while (!request.done) mg_cond_wait(&g_cycle_done, &g_cycle_lock);
+        }
+        mg_lock_release(&g_cycle_lock);
+        if (asked) {
+            if (request.ok) mg_info("gc: explicit collection completed alongside");
+            else mg_warn("gc: explicit collection alongside failed");
+            return request.ok;
+        }
     }
     mg_dvm_gc_alongside_wait();
     ok = collect(reason, true, &r);

@@ -32,7 +32,7 @@ public class Path {
     private boolean any;
 
     public Path() {}
-    public Path(Path src) { set(src); }
+    public Path(Path src) { copyFrom(src); }
 
     private void put(int op, float... v) {
         if (n + 1 + v.length > ops.length) ops = java.util.Arrays.copyOf(ops, Math.max(ops.length * 2, n + 1 + v.length + 16));
@@ -40,7 +40,8 @@ public class Path {
         for (float f : v) ops[n++] = f;
         any = true;
     }
-    public void set(Path src) { if (src == this) return; ops = src.ops.clone(); n = src.n; fill = src.fill; lastX = src.lastX; lastY = src.lastY; any = src.any; }
+    public void set(Path src) { copyFrom(src); }
+    private void copyFrom(Path src) { if (src == this) return; ops = src.ops.clone(); n = src.n; fill = src.fill; lastX = src.lastX; lastY = src.lastY; any = src.any; }
     public void reset() { n = 0; any = false; lastX = lastY = 0; }
     public void rewind() { reset(); }
     public boolean isEmpty() { return !any; }

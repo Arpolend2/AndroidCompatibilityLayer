@@ -8,6 +8,8 @@
 #   core/src/dvm/mg_dvm_ops.h        the instruction table (tools/dexasm.py ctable)
 #   core/tests/mg_dvm_ops_cases.h    what each arithmetic instruction must return (tools/dvm-ops.py)
 #   build/guest/armeabi-v7a/dvm/     the tests' DEX files, beside the guest test libraries:
+#       glue-framework.dex           one class name both in the framework and in a service's scope,
+#       glue-webview.dex             from core/tests/dvm/glue (mg_dvm_tests_runtime.c, test_scope_own)
 #       a.dex b.dex c.dex d.dex      one for each folder of core/tests/dvm/fixtures, assembled
 #                                    from its .smali files by tools/dexasm.py
 #       d8t.dex expected.txt         a program javac and d8 compiled, and what the JVM printed
@@ -47,6 +49,11 @@ done
 # m.dex: a class for the tests to hand over in memory (InMemoryDexClassLoader); it is not put on the path.
 "$PY" tools/dexasm.py asm -o "$GEN/m.dex" core/tests/dvm/memory/*.smali > /dev/null
 keep "$GEN/m.dex" "$OUT/m.dex"
+# glue-framework.dex, glue-webview.dex: one name in the framework and in a service's scope (test_scope_own); not on the path.
+for name in framework webview; do
+  "$PY" tools/dexasm.py asm -o "$GEN/glue-$name.dex" core/tests/dvm/glue/$name/*.smali > /dev/null
+  keep "$GEN/glue-$name.dex" "$OUT/glue-$name.dex"
+done
 keep core/tests/dvm/d8/d8t.dex "$OUT/d8t.dex"
 keep core/tests/dvm/d8/expected.txt "$OUT/expected.txt"
 for f in lib.dex lib-expected.txt lib-android.txt; do [ -f "core/tests/dvm/d8/$f" ] && keep "core/tests/dvm/d8/$f" "$OUT/$f"; done

@@ -38,7 +38,7 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
     public FileDescriptor getFileDescriptor() { return mFd; }
     public int getFd() { try { java.lang.reflect.Field d = FileDescriptor.class.getDeclaredField("descriptor"); d.setAccessible(true); return d.getInt(mFd); } catch (Exception e) { return -1; } }
     public int detachFd() { return getFd(); }
-    public long getStatSize() { return mFile != null ? mFile.length() : -1; }
+    public long getStatSize() { return megler.DescriptorStat.fileSize(mFd); }
     public void close() throws IOException { if (mOwner != null) mOwner.close(); }
     public void closeWithError(String msg) throws IOException { close(); }
     public void checkError() throws IOException {}

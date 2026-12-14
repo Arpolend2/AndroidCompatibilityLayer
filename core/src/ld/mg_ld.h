@@ -30,6 +30,7 @@
 #define MG_LD_H
 
 #include "../mg_base.h"
+#include "../apk/mg_apk.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,7 +40,7 @@ typedef struct mg_lib mg_lib;
 struct mg_zip;
 
 /* Where libraries come from: the APKs' lib/armeabi-v7a/ (or lib/armeabi/) directories, in the order added. */
-#define MG_LD_MAX_APKS 16
+#define MG_LD_MAX_APKS (MG_APK_MAX_SPLITS + 8)
 bool mg_ld_add_apk(const char *path);
 /*
  * Service APK libraries and their dependencies are isolated from the client's; so are a module's, whose class loader has a
@@ -94,6 +95,7 @@ void mg_ld_interpose(const char *name, void *fn);
  * system is the shims, not a library this linker owns.
  */
 mg_lib *mg_ld_load(const char *name);
+void mg_ld_make_global(mg_lib *lib);
 /* Run the constructors of a library and of anything it needs that has not run. */
 bool mg_ld_init(mg_lib *lib);
 
@@ -112,14 +114,20 @@ mg_lib *mg_ld_lib_of(const void *addr);
 bool mg_ld_lib_is_go(const mg_lib *lib);
 void *mg_ld_lib_base(const mg_lib *lib);
 const char *mg_ld_lib_name(const mg_lib *lib);
+int mg_ld_lib_scope(const mg_lib *lib);
 /* The address space a library holds: its image and the code the patcher adds beside it. */
 size_t mg_ld_lib_extent(const mg_lib *lib);
-/* The nearest exported symbol at or below an address, for crash reports and dladdr. */
+/* The nearest exported symbol at or below an address, with its instruction address for crash reports. */
 const char *mg_ld_symbol_at(const void *addr, const char **lib_name, const void **sym_addr, const void **lib_base);
+/* As dladdr reports it: the guest library path and the symbol's biased ELF value, including the Thumb bit. */
+const char *mg_ld_dladdr(const void *addr, const char **lib_path, const void **sym_addr, const void **lib_base);
 
-/* dl_iterate_phdr: load bias, name, program headers and their count; a non-zero return stops the walk. */
-typedef int (*mg_ld_phdr_cb)(mg_addr bias, const char *name, const void *phdr, unsigned phnum, void *user);
+/* dl_iterate_phdr: load bias, guest path, program headers and their count; a non-zero return stops the walk. */
+typedef int (*mg_ld_phdr_cb)(mg_addr bias, const char *path, const void *phdr, unsigned phnum, void *user);
 int mg_ld_iterate(mg_ld_phdr_cb cb, void *user);
+/* The synthetic app_process image describes the guest process, not the host executable. */
+const char *mg_ld_executable_path(void);
+bool mg_ld_executable_info(mg_addr *bias, const void **phdr, unsigned *phnum, mg_addr *entry);
 /* __gnu_Unwind_Find_exidx / dl_unwind_find_exidx: the unwind index of the library holding `pc`. */
 const void *mg_ld_find_exidx(mg_addr pc, int *count);
 
@@ -173,6 +181,7 @@ void *mg_ld_sym_among(bool runtime, const char *name, mg_lib **found_in);
  * name it is known by is the file's; what it needs comes from the APKs.
  */
 mg_lib *mg_ld_load_file(const char *host_path);
+mg_lib *mg_ld_load_file_at(const char *host_path, const char *guest_path);
 
 /* Imports that nothing provided, bound to a stub that logs when called. */
 size_t mg_ld_unresolved_count(void);
@@ -183,6 +192,9 @@ void mg_patch_set_trap_svc(bool on);
 bool mg_patch_svc_target(mg_addr pc, mg_addr *target);
 /* A thread-pointer read left as the file has it, at a hardware breakpoint: the register it sets, and where to go on. */
 bool mg_patch_tp_target(mg_addr pc, int *reg, mg_addr *target);
+#if MG_ARCH_ARM32
+bool mg_patch_tp_trap_target(mg_addr pc, u32 *cpsr, int *reg, mg_addr *target);
+#endif
 /*
  * ARM64: the cache's type that a read of CTR_EL0 gives an app's code (arm64/mg_patch_arm64.c), an ARMv8 core's: 64-byte
  * lines of the instruction cache (IminLine 4) and of the data cache (DminLine 4), PIPT (L1Ip 3), reservations and
@@ -195,8 +207,8 @@ bool mg_patch_sys_emulate(u32 w, mg_addr *regs);
 /* The same for the instruction at `pc`, where it faulted: the thread then goes on after it. */
 bool mg_patch_sys_fault(mg_addr pc, mg_addr *regs);
 /*
- * 0 quiet, 1 one line per library and one naming its imports nothing provides (the first ones, as many as the line has
- * room for), 2 every unresolved import as it is met as well.
+ * 0 quiet, 1 one line per library, one naming its imports nothing provides (the first ones, as many as the line has room
+ * for) and one naming its weak imports nothing provides, 2 every unresolved import as it is met as well.
  */
 void mg_ld_set_verbosity(int v);
 
@@ -204,10 +216,12 @@ void mg_ld_set_verbosity(int v);
 typedef struct mg_ld_stats {
     u32 tp_reads;          /* thread-pointer reads redirected */
     u32 tp_reads_failed;   /* found but out of reach of an island */
+    u32 tp_trapped;        /* ARM32 thread-pointer reads handled by a registered trap */
     u32 plt_entries;       /* ARM-mode PLT entries rewritten */
     u32 arm_functions;     /* exported functions in ARM (not Thumb) mode */
     u32 thumb_functions;
     u32 unresolved;        /* imports nothing provides, each name once */
+    u32 weak_absent;       /* weak imports nothing provides, left 0, each name once (not C++'s _ZTH... nor the toolchain's __...) */
     u32 svc_sites;         /* direct system calls intercepted */
     u32 tp_led_out;        /* x86_64: accesses of the thread pointer's segment through a register, led out to the island */
     u32 svc_led_out;       /* 32-bit ARM: of svc_sites, ARM ones of a library of Go's led out to the core (arm/mg_patch.c), not traps; ARM64: every one led out */

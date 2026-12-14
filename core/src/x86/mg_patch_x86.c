@@ -390,7 +390,7 @@ long mg_x86_syscall_call(long nr, const long args[6], const mg_addr *block, long
 #if defined(MG_CORE_ELF)
     void **tp = on_block ? (void **)mg_guest_tp_get() : NULL;
     bool made = tp && !tp[1];
-    long r = mg_bionic_syscall(nr, args, block[SC_GO_ON]);
+    long r = mg_bionic_syscall(nr, args, block[SC_GO_ON], false);
     if (made && tp[1]) {
         mg_gthread *g = (mg_gthread *)tp[1];
         g->stack_lo = (void *)block[SC_SAVED_DEALLOC];
@@ -399,7 +399,7 @@ long mg_x86_syscall_call(long nr, const long args[6], const mg_addr *block, long
     return r;
 #else
     (void)on_block;
-    return mg_bionic_syscall(nr, args, block[SC_GO_ON]);
+    return mg_bionic_syscall(nr, args, block[SC_GO_ON], false);
 #endif
 }
 

@@ -4,7 +4,17 @@ package android.net.wifi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WifiInfo implements android.net.TransportInfo, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_PARCEL = new java.util.concurrent.atomic.AtomicBoolean();
+    public static final android.os.Parcelable.Creator<WifiInfo> CREATOR = new android.os.Parcelable.Creator<WifiInfo>() {
+        public WifiInfo createFromParcel(android.os.Parcel in) {
+            Object value = in.readValue(WifiInfo.class.getClassLoader());
+            if (!(value instanceof WifiInfo)) throw new android.os.BadParcelableException("Expected a WifiInfo in the local Parcel");
+            if (REPORTED_PARCEL.compareAndSet(false, true))
+                android.util.Log.i("Megler", "ACL wifi: restored link information from a local Parcel");
+            return (WifiInfo) value;
+        }
+        public WifiInfo[] newArray(int size) { return new WifiInfo[size]; }
+    };
     public static final java.lang.String DEFAULT_MAC_ADDRESS = "02:00:00:00:00:00";
     public static final int DPM_SECURITY_TYPE_UNKNOWN = -1;
     public static final java.lang.String FREQUENCY_UNITS = "MHz";
@@ -144,7 +154,7 @@ public class WifiInfo implements android.net.TransportInfo, android.os.Parcelabl
     public void setWifiStandard(int p0) { meglerProps.put("WifiStandard", Integer.valueOf(p0)); }
     public boolean updateMloLinkStaAddress(int p0, android.net.MacAddress p1) { return false; }
     public boolean updateMloLinkState(int p0, int p1) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { p0.writeValue(this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

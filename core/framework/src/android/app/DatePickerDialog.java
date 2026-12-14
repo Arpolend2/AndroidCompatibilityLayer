@@ -40,7 +40,7 @@ public class DatePickerDialog extends AlertDialog implements DialogInterface.OnC
     }
     @Override public void show() {
         super.show();
-        if (!isShowing() || mNativeDateRequest != 0 || getClass() != DatePickerDialog.class
+        if (!megler.NativeUi.enabled() || !isShowing() || mNativeDateRequest != 0 || getClass() != DatePickerDialog.class
                 || !eligibleNativeDate()) return;
         mNativeDateRevision = 1;
         mNativeYear = mDatePicker.getYear();

@@ -52,7 +52,9 @@ int main(int argc, char **argv)
     QString error;
     if (!standalonePaths(appId, appId, root, storage, &paths, &error) ||
         paths.androidRoot != QDir(root).filePath(QStringLiteral("android-runtime")) ||
-        paths.apk != apk.fileName() || paths.displayName != QStringLiteral("Example app") ||
+        paths.apk != apk.fileName() ||
+        paths.splits != QDir(root).filePath(QStringLiteral("apk/splits")) ||
+        paths.displayName != QStringLiteral("Example app") ||
         paths.locale != QStringLiteral("zh-Hant-TW") || paths.theme != QStringLiteral("dark") ||
         paths.location != QStringLiteral("55.5,37.5") ||
         paths.data != QDir(storage).filePath(QStringLiteral("apps/org.example.app/data")) ||
@@ -218,6 +220,28 @@ int main(int argc, char **argv)
         file.close();
         if (!standalonePaths(appId, appId, root, storage, &paths, &error) || !paths.webView) return 1;
         object.insert(QStringLiteral("webView"), QStringLiteral("yes"));
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
+        if (standalonePaths(appId, appId, root, storage, &paths, &error) || error.isEmpty()) return 1;
+    }
+    {
+        QFile file(metadataPath);
+        if (!metadata(appId, package) || !standalonePaths(appId, appId, root, storage, &paths, &error) ||
+            paths.androidUiOnly || !file.open(QIODevice::ReadOnly)) return 1;
+        QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        object.insert(QStringLiteral("androidUiOnly"), true);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
+        if (!standalonePaths(appId, appId, root, storage, &paths, &error) || !paths.androidUiOnly) return 1;
+        object.insert(QStringLiteral("androidUiOnly"), false);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(QJsonDocument(object).toJson()) < 0) return 1;
+        file.close();
+        if (!standalonePaths(appId, appId, root, storage, &paths, &error) || paths.androidUiOnly) return 1;
+        object.insert(QStringLiteral("androidUiOnly"), QStringLiteral("yes"));
         if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
             file.write(QJsonDocument(object).toJson()) < 0) return 1;
         file.close();

@@ -12,26 +12,53 @@
 //
 // Everything else is the original's, unchanged.
 package android.app.job;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+
 public class JobInfo implements android.os.Parcelable {
     public static final int NETWORK_TYPE_NONE = 0, NETWORK_TYPE_ANY = 1, NETWORK_TYPE_UNMETERED = 2, NETWORK_TYPE_NOT_ROAMING = 3, NETWORK_TYPE_CELLULAR = 4, BACKOFF_POLICY_LINEAR = 0, BACKOFF_POLICY_EXPONENTIAL = 1, PRIORITY_DEFAULT = 300;
     public static final long DEFAULT_INITIAL_BACKOFF_MILLIS = 30000, MAX_BACKOFF_DELAY_MILLIS = 18000000;
     private final int mId; private final android.os.PersistableBundle mExtras;
     private final android.content.ComponentName mService; private final android.os.Bundle mTransientExtras;
     private final int mNetworkType, mBackoffPolicy, mPriority;
+    private final NetworkRequest mRequiredNetwork;
     private final long mMinLatency, mMaxDelay, mInterval, mFlex, mInitialBackoff;
+    private final TriggerContentUri[] mContentUris;
+    private final long mContentUpdateDelay, mContentMaxDelay;
+    final boolean mHasDeadline;
     private final boolean mPeriodic, mPersisted, mCharging, mIdle, mBatteryNotLow, mStorageNotLow, mExpedited, mImportantWhileForeground, mPrefetch, mUserInitiated;
     JobInfo(Builder b) {
         mId = b.id; mExtras = b.extras; mService = b.service; mTransientExtras = b.transientExtras; mNetworkType = b.networkType;
+        mRequiredNetwork = b.requiredNetwork != null ? new NetworkRequest(b.requiredNetwork) : networkForType(b.networkType);
         mBackoffPolicy = b.backoffPolicy; mPriority = b.priority; mMinLatency = b.minLatency; mMaxDelay = b.maxDelay; mInterval = b.interval;
         mFlex = b.flex; mInitialBackoff = b.initialBackoff; mPeriodic = b.periodic; mPersisted = b.persisted; mCharging = b.charging; mIdle = b.idle;
         mBatteryNotLow = b.batteryNotLow; mStorageNotLow = b.storageNotLow; mExpedited = b.expedited; mImportantWhileForeground = b.importantWhileForeground;
         mPrefetch = b.prefetch; mUserInitiated = b.userInitiated;
+        mContentUris = b.contentUris.isEmpty() ? null : b.contentUris.toArray(new TriggerContentUri[0]);
+        mContentUpdateDelay = b.contentUpdateDelay; mContentMaxDelay = b.contentMaxDelay;
+        mHasDeadline = b.hasDeadline;
     }
     public int getId() { return mId; } public android.os.PersistableBundle getExtras() { return mExtras; } public android.content.ComponentName getService() { return mService; }
     public android.os.Bundle getTransientExtras() { return mTransientExtras; }
     public int getNetworkType() { return mNetworkType; }
+    public NetworkRequest getRequiredNetwork() {
+        return mRequiredNetwork != null ? new NetworkRequest(mRequiredNetwork) : null;
+    }
+    NetworkRequest requiredNetwork() { return mRequiredNetwork; }
+    private static NetworkRequest networkForType(int type) {
+        if (type == NETWORK_TYPE_NONE) return null;
+        // A known Internet route can be usable before the host has a validation or trust verdict.
+        NetworkRequest.Builder b = new NetworkRequest.Builder().clearCapabilities().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        if (type == NETWORK_TYPE_UNMETERED) b.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        else if (type == NETWORK_TYPE_NOT_ROAMING) b.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING);
+        else if (type == NETWORK_TYPE_CELLULAR) b.addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR);
+        return b.build();
+    }
     public long getMinLatencyMillis() { return mMinLatency; }
     public long getMaxExecutionDelayMillis() { return mMaxDelay; }
+    public long getTriggerContentMaxDelay() { return mContentMaxDelay; }
+    public long getTriggerContentUpdateDelay() { return mContentUpdateDelay; }
+    public TriggerContentUri[] getTriggerContentUris() { return mContentUris == null ? null : mContentUris.clone(); }
     public boolean isPeriodic() { return mPeriodic; }
     public long getIntervalMillis() { return mInterval; }
     public long getFlexMillis() { return mFlex; }
@@ -56,16 +83,31 @@ public class JobInfo implements android.os.Parcelable {
         private final int id; private final android.content.ComponentName service;
         private android.os.PersistableBundle extras = new android.os.PersistableBundle(); private android.os.Bundle transientExtras = android.os.Bundle.EMPTY;
         private int networkType = NETWORK_TYPE_NONE, backoffPolicy = BACKOFF_POLICY_EXPONENTIAL, priority = PRIORITY_DEFAULT;
+        private NetworkRequest requiredNetwork;
         private long minLatency, maxDelay, interval, flex, initialBackoff = DEFAULT_INITIAL_BACKOFF_MILLIS;
+        private final java.util.ArrayList<TriggerContentUri> contentUris = new java.util.ArrayList<>();
+        private long contentUpdateDelay = -1, contentMaxDelay = -1;
+        private boolean hasDeadline;
         private boolean periodic, persisted, charging, idle, batteryNotLow, storageNotLow, expedited, importantWhileForeground, prefetch, userInitiated;
         public Builder(int id, android.content.ComponentName service) { this.id = id; this.service = service; }
-        public Builder setExtras(android.os.PersistableBundle e) { extras = e; return this; } public Builder setTransientExtras(android.os.Bundle e) { transientExtras = e; return this; } public Builder setRequiredNetworkType(int t) { networkType = t; return this; }
-        public Builder setRequiredNetwork(android.net.NetworkRequest r) { networkType = r != null ? NETWORK_TYPE_ANY : NETWORK_TYPE_NONE; return this; } public Builder setRequiresCharging(boolean b) { charging = b; return this; } public Builder setRequiresDeviceIdle(boolean b) { idle = b; return this; }
-        public Builder setRequiresBatteryNotLow(boolean b) { batteryNotLow = b; return this; } public Builder setRequiresStorageNotLow(boolean b) { storageNotLow = b; return this; } public Builder addTriggerContentUri(TriggerContentUri u) { return this; }
-        public Builder setTriggerContentUpdateDelay(long d) { return this; } public Builder setTriggerContentMaxDelay(long d) { return this; }
+        public Builder setExtras(android.os.PersistableBundle e) { extras = e; return this; } public Builder setTransientExtras(android.os.Bundle e) { transientExtras = e; return this; }
+        public Builder setRequiredNetworkType(int t) { networkType = t; requiredNetwork = null; return this; }
+        public Builder setRequiredNetwork(NetworkRequest r) {
+            requiredNetwork = r;
+            networkType = r == null ? NETWORK_TYPE_NONE
+                : r.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ? NETWORK_TYPE_UNMETERED
+                : r.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) ? NETWORK_TYPE_NOT_ROAMING
+                : r.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? NETWORK_TYPE_CELLULAR : NETWORK_TYPE_ANY;
+            return this;
+        }
+        public Builder setRequiresCharging(boolean b) { charging = b; return this; } public Builder setRequiresDeviceIdle(boolean b) { idle = b; return this; }
+        public Builder setRequiresBatteryNotLow(boolean b) { batteryNotLow = b; return this; } public Builder setRequiresStorageNotLow(boolean b) { storageNotLow = b; return this; }
+        public Builder addTriggerContentUri(TriggerContentUri u) { contentUris.add(java.util.Objects.requireNonNull(u)); return this; }
+        public Builder setTriggerContentUpdateDelay(long d) { contentUpdateDelay = d; return this; }
+        public Builder setTriggerContentMaxDelay(long d) { contentMaxDelay = d; return this; }
         public Builder setPeriodic(long i) { return setPeriodic(i, i); }
         public Builder setPeriodic(long i, long f) { periodic = true; interval = Math.max(i, getMinPeriodMillis()); flex = Math.max(Math.min(f, interval), getMinFlexMillis()); return this; }
-        public Builder setMinimumLatency(long l) { minLatency = l; return this; } public Builder setOverrideDeadline(long d) { maxDelay = d; return this; }
+        public Builder setMinimumLatency(long l) { minLatency = l; return this; } public Builder setOverrideDeadline(long d) { maxDelay = d; hasDeadline = true; return this; }
         public Builder setBackoffCriteria(long b, int p) { initialBackoff = b; backoffPolicy = p; return this; } public Builder setImportantWhileForeground(boolean b) { importantWhileForeground = b; return this; }
         public Builder setPrefetch(boolean b) { prefetch = b; return this; } public Builder setPersisted(boolean b) { persisted = b; return this; } public Builder setExpedited(boolean b) { expedited = b; return this; } public Builder setEstimatedNetworkBytes(long d, long u) { return this; }
         public Builder setUserInitiated(boolean b) { userInitiated = b; return this; } public Builder setPriority(int p) { priority = p; return this; }
@@ -87,7 +129,7 @@ public class JobInfo implements android.os.Parcelable {
     public static final class TriggerContentUri implements android.os.Parcelable {
         public static final int FLAG_NOTIFY_FOR_DESCENDANTS = 1;
         private final android.net.Uri mUri; private final int mFlags;
-        public TriggerContentUri(android.net.Uri uri, int flags) { mUri = uri; mFlags = flags; }
+        public TriggerContentUri(android.net.Uri uri, int flags) { mUri = java.util.Objects.requireNonNull(uri); mFlags = flags; }
         public android.net.Uri getUri() { return mUri; }
         public int getFlags() { return mFlags; }
         public int describeContents() { return 0; }
@@ -146,11 +188,7 @@ public class JobInfo implements android.os.Parcelable {
     public long getEstimatedNetworkDownloadBytes() { return 0L; }
     public long getEstimatedNetworkUploadBytes() { return 0L; }
     public long getMinimumNetworkChunkBytes() { return 0L; }
-    public android.net.NetworkRequest getRequiredNetwork() { return null; }
     public java.lang.String getTraceTag() { return null; }
-    public long getTriggerContentMaxDelay() { return 0L; }
-    public long getTriggerContentUpdateDelay() { return 0L; }
-    public android.app.job.JobInfo.TriggerContentUri[] getTriggerContentUris() { return null; }
     public boolean isExemptedFromAppStandby() { return false; }
     // ---- end of generated members
 }

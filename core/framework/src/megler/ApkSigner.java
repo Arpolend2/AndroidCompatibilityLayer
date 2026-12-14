@@ -17,12 +17,15 @@ public final class ApkSigner {
 
     public static synchronized byte[][] certificates() {
         if (sCerts != null) return sCerts;
+        return sCerts = certificates(Native.apkPath());
+    }
+
+    static byte[][] certificates(String apk) {
         byte[][] c = null;
-        String apk = Native.apkPath();
         try { c = fromSigningBlock(apk); } catch (Throwable t) { android.util.Log.w("Megler", "apk signing block: " + t); }
         if (c == null || c.length == 0) try { c = fromJar(apk); } catch (Throwable t) { android.util.Log.w("Megler", "apk v1 signature: " + t); }
         if (c == null) c = new byte[0][];
-        return sCerts = c;
+        return c;
     }
 
     private static byte[][] fromSigningBlock(String apk) throws Exception {
@@ -44,7 +47,7 @@ public final class ApkSigner {
             ByteBuffer fb = ByteBuffer.wrap(foot).order(ByteOrder.LITTLE_ENDIAN);
             if (fb.getLong(8) != 0x20676953204b5041L || fb.getLong(16) != 0x3234206b636f6c42L) return null;   // "APK Sig Block 42"
             long size = fb.getLong(0);
-            if (size < 24 || size > cd) return null;
+            if (size < 24 || size > cd - 8 || size > 16L * 1024 * 1024) return null;
             byte[] blk = new byte[(int) (size - 24)];
             f.seek(cd - size);
             f.readFully(blk);

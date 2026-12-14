@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "../bionic/mg_bionic.h"
 #include "../host/mg_host.h"
 #include "../ndk/mg_egl.h"
 #include "../zip/mg_zip.h"
@@ -31,6 +32,7 @@ bool mg_ld_add_service_apk(const char *path, int scope) {
     return true;
 }
 static char *g_dirs[32];
+static char *g_guest_dirs[MG_COUNT(g_dirs)];
 static int g_ndirs;
 static char *g_runtime_dirs[4];            /* where the runtime's own libraries are: never searched for an app's */
 static int g_nruntime_dirs;
@@ -111,16 +113,20 @@ bool mg_ld_add_apk(const char *path)
 
 const struct mg_zip *mg_ld_apk_at(int index) { return index >= 0 && index < g_napks ? &g_apks[index] : NULL; }
 
-void mg_ld_add_search_dir(const char *dir)
+static void add_search_dir(const char *dir, const char *guest_dir)
 {
     int i;
     if (!dir || !dir[0]) return;
     load_lock();
-    for (i = 0; i < g_ndirs; i++)
-        if (!strcmp(g_dirs[i], dir)) { load_unlock(); return; }
-    if (g_ndirs < (int)MG_COUNT(g_dirs)) g_dirs[g_ndirs++] = mg_strdup(dir);
+    for (i = 0; i < g_ndirs && strcmp(g_dirs[i], dir); i++) {}
+    if (i == g_ndirs && g_ndirs < (int)MG_COUNT(g_dirs))
+        g_dirs[g_ndirs++] = mg_strdup(dir);
+    if (i < g_ndirs && guest_dir && !g_guest_dirs[i])
+        g_guest_dirs[i] = mg_strdup(guest_dir);
     load_unlock();
 }
+
+void mg_ld_add_search_dir(const char *dir) { add_search_dir(dir, NULL); }
 
 void mg_ld_add_runtime_dir(const char *dir)
 {
@@ -163,15 +169,23 @@ const char *mg_ld_abi(void)
     return NULL;
 }
 
-static const mg_zip_entry *apk_lib(const char *name, const mg_zip **in)
+static bool scope_has_app_libraries(void)
 {
-    const char *abi = mg_ld_abi();
+    int scope = g_service_scope;
+    if (!scope) return true;
+    return scope > 0 && scope < MG_LD_MAX_SCOPES && g_service_apk_ready[scope] && g_napks > 0 &&
+           mg_file_same(g_service_apks[scope].file, g_apks[0].file);
+}
+
+static const mg_zip_entry *apk_lib(const char *name, const mg_zip **in, bool app_scope)
+{
+    const char *abi;
     char path[300];
     int i;
-    if (g_service_scope) {
+    if (!app_scope) {
         const mg_zip_entry *e = NULL;
         int a;
-        if (g_service_scope >= MG_LD_MAX_SCOPES || !g_service_apk_ready[g_service_scope]) return NULL;
+        if (g_service_scope <= 0 || g_service_scope >= MG_LD_MAX_SCOPES || !g_service_apk_ready[g_service_scope]) return NULL;
         *in = &g_service_apks[g_service_scope];
         for (a = 0; a < (int)MG_COUNT(g_abis) && !e; a++) {
             snprintf(path, sizeof(path), "lib/%s/%s", g_abis[a], name);
@@ -179,6 +193,7 @@ static const mg_zip_entry *apk_lib(const char *name, const mg_zip **in)
         }
         return e;
     }
+    abi = mg_ld_abi();
     if (!abi) return NULL;
     snprintf(path, sizeof(path), "lib/%s/%s", abi, name);
     for (i = 0; i < g_napks; i++) {
@@ -195,10 +210,11 @@ bool mg_ld_has_lib(const char *name)
 {
     const mg_zip *z;
     int i;
-    bool found = false;
+    bool app_scope, found = false;
     load_lock();
-    if (apk_lib(name, &z)) { load_unlock(); return true; }
-    if (g_service_scope) { load_unlock(); return false; }
+    app_scope = scope_has_app_libraries();
+    if (apk_lib(name, &z, app_scope)) { load_unlock(); return true; }
+    if (!app_scope) { load_unlock(); return false; }
     for (i = 0; i < g_ndirs; i++) {
         char *p = mg_sprintf("%s/%s", g_dirs[i], name);
         mg_stat st;
@@ -216,7 +232,7 @@ bool mg_ld_apk_lib_entry(const char *name, u64 *size, u32 *crc, bool *stored)
     const mg_zip_entry *e;
     u64 at = 0;
     load_lock();
-    e = apk_lib(name, &z);
+    e = apk_lib(name, &z, scope_has_app_libraries());
     if (e) {
         *size = e->usize;
         *crc = e->crc;
@@ -227,45 +243,60 @@ bool mg_ld_apk_lib_entry(const char *name, u64 *size, u32 *crc, bool *stored)
     return e != NULL;
 }
 
-/*
- * A library's file: `*owned` says whether the bytes are ours to free. The
- * app's are in the APKs and then the folders named for them; the runtime's
- * only in the folders named for the runtime.
- */
-/*
- * Where a library's bytes are: a buffer of the whole file, or an APK's stored (not deflated) entry, read where it lies a piece
- * at a time. The WebView's library is 70 MB stored in its APK: read into a buffer first, it needed that much address space
- * again beside its image, and Play Store, with Google Play services hosted, had not both (its sign-in page had no WebView).
- */
 typedef struct lib_source {
-    const u8 *file;             /* the whole file, or NULL */
-    const mg_zip *zip;          /* else the APK, */
-    u64 at;                     /* and where the entry's bytes begin in it */
+    u8 *bytes;                  /* inflated APK entry */
+    mg_file *file;               /* or a standalone library */
+    const mg_zip *zip;           /* or a stored APK entry starting at `at` */
+    u64 at;
     size_t size;
+    char *guest_path;
 } lib_source;
 
 static bool src_read(const lib_source *s, u64 off, void *dst, size_t n)
 {
     if (off > s->size || n > s->size - off) return false;
     if (!n) return true;
+    if (s->bytes) {
+        memcpy(dst, s->bytes + off, n);
+        return true;
+    }
     if (s->file) {
-        memcpy(dst, s->file + off, n);
+        u8 *out = (u8 *)dst;
+        while (n) {
+            i64 got = mg_file_pread(s->file, out, n, off, NULL);
+            if (got <= 0) return false;
+            out += (size_t)got;
+            off += (u64)got;
+            n -= (size_t)got;
+        }
         return true;
     }
     return mg_zip_pread(s->zip, s->at + off, dst, n);
 }
 
-/* The library's source (lib_source): a stored entry of an APK as it lies, else the file's bytes read (*owned: to be freed). */
-static bool read_lib_file(const char *name, bool runtime, lib_source *src, bool *owned)
+static bool open_lib_file(lib_source *src, const char *path)
+{
+    mg_file *file = mg_file_open(path, MG_O_READ, NULL);
+    mg_stat st;
+    if (!file) return false;
+    if (!mg_file_stat(file, &st) || st.is_dir || st.size > 0x7fffffffu) {
+        mg_file_close(file);
+        return false;
+    }
+    src->file = file;
+    src->size = (size_t)st.size;
+    return true;
+}
+
+static bool read_lib_file(const char *name, bool runtime, lib_source *src)
 {
     const mg_zip *z = NULL;
-    const mg_zip_entry *e = runtime ? NULL : apk_lib(name, &z);
+    bool app_scope = !runtime && scope_has_app_libraries();
+    const mg_zip_entry *e = runtime ? NULL : apk_lib(name, &z, app_scope);
     char **dirs = runtime ? g_runtime_dirs : g_dirs;
-    int ndirs = runtime ? g_nruntime_dirs : g_service_scope ? 0 : g_ndirs, i;
+    int ndirs = runtime ? g_nruntime_dirs : app_scope ? g_ndirs : 0, i;
     u64 at;
     size_t size = 0;
-    memset(src, 0, sizeof(*src));
-    *owned = false;
     if (e) {
         if (e->method == 0 && e->usize < 0x40000000u && mg_zip_stored_at(z, e, &at)) {
             src->zip = z;
@@ -273,19 +304,17 @@ static bool read_lib_file(const char *name, bool runtime, lib_source *src, bool 
             src->size = (size_t)e->usize;
             return true;
         }
-        src->file = mg_zip_read(z, e, 0x40000000u, &size);
+        src->bytes = mg_zip_read(z, e, 0x40000000u, &size);
         src->size = size;
-        *owned = src->file != NULL;
-        return src->file != NULL;
+        return src->bytes != NULL;
     }
     for (i = 0; i < ndirs; i++) {
         char *p = mg_sprintf("%s/%s", dirs[i], name);
-        u8 *b = mg_file_read_all(p, &size);
+        bool opened = open_lib_file(src, p);
         free(p);
-        if (b) {
-            src->file = b;
-            src->size = size;
-            *owned = true;
+        if (opened) {
+            if (!runtime && g_guest_dirs[i])
+                src->guest_path = mg_sprintf("%s/%s", g_guest_dirs[i], name);
             return true;
         }
     }
@@ -397,8 +426,51 @@ static mg_addr sym_address(const mg_lib *lib, const ElfW(Sym) *s)
     return a;
 }
 
-/* Who defines `name` for an import of `lib`: its own scope, then the system, then any library of its own kind. */
-static bool resolve(mg_lib *lib, const char *name, mg_addr *addr, const ElfW(Sym) **sym, mg_lib **def)
+static MG_THREAD_LOCAL mg_lib *t_load_root;
+static unsigned g_global_count;  /* under the load lock */
+
+static bool same_namespace(const mg_lib *a, const mg_lib *b)
+{
+    return a->runtime == b->runtime && a->service_scope == b->service_scope;
+}
+
+static bool resolve_in(mg_lib *requester, mg_lib *l, const char *name, u32 gh, u32 sh,
+                       mg_addr *addr, const ElfW(Sym) **sym, mg_lib **def)
+{
+    const ElfW(Sym) *s = lib_lookup(l, name, gh, sh);
+    if (!s) return false;
+    /* A parent is published before its children relocate, but its resolver cannot run before text and islands are executable. */
+    if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC && l != requester && !l->sealed) return false;
+    *sym = s;
+    *def = l;
+    *addr = ELF_ST_TYPE(s->st_info) == STT_TLS ? s->st_value : sym_address(l, s);
+    return true;
+}
+
+static bool resolve_loaded_group(mg_lib *lib, const char *name, u32 gh, u32 sh, mg_addr *addr, const ElfW(Sym) **sym, mg_lib **def)
+{
+    mg_lib *queue[256];
+    int head = 0, tail = 0;
+    if (!t_load_root || t_load_root == lib || !same_namespace(t_load_root, lib)) return false;
+    queue[tail++] = t_load_root;
+    /* Earlier siblings may already be available even when lib's own DT_NEEDED closure does not include them. */
+    while (head < tail) {
+        mg_lib *candidate = queue[head++];
+        int i;
+        if (resolve_in(lib, candidate, name, gh, sh, addr, sym, def)) return true;
+        for (i = 0; i < candidate->nneeded && tail < (int)MG_COUNT(queue); i++) {
+            mg_lib *needed = candidate->needed[i];
+            int j;
+            if (!needed || !same_namespace(needed, lib)) continue;
+            for (j = 0; j < tail && queue[j] != needed; j++) {}
+            if (j == tail) queue[tail++] = needed;
+        }
+    }
+    return false;
+}
+
+/* Weak imports never fall back to unrelated RTLD_LOCAL libraries. Strong imports keep the compatibility fallback. */
+static bool resolve(mg_lib *lib, const char *name, bool weak, mg_addr *addr, const ElfW(Sym) **sym, mg_lib **def)
 {
     u32 gh = gnu_hash(name), sh = sysv_hash(name);
     void *sys;
@@ -412,15 +484,10 @@ static bool resolve(mg_lib *lib, const char *name, mg_addr *addr, const ElfW(Sym
             return true;
         }
     }
-    for (i = 0; i < lib->nscope; i++) {
-        const ElfW(Sym) *s = lib_lookup(lib->scope[i], name, gh, sh);
-        if (s) {
-            *sym = s;
-            *def = lib->scope[i];
-            *addr = ELF_ST_TYPE(s->st_info) == STT_TLS ? s->st_value : sym_address(lib->scope[i], s);
-            return true;
-        }
-    }
+    for (l = g_global_count ? g_libs : NULL; l; l = l->next)
+        if (l->global && same_namespace(l, lib) && resolve_in(lib, l, name, gh, sh, addr, sym, def)) return true;
+    for (i = 0; i < lib->nscope; i++)
+        if (resolve_in(lib, lib->scope[i], name, gh, sh, addr, sym, def)) return true;
     sys = mg_bionic_find(name);
     /* EGL and OpenGL ES are ANGLE's, found (and ANGLE loaded) only when something asks for them. */
     if (!sys) sys = mg_egl_resolve(name);
@@ -428,15 +495,9 @@ static bool resolve(mg_lib *lib, const char *name, mg_addr *addr, const ElfW(Sym
         *addr = (mg_addr)sys;
         return true;
     }
-    for (l = g_libs; l; l = l->next) {
-        const ElfW(Sym) *s = l->runtime == lib->runtime && l->service_scope == lib->service_scope ? lib_lookup(l, name, gh, sh) : NULL;
-        if (s) {
-            *sym = s;
-            *def = l;
-            *addr = ELF_ST_TYPE(s->st_info) == STT_TLS ? s->st_value : sym_address(l, s);
-            return true;
-        }
-    }
+    if (weak) return resolve_loaded_group(lib, name, gh, sh, addr, sym, def);
+    for (l = g_libs; l; l = l->next)
+        if (same_namespace(l, lib) && resolve_in(lib, l, name, gh, sh, addr, sym, def)) return true;
     return false;
 }
 
@@ -457,43 +518,58 @@ typedef struct reloc_ctx {
 
 /*
  * An import nothing provides, kept by its name in the library's string table the first time: several relocations may ask
- * for one name, and it is counted once. False when it was kept already.
+ * for one name, and it is counted once. False when it was kept already. The same for a weak import nothing provides.
  */
-static bool keep_unresolved(mg_lib *lib, const char *name)
+static bool keep_name(const char ***names, u32 *count, u32 *cap, const char *name)
 {
     u32 i;
-    for (i = 0; i < lib->stats.unresolved; i++)
-        if (!strcmp(lib->unresolved[i], name)) return false;
-    if (lib->stats.unresolved == lib->unresolved_cap) {
-        lib->unresolved_cap = lib->unresolved_cap ? lib->unresolved_cap * 2 : 8;
-        lib->unresolved = (const char **)mg_realloc((void *)lib->unresolved, lib->unresolved_cap * sizeof(*lib->unresolved));
+    for (i = 0; i < *count; i++)
+        if (!strcmp((*names)[i], name)) return false;
+    if (*count == *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        *names = (const char **)mg_realloc((void *)*names, *cap * sizeof(**names));
     }
-    lib->unresolved[lib->stats.unresolved++] = name;
+    (*names)[(*count)++] = name;
     return true;
 }
 
+static bool keep_unresolved(mg_lib *lib, const char *name) { return keep_name(&lib->unresolved, &lib->stats.unresolved, &lib->unresolved_cap, name); }
+
 /*
- * The names of a library's imports nothing provides, for its lines in the log as it loads: as many as fit in `cap` (the
- * first at least in part), then how many more there are.
+ * A weak import nobody provides is 0, as bionic leaves it, and the library is meant to look before it calls -- but an app
+ * that imports a newer Android's functions weakly looks at the API level the platform says instead (Megler says 14), and
+ * calls 0: 2GIS called AThermal_acquireManager so (0.1.0.799), and the log said nothing of it. So such names are said in a
+ * line of their own as the library loads. Not those that are 0 on Android as well by design: C++'s initializers of
+ * thread_local variables (_ZTH...), the toolchain's hooks (__gmon_start__, __register_frame_info, _ITM_..., _Jv_...).
  */
-static void unresolved_names(const mg_lib *lib, char *out, size_t cap)
+static void keep_weak_absent(mg_lib *lib, const char *name)
+{
+    if (!strncmp(name, "_ZTH", 4) || !strncmp(name, "__", 2) || !strncmp(name, "_ITM_", 5) || !strncmp(name, "_Jv_", 4)) return;
+    keep_name(&lib->weak_absent, &lib->stats.weak_absent, &lib->weak_absent_cap, name);
+}
+
+/*
+ * Those names, for the library's lines in the log as it loads: as many as fit in `cap` (the first at least in part), then
+ * how many more there are.
+ */
+static void names_line(const char *const *names, u32 count, char *out, size_t cap)
 {
     enum { MORE = 24 };                                       /* room kept for ", and 4294967295 more" */
     size_t n = 0;
     u32 i, said = 0;
     out[0] = 0;
-    for (i = 0; i < lib->stats.unresolved; i++) {
-        size_t len = strlen(lib->unresolved[i]);
+    for (i = 0; i < count; i++) {
+        size_t len = strlen(names[i]);
         if (n + 2 + len + MORE >= cap) break;
-        n += (size_t)snprintf(out + n, cap - n, "%s%s", i ? ", " : "", lib->unresolved[i]);
+        n += (size_t)snprintf(out + n, cap - n, "%s%s", i ? ", " : "", names[i]);
         said++;
     }
-    if (!said && lib->stats.unresolved) {
+    if (!said && count) {
         /* (A name too long for the line, a C++ one's: its start.) */
-        n = (size_t)snprintf(out, cap - MORE, "%.*s...", (int)(cap - MORE - 4), lib->unresolved[0]);
+        n = (size_t)snprintf(out, cap - MORE, "%.*s...", (int)(cap - MORE - 4), names[0]);
         said = 1;
     }
-    if (said < lib->stats.unresolved) snprintf(out + n, cap - n, ", and %u more", (unsigned)(lib->stats.unresolved - said));
+    if (said < count) snprintf(out + n, cap - n, ", and %u more", (unsigned)(count - said));
 }
 
 static bool reloc_symbol(reloc_ctx *c, u32 index, bool want_fn, mg_addr *addr, const ElfW(Sym) **sym, mg_lib **def)
@@ -513,11 +589,12 @@ static bool reloc_symbol(reloc_ctx *c, u32 index, bool want_fn, mg_addr *addr, c
     }
     own = &lib->symtab[index];
     name = lib->strtab + own->st_name;
-    if (!resolve(lib, name, addr, sym, def)) {
+    if (!resolve(lib, name, ELF_ST_BIND(own->st_info) == STB_WEAK, addr, sym, def)) {
         *sym = NULL;
         *def = NULL;
         if (ELF_ST_BIND(own->st_info) == STB_WEAK) {
             *addr = 0;
+            if (c->phase == 1) keep_weak_absent(lib, name);
         } else if (c->phase != 1) {
             /* Counted, said and given its stub on the first pass: the second applies only what resolvers give, which this is not. */
             *addr = 0;
@@ -617,12 +694,22 @@ static void apply_reloc(reloc_ctx *c, mg_addr r_offset, mg_addr r_info, mg_addr 
             c->failed = true;
             return;
         }
+        if (owner->tls_dynamic) {
+            mg_err("ld: %s: initial-exec TLS relocation requires a static offset in %s", lib->name, owner->name);
+            c->failed = true;
+            return;
+        }
         wr_word(place, owner->tls_offset + s + addend);
 #if MG_ARCH_ARM64 && MG_GUEST_CODE
     } else if (type == MG_R_TLSDESC) {
         mg_lib *owner = index ? def : lib;
         if (!owner || !owner->has_tls || r_offset > lib->vmax - 2 * sizeof(mg_addr)) {
             mg_err("ld: %s: a TLS descriptor against a library with no thread-local data, or outside the image", lib->name);
+            c->failed = true;
+            return;
+        }
+        if (owner->tls_dynamic) {
+            mg_err("ld: %s: TLS descriptor requires a static offset in %s", lib->name, owner->name);
             c->failed = true;
             return;
         }
@@ -757,6 +844,21 @@ static bool in_image(const mg_lib *lib, mg_addr vaddr, mg_addr size)
     return vaddr >= lib->vmin && vaddr <= lib->vmax && size <= lib->vmax - vaddr;
 }
 
+static bool tls_image_is_mapped(const mg_lib *lib, const ElfW(Phdr) *tls)
+{
+    int i;
+    if (tls->p_filesz > tls->p_memsz) return false;
+    if (!tls->p_filesz) return true;
+    for (i = 0; i < lib->phnum; i++) {
+        const ElfW(Phdr) *load = &lib->phdr[i];
+        if (load->p_type == PT_LOAD && tls->p_vaddr >= load->p_vaddr) {
+            mg_addr at = tls->p_vaddr - load->p_vaddr;
+            if (at <= load->p_filesz && tls->p_filesz <= load->p_filesz - at) return true;
+        }
+    }
+    return false;
+}
+
 static bool parse_dynamic(mg_lib *lib)
 {
     const ElfW(Dyn) *d;
@@ -806,6 +908,7 @@ static bool parse_dynamic(mg_lib *lib)
         case DT_INIT_ARRAY: init_array = d->d_val; break;
         case DT_INIT_ARRAYSZ: lib->init_array_count = (u32)(d->d_val / sizeof(mg_addr)); break;
         case DT_SONAME: soname = d->d_val; have_soname = true; break;
+        case DT_FLAGS_1: lib->global |= (d->d_val & DF_1_GLOBAL) != 0; break;
         default: break;
         }
     }
@@ -875,7 +978,7 @@ static size_t count_tp_reads(const lib_source *src, u64 off, size_t size)
     enum { PIECE = 1 << 20 };
     size_t done = 0, n = 0;
     u8 *buf;
-    if (src->file) return mg_patch_count_tp_reads(src->file + off, size);
+    if (src->bytes) return mg_patch_count_tp_reads(src->bytes + off, size);
     /* A piece at a time, each read 2 bytes longer, so that an instruction across a piece's end is counted once, in that piece
        (a window is 4 bytes, taken every 2; PIECE is a multiple of 4, which keeps the 32-bit ARM ones' alignment). */
     buf = (u8 *)mg_alloc(PIECE + 2);
@@ -1090,7 +1193,8 @@ static mg_lib *map_library(const char *name, const lib_source *src)
         mg_err("ld: %s: not a shared object of %s (class %u, machine %u, type %u)", name, MG_GUEST_ABI, eh->e_ident[4], eh->e_machine, eh->e_type);
         return NULL;
     }
-    if (eh->e_phentsize != sizeof(ElfW(Phdr)) || !eh->e_phnum || eh->e_phoff > size || (size_t)eh->e_phnum * sizeof(ElfW(Phdr)) > size - eh->e_phoff) {
+    /* Android reads native-width entries regardless of the advertised e_phentsize. */
+    if (!eh->e_phnum || eh->e_phoff > size || (size_t)eh->e_phnum * sizeof(ElfW(Phdr)) > size - eh->e_phoff) {
         mg_err("ld: %s: program headers outside the file", name);
         return NULL;
     }
@@ -1278,7 +1382,6 @@ static bool seal_text(mg_lib *lib)
 static bool seal_protect(mg_lib *lib)
 {
     int i, k;
-    lib->sealed = true;
     for (i = 0; i < lib->phnum; i++) {
         const ElfW(Phdr) *p = &lib->phdr[i];
         if (p->p_type == PT_GNU_RELRO) {
@@ -1295,6 +1398,7 @@ static bool seal_protect(mg_lib *lib)
         }
         mg_icache_flush(lib->island[k], lib->island_committed[k]);
     }
+    lib->sealed = true;
     return true;
 }
 
@@ -1357,12 +1461,11 @@ mg_lib *mg_ld_find_runtime_lib(const char *name) { return find_lib(name, true); 
 bool mg_ld_lib_is_runtime(const mg_lib *lib) { return lib && lib->runtime; }
 
 /* `host_path`: the library is that file (an app's own, loaded by its path); otherwise it is looked for by name where its kind is kept. */
-static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
+static mg_lib *load_lib(const char *name, bool runtime, const char *host_path, const char *guest_path, mg_lib *root)
 {
-    mg_lib *lib;
-    lib_source src;
-    size_t size = 0;
-    bool owned = false, found;
+    mg_lib *lib, *previous_root;
+    lib_source src = {0};
+    bool found;
     int i;
     name = base_name(name);
     if (mg_bionic_is_system_lib(name)) return NULL;
@@ -1372,14 +1475,7 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
         load_unlock();
         return lib;
     }
-    if (host_path) {
-        memset(&src, 0, sizeof(src));
-        src.file = mg_file_read_all(host_path, &size);
-        src.size = size;
-        owned = found = src.file != NULL;
-    } else {
-        found = read_lib_file(name, runtime, &src, &owned);
-    }
+    found = host_path ? open_lib_file(&src, host_path) : read_lib_file(name, runtime, &src);
     if (!found) {
         if (host_path) mg_err("ld: %s cannot be read", host_path);
         else mg_err("ld: %s: not found in %s, or it cannot be read", name, runtime ? "the Android root's libraries" : "the APK");
@@ -1387,11 +1483,14 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
         return NULL;
     }
     lib = map_library(name, &src);
-    if (owned) free((void *)src.file);
+    if (src.file) mg_file_close(src.file);
+    free(src.bytes);
     if (!lib) {
+        free(src.guest_path);
         load_unlock();
         return NULL;
     }
+    lib->guest_path = src.guest_path ? src.guest_path : guest_path ? mg_strdup(guest_path) : mg_fs_lib_path(name, runtime);
     lib->runtime = runtime;
     lib->service_scope = runtime ? 0 : g_service_scope;
     /* Listed before its dependencies load, so a cycle finds it instead of loading it again. */
@@ -1400,22 +1499,29 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
     else g_libs = lib;
     g_libs_tail = lib;
     mg_lock_release(&g_lock);
+    if (lib->global) g_global_count++;
+    if (!root) root = lib;
 
     for (i = 0; i < lib->nneeded; i++) {
         if (mg_bionic_is_system_lib(lib->needed_names[i])) continue;
         /* Where this one came from, and nowhere else: an app's library is never handed one of the runtime's, nor the other way round. */
-        lib->needed[i] = load_lib(lib->needed_names[i], runtime, NULL);
+        lib->needed[i] = load_lib(lib->needed_names[i], runtime, NULL, NULL, root);
         if (!lib->needed[i]) mg_warn("ld: %s needs %s, which did not load", lib->name, lib->needed_names[i]);
     }
     build_scope(lib);
     for (i = 0; i < lib->phnum; i++) {
         if (lib->phdr[i].p_type == PT_TLS) {
+            if (!tls_image_is_mapped(lib, &lib->phdr[i])) {
+                mg_err("ld: %s: TLS initial data lies outside a file-backed load segment", lib->name);
+                break;
+            }
             lib->has_tls = true;
             lib->tls_filesz = lib->phdr[i].p_filesz;
             lib->tls_memsz = lib->phdr[i].p_memsz;
             lib->tls_align = lib->phdr[i].p_align ? lib->phdr[i].p_align : 1;
-            lib->tls_image = lib->base + lib->phdr[i].p_vaddr;
+            lib->tls_image = lib->tls_filesz ? lib->base + lib->phdr[i].p_vaddr : NULL;
             if (!mg_tls_register(lib)) mg_err("ld: %s: no room for %u bytes of thread-local data", lib->name, (unsigned)lib->tls_memsz);
+            break;
         }
     }
     /*
@@ -1423,12 +1529,16 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
      * made executable, which a device enforcing W^X needs (see relocate). seal_protect is last, once the resolvers have
      * written the GOT.
      */
+    previous_root = t_load_root;
+    t_load_root = root;
     if (!relocate(lib, 1)) mg_err("ld: %s: relocation failed; the library may not work", lib->name);
     if (!seal_text(lib)) {
+        t_load_root = previous_root;
         load_unlock();
         return NULL;
     }
     if (!relocate(lib, 2)) mg_err("ld: %s: an IFUNC relocation failed; the library may not work", lib->name);
+    t_load_root = previous_root;
     lib->relocated = true;
     mg_tls_ready(lib);
     count_functions(lib);
@@ -1438,6 +1548,7 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
     }
     note_code_range(lib->map, lib->map_size);
     if (lib->placed && lib->island[0]) note_code_range(lib->island[0], lib->island_size[0]);
+    mg_ld_debug_publish(lib);
     if (g_verbosity >= 1) {
         mg_info("ld: %s at %p (%u KB), %u Thumb / %u ARM functions, %u thread-pointer reads and %u PLT entries rewritten%s",
                 lib->name, (void *)(lib->base + lib->vmin), (unsigned)((lib->vmax - lib->vmin) >> 10), lib->stats.thumb_functions, lib->stats.arm_functions,
@@ -1445,11 +1556,18 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
         if (lib->stats.unresolved) {
             /* Which, by name: the first ones, as many as the line has room for (DANA's libjabe.so had one, and said only "1"). */
             char names[320];
-            unresolved_names(lib, names, sizeof(names));
+            names_line(lib->unresolved, lib->stats.unresolved, names, sizeof(names));
             mg_warn("ld: %s: %u imports are not provided: %s", lib->name, lib->stats.unresolved, names);
+        }
+        if (lib->stats.weak_absent) {
+            char names[320];
+            names_line(lib->weak_absent, lib->stats.weak_absent, names, sizeof(names));
+            mg_info("ld: %s: %u weak imports nobody provides, 0 as on a phone without them: %s", lib->name, lib->stats.weak_absent, names);
         }
 #if MG_ARCH_ARM32
         if (lib->stats.tp_reads_failed) mg_err("ld: %s: %u thread-pointer reads are out of an island's reach", lib->name, lib->stats.tp_reads_failed);
+        if (lib->stats.tp_trapped)
+            mg_warn("ld: %s: %u thread-pointer reads use the fault handler", lib->name, lib->stats.tp_trapped);
         /* (arm/mg_patch.c: a library of Go's, whose calls are made on its goroutines' small stacks.) */
         if (lib->stats.svc_led_out)
             mg_info("ld: %s: %u of its %u system calls by number led out to the core, made on a stack of the thread's for them", lib->name,
@@ -1467,7 +1585,7 @@ static mg_lib *load_lib(const char *name, bool runtime, const char *host_path)
     return lib;
 }
 
-mg_lib *mg_ld_load(const char *name) { return load_lib(name, false, NULL); }
+mg_lib *mg_ld_load(const char *name) { return load_lib(name, false, NULL, NULL, NULL); }
 
 bool mg_ld_placed_overlap(const void *p, size_t size, u8 **lo, u8 **hi)
 {
@@ -1502,34 +1620,58 @@ mg_lib *mg_ld_load_placed(const char *name, void *at, size_t size, bool hint, bo
     g_place.next = (u8 *)at;
     g_place.end = (u8 *)at + size;
     g_place.failed[0] = 0;
-    lib = load_lib(name, false, NULL);
+    lib = load_lib(name, false, NULL, NULL, NULL);
     g_place.active = false;
     if (!lib && g_place.failed[0]) snprintf(why, why_size, "dlopen failed: %s", g_place.failed);
     else if (lib && g_place.failed[0] && hint) mg_info("ld: %s: loaded elsewhere (%s)", name, g_place.failed);
     load_unlock();
     return lib;
 }
-mg_lib *mg_ld_load_runtime(const char *name) { return load_lib(name, true, NULL); }
+mg_lib *mg_ld_load_runtime(const char *name) { return load_lib(name, true, NULL, NULL, NULL); }
 
-mg_lib *mg_ld_load_file(const char *host_path)
+mg_lib *mg_ld_load_file(const char *host_path) { return mg_ld_load_file_at(host_path, NULL); }
+
+mg_lib *mg_ld_load_file_at(const char *host_path, const char *guest_path)
 {
     const char *slash = strrchr(host_path, '/'), *back = strrchr(host_path, '\\');
     const char *name = back && (!slash || back > slash) ? back + 1 : slash ? slash + 1 : host_path;
+    const char *guest_slash = guest_path && guest_path[0] == '/' ? strrchr(guest_path, '/') : NULL;
     mg_lib *lib;
+    if (guest_slash && strcmp(guest_slash + 1, name)) guest_slash = NULL;
     load_lock();
     /* Libraries unpacked by an app's native loader need their siblings too.
      * Keep this in the app namespace; service scopes must not inherit it. */
     if (!g_service_scope && name > host_path) {
         size_t n = (size_t)(name - host_path - 1);
         char *dir = (char *)mg_alloc(n + 1);
+        char *guest_dir = NULL;
         memcpy(dir, host_path, n);
         dir[n] = 0;
-        mg_ld_add_search_dir(dir);
+        if (guest_slash) {
+            size_t len = (size_t)(guest_slash - guest_path);
+            guest_dir = (char *)mg_alloc(len + 1);
+            memcpy(guest_dir, guest_path, len);
+        }
+        add_search_dir(dir, guest_dir);
+        free(guest_dir);
         free(dir);
     }
-    lib = load_lib(name, false, host_path);
+    lib = load_lib(name, false, host_path, guest_slash ? guest_path : NULL, NULL);
     load_unlock();
     return lib;
+}
+
+void mg_ld_make_global(mg_lib *lib)
+{
+    int i;
+    load_lock();
+    for (i = 0; i < lib->nscope; ++i) {
+        mg_lib *member = lib->scope[i];
+        if (member->global || (i && (member->inited || member->initing))) continue;
+        member->global = true;
+        g_global_count++;
+    }
+    load_unlock();
 }
 
 bool mg_ld_init(mg_lib *lib)
@@ -1648,6 +1790,7 @@ mg_lib *mg_ld_lib_of(const void *addr)
 void *mg_ld_lib_base(const mg_lib *lib) { return lib->base; }
 size_t mg_ld_lib_extent(const mg_lib *lib) { return lib->map_size + (lib->placed ? lib->island_size[0] : 0); }
 const char *mg_ld_lib_name(const mg_lib *lib) { return lib->name; }
+int mg_ld_lib_scope(const mg_lib *lib) { return lib->service_scope; }
 void mg_ld_get_stats(const mg_lib *lib, mg_ld_stats *out) { *out = lib->stats; }
 
 u64 mg_ld_reserved_bytes(void)
@@ -1670,13 +1813,14 @@ u64 mg_ld_image_bytes(void)
     return n;
 }
 
-const char *mg_ld_symbol_at(const void *addr, const char **lib_name, const void **sym_addr, const void **lib_base)
+static const char *symbol_at(const void *addr, const char **lib_name, const void **sym_addr, const void **lib_base,
+                             bool callable)
 {
     mg_lib *lib = mg_ld_lib_of(addr);
     const ElfW(Sym) *best = NULL;
     mg_addr off;
     u32 i;
-    if (lib_name) *lib_name = lib ? lib->name : NULL;
+    if (lib_name) *lib_name = lib ? (callable ? lib->guest_path : lib->name) : NULL;
     if (sym_addr) *sym_addr = NULL;
     if (lib_base) *lib_base = lib ? lib->base : NULL;
     if (!lib || (const u8 *)addr < lib->base + lib->vmin || (const u8 *)addr >= lib->base + lib->vmax) return NULL;
@@ -1691,15 +1835,34 @@ const char *mg_ld_symbol_at(const void *addr, const char **lib_name, const void 
     if (!best) return NULL;
     /* A symbol with a size only names addresses inside it. */
     if (best->st_size && off >= MG_CODE_ADDR((mg_addr)best->st_value) + best->st_size) return NULL;
-    if (sym_addr) *sym_addr = lib->base + MG_CODE_ADDR((mg_addr)best->st_value);
+    if (sym_addr) *sym_addr = lib->base + (callable ? (mg_addr)best->st_value : MG_CODE_ADDR((mg_addr)best->st_value));
     return lib->strtab + best->st_name;
+}
+
+const char *mg_ld_symbol_at(const void *addr, const char **lib_name, const void **sym_addr, const void **lib_base)
+{
+    return symbol_at(addr, lib_name, sym_addr, lib_base, false);
+}
+
+const char *mg_ld_dladdr(const void *addr, const char **lib_path, const void **sym_addr, const void **lib_base)
+{
+    return symbol_at(addr, lib_path, sym_addr, lib_base, true);
 }
 
 int mg_ld_iterate(mg_ld_phdr_cb cb, void *user)
 {
-    mg_lib *l;
+    mg_lib *l, *last;
+    mg_addr bias;
+    const void *phdr;
+    unsigned n;
     int r = 0;
-    for (l = g_libs; l && !r; l = l->next) r = cb((mg_addr)l->base, l->name, l->phdr, (unsigned)l->phnum, user);
+    mg_lock_acquire(&g_lock);
+    l = g_libs;
+    last = g_libs_tail;
+    mg_lock_release(&g_lock);
+    if (mg_ld_executable_info(&bias, &phdr, &n, NULL)) r = cb(bias, mg_ld_executable_path(), phdr, n, user);
+    for (; l && !r; l = l == last ? NULL : l->next)
+        r = cb((mg_addr)l->base, l->guest_path, l->phdr, (unsigned)l->phnum, user);
     return r;
 }
 

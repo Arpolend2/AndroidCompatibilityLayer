@@ -78,6 +78,8 @@ MG_HOSTAPI size_t mg_mem_discard(void *p, size_t size, void (MG_HOSTCB *fn)(u8 *
 MG_HOSTAPI void mg_mem_set_before_system_write(void (MG_HOSTCB *fn)(void *p, size_t size));
 /* Whether the page at `p` is committed, and its access (MG_PROT_*, -1 for any other): false where the host cannot say (POSIX). */
 MG_HOSTAPI bool mg_mem_page_state(const void *p, bool *committed, int *prot);
+/* Read up to 16 guest bytes without faulting on inaccessible source memory. */
+bool mg_mem_read_small(void *dst, const void *src, size_t size);
 #if !MG_HOST_WINDOWS
 /* Write up to 16 bytes through the kernel; inaccessible guest memory returns a Linux errno. */
 int mg_mem_copy_to_guest(void *dst, const void *src, size_t size);
@@ -174,12 +176,19 @@ MG_HOSTAPI void mg_thread_runs_app_code(void);
 /* A thread's priority among the process's: -2 lowest, -1 below normal (an app's own, giving way to the shell's), 0 normal,
    1 above normal, 2 highest; t NULL for the caller. False where the host has no such priorities. */
 MG_HOSTAPI bool mg_thread_set_priority(mg_thread *t, int level);
+#if !MG_HOST_WINDOWS
+/* Switch between ordinary and batch scheduling for a live guest thread; returns zero or a POSIX error. */
+MG_HOSTAPI int mg_thread_set_background(mg_thread *t, bool background);
+#endif
 /* The calling thread, however it was started; lives as long as the process. */
 MG_HOSTAPI mg_thread *mg_thread_current(void);
 /* The processor time a thread has used, user and kernel, in nanoseconds; the calling thread's when `t` is NULL. 0 when unknown. */
 MG_HOSTAPI u64 mg_thread_cpu_ns(mg_thread *t);
 /* The processor time the process has used, all its threads, in nanoseconds; 0 when unknown. */
 MG_HOSTAPI u64 mg_process_cpu_ns(void);
+#if !MG_HOST_WINDOWS
+MG_HOSTAPI u64 mg_process_resident_bytes(void);
+#endif
 /*
  * The calling thread's scheduling counts since it started: voluntary switches (it waited -- for I/O, a lock, a sleep),
  * involuntary ones (its processor was given to another thread), and its minor and major page faults. False where the
@@ -286,6 +295,7 @@ MG_HOSTAPI void mg_thread_set_end_hook(void (MG_HOSTCB *fn)(void));
 MG_HOSTAPI void mg_thread_yield(void);
 MG_HOSTAPI void mg_sleep_ns(u64 ns);
 MG_HOSTAPI int mg_cpu_count(void);
+MG_HOSTAPI int mg_cpu_current(void);
 #if MG_ARCH_ARM32
 /*
  * Whether the processor divides in hardware in Thumb state (SDIV, UDIV). The ARMv7 cores of Windows's phones and a
@@ -527,6 +537,10 @@ MG_HOSTAPI i64 mg_file_seek(mg_file *f, i64 offset, int whence, int *err);   /* 
 MG_HOSTAPI bool mg_file_truncate(mg_file *f, u64 size, int *err);
 MG_HOSTAPI bool mg_file_sync(mg_file *f);
 MG_HOSTAPI bool mg_file_stat(mg_file *f, mg_stat *st);
+MG_HOSTAPI bool mg_file_same(mg_file *a, mg_file *b);
+/* Identity of a regular open file or of a local regular directory entry (without following links). */
+bool mg_file_id(mg_file *file, u64 *device, u64 *id);
+bool mg_path_file_id(const char *path, u64 *device, u64 *id);
 /*
  * A range of a file's bytes locked for this handle, shared or `exclusive`, as SQLite locks a database: at once or not at all
  * (false with *err MG_E_BUSY when another handle holds a lock there that conflicts -- of another process or of this one, each
@@ -534,6 +548,8 @@ MG_HOSTAPI bool mg_file_stat(mg_file *f, mg_stat *st);
  * is not locked does nothing.
  */
 MG_HOSTAPI bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err);
+/* An exclusive one-byte sidecar lock; unsupported filesystems are errors, not unlocked success. */
+MG_HOSTAPI bool mg_file_lock_required(mg_file *f, int *err);
 MG_HOSTAPI void mg_file_unlock(mg_file *f, u64 offset, u64 length);
 /* Whether another handle holds a lock on part of the range: a test, which takes nothing (SQLite's xCheckReservedLock). */
 MG_HOSTAPI bool mg_file_locked_elsewhere(mg_file *f, u64 offset, u64 length);
@@ -761,7 +777,7 @@ enum {
     MG_IP_MULTICAST_IF,                /* an IPv4 address as its four bytes in the network's order, read as a u32 */
     MG_IPV6_V6ONLY, MG_IPV6_UNICAST_HOPS, MG_IPV6_MULTICAST_HOPS, MG_IPV6_MULTICAST_LOOP,
     MG_IPV6_MULTICAST_IF,              /* an interface's index */
-    MG_IPV6_TCLASS
+    MG_IPV6_TCLASS, MG_SO_REUSEPORT
 };
 
 /*
@@ -847,6 +863,11 @@ MG_HOSTAPI int mg_net_interfaces(mg_netif *out, int max);
  * queries.
  */
 MG_HOSTAPI int mg_net_dns_servers(char (*out)[48], int max);
+#if defined(__linux__) && !defined(MG_CORE_ELF)
+/* Exchange a DNS packet with the host resolver; name is used to build the query if no packet is supplied. */
+int mg_net_dns_exchange(const char *name, int klass, int type, const u8 *query, int length,
+                        u8 *answer, int capacity, bool no_retry, int *error);
+#endif
 
 /* ------------------------------------------------------ host shared libraries */
 

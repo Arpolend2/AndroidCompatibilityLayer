@@ -6,26 +6,56 @@ import android.util.TypedValue;
 
 /** Resolved attribute values, by index into the attribute array asked for. */
 public class TypedArray implements AutoCloseable {
-    private final Resources mRes;
-    private final Resources.Theme mTheme;
-    private final TypedValue[] mValues;
+    private static final int MAX_POOLED_LENGTH = 256;
+    private static final ThreadLocal<java.util.ArrayDeque<TypedArray>> sPool = new ThreadLocal<>();
+    private Resources mRes;
+    private Resources.Theme mTheme;
+    private TypedValue[] mValues;
+    private boolean[] mSet;
     private boolean[] mPlatformDefaults;
     private int[] mIndices = new int[4];
     private int mIndexCount;
     XmlBlock.Parser mXml;
     private boolean mRecycled;
 
-    TypedArray(Resources r, Resources.Theme t, int n) { mRes = r; mTheme = t; mValues = new TypedValue[n]; }
+    TypedArray(Resources r, Resources.Theme t, int n) {
+        mRes = r;
+        mTheme = t;
+        mValues = new TypedValue[n];
+        mSet = new boolean[n];
+    }
+    static TypedArray obtain(Resources r, Resources.Theme t, int n) {
+        java.util.ArrayDeque<TypedArray> pool = sPool.get();
+        TypedArray a = pool == null ? null : pool.pollFirst();
+        if (a == null) return new TypedArray(r, t, n);
+        a.mRes = r;
+        a.mTheme = t;
+        if (a.mValues.length != n) {
+            a.mValues = new TypedValue[n];
+            a.mSet = new boolean[n];
+            a.mPlatformDefaults = null;
+        }
+        a.mIndexCount = 0;
+        a.mXml = null;
+        a.mRecycled = false;
+        return a;
+    }
     void set(int i, TypedValue v) {
         set(i, v, false);
     }
     void set(int i, TypedValue v, boolean platformDefault) {
-        TypedValue c = new TypedValue();
+        TypedValue c = mValues[i];
+        if (c == null) mValues[i] = c = new TypedValue();
+        c.sourceResourceId = 0;
+        c.usesFeatureFlags = false;
         c.setTo(v);
         c.resourceId = v.resourceId;
         c.changingConfigurations = v.changingConfigurations;
-        if (mValues[i] == null) { if (mIndexCount == mIndices.length) mIndices = java.util.Arrays.copyOf(mIndices, mIndexCount * 2); mIndices[mIndexCount++] = i; }
-        mValues[i] = c;
+        if (!mSet[i]) {
+            if (mIndexCount == mIndices.length) mIndices = java.util.Arrays.copyOf(mIndices, mIndexCount * 2);
+            mIndices[mIndexCount++] = i;
+            mSet[i] = true;
+        }
         if (platformDefault && mPlatformDefaults == null) mPlatformDefaults = new boolean[mValues.length];
         if (mPlatformDefaults != null) mPlatformDefaults[i] = platformDefault;
     }
@@ -45,10 +75,35 @@ public class TypedArray implements AutoCloseable {
     }
     public Resources getResources() { return mRes; }
     public int getChangingConfigurations() { return 0; }
-    public void recycle() { mRecycled = true; }
+    public void recycle() {
+        if (mRecycled) return;
+        for (int i = 0; i < mIndexCount; i++) {
+            int index = mIndices[i];
+            TypedValue value = mValues[index];
+            value.type = value.data = value.assetCookie = value.resourceId = value.density =
+                    value.changingConfigurations = value.sourceResourceId = 0;
+            value.string = null;
+            value.usesFeatureFlags = false;
+            mSet[index] = false;
+            if (mPlatformDefaults != null) mPlatformDefaults[index] = false;
+        }
+        mIndexCount = 0;
+        mXml = null;
+        mRes = null;
+        mTheme = null;
+        mRecycled = true;
+        if (mValues.length <= MAX_POOLED_LENGTH) {
+            java.util.ArrayDeque<TypedArray> pool = sPool.get();
+            if (pool == null) {
+                pool = new java.util.ArrayDeque<>(1);
+                sPool.set(pool);
+            }
+            if (pool.isEmpty()) pool.offerFirst(this);
+        }
+    }
     public void close() { recycle(); }
     public String getPositionDescription() { return mXml != null ? mXml.getPositionDescription() : "<internal>"; }
-    private TypedValue v(int i) { return i >= 0 && i < mValues.length ? mValues[i] : null; }
+    private TypedValue v(int i) { return i >= 0 && i < mValues.length && mSet[i] ? mValues[i] : null; }
     public boolean hasValue(int i) { TypedValue t = v(i); return t != null && t.type != TypedValue.TYPE_NULL; }
     public boolean hasValueOrEmpty(int i) { return v(i) != null; }
     public TypedValue peekValue(int i) { TypedValue t = v(i); return t != null && t.type != TypedValue.TYPE_NULL ? t : null; }

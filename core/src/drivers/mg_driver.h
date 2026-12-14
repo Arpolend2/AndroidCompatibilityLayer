@@ -31,6 +31,16 @@ typedef struct mg_driver {
      * where the driver looks for it itself (the Java driver's main loop, at its next poll).
      */
     void (*resize)(void);
+    void (*scroll)(float x, float y, float vertical, float horizontal, int meta_state);
+    void (*hover)(bool leaving, float x, float y, int meta_state);
+    void (*mouse)(int what, float x, float y, float amount);
+    void (*key_event)(int android_keycode, bool down, int repeat_count, int meta_state, int scan_code);
+    /* megler_device_key: a key of one of the shell's devices; NULL where key_event's (or key's) will do. */
+    void (*device_key)(int device_id, int android_keycode, bool down, int meta_state);
+    /* megler_gamepad_axes: a game controller's axes changed (mg_run_gamepad_axes_now has them); NULL where not passed on. */
+    void (*gamepad_axes)(int device_id);
+    /* megler_input_device: the shell's devices changed (mg_run_input_devices lists them); NULL where nobody is told. */
+    void (*devices_changed)(void);
 } mg_driver;
 
 const mg_driver *mg_driver_find(const char *engine);

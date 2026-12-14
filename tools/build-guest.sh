@@ -127,6 +127,37 @@ fi
 # Imports nothing provides, which the loader names as it loads them: a few, and more than its line has room for.
 "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both -Wl,-soname,libt_unres.so -o "$(w "$OUT/libt_unres.so")" "$(w "$SRC/t_unres.c")" "${SYS[@]}"
 "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both -DMANY -Wl,-soname,libt_unres_many.so -o "$(w "$OUT/libt_unres_many.so")" "$(w "$SRC/t_unres.c")" "${SYS[@]}"
+"$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both -Wl,-soname,libt_gecko_crash.so \
+  -o "$(w "$OUT/libt_gecko_crash.so")" "$(w "$SRC/t_gecko_crash.c")" "${SYS[@]}"
+for fixture in provider before sibling after strong root flag_child flag_global flag_after; do
+  EXTRA=()
+  case "$fixture" in
+    provider) EXTRA=(-DSCOPE_PROVIDER) ;;
+    strong) EXTRA=(-DSCOPE_STRONG) ;;
+    root) EXTRA=(-DSCOPE_ROOT "-L$(w "$OUT")" -Wl,--no-as-needed -lt_scope_provider -lt_scope_sibling) ;;
+    flag_child|flag_after) EXTRA=(-DSCOPE_FLAG_PROBE) ;;
+    flag_global) EXTRA=(-DSCOPE_FLAG_GLOBAL "-L$(w "$OUT")" -Wl,-z,global,--no-as-needed -lt_scope_flag_child) ;;
+  esac
+  "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both "-Wl,-soname,libt_scope_$fixture.so" \
+    -o "$(w "$OUT/libt_scope_$fixture.so")" "$(w "$SRC/t_weak_scope.c")" "${EXTRA[@]}"
+done
+for fixture in libt_gpu_name libwebviewchromium_t_gpu_name; do
+  "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both "-Wl,-soname,$fixture.so" \
+    -o "$(w "$OUT/$fixture.so")" "$(w "$SRC/t_gpu_name.c")" "${SYS[@]}" -lEGL -lGLESv2
+done
+for fixture in provider own consumer; do
+  EXTRA=()
+  case "$fixture" in
+    own) EXTRA=("-L$(w "$OUT")" -Wl,--no-as-needed -lt_onload_provider) ;;
+    consumer) EXTRA=(-DONLOAD_CONSUMER "-L$(w "$OUT")" -lt_onload_provider) ;;
+  esac
+  "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -Wl,--hash-style=both "-Wl,-soname,libt_onload_$fixture.so" \
+    -o "$(w "$OUT/libt_onload_$fixture.so")" "$(w "$SRC/t_onload_scope.c")" "${EXTRA[@]}"
+done
+if [ "$ABI" != arm64-v8a ]; then  # The ARM64 compiler uses TLSDESC rather than __tls_get_addr.
+  "$CLANG" "${COMMON[@]}" ${THUMB[@]+"${THUMB[@]}"} -ftls-model=global-dynamic -Wl,--hash-style=both \
+    -Wl,-soname,libt_dynamic_tls.so -o "$(w "$OUT/libt_dynamic_tls.so")" "$(w "$SRC/t_dynamic_tls.c")" "${SYS[@]}"
+fi
 
 # One file name twice: the app's, and the one that stands for a library of the Android root's.
 mkdir -p "$OUT/runtime"

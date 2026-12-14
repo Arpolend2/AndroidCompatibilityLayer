@@ -28,6 +28,20 @@ public final class ManifestBackupTest {
             if (archive.installLocation != 1) throw new AssertionError("archive installLocation " + cases[i]);
         }
         check(backup(pm.getApplicationInfo("megler.test.backup", 0)), expected, "installed after archives");
+        if (System.getProperty("test.companion") != null) {
+            PackageInfo companion = pm.getPackageInfo("com.android.vending", PackageManager.GET_META_DATA);
+            if (companion.versionCode != 42 || !"companion-fixture".equals(companion.versionName) ||
+                !System.getProperty("test.companion").equals(companion.applicationInfo.sourceDir) ||
+                !"companion".equals(companion.applicationInfo.metaData.getString("fixture")) ||
+                companion.signatures != null || companion.signingInfo != null ||
+                pm.getApplicationInfo("com.android.vending", 0).metaData != null)
+                throw new AssertionError("Companion queries must describe only the selected archive and requested fields");
+            try (java.io.InputStream marker = pm.getResourcesForApplication(companion.applicationInfo)
+                    .getAssets().open("companion-marker")) {
+                if (marker.read() != 42 || marker.read() != -1)
+                    throw new AssertionError("Companion resources must come from the selected archive");
+            }
+        }
         System.out.println("manifest backup API checks passed for " + args[2]);
     }
 }

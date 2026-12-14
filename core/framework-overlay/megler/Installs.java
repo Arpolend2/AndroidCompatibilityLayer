@@ -30,19 +30,29 @@
 // through PackageManager.deletePackage, with an IPackageDeleteObserver of its own (deleteObserved), which is told
 // packageDeleted as Android tells it: DELETE_SUCCEEDED, DELETE_FAILED_ABORTED for the user's no.
 //
-// What a run leaves when its process ends before a session's outcome -- the session's files, a handed APK's copy -- the next
-// run removes at its start (sweep).
+// Open sessions are kept in private app data. A committed session's files and handed APK copies left by a previous
+// run are discarded, not submitted again.
 package megler;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public final class Installs {
     static final String APK_TYPE = "application/vnd.android.package-archive";
@@ -238,12 +248,15 @@ public final class Installs {
 
     // ---- PackageInstaller's sessions
 
-    /** A session: its folder in the app's cache, the files written into it, what it was made for. */
+    /** A session: its private folder, the files written into it and what it was made for. */
     public static final class Session {
         final int id;
         final File dir;
         final String packageName;
+        final boolean inherit;
+        final long createdAt;
         boolean committed;
+        private int openHandles;
         /*
          * The names the app wrote its files under (openWrite), and the file each is in the folder: getNames gives the names
          * back as they were written, as Android's does. Play Store checks them against the artifacts it wrote
@@ -251,48 +264,231 @@ public final class Installs {
          * (status 6573) while the folder's names, an .apk added, were given (package 554).
          */
         final java.util.LinkedHashMap<String, String> written = new java.util.LinkedHashMap<>();
-        Session(int id, File dir, String packageName) { this.id = id; this.dir = dir; this.packageName = packageName; }
+        Session(int id, File dir, String packageName, boolean inherit, long createdAt) {
+            this.id = id;
+            this.dir = dir;
+            this.packageName = packageName;
+            this.inherit = inherit;
+            this.createdAt = createdAt;
+        }
         public int id() { return id; }
         public String packageName() { return packageName; }
-        public boolean committed() { return committed; }
+        public boolean inherit() { return inherit; }
+        public long createdAt() { return createdAt; }
+        public synchronized boolean committed() { return committed; }
+        public synchronized boolean active() { return openHandles != 0 || committed; }
+        private synchronized void open() { openHandles++; }
+        public synchronized void close() {
+            if (openHandles == 0) throw new IllegalStateException("No open handle for session " + id);
+            openHandles--;
+        }
     }
 
     private static final java.util.HashMap<Integer, Session> sSessions = new java.util.HashMap<>();
-    private static int sNext = 1;
+    private static final String SESSION_PREFIX = "megler-session-";
+    private static final String SESSION_RECORD = ".open-session";
+    private static final long SESSION_MAX_AGE_MS = 3L * 24 * 60 * 60 * 1000;
+    private static final int MAX_RECORD_BYTES = 1024 * 1024;
+    private static final java.util.Random sSessionIds = new java.util.Random();
+    private static RandomAccessFile sStoreLease;
+    private static File sSessionStore;
 
-    public static synchronized int create(String packageName) {
-        Context app = AppRunner.application();
-        int id = sNext++;
-        File dir = new File(app != null ? app.getCacheDir() : new File("/data/local/tmp"), "megler-session-" + id);
-        deleteTree(dir);
-        dir.mkdirs();
-        sSessions.put(id, new Session(id, dir, packageName));
-        android.util.Log.i("Megler", "install: session " + id + " made" + (packageName != null ? " for " + packageName : ""));
-        return id;
+    public static synchronized int create(String packageName, boolean inherit) {
+        restoreSessions(true);
+        for (int attempt = 0; attempt < 32; attempt++) {
+            int id = sSessionIds.nextInt(Integer.MAX_VALUE - 1) + 1;
+            File dir = new File(sSessionStore, SESSION_PREFIX + id);
+            if (sSessions.containsKey(id)) continue;
+            if (!dir.mkdir()) {
+                if (dir.exists() || Files.isSymbolicLink(dir.toPath())) continue;
+                throw new IllegalStateException("Could not create install session directory");
+            }
+            Session session = new Session(id, dir, packageName, inherit, System.currentTimeMillis());
+            try {
+                saveSession(session);
+            } catch (IOException e) {
+                deleteTree(dir);
+                throw new IllegalStateException("Could not save install session " + id, e);
+            }
+            sSessions.put(id, session);
+            android.util.Log.i("Megler", "install: session " + id + " made" + (packageName != null ? " for " + packageName : ""));
+            if (inherit) android.util.Log.i("Megler", "ACL install: inherited guest install session created");
+            return id;
+        }
+        throw new IllegalStateException("Could not allocate an install session ID");
     }
 
-    public static synchronized Session session(int id) { return sSessions.get(id); }
+    public static synchronized Session session(int id) {
+        restoreSessions(false);
+        return sSessions.get(id);
+    }
 
-    public static synchronized java.util.List<Integer> ids() { return new java.util.ArrayList<>(sSessions.keySet()); }
+    private static File record(Session session) { return new File(session.dir, SESSION_RECORD); }
 
-    public static OutputStream openWrite(int id, String name) throws java.io.IOException {
+    private static void saveSession(Session session) throws IOException {
+        byte[] bytes;
+        try {
+            JSONObject state = new JSONObject().put("createdAt", session.createdAt).put("package", session.packageName)
+                    .put("inherit", session.inherit);
+            JSONArray files = new JSONArray();
+            for (String name : session.written.keySet()) files.put(name);
+            bytes = state.put("files", files).toString().getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException e) {
+            throw new IOException("Invalid install session metadata", e);
+        }
+        if (bytes.length > MAX_RECORD_BYTES) throw new IOException("Install session metadata is too large");
+        File next = File.createTempFile(".next-", null, session.dir);
+        try {
+            try (FileOutputStream out = new FileOutputStream(next)) {
+                out.write(bytes);
+                out.getFD().sync();
+            }
+            Files.move(next.toPath(), record(session).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            if (next.exists() && !next.delete()) android.util.Log.w("Megler", "install: could not remove temporary session record");
+        }
+    }
+
+    // Called with Installs.class held; a persistent sidecar excludes an overlapping runtime using the same data directory.
+    private static void restoreSessions(boolean create) {
+        if (sStoreLease != null) return;
+        Context app = AppRunner.application();
+        if (app == null) {
+            if (create) throw new IllegalStateException("No application owns the install session");
+            return;
+        }
+        File root = new File(app.getDataDir(), ".megler-sessions");
+        if (!create && !root.exists() && !Files.isSymbolicLink(root.toPath())) return;
+        if (Files.isSymbolicLink(root.toPath()) || (!root.isDirectory() && !root.mkdir() && !root.isDirectory()))
+            throw new IllegalStateException("Could not open private install session storage");
+        File owner = new File(root, ".owner.lock");
+        if (Files.isSymbolicLink(owner.toPath())) throw new IllegalStateException("Invalid install session lock");
+        try {
+            RandomAccessFile lease = new RandomAccessFile(owner, "rw");
+            boolean retained = false;
+            try {
+                // Use the descriptor-based host lock; guest FileChannel locks are process-local.
+                int error = Native.lockSharedPreference(lease);
+                if (error != 0) throw new IOException("Install session storage is locked or unavailable: errno " + error);
+                File[] dirs = root.listFiles((d, n) -> n.startsWith(SESSION_PREFIX));
+                if (dirs == null) throw new IOException("Could not list private install session storage");
+                long now = System.currentTimeMillis();
+                for (File dir : dirs) restoreSession(dir, now);
+                if (!sSessions.isEmpty())
+                    android.util.Log.i("Megler", "ACL install: restored open guest install sessions");
+                sSessionStore = root;
+                sStoreLease = lease;
+                retained = true;
+            } finally {
+                if (!retained) lease.close();
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not open private install session storage", e);
+        }
+    }
+
+    private static void restoreSession(File dir, long now) {
+        String suffix = dir.getName().substring(SESSION_PREFIX.length());
+        if (!suffix.matches("[1-9][0-9]{0,9}") || !dir.isDirectory() || Files.isSymbolicLink(dir.toPath())) return;
+        try {
+            int id = Integer.parseInt(suffix);
+            File metadata = new File(dir, SESSION_RECORD);
+            File bundle = new File(dir.getParentFile(), dir.getName() + ".apks");
+            if (Files.isSymbolicLink(metadata.toPath())) throw new IOException("Invalid session record");
+            if (!metadata.exists()) {
+                deleteTree(bundle);
+                deleteTree(dir);
+                return;
+            }
+            if (!metadata.isFile() || metadata.length() > MAX_RECORD_BYTES) throw new IOException("Invalid session record");
+            JSONObject state = new JSONObject(new String(Files.readAllBytes(metadata.toPath()), StandardCharsets.UTF_8));
+            long createdAt = state.getLong("createdAt");
+            if (createdAt <= 0) throw new IOException("Invalid session timestamp");
+            if (now - createdAt > SESSION_MAX_AGE_MS) {
+                deleteTree(bundle);
+                deleteTree(dir);
+                return;
+            }
+            Session session = new Session(id, dir, state.has("package") ? state.getString("package") : null,
+                    state.has("inherit") && state.getBoolean("inherit"), createdAt);
+            JSONArray files = state.getJSONArray("files");
+            for (int i = 0; i < files.length(); i++) {
+                String name = files.getString(i);
+                String file = sessionFileName(name);
+                if (session.written.containsValue(file) || !regularFile(new File(dir, file)))
+                    throw new IOException("Invalid or missing session file");
+                session.written.put(name, file);
+            }
+            sSessions.put(id, session);
+        } catch (IOException | JSONException | NumberFormatException e) {
+            android.util.Log.w("Megler", "install: could not restore session " + suffix, e);
+        }
+    }
+
+    private static boolean sLoggedSessionOpen;
+    public static synchronized Session openSession(int id) {
+        Session session = session(id);
+        if (session == null) throw new SecurityException("Session " + id + " is not there");
+        session.open();
+        if (!sLoggedSessionOpen) {
+            sLoggedSessionOpen = true;
+            android.util.Log.i("Megler", "ACL install: opened a guest install session");
+        }
+        return session;
+    }
+
+    public static synchronized java.util.List<Integer> ids() {
+        restoreSessions(false);
+        return new java.util.ArrayList<>(sSessions.keySet());
+    }
+
+    private static String sessionFileName(String name) throws IOException {
+        if (name == null || name.isEmpty() || name.indexOf('\0') >= 0) throw new IOException("Invalid session file name");
+        String file = name.replace('/', '_').replace('\\', '_');
+        String lower = file.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".apk") || lower.endsWith(".dm") ? file : file + ".apk";
+    }
+
+    private static boolean regularFile(File file) {
+        return !Files.isSymbolicLink(file.toPath()) && file.isFile();
+    }
+
+    public static synchronized OutputStream openWrite(int id, String name) throws IOException {
         Session s = session(id);
         if (s == null) throw new SecurityException("no session " + id);
-        String file = name.replace('/', '_').replace('\\', '_');
-        String lower = file.toLowerCase(java.util.Locale.ROOT);
-        if (!lower.endsWith(".apk") && !lower.endsWith(".dm")) file += ".apk";
-        synchronized (s.written) { s.written.put(name, file); }
-        return new FileOutputStream(new File(s.dir, file));
+        if (s.committed()) throw new IllegalStateException("Session " + id + " is already committed");
+        String file = sessionFileName(name);
+        File path = new File(s.dir, file);
+        synchronized (s.written) {
+            boolean known = s.written.containsKey(name);
+            if ((!known && s.written.containsValue(file)) || Files.isSymbolicLink(path.toPath()))
+                throw new IOException("Invalid or conflicting session file " + name);
+            FileOutputStream stream = new FileOutputStream(path);
+            if (!known) {
+                s.written.put(name, file);
+                try {
+                    saveSession(s);
+                } catch (IOException e) {
+                    s.written.remove(name);
+                    try {
+                        stream.close();
+                    } catch (IOException closeError) {
+                        e.addSuppressed(closeError);
+                    }
+                    if (!path.delete()) android.util.Log.w("Megler", "install: could not roll back session file");
+                    throw e;
+                }
+            }
+            return stream;
+        }
     }
 
     public static String[] names(int id) {
         Session s = session(id);
         if (s == null) return new String[0];
         synchronized (s.written) {
-            if (!s.written.isEmpty()) return s.written.keySet().toArray(new String[0]);
+            return s.written.keySet().toArray(new String[0]);
         }
-        String[] list = s.dir.list();
-        return list != null ? list : new String[0];
     }
 
     /** A file the app wrote into the session, by the name it wrote it under (Session.openRead); null when there is none. */
@@ -301,20 +497,37 @@ public final class Installs {
         if (s == null || name == null) return null;
         String file;
         synchronized (s.written) { file = s.written.get(name); }
-        File f = new File(s.dir, file != null ? file : name.replace('/', '_').replace('\\', '_'));
-        return f.isFile() ? new java.io.FileInputStream(f) : null;
+        if (file == null) return null;
+        File f = new File(s.dir, file);
+        return regularFile(f) ? new java.io.FileInputStream(f) : null;
     }
 
     /** The session's files to Megler: one APK, or the folder of one app's; then, once it has an outcome, that to `status`. */
     public static void commit(int id, android.content.IntentSender status) {
-        Session s = session(id);
-        if (s == null) return;
-        synchronized (s) {
-            if (s.committed) return;
-            s.committed = true;
+        Session s;
+        synchronized (Installs.class) {
+            s = session(id);
+            if (s == null) return;
+            synchronized (s) {
+                if (s.committed) return;
+                if (!record(s).delete()) {
+                    android.util.Log.w("Megler", "install: could not seal session " + id);
+                    tell(status, id, s.packageName, PackageInstaller.STATUS_FAILURE_STORAGE, "Could not seal install session");
+                    return;
+                }
+                s.committed = true;
+            }
         }
-        File[] files = s.dir.listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".apk"));
-        if (files == null) files = new File[0];
+        File[] files;
+        synchronized (s.written) {
+            files = s.written.values().stream().filter(n -> n.toLowerCase(Locale.ROOT).endsWith(".apk"))
+                    .map(n -> new File(s.dir, n)).toArray(File[]::new);
+        }
+        for (File file : files) {
+            if (regularFile(file)) continue;
+            finish(s, status, s.packageName, PackageInstaller.STATUS_FAILURE_INVALID, "A session APK is missing or invalid");
+            return;
+        }
         File base = files.length > 0 ? files[0] : null;
         for (File f : files) if (f.getName().equalsIgnoreCase("base.apk")) base = f;
         android.content.pm.PackageInfo apk = base != null ? ArchiveInfo.read(base.getPath()) : null;
@@ -508,21 +721,37 @@ public final class Installs {
     /* The session's outcome to its IntentSender, on the main thread; the session and its files gone. */
     private static void finish(Session s, android.content.IntentSender status, String pkg, int code, String message) {
         synchronized (Installs.class) { sSessions.remove(s.id); }
-        deleteTree(s.dir);
         new File(s.dir.getParentFile(), s.dir.getName() + ".apks").delete();
+        deleteTree(s.dir);
         android.util.Log.i("Megler", "install: session " + s.id + (code == 0 ? " installed: " : " not installed (status " + code + "): ") + message);
         tell(status, s.id, pkg, code, message);
     }
 
     /* A status to its IntentSender, on the main thread, as Android's package installer sends one (a session's id when it is one). */
     private static void tell(android.content.IntentSender status, int session, String pkg, int code, String message) {
+        tell(status, session, pkg, code, message, false);
+    }
+
+    public static void reportPreapprovalUnavailable(int id, String requestedPackage, android.content.IntentSender status) {
+        Session session = session(id);
+        if (session == null) throw new SecurityException("Session " + id + " is not there");
+        if (session.committed()) throw new IllegalStateException("Session " + id + " is already committed");
+        final String message = "Install preapproval is not available; confirmation is required at commit";
+        android.util.Log.i("Megler", "ACL install: preapproval unavailable before commit");
+        tell(status, id, session.packageName != null ? session.packageName : requestedPackage,
+             PackageInstaller.STATUS_FAILURE_BLOCKED, message, true);
+    }
+
+    private static void tell(android.content.IntentSender status, int session, String pkg, int code, String message,
+                             boolean preapproval) {
         if (status == null) return;
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
             Intent result = new Intent();
-            if (session >= 0) result.putExtra("android.content.pm.extra.SESSION_ID", session);
-            result.putExtra("android.content.pm.extra.STATUS", code);
-            result.putExtra("android.content.pm.extra.STATUS_MESSAGE", message);
-            if (pkg != null) result.putExtra("android.content.pm.extra.PACKAGE_NAME", pkg);
+            if (session >= 0) result.putExtra(PackageInstaller.EXTRA_SESSION_ID, session);
+            result.putExtra(PackageInstaller.EXTRA_STATUS, code);
+            result.putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, message);
+            if (pkg != null) result.putExtra(PackageInstaller.EXTRA_PACKAGE_NAME, pkg);
+            if (preapproval) result.putExtra(PackageInstaller.EXTRA_PRE_APPROVAL, true);
             try {
                 status.sendIntent(AppRunner.application(), 0, result, null, null);
             } catch (Exception e) {
@@ -576,17 +805,22 @@ public final class Installs {
     }
 
     public static synchronized void abandon(int id) {
-        Session s = sSessions.remove(id);
-        if (s != null && !s.committed) deleteTree(s.dir);
+        Session s = session(id);
+        if (s == null || s.committed()) return;
+        File metadata = record(s);
+        if (!metadata.delete() && metadata.exists()) throw new IllegalStateException("Could not abandon install session " + id);
+        sSessions.remove(id);
+        deleteTree(s.dir);
     }
 
     private static void deleteTree(File f) {
-        File[] kids = f.listFiles();
+        File[] kids = Files.isSymbolicLink(f.toPath()) ? null : f.listFiles();
         if (kids != null) for (File k : kids) deleteTree(k);
         f.delete();
     }
 
     private static long sizeOf(File f) {
+        if (Files.isSymbolicLink(f.toPath())) return 0;
         File[] kids = f.listFiles();
         if (kids == null) return f.length();
         long n = 0;
@@ -604,6 +838,11 @@ public final class Installs {
     public static void sweep(final Context app) {
         final long started = System.currentTimeMillis();
         Thread t = new Thread(() -> {
+            try {
+                synchronized (Installs.class) { restoreSessions(false); }
+            } catch (IllegalStateException e) {
+                android.util.Log.w("Megler", "install: could not restore private install sessions", e);
+            }
             File cache = app.getCacheDir();
             if (cache == null) return;
             long freed = 0;

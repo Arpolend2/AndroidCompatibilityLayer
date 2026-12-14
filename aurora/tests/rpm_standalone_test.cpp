@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-static QByteArray apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":28,"permissions":["android.permission.INTERNET","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.BLUETOOTH_CONNECT"],"permissionMaxSdk":[0,0,0,0]})";
+static QByteArray apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":28,"permissions":["android.permission.INTERNET","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.BLUETOOTH_CONNECT","android.permission.NFC"],"permissionMaxSdk":[0,0,0,0,0]})";
 static int splitReportCalls;
 extern "C" char *megler_apk_report(const char *) {
     char *result = static_cast<char *>(std::malloc(size_t(apkReport.size()) + 1));
@@ -228,7 +228,7 @@ int main(int argc, char **argv)
         contents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;Documents\n") ||
         !contents.contains("OrganizationName=ru.androidcompatibilitylayer\nApplicationName=Android") ||
         !contents.contains("\"deniedPermissions\":[\"camera\",\"location\"]") ||
-        !contents.contains("Permissions=Internet;Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;Bluetooth\n")) return 1;
+        !contents.contains("Permissions=Internet;Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;NFC;Bluetooth\n")) return 1;
     if (!contents.contains("[X-Task BackgroundDelivery]\nType=periodic\nExec=") ||
         !contents.contains("[X-Task BackgroundAlarm]\nType=worker\nExec=") ||
         !contents.contains("--standalone-background\nPermissions=org.freedesktop.Notifications@org.freedesktop.Notifications;Internet;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
@@ -241,6 +241,7 @@ int main(int argc, char **argv)
     if (!selectedRpm.open(QIODevice::ReadOnly)) return 1;
     const QByteArray selectedContents = selectedRpm.readAll();
     if (!selectedContents.contains("Permissions=Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;Camera;Location;Microphone;Call;Sensors;Pictures;Music\n") ||
+        selectedContents.contains(";NFC") ||
         !selectedContents.contains("--standalone-background\nPermissions=org.freedesktop.Notifications@org.freedesktop.Notifications;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":34,"permissions":["android.permission.CAMERA"],"permissionMaxSdk":[0]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,

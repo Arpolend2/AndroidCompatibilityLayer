@@ -11,6 +11,7 @@
 #include "../core/src/ndk/mg_media.h"
 
 #include <QCoreApplication>
+#include <auroraapp.h>
 #include <QAtomicInt>
 #include <QBuffer>
 #include <QDateTime>
@@ -20,6 +21,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFocusEvent>
+#include <QHoverEvent>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QMutexLocker>
 #include <QOffscreenSurface>
@@ -61,6 +65,8 @@
 #include "media_mp3_host.h"
 #include "camera_host.h"
 #include "bluetooth_host.h"
+#include "nfc_host.h"
+#include "wifi_host.h"
 #include "sensor_host.h"
 #include "location_host.h"
 #include "picker_host.h"
@@ -71,6 +77,7 @@
 #include "runtime_settings.h"
 #include "log_channel.h"
 #include "error_log.h"
+#include "../core/include/megler.h"
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
 #include "../core/src/ndk/mg_egl.h"
 #include "preview_gpu.h"
@@ -86,6 +93,14 @@
 namespace {
 constexpr long long MediaPause = 2, MediaPlay = 4, MediaPrevious = 16, MediaNext = 32, MediaPlayPause = 512;
 constexpr int MediaStopped = 1, MediaPaused = 2, MediaPlaying = 3;
+
+int androidPointerMeta(Qt::KeyboardModifiers modifiers)
+{
+    return (modifiers.testFlag(Qt::ShiftModifier) ? MEGLER_META_SHIFT : 0) |
+           (modifiers.testFlag(Qt::AltModifier) ? MEGLER_META_ALT : 0) |
+           (modifiers.testFlag(Qt::ControlModifier) ? MEGLER_META_CTRL : 0) |
+           (modifiers.testFlag(Qt::MetaModifier) ? MEGLER_META_META : 0);
+}
 
 struct CoverMediaBridge {
     QMutex mutex;
@@ -173,7 +188,7 @@ protected:
 PreviewPlayer::PreviewPlayer(const QString &root, const QString &data, const QString &apk, QObject *parent)
     : QObject(parent), m_data(data), m_renderCap(RuntimeSettings::renderCap()),
       m_localeUtf8(RuntimeSettings::locale().toUtf8()), m_theme(RuntimeSettings::theme()),
-      m_location(RuntimeSettings::location()), m_rootUtf8(root.toUtf8()),
+      m_location(RuntimeSettings::location()), m_auroraElements(RuntimeSettings::nativeUi()), m_rootUtf8(root.toUtf8()),
       m_apkUtf8(apk.toUtf8()),
       m_splitsUtf8(QFile::encodeName(QFileInfo(apk).dir().filePath(QStringLiteral("splits")))),
       m_status(tr("Starting Android app..."))
@@ -1316,8 +1331,16 @@ void PreviewPlayer::start()
     m_starting = true;
     const StartupChannelGuard startupGuard{m_starting, m_running, m_sharedMicrog};
     const QByteArray data = m_data.toUtf8();
+    const QString sharedStorage = Aurora::Application::organizationFilesDir(false).path();
+    if (sharedStorage.isEmpty() || !QDir().mkpath(sharedStorage)) {
+        setStatus(tr("Could not prepare the company shared storage."));
+        ErrorLog::record(QStringLiteral("Android"), m_status, true);
+        return;
+    }
+    const QByteArray storage = sharedStorage.toUtf8();
     megler_config config = {};
     config.data_dir = data.constData();
+    config.storage_dir = storage.constData();
     config.package_dir = m_rootUtf8.constData();
     static int logSocket = LogChannel::openSender(QString::fromLocal8Bit(qgetenv("ANDROID_COMPATIBILITY_LAYER_CORE_LOG_SOCKET")));
     QString logError;
@@ -1335,6 +1358,7 @@ void PreviewPlayer::start()
     }
 
     megler_set_locale(m_localeUtf8.constData());
+    megler_set_native_ui(m_auroraElements);
     const bool dark = m_theme == QLatin1String("dark") ||
                       (m_theme.isEmpty() && m_systemDark);
     megler_set_theme(m_systemAccent.isValid() ? m_systemAccent.rgba() : 0, dark);
@@ -1388,7 +1412,7 @@ void PreviewPlayer::start()
         ErrorLog::record(QStringLiteral("Android"), m_status, true);
         return;
     }
-    GoogleServicesRuntime googleServices(QString::fromUtf8(m_rootUtf8));
+    GoogleServicesRuntime googleServices(QString::fromUtf8(m_rootUtf8), m_sharedMicrogRoot);
     QString googleError;
     bool sharedMicrogReady = false;
     if (m_sharedMicrogEnabled) {
@@ -1408,7 +1432,7 @@ void PreviewPlayer::start()
         if (m_closing) return;
         if (sharedMicrogReady) {
             qInfo("Shared microG client channel ready.");
-            if (googleServices.applySharedModule(run, QString::fromUtf8(m_sharedMicrogApkUtf8), &googleError))
+            if (googleServices.applySharedModule(run, SharedMicrogModule::path(m_sharedMicrogRoot), &googleError))
                 qInfo("Shared microG module APK ready.");
             else
                 qWarning("Shared microG module APK unavailable: %s", qPrintable(googleError));
@@ -1557,6 +1581,7 @@ void PreviewPlayer::start()
     }
     run.sensors = auroraSensorHost();
     if (!m_deniedPermissions.contains(QStringLiteral("nearby_devices"))) run.bluetooth = auroraBluetoothHost();
+    run.wifi = auroraWifiHost();
     if (ordinaryStorage || cameraDestination) run.storage = m_storage.host();
     if (!m_deniedPermissions.contains(QStringLiteral("location"))) run.location = auroraLocationHost();
     if (!m_deniedPermissions.contains(QStringLiteral("location"))) {
@@ -1631,7 +1656,7 @@ void PreviewPlayer::start()
                                                       m_sharedMicrog->pid(), package.constData())) {
             if (fd >= 0) ::close(fd);
             run.gms_apk_path = nullptr;
-            m_sharedMicrogApkUtf8.clear();
+            run.vending_apk_path = nullptr;
             m_sharedMicrog.reset();
             ErrorLog::record(QStringLiteral("Android"),
                              tr("Google services are unavailable, starting without them: %1").arg(
@@ -1647,6 +1672,8 @@ void PreviewPlayer::start()
     m_nativeUiHostRegistered = megler_set_ui_host(this, requestNativeUi);
     if (!m_nativeUiHostRegistered)
         qWarning("Native UI host is already in use");
+    const megler_nfc_host nfc = auroraNfcHost();
+    megler_nfc_set_host(&nfc);
     if (!megler_run(&run)) {
         CoverMediaBridge &bridge = coverMediaBridge();
         {
@@ -1668,6 +1695,7 @@ void PreviewPlayer::start()
         return;
     }
     m_running = true;
+    emit pointerCapabilitiesChanged(megler_scroll_supported(), megler_hover_supported());
     emit mediaChanged();
     emit coverNotificationsChanged();
     if (!m_cpuPresentationOnly && !m_closeOnBackGesture) {
@@ -2012,6 +2040,15 @@ bool PreviewPlayer::nativeWebViewTouch(int id, const QString &phase, int pointer
     NativeWebViewTouchSender sender = nativeWebViewTouchSender();
     QQuickItem *browser = m_nativeWebViews.value(id);
     return sender && browser && sender(browser, nativePhase, pointer, double(x), double(y));
+}
+
+bool PreviewPlayer::nativeWebViewWheel(int id, qreal x, qreal y, qreal vertical, qreal horizontal)
+{
+    QQuickItem *browser = m_nativeWebViews.value(id);
+    NativeWebViewWheelSender sender = nativeWebViewWheelSender();
+    return browser && sender && browser->contains(QPointF(x, y)) &&
+            qAbs(vertical) <= 100000 && qAbs(horizontal) <= 100000 &&
+            sender(browser, x, y, vertical, horizontal);
 }
 
 void PreviewPlayer::nativeWebViewInputState(int id, bool visible)
@@ -2701,6 +2738,7 @@ void MEGLER_CB PreviewPlayer::appExited(void *user, int status, const char *reas
 void PreviewPlayer::ended(int status, const QString &reason)
 {
     m_running = false;
+    emit pointerCapabilitiesChanged(false, false);
     if (m_shortcutTimer) m_shortcutTimer->stop();
     cancelCoverShortcut();
     m_coverShortcuts.clear();
@@ -2773,6 +2811,56 @@ bool PreviewPlayer::touch(int phase, float x, float y, int pointer)
         qInfo("Native scene input: touch forwarded to Android");
     }
     return true;
+}
+
+bool PreviewPlayer::mouseSupported() const
+{
+    return m_running && !m_closing && !m_backgrounded && megler_mouse_supported();
+}
+
+bool PreviewPlayer::mouse(int what, float x, float y, float amount)
+{
+    if (!mouseSupported()) return false;
+    megler_mouse(what, x, y, amount);
+    static bool loggedMouseButtons = false;
+    if (what == MEGLER_MOUSE_BUTTONS && amount != 0 && !loggedMouseButtons) {
+        loggedMouseButtons = true;
+        qInfo("ACL input: forwarded physical mouse buttons as Android SOURCE_MOUSE events");
+    }
+    return true;
+}
+
+bool PreviewPlayer::physicalKey(int androidKeyCode, bool down, int repeatCount, int metaState, int scanCode)
+{
+    if (!m_running || m_closing || (down && m_backgrounded)) return false;
+    megler_key_event(androidKeyCode, down, repeatCount, metaState, scanCode);
+    static bool loggedPhysicalKeyboard = false;
+    if (down && !loggedPhysicalKeyboard) {
+        loggedPhysicalKeyboard = true;
+        qInfo("ACL input: forwarded physical keyboard key events");
+    }
+    return true;
+}
+
+bool PreviewPlayer::hasCurrentInputFrame()
+{
+    if (m_nativeSceneRendererActive)
+        return m_nativeSceneAvailable && m_nativeSceneWidth == m_surfaceWidth &&
+               m_nativeSceneHeight == m_surfaceHeight;
+    QMutexLocker lock(&m_frameMutex);
+    return m_frame.size() == QSize(m_surfaceWidth, m_surfaceHeight);
+}
+
+bool PreviewPlayer::scroll(float x, float y, float vertical, float horizontal, int metaState)
+{
+    if (!m_running || m_closing || m_backgrounded) return false;
+    return hasCurrentInputFrame() && megler_scroll(x, y, vertical, horizontal, metaState);
+}
+
+bool PreviewPlayer::hover(bool leaving, float x, float y, int metaState)
+{
+    if (!m_running || m_closing || m_backgrounded) return false;
+    return (leaving || hasCurrentInputFrame()) && megler_hover(leaving, x, y, metaState);
 }
 
 void PreviewPlayer::back()
@@ -2962,7 +3050,10 @@ void PreviewPlayer::resumeFromBackground()
 PreviewSurface::PreviewSurface(QQuickItem *parent) : QQuickPaintedItem(parent),
     m_wheelTimer(new QTimer(this)), m_viewportTimer(new QTimer(this))
 {
-    setAcceptedMouseButtons(Qt::LeftButton | Qt::BackButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton | Qt::MiddleButton | Qt::BackButton | Qt::ForwardButton);
+    setAcceptHoverEvents(true);
+    setActiveFocusOnTab(true);
+    connect(this, &QQuickItem::visibleChanged, this, [this]() { if (!isVisible()) cancelHover(); });
     m_wheelTimer->setInterval(16);
     connect(m_wheelTimer, &QTimer::timeout, this, &PreviewSurface::advanceWheelGesture);
     m_viewportTimer->setSingleShot(true);
@@ -2971,7 +3062,11 @@ PreviewSurface::PreviewSurface(QQuickItem *parent) : QQuickPaintedItem(parent),
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
         cancelWheelGesture();
         cancelTouches();
+        if (m_hoverWindow) m_hoverWindow->removeEventFilter(this);
+        m_hoverWindow = window;
+        m_mouseCanHover = true;
         if (window) {
+            window->installEventFilter(this);
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
             if (!m_backPreview && !window->property("_nativeSceneTimingConnected").toBool()) {
                 window->setProperty("_nativeSceneTimingConnected", true);
@@ -3003,7 +3098,11 @@ PreviewSurface::PreviewSurface(QQuickItem *parent) : QQuickPaintedItem(parent),
                 if (window == this->window()) { cancelWheelGesture(); cancelTouches(); scheduleViewport(); }
             });
             connect(window, &QWindow::activeChanged, this, [this, window]() {
-                if (window == this->window() && !window->isActive()) { cancelWheelGesture(); cancelTouches(); }
+                if (window == this->window() && !window->isActive()) {
+                    cancelWheelGesture();
+                    cancelTouches();
+                    cancelPhysicalKeys();
+                }
             });
         }
         scheduleViewport();
@@ -3012,8 +3111,12 @@ PreviewSurface::PreviewSurface(QQuickItem *parent) : QQuickPaintedItem(parent),
 
 PreviewSurface::~PreviewSurface()
 {
+    // QQuickItem detaches from its window during base destruction, after our members are gone.
+    disconnect(this, nullptr, this, nullptr);
+    if (m_hoverWindow) m_hoverWindow->removeEventFilter(this);
     cancelWheelGesture();
     cancelTouches();
+    cancelPhysicalKeys();
 }
 
 void PreviewPlayer::setScreenOrientations(int natural, int actual)
@@ -3113,6 +3216,7 @@ void PreviewSurface::setPlayer(QObject *object)
     if (m_player == player) return;
     cancelWheelGesture();
     cancelTouches();
+    cancelPhysicalKeys();
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     delete m_gpuItem;
     m_gpuItem = nullptr;
@@ -3150,7 +3254,9 @@ void PreviewSurface::setBackPreview(bool enabled)
     QObject *oldPlayer = m_player.data();
     setPlayer(nullptr);
     m_backPreview = enabled;
-    setAcceptedMouseButtons(enabled ? Qt::NoButton : Qt::LeftButton | Qt::BackButton);
+    setAcceptedMouseButtons(enabled ? Qt::NoButton :
+        Qt::LeftButton | Qt::RightButton | Qt::MiddleButton | Qt::BackButton | Qt::ForwardButton);
+    setAcceptHoverEvents(!enabled);
     setPlayer(oldPlayer);
 }
 
@@ -3295,30 +3401,129 @@ QRectF PreviewSurface::imageTarget(const QSize &source) const
     return QRectF((width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height());
 }
 
-bool PreviewSurface::sendTouch(int phase, const QPointF &point, int pointer)
+bool PreviewSurface::guestPoint(const QPointF &point, bool requireInside, QPointF *out) const
 {
     if (!m_player) return false;
     if (!m_backPreview && m_player->usesNativeSceneRenderer()) {
         const int sceneWidth = m_player->nativeSceneWidth();
         const int sceneHeight = m_player->nativeSceneHeight();
-        QPointF scenePoint;
-        if (!previewScenePoint(previewSceneTarget(width(), height(), sceneWidth, sceneHeight),
-                               point, sceneWidth, sceneHeight, phase == 0, &scenePoint))
-            return false;
-        return m_player->touch(phase, scenePoint.x(), scenePoint.y(), pointer);
+        return previewScenePoint(previewSceneTarget(width(), height(), sceneWidth, sceneHeight),
+                                 point, sceneWidth, sceneHeight, requireInside, out);
     }
     const QImage image = m_player->frame();
     if (image.isNull() || width() <= 0 || height() <= 0) return false;
     const QRectF target = imageTarget(image);
     if (target.isEmpty()) return false;
-    if (phase == 0 && !target.contains(point)) return false;
-    const float x = qBound(qreal(0), (point.x() - target.left()) * image.width() / target.width(), qreal(image.width() - 1));
-    const float y = qBound(qreal(0), (point.y() - target.top()) * image.height() / target.height(), qreal(image.height() - 1));
-    return m_player->touch(phase, x, y, pointer);
+    if (requireInside && !target.contains(point)) return false;
+    out->setX(qBound(qreal(0), (point.x() - target.left()) * image.width() / target.width(), qreal(image.width() - 1)));
+    out->setY(qBound(qreal(0), (point.y() - target.top()) * image.height() / target.height(), qreal(image.height() - 1)));
+    return true;
+}
+
+bool PreviewSurface::sendTouch(int phase, const QPointF &point, int pointer)
+{
+    QPointF guest;
+    return guestPoint(point, phase == 0, &guest) && m_player->touch(phase, guest.x(), guest.y(), pointer);
+}
+
+static int androidMouseButton(Qt::MouseButton button)
+{
+    switch (button) {
+    case Qt::LeftButton: return MEGLER_BUTTON_PRIMARY;
+    case Qt::RightButton: return MEGLER_BUTTON_SECONDARY;
+    case Qt::MiddleButton: return MEGLER_BUTTON_TERTIARY;
+    case Qt::ForwardButton: return MEGLER_BUTTON_FORWARD;
+    default: return 0;
+    }
+}
+
+static int androidKeyCode(int key)
+{
+    if (key >= Qt::Key_0 && key <= Qt::Key_9) return 7 + key - Qt::Key_0;
+    if (key >= Qt::Key_A && key <= Qt::Key_Z) return 29 + key - Qt::Key_A;
+    if (key >= Qt::Key_F1 && key <= Qt::Key_F12) return 131 + key - Qt::Key_F1;
+    switch (key) {
+    case Qt::Key_Back: return 4;
+    case Qt::Key_Escape: return 111;
+    case Qt::Key_Backspace: return 67;
+    case Qt::Key_Tab:
+    case Qt::Key_Backtab: return 61;
+    case Qt::Key_Return:
+    case Qt::Key_Enter: return 66;
+    case Qt::Key_Insert: return 124;
+    case Qt::Key_Delete: return 112;
+    case Qt::Key_Home: return 122;
+    case Qt::Key_End: return 123;
+    case Qt::Key_Left: return 21;
+    case Qt::Key_Up: return 19;
+    case Qt::Key_Right: return 22;
+    case Qt::Key_Down: return 20;
+    case Qt::Key_PageUp: return 92;
+    case Qt::Key_PageDown: return 93;
+    case Qt::Key_Shift: return 59;
+    case Qt::Key_Control: return 113;
+    case Qt::Key_Alt: return 57;
+    case Qt::Key_Meta: return 117;
+    case Qt::Key_CapsLock: return 115;
+    case Qt::Key_NumLock: return 143;
+    case Qt::Key_ScrollLock: return 116;
+    case Qt::Key_Space: return 62;
+    case Qt::Key_Menu: return 82;
+    case Qt::Key_Search: return 84;
+    case Qt::Key_Comma: return 55;
+    case Qt::Key_Period: return 56;
+    case Qt::Key_Minus: return 69;
+    case Qt::Key_Equal: return 70;
+    case Qt::Key_BracketLeft: return 71;
+    case Qt::Key_BracketRight: return 72;
+    case Qt::Key_Backslash: return 73;
+    case Qt::Key_Semicolon: return 74;
+    case Qt::Key_Apostrophe: return 75;
+    case Qt::Key_Slash: return 76;
+    case Qt::Key_At: return 77;
+    case Qt::Key_Plus: return 81;
+    case Qt::Key_QuoteLeft: return 68;
+    case Qt::Key_VolumeUp: return 24;
+    case Qt::Key_VolumeDown: return 25;
+    case Qt::Key_MediaPlay: return 126;
+    case Qt::Key_MediaStop: return 86;
+    case Qt::Key_MediaNext: return 87;
+    case Qt::Key_MediaPrevious: return 88;
+    case Qt::Key_MediaRecord: return 130;
+    default: return 0;
+    }
+}
+
+static int androidKeyMetaState(Qt::KeyboardModifiers modifiers)
+{
+    int state = 0;
+    if (modifiers.testFlag(Qt::ShiftModifier)) state |= MEGLER_META_SHIFT;
+    if (modifiers.testFlag(Qt::AltModifier) || modifiers.testFlag(Qt::GroupSwitchModifier)) state |= MEGLER_META_ALT;
+    if (modifiers.testFlag(Qt::ControlModifier)) state |= MEGLER_META_CTRL;
+    if (modifiers.testFlag(Qt::MetaModifier)) state |= MEGLER_META_META;
+    return state;
+}
+
+static int androidMouseButtons(Qt::MouseButtons buttons)
+{
+    int state = 0;
+    if (buttons & Qt::LeftButton) state |= MEGLER_BUTTON_PRIMARY;
+    if (buttons & Qt::RightButton) state |= MEGLER_BUTTON_SECONDARY;
+    if (buttons & Qt::MiddleButton) state |= MEGLER_BUTTON_TERTIARY;
+    if (buttons & Qt::ForwardButton) state |= MEGLER_BUTTON_FORWARD;
+    return state;
+}
+
+bool PreviewSurface::sendMouseButtons(int buttons, const QPointF &point)
+{
+    QPointF guest;
+    return m_player && guestPoint(point, false, &guest) &&
+            m_player->mouse(MEGLER_MOUSE_BUTTONS, guest.x(), guest.y(), float(buttons));
 }
 
 void PreviewSurface::cancelTouches()
 {
+    cancelHover();
     if (!m_fingers.isEmpty()) {
         if (m_player) m_player->touch(3, 0, 0, m_fingers.constBegin().value());
         m_fingers.clear();
@@ -3336,6 +3541,9 @@ void PreviewSurface::touchUngrabEvent()
 void PreviewSurface::touchEvent(QTouchEvent *event)
 {
     if (m_backPreview) { event->ignore(); return; }
+    if (event->type() == QEvent::TouchBegin) forceActiveFocus(Qt::MouseFocusReason);
+    m_mouseCanHover = false;
+    cancelHover();
     if (event->type() == QEvent::TouchCancel) {
         cancelTouches();
         event->accept();
@@ -3392,12 +3600,27 @@ void PreviewSurface::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    cancelWheelGesture();
     m_lastPoint = event->localPos();
-    m_pressed = sendTouch(0, m_lastPoint);
+    const int changedButton = androidMouseButton(event->button());
+    if (!changedButton) { event->ignore(); return; }
+    forceActiveFocus(Qt::MouseFocusReason);
+    if (m_pressed && !m_mouseSource) { event->accept(); return; }
+    int buttons = androidMouseButtons(event->buttons()) | changedButton;
+    if (!m_pressed) {
+        cancelHover();
+        cancelWheelGesture();
+    }
+    if (m_mouseSource || (m_player && m_player->mouseSupported())) {
+        if (sendMouseButtons(buttons, m_lastPoint)) {
+            m_mouseSource = true;
+            m_pressed = true;
+        }
+    } else if (changedButton == MEGLER_BUTTON_PRIMARY && !m_pressed) {
+        m_pressed = sendTouch(0, m_lastPoint);
+    }
     const bool outsideEdge = m_lastPoint.x() >= m_edgeZoneWidth &&
                              m_lastPoint.x() < width() - m_edgeZoneWidth;
-    setKeepMouseGrab(outsideEdge);
+    setKeepMouseGrab(outsideEdge || m_pressed);
     if (m_pressed || outsideEdge) event->accept(); else event->ignore();
 }
 
@@ -3409,7 +3632,15 @@ void PreviewSurface::mouseMoveEvent(QMouseEvent *event)
         return;
     }
     m_lastPoint = event->localPos();
-    sendTouch(1, m_lastPoint);
+    if (m_mouseSource) {
+        const int buttons = androidMouseButtons(event->buttons());
+        sendMouseButtons(buttons, m_lastPoint);
+        m_pressed = buttons != 0;
+        if (!m_pressed) m_mouseSource = false;
+    } else {
+        sendTouch(1, m_lastPoint);
+    }
+    setKeepMouseGrab(m_pressed);
     event->accept();
 }
 
@@ -3421,6 +3652,17 @@ void PreviewSurface::mouseReleaseEvent(QMouseEvent *event)
         event->accept();
         return;
     }
+    const int changedButton = androidMouseButton(event->button());
+    if (m_mouseSource && changedButton) {
+        m_lastPoint = event->localPos();
+        const int buttons = androidMouseButtons(event->buttons()) & ~changedButton;
+        sendMouseButtons(buttons, m_lastPoint);
+        m_pressed = buttons != 0;
+        if (!m_pressed) m_mouseSource = false;
+        setKeepMouseGrab(m_pressed);
+        event->accept();
+        return;
+    }
     if (!m_pressed) {
         if (keepMouseGrab()) {
             setKeepMouseGrab(false);
@@ -3428,6 +3670,7 @@ void PreviewSurface::mouseReleaseEvent(QMouseEvent *event)
         }
         return;
     }
+    if (changedButton != MEGLER_BUTTON_PRIMARY) { event->accept(); return; }
     m_lastPoint = event->localPos();
     sendTouch(2, m_lastPoint);
     m_pressed = false;
@@ -3437,22 +3680,148 @@ void PreviewSurface::mouseReleaseEvent(QMouseEvent *event)
 
 void PreviewSurface::mouseUngrabEvent()
 {
+    cancelHover();
     if (!m_fingers.isEmpty()) cancelTouches();
     m_backPressed = false;
-    if (m_pressed) sendTouch(3, m_lastPoint);
+    if (m_mouseSource) sendMouseButtons(0, m_lastPoint);
+    else if (m_pressed) sendTouch(3, m_lastPoint);
     m_pressed = false;
+    m_mouseSource = false;
     setKeepMouseGrab(false);
+}
+
+void PreviewSurface::keyPressEvent(QKeyEvent *event)
+{
+    if (m_backPreview || !m_player) { event->ignore(); return; }
+    const int code = androidKeyCode(event->key());
+    if (!code || (code == 4 && event->isAutoRepeat())) { event->ignore(); return; }
+    if (code == 4 && m_physicalBackPressed) { event->accept(); return; }
+    int repeatCount = 0;
+    if (event->isAutoRepeat() && code != 4)
+        repeatCount = m_pressedPhysicalKeys.value(code, {0, 0}).repeatCount + 1;
+    const int metaState = androidKeyMetaState(event->modifiers());
+    const int scanCode = static_cast<int>(event->nativeScanCode());
+    if (!m_player->physicalKey(code, true, repeatCount, metaState, scanCode)) { event->ignore(); return; }
+    if (code == 4) m_physicalBackPressed = true;
+    else {
+        m_pressedPhysicalKeys.insert(code, {repeatCount, scanCode});
+    }
+    event->accept();
+}
+
+void PreviewSurface::keyReleaseEvent(QKeyEvent *event)
+{
+    if (event->isAutoRepeat()) { event->accept(); return; }
+    if (m_backPreview || !m_player) { event->ignore(); return; }
+    const int code = androidKeyCode(event->key());
+    if (!code) { event->ignore(); return; }
+    if (code == 4) {
+        if (!m_physicalBackPressed) { event->accept(); return; }
+        m_physicalBackPressed = false;
+    } else {
+        if (!m_pressedPhysicalKeys.remove(code)) { event->accept(); return; }
+    }
+    if (!m_player->physicalKey(code, false, 0, androidKeyMetaState(event->modifiers()),
+                               static_cast<int>(event->nativeScanCode()))) {
+        event->ignore();
+        return;
+    }
+    event->accept();
+}
+
+void PreviewSurface::focusOutEvent(QFocusEvent *event)
+{
+    cancelPhysicalKeys();
+    QQuickPaintedItem::focusOutEvent(event);
+}
+
+void PreviewSurface::cancelPhysicalKeys()
+{
+    const QHash<int, PhysicalKeyState> pressed = m_pressedPhysicalKeys;
+    m_pressedPhysicalKeys.clear();
+    m_physicalBackPressed = false;
+    if (!m_player) return;
+    for (auto it = pressed.cbegin(); it != pressed.cend(); ++it)
+        m_player->physicalKey(it.key(), false, 0, 0, it.value().scanCode);
+}
+
+bool PreviewSurface::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_hoverWindow && !m_backPreview) {
+        switch (event->type()) {
+        case QEvent::MouseMove:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick: {
+            // Qt Quick's hover event no longer carries the source or pressed buttons of its mouse event.
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            m_mouseCanHover = mouse->source() == Qt::MouseEventNotSynthesized && mouse->buttons() == Qt::NoButton;
+            if (!m_mouseCanHover) cancelHover();
+            break;
+        }
+        default: break;
+        }
+    }
+    return QQuickPaintedItem::eventFilter(watched, event);
+}
+
+void PreviewSurface::hoverEnterEvent(QHoverEvent *event) { sendHover(event); }
+void PreviewSurface::hoverMoveEvent(QHoverEvent *event) { sendHover(event); }
+
+void PreviewSurface::hoverLeaveEvent(QHoverEvent *event)
+{
+    cancelHover();
+    event->accept();
+}
+
+void PreviewSurface::sendHover(QHoverEvent *event)
+{
+    QPointF guest;
+    if (m_backPreview || !m_mouseCanHover || m_pressed || m_backPressed ||
+            !m_fingers.isEmpty() || !guestPoint(event->posF(), true, &guest)) {
+        cancelHover();
+        event->ignore();
+        return;
+    }
+    const int meta = androidPointerMeta(event->modifiers());
+    if (!m_player->hover(false, guest.x(), guest.y(), meta)) {
+        cancelHover();
+        event->ignore();
+        return;
+    }
+    m_hovering = true;
+    m_lastHoverPoint = guest;
+    m_lastHoverMeta = meta;
+    event->accept();
+}
+
+void PreviewSurface::cancelHover()
+{
+    if (!m_hovering) return;
+    m_hovering = false;
+    if (m_player) m_player->hover(true, m_lastHoverPoint.x(), m_lastHoverPoint.y(), m_lastHoverMeta);
 }
 
 void PreviewSurface::wheelEvent(QWheelEvent *event)
 {
-    if (m_pressed || !m_fingers.isEmpty() || event->buttons() != Qt::NoButton || !m_player) { event->ignore(); return; }
-    const QImage image = m_player->frame();
+    if (m_backPreview || m_pressed || !m_fingers.isEmpty() || event->buttons() != Qt::NoButton || !m_player) {
+        event->ignore();
+        return;
+    }
     const QPointF point = event->posF();
-    if (image.isNull() || !imageTarget(image).contains(point)) { event->ignore(); return; }
+    QPointF guest;
+    if (!guestPoint(point, true, &guest)) { event->ignore(); return; }
     QPointF delta = event->pixelDelta().isNull() ? QPointF(event->angleDelta()) / 120.0
                                                  : QPointF(event->pixelDelta()) / 40.0;
     if (delta.isNull()) { event->ignore(); return; }
+    const int meta = androidPointerMeta(event->modifiers());
+    if (m_player->scroll(guest.x(), guest.y(), delta.y(), delta.x(), meta)) {
+        cancelWheelGesture();
+        event->accept();
+        return;
+    }
+    const QImage image = m_player->frame();
+    if (image.isNull() || !imageTarget(image).contains(point)) { event->ignore(); return; }
     m_wheelPoint = point;
     m_wheelPending.setX(qBound(qreal(-6), m_wheelPending.x() + delta.x(), qreal(6)));
     m_wheelPending.setY(qBound(qreal(-6), m_wheelPending.y() + delta.y(), qreal(6)));

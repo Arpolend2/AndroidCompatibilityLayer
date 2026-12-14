@@ -9,7 +9,7 @@ import org.xmlpull.v1.XmlPullParser;
 /** The app's AndroidManifest.xml, read once: the application and its components, as PackageManager would report them. */
 public final class Manifest {
     public static final class Component {
-        public String name, kind, authorities, process, permission, readPermission, writePermission, parentActivity;
+        public String name, kind, splitName, authorities, process, permission, readPermission, writePermission, parentActivity;
         /** An activity's android:taskAffinity (affinity() says how it is read); null when it has none. */
         public String taskAffinity;
         public int theme, label, icon, screenOrientation = -1, configChanges, launchMode, windowSoftInputMode, uiOptions, initOrder;
@@ -20,6 +20,10 @@ public final class Manifest {
     }
     public static final class Filter {
         public final ArrayList<String> actions = new ArrayList<>(), categories = new ArrayList<>(), schemes = new ArrayList<>(), mimeTypes = new ArrayList<>(), hosts = new ArrayList<>();
+        final ArrayList<String> ports = new ArrayList<>();
+        final ArrayList<android.os.PatternMatcher> paths = new ArrayList<>(), ssps = new ArrayList<>();
+        boolean usesOwnResources = true;
+        boolean activityDataIncomplete;
         public int priority;
         public boolean unsupportedDataConstraints;
     }
@@ -46,11 +50,11 @@ public final class Manifest {
         sRead = true;
         byte[] d = Native.readApkFile(0, "AndroidManifest.xml");
         if (d == null) return;
+        String appPermission = null;
         try {
             XmlBlock.Parser p = new XmlBlock(d, "AndroidManifest.xml").newParser();
             Component cur = null; Filter filter = null;
             boolean inApp = false;          /* components are only those under <application> (<queries> names packages, intents and providers too) */
-            String appPermission = null;
             int t;
             TypedValue v = new TypedValue();
             while ((t = p.next()) != XmlPullParser.END_DOCUMENT) {
@@ -128,7 +132,8 @@ public final class Manifest {
                     cur.authorities = p.getAttributeValue(NS, "authorities");
                     cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
                     cur.process = p.getAttributeValue(NS, "process");
-                    cur.permission = ("service".equals(tag) || "receiver".equals(tag)) && p.indexOf(NS, "permission") < 0
+                    cur.permission = ("service".equals(tag) || "receiver".equals(tag) || "activity".equals(tag) ||
+                        "activity-alias".equals(tag)) && p.indexOf(NS, "permission") < 0
                         ? appPermission : p.getAttributeValue(NS, "permission");
                     cur.readPermission = p.getAttributeValue(NS, "readPermission");
                     cur.writePermission = p.getAttributeValue(NS, "writePermission");
@@ -155,32 +160,53 @@ public final class Manifest {
                             if (!"scheme".equals(name) && !"host".equals(name) && !"mimeType".equals(name))
                                 filter.unsupportedDataConstraints = true;
                         }
+                        readFilterData(filter, p, h, true);
                     }
                     break;
                 case "meta-data": {
-                    String name = p.getAttributeValue(NS, "name");
                     Bundle target = cur != null ? (cur.metaData != null ? cur.metaData : (cur.metaData = new Bundle())) : appMetaData;
-                    int vi = p.indexOf(NS, "value"), ri = p.indexOf(NS, "resource");
-                    if (name == null) break;
-                    if (ri >= 0) target.putInt(name, p.getAttributeResourceValue(ri, 0));
-                    else if (vi >= 0) {
-                        p.getAttributeTypedValue(vi, v);
-                        // a reference (android:value="@integer/google_play_services_version") is resolved, as Android's parser does
-                        if (v.type == TypedValue.TYPE_REFERENCE && v.data != 0) {
-                            try { android.content.res.Resources r = megler.AppRunner.application() != null ? megler.AppRunner.application().getResources() : android.content.res.Resources.getSystem(); r.getValue(v.data, v, true); }
-                            catch (RuntimeException e) { /* left as the id */ }
-                        }
-                        if (v.type == TypedValue.TYPE_STRING) target.putString(name, String.valueOf(v.string));
-                        else if (v.type == TypedValue.TYPE_INT_BOOLEAN) target.putBoolean(name, v.data != 0);
-                        else if (v.type == TypedValue.TYPE_FLOAT) target.putFloat(name, v.getFloat());
-                        else if (v.type == TypedValue.TYPE_REFERENCE) target.putInt(name, v.data);
-                        else target.putInt(name, v.data);
-                    }
+                    readMetaData(p, target, v);
                     break;
                 }
                 }
             }
-        } catch (Exception e) { android.util.Log.e("Megler", "the manifest could not be read", e); }
+        } catch (Exception e) {
+            android.util.Log.e("Megler", "the manifest could not be read", e);
+            return;
+        }
+        if (packageName == null) return;
+        int components = 0;
+        for (int i = 0, count = Native.splitCount(); i < count; i++) {
+            byte[] split = Native.readApkFile(i + 2, "AndroidManifest.xml");
+            if (split == null) continue;
+            for (Component c : splitComponents(split, packageName, appTheme, appTaskAffinity, appPermission)) {
+                if ("service".equals(c.kind)) services.add(c);
+                else if ("receiver".equals(c.kind)) receivers.add(c);
+                else if ("provider".equals(c.kind)) providers.add(c);
+                else activities.add(c);
+                components++;
+            }
+        }
+        if (components != 0) android.util.Log.i("Megler", "ACL package: registered split components");
+    }
+
+    private static void readMetaData(XmlBlock.Parser p, Bundle target, TypedValue v) {
+        String name = p.getAttributeValue(NS, "name");
+        int vi = p.indexOf(NS, "value"), ri = p.indexOf(NS, "resource");
+        if (name == null) return;
+        if (ri >= 0) target.putInt(name, p.getAttributeResourceValue(ri, 0));
+        else if (vi >= 0) {
+            p.getAttributeTypedValue(vi, v);
+            // android:value references are resolved; android:resource returns the resource ID.
+            if (v.type == TypedValue.TYPE_REFERENCE && v.data != 0) {
+                try { android.content.res.Resources r = megler.AppRunner.application() != null ? megler.AppRunner.application().getResources() : android.content.res.Resources.getSystem(); r.getValue(v.data, v, true); }
+                catch (RuntimeException e) { /* left as the id */ }
+            }
+            if (v.type == TypedValue.TYPE_STRING) target.putString(name, String.valueOf(v.string));
+            else if (v.type == TypedValue.TYPE_INT_BOOLEAN) target.putBoolean(name, v.data != 0);
+            else if (v.type == TypedValue.TYPE_FLOAT) target.putFloat(name, v.getFloat());
+            else target.putInt(name, v.data);
+        }
     }
     public static Component activity(String cls) { read(); for (Component c : activities) if (c.name.equals(cls)) return c; return null; }
     static boolean booleanAttribute(XmlBlock.Parser p, String name, boolean defaultValue, android.content.res.ResTable archive, boolean isArchive) {
@@ -229,7 +255,7 @@ public final class Manifest {
         if (ref != 0) return "@" + ref;
         return p.getAttributeValue(NS, name);
     }
-    private static String val(String v) {
+    static String val(String v) {
         if (v == null || !v.startsWith("@")) return v;
         try { return megler.ContextImpl.app().getResources().getString(Integer.parseInt(v.substring(1))); } catch (Throwable t) { return v; }
     }
@@ -262,25 +288,95 @@ public final class Manifest {
         }
         return true;
     }
+
+    private static final String[] PATH_ATTRIBUTES = {"path", "pathPrefix", "pathPattern", "pathAdvancedPattern", "pathSuffix"};
+    private static final String[] SSP_ATTRIBUTES = {"ssp", "sspPrefix", "sspPattern", "sspAdvancedPattern", "sspSuffix"};
+
+    private static void readFilterData(Filter filter, XmlBlock.Parser parser, String host, boolean ownResources) {
+        filter.usesOwnResources = ownResources;
+        if (host != null) filter.ports.add(dataAttribute(parser, "port", ownResources));
+        for (int kind = 0; kind < PATH_ATTRIBUTES.length; kind++) {
+            String path = dataAttribute(parser, PATH_ATTRIBUTES[kind], ownResources);
+            if (path != null) filter.paths.add(new android.os.PatternMatcher(path, kind));
+            String ssp = dataAttribute(parser, SSP_ATTRIBUTES[kind], ownResources);
+            if (ssp != null) filter.ssps.add(new android.os.PatternMatcher(ssp, kind));
+        }
+    }
+
+    private static String dataAttribute(XmlBlock.Parser parser, String name, boolean ownResources) {
+        return ownResources ? attrOrRef(parser, name) : parser.getAttributeValue(NS, name);
+    }
     /** The activity an explicit or implicit intent would open in this app, or null. */
     public static Component resolve(android.content.Intent i) {
+        return resolve(i, null, false);
+    }
+
+    public static Component resolve(android.content.Intent i, android.content.pm.ResolveInfo result, boolean includeFilter) {
         read();
         // (An implicit intent for another package is not for this app, though a filter of its own matches it: a Trusted Web
         // Activity's launcher asks the browser it found, com.android.browser, for its site by package, and MangaDex, whose
         // launcher has a filter for that site, was started again and again by its own request, its screen left blank.)
         if (i.getComponent() == null && i.getPackage() != null && !i.getPackage().equals(megler.Native.packageName())) return null;
-        return resolveIn(activities, i);
+        return resolveIn(activities, i, result, includeFilter);
     }
     /** The activity of these an explicit or implicit intent would open, or null. */
     public static Component resolveIn(java.util.List<Component> list, android.content.Intent i) {
+        return resolveIn(list, i, null, false);
+    }
+
+    private static Component resolveIn(java.util.List<Component> list, android.content.Intent i,
+            android.content.pm.ResolveInfo result, boolean includeFilter) {
         android.content.ComponentName cn = i.getComponent();
         if (cn != null) {
             for (Component c : list) if (c.name.equals(cn.getClassName())) return c;
             for (Component a : list) if (a.name.endsWith(cn.getClassName())) return a;
             return null;
         }
-        for (Component c : list) for (Filter f : c.filters) if (matches(f, i)) return c;
+        String type = ActivityIntentMatch.typeOf(i);
+        for (Component c : list) for (Filter f : c.filters) if (ActivityIntentMatch.matches(f, i, type)) {
+            if (result != null) setResolvedFilter(result, f, includeFilter);
+            return c;
+        }
         return null;
+    }
+
+    public static android.content.pm.ResolveInfo withResolvedFilter(android.content.pm.ResolveInfo result,
+            Component component, android.content.Intent intent, boolean includeFilter) {
+        if (intent.getComponent() != null) return result;
+        String type = ActivityIntentMatch.typeOf(intent);
+        for (Filter f : component.filters) {
+            if (!matches(f, intent) || !ActivityIntentMatch.matches(f, intent, type)) continue;
+            setResolvedFilter(result, f, includeFilter);
+            break;
+        }
+        return result;
+    }
+
+    private static void setResolvedFilter(android.content.pm.ResolveInfo result, Filter f, boolean includeFilter) {
+        result.priority = f.priority;
+        if (includeFilter) result.filter = toIntentFilter(f);
+    }
+
+    private static android.content.IntentFilter toIntentFilter(Filter f) {
+        android.content.IntentFilter out = new android.content.IntentFilter();
+        out.setPriority(f.priority);
+        for (String action : f.actions) out.addAction(action);
+        for (String category : f.categories) out.addCategory(category);
+        for (String scheme : f.schemes) out.addDataScheme(ActivityIntentMatch.value(f, scheme));
+        try {
+            for (String type : f.mimeTypes) out.addDataType(ActivityIntentMatch.value(f, type));
+            for (int i = 0; i < f.hosts.size(); i++) {
+                String port = i < f.ports.size() ? f.ports.get(i) : null;
+                out.addDataAuthority(ActivityIntentMatch.value(f, f.hosts.get(i)), ActivityIntentMatch.value(f, port));
+            }
+        } catch (android.content.IntentFilter.MalformedMimeTypeException | NumberFormatException e) {
+            android.util.Log.w("Megler", "Cannot return malformed manifest intent filter", e);
+            return null;
+        }
+        for (android.os.PatternMatcher path : f.paths) out.addDataPath(ActivityIntentMatch.value(f, path.getPath()), path.getType());
+        for (android.os.PatternMatcher ssp : f.ssps)
+            out.addDataSchemeSpecificPart(ActivityIntentMatch.value(f, ssp.getPath()), ssp.getType());
+        return out;
     }
 
     /**
@@ -288,33 +384,55 @@ public final class Manifest {
      * services in an app that hosts it. An activity that names no theme has its application's, as on Android.
      */
     public static ArrayList<Component> activitiesIn(byte[] manifest, String label, String pkg) {
+        return readComponents(manifest, label, pkg, false, 0, pkg, null);
+    }
+
+    static ArrayList<Component> splitComponents(byte[] manifest, String pkg, int theme, String affinity, String permission) {
+        return readComponents(manifest, "split manifest for " + pkg, pkg, true, theme, affinity, permission);
+    }
+
+    private static ArrayList<Component> readComponents(byte[] manifest, String label, String pkg,
+            boolean split, int appTheme, String appAffinity, String appPermission) {
         ArrayList<Component> out = new ArrayList<>();
         try {
             XmlBlock.Parser p = new XmlBlock(manifest, label).newParser();
             Component cur = null; Filter filter = null;
             boolean inApp = false;
-            int t, appTheme = 0;
-            String appAffinity = pkg;
+            String splitName = null;
+            TypedValue value = new TypedValue();
+            int t;
             while ((t = p.next()) != XmlPullParser.END_DOCUMENT) {
                 String tag = p.getName();
                 if (t == XmlPullParser.END_TAG) {
-                    if ("intent-filter".equals(tag)) filter = null;
-                    else if ("application".equals(tag)) inApp = false;
-                    else if ("activity".equals(tag) || "activity-alias".equals(tag)) cur = null;
+                    if ("intent-filter".equals(tag) && (!split || p.getDepth() == 4)) filter = null;
+                    else if ("application".equals(tag) && (!split || p.getDepth() == 2)) inApp = false;
+                    else if (split ? p.getDepth() == 3 : "activity".equals(tag) || "activity-alias".equals(tag)) cur = null;
                     continue;
                 }
                 if (t != XmlPullParser.START_TAG) continue;
                 switch (tag) {
-                case "application":
-                    inApp = true;
-                    appTheme = p.getAttributeResourceValue(NS, "theme", 0);
-                    appAffinity = affinity(p.getAttributeValue(NS, "taskAffinity"), pkg, pkg);
+                case "manifest":
+                    if (split) {
+                        if (p.getDepth() != 1) break;
+                        splitName = p.getAttributeValue(null, "split");
+                        if (!pkg.equals(p.getAttributeValue(null, "package")) || splitName == null || splitName.isEmpty())
+                            return out;
+                    }
                     break;
-                case "activity": case "activity-alias": {
-                    if (!inApp) break;
+                case "application":
+                    if (split && (splitName == null || p.getDepth() != 2)) break;
+                    inApp = true;
+                    appTheme = p.getAttributeResourceValue(NS, "theme", appTheme);
+                    appAffinity = affinity(p.getAttributeValue(NS, "taskAffinity"), appAffinity, pkg);
+                    break;
+                case "activity": case "activity-alias": case "service": case "receiver": case "provider": {
+                    if (!inApp || (split ? p.getDepth() != 3 : !("activity".equals(tag) || "activity-alias".equals(tag)))) break;
+                    String name = full(p.getAttributeValue(NS, "name"), pkg);
+                    if (split && name == null) break;
                     cur = new Component();
                     cur.kind = tag;
-                    cur.name = full(p.getAttributeValue(NS, "name"), pkg);
+                    cur.name = name;
+                    cur.splitName = splitName;
                     cur.theme = appTheme;
                     cur.taskAffinity = affinity(p.getAttributeValue(NS, "taskAffinity"), appAffinity, pkg);
                     if ("activity-alias".equals(tag)) {
@@ -329,23 +447,48 @@ public final class Manifest {
                     cur.configChanges = p.getAttributeIntValue(NS, "configChanges", cur.configChanges);
                     cur.launchMode = p.getAttributeIntValue(NS, "launchMode", 0);
                     cur.windowSoftInputMode = p.getAttributeIntValue(NS, "windowSoftInputMode", 0);
+                    cur.exportedDeclared = p.indexOf(NS, "exported") >= 0;
                     cur.exported = p.getAttributeBooleanValue(NS, "exported", false);
                     cur.enabled = p.getAttributeBooleanValue(NS, "enabled", true);
                     cur.process = p.getAttributeValue(NS, "process");
                     cur.permission = p.getAttributeValue(NS, "permission");
+                    if (split) {
+                        if (p.indexOf(NS, "permission") < 0 && ("service".equals(tag) || "receiver".equals(tag) ||
+                                "activity".equals(tag) || "activity-alias".equals(tag)))
+                            cur.permission = appPermission;
+                        cur.authorities = p.getAttributeValue(NS, "authorities");
+                        cur.initOrder = p.getAttributeIntValue(NS, "initOrder", 0);
+                        cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
+                        cur.readPermission = p.getAttributeValue(NS, "readPermission");
+                        cur.writePermission = p.getAttributeValue(NS, "writePermission");
+                        if (cur.parentActivity == null) cur.parentActivity = full(p.getAttributeValue(NS, "parentActivityName"), pkg);
+                    }
                     out.add(cur);
                     break;
                 }
-                case "intent-filter": if (cur != null) {
+                case "intent-filter": if (cur != null && (!split || p.getDepth() == 4)) {
                     filter = new Filter(); cur.filters.add(filter);
                     filter.priority = p.getAttributeIntValue(NS, "priority", 0);
+                    if ("service".equals(cur.kind) && !cur.exportedDeclared) cur.exported = true;
                 } break;
-                case "action": if (filter != null) filter.actions.add(p.getAttributeValue(NS, "name")); break;
-                case "category": if (filter != null) filter.categories.add(p.getAttributeValue(NS, "name")); break;
+                case "action": if (filter != null && (!split || p.getDepth() == 5)) filter.actions.add(p.getAttributeValue(NS, "name")); break;
+                case "category": if (filter != null && (!split || p.getDepth() == 5)) filter.categories.add(p.getAttributeValue(NS, "name")); break;
                 case "data":
-                    if (filter != null) {
-                        String s = p.getAttributeValue(NS, "scheme"), h = p.getAttributeValue(NS, "host"), m = p.getAttributeValue(NS, "mimeType");
+                    if (filter != null && (!split || p.getDepth() == 5)) {
+                        String s = dataAttribute(p, "scheme", split), h = dataAttribute(p, "host", split), m = dataAttribute(p, "mimeType", split);
                         if (s != null) filter.schemes.add(s); if (h != null) filter.hosts.add(h); if (m != null) filter.mimeTypes.add(m);
+                        if (split) for (int a = 0; a < p.getAttributeCount(); a++) {
+                            String name = p.getAttributeName(a);
+                            if (!"scheme".equals(name) && !"host".equals(name) && !"mimeType".equals(name))
+                                filter.unsupportedDataConstraints = true;
+                        }
+                        readFilterData(filter, p, h, split);
+                    }
+                    break;
+                case "meta-data":
+                    if (split && cur != null && p.getDepth() == 4) {
+                        if (cur.metaData == null) cur.metaData = new Bundle();
+                        readMetaData(p, cur.metaData, value);
                     }
                     break;
                 }

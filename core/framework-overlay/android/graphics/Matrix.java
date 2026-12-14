@@ -20,7 +20,7 @@ public class Matrix {
     final float[] m = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 
     public Matrix() {}
-    public Matrix(Matrix src) { if (src != null) set(src); }
+    public Matrix(Matrix src) { if (src != null) System.arraycopy(src.m, 0, m, 0, m.length); }
 
     public boolean isIdentity() { return m[0] == 1 && m[1] == 0 && m[2] == 0 && m[3] == 0 && m[4] == 1 && m[5] == 0 && m[6] == 0 && m[7] == 0 && m[8] == 1; }
     public boolean isAffine() { return m[6] == 0 && m[7] == 0 && m[8] == 1; }

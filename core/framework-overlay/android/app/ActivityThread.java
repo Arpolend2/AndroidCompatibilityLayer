@@ -13,12 +13,14 @@ package android.app;
 /** The hidden ActivityThread apps reach by reflection for the process's Application (ActivityThread.currentApplication() and
  *  friends): one per process, answering from what AppRunner set up. */
 public final class ActivityThread {
+    private static final Instrumentation sPlatformInstrumentation = new Instrumentation();
     /** Android's: the process's ActivityThread, which apps read as a field too (currentActivityThread gives it). */
     private static volatile ActivityThread sCurrentActivityThread = new ActivityThread();
     /** Android's: the process's Application, from the moment it is made (meglerApplicationMade), as Android sets it. */
     Application mInitialApplication;
     /** Android's: the Applications made in the process. */
     final java.util.ArrayList<Application> mAllApplications = new java.util.ArrayList<>();
+    volatile Instrumentation mInstrumentation = sPlatformInstrumentation;
 
     public static ActivityThread currentActivityThread() { return sCurrentActivityThread; }
     public static Application currentApplication() { ActivityThread t = sCurrentActivityThread; return t != null ? t.mInitialApplication : null; }
@@ -44,6 +46,12 @@ public final class ActivityThread {
     public static boolean isSystem() { return false; }
 
     public Application getApplication() { return mInitialApplication; }
+    public Instrumentation getInstrumentation() { return mInstrumentation; }
+    public static Instrumentation meglerInstrumentation() {
+        Instrumentation current = sCurrentActivityThread.getInstrumentation();
+        return current != null ? current : sPlatformInstrumentation;
+    }
+    static Instrumentation meglerPlatformInstrumentation() { return sPlatformInstrumentation; }
     public String getProcessName() { return currentProcessName(); }
     public android.content.Context getSystemContext() { return currentApplication(); }
     public android.os.Looper getLooper() { return android.os.Looper.getMainLooper(); }
@@ -87,7 +95,6 @@ public final class ActivityThread {
     public android.app.Activity getActivity(android.os.IBinder p0) { return null; }
     public android.app.ActivityThread.ActivityClientRecord getActivityClient(android.os.IBinder p0) { return null; }
     public java.util.concurrent.Executor getExecutor() { return null; }
-    public android.app.Instrumentation getInstrumentation() { return null; }
     public android.app.Activity getLastCreatedActivity() { return null; }
     public android.app.LoadedApk getPackageInfoNoCheck(android.content.pm.ApplicationInfo p0) { return null; }
     public java.lang.String getProfileFilePath() { return null; }

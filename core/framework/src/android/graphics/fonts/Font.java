@@ -51,7 +51,8 @@ public final class Font {
 
         public Builder(ByteBuffer b) { if (b != null) { ByteBuffer d = b.duplicate(); d.rewind(); mData = new byte[d.remaining()]; d.get(mData); } }
         public Builder(ByteBuffer b, File f, String localeList) { this(b); mFile = f; }
-        public Builder(File f) { mFile = f; try { mData = java.nio.file.Files.readAllBytes(f.toPath()); } catch (IOException e) { mError = e; } }
+        /* (Through a stream: a channel's read keeps a direct buffer of the file's size for the thread, android.graphics.Typeface.meglerRead.) */
+        public Builder(File f) { mFile = f; mData = android.graphics.Typeface.meglerRead(f); if (mData == null) mError = new IOException("Font file not readable " + f); }
         public Builder(File f, String localeList) { this(f); }
         public Builder(android.os.ParcelFileDescriptor fd) { this(fd, 0, -1); }
         public Builder(android.os.ParcelFileDescriptor fd, long offset, long size) {

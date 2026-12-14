@@ -422,17 +422,23 @@ int mg_bluetooth_state(char *name, size_t size)
         got[0] = 0;
         state = host.state(host.user, got, (int)sizeof(got));
         got[sizeof(got) - 1] = 0;
-        if (state < MEGLER_BT_RADIO_NONE || state > MEGLER_BT_RADIO_ON) state = MEGLER_BT_RADIO_NONE;
+        if (state < MEGLER_BT_RADIO_UNKNOWN || state > MEGLER_BT_RADIO_ON) {
+            mg_warn("bluetooth: the shell returned an invalid radio state %d", state);
+            state = MEGLER_BT_RADIO_NONE;
+        }
         mg_lock_acquire(&g_lock);
         /* (A STATE event that came meanwhile is newer.) */
-        if (g_state < 0) {
+        if (g_state < 0 && state >= MEGLER_BT_RADIO_NONE) {
             g_state = state;
             if (got[0]) mg_strlcpy(g_name, got, sizeof(g_name));
             mg_lock_release(&g_lock);
             mg_info("bluetooth: the radio is %s%s%s%s", radio_name(state), got[0] ? " (\"" : "", got, got[0] ? "\")" : "");
-        } else {
+        } else if (g_state >= 0) {
             state = g_state;
             mg_lock_release(&g_lock);
+        } else {
+            mg_lock_release(&g_lock);
+            mg_note_once("ACL bluetooth: waiting for the host radio state");
         }
     }
     if (name && size) {

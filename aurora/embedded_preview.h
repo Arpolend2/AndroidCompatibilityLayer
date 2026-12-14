@@ -114,6 +114,8 @@ public:
     Q_INVOKABLE void endGestureFrameWait() override;
     void beginBackFrameWait();
     bool touch(int phase, float x, float y, int pointer = 1) override;
+    bool scroll(float x, float y, float vertical, float horizontal, int metaState) override;
+    bool hover(bool leaving, float x, float y, int metaState) override;
     void back() override;
     Q_INVOKABLE bool requestGestureBack() override;
     Q_INVOKABLE void returnToManagerAfterBack();
@@ -215,6 +217,8 @@ private:
     bool m_stopping = false;
     bool m_restarting = false;
     bool m_ready = false;
+    bool m_remoteScrollSupported = false;
+    bool m_remoteHoverSupported = false;
     bool m_nativeUiRemoteReady = false;
     QHash<int, PendingWebViewCall *> m_pendingWebViewCalls;
     int m_webViewCallSerial = 0;

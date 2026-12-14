@@ -3,8 +3,10 @@ package android.widget;
 import android.app.Activity;
 import android.content.Context;
 import android.view.ContextMenu;
+import android.view.InputDevice;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -14,6 +16,62 @@ import java.util.ArrayList;
 public final class ContextMenuTest {
     private static void check(boolean value, String message) {
         if (!value) throw new AssertionError(message);
+    }
+
+    private static void checkContextPress(Context context) {
+        int[] counts = new int[3];
+        View view = new View(context) {
+            @Override public boolean showContextMenu(float x, float y) {
+                check(x == 7 && y == 9, "context menu lost its pointer coordinates");
+                ++counts[0];
+                return true;
+            }
+            @Override public boolean post(Runnable action) { action.run(); return true; }
+        };
+        view.setOnClickListener(v -> ++counts[1]);
+        view.setOnContextClickListener(v -> { ++counts[2]; return true; });
+        view.dispatchTouchEvent(mouse(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_SECONDARY, 0));
+        MotionEvent press = mouse(MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_SECONDARY);
+        check(view.dispatchGenericMotionEvent(press) && view.isPressed(), "context listener did not handle right press");
+        view.dispatchGenericMotionEvent(press);
+        view.dispatchGenericMotionEvent(mouse(MotionEvent.ACTION_BUTTON_RELEASE, 0, MotionEvent.BUTTON_SECONDARY));
+        view.dispatchTouchEvent(mouse(MotionEvent.ACTION_UP, 0, 0));
+        check(counts[0] == 1 && counts[1] == 0 && counts[2] == 1 && !view.isPressed(),
+                "right press opened the wrong number of menus or leaked a normal click");
+
+        view.dispatchTouchEvent(mouse(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_SECONDARY, 0));
+        view.dispatchGenericMotionEvent(press);
+        view.dispatchTouchEvent(mouse(MotionEvent.ACTION_CANCEL, 0, 0));
+        view.dispatchTouchEvent(mouse(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_PRIMARY, 0));
+        view.dispatchTouchEvent(mouse(MotionEvent.ACTION_UP, 0, 0));
+        check(counts[1] == 1 && counts[2] == 2, "cancel left context state in the next primary gesture");
+
+        MotionEvent stylusPress = mouse(MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.BUTTON_STYLUS_PRIMARY,
+                MotionEvent.BUTTON_STYLUS_PRIMARY, InputDevice.SOURCE_STYLUS);
+        check(view.dispatchGenericMotionEvent(stylusPress), "stylus primary button did not make a context click");
+        view.dispatchGenericMotionEvent(mouse(MotionEvent.ACTION_BUTTON_RELEASE, 0,
+                MotionEvent.BUTTON_STYLUS_PRIMARY, InputDevice.SOURCE_STYLUS));
+        check(counts[2] == 3 && !view.isPressed(), "stylus context press was not released");
+
+        view.setOnGenericMotionListener((v, e) -> true);
+        view.dispatchGenericMotionEvent(press);
+        check(counts[2] == 3, "context handler ran before the app's generic-motion listener");
+    }
+
+    private static MotionEvent mouse(int action, int held, int changed) {
+        return mouse(action, held, changed, InputDevice.SOURCE_MOUSE);
+    }
+
+    private static MotionEvent mouse(int action, int held, int changed, int source) {
+        MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+        p.toolType = source == InputDevice.SOURCE_STYLUS ? MotionEvent.TOOL_TYPE_STYLUS : MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+        c.x = 7;
+        c.y = 9;
+        MotionEvent event = MotionEvent.obtain(1, 2, action, 1, new MotionEvent.PointerProperties[]{p},
+                new MotionEvent.PointerCoords[]{c}, 0, held, 1, 1, 0, 0, source, 0);
+        event.setActionButton(changed);
+        return event;
     }
 
     private static final class TestActivity extends Activity {
@@ -84,6 +142,7 @@ public final class ContextMenuTest {
         Method getContext = AuroraSurfaceStyleTest.class.getDeclaredMethod("context");
         getContext.setAccessible(true);
         Context context = (Context) getContext.invoke(null);
+        checkContextPress(context);
         TestActivity activity = new TestActivity(context);
         Root root = new Root(context, activity);
         FrameLayout parent = new FrameLayout(context);
@@ -222,6 +281,7 @@ public final class ContextMenuTest {
                 dialogEvents.add("create");
                 menu.add("Dialog action");
             }
+
             @Override public boolean onContextItemSelected(MenuItem item) {
                 dialogEvents.add("select");
                 return true;

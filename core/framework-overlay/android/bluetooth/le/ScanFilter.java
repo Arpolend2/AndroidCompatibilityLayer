@@ -10,7 +10,10 @@ package android.bluetooth.le;
 
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.os.BadParcelableException;
+import android.os.Parcel;
 import android.os.ParcelUuid;
+import android.os.Parcelable;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -149,7 +152,45 @@ public final class ScanFilter implements android.os.Parcelable {
                 + ", mAdvertisingDataType=" + mAdvertisingDataType + "]";
     }
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel out, int flags) {}
+
+    private ScanFilter parcelCopy() {
+        Builder b = new Builder();
+        b.name = mDeviceName;
+        b.address = mDeviceAddress;
+        b.addressType = mAddressType;
+        b.irk = copy(mIrk);
+        b.uuid = mServiceUuid;
+        b.uuidMask = mServiceUuidMask;
+        b.solicitation = mServiceSolicitationUuid;
+        b.solicitationMask = mServiceSolicitationUuidMask;
+        b.dataUuid = mServiceDataUuid;
+        b.data = copy(mServiceData);
+        b.dataMask = copy(mServiceDataMask);
+        b.manufacturerId = mManufacturerId;
+        b.manufacturerData = copy(mManufacturerData);
+        b.manufacturerMask = copy(mManufacturerDataMask);
+        b.adType = mAdvertisingDataType;
+        b.adData = copy(mAdvertisingData);
+        b.adMask = copy(mAdvertisingDataMask);
+        return b.build();
+    }
+
+    private static byte[] copy(byte[] bytes) { return bytes == null ? null : bytes.clone(); }
+
+    @Override public void writeToParcel(Parcel out, int flags) { out.writeValue(parcelCopy()); }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_PARCEL = new java.util.concurrent.atomic.AtomicBoolean();
+    public static final Parcelable.Creator<ScanFilter> CREATOR = new Parcelable.Creator<ScanFilter>() {
+        @Override public ScanFilter createFromParcel(Parcel in) {
+            Object value = in.readValue(ScanFilter.class.getClassLoader());
+            if (!(value instanceof ScanFilter)) throw new BadParcelableException("Expected a ScanFilter snapshot");
+            ScanFilter copy = ((ScanFilter) value).parcelCopy();
+            if (REPORTED_PARCEL.compareAndSet(false, true))
+                android.util.Log.i("Megler", "ACL bluetooth: restored a scan filter from Parcel");
+            return copy;
+        }
+        @Override public ScanFilter[] newArray(int size) { return new ScanFilter[size]; }
+    };
 
     public static final class Builder {
         public static final int LEN_IRK_OCTETS = 16;
@@ -229,6 +270,5 @@ public final class ScanFilter implements android.os.Parcelable {
         public ScanFilter build() { return new ScanFilter(this); }
     }
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
     public android.bluetooth.le.TransportBlockFilter getTransportBlockFilter() { return (android.bluetooth.le.TransportBlockFilter) meglerProps.get("TransportBlockFilter"); }
 }

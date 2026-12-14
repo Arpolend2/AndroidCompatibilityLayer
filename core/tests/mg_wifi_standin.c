@@ -6,7 +6,9 @@
 #include "../src/mg_core.h"
 #include "../src/host/mg_host.h"
 
-static volatile i32 g_state = MEGLER_WIFI_ON, g_scans;
+static volatile i32 g_state = MEGLER_WIFI_ON, g_scans, g_joined, g_joins;
+/* The password the stand-in's networks with one take. */
+#define PASSWORD "megler-test"
 
 static const struct {
     unsigned long long bssid;
@@ -57,12 +59,35 @@ static MEGLER_CB int scan_fn(void *user, megler_wifi_network *out, int max, long
 static MEGLER_CB bool connection_fn(void *user, megler_wifi_network *out)
 {
     (void)user;
-    if (g_state != MEGLER_WIFI_ON) return false;
-    fill(out, 0, 0);
+    if (g_state != MEGLER_WIFI_ON || g_joined < 0) return false;
+    fill(out, (int)g_joined, 0);
     return true;
 }
 
-static const megler_wifi_host k_host = { NULL, state_fn, scan_fn, connection_fn };
+/* A network of the four joined: an open one as it is, one with a password with PASSWORD alone (or none: one the phone knows). */
+static MEGLER_CB int join_fn(void *user, const unsigned char *ssid, int ssid_size, const char *password)
+{
+    int i;
+    (void)user;
+    mg_atomic_add(&g_joins, 1);
+    if (g_state != MEGLER_WIFI_ON) return MEGLER_WIFI_JOIN_NOT_HEARD;
+    for (i = 0; i < (int)MG_COUNT(k_networks); i++) {
+        if ((int)strlen(k_networks[i].ssid) != ssid_size || memcmp(k_networks[i].ssid, ssid, (size_t)ssid_size)) continue;
+        if ((k_networks[i].security & 0xFF) != MEGLER_WIFI_AUTH_OPEN && password && strcmp(password, PASSWORD)) return MEGLER_WIFI_JOIN_BAD_PASSWORD;
+        mg_atomic_xchg(&g_joined, i);
+        return MEGLER_WIFI_JOIN_OK;
+    }
+    return MEGLER_WIFI_JOIN_NOT_HEARD;
+}
+
+static MEGLER_CB bool power_fn(void *user, bool on)
+{
+    (void)user;
+    mg_atomic_xchg(&g_state, on ? MEGLER_WIFI_ON : MEGLER_WIFI_OFF);
+    return true;
+}
+
+static const megler_wifi_host k_host = { NULL, state_fn, scan_fn, connection_fn, join_fn, power_fn };
 
 const megler_wifi_host *mg_wifi_standin(void) { return &k_host; }
 
@@ -70,8 +95,12 @@ void mg_wifi_standin_set_state(int state) { mg_atomic_xchg(&g_state, state); }
 
 int mg_wifi_standin_scans(void) { return (int)g_scans; }
 
+int mg_wifi_standin_joins(void) { return (int)g_joins; }
+
 void mg_wifi_standin_reset(void)
 {
     mg_atomic_xchg(&g_state, MEGLER_WIFI_ON);
     mg_atomic_xchg(&g_scans, 0);
+    mg_atomic_xchg(&g_joined, 0);
+    mg_atomic_xchg(&g_joins, 0);
 }

@@ -446,13 +446,23 @@ public final class BluetoothDevice implements android.os.Parcelable, android.blu
     public boolean setSilenceMode(boolean p0) { return false; }
     public boolean setSimAccessPermission(int p0) { return false; }
     public static final class BluetoothAddress implements android.os.Parcelable {
-        private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
-        public BluetoothAddress(java.lang.String p0, int p1) {}
+        private final String address;
+        private final int addressType;
+        private static final java.util.concurrent.atomic.AtomicBoolean parcelReported = new java.util.concurrent.atomic.AtomicBoolean();
+        public static final android.os.Parcelable.Creator<BluetoothAddress> CREATOR = new android.os.Parcelable.Creator<BluetoothAddress>() {
+            public BluetoothAddress createFromParcel(android.os.Parcel in) {
+                BluetoothAddress result = new BluetoothAddress(in.readString(), in.readInt());
+                if (parcelReported.compareAndSet(false, true))
+                    android.util.Log.i("Megler", "ACL bluetooth: restored an address from a parcel");
+                return result;
+            }
+            public BluetoothAddress[] newArray(int size) { return new BluetoothAddress[size]; }
+        };
+        public BluetoothAddress(java.lang.String p0, int p1) { address = p0; addressType = p1; }
         public int describeContents() { return 0; }
-        public java.lang.String getAddress() { return (java.lang.String) meglerProps.get("Address"); }
-        public int getAddressType() { return (meglerProps.get("AddressType") instanceof Integer ? (Integer) meglerProps.get("AddressType") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public java.lang.String getAddress() { return address; }
+        public int getAddressType() { return addressType; }
+        public void writeToParcel(android.os.Parcel p0, int p1) { p0.writeString(address); p0.writeInt(addressType); }
         BluetoothAddress() { this((java.lang.String) null, (int) 0); }
     }
 }

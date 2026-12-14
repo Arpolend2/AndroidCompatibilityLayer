@@ -157,6 +157,25 @@ i32 mg_gthread_take_tid(mg_gthread *thread)
     mg_fatal("bionic: out of thread ids");
 }
 
+void mg_gthread_hide_tid(i32 tid)
+{
+    thread_lock("mg_gthread_hide_tid");
+    g_tid_thread[tid] = NULL;
+    thread_unlock();
+}
+
+int mg_gthread_signal_tid(i32 tid, int sig)
+{
+    int result;
+    if (tid <= 0 || tid >= (i32)MG_COUNT(g_tid_thread)) return GE_SRCH;
+    /* Self-delivery must not run a handler under the registry lock. */
+    if (tid == mg_gthread_self()->tid) return mg_signal_send(mg_gthread_self(), sig);
+    thread_lock("mg_gthread_signal_tid");
+    result = mg_signal_send(g_tid_thread[tid], sig);
+    thread_unlock();
+    return result;
+}
+
 void mg_gthread_release_tid(i32 tid)
 {
     thread_lock("mg_gthread_release_tid");
@@ -253,6 +272,7 @@ void mg_gthreads_arm_breakpoints(void)
                 "next call of native code from Java", missed, said);
 }
 
+#if MG_HOST_WINDOWS
 /*
  * An Android nice value as the host's priority. Android's audio threads (THREAD_PRIORITY_AUDIO, -16 and below) are the
  * most urgent here too; the display's (-4 and below) above normal; other urgent ones normal; 0 an app's own, below normal
@@ -268,22 +288,58 @@ static int priority_of_nice(int nice)
     if (nice < 10) return mg_app_threads_give_way() ? -1 : 0;
     return -2;
 }
+#endif
+
+bool mg_gthread_thread_nice(i32 tid, mg_thread *expected_host, int *nice, bool change)
+{
+    mg_gthread *t;
+    mg_thread *host;
+    int error = 0;
+    static volatile i32 said_error;
+#if !MG_HOST_WINDOWS
+    static volatile i32 said_background;
+#endif
+    if (tid <= 0 || tid >= (i32)MG_COUNT(g_tid_thread)) return false;
+    thread_lock("mg_gthread_thread_nice");
+    t = g_tid_thread[tid];
+    host = t ? t->sig_thread : NULL;
+    if (!host || (expected_host && host != expected_host)) {
+        thread_unlock();
+        return false;
+    }
+    if (change) {
+        if (*nice < -20) *nice = -20;
+        if (*nice > 19) *nice = 19;
+        mg_atomic_xchg(&t->nice, *nice);
+#if MG_HOST_WINDOWS
+        error = !mg_thread_set_priority(host, priority_of_nice(*nice));
+#else
+        error = mg_thread_set_background(host, *nice >= 10);
+#endif
+    } else {
+        *nice = mg_atomic_add(&t->nice, 0);
+    }
+    thread_unlock();
+    if (error && !mg_atomic_cas(&said_error, 0, 1))
+        mg_warn("ACL scheduling: host priority unavailable (%d); guest nice retained", error);
+#if !MG_HOST_WINDOWS
+    if (change && !error && *nice >= 10 && !mg_atomic_cas(&said_background, 0, 1))
+        mg_info("ACL scheduling: background policy applied");
+#endif
+    return true;
+}
 
 void mg_gthread_set_nice(mg_gthread *t, int nice)
 {
-    mg_thread *host = t->sig_thread;
-    if (nice < -20) nice = -20;
-    if (nice > 19) nice = 19;
-    t->nice = nice;
-    if (t == mg_gthread_self()) mg_thread_set_priority(NULL, priority_of_nice(nice));
-    else if (host) mg_thread_set_priority(host, priority_of_nice(nice));
+    if (!mg_gthread_thread_nice(t->tid, t->sig_thread, &nice, true))
+        mg_warn("ACL scheduling: guest thread is no longer available");
 }
 
 void mg_gthread_feeds_audio(void)
 {
     /* (As Android's own players run their feeding thread: ExoPlayer's at THREAD_PRIORITY_AUDIO.) */
     mg_gthread *t = mg_gthread_self();
-    if (t->nice > -16) {
+    if (mg_atomic_add(&t->nice, 0) > -16) {
         mg_info("audio: guest thread %d feeds a track: it runs at an audio thread's priority from now on", (int)t->tid);
         mg_gthread_set_nice(t, -16);
     }
@@ -1594,5 +1650,6 @@ void mg_bionic_init(void)
     mg_bionic_register(mg_ahb_table());
     mg_bionic_register(mg_sensors_table());
     mg_bionic_register(mg_java_ndk_table());
+    mg_bionic_register(mg_camera_ndk_table());
     make_hookable_exports();
 }

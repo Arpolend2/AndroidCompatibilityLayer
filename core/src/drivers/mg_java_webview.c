@@ -113,7 +113,7 @@ N(Loader_load)
      * that scope reads its libraries from: Chromium's System.loadLibrary("webviewchromium") from the WebView's classes then
      * finds this library there, and its JNI_OnLoad finds the WebView's classes, not an app's of the same names.
      */
-    scope = mg_dvm_loader_scope(loader);
+    scope = mg_dvm_library_scope(mg_dvm_loader_scope(loader));
     previous = mg_ld_set_scope(scope);
     l = mg_ld_find_lib(lib);
     if (!l) {

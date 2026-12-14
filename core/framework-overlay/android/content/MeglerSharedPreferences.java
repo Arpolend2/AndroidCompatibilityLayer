@@ -12,7 +12,7 @@
 // wrote its whole copy on every change: a process that had read the file before the user turned device registration on in
 // microG's settings turned it off again with its next write of any other setting (seen on the phone). Such a file is read
 // again when another process has written it since (its time and length), and a write puts this process's changes alone
-// on what the file holds then.
+// on what the file holds then, serializing the read/merge/replace across processes.
 //
 // And a null key is kept, as Android keeps it: writing the file ended in a NullPointerException with one in the map, at every
 // write from then on, so nothing the app saved afterwards reached the file (Lemana PRO: the InAppStory SDK puts a value under
@@ -29,14 +29,42 @@ public final class MeglerSharedPreferences implements SharedPreferences {
     private final java.util.concurrent.CopyOnWriteArrayList<OnSharedPreferenceChangeListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
     private static final java.util.concurrent.ExecutorService WRITER = java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread t = new Thread(r, "SharedPreferencesWriter"); t.setDaemon(true); return t; });
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_PRIVATE_WRITE = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_SHARED_WRITE = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final Object SHARED_WRITES = new Object();
     private final java.util.concurrent.atomic.AtomicBoolean writePending = new java.util.concurrent.atomic.AtomicBoolean();
+    private final Object writeLock = new Object();
+    private long generation, writtenGeneration = -1;
     /** A file several processes use (see the note at the top), the file's time and length as this process last saw them, and the
         changes this process made that are not written yet. */
     private final boolean shared;
     private long seenTime = -1, seenLength = -1;
-    private final HashMap<String, Object> unwrittenPuts = new HashMap<>();
-    private final HashSet<String> unwrittenRemoves = new HashSet<>();
-    private boolean unwrittenClear;
+    private Edits pending = new Edits();
+    private Edits inFlight;
+
+    private static final class Edits {
+        private final HashMap<String, Object> puts = new HashMap<>();
+        private final HashSet<String> removes = new HashSet<>();
+        private boolean clear;
+
+        boolean isEmpty() { return !clear && puts.isEmpty() && removes.isEmpty(); }
+
+        void append(boolean clear, Set<String> removes, Map<String, Object> puts) {
+            if (clear) { this.clear = true; this.puts.clear(); this.removes.clear(); }
+            for (String k : removes) { this.puts.remove(k); this.removes.add(k); }
+            for (Map.Entry<String, Object> entry : puts.entrySet()) {
+                String key = entry.getKey();
+                if (entry.getValue() == null) { this.puts.remove(key); this.removes.add(key); }
+                else { this.removes.remove(key); this.puts.put(key, entry.getValue()); }
+            }
+        }
+
+        void overlay(HashMap<String, Object> into) {
+            if (clear) into.clear();
+            for (String k : removes) into.remove(k);
+            into.putAll(puts);
+        }
+    }
 
     public MeglerSharedPreferences(File f) { file = f; shared = sharedFile(f); load(); }
 
@@ -50,16 +78,17 @@ public final class MeglerSharedPreferences implements SharedPreferences {
     private void see() { seenTime = file.lastModified(); seenLength = file.length(); }
     /** A shared file another process wrote since: read again, with this process's unwritten changes on top. */
     private synchronized void refresh() {
-        if (!shared || (file.lastModified() == seenTime && file.length() == seenLength)) return;
+        if (!shared) return;
+        long time = file.lastModified(), length = file.length();
+        if (time == seenTime && length == seenLength) return;
+        HashMap<String, Object> snapshot = new HashMap<>();
+        if (!read(snapshot)) return;
         map.clear();
-        read(map);
-        see();
-        overlayUnwritten(map);
-    }
-    private void overlayUnwritten(HashMap<String, Object> into) {
-        if (unwrittenClear) into.clear();
-        for (String k : unwrittenRemoves) into.remove(k);
-        into.putAll(unwrittenPuts);
+        map.putAll(snapshot);
+        seenTime = time;
+        seenLength = length;
+        if (inFlight != null) inFlight.overlay(map);
+        pending.overlay(map);
     }
 
     private static String esc(String s) { return s.replace("\\", "\\\\").replace("\n", "\\n"); }
@@ -73,10 +102,11 @@ public final class MeglerSharedPreferences implements SharedPreferences {
     private static final String NULL_KEY = "\\0";
     private File written() { return new File(file.getPath() + ".new"); }
     private void load() {
-        // (Not in a shared file: there it may be another process's write in progress.)
-        if (!shared) written().delete();
-        read(map);
-        see();
+        if (shared) refresh();
+        else {
+            written().delete();
+            read(map);
+        }
     }
     /* The space after a line's key: one the writer escaped ("\ ") is the key's own. GmsCore keys some by an account
        ("Account {name=..., type=com.google}"), and the number of such a line was read from the key's middle. */
@@ -88,8 +118,7 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         }
         return -1;
     }
-    private void read(HashMap<String, Object> map) {
-        if (!file.exists()) return;
+    private boolean read(HashMap<String, Object> map) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(file), "UTF-8"))) {
             String line;
             while ((line = r.readLine()) != null) {
@@ -105,7 +134,15 @@ public final class MeglerSharedPreferences implements SharedPreferences {
                     android.util.Log.w("Megler", "preferences " + file.getName() + ": a value of type " + t + " that is not one, left out");
                 }
             }
-        } catch (IOException e) { }
+            return true;
+        } catch (FileNotFoundException e) {
+            if (!file.exists()) return true;
+            android.util.Log.w("Megler", "Could not open preferences " + file.getName(), e);
+            return false;
+        } catch (IOException e) {
+            android.util.Log.w("Megler", "Could not read preferences " + file.getName(), e);
+            return false;
+        }
     }
     private static void read(HashMap<String, Object> map, char t, String k, String v) {
         switch (t) {
@@ -117,27 +154,93 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         case 'S': { HashSet<String> set = new HashSet<>(); for (String p : v.split("\u0001", -1)) if (!p.isEmpty()) set.add(unesc(p)); map.put(k, set); break; }
         }
     }
-    private synchronized boolean save() {
-        file.getParentFile().mkdirs();
-        if (shared) {
-            // What the file holds now, this process's changes on it: another process's settings stay as it wrote them.
-            HashMap<String, Object> now = new HashMap<>();
-            read(now);
-            overlayUnwritten(now);
-            map.clear();
-            map.putAll(now);
+    private boolean save() {
+        if (shared) return saveShared();
+        synchronized (writeLock) {
+            long taken;
+            HashMap<String, Object> snapshot;
+            boolean exists = file.exists();
+            synchronized (this) {
+                taken = generation;
+                if (exists && taken == writtenGeneration) return true;
+                snapshot = new HashMap<>(map);
+            }
+            if (!replace(written(), snapshot)) return false;
+            writtenGeneration = taken;
+            if (REPORTED_PRIVATE_WRITE.compareAndSet(false, true))
+                android.util.Log.i("Megler", "ACL preferences: wrote a private snapshot outside the read lock");
+            return true;
         }
-        File next = shared ? new File(file.getPath() + "." + android.os.Process.myPid() + ".new") : written();
-        if (!write(next) || !next.renameTo(file)) { next.delete(); return false; }
-        unwrittenPuts.clear();
-        unwrittenRemoves.clear();
-        unwrittenClear = false;
-        see();
-        return true;
     }
-    private boolean write(File to) {
+
+    private boolean saveShared() {
+        synchronized (SHARED_WRITES) {
+            synchronized (this) { if (pending.isEmpty() && file.exists()) return true; }
+            File parent = file.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory()) {
+                android.util.Log.w("Megler", "Could not create shared preferences directory for " + file.getName());
+                return false;
+            }
+            // The target inode changes on each rename. All writers lock the same sidecar instead.
+            try (RandomAccessFile lock = new RandomAccessFile(file.getPath() + ".lock", "rw")) {
+                int error = megler.Native.lockSharedPreference(lock);
+                if (error != 0) {
+                    android.util.Log.w("Megler", "Could not lock shared preferences " + file.getName() + ": errno " + error);
+                    return false;
+                }
+                return mergeShared();
+            } catch (IOException e) {
+                android.util.Log.w("Megler", "Could not lock shared preferences " + file.getName(), e);
+                return false;
+            }
+        }
+    }
+
+    private boolean mergeShared() {
+        Edits taken;
+        synchronized (this) {
+            taken = inFlight = pending;
+            pending = new Edits();
+        }
+        HashMap<String, Object> now = new HashMap<>();
+        boolean replaced = false;
+        try {
+            if (!read(now)) return false;
+            taken.overlay(now);
+            File next = new File(file.getPath() + ".shared.new");
+            replaced = replace(next, now);
+            if (replaced && REPORTED_SHARED_WRITE.compareAndSet(false, true))
+                android.util.Log.i("Megler", "ACL preferences: merged a shared snapshot outside the read lock");
+            return replaced;
+        } finally {
+            synchronized (this) {
+                if (replaced) {
+                    map.clear();
+                    map.putAll(now);
+                    see();
+                    pending.overlay(map);
+                } else {
+                    taken.append(pending.clear, pending.removes, pending.puts);
+                    pending = taken;
+                }
+                inFlight = null;
+            }
+        }
+    }
+
+    private boolean replace(File next, HashMap<String, Object> snapshot) {
+        File parent = file.getParentFile();
+        if (parent != null) parent.mkdirs();
+        if (write(next, snapshot)) {
+            if (next.renameTo(file)) return true;
+            android.util.Log.w("Megler", "Could not replace preferences " + file.getName());
+        }
+        next.delete();
+        return false;
+    }
+    private boolean write(File to, HashMap<String, Object> snapshot) {
         try (FileOutputStream out = new FileOutputStream(to); Writer w = new OutputStreamWriter(out, "UTF-8")) {
-            for (Map.Entry<String, Object> e : map.entrySet()) {
+            for (Map.Entry<String, Object> e : snapshot.entrySet()) {
                 Object v = e.getValue(); String k = e.getKey() == null ? NULL_KEY : esc(e.getKey()).replace(" ", "\\ ");
                 if (v instanceof String) w.write("s " + k + " " + esc((String) v) + "\n");
                 else if (v instanceof Integer) w.write("i " + k + " " + v + "\n");
@@ -149,7 +252,10 @@ public final class MeglerSharedPreferences implements SharedPreferences {
             w.flush();
             out.getFD().sync();
             return true;
-        } catch (IOException e) { return false; }
+        } catch (IOException e) {
+            android.util.Log.w("Megler", "Could not write preferences " + file.getName(), e);
+            return false;
+        }
     }
     public synchronized Map<String, ?> getAll() { refresh(); return new HashMap<>(map); }
     public synchronized String getString(String k, String d) { refresh(); Object v = map.get(k); return v instanceof String ? (String) v : d; }
@@ -172,20 +278,15 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         ArrayList<String> changed = new ArrayList<>();
         synchronized (this) {
             refresh();
-            if (clear && !map.isEmpty()) map.clear();
+            boolean cleared = clear && !map.isEmpty();
+            if (cleared) map.clear();
             for (String k : removes) if (map.remove(k) != null) changed.add(k);
             for (Map.Entry<String, Object> e : puts.entrySet()) {
                 Object old = e.getValue() == null ? map.remove(e.getKey()) : map.put(e.getKey(), e.getValue());
                 if (!Objects.equals(old, e.getValue())) changed.add(e.getKey());
             }
-            if (shared) {
-                if (clear) { unwrittenClear = true; unwrittenPuts.clear(); unwrittenRemoves.clear(); }
-                for (String k : removes) { unwrittenPuts.remove(k); unwrittenRemoves.add(k); }
-                for (Map.Entry<String, Object> e : puts.entrySet()) {
-                    if (e.getValue() == null) { unwrittenPuts.remove(e.getKey()); unwrittenRemoves.add(e.getKey()); }
-                    else { unwrittenRemoves.remove(e.getKey()); unwrittenPuts.put(e.getKey(), e.getValue()); }
-                }
-            }
+            if (!shared && (cleared || !changed.isEmpty())) generation++;
+            if (shared) pending.append(clear, removes, puts);
         }
         return changed;
     }

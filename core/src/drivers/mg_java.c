@@ -33,7 +33,9 @@
 #include "../host/mg_host.h"
 #include "../mg_core.h"
 #include "../ld/mg_ld.h"
+#include "../ndk/mg_audio.h"
 #include "../ndk/mg_egl.h"
+#include "../ndk/mg_mic.h"
 #include "../ndk/mg_ndk.h"
 #include "../run/mg_run.h"
 #include "../zip/mg_zip.h"
@@ -47,22 +49,23 @@
 
 #define MAX_EVENTS 256
 /*
- * APKs 12 on are those the framework adds (addApk): Google Play services' and its framework's for an app that hosts them, the
+ * APKs after the app's splits are those the framework adds (addApk): Google Play services' and its framework's for an app that hosts them, the
  * resource archives each keeps for the language (locale-filtered-resources), and the WebView's. Play Store with Google Play
  * services hosted took the four of 16 there were before the WebView's, and its sign-in page had no WebView. And Google Play
  * services' splits (mount_gms_splits) and the modules it loads (Cronet, the ads, the maps, Vision's): Play Store took 17 of
  * the 20 there were on a Lumia 650 (0.1.0.684) before Google Play services' splits were added too.
  */
-#define MAX_APKS 48
+#define FIRST_SPLIT_APK 2
+#define MAX_SPLITS MG_APK_MAX_SPLITS
+#define FIRST_LIBRARY_APK (FIRST_SPLIT_APK + MAX_SPLITS)
+#define MAX_APKS (FIRST_LIBRARY_APK + 36)
 /* Google Play services' splits an app that hosts them reads (mount_gms_splits): a bundle from Play Store has a few. */
 #define MAX_GMS_SPLITS 12
-/* The app's splits are APKs 2 to 11: ten, which is all the framework reads (its Resources looks in 2 to 11). */
-#define FIRST_SPLIT_APK 2
-#define MAX_SPLITS 10
 
 /* The phases of an event as megler.AppRunner.deliver reads them. */
 enum { EV_DOWN = 0, EV_MOVE = 1, EV_UP = 2, EV_CANCEL = 3, EV_KEY = 4, EV_BACK = 5, EV_HOST_PAUSE = 6, EV_TEXT = 7, EV_INSETS = 8, EV_PHONE = 10, EV_SURFACE = 11,
-       EV_PICKED = 12, EV_UI = 13, EV_UI_TEXT = 14 };
+       EV_PICKED = 12, EV_UI = 13, EV_UI_TEXT = 14, EV_WHEEL = 15,
+       EV_HOVER_MOVE = 16, EV_HOVER_EXIT = 17, EV_MOUSE_BUTTONS = 18, EV_DEVICES = 19, EV_JOY = 20 };
 
 #define MAX_TEXT 512
 #define MAX_PHONE 64
@@ -84,6 +87,8 @@ static struct {
     char split_names[MAX_SPLITS][96];
     char *guest_splits[MAX_SPLITS];
     bool split_code[MAX_SPLITS];
+    bool isolated_splits, split_feature[MAX_SPLITS];
+    int split_parent[MAX_SPLITS];
     /*
      * Google Play services' splits, for an app that hosts them (megler_run_config.gms_splits_dir): their paths as the app
      * sees them, beside GmsCore.apk (Native.gmsSplitPaths), which megler.MicroG adds to their resources.
@@ -92,9 +97,8 @@ static struct {
     char *gms_guest_splits[MAX_GMS_SPLITS];
     mg_thread *main;
     /*
-     * The APKs by the framework's numbers: 0 the app's, 1 the platform's resources, 2 to 11 the app's splits, 12 on the shared
-     * libraries the framework adds while the app runs (Native.addApk: Android's WebView). The framework looks for a split's
-     * files in 2 to 11 alone.
+     * APKs 0 and 1 are the app's base and platform resources. App splits follow,
+     * then shared libraries added at runtime with Native.addApk.
      */
     mg_zip apk[MAX_APKS];
     bool apk_open[MAX_APKS];
@@ -102,7 +106,11 @@ static struct {
     mg_lock lock;
     i32 events[MAX_EVENTS * 4];
     u64 event_ms[MAX_EVENTS];
+    i32 event_axes[MAX_EVENTS][2];
     int nevents;
+    bool mouse_buttons_event_pending;
+    i32 pending_mouse_buttons_event[4];
+    u64 pending_mouse_buttons_ms;
     volatile i32 stop, exited, ended;
     int end_status;
     char end_reason[1600];
@@ -158,6 +166,7 @@ static const char *text_of(mg_jobj *s)
 
 /* The phone's look (megler_set_theme): its accent colour, 0 for none, and whether it is dark. */
 static volatile i32 g_theme_accent, g_theme_night, g_theme_background;
+static volatile i32 g_native_ui_disabled;
 static mg_lock g_material_colors_lock = MG_LOCK_INIT;
 static uint32_t g_material_colors[2 * MEGLER_MATERIAL_COLOR_COUNT];
 static bool g_material_colors_ready;
@@ -694,7 +703,8 @@ N(Native_readApkResourceTable)
      * same 9 MB each time. The APK is in the services' shared folder, which all of Megler's packages can write to.
      */
     if (e->usize >= (1u << 20) && n &&
-        (!J.config->gms_apk_path || strcmp(J.apk_path[apk], J.config->gms_apk_path))) {
+        (!J.config->gms_apk_path || strcmp(J.apk_path[apk], J.config->gms_apk_path)) &&
+        (!J.config->vending_apk_path || strcmp(J.apk_path[apk], J.config->vending_apk_path))) {
         size_t have = 0;
         u8 *bytes;
         kept = mg_sprintf("%s.%08x%s.arsc", J.apk_path[apk], (unsigned)e->crc, joined);
@@ -732,14 +742,13 @@ N(Native_readApkResourceTable)
     free(kept);
 }
 
-#define FIRST_LIBRARY_APK 12
 
 static void open_apk(int index, const char *host_path);
 
 /*
  * addApk(String path): a shared library's APK, which the framework's AssetManager adds to the app's resources and files
  * (addAssetPathAsSharedLibrary; the WebView's, /system/app/webview/webview.apk). The path is the app's, as Android names it;
- * the APK is opened as one more of the numbered APKs above, from 12 on, and its number is the answer: the same number for a
+ * the APK is opened after the app split slots, and its number is the answer: the same number for a
  * path already open, -1 when it cannot be opened or there is no room.
  */
 N(Native_addApk)
@@ -814,6 +823,23 @@ N(Native_splitPaths)
     c->ret.l = a;
 }
 
+N(Native_splitCount) { c->ret.i = J.nsplits; }
+
+N(Native_isolatedSplitGraph)
+{
+    mg_jobj *a;
+    int i;
+    if (!J.isolated_splits) return;
+    a = mg_dvm_new_array("[I", J.nsplits * 2);
+    for (i = 0; a && i < J.nsplits; ++i) {
+        ((i32 *)a->u.arr.data)[i * 2] = J.split_feature[i];
+        ((i32 *)a->u.arr.data)[i * 2 + 1] = J.split_parent[i];
+    }
+    c->ret.l = a;
+}
+
+N(Native_isolatedSplitLoaded) { c->ret.z = mg_dvm_isolated_apk_loaded(c->args[0].i, c->args[1].l); }
+
 /*
  * Google Play services' splits as the app sees them, /system/priv-app/GmsCore/split_<name>.apk (mount_gms_splits), sorted by
  * name; none where they came in one APK. megler.MicroG adds them to their resources and names them in their ApplicationInfo.
@@ -839,8 +865,18 @@ N(Native_nothing) { (void)c; }
 N(Native_dataDir) { c->ret.l = mg_dvm_new_string(mg_fs_internal_dir()); }
 N(Native_externalDir) { c->ret.l = mg_dvm_new_string(mg_fs_external_dir()); }
 N(Native_packageName) { c->ret.l = mg_dvm_new_string(J.package); }
+N(Native_lockSharedPreference)
+{
+    mg_jvalue descriptor, fd;
+    c->ret.i = GE_BADF;
+    if (c->args[0].l && mg_dvm_get_field(c->args[0].l, "fd", &descriptor) && descriptor.l &&
+            mg_dvm_get_field(descriptor.l, "descriptor", &fd))
+        c->ret.i = mg_fd_lock_file(fd.i, 2000);
+}
 /* The package name the hosted Google Play services go by (megler_run_config.gms_package): a microG of another name, MicroG RE's. */
 static const char *gms_package(void) { return J.config->gms_package ? J.config->gms_package : "com.google.android.gms"; }
+static const char companion_apk[] = "/system/priv-app/Vending/Companion.apk";
+N(Native_companionApk) { c->ret.l = J.config->vending_apk_path ? mg_dvm_new_string(companion_apk) : NULL; }
 N(Native_gmsPackage) { c->ret.l = mg_dvm_new_string(gms_package()); }
 /*
  * The screen as it is now (mg_run_surface: megler_run_config's until megler_set_surface says otherwise), for DisplayMetrics,
@@ -960,6 +996,7 @@ N(Native_askClearCache) { c->ret.z = megler_ask_clear_cache(J.package); }
 static void Native_frameMark(mg_jcall *c);
 static void Native_mainStarted(mg_jcall *c);
 static void Native_mainWaitsForMe(mg_jcall *c);
+static void Native_mainStands(mg_jcall *c);
 static void Native_presentRect(mg_jcall *c);
 static void Native_checkPartial(mg_jcall *c);
 
@@ -1040,17 +1077,63 @@ static void surface_news(void)
     push_event(EV_SURFACE, (int)s.seq, 0, 0);
 }
 
+static int consume_input_events_locked(int n)
+{
+    if (n > J.nevents) n = J.nevents;
+    int more = J.nevents - n;
+    if (more) {
+        memmove(J.events, J.events + 4 * n, sizeof(i32) * 4 * (size_t)more);
+        memmove(J.event_ms, J.event_ms + n, sizeof(J.event_ms[0]) * (size_t)more);
+        memmove(J.event_axes, J.event_axes + n, sizeof(J.event_axes[0]) * (size_t)more);
+    }
+    J.nevents = more;
+    if (J.mouse_buttons_event_pending && J.nevents < MAX_EVENTS) {
+        int at = J.nevents++;
+        memcpy(J.events + 4 * at, J.pending_mouse_buttons_event, sizeof(J.pending_mouse_buttons_event));
+        J.event_ms[at] = J.pending_mouse_buttons_ms;
+        J.event_axes[at][0] = J.event_axes[at][1] = 0;
+        J.mouse_buttons_event_pending = false;
+    }
+    return more;
+}
+
+static mg_jobj *take_input_events(void)
+{
+    mg_lock_acquire(&J.lock);
+    int n = J.nevents;
+    mg_lock_release(&J.lock);
+    if (!n) return NULL;
+
+    /* A Java allocation may wait for GC; producers must be able to keep queuing input meanwhile. */
+    mg_jobj *a = mg_dvm_new_array("[I", 1 + 8 * n);
+    if (!a) return NULL;
+
+    i32 *v = (i32 *)a->u.arr.data;
+    mg_lock_acquire(&J.lock);
+    if (n > J.nevents) n = J.nevents;
+    int more = J.nevents - n;
+    v[0] = n;
+    memcpy(v + 1, J.events, sizeof(i32) * 4 * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        v[1 + 4 * n + 2 * i] = (i32)(u32)J.event_ms[i];
+        v[2 + 4 * n + 2 * i] = (i32)(J.event_ms[i] >> 32);
+    }
+    memcpy(v + 1 + 6 * n, J.event_axes, sizeof(J.event_axes[0]) * (size_t)n);
+    consume_input_events_locked(n);
+    mg_lock_release(&J.lock);
+    if (more) mg_note_once("ACL input: queued events during Java array allocation");
+    return a;
+}
+
 /*
- * pollInput(): what has happened since the last call, as int[1 + 6n] --
- * n, then (phase, id, x bits, y bits) for each, then each timestamp as two words. Called by the main
+ * pollInput(): n, then (phase, id, x bits, y bits) for each, then each timestamp as two words,
+ * then (vertical, horizontal) float bits for each entry (only read for EV_WHEEL). Called by the main
  * loop between messages, so this is also where a stop asked from outside
  * reaches the app: every activity is finished, on the thread they live on.
  * And where news of the battery and of the surface does.
  */
 N(Native_pollInput)
 {
-    mg_jobj *a = NULL;
-    int n;
     if (J.stop == 1 && mg_atomic_cas(&J.stop, 1, 2) == 1) {
         mg_dvm_call_static("megler/AppRunner", "finishAll", "()V", NULL, NULL);
         if (mg_dvm_pending()) return;
@@ -1058,23 +1141,27 @@ N(Native_pollInput)
     if (mg_battery_changes() != J.battery_changes) battery_news();
     surface_news();
     requested_activity();
-    mg_lock_acquire(&J.lock);
-    n = J.nevents;
-    if (n) {
-        a = mg_dvm_new_array("[I", 1 + 6 * n);
-        if (a) {
-            i32 *v = (i32 *)a->u.arr.data;
-            v[0] = n;
-            memcpy(v + 1, J.events, sizeof(i32) * 4 * (size_t)n);
-            for (int i = 0; i < n; i++) {
-                v[1 + 4 * n + 2 * i] = (i32)(u32)J.event_ms[i];
-                v[2 + 4 * n + 2 * i] = (i32)(J.event_ms[i] >> 32);
-            }
-            J.nevents = 0;
-        }
-    }
-    mg_lock_release(&J.lock);
+    c->ret.l = take_input_events();
     mg_atomic_add(&J.stats.polls, 1);
+}
+
+/* The shell's input devices (megler_input_device), a line each: "id<TAB>kind<TAB>vendor<TAB>product<TAB>name" (android.view.InputDevice). */
+N(Native_inputDevices)
+{
+    char *text = mg_run_input_devices();
+    c->ret.l = mg_dvm_new_string(text);
+    free(text);
+}
+
+/* A game controller's axes as last said (megler_gamepad_axes, MEGLER_AXIS_* order), or null where there is no such controller. */
+N(Native_gamepadAxes)
+{
+    float axes[MEGLER_GAMEPAD_AXES];
+    mg_jobj *a = NULL;
+    if (mg_run_gamepad_axes_now(c->args[0].i, axes)) {
+        a = mg_dvm_new_array("[F", MEGLER_GAMEPAD_AXES);
+        if (a) memcpy(a->u.arr.data, axes, sizeof(axes));
+    }
     c->ret.l = a;
 }
 
@@ -1103,49 +1190,13 @@ N(Native_battery)
 }
 
 /*
- * The microphone (megler_microphone_host): what an AudioRecord reads. The shell pushes what it hears into a ring of two
- * seconds (megler_microphone_push); micRead takes it out, waiting for it when asked to block. When nothing comes for a
- * second (the microphone gone), a blocking read is given silence, so that the app does not hang. One recording at a time,
- * as on Android: a second start takes the microphone over.
+ * The microphone (megler_microphone_host): what an AudioRecord reads, out of the ring the shell pushes what it hears into
+ * (ndk/mg_mic.c, which OpenSL ES's recorder reads too). When nothing comes for a second (the microphone gone), a blocking
+ * read is given silence, so that the app does not hang. One recording at a time, as on Android: a second start takes the
+ * microphone over. `g_mic` is the recording the last micStart began: the one micRead reads and micStop ends.
  */
-static struct {
-    mg_lock lock;
-    mg_lock operation;
-    mg_cond more;
-    bool inited, on;
-    i16 *ring;
-    u32 cap, head, count;   /* samples */
-    u32 generation;
-    int channels;
-} MIC = { MG_LOCK_INIT, MG_LOCK_INIT };
-
-static void mic_init(void)
-{
-    static mg_lock once = MG_LOCK_INIT;
-    mg_lock_acquire(&once);
-    if (!MIC.inited) {
-        mg_cond_init(&MIC.more);
-        MIC.inited = true;
-    }
-    mg_lock_release(&once);
-}
-
-void megler_microphone_push(const int16_t *samples, int frames)
-{
-    u32 n, i;
-    if (!MIC.inited || frames <= 0 || !samples) return;
-    mg_lock_acquire(&MIC.lock);
-    if (MIC.on && MIC.ring) {
-        n = (u32)frames * (u32)MIC.channels;
-        for (i = 0; i < n; i++) {
-            MIC.ring[(MIC.head + MIC.count) % MIC.cap] = samples[i];
-            if (MIC.count < MIC.cap) MIC.count++;
-            else MIC.head = (MIC.head + 1) % MIC.cap;   /* full: the oldest goes */
-        }
-        mg_cond_broadcast(&MIC.more);
-    }
-    mg_lock_release(&MIC.lock);
-}
+static mg_lock g_mic_lock = MG_LOCK_INIT;
+static u32 g_mic;
 
 /* micStart(rate, channels): the microphone asked of the shell; true when it hears. */
 N(Native_micStart)
@@ -1153,55 +1204,24 @@ N(Native_micStart)
     const megler_microphone_host *h = &J.config->microphone;
     int rate = c->args[0].i, channels = c->args[1].i == 2 ? 2 : 1;
     bool ok;
-    bool was;
-    mic_init();
     if (rate < 4000 || rate > 192000) rate = 44100;
-    mg_lock_acquire(&MIC.operation);
-    mg_lock_acquire(&MIC.lock);
-    was = MIC.on;
-    MIC.on = false;
-    MIC.generation++;
-    mg_cond_broadcast(&MIC.more);
-    mg_lock_release(&MIC.lock);
-    if (was && h->stop) h->stop(h->user);
-    mg_lock_acquire(&MIC.lock);
-    free(MIC.ring);
-    MIC.cap = (u32)rate * (u32)channels * 2u;
-    MIC.ring = (i16 *)mg_alloc(sizeof(i16) * MIC.cap);
-    MIC.channels = channels;
-    MIC.head = MIC.count = 0;
-    MIC.on = true;
-    mg_lock_release(&MIC.lock);
-    ok = h->start ? h->start(h->user, rate, channels) : false;
+    mg_lock_acquire(&g_mic_lock);
+    g_mic = mg_mic_start(h, rate, channels);
+    ok = g_mic != 0;
+    mg_lock_release(&g_mic_lock);
     mg_info("java: the app records at %d Hz in %d channel%s: %s", rate, channels, channels == 2 ? "s" : "",
             ok ? "the microphone hears" : h->start ? "the microphone was refused; the app reads silence" : "no microphone here; the app reads silence");
-    if (!ok) {
-        mg_lock_acquire(&MIC.lock);
-        MIC.on = false;
-        MIC.generation++;
-        mg_cond_broadcast(&MIC.more);
-        mg_lock_release(&MIC.lock);
-    }
-    mg_lock_release(&MIC.operation);
     c->ret.z = ok;
 }
 
 /* micStop(): the microphone no longer wanted. */
 N(Native_micStop)
 {
-    const megler_microphone_host *h = &J.config->microphone;
-    bool was;
     (void)c;
-    mic_init();
-    mg_lock_acquire(&MIC.operation);
-    mg_lock_acquire(&MIC.lock);
-    was = MIC.on;
-    MIC.on = false;
-    MIC.generation++;
-    mg_cond_broadcast(&MIC.more);
-    mg_lock_release(&MIC.lock);
-    if (was && h->stop) h->stop(h->user);
-    mg_lock_release(&MIC.operation);
+    mg_lock_acquire(&g_mic_lock);
+    mg_mic_stop(g_mic);
+    g_mic = 0;
+    mg_lock_release(&g_mic_lock);
 }
 
 /* audioRoute(route): where the app's sound is to go, as its AudioManager has it (megler_audio_host.route). */
@@ -1220,39 +1240,32 @@ N(Native_audioRoute)
 N(Native_micRead)
 {
     mg_jobj *a = c->args[0].l;
-    i32 off = c->args[1].i, want = c->args[2].i, got = 0;
-    u32 generation;
+    i32 off = c->args[1].i, want = c->args[2].i;
+    u32 mic;
     bool blocking = c->args[3].z != 0;
-    i16 *out;
     c->ret.i = 0;
     if (!a || off < 0 || want <= 0 || (u32)off + (u32)want > a->u.arr.len) return;
-    out = (i16 *)a->u.arr.data + off;
-    mic_init();
-    mg_lock_acquire(&MIC.lock);
-    generation = MIC.generation;
-    while (got < want && MIC.on && MIC.generation == generation) {
-        while (MIC.count > 0 && got < want) {
-            out[got++] = MIC.ring[MIC.head];
-            MIC.head = (MIC.head + 1) % MIC.cap;
-            MIC.count--;
-        }
-        if (got >= want || !blocking || !MIC.on || MIC.generation != generation) break;
-        if (!mg_cond_wait_ns(&MIC.more, &MIC.lock, 1000000000ull) && MIC.count == 0) {
-            /* Nothing for a second: silence for the rest, as a microphone that hears nothing gives. */
-            while (got < want && MIC.on && MIC.generation == generation) out[got++] = 0;
-        }
-    }
-    mg_lock_release(&MIC.lock);
-    c->ret.i = got;
+    mg_lock_acquire(&g_mic_lock);
+    mic = g_mic;
+    mg_lock_release(&g_mic_lock);
+    c->ret.i = mg_mic_read(mic, (i16 *)a->u.arr.data + off, want, blocking);
 }
 
-/* memoryLimit(), memoryInUse(): the process's limit (1 GB where the shell gives none, as sysconf has it) and its use, in bytes. */
+/* memoryLimit(), memoryInUse(): the process's limit (1 GB where the shell gives none, as sysconf has it) -- or the memory the
+   flag memory-<MB> tells of (mg_mem_told), which ActivityManager says too -- and its use, in bytes. */
 N(Native_memoryLimit)
 {
-    u64 limit = mg_mem_limit();
+    u64 limit = mg_mem_told();
     c->ret.j = (i64)(limit ? limit : 1024ull * 1024 * 1024);
 }
-N(Native_memoryInUse) { c->ret.j = (i64)mg_mem_usage(); }
+N(Native_memoryInUse)
+{
+    u64 used = mg_mem_usage();
+#if !MG_HOST_WINDOWS
+    if (!used) used = mg_process_resident_bytes();
+#endif
+    c->ret.j = (i64)used;
+}
 
 /*
  * The phone's check of its user (megler_biometric_host), for megler.Biometrics: whether it can, and its dialog, which
@@ -1280,6 +1293,142 @@ N(Native_biometricCancel)
     const megler_biometric_host *h = &J.config->biometric;
     (void)c;
     if (h->cancel) h->cancel(h->user);
+}
+
+/*
+ * The phone's voices (megler_speech_host), for megler.Speech, the engine every app's TextToSpeech binds.
+ *
+ * speechVoices(): the voices, a line each, its fields separated by tabs: id, name, language, gender (megler.h's
+ * MEGLER_SPEECH_*), 1 for Windows' default voice or 0. "" when there are none, null when the shell has no speech at all.
+ */
+N(Native_speechVoices)
+{
+    const megler_speech_host *h = &J.config->speech;
+    megler_speech_voice *v;
+    char *text, *p;
+    int n, i;
+    if (!h->voices) {
+        c->ret.l = NULL;
+        return;
+    }
+    v = (megler_speech_voice *)mg_alloc(sizeof(*v) * 64);
+    n = h->voices(h->user, v, 64);
+    if (n < 0) n = 0;
+    if (n > 64) n = 64;
+    text = (char *)mg_alloc((size_t)n * (sizeof(*v) + 16) + 1);
+    p = text;
+    for (i = 0; i < n; i++) {
+        char *field[3] = { v[i].id, v[i].name, v[i].language }, *s;
+        int f;
+        v[i].id[sizeof(v[i].id) - 1] = v[i].name[sizeof(v[i].name) - 1] = v[i].language[sizeof(v[i].language) - 1] = 0;
+        /* (a tab or a line's end in a field would split it: none is meant there) */
+        for (f = 0; f < 3; f++)
+            for (s = field[f]; *s; s++)
+                if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' ';
+        p += sprintf(p, "%s\t%s\t%s\t%d\t%d\n", v[i].id, v[i].name, v[i].language, v[i].gender, v[i].is_default ? 1 : 0);
+    }
+    c->ret.l = mg_dvm_new_string(text);
+    free(text);
+    free(v);
+}
+
+/* What speak hands over (megler_speech_sink), gathered for speechSynthesize: the samples, and each mark's number and frame. */
+typedef struct speech_made {
+    i16 *pcm;
+    size_t samples, cap;
+    int rate, channels;
+    i32 *marks;
+    int nmarks, capmarks;
+} speech_made;
+
+static MG_HOSTCB void speech_format(void *user, int sample_rate, int channels)
+{
+    speech_made *m = (speech_made *)user;
+    m->rate = sample_rate;
+    m->channels = channels;
+}
+
+static MG_HOSTCB void speech_audio(void *user, const int16_t *samples, int frames)
+{
+    speech_made *m = (speech_made *)user;
+    size_t n;
+    if (!samples || frames <= 0 || m->channels <= 0) return;
+    n = (size_t)frames * (size_t)m->channels;
+    if (m->samples + n > m->cap) {
+        m->cap = (m->samples + n) * 2;
+        m->pcm = (i16 *)mg_realloc(m->pcm, m->cap * sizeof(i16));
+    }
+    memcpy(m->pcm + m->samples, samples, n * sizeof(i16));
+    m->samples += n;
+}
+
+static MG_HOSTCB void speech_mark(void *user, const char *name, long long frame)
+{
+    speech_made *m = (speech_made *)user;
+    if (!name || !*name) return;
+    if (m->nmarks >= m->capmarks) {
+        m->capmarks = m->capmarks ? m->capmarks * 2 : 64;
+        m->marks = (i32 *)mg_realloc(m->marks, (size_t)m->capmarks * 2 * sizeof(i32));
+    }
+    m->marks[2 * m->nmarks] = (i32)strtol(name, NULL, 10);
+    m->marks[2 * m->nmarks + 1] = (i32)(frame < 0 ? 0 : frame > 0x7fffffff ? 0x7fffffff : frame);
+    m->nmarks++;
+}
+
+/*
+ * speechSynthesize(String voice, String ssml, int[] info): the SSML spoken by the voice of that id, blocking until it is all
+ * made: its samples, 16-bit and interleaved, or null when it was stopped or failed. `info` is told what happened (megler.h's
+ * MEGLER_SPEECH_*), the rate, the channels, how many marks came, then each mark's number and frame, as many as it holds.
+ */
+N(Native_speechSynthesize)
+{
+    const megler_speech_host *h = &J.config->speech;
+    mg_jobj *info = c->args[2].l;
+    speech_made m;
+    megler_speech_sink sink;
+    i32 *out = info && info->u.arr.len >= 4 ? (i32 *)info->u.arr.data : NULL;
+    int status, i;
+    c->ret.l = NULL;
+    memset(&m, 0, sizeof(m));
+    if (!h->speak) {
+        if (out) out[0] = MEGLER_SPEECH_FAILED;
+        return;
+    }
+    memset(&sink, 0, sizeof(sink));
+    sink.user = &m;
+    sink.format = speech_format;
+    sink.audio = speech_audio;
+    sink.mark = speech_mark;
+    status = h->speak(h->user, c->args[0].l ? text_of(c->args[0].l) : NULL, text_of(c->args[1].l), &sink);
+    if (status == MEGLER_SPEECH_DONE && (m.rate <= 0 || m.channels <= 0)) {
+        mg_warn("java: speech: the shell said the speech was made and gave no format");
+        status = MEGLER_SPEECH_FAILED;
+    }
+    if (out) {
+        out[0] = status;
+        out[1] = m.rate;
+        out[2] = m.channels;
+        out[3] = m.nmarks;
+        for (i = 0; i < m.nmarks && 4 + 2 * i + 1 < (int)info->u.arr.len; i++) {
+            out[4 + 2 * i] = m.marks[2 * i];
+            out[4 + 2 * i + 1] = m.marks[2 * i + 1];
+        }
+    }
+    if (status == MEGLER_SPEECH_DONE) {
+        mg_jobj *a = mg_dvm_new_array("[S", (i32)m.samples);
+        if (a && m.samples) memcpy(a->u.arr.data, m.pcm, m.samples * sizeof(i16));
+        c->ret.l = a;
+    }
+    free(m.pcm);
+    free(m.marks);
+}
+
+/* speechStop(): the synthesis that runs on another thread ends now (megler_speech_host.stop). */
+N(Native_speechStop)
+{
+    const megler_speech_host *h = &J.config->speech;
+    (void)c;
+    if (h->stop) h->stop(h->user);
 }
 
 /* cellular(): the SIM as the core has it (mg_cellular_read): "1" or "0" for a SIM ready, the operator's name, MCC and MNC,
@@ -1467,6 +1616,7 @@ N(Native_mediaSessionMetadata)
 
 /* The phone's look as the shell told it (megler_set_theme). paletteTone(seed, palette, tone). */
 N(Native_nightMode) { c->ret.z = g_theme_night != 0; }
+N(Native_nativeUiEnabled) { c->ret.z = g_native_ui_disabled == 0; }
 N(Native_accentColor) { c->ret.i = g_theme_accent; }
 N(Native_themeBackgroundColor) { c->ret.i = g_theme_background; }
 N(Native_materialYouColors)
@@ -1495,7 +1645,7 @@ N(Native_share)
 N(Native_openUrl)
 {
     const megler_system_host *s = &J.config->system;
-    mg_info("java: the app opens %s%s", text_of(c->args[0].l), s->open_url ? "" : " (nothing here to open it)");
+    mg_info("java: the app requested a system link handler%s", s->open_url ? "" : " (none configured)");
     if (s->open_url) s->open_url(s->user, text_of(c->args[0].l));
 }
 
@@ -1535,6 +1685,17 @@ N(Native_launchApp)
     const char *activity = c->args[1].l ? text_of(c->args[1].l) : NULL;
     mg_info("java: the app starts %s%s%s%s", package, activity ? "/" : "", activity ? activity : "", s->launch_app ? "" : " (nothing here to start it)");
     c->ret.z = s->launch_app ? s->launch_app(s->user, package, activity && activity[0] ? activity : NULL) : false;
+}
+
+N(Native_requestedActivity)
+{
+    char name[200];
+    c->ret.l = NULL;
+    if (!g_activity_requested || mg_atomic_cas(&g_activity_requested, 1, 0) != 1) return;
+    mg_lock_acquire(&g_requested_lock);
+    mg_strlcpy(name, g_requested_activity, sizeof(name));
+    mg_lock_release(&g_requested_lock);
+    c->ret.l = mg_dvm_new_string(name);
 }
 
 /* uninstallApp(package): another app the phone has, to uninstall; true when the shell asks the user (megler_system_host). */
@@ -1895,6 +2056,12 @@ N(Native_appActivities)
     c->ret.l = apps_package_ok(package) ? apps_file(mg_sprintf("%s/%s/activities.json", J.config->apps_dir, package)) : NULL;
 }
 
+N(Native_appServices)
+{
+    const char *package = text_of(c->args[0].l);
+    c->ret.l = apps_package_ok(package) ? apps_file(mg_sprintf("%s/%s/services.json", J.config->apps_dir, package)) : NULL;
+}
+
 /* appResIcon(package, id): the picture of that app's icon resource `id`, a PNG, from <package>/ in the same folder; null when
    there is none. */
 N(Native_appResIcon)
@@ -1959,6 +2126,7 @@ N(Native_thrownInService)
 
 /* threadNice(int): Process.setThreadPriority for the calling thread (mg_gthread_set_nice). */
 N(Native_threadNice) { mg_gthread_set_nice(mg_gthread_self(), c->args[0].i); }
+N(Native_threadPriority) { c->ret.i = mg_dvm_thread_nice(c->args[0].l, c->args[1].i, c->args[2].z); }
 
 static void back_wake(void);
 
@@ -2093,6 +2261,9 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "apkFileLength", NULL, Native_apkFileLength },
     { "megler/Native", "apkPath", NULL, Native_apkPath },
     { "megler/Native", "splitPaths", NULL, Native_splitPaths },
+    { "megler/Native", "isolatedSplitGraph", NULL, Native_isolatedSplitGraph },
+    { "megler/Native", "isolatedSplitLoaded", NULL, Native_isolatedSplitLoaded },
+    { "megler/Native", "splitCount", "()I", Native_splitCount },
     { "megler/Native", "gmsSplitPaths", NULL, Native_gmsSplitPaths },
     { "megler/Native", "setAppClassLoader", NULL, Native_setAppClassLoader },
     { "megler/Native", "nativeLooperPrepare", NULL, Native_looperPrepare },
@@ -2112,15 +2283,22 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "biometricAvailable", NULL, Native_biometricAvailable },
     { "megler/Native", "biometricVerify", NULL, Native_biometricVerify },
     { "megler/Native", "biometricCancel", NULL, Native_biometricCancel },
+    { "megler/Native", "speechVoices", NULL, Native_speechVoices },
+    { "megler/Native", "speechSynthesize", NULL, Native_speechSynthesize },
+    { "megler/Native", "speechStop", NULL, Native_speechStop },
     { "megler/Native", "audioRoute", NULL, Native_audioRoute },
     { "megler/Native", "packageName", NULL, Native_packageName },
+    { "megler/Native", "lockSharedPreference", NULL, Native_lockSharedPreference },
     { "megler/Native", "gmsPackage", NULL, Native_gmsPackage },
+    { "megler/Native", "companionApk", NULL, Native_companionApk },
     { "megler/Native", "screenWidth", NULL, Native_screenWidth },
     { "megler/Native", "screenHeight", NULL, Native_screenHeight },
     { "megler/Native", "density", NULL, Native_density },
     { "megler/Native", "displayRotation", NULL, Native_displayRotation },
     { "megler/Native", "setContentView", NULL, Native_nothing },
     { "megler/Native", "pollInput", NULL, Native_pollInput },
+    { "megler/Native", "inputDevices", NULL, Native_inputDevices },
+    { "megler/Native", "gamepadAxes", NULL, Native_gamepadAxes },
     { "megler/Native", "pollText", NULL, Native_pollText },
     { "megler/Native", "pollUiText", NULL, Native_pollUiText },
     { "megler/Native", "pollPhone", NULL, Native_pollPhone },
@@ -2130,6 +2308,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "mediaSessionState", NULL, Native_mediaSessionState },
     { "megler/Native", "installApk", NULL, Native_installApk },
     { "megler/Native", "launchApp", NULL, Native_launchApp },
+    { "megler/Native", "requestedActivity", NULL, Native_requestedActivity },
     { "megler/Native", "uninstallApp", NULL, Native_uninstallApp },
     { "megler/Native", "permission", NULL, Native_permission },
     { "megler/Native", "notification", NULL, Native_notification },
@@ -2148,6 +2327,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "appsList", NULL, Native_appsList },
     { "megler/Native", "appIcon", NULL, Native_appIcon },
     { "megler/Native", "appActivities", NULL, Native_appActivities },
+    { "megler/Native", "appServices", NULL, Native_appServices },
     { "megler/Native", "appResIcon", NULL, Native_appResIcon },
     { "megler/Native", "appInstall", NULL, Native_appInstall },
     { "megler/Native", "mediaSessionMetadata", NULL, Native_mediaSessionMetadata },
@@ -2157,6 +2337,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "setOrientation", NULL, Native_setOrientation },
     { "megler/Native", "insets", NULL, Native_insets },
     { "megler/Native", "nightMode", NULL, Native_nightMode },
+    { "megler/Native", "nativeUiEnabled", NULL, Native_nativeUiEnabled },
     { "megler/Native", "accentColor", NULL, Native_accentColor },
     { "megler/Native", "themeBackgroundColor", NULL, Native_themeBackgroundColor },
     { "megler/Native", "materialYouColors", "()[I", Native_materialYouColors },
@@ -2172,12 +2353,14 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "backDone", NULL, Native_backDone },
     { "megler/Native", "toBack", NULL, Native_toBack },
     { "megler/Native", "threadNice", NULL, Native_threadNice },
+    { "megler/Native", "threadPriority", "(Ljava/lang/Thread;IZ)I", Native_threadPriority },
     { "megler/Native", "uptimeNanos", NULL, Native_uptimeNanos },
     { "megler/Native", "frameMark", NULL, Native_frameMark },
     { "megler/Native", "activityFrameNative", "(IZ)V", Native_activityFrame },
     { "megler/Native", "activityFrameStepNative", "(II)V", Native_activityFrameStep },
     { "megler/Native", "mainStarted", NULL, Native_mainStarted },
     { "megler/Native", "mainWaitsForMe", NULL, Native_mainWaitsForMe },
+    { "megler/Native", "mainStands", NULL, Native_mainStands },
     { "megler/Native", "presentRect", NULL, Native_presentRect },
     { "megler/Native", "checkPartial", NULL, Native_checkPartial },
     { "megler/Native", "flag", NULL, Native_flag },
@@ -2549,13 +2732,13 @@ static void meter_census(void)
             mg_info("java: addresses by kind: the program and its DLLs %u MB, views of files and shared memory %u MB, private memory %u MB "
                     "committed and %u reserved, the most of it in allocations of %s; threads the core started %u, the runtime's %u (%u of "
                     "them attached by native code), their frame stacks %u MB and their host stacks %u MB (the deepest used %u KB); the "
-                    "runtime's tables and classes %u MB (classes %u, methods %u, fields %u, vtables %u, the DEX files' tables %u, names %u, those of "
+                    "runtime's tables and classes %u MB (classes %u, methods %u, fields %u, vtables %u, the DEX files' tables %u (their caches %u), names %u, those of "
                     "files not viewed yet %u); "
                     "the graphics processor's memory %u MB of %u",
                     (unsigned)k.images_mb, (unsigned)k.views_mb, (unsigned)k.private_mb, (unsigned)k.private_reserved_mb, sizes[0] ? sizes : "none",
                     (unsigned)mg_thread_live_count(), (unsigned)threads, (unsigned)attached, (unsigned)(frames >> 20), (unsigned)(c_reserved >> 20),
                     (unsigned)(c_peak >> 10), (unsigned)(s.meta_bytes >> 20), (unsigned)(s.meta_classes >> 20), (unsigned)(s.meta_methods >> 20),
-                    (unsigned)(s.meta_fields >> 20), (unsigned)(s.meta_vtables >> 20), (unsigned)(s.meta_dex >> 20), (unsigned)(s.meta_names >> 20),
+                    (unsigned)(s.meta_fields >> 20), (unsigned)(s.meta_vtables >> 20), (unsigned)(s.meta_dex >> 20), (unsigned)(s.meta_dex_caches >> 20), (unsigned)(s.meta_names >> 20),
                     (unsigned)(s.meta_pools >> 20), (unsigned)gpu_used, (unsigned)gpu_budget);
             {
                 /* And the reserved, by whose it is, where the core can tell: what is left is the stacks and the DLLs' own. */
@@ -2717,6 +2900,8 @@ static bool main_waits(const mg_dvm_thread *t, const mg_dvm_method *m)
 /* The thread hot_main samples: the app's main thread, from hot_watch on. */
 static const mg_dvm_thread *volatile g_hot_main;
 
+static bool hot_rests(void) { return mg_run_paused() && !mg_audio_heard_within(10000); }
+
 static MG_HOSTCB void hot_main(void *arg)
 {
     u32 samples = 0, outside = 0, collecting = 0, stuck_said = 0;
@@ -2729,6 +2914,7 @@ static MG_HOSTCB void hot_main(void *arg)
         const mg_dvm_method *m, *from = NULL;
         u64 now;
         mg_sleep_ns(5000000ull);
+        if (mg_run_over()) return;
         t = g_hot_main;
         mg_dvm_frame_trace_poll(t);
         m = t ? t->running : NULL;
@@ -2781,6 +2967,21 @@ static MG_HOSTCB void hot_main(void *arg)
             meter_census();
             memset(g_hot, 0, sizeof(g_hot));
             samples = outside = collecting = 0;
+            if (hot_rests()) {
+                u32 seconds = 0;
+                mg_note_once("ACL runtime: background sampling reduced");
+                while (hot_rests() && !mg_run_over()) {
+                    mg_sleep_ns(1000000000ull);
+                    if (++seconds % 60 == 0) {
+                        mg_dvm_made_say();
+                        meter_census();
+                    }
+                }
+                if (mg_run_over()) return;
+                wait_since = 0;
+                wait_said = false;
+                now = mg_time_monotonic_ns();
+            }
             since = now;
         }
     }
@@ -2820,6 +3021,21 @@ N(Native_mainWaitsForMe)
 {
     const mg_dvm_thread *t = g_hot_main;
     c->ret.z = t && t != mg_dvm_self() && mg_dvm_waits_for((mg_dvm_thread *)t, mg_thread_self_id());
+}
+
+/*
+ * megler.Native.mainStands(notIn): a number for the wait() the app's main thread stands in, or 0 when it is in none or in one
+ * of `notIn` (its message queue: there it takes what is posted to it). The number is the time the thread has spent in the
+ * waits it has left, which grows as each ends: the same number twice is the same wait, or two with none of any length
+ * between them, and megler.MicroG, which asks, takes a quarter of a second of one number for a main thread that runs
+ * nothing posted to it. The thread's fields alone are read, and the objects compared, not looked into. 0 on the main thread,
+ * and before the app's main thread has started.
+ */
+N(Native_mainStands)
+{
+    const mg_dvm_thread *t = g_hot_main;
+    const mg_jobj *on = t && t != mg_dvm_self() ? t->waiting_on : NULL;
+    c->ret.j = !on || on == c->args[0].l ? 0 : (i64)(t->waited_ns + 1);
 }
 
 /* megler.Native.frameMark(phase, redrawn), from megler.ViewRoot.doFrame on the main thread. */
@@ -2948,18 +3164,42 @@ static void mount_gms_splits(void)
  * splits theirs, beside it, under the names Android gives installed splits (split_config.armeabi_v7a.apk), each a mount of
  * its own file wherever the shell keeps it; those with code are on the class path under their names too.
  */
-static void mount_apk(void)
+static char *other_apk_find(const char *package, void *user)
+{
+    char *path, *text, *line, *end, *apk = NULL;
+    size_t size = 0;
+    mg_stat st;
+    (void)user;
+    if (!apps_package_ok(package)) return NULL;
+    path = mg_sprintf("%s/%s/source.txt", J.config->apps_dir, package);
+    text = (char *)mg_file_read_all(path, &size);
+    free(path);
+    if (!text) return NULL;
+    line = (char *)memchr(text, '\n', size);
+    if (line && (end = (char *)memchr(line + 1, '\n', size - (size_t)(line + 1 - text))) != NULL && end > line + 1) {
+        *end = 0;
+        if (end[-1] == '\r') end[-1] = 0;
+        if (mg_path_stat(line + 1, &st, NULL) && !st.is_dir) apk = mg_strdup(line + 1);
+    }
+    free(text);
+    return apk;
+}
+
+static bool mount_apk(void)
 {
     const char *path = J.config->apk_path, *slash = strrchr(path, '/'), *back = strrchr(path, '\\');
     const char *name = back && (!slash || back > slash) ? back + 1 : slash ? slash + 1 : path;
     char *dir = name > path ? mg_strdup(path) : mg_strdup("."), *guest_dir = mg_sprintf("/data/app/%s-1", J.package);
     int i;
+    bool ok = true;
     if (name > path) dir[name - path - 1] = 0;
     mg_fs_mount(guest_dir, dir);
     if (J.config->gms_apk_path && strcmp(J.package, "com.google.android.gms") && strcmp(J.package, gms_package())) {
         mg_fs_mount_host_file("/system/priv-app/GmsCore/GmsCore.apk", J.config->gms_apk_path);
         if (J.config->gms_splits_dir) mount_gms_splits();
     }
+    if (J.config->vending_apk_path)
+        mg_fs_mount_host_file(companion_apk, J.config->vending_apk_path);
     if (J.config->gsf_apk_path && strcmp(J.package, "com.google.android.gsf"))
         mg_fs_mount("/system/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk", J.config->gsf_apk_path);
     /* Each app retains Android's stable base.apk path, regardless of the picked filename. */
@@ -2970,9 +3210,17 @@ static void mount_apk(void)
         J.guest_splits[i] = mg_sprintf("%s/split_%s.apk", guest_dir, J.split_names[i]);
         mg_fs_mount(J.guest_splits[i], J.config->split_apks[i]);
         if (J.split_code[i]) mg_dvm_dex_source_added(J.guest_splits[i]);
+        if (J.isolated_splits && !mg_dvm_register_isolated_apk(i, J.guest_splits[i], J.config->split_apks[i],
+                                                             J.split_feature[i], J.split_parent[i])) {
+            mg_warn("java: cannot register isolated split %s", J.guest_splits[i]);
+            ok = false;
+            break;
+        }
     }
+    if (J.config->apps_dir) mg_fs_other_apks(other_apk_find, NULL);
     free(dir);
     free(guest_dir);
+    return ok;
 }
 
 /*
@@ -3157,7 +3405,7 @@ static void add_shared_libraries(void)
     char *path;
     if (J.test_base) {
         path = mg_sprintf("%s/framework/android.test.base.dex", J.root);
-        if (mg_dvm_add_dex_file(path)) mg_info("java: the app's class path has android.test.base (JUnit 3's junit.framework, android.test) before its own code");
+        if (mg_dvm_add_app_library_file(path)) mg_info("java: the app's class path has android.test.base (JUnit 3's junit.framework, android.test) before its own code");
         else mg_warn("java: the app gets android.test.base (JUnit 3's junit.framework, android.test), and it is not in the Android root (%s)", path);
         free(path);
     }
@@ -3280,9 +3528,11 @@ static MG_HOSTCB void main_thread(void *arg)
             text = mg_dvm_string_utf8(value.l);
             if (text) mg_sysprop_set(build_props[prop_index].prop, text);
         }
-        /* A feature split's code joins the app's class path after the base's, as its class loader has it on Android. */
-        for (i = 0; i < J.nsplits; i++) J.split_code[i] = mg_dvm_add_apk(J.config->split_apks[i]) > 0;
-        mount_apk();
+        if (!J.isolated_splits)
+            for (i = 0; i < J.nsplits; i++) J.split_code[i] = mg_dvm_add_apk(J.config->split_apks[i]) > 0;
+        if (!mount_apk()) snprintf(why, sizeof(why), "the APK's isolated split paths could not be registered");
+    }
+    if (!why[0]) {
         mount_host_fonts();
         place_libraries();
         open_apk(0, J.config->apk_path);
@@ -3301,11 +3551,13 @@ static MG_HOSTCB void main_thread(void *arg)
         mg_dvm_register(mg_java_camera_natives());
         mg_dvm_register(mg_java_shared_microg_client_natives());
         mg_dvm_register(mg_java_shared_microg_fd_natives());
+        mg_dvm_register(mg_java_input_queue_natives());
         mg_dvm_register(mg_java_surface_texture_natives());
         mg_java_location_set_host(&J.config->location);
         mg_dvm_register(mg_java_location_natives());
         mg_dvm_register(mg_java_sensors_natives());
         mg_dvm_register(mg_java_bluetooth_natives());
+        mg_dvm_register(mg_java_nfc_natives());
         mg_java_wifi_set_host(&J.config->wifi);
         mg_dvm_register(mg_java_wifi_natives());
         mg_java_gfx_set_host(&J.config->gfx);
@@ -3377,7 +3629,7 @@ static MG_HOSTCB void main_thread(void *arg)
     /* A camera the app left open is let go of: its light off, the phone's camera free for whatever comes next. */
     mg_java_camera_close_all();
     J.end_status = why[0] ? -1 : 0;
-    mg_strlcpy(J.end_reason, why[0] ? why : J.stop ? "stopped" : "", sizeof(J.end_reason));
+    mg_strlcpy(J.end_reason, why[0] ? why : J.stop ? mg_run_stopped_reason() : "", sizeof(J.end_reason));
     mg_java_shortcuts_stop();
     mg_lock_acquire(&J.lock);
     mg_atomic_xchg(&J.ended, 1);
@@ -3392,7 +3644,7 @@ static MG_HOSTCB void main_thread(void *arg)
     mg_java_close_shared_microg_client();
     if (why[0]) mg_run_set_error("%s", why);
     if (why[0]) mg_run_ended(-1, why);
-    else mg_run_ended(0, J.stop ? "stopped" : NULL);
+    else mg_run_ended(0, J.stop ? mg_run_stopped_reason() : NULL);
 }
 
 bool mg_java_ended(int *status, const char **reason)
@@ -3466,11 +3718,12 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
     J.platform_app = !strcmp(info->shared_user_id, "android.uid.system");
     /* The splits, in megler_run's order, which is info->splits' (run/mg_run.c): as many as the framework reads. */
     J.nsplits = config->split_count < info->nsplits ? config->split_count : info->nsplits;
-    if (J.nsplits > MAX_SPLITS) {
-        mg_warn("java: the app has %d splits, and the framework reads %d: %s and those after it are left out", J.nsplits, MAX_SPLITS, info->splits[MAX_SPLITS]);
-        J.nsplits = MAX_SPLITS;
+    J.isolated_splits = info->isolated_splits;
+    for (i = 0; i < J.nsplits; i++) {
+        mg_strlcpy(J.split_names[i], info->splits[i], sizeof(J.split_names[0]));
+        J.split_feature[i] = info->split_feature[i];
+        J.split_parent[i] = info->split_parent[i];
     }
-    for (i = 0; i < J.nsplits; i++) mg_strlcpy(J.split_names[i], info->splits[i], sizeof(J.split_names[0]));
     /* The battery the app starts with is not news to it; what it becomes afterwards is (battery_news). */
     J.battery_changes = mg_battery_changes();
     mg_battery_read(&J.battery);
@@ -3506,11 +3759,12 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
     return J.main != NULL;
 }
 
-static void push_event(int phase, int id, i32 x, i32 y)
+static void push_event_with_axes(int phase, int id, i32 x, i32 y, i32 vertical, i32 horizontal)
 {
+    u64 event_ms = mg_time_monotonic_ns() / 1000000u;
     mg_lock_acquire(&J.lock);
-    if (J.nevents == MAX_EVENTS && phase == EV_MOVE) {
-        /* A full queue means the main thread is busy: a move can be lost, what ends a gesture cannot. */
+    if (J.nevents == MAX_EVENTS && (phase == EV_MOVE || phase == EV_WHEEL || phase == EV_HOVER_MOVE)) {
+        /* Coalescible motion can be lost; other events evict old input unless only UI actions remain. */
         mg_lock_release(&J.lock);
         return;
     }
@@ -3518,21 +3772,56 @@ static void push_event(int phase, int id, i32 x, i32 y)
         int drop = 0;
         while (drop < J.nevents && (J.events[4 * drop] == EV_UI || J.events[4 * drop] == EV_UI_TEXT)) drop++;
         if (drop == J.nevents) {
+            if (phase == EV_MOUSE_BUTTONS) {
+                J.mouse_buttons_event_pending = true;
+                J.pending_mouse_buttons_event[0] = phase;
+                J.pending_mouse_buttons_event[1] = id;
+                J.pending_mouse_buttons_event[2] = x;
+                J.pending_mouse_buttons_event[3] = y;
+                J.pending_mouse_buttons_ms = event_ms;
+                mg_lock_release(&J.lock);
+                return;
+            }
             mg_lock_release(&J.lock);
             mg_warn("java: input queue is full of UI actions; input event dropped");
             return;
         }
         memmove(J.events + 4 * drop, J.events + 4 * (drop + 1), sizeof(i32) * 4 * (MAX_EVENTS - drop - 1));
         memmove(J.event_ms + drop, J.event_ms + drop + 1, sizeof(J.event_ms[0]) * (MAX_EVENTS - drop - 1));
+        memmove(J.event_axes + drop, J.event_axes + drop + 1, sizeof(J.event_axes[0]) * (MAX_EVENTS - drop - 1));
         J.nevents--;
     }
-    J.event_ms[J.nevents] = mg_time_monotonic_ns() / 1000000u;
+    J.event_ms[J.nevents] = event_ms;
     J.events[4 * J.nevents] = phase;
     J.events[4 * J.nevents + 1] = id;
     J.events[4 * J.nevents + 2] = x;
     J.events[4 * J.nevents + 3] = y;
+    J.event_axes[J.nevents][0] = vertical;
+    J.event_axes[J.nevents][1] = horizontal;
     J.nevents++;
     mg_lock_release(&J.lock);
+}
+
+static void push_event(int phase, int id, i32 x, i32 y)
+{
+    push_event_with_axes(phase, id, x, y, 0, 0);
+}
+
+static void java_scroll(float x, float y, float vertical, float horizontal, int meta_state)
+{
+    if (vertical == 0 && horizontal == 0) return;
+    push_event_with_axes(EV_WHEEL, meta_state, bits_of(x), bits_of(y), bits_of(vertical), bits_of(horizontal));
+}
+
+static void java_hover(bool leaving, float x, float y, int meta_state)
+{
+    push_event(leaving ? EV_HOVER_EXIT : EV_HOVER_MOVE, meta_state, bits_of(x), bits_of(y));
+}
+
+static void java_mouse(int what, float x, float y, float amount)
+{
+    if (what != MEGLER_MOUSE_BUTTONS || !(amount >= 0 && amount <= 31) || amount != (int)amount) return;
+    push_event(EV_MOUSE_BUTTONS, (int)amount, bits_of(x), bits_of(y));
 }
 
 static void java_touch(int phase, int pointer_id, float x, float y)
@@ -3547,14 +3836,58 @@ static void java_touch(int phase, int pointer_id, float x, float y)
     push_event(phase, pointer_id, bits_of(x), bits_of(y));
 }
 
-static void java_key(int android_keycode, bool down)
+static void java_key_event(int android_keycode, bool down, int repeat_count, int meta_state, int scan_code)
 {
     /* Back is its own event to the framework, once, when the key comes up; every other key is passed as it is. */
     if (android_keycode == 4) {
         if (!down) push_event(EV_BACK, 0, 0, 0);
     } else {
-        push_event(EV_KEY, android_keycode, down ? 1 : 0, 0);
+        push_event_with_axes(EV_KEY, android_keycode, down ? 1 : 0, repeat_count < 0 ? 0 : repeat_count,
+                             meta_state, scan_code);
     }
+}
+
+/*
+ * A key of one of the shell's devices (megler_device_key): EV_KEY as above, with the device plus one above bit 8 of x (0, as
+ * every other key has, is the virtual keyboard's); its repeat is counted by megler.AppRunner from the downs it sees.
+ */
+static void java_device_key(int device_id, int android_keycode, bool down, int meta_state)
+{
+    if (android_keycode == 4 && device_id < MEGLER_DEVICE_ID_GAMEPADS) {
+        if (!down) push_event(EV_BACK, 0, 0, 0);
+        return;
+    }
+    if (device_id < 0 || device_id > 0xfffff) device_id = -1;
+    push_event_with_axes(EV_KEY, android_keycode, (down ? 1 : 0) | (i32)((u32)(device_id + 1) << 8), -1, meta_state, 0);
+}
+
+/* Whether an event of that phase and id waits in the queue already (the main thread has not polled since). */
+static bool event_queued(int phase, int id)
+{
+    int i;
+    bool found = false;
+    mg_lock_acquire(&J.lock);
+    for (i = 0; i < J.nevents && !found; i++) found = J.events[4 * i] == phase && J.events[4 * i + 1] == id;
+    mg_lock_release(&J.lock);
+    return found;
+}
+
+/* A game controller's axes changed: EV_JOY, which megler.AppRunner reads the axes of as they are when it gets there; one
+   waiting for a device already is enough, as Android merges the moves an app has not taken. */
+static void java_gamepad_axes(int device_id)
+{
+    if (!event_queued(EV_JOY, device_id)) push_event(EV_JOY, device_id, 0, 0);
+}
+
+/* The shell's devices changed: EV_DEVICES, and the framework reads the list again (Native.inputDevices). */
+static void java_devices_changed(void)
+{
+    if (!event_queued(EV_DEVICES, 0)) push_event(EV_DEVICES, 0, 0, 0);
+}
+
+static void java_key(int android_keycode, bool down)
+{
+    java_key_event(android_keycode, down, 0, 0, 0);
 }
 
 static void java_set_paused(bool paused) { push_event(EV_HOST_PAUSE, paused ? 1 : 0, 0, 0); }
@@ -3581,6 +3914,7 @@ bool mg_java_ui_action(int id, int action, int value)
         J.events[4 * n + 1] = id;
         J.events[4 * n + 2] = action;
         J.events[4 * n + 3] = value;
+        J.event_axes[n][0] = J.event_axes[n][1] = 0;
         queued = true;
     }
     mg_lock_release(&J.lock);
@@ -3605,6 +3939,7 @@ bool mg_java_ui_text_action(int id, const char *payload)
                 J.events[4 * n + 1] = id;
                 J.events[4 * n + 2] = slot;
                 J.events[4 * n + 3] = 0;
+                J.event_axes[n][0] = J.event_axes[n][1] = 0;
                 queued = true;
             }
         }
@@ -3785,6 +4120,11 @@ void mg_java_set_theme_background(uint32_t background_argb)
     mg_atomic_xchg(&g_theme_background, (i32)background_argb);
 }
 
+void mg_java_set_native_ui(bool enabled)
+{
+    mg_atomic_xchg(&g_native_ui_disabled, enabled ? 0 : 1);
+}
+
 void megler_set_material_you_colors(const uint32_t *light, const uint32_t *dark)
 {
     mg_lock_acquire(&g_material_colors_lock);
@@ -3868,4 +4208,6 @@ static int java_back(unsigned quiet_ms, unsigned max_ms)
     return verdict;
 }
 
-const mg_driver mg_driver_java = { "java", java_start, java_touch, java_key, java_set_paused, NULL, java_stop, java_back, NULL };
+const mg_driver mg_driver_java = { "java", java_start, java_touch, java_key, java_set_paused, NULL, java_stop, java_back, NULL,
+                                    java_scroll, java_hover, java_mouse, java_key_event,
+                                    java_device_key, java_gamepad_axes, java_devices_changed };

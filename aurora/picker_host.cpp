@@ -20,7 +20,30 @@
 #include <QUrl>
 #include <RuntimeManager/IntentsInvoker>
 
+#include <cstring>
+
 namespace {
+QUrl guestExternalUrl(const char *uri)
+{
+    if (!uri) return QUrl();
+    const size_t size = strnlen(uri, 8193);
+    if (!size || size > 8192) return QUrl();
+    for (size_t i = 0; i < size; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(uri[i]);
+        if (ch <= 0x20 || ch == 0x7f) return QUrl();
+    }
+    const QUrl url = QUrl::fromEncoded(QByteArray(uri, static_cast<int>(size)), QUrl::StrictMode);
+    const QString scheme = url.scheme();
+    if (!url.isValid()) return QUrl();
+    if (scheme == QLatin1String("http") || scheme == QLatin1String("https"))
+        return !url.host().isEmpty() && !url.authority(QUrl::FullyEncoded).contains(QLatin1Char('@')) ? url : QUrl();
+    if (scheme == QLatin1String("mailto") || scheme == QLatin1String("sms") || scheme == QLatin1String("tel")) {
+        const char *path = uri + scheme.size() + 1;
+        return *path != '/' ? url : QUrl();
+    }
+    return QUrl();
+}
+
 QString publishImage(const QString &path, const QString &requestedMime, const QString &pictures, QString *error)
 {
     const qint64 maxImage = 64LL * 1024 * 1024;
@@ -215,10 +238,72 @@ megler_system_host AuroraPickerHost::host()
 {
     megler_system_host result = {};
     result.user = this;
+    result.open_url = openUrl;
     result.pick = pick;
     result.permission = permission;
     result.open_image = openImage;
     return result;
+}
+
+void MEGLER_CB AuroraPickerHost::openUrl(void *user, const char *uri)
+{
+    AuroraPickerHost *self = static_cast<AuroraPickerHost *>(user);
+    const QUrl url = guestExternalUrl(uri);
+    if (!self || url.isEmpty()) {
+        qWarning() << "OpenURI: rejected invalid or unsupported guest link";
+        return;
+    }
+    QMutexLocker lock(&self->m_mutex);
+    if (!self->m_ready || self->m_urlPending) {
+        qWarning() << "OpenURI: guest window unavailable or another link is pending";
+        return;
+    }
+    self->m_urlPending = true;
+    const qulonglong serial = ++self->m_urlSerial;
+    if (!QMetaObject::invokeMethod(self, "openUrlOnUi", Qt::QueuedConnection,
+                                   Q_ARG(QString, url.toString(QUrl::FullyEncoded)), Q_ARG(qulonglong, serial))) {
+        self->m_urlPending = false;
+        qWarning() << "OpenURI: could not dispatch guest link";
+    }
+}
+
+void AuroraPickerHost::openUrlOnUi(const QString &uri, qulonglong serial)
+{
+    {
+        QMutexLocker lock(&m_mutex);
+        if (!m_urlPending || serial != m_urlSerial) return;
+    }
+    auto *invoker = new RuntimeManager::IntentsInvoker(this);
+    m_urlInvoker = invoker;
+    connect(invoker, &RuntimeManager::IntentsInvoker::replyReceived, this,
+            [this, invoker](const QJsonObject &, const RuntimeManager::Error &reply) {
+        if (m_urlInvoker != invoker) return;
+        if (reply.isError()) qWarning() << "OpenURI: system rejected guest link:" << int(reply.code());
+        else qInfo("ACL intent: Aurora accepted a guest link");
+        finishUrl();
+    });
+    QTimer::singleShot(15000, invoker, [this, invoker] {
+        if (m_urlInvoker != invoker) return;
+        qWarning() << "OpenURI: guest link request timed out";
+        finishUrl();
+    });
+    QJsonObject parameters;
+    parameters.insert(QStringLiteral("uri"), uri);
+    invoker->invoke(QStringLiteral("OpenURI"), QJsonObject(), parameters);
+}
+
+void AuroraPickerHost::finishUrl()
+{
+    {
+        QMutexLocker lock(&m_mutex);
+        m_urlPending = false;
+    }
+    // Cancel callbacks and the timeout before another link is dispatched.
+    if (m_urlInvoker) {
+        m_urlInvoker->disconnect(this);
+        m_urlInvoker->deleteLater();
+        m_urlInvoker = nullptr;
+    }
 }
 
 int MEGLER_CB AuroraPickerHost::permission(void *user, const char *group, bool)
@@ -521,6 +606,7 @@ void AuroraPickerHost::stop()
             photoToken = QString::number(m_serial);
         if (m_imageActive) imageToken = QString::number(m_imageSerial);
     }
+    finishUrl();
     if (!imageToken.isEmpty()) finishImage(imageToken, MEGLER_PICK_CANCELED);
     if (!photoToken.isEmpty()) emit closePhoto(photoToken);
     if (m_copy) {

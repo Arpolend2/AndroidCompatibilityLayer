@@ -73,11 +73,67 @@ static const mg_jhle k_test_natives[] = {
     { NULL, NULL, NULL, NULL },
 };
 
+static int g_quick_depth, g_quick_calls;
+static bool g_quick_fallback;
+static int quick_depth_run(mg_dvm_jit_ctx *ctx, const void *entry)
+{
+    (void)entry;
+    if (ctx->t->c_depth != g_quick_depth) return 1;
+    if (g_quick_fallback) {
+        g_quick_calls++;
+        return 0;
+    }
+    if (++g_quick_calls < 220 && mg_dvm_jit_fast(ctx, ctx->f->m, 0, 0) != 0) return 1;
+    ctx->result.i = g_quick_calls;
+    return 2;
+}
+
+static void test_quick_call_depth(void)
+{
+    mg_dvm_reg stack[8192] = { 0 }, regs[1] = { 0 };
+    mg_dvm_thread thread = { 0 };
+    mg_dvm_frame caller = { 0 };
+    mg_dvm_method method = { 0 }, parent = { 0 };
+    mg_dvm_class cls = { 0 };
+    mg_dvm_jit_code code = { 0 };
+    mg_dvm_jit_ctx ctx = { 0 };
+    static const u16 return_void[] = { 0x000e };
+    code.run = quick_depth_run;
+    code.fast = &code;
+    method.jit = &code;
+    method.shape = SHAPE_REGULAR;
+    method.cls = &cls;
+    method.insns = return_void;
+    method.ninsns = MG_COUNT(return_void);
+    caller.m = &parent;
+    thread.stack = thread.sp = stack;
+    thread.stack_end = stack + MG_COUNT(stack);
+    thread.top = &caller;
+    thread.depth = 1;
+    thread.c_depth = g_quick_depth = 3;
+    ctx.t = &thread;
+    ctx.f = &caller;
+    ctx.regs = regs;
+    g_quick_calls = 0;
+    CHECK_INT(mg_dvm_jit_fast(&ctx, &method, 0, 0), 0);
+    CHECK_INT(g_quick_calls, 220);
+    CHECK_INT(ctx.result.i, 220);
+    CHECK_INT(thread.c_depth, 3);
+    CHECK(thread.top == &caller && thread.sp == stack && thread.depth == 1);
+    g_quick_fallback = true;
+    CHECK_INT(mg_dvm_jit_fast(&ctx, &method, 0, 0), 0);
+    CHECK_INT(g_quick_calls, 221);
+    CHECK_INT(thread.c_depth, 3);
+    CHECK(thread.top == &caller && thread.sp == stack && thread.depth == 1);
+    g_quick_fallback = false;
+}
+
 static void test_natives(void)
 {
     mg_jobj *o, *s;
     mg_jvalue v;
     say("native methods");
+    test_quick_call_depth();
     /* Before anything is registered, a native method is an error that says which. */
     call("t/Natives", "callAll", "()J");
     /* (ART's sentence: the method as source writes it, and the two names a library could have exported it under.) */
@@ -142,6 +198,21 @@ static void test_natives(void)
     CHECK_INT(call("t/Natives", "callback", "(I)I").i, 10);
     CHECK_STR(thrown(), "");
 
+#if MG_DVM_JIT
+    {
+        u32 threshold = g_dvm_jit_threshold;
+        mg_dvm_class *cls = mg_dvm_find_class("t/Natives");
+        mg_dvm_method *twice = cls ? mg_dvm_find_method(cls, "twice", "(I)I", true) : NULL;
+        mg_dvm_jit_start(true, 8, false);
+        A[0].i = 7;
+        CHECK_INT(call("t/Natives", "twice", "(I)I").i, 14);
+        CHECK(twice && !twice->jit);
+        A[0].i = 9;
+        CHECK_INT(call("t/Natives", "twice", "(I)I").i, 18);
+        CHECK(twice && twice->jit && mg_dvm_jit_entry(twice->jit, 0));
+        g_dvm_jit_threshold = threshold;
+    }
+#endif
     /* a synchronized native method holds its object's monitor, and lets go of it */
     CHECK_INT(vcall(o, "locked", "()Z").z, 1);
     CHECK(!mg_dvm_monitor_notify(o, false));
@@ -261,7 +332,10 @@ static void test_threads(void)
     int k;
     bool same = true;
     u64 executed_before, executed_after;
+    u32 jit_threshold = g_dvm_jit_threshold;
     say("two threads");
+    /* The counter below measures interpreted instructions, not compiled work. */
+    g_dvm_jit_threshold = 0;
     w[0].sync = w[1].sync = mg_dvm_new("t/Sync", "()V", NULL);
     executed_before = mg_dvm_executed_all();
     for (k = 0; k < 2; k++) {
@@ -271,6 +345,7 @@ static void test_threads(void)
     }
     for (k = 0; k < 2; k++)
         if (t[k]) mg_thread_join(t[k]);
+    g_dvm_jit_threshold = jit_threshold;
     CHECK(w[0].ok && w[1].ok);
     /*
      * What the two executed stays in the total once they have ended: t/Slow's initialiser summed 200000 numbers in one of
@@ -674,6 +749,48 @@ done:
     free(good);
     free(bad);
     free(bench);
+}
+
+/*
+ * The one framework class a service scope's own definition replaces (mg_dvm_class.c, k_scope_own): androidx.webkit's way to
+ * the WebView's glue. The app's scope keeps the framework's (the native Aurora WebView's glue); a WebView APK in a scope of
+ * its own has its own (the Android Chromium WebView's), and every other name is still the framework's there; a scope
+ * without one has the framework's.
+ */
+void test_scope_own(const char *fixtures)
+{
+    static const char *const glue = "org/chromium/support_lib_glue/SupportLibReflectionUtil";
+    static const char *const array = "[Lorg/chromium/support_lib_glue/SupportLibReflectionUtil;";
+    char *framework = mg_sprintf("%s/glue-framework.dex", fixtures), *webview = mg_sprintf("%s/glue-webview.dex", fixtures);
+    size_t framework_size = 0, webview_size = 0;
+    u8 *framework_dex = mg_file_read_all(framework, &framework_size), *webview_dex = mg_file_read_all(webview, &webview_size);
+    mg_dvm_class *app, *own, *other, *none, *app_array, *own_array;
+    say("a service scope's own WebView glue");
+    if (!framework_dex || !webview_dex || mg_dvm_class_exists(glue)) {
+        say("  (no glue fixtures, or the glue is defined already: left out here)");
+        goto done;
+    }
+    CHECK(mg_dvm_add_dex(framework_dex, framework_size, "glue-framework.dex"));
+    app = mg_dvm_find_class(glue);
+    app_array = mg_dvm_find_class_desc(array);
+    CHECK(mg_dvm_find_class_scope(glue, 10) == app);
+    CHECK(mg_dvm_find_desc_scope(array, 10) == app_array);
+    CHECK(mg_dvm_add_dex_scope(webview_dex, webview_size, "glue-webview.dex", 10));
+    own = mg_dvm_find_class_scope(glue, 10);
+    own_array = mg_dvm_find_desc_scope(array, 10);
+    other = mg_dvm_find_class_scope("t/GlueOther", 10);
+    none = mg_dvm_find_class_scope(glue, 9);
+    CHECK_STR(thrown(), "");
+    CHECK(app && app->scope == 0 && app->dex && strstr(app->dex->name, "glue-framework.dex"));
+    CHECK(own && own->scope == 10 && own != app);
+    CHECK(app_array && app_array->component == app);
+    CHECK(own_array && own_array != app_array && own_array->component == own);
+    CHECK(other && other->scope == 0);
+    CHECK(none == app);
+done:
+    /* (The files stay mapped: the runtime keeps the classes it registered from them.) */
+    free(webview);
+    free(framework);
 }
 
 void test_runtime(const char *fixtures)

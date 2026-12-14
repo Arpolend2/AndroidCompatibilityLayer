@@ -76,6 +76,7 @@ public class Intent implements Cloneable, android.os.Parcelable {
     public Intent(Intent o) {
         action = o.action; data = o.data; type = o.type; pkg = o.pkg; extras = o.extras == null ? null : new Bundle(o.extras); flags = o.flags; component = o.component;
         categories = o.categories == null ? null : new java.util.LinkedHashSet<>(o.categories); clip = o.clip; identifier = o.identifier;
+        selector = o.selector == null ? null : new Intent(o.selector);
     }
     @Override public Object clone() { return new Intent(this); }
     public Intent cloneFilter() { Intent i = new Intent(action, data); i.type = type; i.component = component; i.pkg = pkg; i.categories = categories; return i; }
@@ -102,6 +103,7 @@ public class Intent implements Cloneable, android.os.Parcelable {
     public static Intent getIntent(String uri) throws java.net.URISyntaxException { return parseUri(uri, 0); }
     public static Intent getIntentOld(String uri) throws java.net.URISyntaxException { return parseUri(uri, 0); }
     public String toUri(int flags) { return data != null ? data.toString() : "#Intent;" + (action != null ? "action=" + action + ";" : "") + "end"; }
+    @Deprecated public String toURI() { return toUri(0); }
     public String getAction() { return action; }
     public Intent setAction(String a) { action = a; return this; }
     public Uri getData() { return data; }
@@ -193,6 +195,14 @@ public class Intent implements Cloneable, android.os.Parcelable {
     public <T extends android.os.Parcelable> T getParcelableExtra(String k) { return extras == null ? null : extras.<T>getParcelable(k); }
     public <T> T getParcelableExtra(String k, Class<T> c) { return extras == null ? null : extras.getParcelable(k, c); }
     public android.os.Parcelable[] getParcelableArrayExtra(String k) { return extras == null ? null : extras.getParcelableArray(k); }
+    private static final java.util.concurrent.atomic.AtomicBoolean sLoggedTypedArray =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    public <T> T[] getParcelableArrayExtra(String k, Class<T> c) {
+        T[] value = extras == null ? null : extras.getParcelableArray(k, c);
+        if (value != null && sLoggedTypedArray.compareAndSet(false, true))
+            android.util.Log.i("Megler", "ACL intent: read a typed Parcelable array extra");
+        return value;
+    }
     public <T extends android.os.Parcelable> java.util.ArrayList<T> getParcelableArrayListExtra(String k) { return extras == null ? null : extras.<T>getParcelableArrayList(k); }
     public <T> java.util.ArrayList<T> getParcelableArrayListExtra(String k, Class<? extends T> c) { return extras == null ? null : extras.getParcelableArrayList(k, c); }
     public java.io.Serializable getSerializableExtra(String k) { return extras == null ? null : extras.getSerializable(k); }
@@ -616,7 +626,12 @@ public class Intent implements Cloneable, android.os.Parcelable {
     public static java.lang.String dockStateToString(int p0) { return null; }
     public static boolean isAccessUriMode(int p0) { return false; }
     public static void maybeMarkAsMissingCreatorToken(java.lang.Object p0) {}
-    public static java.lang.String normalizeMimeType(java.lang.String p0) { return null; }
+    public static String normalizeMimeType(String type) {
+        if (type == null) return null;
+        type = type.trim().toLowerCase(java.util.Locale.ROOT);
+        int separator = type.indexOf(';');
+        return separator >= 0 ? type.substring(0, separator) : type;
+    }
     public static android.content.Intent parseCommandArgs(android.os.ShellCommand p0, android.content.Intent.CommandOptionHandler p1) { return null; }
     /**
      * Megler: an intent written in XML, as a preference's or a shortcut's <intent> says it: its action, data, mimeType,
@@ -679,7 +694,6 @@ public class Intent implements Cloneable, android.os.Parcelable {
     public android.os.IBinder getIBinderExtra(java.lang.String p0) { return null; }
     public java.lang.String getLaunchToken() { return (java.lang.String) megler.Fill.get(meglerFill, "LaunchToken"); }
     public android.content.Intent getOriginalIntent() { return (android.content.Intent) megler.Fill.get(meglerFill, "OriginalIntent"); }
-    public java.lang.Object[] getParcelableArrayExtra(java.lang.String p0, java.lang.Class p1) { return null; }
     public boolean hasWebURI() { return false; }
     public boolean isDocument() { return false; }
     public boolean isExcludingStopped() { return false; }
@@ -711,7 +725,6 @@ public class Intent implements Cloneable, android.os.Parcelable {
     public java.lang.String toShortString(boolean p0, boolean p1, boolean p2, boolean p3) { return null; }
     public void toShortString(java.lang.StringBuilder p0, boolean p1, boolean p2, boolean p3, boolean p4) {}
     public void toString(java.lang.StringBuilder p0) {}
-    public java.lang.String toURI() { return null; }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public interface CommandOptionHandler {

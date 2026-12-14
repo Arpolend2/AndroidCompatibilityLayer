@@ -15,8 +15,10 @@ public class Paint {
     public enum Align { LEFT, CENTER, RIGHT }
 
     static final int P_COLOR = 0, P_STYLE = 1, P_STROKE = 2, P_FLAGS = 3, P_CAP = 4, P_JOIN = 5, P_TEXTSIZE = 6, P_ALIGN = 7, P_MITER = 8, P_SHRAD = 9,
-        P_SHDX = 10, P_SHDY = 11, P_SHCOL = 12, P_SCALEX = 13, P_SKEWX = 14, P_LSPACE = 15, P_XFER = 16, P_CFCOLOR = 17, P_CFMODE = 18, P_ALPHA = 19, P_COUNT = 20;
-    static final int PF_AA = 1, PF_FILTER = 2, PF_FAKEBOLD = 4, PF_UNDERLINE = 8, PF_STRIKE = 16;
+        P_SHDX = 10, P_SHDY = 11, P_SHCOL = 12, P_SCALEX = 13, P_SKEWX = 14, P_LSPACE = 15, P_XFER = 16, P_CFCOLOR = 17, P_CFMODE = 18, P_ALPHA = 19,
+        P_BLUR = 20, P_BLURSTYLE = 21, P_COUNT = 22;
+    /* PF_UNDRAWABLE: the shader is one nothing here can draw (Shader.meglerUndrawable): what the paint fills is left out. */
+    static final int PF_AA = 1, PF_FILTER = 2, PF_FAKEBOLD = 4, PF_UNDERLINE = 8, PF_STRIKE = 16, PF_UNDRAWABLE = 32;
 
     /** The packet. */
     public final int[] mP = new int[P_COUNT];
@@ -55,23 +57,25 @@ public class Paint {
         mP[P_XFER] = 3;
         mP[P_CFMODE] = -1;
         mP[P_ALPHA] = 255;
-        setFlags(flags);
+        applyFlags(flags);
     }
-    public Paint(Paint p) { this(0); set(p); }
+    public Paint(Paint p) { this(0); copyFrom(p); }
 
-    public void set(Paint p) {
+    public void set(Paint p) { copyFrom(p); }
+    private void copyFrom(Paint p) {
         if (p == this) return;
         System.arraycopy(p.mP, 0, mP, 0, P_COUNT);
         mFlags = p.mFlags; mTypeface = p.mTypeface; mShader = p.mShader; mColorFilter = p.mColorFilter; mXfermode = p.mXfermode;
         mPathEffect = p.mPathEffect; mMaskFilter = p.mMaskFilter; mStyle = p.mStyle; mCap = p.mCap; mJoin = p.mJoin; mAlign = p.mAlign; mLocale = p.mLocale;
     }
-    public void reset() { Paint d = new Paint(); set(d); }
+    public void reset() { copyFrom(new Paint()); }
 
     private static float f(int bits) { return Float.intBitsToFloat(bits); }
     private void pf(int slot, float v) { mP[slot] = Float.floatToRawIntBits(v); }
 
     public int getFlags() { return mFlags; }
-    public void setFlags(int flags) {
+    public void setFlags(int flags) { applyFlags(flags); }
+    private void applyFlags(int flags) {
         mFlags = flags;
         int pfl = 0;
         if ((flags & ANTI_ALIAS_FLAG) != 0) pfl |= PF_AA;
@@ -79,6 +83,7 @@ public class Paint {
         if ((flags & FAKE_BOLD_TEXT_FLAG) != 0) pfl |= PF_FAKEBOLD;
         if ((flags & UNDERLINE_TEXT_FLAG) != 0) pfl |= PF_UNDERLINE;
         if ((flags & STRIKE_THRU_TEXT_FLAG) != 0) pfl |= PF_STRIKE;
+        if (mShader != null && mShader.meglerUndrawable()) pfl |= PF_UNDRAWABLE;
         mP[P_FLAGS] = pfl;
     }
     private void flag(int f, boolean on) { setFlags(on ? mFlags | f : mFlags & ~f); }
@@ -123,7 +128,17 @@ public class Paint {
     public boolean getFillPath(Path src, Path dst) { dst.set(src); return true; }
 
     public Shader getShader() { return mShader; }
-    public Shader setShader(Shader s) { mShader = s; return s; }
+    public Shader setShader(Shader s) {
+        mShader = s;
+        setFlags(mFlags);
+        if ((mP[P_FLAGS] & PF_UNDRAWABLE) != 0 && !sUndrawableSaid) {
+            sUndrawableSaid = true;
+            android.util.Log.w("Paint", "a " + s.getClass().getName() + " is not drawn here (its AGSL program is not run): what a paint with it fills "
+                + "is left out (said once)");
+        }
+        return s;
+    }
+    private static volatile boolean sUndrawableSaid;
     public ColorFilter getColorFilter() { return mColorFilter; }
     public ColorFilter setColorFilter(ColorFilter f) {
         mColorFilter = f;
@@ -139,7 +154,14 @@ public class Paint {
     public PathEffect getPathEffect() { return mPathEffect; }
     public PathEffect setPathEffect(PathEffect e) { mPathEffect = e; return e; }
     public MaskFilter getMaskFilter() { return mMaskFilter; }
-    public MaskFilter setMaskFilter(MaskFilter m) { mMaskFilter = m; return m; }
+    /** A BlurMaskFilter's radius and style go into the packet: the core draws what such a paint fills blurred. Other filters are not drawn. */
+    public MaskFilter setMaskFilter(MaskFilter m) {
+        mMaskFilter = m;
+        BlurMaskFilter b = m instanceof BlurMaskFilter ? (BlurMaskFilter) m : null;
+        pf(P_BLUR, b != null && b.mRadius > 0 ? b.mRadius : 0);
+        mP[P_BLURSTYLE] = b != null ? b.mStyle.ordinal() : 0;
+        return m;
+    }
     public void setShadowLayer(float radius, float dx, float dy, int color) { pf(P_SHRAD, radius); pf(P_SHDX, dx); pf(P_SHDY, dy); mP[P_SHCOL] = color; }
     public void setShadowLayer(float radius, float dx, float dy, long color) { setShadowLayer(radius, dx, dy, Color.toArgb(color)); }
     public void clearShadowLayer() { pf(P_SHRAD, 0); }

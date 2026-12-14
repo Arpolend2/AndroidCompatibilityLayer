@@ -14,6 +14,7 @@ try {
     $shared = @((Join-Path $overlay 'megler\AuroraWebViewSession.java'),
                 (Join-Path $overlay 'megler\AuroraWebViewProfile.java'),
                 (Join-Path $overlay 'megler\UiActions.java'), (Join-Path $overlay 'megler\HeldTouch.java'),
+                (Join-Path $overlay 'megler\NativeUi.java'),
                 (Join-Path $src 'android\view\MotionEvent.java'))
     $shared += (Get-ChildItem (Join-Path $src 'org\json\*.java')).FullName
     $doubles = (Get-ChildItem (Join-Path $root 'core\tests\ui-actions') -Recurse -Filter *.java).FullName
@@ -30,10 +31,12 @@ try {
     $sources = @('android\view\View', 'android\webkit\WebView', 'android\webkit\WebViewProvider',
         'android\webkit\AuroraWebViewProvider', 'android\webkit\AuroraWebViewInputConnection',
         'android\webkit\AuroraWebSettings', 'android\webkit\WebViewFactory',
-        'android\webkit\AuroraWebViewFactoryProvider', 'android\webkit\AuroraCookieManager',
+        'android\webkit\AuroraWebViewFactoryProvider', 'android\webkit\AuroraSupportLib',
+        'org\chromium\support_lib_glue\SupportLibReflectionUtil', 'android\webkit\AuroraCookieManager',
         'android\webkit\CookieManager', 'android\webkit\WebViewFactoryProvider',
         'megler\NativeCompatAppBar', 'megler\NativeComposeAppBar',
         'megler\NativeComposeTextOverlay', 'megler\NativeTextOverlay', 'megler\InputMethods',
+        'megler\NativeUiIcon', 'megler\NativeTextSession', 'megler\ComposeSemanticControls',
         'android\content\res\AuroraThemeIcons',
         'megler\SystemThemeIcons', 'android\widget\ListPopupWindow') | ForEach-Object { Join-Path $overlay "$_.java" }
     $sources += @('android\widget\AuroraSurfaceStyle', 'android\widget\Toolbar', 'android\widget\PopupMenu',
@@ -41,11 +44,20 @@ try {
         'android\graphics\drawable\VectorDrawable') | ForEach-Object { Join-Path $src "$_.java" }
     & $javac -source 8 -target 8 -encoding UTF-8 -cp $FrameworkClasses -d $api @shared @sources `
         (Join-Path $root 'core\tests\aurora-widget-style\stubs\megler\Native.java') `
+        (Join-Path $PSScriptRoot 'org\chromium\support_lib_boundary\WebMessageListenerBoundaryInterface.java') `
         (Join-Path $PSScriptRoot 'AuroraWebViewProviderTest.java')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $javac -source 8 -target 8 -d $api (Join-Path $root 'core\tests\aurora-widget-style\stubs\megler\Gfx.java')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $java -cp "$api;$FrameworkClasses" android.webkit.AuroraWebViewProviderTest
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $scope = Join-Path $out 'scope'
+    & $javac -source 8 -target 8 -d $scope -cp "$api;$FrameworkClasses" `
+        (Join-Path $PSScriptRoot 'scope-host\android\app\ActivityThread.java') `
+        (Join-Path $PSScriptRoot 'WebViewScopeTest.java')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $java -cp "$scope;$api;$FrameworkClasses" android.webkit.WebViewScopeTest
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Remove-Item -LiteralPath $out -Recurse

@@ -120,6 +120,7 @@ typedef unsigned EGLBoolean, EGLenum;
 #define EGL_BAD_MATCH 0x3009
 #define EGL_BAD_NATIVE_WINDOW 0x300B
 #define EGL_BAD_SURFACE 0x300D
+#define EGL_CONTEXT_LOST 0x300E
 #define EGL_DRAW 0x3059
 #define EGL_READ 0x305A
 #define EGL_SURFACE_TYPE 0x3033
@@ -852,6 +853,31 @@ static surface *window_surface(EGLSurface h)
 static EGLSurface window_real(surface *s, int *width, int *height) { return (EGLSurface)s->window->ops->egl_handle(s->native, width, height); }
 
 /*
+ * What there was as a call was refused for want of memory (EGL_BAD_ALLOC) or with the context lost, said the first few
+ * times: whether ANGLE's Direct3D device is still there, the memory in use, the addresses left, the graphics memory. The
+ * error alone does not tell a device removed over a suspension from a Direct3D with no room (an Adreno's takes addresses 32 MB
+ * at a time, so 300 MB free in stretches of 18 are none): Age of History II's surface was refused as the app came back
+ * with 1.2 GB in use, and its log could not say which it was.
+ */
+static void refused_state(EGLint e)
+{
+    static volatile i32 said;
+    u32 free_mb = 0, largest = 0, reserved = 0, committed = 0, used = 0, budget = 0, gone;
+    char text[320];
+    size_t at;
+    if ((e != EGL_BAD_ALLOC && e != EGL_CONTEXT_LOST) || mg_atomic_add(&said, 1) > 5) return;
+    gone = mg_egl_device_removed();
+    if (gone) at = (size_t)snprintf(text, sizeof(text), "the Direct3D device has been removed (0x%x)", (unsigned)gone);
+    else at = (size_t)snprintf(text, sizeof(text), "the Direct3D device %s", g_d3d_device ? "is there" : "is not known");
+    at += (size_t)snprintf(text + at, sizeof(text) - at, "; memory: %u MB in use of %u", (unsigned)(mg_mem_usage() >> 20), (unsigned)(mg_mem_limit() >> 20));
+    if (mg_host_address_space(&free_mb, &largest, &reserved, &committed) && at < sizeof(text))
+        at += (size_t)snprintf(text + at, sizeof(text) - at, ", addresses %u MB free (the largest stretch %u), %u committed", (unsigned)free_mb, (unsigned)largest,
+                               (unsigned)committed);
+    if (mg_egl_gpu_memory(&used, &budget) && at < sizeof(text)) snprintf(text + at, sizeof(text) - at, ", graphics memory %u of %u MB", (unsigned)used, (unsigned)budget);
+    mg_warn("egl: as it was refused, %s", text);
+}
+
+/*
  * An EGL call of the app's that EGL refused: said in the log, the first ten of each kind, with the error -- which stays the
  * app's to read with eglGetError, as if nothing had asked first.
  */
@@ -864,6 +890,7 @@ static void refused(const char *what, volatile i32 *said)
     if (e && e != EGL_SUCCESS) g_error = e;
     n = mg_atomic_add(said, 1);
     if (n <= 10) mg_warn("egl: %s was refused (EGL error 0x%x)%s", what, (unsigned)e, n == 10 ? "; the next of these are not said" : "");
+    refused_state(e);
 }
 
 /* The OpenGL ES version a context was asked for (1.0 where nothing says, as EGL has it), and the rest of what was asked, as words. */
@@ -1686,6 +1713,16 @@ static EGLBoolean g_eglQuerySurface(EGLDisplay d, EGLSurface handle, EGLint attr
         int width = 0, height = 0;
         EGLSurface h = window_real(w, &width, &height);
         if (attrib == EGL_WIDTH || attrib == EGL_HEIGHT) {
+            if (mg_nwindow_valid(w->window)) {
+                int now_width, now_height;
+                mg_nwindow_buffer_size(w->window, &now_width, &now_height);
+                if (now_width > 0 && now_height > 0) {
+                    if (now_width != width || now_height != height)
+                        mg_note_once("ACL EGL: reported window size before swap");
+                    width = now_width;
+                    height = now_height;
+                }
+            }
             if (value) *value = attrib == EGL_WIDTH ? width : height;
             return 1;
         }
@@ -2455,12 +2492,87 @@ static const u8 *webview_extensions(const u8 *all)
     return (const u8 *)found;
 }
 
+static int adreno_model(const char *renderer, const char *vendor)
+{
+    unsigned model = 0, digits = 0;
+    bool mesa = vendor && (!strcmp(vendor, "freedreno") || !strcmp(vendor, "Mesa") || !strcmp(vendor, "Mesa/X.org"));
+    if (!renderer) return 0;
+    if (!strncmp(renderer, "ANGLE (", 7)) {
+        mesa |= !strncmp(renderer + 7, "Mesa,", 5) || !strncmp(renderer + 7, "freedreno,", 10);
+        renderer = strchr(renderer + 7, ',');
+        if (!renderer) return 0;
+        do renderer++; while (*renderer == ' ');
+        if (!strncmp(renderer, "Vulkan ", 7)) {
+            renderer = strchr(renderer + 7, '(');
+            if (!renderer) return 0;
+            renderer++;
+        }
+    }
+    if (!strncmp(renderer, "Turnip ", 7)) renderer += 7;
+    else if (!strncmp(renderer, "Qualcomm ", 9)) renderer += 9;
+    if (!strncmp(renderer, "Adreno ", 7)) {
+        renderer += 7;
+        if (!strncmp(renderer, "(TM) ", 5)) renderer += 5;
+    } else if (mesa && !strncmp(renderer, "FD", 2)) {
+        renderer += 2;
+    } else {
+        return 0;
+    }
+    while (*renderer >= '0' && *renderer <= '9' && digits < 4) {
+        model = model * 10 + (unsigned)(*renderer++ - '0');
+        digits++;
+    }
+    return model >= 100 && digits >= 3 && (!*renderer || *renderer == ' ' || *renderer == ',' || *renderer == ')') ? (int)model : 0;
+}
+
+const u8 *mg_egl_android_gl_string(u32 name, const u8 *value, const u8 *(*get)(u32))
+{
+    typedef struct adreno_name {
+        struct adreno_name *next;
+        int model;
+        char text[20];
+    } adreno_name;
+    static mg_lock lock = MG_LOCK_INIT;
+    static adreno_name *models;
+    adreno_name *entry;
+    const char *renderer, *vendor;
+    int model;
+    bool added;
+    if (!value || (name != GL_RENDERER && name != GL_VENDOR)) return value;
+    renderer = (const char *)(name == GL_RENDERER ? value : get(GL_RENDERER));
+    vendor = (const char *)(name == GL_VENDOR ? value : get(GL_VENDOR));
+    model = adreno_model(renderer, vendor);
+    if (!model) return value;
+    mg_lock_acquire(&lock);
+    for (entry = models; entry && entry->model != model; entry = entry->next) {}
+    added = !entry;
+    if (added) {
+        entry = (adreno_name *)mg_alloc(sizeof(*entry));
+        entry->model = model;
+        snprintf(entry->text, sizeof(entry->text), "Adreno (TM) %d", model);
+        entry->next = models;
+        models = entry;
+    }
+    mg_lock_release(&lock);
+    if (added) mg_info("ACL GPU: Android renderer %s (host: %s)", entry->text, renderer);
+    return (const u8 *)(name == GL_VENDOR ? "Qualcomm" : entry->text);
+}
+
+static bool android_gpu_name_for(const void *pc)
+{
+    mg_lib *lib = pc ? mg_ld_lib_of(pc) : NULL;
+    const char *name = lib ? mg_ld_lib_name(lib) : NULL;
+    return name && strncmp(name, "libwebviewchromium", 18) && strncmp(name, "libmonochrome", 13) && strncmp(name, "libchrome.so", 12);
+}
+
 static const u8 *w_get_string(u32 name)
 {
     const u8 *s;
     if (!h_get_string) h_get_string = (const u8 *(*)(u32))angle("glGetString");
     if (!h_get_string) return NULL;
     s = h_get_string(name);
+    if ((name == GL_RENDERER || name == GL_VENDOR) && s && android_gpu_name_for(guest_return(CALLER())))
+        return mg_egl_android_gl_string(name, s, h_get_string);
     if (name == GL_EXTENSIONS && s && g_d3d_level && display_es_version() < 30 && webview_code(guest_return(CALLER()))) return webview_extensions(s);
     return s;
 }

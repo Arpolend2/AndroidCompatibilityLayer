@@ -94,6 +94,14 @@ public final class Wifi {
         say(what);
     }
 
+    /** What was known of the state and the connection forgotten: the radio was turned, or a network joined. */
+    public static void forget() {
+        synchronized (LOCK) {
+            sState = -1;
+            sConnection = null;
+        }
+    }
+
     /** The Wi-Fi as the shell has it (WifiNative's NONE, ON, OFF, DENIED, UNKNOWN), asked at most every two seconds. */
     public static int state() {
         long now = SystemClock.elapsedRealtime();
@@ -350,6 +358,7 @@ public final class Wifi {
         case WifiNative.PHY_HT: return ScanResult.WIFI_STANDARD_11N;
         case WifiNative.PHY_VHT: return ScanResult.WIFI_STANDARD_11AC;
         case WifiNative.PHY_HE: return ScanResult.WIFI_STANDARD_11AX;
+        case WifiNative.PHY_EHT: return ScanResult.WIFI_STANDARD_11BE;
         case WifiNative.PHY_DMG: return ScanResult.WIFI_STANDARD_11AD;
         case WifiNative.PHY_UNKNOWN: return 0;
         default: return ScanResult.WIFI_STANDARD_LEGACY;
@@ -365,8 +374,11 @@ public final class Wifi {
      * WifiManager.getConnectionInfo: the network the phone is connected to, with its name, BSSID, signal and channel where the
      * app may have the location (Android 8.1's rule), else as Android tells an app without it; `ip` its address.
      */
-    public static WifiInfo connection(int ip) {
-        if (refusal() != null) return WifiInfo.meglerConnected(ip);
+    public static WifiInfo connection(int ip) { return connection(ip, false); }
+    /** The active Wi-Fi link's network as the shell has it, or WifiInfo.meglerAssociated (nothing synthetic) where it says none. */
+    public static WifiInfo associated(int ip) { return connection(ip, true); }
+    private static WifiInfo connection(int ip, boolean measuredOnly) {
+        if (refusal() != null) return measuredOnly ? WifiInfo.meglerAssociated(ip) : WifiInfo.meglerConnected(ip);
         long now = SystemClock.elapsedRealtime();
         synchronized (LOCK) {
             if (sConnection != null && now - sConnectionAt < CONNECTION_MS && sConnection.getIpAddress() == ip) return sConnection;
@@ -375,13 +387,13 @@ public final class Wifi {
         Object[] c = WifiNative.connection(meta);
         WifiInfo w;
         if (c == null) {
-            w = WifiInfo.meglerConnected(ip);
+            w = measuredOnly ? WifiInfo.meglerAssociated(ip) : WifiInfo.meglerConnected(ip);
         } else {
             int[] v = (int[]) c[2];
             byte[] octets = java.util.Arrays.copyOfRange((byte[]) c[1], 0, Math.max(0, Math.min(32, v[WifiNative.I_SSID_SIZE])));
             long bssid = ((long[]) c[0])[0];
             w = WifiInfo.meglerConnected(ip, WifiSsid.fromBytes(octets), bssid != 0 ? mac(bssid) : "02:00:00:00:00:00", v[WifiNative.I_RSSI],
-                                         v[WifiNative.I_FREQUENCY], standard(v[WifiNative.I_PHY]));
+                                         v[WifiNative.I_FREQUENCY], standard(v[WifiNative.I_PHY]), v[WifiNative.I_RX_MBPS], v[WifiNative.I_TX_MBPS]);
         }
         synchronized (LOCK) {
             sConnection = w;

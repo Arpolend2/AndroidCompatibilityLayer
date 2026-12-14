@@ -658,6 +658,7 @@ QPainter::CompositionMode compositionMode(int blend)
     case MEGLER_GFX_BLEND_OVERLAY: return QPainter::CompositionMode_Overlay;
     case MEGLER_GFX_BLEND_DARKEN: return QPainter::CompositionMode_Darken;
     case MEGLER_GFX_BLEND_LIGHTEN: return QPainter::CompositionMode_Lighten;
+    case MEGLER_GFX_BLEND_MULTIPLY: return QPainter::CompositionMode_Multiply;
     default:
         break;
     }
@@ -851,6 +852,7 @@ struct PreviewGpuCanvasHost::Canvas {
     PreviewSceneFrame typedSceneCommands;
     int fallbackControlIndex = -1;
     bool fallbackUnsupported = false;
+    bool fallbackScene = false;
     bool fallbackUnsupportedLogged = false;
     QVector<quint64> sceneIdentity;
     unsigned sceneSubIndex = 0;
@@ -2251,7 +2253,7 @@ bool PreviewGpuCanvasHost::drawFilteredPath(Canvas *canvas, const QPainterPath &
 {
     if (!canvas || !paint)
         return false;
-    if (paint->filter_mode < MEGLER_GFX_BLEND_CLEAR || paint->filter_mode > MEGLER_GFX_BLEND_LIGHTEN) {
+    if (paint->filter_mode < MEGLER_GFX_BLEND_CLEAR || paint->filter_mode > MEGLER_GFX_BLEND_MULTIPLY) {
         m_metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::UnsupportedMode);
         return false;
     }
@@ -2308,7 +2310,7 @@ bool PreviewGpuCanvasHost::drawFilteredBitmap(Canvas *canvas, const megler_gfx_i
     if (!canvas || !image || !image->pixels || !src || !dst || !paint)
         return false;
     if (paint->filter_mode >= MEGLER_GFX_BLEND_CLEAR &&
-        paint->filter_mode <= MEGLER_GFX_BLEND_LIGHTEN &&
+        paint->filter_mode <= MEGLER_GFX_BLEND_MULTIPLY &&
         paint->blend == MEGLER_GFX_BLEND_DST)
         return true;
     if (image->pixels == canvas->pixels) {
@@ -2323,7 +2325,7 @@ bool PreviewGpuCanvasHost::drawFilteredBitmap(Canvas *canvas, const megler_gfx_i
         m_metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::InvalidBitmap);
         return false;
     }
-    if (paint->filter_mode < MEGLER_GFX_BLEND_CLEAR || paint->filter_mode > MEGLER_GFX_BLEND_LIGHTEN) {
+    if (paint->filter_mode < MEGLER_GFX_BLEND_CLEAR || paint->filter_mode > MEGLER_GFX_BLEND_MULTIPLY) {
         m_metrics->recordFilterFallback(PreviewGpuFilterFallbackReason::UnsupportedMode);
         return false;
     }
@@ -2358,7 +2360,7 @@ bool PreviewGpuCanvasHost::copyCanvasPixels(Canvas *canvas, Canvas *source, cons
                                     source ? source->bitmap : nullptr);
     if (!canvas || !source || !canvas->gpuBacked || !source->gpuBacked ||
         !ensureBitmapCurrent(canvas) || !ensureBitmapCurrent(source) || !src || !dst || !paint ||
-        paint->filter_mode > MEGLER_GFX_BLEND_LIGHTEN || source->states.size() != 1)
+        paint->filter_mode > MEGLER_GFX_BLEND_MULTIPLY || source->states.size() != 1)
         return false;
     const Canvas::State &state = canvas->states.last();
     const auto integral = [](qreal n) {
@@ -4013,6 +4015,7 @@ void MEGLER_CB PreviewGpuCanvasHost::drawColor(void *user, void *handle, uint32_
             canvas->typedSceneCommands.clear();
             canvas->fallbackControlIndex = -1;
             canvas->fallbackUnsupported = false;
+            canvas->fallbackScene = false;
             if (blend == MEGLER_GFX_BLEND_CLEAR)
                 return;
         }
@@ -4715,6 +4718,7 @@ void MEGLER_CB PreviewGpuCanvasHost::beginSceneFrame(void *user, void *handle, i
     canvas->typedSceneCommands.clear();
     canvas->fallbackControlIndex = -1;
     canvas->fallbackUnsupported = false;
+    canvas->fallbackScene = false;
     canvas->sceneIdentity.clear();
     canvas->sceneSubIndex = 0;
     canvas->sceneSemantics.clear();
@@ -4867,6 +4871,38 @@ bool MEGLER_CB PreviewGpuCanvasHost::tryDrawNativeControl(void *user, void *hand
                                                        value, secondary, flags, color);
 }
 
+// A scene fallback (MEGLER_GFX_CONTROL_FALLBACK_SCENE) replays what lies under its control too: the leading fills that
+// cover the whole control are backgrounds, drawn before the control so that the native control does not leave a hole.
+static int hoistSceneFallbackBackgrounds(QVector<PreviewSceneCommand> *commands, int index)
+{
+    const PreviewSceneCommand &control = commands->at(index);
+    if (!control.matrix.isAffine() || control.matrix.m12() != 0 || control.matrix.m21() != 0)
+        return 0;
+    const QRectF target = control.matrix.mapRect(control.rect);
+    int count = 0;
+    for (int i = index + 1; i < commands->size(); ++i) {
+        const PreviewSceneCommand &command = commands->at(i);
+        if ((command.type != PreviewSceneCommand::Rectangle &&
+             command.type != PreviewSceneCommand::RoundRectangle) ||
+            command.style != MEGLER_GFX_FILL || !command.clipPath.isEmpty() ||
+            command.matrix.m12() != 0 || command.matrix.m21() != 0 || !command.matrix.isAffine())
+            break;
+        QRectF covered = command.rect.normalized();
+        if (command.type == PreviewSceneCommand::RoundRectangle)
+            covered.adjust(command.radiusX, command.radiusY, -command.radiusX, -command.radiusY);
+        if (!command.matrix.mapRect(covered).contains(target))
+            break;
+        ++count;
+    }
+    if (!count)
+        return 0;
+    const PreviewSceneCommand moved = control;
+    for (int i = 0; i < count; ++i)
+        (*commands)[index + i] = commands->at(index + i + 1);
+    (*commands)[index + count] = moved;
+    return count;
+}
+
 bool MEGLER_CB PreviewGpuCanvasHost::beginNativeControlFallback(void *user, void *handle, int kind, float left,
                                                                 float top, float width, float height, float value,
                                                                 float secondary, int flags, uint32_t color)
@@ -4876,6 +4912,8 @@ bool MEGLER_CB PreviewGpuCanvasHost::beginNativeControlFallback(void *user, void
     if (!canvas || !canvas->nativeSceneMode || !canvas->typedSceneEnabled ||
         canvas->fallbackControlIndex >= 0 ||
         (kind != MEGLER_GFX_CONTROL_BUSY && kind != MEGLER_GFX_CONTROL_PANEL &&
+         kind != MEGLER_GFX_CONTROL_SWITCH && kind != MEGLER_GFX_CONTROL_RADIO &&
+         kind != MEGLER_GFX_CONTROL_CHECKBOX && kind != MEGLER_GFX_CONTROL_SLIDER &&
          kind != MEGLER_GFX_CONTROL_WIDGET_BUSY && kind != MEGLER_GFX_CONTROL_WIDGET_PROGRESS &&
          kind != MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE) ||
         !std::isfinite(double(left)) ||
@@ -4883,16 +4921,22 @@ bool MEGLER_CB PreviewGpuCanvasHost::beginNativeControlFallback(void *user, void
         !std::isfinite(double(height)) || width <= 0 || height <= 0 ||
         !std::isfinite(double(value)) || !std::isfinite(double(secondary)) ||
         (kind == MEGLER_GFX_CONTROL_BUSY && (secondary < 0 || secondary > 1)) ||
+        ((kind == MEGLER_GFX_CONTROL_SWITCH || kind == MEGLER_GFX_CONTROL_RADIO ||
+          kind == MEGLER_GFX_CONTROL_CHECKBOX || kind == MEGLER_GFX_CONTROL_SLIDER) &&
+         (value < 0 || value > 1 || secondary != 0)) ||
         (kind == MEGLER_GFX_CONTROL_WIDGET_BUSY && (value <= 0 || secondary != 1)) ||
         (kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS &&
          (value < 0 || value > 1 || secondary < 0 || secondary > 1)) ||
         (kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE && (value < 0 || value > 1 || secondary != 0)))
         return false;
+    const bool scene = (flags & MEGLER_GFX_CONTROL_FALLBACK_SCENE) != 0;
+    flags &= ~MEGLER_GFX_CONTROL_FALLBACK_SCENE;
     if (!self->appendSceneControl(canvas, kind, left, top, width, height, value, secondary, flags, color))
         return false;
     canvas->typedSceneCommands.last().hasRecordedFallback = true;
     canvas->fallbackControlIndex = canvas->typedSceneCommands.size() - 1;
     canvas->fallbackUnsupported = false;
+    canvas->fallbackScene = scene;
     return true;
 }
 
@@ -4904,18 +4948,25 @@ void MEGLER_CB PreviewGpuCanvasHost::endNativeControlFallback(void *user, void *
         return;
     const int index = canvas->fallbackControlIndex;
     canvas->fallbackControlIndex = -1;
+    const bool scene = canvas->fallbackScene;
+    canvas->fallbackScene = false;
     if (index < 0 || index >= canvas->typedSceneCommands.size() ||
         !canvas->typedSceneCommands[index].hasRecordedFallback)
         return;
-    bool supported = !canvas->fallbackUnsupported && index + 1 < canvas->typedSceneCommands.size();
-    for (int i = index + 1; supported && i < canvas->typedSceneCommands.size(); ++i) {
+    const int hoisted = scene ? hoistSceneFallbackBackgrounds(&canvas->typedSceneCommands, index) : 0;
+    const int controlIndex = index + hoisted;
+    // A scene fallback is a control its app's semantics named: the native control always replaces it, whatever the app
+    // drew there (text, icons, empty paths) -- or had not drawn yet -- so the Android one is never shown.
+    bool supported = scene ||
+        (!canvas->fallbackUnsupported && controlIndex + 1 < canvas->typedSceneCommands.size());
+    for (int i = controlIndex + 1; supported && !scene && i < canvas->typedSceneCommands.size(); ++i) {
         const PreviewSceneCommand::Type type = canvas->typedSceneCommands.at(i).type;
         supported = type == PreviewSceneCommand::Rectangle || type == PreviewSceneCommand::RoundRectangle ||
                     type == PreviewSceneCommand::Ellipse || type == PreviewSceneCommand::Path;
     }
     if (!supported) {
-        const int kind = canvas->typedSceneCommands.at(index).controlKind;
-        canvas->typedSceneCommands.remove(index);
+        const int kind = canvas->typedSceneCommands.at(controlIndex).controlKind;
+        canvas->typedSceneCommands.remove(controlIndex);
         if (!canvas->fallbackUnsupportedLogged) {
             canvas->fallbackUnsupportedLogged = true;
             if (kind == MEGLER_GFX_CONTROL_BUSY)
@@ -4926,6 +4977,13 @@ void MEGLER_CB PreviewGpuCanvasHost::endNativeControlFallback(void *user, void *
         return;
     }
     canvas->fallbackUnsupportedLogged = false;
+    if (scene) {
+        static bool sceneLogged = false;
+        if (!sceneLogged) {
+            sceneLogged = true;
+            qInfo("Native scene: Compose semantic control fallback accepted");
+        }
+    }
     PreviewSceneCommand end;
     end.type = PreviewSceneCommand::FallbackEnd;
     canvas->typedSceneCommands.append(end);

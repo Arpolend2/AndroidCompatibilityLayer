@@ -14,7 +14,8 @@ inline int auroraNetworkSnapshot(bool hasKnownConfiguration, int activeCount,
 }
 
 inline int auroraNetworkCapabilities(int snapshot, bool routeValid, bool routeConnected,
-                                     int routeTransport, bool routeOnline, bool routeFavorite)
+                                     int routeTransport, bool routeOnline, bool routeFavorite,
+                                     int metered = -1, int roaming = -1)
 {
     const int transport = snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_MASK;
     if ((snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK) != ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED ||
@@ -29,6 +30,20 @@ inline int auroraNetworkCapabilities(int snapshot, bool routeValid, bool routeCo
         transport == ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_CELLULAR ||
         transport == ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_ETHERNET)
         snapshot |= ANDROID_COMPATIBILITY_LAYER_NETWORK_TRUSTED;
+    snapshot |= ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_VPN;
+    if (snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_INTERNET)
+        snapshot |= ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_RESTRICTED;
+    if (metered < 0) {
+        // Match the platform transport defaults where ConnMan has no metering property.
+        if (transport == ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_CELLULAR) metered = 1;
+        if (transport == ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_WIFI ||
+            transport == ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_ETHERNET) metered = 0;
+    }
+    if (metered >= 0)
+        snapshot |= metered ? ANDROID_COMPATIBILITY_LAYER_NETWORK_METERED : ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_METERED;
+    if (transport != ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_CELLULAR) roaming = 0;
+    if (roaming >= 0)
+        snapshot |= roaming ? ANDROID_COMPATIBILITY_LAYER_NETWORK_ROAMING : ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_ROAMING;
     return snapshot;
 }
 

@@ -70,6 +70,17 @@ public final class UiActionsTest {
         text[0] = null;
         UiActions.deliverText(id, "stale");
         check(text[0] == null);
+
+        Native.nativeUi = false;
+        NativeUi.reset();
+        int nativeCalls = Native.calls;
+        check(!NativeUi.enabled());
+        check(UiActions.open("{\"kind\":\"menu\"}", (action, value) -> received[0]++) == 0);
+        check(Native.calls == nativeCalls);
+        Native.nativeUi = true;
+        NativeUi.reset();
+        check(NativeUi.enabled());
+        check(UiActions.open("{\"kind\":\"menu\"}", (action, value) -> {}) > 0);
         System.out.println("UiActions tests passed");
     }
 }

@@ -43,6 +43,42 @@ static const mg_jhle k_thing[] = {
     { NULL, NULL, NULL, NULL },
 };
 
+typedef struct jni_thread_env {
+    mg_addr address;
+    void **initial;
+    bool stable;
+} jni_thread_env;
+
+static MG_HOSTCB void read_thread_env(void *arg)
+{
+    jni_thread_env *result = (jni_thread_env *)arg;
+    void ***env = (void ***)mg_jni_env();
+    void *other[1] = {NULL};
+    result->address = (mg_addr)env;
+    result->initial = *env;
+    *env = other;
+    result->stable = mg_jni_env() == env && *env == other;
+    *env = result->initial;
+}
+
+static void test_env_per_thread(void)
+{
+    void ***env = (void ***)mg_jni_env();
+    void **original = *env;
+    void *temporary[1] = {NULL};
+    jni_thread_env result = {0};
+    mg_thread *thread;
+    say("JNIEnv keeps each thread's table pointer separate");
+    *env = temporary;
+    thread = mg_thread_start(read_thread_env, &result, 256 * 1024, "jni-env");
+    if (thread) mg_thread_join(thread);
+    CHECK(thread != NULL);
+    CHECK(result.address != 0 && result.address != (mg_addr)env);
+    CHECK(result.initial == original && result.stable);
+    CHECK(mg_jni_env() == env && *env == temporary);
+    *env = original;
+}
+
 static void test_env(void)
 {
     mg_jobj *rect_c, *square_c, *area_i, *arith, *wide, *exc, *rect, *square, *blob, *s, *a, *e, *thing_c, *thing;
@@ -395,6 +431,8 @@ static void test_guest_natives(const char *guest_dir)
  * The d8 program's DEX file (mg_dvm_tests_d8.c) in a scope of its own, while the app's has none of its classes: its
  * exception Main$Oops is then of that scope alone, as GmsCore's is.
  */
+static mg_dvm_class *g_scoped;
+
 static void test_scoped_throw(const char *fixtures)
 {
     enum { SCOPE = 13 };
@@ -427,12 +465,80 @@ static void test_scoped_throw(const char *fixtures)
     e = J(172, mg_jobj *(*)(ENV, i32, mg_jobj *, mg_jobj *))(E, 3, mg_dvm_mirror(theirs), NULL);   /* NewObjectArray */
     CHECK_STR(thrown(), "");
     CHECK(e && mg_dvm_array_length(e) == 3 && mg_dvm_class_of(e)->component == theirs && mg_dvm_class_of(e)->scope == SCOPE);
+    g_scoped = theirs;
+}
+
+static volatile i32 g_lookup_lock_held;
+
+static MG_HOSTCB void hold_lookup_lock(void *unused)
+{
+    (void)unused;
+    mg_dvm_lock();
+    mg_atomic_xchg(&g_lookup_lock_held, 1);
+    mg_sleep_ns(600000000ull);
+    mg_atomic_xchg(&g_lookup_lock_held, 0);
+    mg_dvm_unlock();
+}
+
+static MG_HOSTCB void intern_from_thread(void *arg)
+{
+    const char **result = (const char **)arg;
+    int i;
+    for (i = 0; i < 1000; i++) *result = mg_dvm_intern("concurrent-lookup-regression");
+}
+
+static void test_known_lookups_without_lock(void)
+{
+    mg_dvm_class *rect = mg_dvm_find_class("t/Rect");
+    mg_dvm_class *chars = mg_dvm_find_class_desc("[C");
+    const char *name = mg_dvm_intern("referent");
+    mg_thread *thread;
+    mg_thread *interners[4] = {NULL};
+    const char *names[4] = {NULL};
+    u64 deadline;
+    int i, wrong = 0;
+    say("known classes and names can be found while another thread holds the runtime lock");
+    CHECK(rect && chars && name);
+    if (!rect || !chars || !name) return;
+    if (g_scoped) CHECK(mg_dvm_find_class_scope("d8t/Main$Oops", 13) == g_scoped);
+    mg_atomic_xchg(&g_lookup_lock_held, 0);
+    thread = mg_thread_start(hold_lookup_lock, NULL, 128 * 1024, "lookup-lock");
+    CHECK(thread != NULL);
+    if (!thread) return;
+    deadline = mg_time_monotonic_ns() + 2000000000ull;
+    while (!g_lookup_lock_held && mg_time_monotonic_ns() < deadline) mg_sleep_ns(1000000ull);
+    if (!g_lookup_lock_held) {
+        CHECK(false);
+        mg_thread_join(thread);
+        return;
+    }
+    for (i = 0; i < 100; i++) {
+        wrong += mg_dvm_find_class("t/Rect") != rect;
+        wrong += mg_dvm_find_class_desc("[C") != chars;
+        wrong += !mg_dvm_class_exists("t/Rect");
+        wrong += mg_dvm_intern("referent") != name;
+        if (g_scoped) {
+            wrong += mg_dvm_find_class_scope("d8t/Main$Oops", 13) != g_scoped;
+            wrong += !mg_dvm_class_exists_scope("d8t/Main$Oops", 13);
+        }
+    }
+    CHECK_INT(g_lookup_lock_held, 1);
+    CHECK_INT(wrong, 0);
+    mg_thread_join(thread);
+    for (i = 0; i < 4; i++) interners[i] = mg_thread_start(intern_from_thread, &names[i], 128 * 1024, "interner");
+    for (i = 0; i < 4; i++) {
+        CHECK(interners[i] != NULL);
+        if (interners[i]) mg_thread_join(interners[i]);
+    }
+    for (i = 0; i < 4; i++) CHECK(names[i] && names[i] == names[0]);
 }
 
 void test_jni(const char *guest_dir, const char *fixtures)
 {
+    test_env_per_thread();
     test_env();
     if (fixtures) test_scoped_throw(fixtures);
+    test_known_lookups_without_lock();
 #if MG_HOST_ARM32
     test_guarded_call();
 #endif

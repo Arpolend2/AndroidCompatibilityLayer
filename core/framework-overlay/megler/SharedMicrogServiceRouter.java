@@ -74,6 +74,17 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     public static final int PULL_PENDING_FCM = 39;
     public static final int PENDING_FCM_FROM_WORKER = 40;
     public static final int PENDING_FCM_RESULT = 41;
+    public static final int GEOCODER_PRESENT = 42;
+    public static final int GEOCODER_REQUEST = 43;
+    public static final int PROVIDER_BULK_INSERT = 46;
+    public static final int PROVIDER_INSERT_WITH_EXTRAS = 47;
+    public static final int PROVIDER_UPDATE_WITH_EXTRAS = 48;
+    public static final int PROVIDER_DELETE_WITH_EXTRAS = 49;
+    public static final int PROVIDER_OPEN_DESCRIPTOR = 50;
+    public static final int PROVIDER_OPEN_ASSET_DESCRIPTOR = 51;
+    public static final int PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR = 52;
+    static final int MAX_BULK_INSERT_ROWS = 128;
+    static final int MAX_BULK_INSERT_BYTES = 512 * 1024;
     private static final String PACKAGE = "com.google.android.gms";
     private static final int MAX_BINDINGS = 128;
     private static final int MAX_PROVIDER_STREAMS = 32;
@@ -93,9 +104,25 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     private volatile boolean closed;
     private int nextProviderStream = 1;
     private SharedMicrogPendingDeliveries pendingDeliveries;
+    private SharedMicrogGeocoder.Server geocoder;
+    private SharedMicrogSignIn.Server signIn;
     private String pendingPackage;
     private boolean pendingReady;
     private final HashMap<String, Long> attemptedDeliveries = new HashMap<>();
+
+    void attachGeocoder(String packageName, int uid) {
+        synchronized (bindings) {
+            if (closed || geocoder != null) throw new IllegalStateException("Geocoder already attached");
+            geocoder = new SharedMicrogGeocoder.Server(context, resolver, packageName, uid);
+        }
+    }
+
+    void attachSignIn(SharedMicrogSignIn.Server server) {
+        synchronized (bindings) {
+            if (closed || signIn != null) throw new IllegalStateException("Google Sign-In already attached");
+            signIn = server;
+        }
+    }
 
     void attachPendingDeliveries(SharedMicrogPendingDeliveries deliveries, String packageName) {
         if (deliveries == null || packageName == null) throw new IllegalArgumentException("Pending FCM identity required");
@@ -289,6 +316,39 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
                 return true;
             }
             if (flags != 0 || reply == null) throw new RemoteException("Synchronous request required");
+            if (code == SharedMicrogSignIn.START) {
+                long id = data.readLong();
+                byte[] payload = data.createByteArray();
+                requireConsumed(data);
+                final IBinder callback;
+                synchronized (bindings) {
+                    callback = clientBroadcast;
+                    if (closed || id <= 0 || callback == null || signIn == null)
+                        throw new RemoteException("Google Sign-In unavailable");
+                }
+                boolean started;
+                try { started = signIn.start(payload, callback, id); }
+                catch (RuntimeException | LinkageError failure) {
+                    System.err.println("Shared Google Sign-In request rejected");
+                    throw new RemoteException("Shared Google Sign-In request rejected");
+                }
+                reply.writeNoException();
+                reply.writeInt(started ? 1 : 0);
+                return true;
+            }
+            if (code == GEOCODER_PRESENT || code == GEOCODER_REQUEST) {
+                SharedMicrogGeocoder.Server server;
+                synchronized (bindings) {
+                    if (closed || geocoder == null) throw new RemoteException("Shared geocoder unavailable");
+                    server = geocoder;
+                }
+                if (code == GEOCODER_PRESENT) {
+                    requireConsumed(data);
+                    reply.writeNoException();
+                    reply.writeInt(server.present() ? 1 : 0);
+                } else server.handle(data, reply);
+                return true;
+            }
             if (code == PULL_PENDING_FCM) {
                 requireConsumed(data);
                 synchronized (bindings) {
@@ -401,8 +461,9 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
                 reply.writeNoException();
                 return true;
             }
-            if (code >= PROVIDER_EXISTS && code <= PROVIDER_NOTIFY_CHANGE &&
-                    code != PROVIDER_OBSERVER_CHANGED) {
+            if ((code >= PROVIDER_BULK_INSERT && code <= PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR) ||
+                    (code >= PROVIDER_EXISTS && code <= PROVIDER_NOTIFY_CHANGE &&
+                    code != PROVIDER_OBSERVER_CHANGED)) {
                 handleProviderRequest(code, data, reply);
                 return true;
             }
@@ -418,6 +479,10 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     };
 
     public IBinder root() { return root; }
+
+    private volatile boolean providerDescriptorsEnabled;
+
+    void enableProviderDescriptors() { providerDescriptorsEnabled = true; }
 
     private void finishOrderedBroadcast(int id, int code, String text, Bundle extras) {
         IBinder callback;
@@ -635,6 +700,87 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
             }
             return;
         }
+        if (code == PROVIDER_OPEN_DESCRIPTOR) {
+            if (!providerDescriptorsEnabled)
+                throw new RemoteException("Provider descriptor transport unavailable");
+            Uri uri = readProviderUri(data, authority);
+            String mode = readBoundedString(data, 4);
+            validateDescriptorMode(mode);
+            requireConsumed(data);
+            android.os.ParcelFileDescriptor descriptor = null;
+            boolean transferred = false;
+            try {
+                descriptor = publicProvider(authority).openFile(uri, mode);
+                reply.writeNoException();
+                reply.writeInt(descriptor == null ? 0 : 1);
+                if (descriptor != null) {
+                    reply.writeTypedObject(descriptor, android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+                    reply.meglerOwnReplyFd(descriptor);
+                    transferred = true;
+                }
+            } catch (IOException e) {
+                throw new RemoteException("Shared microG provider descriptor open failed");
+            } finally {
+                if (descriptor != null && !transferred) try { descriptor.close(); }
+                catch (IOException e) { System.err.println("Shared microG provider descriptor cleanup failed"); }
+            }
+            return;
+        }
+        if (code == PROVIDER_OPEN_ASSET_DESCRIPTOR || code == PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR) {
+            if (!providerDescriptorsEnabled)
+                throw new RemoteException("Provider descriptor transport unavailable");
+            Uri uri = readProviderUri(data, authority);
+            String mimeType = null;
+            String mode = null;
+            Bundle options = null;
+            if (code == PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR) {
+                mimeType = readBoundedString(data, 4096);
+                options = data.readBundle(Bundle.class.getClassLoader());
+            } else {
+                mode = readBoundedString(data, 4);
+                validateDescriptorMode(mode);
+            }
+            requireConsumed(data);
+            AssetFileDescriptor asset = null;
+            android.os.ParcelFileDescriptor descriptor = null;
+            boolean transferred = false;
+            try {
+                asset = code == PROVIDER_OPEN_TYPED_ASSET_DESCRIPTOR
+                    ? publicProvider(authority).openTypedAssetFile(uri, mimeType, options)
+                    : publicProvider(authority).openAssetFile(uri, mode);
+                descriptor = asset == null ? null : asset.getParcelFileDescriptor();
+                if (asset != null && descriptor == null) throw new RemoteException("Provider returned no asset descriptor");
+                reply.writeNoException();
+                reply.writeInt(asset == null ? 0 : 1);
+                if (asset != null) {
+                    reply.writeTypedObject(descriptor, android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+                    reply.writeLong(asset.getStartOffset());
+                    reply.writeLong(asset.getLength());
+                    reply.meglerOwnReplyFd(descriptor);
+                    transferred = true;
+                }
+            } catch (IOException e) {
+                throw new RemoteException("Shared microG provider asset descriptor open failed");
+            } finally {
+                if (asset != null && !transferred) try { asset.close(); }
+                catch (IOException e) { System.err.println("Shared microG provider asset cleanup failed"); }
+            }
+            return;
+        }
+        if (code == PROVIDER_OPEN_TYPED_ASSET) {
+            Uri uri = readProviderUri(data, authority);
+            String mimeType = readBoundedString(data, 4096);
+            Bundle options = data.readBundle(Bundle.class.getClassLoader());
+            requireConsumed(data);
+            try {
+                AssetFileDescriptor asset = publicProvider(authority).openTypedAssetFile(uri, mimeType, options);
+                writeOpenedProviderStream(reply, asset == null ? null : asset.createInputStream(),
+                    asset == null ? -1 : asset.getLength());
+            } catch (IOException e) {
+                throw new RemoteException("Shared microG typed provider file open failed");
+            }
+            return;
+        }
         if (code == PROVIDER_OPEN_FILE || code == PROVIDER_OPEN_ASSET) {
             Uri uri = readProviderUri(data, authority);
             String mode = readBoundedString(data, 4);
@@ -656,21 +802,6 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
             }
             return;
         }
-        if (code == PROVIDER_OPEN_TYPED_ASSET) {
-            Uri uri = readProviderUri(data, authority);
-            String mimeType = readBoundedString(data, 4096);
-            Bundle options = data.readBundle(Bundle.class.getClassLoader());
-            requireConsumed(data);
-            try {
-                AssetFileDescriptor descriptor = publicProvider(authority).openTypedAssetFile(uri, mimeType, options);
-                writeOpenedProviderStream(reply, descriptor == null ? null : descriptor.createInputStream(),
-                    descriptor == null ? -1 : descriptor.getLength());
-            } catch (IOException e) {
-                throw new RemoteException("Shared microG typed provider file open failed");
-            }
-            return;
-        }
-
         Uri uri = readProviderUri(data, authority);
         ContentProvider provider = publicProvider(authority);
         if (code == PROVIDER_GET_TYPE) {
@@ -705,12 +836,38 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
             Bundle result = provider.call(authority, method, arg, extras);
             reply.writeNoException();
             reply.writeBundle(result);
-        } else if (code == PROVIDER_INSERT) {
+        } else if (code == PROVIDER_INSERT || code == PROVIDER_INSERT_WITH_EXTRAS) {
             ContentValues values = readContentValues(data);
+            Bundle extras = code == PROVIDER_INSERT_WITH_EXTRAS ? readMutationExtras(data) : null;
             requireConsumed(data);
-            Uri result = provider.insert(uri, values);
+            Uri result = code == PROVIDER_INSERT_WITH_EXTRAS
+                ? provider.insert(uri, values, extras) : provider.insert(uri, values);
             reply.writeNoException();
             reply.writeString(result == null ? null : result.toString());
+        } else if (code == PROVIDER_BULK_INSERT) {
+            if (data.dataAvail() < 4 || data.dataSize() > MAX_BULK_INSERT_BYTES)
+                throw new RemoteException("Invalid provider bulk insert size");
+            int count = data.readInt();
+            if (count < 0 || count > MAX_BULK_INSERT_ROWS || count > data.dataAvail() / 4)
+                throw new RemoteException("Invalid provider bulk insert row count");
+            ContentValues[] rows = new ContentValues[count];
+            for (int i = 0; i < count; i++) {
+                if (data.dataAvail() < 4) throw new RemoteException("Missing provider bulk insert row");
+                rows[i] = readContentValues(data);
+                if (rows[i] == null) throw new RemoteException("Null provider bulk insert row");
+            }
+            requireConsumed(data);
+            int inserted = provider.bulkInsert(uri, rows);
+            reply.writeNoException();
+            reply.writeInt(inserted);
+        } else if (code == PROVIDER_UPDATE_WITH_EXTRAS || code == PROVIDER_DELETE_WITH_EXTRAS) {
+            ContentValues values = code == PROVIDER_UPDATE_WITH_EXTRAS ? readContentValues(data) : null;
+            Bundle extras = readMutationExtras(data);
+            requireConsumed(data);
+            int count = code == PROVIDER_UPDATE_WITH_EXTRAS
+                ? provider.update(uri, values, extras) : provider.delete(uri, extras);
+            reply.writeNoException();
+            reply.writeInt(count);
         } else if (code == PROVIDER_UPDATE) {
             ContentValues values = readContentValues(data);
             String selection = readBoundedString(data, 8192);
@@ -744,6 +901,17 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
         } else {
             throw new RemoteException("Unknown shared microG provider transaction");
         }
+    }
+
+    private static Bundle readMutationExtras(Parcel data) throws RemoteException {
+        if (data.dataAvail() < 4) throw new RemoteException("Missing provider mutation extras");
+        return data.readBundle(Bundle.class.getClassLoader());
+    }
+
+    static void validateDescriptorMode(String mode) {
+        if (!"r".equals(mode) && !"w".equals(mode) && !"wt".equals(mode) &&
+                !"wa".equals(mode) && !"rw".equals(mode) && !"rwt".equals(mode))
+            throw new IllegalArgumentException("Invalid provider descriptor mode");
     }
 
     static boolean matchesObserverUri(Uri registered, Uri changed, boolean descendants) {
@@ -865,18 +1033,25 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
     }
 
     static ContentValues readContentValues(Parcel data) throws RemoteException {
+        if (data.dataAvail() < 4) throw new RemoteException("Missing provider values");
         int count = data.readInt();
-        if (count < 0) return null;
-        if (count > 128) throw new RemoteException("Too many provider values");
+        if (count == -1) return null;
+        if (count < 0 || count > 128) throw new RemoteException("Invalid provider value count");
         ContentValues values = new ContentValues(count);
         for (int i = 0; i < count; i++) {
             String key = data.readString();
-            if (key == null || key.isEmpty() || key.length() > 1024)
+            if (key == null || key.isEmpty() || key.length() > 1024 || data.dataAvail() < 4)
                 throw new RemoteException("Invalid provider value key");
             Object value;
-            switch (data.readInt()) {
+            int type = data.readInt();
+            int minBytes = type == 0 ? 0 : type == 6 || type == 8 ? 8 : 4;
+            if (data.dataAvail() < minBytes) throw new RemoteException("Truncated provider value");
+            switch (type) {
                 case 0: value = null; break;
-                case 1: value = readBoundedString(data, 65536); break;
+                case 1:
+                    value = readBoundedString(data, 65536);
+                    if (value == null) throw new RemoteException("Invalid provider string value");
+                    break;
                 case 2: {
                     int bool = data.readInt();
                     if (bool != 0 && bool != 1) throw new RemoteException("Invalid provider boolean value");
@@ -1247,6 +1422,8 @@ public final class SharedMicrogServiceRouter implements AutoCloseable {
         Integer[] streamIds;
         synchronized (providerStreams) { streamIds = providerStreams.keySet().toArray(new Integer[0]); }
         for (Integer id : streamIds) closeProviderStream(id);
+        if (geocoder != null) geocoder.close();
+        if (signIn != null) signIn.close();
         if (accountServer != null) accountServer.close();
     }
 }

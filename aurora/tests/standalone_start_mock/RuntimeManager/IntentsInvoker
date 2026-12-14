@@ -27,6 +27,7 @@ public:
         intentParams = params;
     }
     void complete(const Error &error = Error()) { emit replyReceived(QJsonObject(), error); }
+    void completeWithReply(const QJsonObject &reply) { emit replyReceived(reply, Error()); }
     QString intentName;
     QJsonObject intentHints, intentParams;
 signals:

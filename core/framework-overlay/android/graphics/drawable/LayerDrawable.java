@@ -13,9 +13,10 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
     private int mPaddingMode = PADDING_MODE_NEST, mAlpha = 255;
     private final Rect mTmp = new Rect();
 
-    public LayerDrawable(Drawable[] layers) { for (Drawable d : layers) addLayer(d); }
+    public LayerDrawable(Drawable[] layers) { for (Drawable d : layers) appendLayer(d); }
     LayerDrawable() {}
-    public int addLayer(Drawable d) { Layer l = new Layer(); l.d = d; if (d != null) d.setCallback(this); mLayers.add(l); layout(getBounds()); return mLayers.size() - 1; }
+    public int addLayer(Drawable d) { return appendLayer(d); }
+    private int appendLayer(Drawable d) { Layer l = new Layer(); l.d = d; if (d != null) d.setCallback(this); mLayers.add(l); layout(getBounds()); return mLayers.size() - 1; }
     public int getNumberOfLayers() { return mLayers.size(); }
     public Drawable getDrawable(int i) { return i >= 0 && i < mLayers.size() ? mLayers.get(i).d : null; }
     public void setDrawable(int i, Drawable d) { Layer l = mLayers.get(i); l.d = d; if (d != null) d.setCallback(this); layout(getBounds()); invalidateSelf(); }

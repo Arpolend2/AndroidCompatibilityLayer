@@ -220,7 +220,14 @@ public class ActivityManager {
     public java.util.List<RunningTaskInfo> getRunningTasks(int max) { return new java.util.ArrayList<>(); }
     public java.util.List<AppTask> getAppTasks() { java.util.ArrayList<AppTask> l = new java.util.ArrayList<>(); l.add(new AppTask()); return l; }
     public java.util.List<RunningServiceInfo> getRunningServices(int max) { return new java.util.ArrayList<>(); }
-    public android.os.Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) { android.os.Debug.MemoryInfo[] r = new android.os.Debug.MemoryInfo[pids.length]; for (int i = 0; i < r.length; i++) r[i] = new android.os.Debug.MemoryInfo(); return r; }
+    public android.os.Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) {
+        android.os.Debug.MemoryInfo[] result = new android.os.Debug.MemoryInfo[pids.length];
+        for (int i = 0; i < pids.length; i++) {
+            result[i] = new android.os.Debug.MemoryInfo();
+            android.os.Debug.getMemoryInfo(pids[i], result[i]);
+        }
+        return result;
+    }
     public int getLauncherLargeIconSize() { return (int) (48 * megler.Native.density()); }
     public int getLauncherLargeIconDensity() { return (int) (megler.Native.density() * 160); }
     public void killBackgroundProcesses(String p) {}

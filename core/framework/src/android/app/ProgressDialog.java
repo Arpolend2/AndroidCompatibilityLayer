@@ -62,7 +62,7 @@ public class ProgressDialog extends AlertDialog {
     }
     @Override public void show() {
         super.show();
-        if (!isShowing() || mNativeRequest != 0 || getClass() != ProgressDialog.class
+        if (!megler.NativeUi.enabled() || !isShowing() || mNativeRequest != 0 || getClass() != ProgressDialog.class
                 || !eligibleNativeProgress()) return;
         mNativeStyle = mStyle;
         mNativeRevision = 1;

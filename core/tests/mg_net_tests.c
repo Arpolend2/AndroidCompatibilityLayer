@@ -70,6 +70,7 @@ static void say(const char *fmt, ...)
 /* Linux's numbers, as an app has them. */
 enum {
     AF_UNIX_ = 1, AF_INET_ = 2, AF_INET6_ = 10, SOCK_STREAM_ = 1, SOCK_DGRAM_ = 2, SOCK_SEQPACKET_ = 5, SOCK_NONBLOCK_ = 04000, SOCK_CLOEXEC_ = 02000000,
+    AF_NETLINK_ = 16, SOCK_RAW_ = 3, RTM_GETLINK_ = 18, RTM_GETADDR_ = 22,
     SOL_SOCKET_ = 1, SO_REUSEADDR_ = 2, SO_TYPE_ = 3, SO_ERROR_ = 4, SO_SNDBUF_ = 7, SO_RCVBUF_ = 8, SO_KEEPALIVE_ = 9, SO_PRIORITY_ = 12, SO_LINGER_ = 13,
     SO_RCVTIMEO_ = 20, SO_SNDTIMEO_ = 21, SO_ACCEPTCONN_ = 30, SO_DOMAIN_ = 39, IPPROTO_TCP_ = 6, IPPROTO_UDP_ = 17, IPPROTO_IPV6_ = 41,
     TCP_NODELAY_ = 1, TCP_KEEPIDLE_ = 4,
@@ -169,6 +170,12 @@ static struct {
     int (*dup2)(int, int);
     int (*getaddrinfo)(const char *, const char *, const t_addrinfo *, t_addrinfo **);
     int (*android_getaddrinfofornet)(const char *, const char *, const t_addrinfo *, unsigned, unsigned, t_addrinfo **);
+    int (*android_getaddrinfofornetwork)(u64, const char *, const char *, const t_addrinfo *, t_addrinfo **);
+    int (*android_setsocknetwork)(u64, int);
+    int (*android_setprocnetwork)(u64);
+    int (*android_getprocnetwork)(u64 *);
+    int (*android_setprocdns)(u64);
+    int (*android_getprocdns)(u64 *);
     void (*freeaddrinfo)(t_addrinfo *);
     int (*getnameinfo)(const void *, u32, char *, size_t, char *, size_t, int);
     const char *(*gai_strerror)(int);
@@ -188,7 +195,9 @@ static bool libc_found(void)
     static const char *const names[] = { "socket", "socketpair", "bind", "listen", "accept", "accept4", "connect", "send", "recv", "sendto", "recvfrom",
                                          "sendmsg", "recvmsg", "shutdown", "getsockname", "getpeername", "setsockopt", "getsockopt", "close", "read", "write",
                                          "poll", "select", "epoll_create1", "epoll_ctl", "epoll_wait", "pipe2", "eventfd", "fcntl", "ioctl", "fstat", "dup2",
-                                         "getaddrinfo", "android_getaddrinfofornet", "freeaddrinfo", "getnameinfo", "gai_strerror", "inet_pton", "inet_ntop",
+                                         "getaddrinfo", "android_getaddrinfofornet", "android_getaddrinfofornetwork",
+                                         "android_setsocknetwork", "android_setprocnetwork", "android_getprocnetwork", "android_setprocdns", "android_getprocdns",
+                                         "freeaddrinfo", "getnameinfo", "gai_strerror", "inet_pton", "inet_ntop",
                                          "inet_aton", "getifaddrs", "freeifaddrs", "if_nametoindex", "if_indextoname", "gethostbyname", "sigaction" };
     void **slot = (void **)&N;
     size_t i;
@@ -645,6 +654,28 @@ static void test_udp(void)
         N.close(r2);
         N.close(r3);
     }
+#ifdef __linux__
+    {
+        u8 addr[16];
+        int first = N.socket(AF_INET_, SOCK_DGRAM_, 0), second = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+        int exclusive = N.socket(AF_INET_, SOCK_DGRAM_, 0), enabled = 1, value = 0;
+        const int reuseport = 15; /* Android SO_REUSEPORT */
+        say("UDP: SO_REUSEPORT shares a loopback port only with opting-in sockets");
+        CHECK(first >= 0 && second >= 0 && exclusive >= 0);
+        CHECK(N.setsockopt(first, SOL_SOCKET_, reuseport, &enabled, sizeof(enabled)) == 0);
+        len = sizeof(value);
+        CHECK(N.getsockopt(first, SOL_SOCKET_, reuseport, &value, &len) == 0 && value == 1);
+        CHECK(N.bind(first, addr, sa4(addr, k_lo4, 0)) == 0);
+        len = sizeof(addr);
+        CHECK(N.getsockname(first, addr, &len) == 0 && port_of(addr) > 0);
+        CHECK(N.setsockopt(second, SOL_SOCKET_, reuseport, &enabled, sizeof(enabled)) == 0);
+        CHECK(N.bind(second, addr, sizeof(addr)) == 0);
+        CHECK(N.bind(exclusive, addr, sizeof(addr)) == -1 && err() == GE_ADDRINUSE);
+        if (first >= 0) N.close(first);
+        if (second >= 0) N.close(second);
+        if (exclusive >= 0) N.close(exclusive);
+    }
+#endif
     /*
      * A socket with a peer of its own whose port nobody listens on hears of the refusal: its next receive fails with
      * ECONNREFUSED, as Linux's does -- a QUIC client then goes over to TCP at once instead of waiting out its handshake.
@@ -1064,6 +1095,94 @@ static void test_unix(void)
 
 /* --------------------------------------------------------------- names */
 
+#if defined(__linux__) && !defined(MG_CORE_ELF)
+static void test_dns_descriptors(void)
+{
+    int (*query)(u64, const char *, int, int, u32) = mg_bionic_find("android_res_nquery");
+    int (*send)(u64, const u8 *, size_t, u32) = mg_bionic_find("android_res_nsend");
+    int (*result)(int, int *, u8 *, size_t) = mg_bionic_find("android_res_nresult");
+    void (*cancel)(int) = mg_bionic_find("android_res_cancel");
+    static const u8 txt[] = {0x13,0x57,1,0,0,1,0,0,0,0,0,0,4,'d','a','t','a',4,'t','e','s','t',0,0,16,0,1};
+    static const mg_fd_ops test_fd_ops = {0};
+    u8 answer[512];
+    mg_pollfd pollfd;
+    t_epoll_event ev;
+    int n, code, fd, pipe[2], old, ep;
+    void *held;
+    u64 network = ((u64)mg_net_default_id() << 32) | 0xcafed00du;
+    CHECK(query && send && result && cancel);
+    if (!query || !send || !result || !cancel) return;
+    CHECK_INT(query(1, "data.test.", 1, 1, 0), -64);
+    CHECK_INT(send(0, txt, 11, 0), -GE_INVAL);
+    CHECK_INT(send(0, txt, 4000, 0), -GE_MSGSIZE);
+    CHECK_INT(result(-1, &code, answer, sizeof(answer)), -GE_BADF);
+    if (!getenv("MG_TEST_DNS_LOOPBACK")) return;
+    say("network: pollable DNS query, raw TXT, NXDOMAIN and cancellation on loopback");
+    fd = query(network, "data.test.", 1, 1, 1);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        pollfd = (mg_pollfd){fd, POLLIN_, 0};
+        CHECK(N.poll(&pollfd, 1, 3000) == 1 && (pollfd.revents & POLLIN_));
+        n = result(fd, &code, answer, sizeof(answer));
+        CHECK(n > 16 && code == 0 && answer[7] == 1 && !memcmp(answer + n - 4, "\xc0\x00\x02\x07", 4));
+        CHECK(N.fcntl(fd, 1 /* F_GETFD */, 0) == -1 && err() == GE_BADF);
+    }
+    fd = send(0, txt, sizeof(txt), 1);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        ep = N.epoll_create1(0);
+        CHECK(ep >= 0);
+        if (ep >= 0) {
+            ev.events = EPOLLIN_ | (u32)EPOLLET_;
+            ev.data = 42;
+            CHECK_INT(N.epoll_ctl(ep, EPOLL_CTL_ADD_, fd, &ev), 0);
+            CHECK(N.epoll_wait(ep, &ev, 1, 3000) == 1 && (ev.events & EPOLLIN_) && ev.data == 42);
+            CHECK_INT(N.epoll_wait(ep, &ev, 1, 0), 0);
+            N.close(ep);
+        }
+        CHECK(N.ioctl(fd, FIONREAD_, &n) == 0 && n > 20);
+        CHECK(N.write(fd, "x", 1) == -1 && err() == GE_PIPE);
+        n = result(fd, &code, answer, sizeof(answer));
+        CHECK(n > 15 && code == 0 && answer[0] == 0x13 && answer[1] == 0x57 && !memcmp(answer + n - 3, "\x02tx", 3));
+    }
+    fd = query(0, "missing.test.", 1, 1, 1);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        n = result(fd, &code, answer, sizeof(answer));
+        CHECK(n > 12 && code == 3 && answer[7] == 0);
+    }
+    fd = query(0, "data.test.", 1, 1, 1);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK_INT(result(fd, &code, answer, 1), -GE_MSGSIZE);
+        CHECK(N.fcntl(fd, 1 /* F_GETFD */, 0) == -1 && err() == GE_BADF);
+    }
+    fd = query(0, "data.test.", 1, 1, 1);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        cancel(fd);
+        CHECK_INT(result(fd, &code, answer, sizeof(answer)), -GE_BADF);
+    }
+    old = mg_fd_register(&test_fd_ops, &old);
+    CHECK(old >= 0);
+    if (old < 0) return;
+    CHECK(mg_fd_ext_hold(old, &test_fd_ops, &held, NULL) == &old);
+    if (held) {
+        n = N.pipe2(pipe, 0);
+        CHECK_INT(n, 0);
+        if (!n) {
+            CHECK_INT(N.dup2(pipe[0], old), old);
+            CHECK(mg_fd_close_held(old, held) == -1 && err() == GE_BADF);
+            CHECK(N.fcntl(old, 1 /* F_GETFD */, 0) >= 0);
+            N.close(pipe[0]);
+            N.close(pipe[1]);
+        }
+        mg_fd_let_go(held);
+    }
+    N.close(old);
+}
+#endif
+
 static void test_names(void)
 {
     t_addrinfo hints, *res = NULL, *ai;
@@ -1103,6 +1222,53 @@ static void test_names(void)
     res = NULL;
     CHECK(N.getaddrinfo("localhost", "http", &hints, &res) == 0 && res && res->ai_canonname && !strcmp(res->ai_canonname, "localhost") && port_of(res->ai_addr) == 80);
     if (res) N.freeaddrinfo(res);
+    {
+        u64 handle = ((u64)mg_net_default_id() << 32) | 0xcafed00du;
+        say("network: modern resolver validates default, malformed and stale handles");
+        res = NULL;
+        CHECK(N.android_getaddrinfofornetwork(handle, "127.0.0.1", "8080", &hints, &res) == 0 &&
+              res && port_of(res->ai_addr) == 8080);
+        if (res) N.freeaddrinfo(res);
+        CHECK(N.android_getaddrinfofornetwork(handle ^ 1, "127.0.0.1", NULL, &hints, &res) == 11 &&
+              err() == GE_INVAL && !res);
+        CHECK(N.android_getaddrinfofornetwork(handle ^ (1ull << 32), "127.0.0.1", NULL, &hints, &res) == 11 &&
+              err() == 64 && !res);
+        CHECK(N.android_getaddrinfofornetwork(0, "127.0.0.1", NULL, &hints, &res) == 0 && res);
+        if (res) N.freeaddrinfo(res);
+
+        u64 network = ~0ull, dns = ~0ull, stale = handle ^ (1ull << 32);
+        say("network: single-bearer selection validates sockets and keeps independent process and DNS handles");
+        CHECK(N.android_getprocnetwork(&network) == 0 && network == 0);
+        CHECK(N.android_getprocdns(&dns) == 0 && dns == 0);
+        CHECK(N.android_setprocnetwork(handle) == 0);
+        CHECK(N.android_setprocnetwork(stale) == -1 && err() == 64);
+        CHECK(N.android_setprocnetwork(handle ^ 1) == -1 && err() == GE_INVAL);
+        CHECK(N.android_getprocnetwork(&network) == 0 && network == handle);
+        CHECK(N.android_getprocdns(&dns) == 0 && dns == 0);
+        CHECK(N.android_setprocdns(handle) == 0 && N.android_setprocnetwork(0) == 0);
+        CHECK(N.android_getprocdns(&dns) == 0 && dns == handle);
+        CHECK(N.android_getprocnetwork(&network) == 0 && network == 0);
+        CHECK(N.android_getprocnetwork(NULL) == -1 && err() == GE_FAULT);
+        CHECK(N.android_getprocdns((u64 *)(uintptr_t)1) == -1 && err() == GE_FAULT);
+        CHECK(N.android_setprocdns(0) == 0);
+
+        int socket = N.socket(AF_INET_, SOCK_DGRAM_, 0), pipes[2];
+        CHECK(socket >= 0);
+        if (socket >= 0) {
+            CHECK(N.android_setsocknetwork(handle, socket) == 0 && N.android_setsocknetwork(0, socket) == 0);
+            CHECK(N.android_setsocknetwork(stale, socket) == -1 && err() == 64);
+            CHECK(N.android_setsocknetwork(handle ^ 1, socket) == -1 && err() == GE_INVAL);
+            N.close(socket);
+            CHECK(N.android_setsocknetwork(handle, socket) == -1 && err() == GE_BADF);
+        }
+        int pipe_result = N.pipe2(pipes, 0);
+        CHECK(pipe_result == 0);
+        if (pipe_result == 0) {
+            CHECK(N.android_setsocknetwork(handle, pipes[0]) == -1 && err() == GE_NOTSOCK);
+            N.close(pipes[0]);
+            N.close(pipes[1]);
+        }
+    }
     /* A number, no type asked for: once as a datagram one and once as a stream one, in that order, with the port. */
     res = NULL;
     r = N.getaddrinfo("192.168.7.9", "8080", NULL, &res);
@@ -1192,6 +1358,208 @@ static void test_interfaces(void)
     mg_strlcpy((char *)rq, "no-such0", 16);
     CHECK(N.ioctl(s, SIOCGIFFLAGS_, rq) == -1 && err() == GE_NODEV);
     N.close(s);
+}
+
+/* ----------------------------------------------------------- NETLINK_ROUTE */
+
+/* The value of an attribute of a netlink message whose attributes begin at `from`, and its length: NULL when it has none of the type. */
+static const u8 *nl_attr_of(const u8 *h, u32 from, u16 type, u32 *len)
+{
+    u32 end = mg_rd32(h), at = from;
+    while (at + 4 <= end) {
+        u32 n = mg_rd16(h + at);
+        if (n < 4 || at + n > end) break;
+        if (mg_rd16(h + at + 2) == type) {
+            *len = n - 4;
+            return h + at + 4;
+        }
+        at += (n + 3) & ~3u;
+    }
+    return NULL;
+}
+
+typedef struct nl_list {
+    int count, datagrams;
+    bool whole;                        /* every datagram and message of it was as the kernel's are, to the NLMSG_DONE */
+    bool lo;                           /* the loopback was in it: its link, or 127.0.0.1/8 of the host's scope on it */
+} nl_list;
+
+/*
+ * A list asked for as Dart's dart:io asks (a struct nlmsghdr and a struct rtgenmsg, 17 bytes said and 20 sent, NLM_F_REQUEST |
+ * NLM_F_ROOT) and read as it reads: datagram after datagram into 2048 bytes until NLMSG_DONE. Every message is of the
+ * list (NLM_F_MULTI), has the request's sequence number and the socket's port, and comes from the kernel, port 0.
+ */
+static nl_list netlink_list(int s, u16 type, u8 family, u32 seq, u32 pid, u32 lo_index)
+{
+    nl_list r;
+    u8 rq[20], buf[2048], from[16];
+    bool done = false;
+    int guard;
+    memset(&r, 0, sizeof(r));
+    r.whole = true;
+    memset(rq, 0, sizeof(rq));
+    mg_wr32(rq, 17);
+    mg_wr16(rq + 4, type);
+    mg_wr16(rq + 6, 0x101);
+    mg_wr32(rq + 8, seq);
+    rq[16] = family;
+    if (N.send(s, rq, sizeof(rq), 0) != (i32)sizeof(rq)) r.whole = false;
+    for (guard = 0; guard < 64 && !done && r.whole; guard++) {
+        u32 from_len = sizeof(from), at = 0;
+        /* (How long the next datagram is, as a reader that sizes its buffer first asks: MSG_PEEK | MSG_TRUNC.) */
+        i32 size = N.recv(s, buf, 16, MSG_PEEK_ | MSG_TRUNC_ | MSG_DONTWAIT_);
+        i32 n = N.recvfrom(s, buf, sizeof(buf), MSG_DONTWAIT_, from, &from_len);
+        if (n < 16 || size != n || from_len != 12 || mg_rd16(from) != AF_NETLINK_ || mg_rd32(from + 4) != 0) {
+            r.whole = false;
+            break;
+        }
+        r.datagrams++;
+        while (at + 16 <= (u32)n && !done) {
+            const u8 *h = buf + at, *v;
+            u32 len = mg_rd32(h), vlen = 0;
+            u16 t = mg_rd16(h + 4);
+            if (len < 16 || len > (u32)n - at || !(mg_rd16(h + 6) & 2) || mg_rd32(h + 8) != seq || mg_rd32(h + 12) != pid) {
+                r.whole = false;
+                break;
+            }
+            if (t == 3) {                            /* NLMSG_DONE */
+                done = true;
+            } else if (t != type - 2) {              /* RTM_NEWLINK, RTM_NEWADDR */
+                r.whole = false;
+            } else if (type == RTM_GETLINK_) {
+                /* A struct ifinfomsg: the hardware's type at 2, the index at 4, the flags at 8; IFLA_IFNAME is attribute 3. */
+                r.count++;
+                v = nl_attr_of(h, 32, 3, &vlen);
+                if (!v) r.whole = false;
+                else if (vlen == 3 && !memcmp(v, "lo", 3)) r.lo = mg_rd16(h + 18) == 772 && mg_rd32(h + 20) == lo_index && (mg_rd32(h + 24) & IFF_LOOPBACK_);
+            } else {
+                /* A struct ifaddrmsg: the family, the prefix's length, flags, the scope, the index; IFA_ADDRESS is attribute 1. */
+                r.count++;
+                v = nl_attr_of(h, 24, 1, &vlen);
+                if (!v || vlen != (h[16] == AF_INET_ ? 4u : 16u) || (family && h[16] != family)) r.whole = false;
+                else if (h[16] == AF_INET_ && !memcmp(v, k_lo4, 4)) r.lo = h[17] == 8 && h[19] == 254 && mg_rd32(h + 20) == lo_index;
+            }
+            at += (len + 3) & ~3u;
+        }
+    }
+    if (!done) r.whole = false;
+    return r;
+}
+
+/*
+ * A socket of AF_NETLINK, NETLINK_ROUTE: the lists of links and of addresses that a program asks Linux's kernel for
+ * itself where it has no getifaddrs -- Dart's dart:io (NetworkInterface.list of a Flutter app: LocalSend failed "listing
+ * interfaces" and never learnt its address), Go's net.Interfaces. They are getifaddrs' lists.
+ */
+static void test_netlink(void)
+{
+    int (*getpid_)(void) = (int (*)(void))mg_bionic_find("getpid");
+    t_ifaddrs *list = NULL, *f;
+    u8 sa[16], rq[32], buf[256];
+    mg_pollfd p;
+    nl_list links, addrs, v4;
+    int s, s2, n_links = 0, n_addrs = 0, n_v4 = 0, v = 0;
+    u32 len, pid, pid2, lo = N.if_nametoindex("lo");
+    i32 n;
+    say("network: a socket of AF_NETLINK, NETLINK_ROUTE: the kernel's lists of links and of addresses, which Dart and Go ask for themselves");
+    CHECK(N.getifaddrs(&list) == 0);
+    for (f = list; f; f = f->ifa_next) {
+        int family = f->ifa_addr ? mg_rd16(f->ifa_addr) : 0;
+        if (family == 17) n_links++;
+        if (family == AF_INET_ || family == AF_INET6_) n_addrs++;
+        if (family == AF_INET_) n_v4++;
+    }
+    N.freeifaddrs(list);
+    /* NETLINK_ROUTE alone is an app's (Android's policy refuses it the others), and a netlink socket is never a stream. */
+    CHECK(N.socket(AF_NETLINK_, SOCK_RAW_, 15 /* NETLINK_KOBJECT_UEVENT */) == -1 && err() == GE_ACCES);
+    CHECK(N.socket(AF_NETLINK_, SOCK_STREAM_, 0) == -1 && err() == GE_SOCKTNOSUPPORT);
+    s = N.socket(AF_NETLINK_, SOCK_RAW_ | SOCK_CLOEXEC_, 0);
+    CHECK(s >= 0);
+    if (s < 0) return;
+    /* Bound to no port of its choosing it has the process's id for one (Go compares each answer's port with what getsockname says); a second socket has another. */
+    memset(sa, 0, sizeof(sa));
+    mg_wr16(sa, AF_NETLINK_);
+    CHECK(N.bind(s, sa, 12) == 0);
+    memset(sa, 0xEE, sizeof(sa));
+    len = sizeof(sa);
+    CHECK(N.getsockname(s, sa, &len) == 0 && len == 12 && mg_rd16(sa) == AF_NETLINK_ && mg_rd32(sa + 8) == 0);
+    pid = mg_rd32(sa + 4);
+    CHECK(getpid_ && pid == (u32)getpid_());
+    s2 = N.socket(AF_NETLINK_, SOCK_DGRAM_, 0);
+    len = sizeof(sa);
+    CHECK(s2 >= 0 && N.getsockname(s2, sa, &len) == 0);
+    pid2 = mg_rd32(sa + 4);
+    CHECK(pid2 && pid2 != pid);
+    memset(sa, 0xEE, sizeof(sa));
+    len = sizeof(sa);
+    CHECK(N.getpeername(s, sa, &len) == 0 && len == 12 && mg_rd16(sa) == AF_NETLINK_ && mg_rd32(sa + 4) == 0);
+    len = sizeof(v);
+    CHECK(N.getsockopt(s, SOL_SOCKET_, SO_DOMAIN_, &v, &len) == 0 && v == AF_NETLINK_);
+    len = sizeof(v);
+    CHECK(N.getsockopt(s, SOL_SOCKET_, SO_TYPE_, &v, &len) == 0 && v == SOCK_RAW_);
+    v = 1;
+    CHECK(N.setsockopt(s, 270 /* SOL_NETLINK */, 1 /* NETLINK_ADD_MEMBERSHIP */, &v, sizeof(v)) == 0);
+    /* Nothing to read until something was asked. */
+    p.fd = s;
+    p.events = POLLIN_ | POLLOUT_;
+    p.revents = 0;
+    CHECK(N.poll(&p, 1, 0) == 1 && (p.revents & (POLLIN_ | POLLOUT_ | POLLHUP_)) == POLLOUT_);
+    CHECK(N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN);
+    /* The lists: every interface getifaddrs has as a link, every address of IPv4 and IPv6 it has; IPv4's alone when the request names that family. */
+    links = netlink_list(s, RTM_GETLINK_, 0, 7, pid, lo);
+    CHECK(links.whole && links.lo);
+    CHECK_INT(links.count, n_links);
+    addrs = netlink_list(s, RTM_GETADDR_, 0, 8, pid, lo);
+    CHECK(addrs.whole && addrs.lo);
+    CHECK_INT(addrs.count, n_addrs);
+    v4 = netlink_list(s2, RTM_GETADDR_, AF_INET_, 9, pid2, lo);
+    CHECK(v4.whole && v4.lo);
+    CHECK_INT(v4.count, n_v4);
+    CHECK(N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN);
+    /*
+     * What is not answered is refused as the kernel refuses, with NLMSG_ERROR: the errno, negative, and the request. The
+     * list of routes (RTM_GETROUTE, a struct rtmsg of 12 bytes) is EOPNOTSUPP here; making a link (RTM_NEWLINK) is EPERM.
+     */
+    memset(rq, 0, sizeof(rq));
+    mg_wr32(rq, 28);
+    mg_wr16(rq + 4, 26);
+    mg_wr16(rq + 6, 0x301);
+    mg_wr32(rq + 8, 10);
+    CHECK_INT(N.send(s, rq, 28, 0), 28);
+    memset(buf, 0, sizeof(buf));
+    n = N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_);
+    CHECK_INT(n, 48);
+    CHECK(mg_rd32(buf) == 48 && mg_rd16(buf + 4) == 2 && (i32)mg_rd32(buf + 16) == -GE_OPNOTSUPP && mg_rd32(buf + 8) == 10 && mg_rd32(buf + 12) == pid);
+    CHECK(!memcmp(buf + 20, rq, 28));
+    mg_wr32(rq, 32);
+    mg_wr16(rq + 4, 16);
+    mg_wr16(rq + 6, 5);                              /* NLM_F_REQUEST | NLM_F_ACK */
+    mg_wr32(rq + 8, 11);
+    CHECK_INT(N.send(s, rq, 32, 0), 32);
+    memset(buf, 0, sizeof(buf));
+    n = N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_);
+    CHECK_INT(n, 52);
+    CHECK(mg_rd16(buf + 4) == 2 && (i32)mg_rd32(buf + 16) == -GE_PERM && mg_rd32(buf + 8) == 11);
+    /* The kernel, port 0, is the one an app may send to and connect to; another socket's port is not. */
+    memset(sa, 0, sizeof(sa));
+    mg_wr16(sa, AF_NETLINK_);
+    mg_wr32(sa + 4, pid2);
+    CHECK(N.sendto(s, rq, 32, 0, sa, 12) == -1 && err() == GE_PERM);
+    CHECK(N.connect(s, sa, 12) == -1 && err() == GE_PERM);
+    mg_wr32(sa + 4, 0);
+    CHECK(N.connect(s, sa, 12) == 0);
+    CHECK_INT(N.sendto(s, rq, 32, 0, sa, 12), 32);
+    CHECK_INT(N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_), 52);
+    CHECK(N.recv(s2, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN);
+    /* The process's id is the port of the next first socket, once this one is closed. */
+    N.close(s);
+    s = N.socket(AF_NETLINK_, SOCK_RAW_, 0);
+    len = sizeof(sa);
+    CHECK(s >= 0 && N.getsockname(s, sa, &len) == 0 && mg_rd32(sa + 4) == pid);
+    N.close(s);
+    N.close(s2);
+    say("  %d links in %d datagrams, %d addresses in %d, %d of them IPv4's in %d; the first socket's port is the process's id, %u", links.count, links.datagrams,
+        addrs.count, addrs.datagrams, v4.count, v4.datagrams, (unsigned)pid);
 }
 
 /* ------------------------------------------------- EINTR, and closing under a wait */
@@ -1900,6 +2268,7 @@ int mg_net_tests_run(mg_test_sink sink, void *user, int *checks)
             if (probe >= 0) N.close(probe);
             test_names();
             test_interfaces();
+            test_netlink();
             test_unix();
             goto out;
         }
@@ -1920,7 +2289,11 @@ int mg_net_tests_run(mg_test_sink sink, void *user, int *checks)
     test_waiting();
     test_unix();
     test_names();
+#if defined(__linux__) && !defined(MG_CORE_ELF)
+    test_dns_descriptors();
+#endif
     test_interfaces();
+    test_netlink();
 #if MG_HOST_ARM32
     test_interrupted();
 #else

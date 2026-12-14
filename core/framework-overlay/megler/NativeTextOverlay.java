@@ -17,6 +17,7 @@ public final class NativeTextOverlay {
     private NativeTextOverlay() {}
 
     public static boolean show(EditText view) {
+        if (!NativeUi.enabled()) return false;
         NativeComposeTextOverlay.closeActive();
         if (active != null) {
             if (active.view == view) return true;

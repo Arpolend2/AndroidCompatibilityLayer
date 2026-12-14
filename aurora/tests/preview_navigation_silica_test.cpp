@@ -119,6 +119,7 @@ class TestPlayer : public QObject {
     Q_PROPERTY(bool backLeaveToManager MEMBER backLeaveToManager CONSTANT)
     Q_PROPERTY(bool hasBackPreview READ hasBackPreview NOTIFY backPreviewChanged)
     Q_PROPERTY(bool hasBlurredCurrentFrame READ hasBlurredCurrentFrame NOTIFY backPreviewChanged)
+    Q_PROPERTY(bool androidUiOnly READ androidUiOnly NOTIFY backPreviewChanged)
     Q_PROPERTY(int orientationMask READ orientationMask WRITE setOrientationMask NOTIFY orientationMaskChanged)
     Q_PROPERTY(bool frameCaptureEnabled READ frameCaptureEnabled WRITE setFrameCaptureEnabled NOTIFY frameCaptureEnabledChanged)
     Q_PROPERTY(bool frameCapturePending READ frameCapturePending NOTIFY frameCaptureStatusChanged)
@@ -147,6 +148,8 @@ public:
     void setBackPreview(bool available) { m_hasBackPreview = available; emit backPreviewChanged(); }
     bool hasBlurredCurrentFrame() const { return m_blurredCurrentFrame; }
     void setBlurredCurrentFrame(bool available) { m_blurredCurrentFrame = available; emit backPreviewChanged(); }
+    bool androidUiOnly() const { return m_androidUiOnly; }
+    void setAndroidUiOnly(bool enabled) { m_androidUiOnly = enabled; emit backPreviewChanged(); }
     QString status() const { return QString(); }
     int backGestureEdgeDp() const { return 32; }
     Q_INVOKABLE void back() { ++backs; }
@@ -203,6 +206,7 @@ private:
     bool m_frameCaptureEnabled = false;
     bool m_blurredCurrentFrame = false;
     bool m_hasBackPreview = false;
+    bool m_androidUiOnly = false;
 };
 
 class TestPicker : public QObject {
@@ -1022,6 +1026,21 @@ int main(int argc, char **argv)
         }
         button.controlFlags &= ~MEGLER_GFX_CONTROL_ACTIVE;
         player.composition->setFrame(PreviewSceneFrame() << button);
+        for (int kind : {MEGLER_GFX_CONTROL_RADIO, MEGLER_GFX_CONTROL_CHECKBOX}) {
+            PreviewSceneCommand check = button;
+            check.controlKind = kind;
+            check.controlFlags = MEGLER_GFX_CONTROL_CHECKED;
+            player.composition->setFrame(PreviewSceneFrame() << check);
+            QQuickItem *checkItem = player.composition->findChild<QQuickItem *>(QStringLiteral("nativeSceneControl"));
+            QObject *loader = checkItem ? checkItem->findChild<QObject *>(QStringLiteral("nativeSceneControlLoader")) : nullptr;
+            QObject *visual = loader ? loader->property("item").value<QObject *>() : nullptr;
+            if (!visual || !visual->property("checked").toBool() ||
+                visual->property("enabled").toBool() || visual->property("automaticCheck").toBool()) {
+                std::fprintf(stderr, "Native radio/checkbox state was not preserved\n");
+                return 1;
+            }
+        }
+        player.composition->setFrame(PreviewSceneFrame() << button);
         QQmlComponent *originalControlComponent = player.composition->controlComponent();
         QQmlComponent unavailable(view.engine());
         unavailable.setData("import QtQuick 2.0\nItem { property var command; property bool controlReady: false }", QUrl());
@@ -1466,6 +1485,26 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "Not all native Aurora control delegates instantiated (%d/9)\n", loadedControls);
             return 1;
         }
+        for (int index : {6, 7}) {
+            QVariantList updated = sceneCommands;
+            QVariantMap state = updated[index].toMap();
+            state.insert(QStringLiteral("flags"), 4);
+            updated[index] = state;
+            scene->setProperty("commands", updated);
+            QCoreApplication::processEvents();
+            QQuickItem *item = nullptr;
+            QMetaObject::invokeMethod(repeater, "itemAt", Qt::DirectConnection,
+                                      Q_RETURN_ARG(QQuickItem *, item), Q_ARG(int, index));
+            QObject *loader = item ? item->findChild<QObject *>(QStringLiteral("nativeSceneControlLoader")) : nullptr;
+            QObject *visual = loader ? loader->property("item").value<QObject *>() : nullptr;
+            if (!visual || !visual->property("checked").toBool() ||
+                visual->property("enabled").toBool() || visual->property("automaticCheck").toBool()) {
+                std::fprintf(stderr, "Native layer radio/checkbox state was not preserved\n");
+                return 1;
+            }
+        }
+        scene->setProperty("commands", sceneCommands);
+        QCoreApplication::processEvents();
         QObject *fieldLoader = commands[10]->findChild<QObject *>(QStringLiteral("nativeSceneControlLoader"));
         QQuickItem *fieldVisual = fieldLoader
             ? qobject_cast<QQuickItem *>(fieldLoader->property("item").value<QObject *>()) : nullptr;
@@ -1684,7 +1723,21 @@ int main(int argc, char **argv)
             }
             player.setBlurredCurrentFrame(false);
             QCoreApplication::processEvents();
-            app.exit(loader->property("active").toBool() || !fallback->property("requested").toBool() ? 1 : 0);
+            if (loader->property("active").toBool() || !fallback->property("requested").toBool()) {
+                app.exit(1);
+                return;
+            }
+            player.setBackPreview(true);
+            player.setAndroidUiOnly(true);
+            QCoreApplication::processEvents();
+            if (loader->property("active").toBool() || !fallback->property("requested").toBool()) {
+                std::fprintf(stderr, "Android elements only mode must use synthetic glass instead of frame preview\n");
+                app.exit(1);
+                return;
+            }
+            player.setAndroidUiOnly(false);
+            QCoreApplication::processEvents();
+            app.exit(loader->property("active").toBool() && !fallback->property("requested").toBool() ? 0 : 1);
         });
         return app.exec();
     }

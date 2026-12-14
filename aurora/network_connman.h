@@ -2,8 +2,10 @@
 #define AURORA_NETWORK_CONNMAN_H
 
 #include <QDBusArgument>
+#include <QDBusMetaType>
 #include <QDBusObjectPath>
 #include <QList>
+#include <QStringList>
 #include <QVariantMap>
 
 struct ConnmanService {
@@ -34,7 +36,11 @@ struct ConnmanRoute {
     bool valid = false;
     bool online = false;
     bool favorite = false;
+    QVariant metered;
+    QVariant roaming;
     QString type;
+    QString interfaceName;
+    QStringList dnsServers;
 };
 
 inline ConnmanRoute connmanRoute(const ConnmanServices &services)
@@ -49,7 +55,12 @@ inline ConnmanRoute connmanRoute(const ConnmanServices &services)
         route.valid = true;
         route.online = state == QLatin1String("online");
         route.favorite = service.properties.value(QStringLiteral("Favorite")).toBool();
+        route.metered = service.properties.value(QStringLiteral("Metered"));
+        route.roaming = service.properties.value(QStringLiteral("Roaming"));
         route.type = service.properties.value(QStringLiteral("Type")).toString();
+        const QVariantMap ethernet = qdbus_cast<QVariantMap>(service.properties.value(QStringLiteral("Ethernet")));
+        route.interfaceName = ethernet.value(QStringLiteral("Interface")).toString();
+        route.dnsServers = service.properties.value(QStringLiteral("Nameservers")).toStringList();
     }
     return route;
 }

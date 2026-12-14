@@ -65,6 +65,11 @@ static u32 hash_bytes(const char *s, size_t n)
     return h;
 }
 
+static void *published_ptr(void *volatile *p)
+{
+    return mg_atomic_cas_ptr(p, NULL, NULL);
+}
+
 /* ------------------------------------------------------------ interned names */
 
 typedef struct name_entry {
@@ -73,21 +78,28 @@ typedef struct name_entry {
 } name_entry;
 
 #define NAME_BUCKETS 65536
-static name_entry *g_names[NAME_BUCKETS];
+static name_entry *volatile g_names[NAME_BUCKETS];
+
+static name_entry *name_head(u32 h)
+{
+    return (name_entry *)published_ptr((void *volatile *)&g_names[h]);
+}
 
 const char *mg_dvm_intern(const char *s)
 {
     size_t n = strlen(s);
     u32 h = hash_bytes(s, n) % NAME_BUCKETS;
     name_entry *e;
+    for (e = name_head(h); e; e = e->next)
+        if (!strcmp(e->text, s)) return e->text;
     mg_dvm_lock();
-    for (e = g_names[h]; e; e = e->next)
+    for (e = name_head(h); e; e = e->next)
         if (!strcmp(e->text, s)) break;
     if (!e) {
         e = (name_entry *)mg_dvm_meta_alloc_kind(sizeof(*e) + n, DVM_META_NAME);
         memcpy(e->text, s, n + 1);
-        e->next = g_names[h];
-        g_names[h] = e;
+        e->next = name_head(h);
+        mg_atomic_cas_ptr((void *volatile *)&g_names[h], e->next, e);
     }
     mg_dvm_unlock();
     return e->text;
@@ -436,7 +448,12 @@ bool mg_dvm_bind_native(mg_dvm_method *m)
 /* ------------------------------------------------------------- linked classes */
 
 #define CLASS_BUCKETS 65536
-static mg_dvm_class *g_classes[CLASS_BUCKETS];
+static mg_dvm_class *volatile g_classes[CLASS_BUCKETS];
+
+static mg_dvm_class *class_head(u32 h)
+{
+    return (mg_dvm_class *)published_ptr((void *volatile *)&g_classes[h]);
+}
 
 /* What stopped a class from being linked: the exception to throw once the lock is released. */
 typedef struct link_error {
@@ -458,18 +475,47 @@ static void link_fail(link_error *err, const char *cls, const char *fmt, ...)
 static mg_dvm_class *loaded_scope(const char *name, int scope)
 {
     mg_dvm_class *c;
-    for (c = g_classes[hash_bytes(name, strlen(name)) % CLASS_BUCKETS]; c; c = c->next)
+    for (c = class_head(hash_bytes(name, strlen(name)) % CLASS_BUCKETS); c; c = c->next)
         if (c->scope == scope && !strcmp(c->name, name)) return c;
     return NULL;
 }
 
 static mg_dvm_class *loaded(const char *name) { return loaded_scope(name, 0); }
 static const cdef *cdef_find(const char *name) { return cdef_find_scope(name, 0); }
+/*
+ * Framework classes a service scope's own definition replaces in that scope. androidx.webkit finds a WebView's support-library
+ * glue as org.chromium.support_lib_glue.SupportLibReflectionUtil through WebView.getWebViewClassLoader(). The framework has
+ * one for the native Aurora WebView (core/framework-overlay), which is what the app's scope sees; the Android Chromium WebView
+ * (megler.ServiceClassLoader) has its own, and with the framework's first it had no androidx.webkit features: YouTube's
+ * consent page, which reports the choice through WebViewCompat.addWebMessageListener, did nothing.
+ */
+static const char *const k_scope_own[] = { "org/chromium/support_lib_glue/SupportLibReflectionUtil" };
+
+static const cdef *scope_own(const char *name, int scope)
+{
+    static bool said;
+    size_t i;
+    int parent;
+    bool own_first;
+    const cdef *found;
+    for (i = 0; i < MG_COUNT(k_scope_own); i++) {
+        if (strcmp(name, k_scope_own[i])) continue;
+        if ((found = cdef_find_scope(name, scope))) {
+            if (!said) mg_info("dvm: androidx.webkit glue is the WebView's own (scope %d)", scope);
+            said = true;
+            return found;
+        }
+        return mg_dvm_scope_child(scope, &parent, &own_first) && parent > 0 ? scope_own(name, parent) : NULL;
+    }
+    return NULL;
+}
+
 static const cdef *definition(const char *name, int scope)
 {
     const cdef *boot = cdef_find_scope(name, 0), *found;
     int parent;
     bool own_first;
+    if (scope && boot && !boot->dex->app && (found = scope_own(name, scope))) return found;
     if (!scope || (boot && !boot->dex->app)) return boot;
     /* A child scope's (mg_dvm_art.c): its own files and its parent's scope, in its loader's order; -1, the boot path alone. */
     if (mg_dvm_scope_child(scope, &parent, &own_first)) {
@@ -480,14 +526,75 @@ static const cdef *definition(const char *name, int scope)
     return cdef_find_scope(name, scope);
 }
 
+typedef struct found_entry {
+    struct found_entry *next;
+    const char *name;
+    int scope;
+    mg_dvm_class *cls;
+} found_entry;
+
+#define FOUND_BUCKETS 16384
+static found_entry *volatile g_found[FOUND_BUCKETS];
+
+static u32 found_bucket(const char *name, int scope)
+{
+    return (hash_bytes(name, strlen(name)) + (u32)scope * 2654435761u) % FOUND_BUCKETS;
+}
+
+static found_entry *found_head(u32 h)
+{
+    return (found_entry *)published_ptr((void *volatile *)&g_found[h]);
+}
+
+static bool found_kept(const char *name, int scope)
+{
+    size_t i;
+    const char *component = name;
+    if (scope <= 0 || scope >= 16) return false; /* service scopes in mg_dvm_art.c */
+    while (*component == '[') component++;
+    if (component != name && *component == 'L') component++;
+    for (i = 0; i < MG_COUNT(k_scope_own); i++) {
+        size_t n = strlen(k_scope_own[i]);
+        if (!strncmp(component, k_scope_own[i], n) &&
+            (!component[n] || (component != name && component[n] == ';' && !component[n + 1])))
+            return false;
+    }
+    return true;
+}
+
+/* The append-only table is published under the runtime lock. */
+static void found_add(const char *name, int scope, mg_dvm_class *c)
+{
+    static volatile i32 reported;
+    found_entry *e;
+    u32 h;
+    if (!found_kept(name, scope)) return;
+    h = found_bucket(name, scope);
+    for (e = found_head(h); e; e = e->next)
+        if (e->scope == scope && !strcmp(e->name, name)) return;
+    e = (found_entry *)mg_dvm_meta_alloc_kind(sizeof(*e), DVM_META_CLASS);
+    e->name = mg_dvm_intern(name);
+    e->scope = scope;
+    e->cls = c;
+    e->next = found_head(h);
+    mg_atomic_cas_ptr((void *volatile *)&g_found[h], e->next, e);
+    if (mg_atomic_cas(&reported, 0, 1) == 0) mg_info("dvm: service class lookup cache active");
+}
+
+static mg_dvm_class *known_class(const char *name, int scope)
+{
+    found_entry *e;
+    if (!scope) return loaded_scope(name, 0);
+    if (!found_kept(name, scope)) return NULL;
+    for (e = found_head(found_bucket(name, scope)); e; e = e->next)
+        if (e->scope == scope && !strcmp(e->name, name)) return e->cls;
+    return NULL;
+}
+
 static void publish(mg_dvm_class *c)
 {
     u32 h = hash_bytes(c->name, strlen(c->name)) % CLASS_BUCKETS;
     if (!c->jc && g_dvm.jni.class_for) c->jc = g_dvm.jni.class_for(c->name, c->super ? c->super->name : NULL, c);
-    c->next = g_classes[h];
-    g_classes[h] = c;
-    mg_dvm_gc_class_changed(c);
-    mg_atomic_add(&g_dvm.n_linked, 1);
     if (!strcmp(c->name, "java/lang/Object")) g_dvm.c_object = c;
     else if (!strcmp(c->name, "java/lang/Class")) g_dvm.c_class = c;
     else if (!strcmp(c->name, "java/lang/String")) g_dvm.c_string = c;
@@ -499,6 +606,10 @@ static void publish(mg_dvm_class *c)
         g_dvm.f_cause = mg_dvm_find_field(c, "cause", false);
         g_dvm.f_backtrace = mg_dvm_find_field(c, "backtrace", false);
     }
+    mg_dvm_gc_class_changed(c);
+    c->next = class_head(h);
+    mg_atomic_cas_ptr((void *volatile *)&g_classes[h], c->next, c);
+    mg_atomic_add(&g_dvm.n_linked, 1);
     if (g_dvm.trace >= 1) mg_info("dvm: linked %s (%u slots, %d in the vtable)", c->name, (unsigned)c->nslots, c->nvtab);
 }
 
@@ -657,6 +768,7 @@ bool mg_dvm_stub_listed(const char *cls, const char *name, const char *sig)
 
 static bool read_method(mg_dvm_class *c, mg_dvm_method *m, u32 idx, u32 flags, u32 code_off, link_error *err)
 {
+    static volatile i32 compact_method_reported;
     mg_dvm_dex *d = c->dex;
     const u8 *mi;
     if (idx >= d->nmeth) {
@@ -681,7 +793,6 @@ static bool read_method(mg_dvm_class *c, mg_dvm_method *m, u32 idx, u32 flags, u
             link_fail(err, "java/lang/ClassFormatError", "%s.%s: its code lies outside the file", c->name, m->name);
             return false;
         }
-        m->code = ci;
         m->regs = mg_dvm_rd16(ci);
         m->ins = mg_dvm_rd16(ci + 2);
         m->outs = mg_dvm_rd16(ci + 4);
@@ -696,12 +807,14 @@ static bool read_method(mg_dvm_class *c, mg_dvm_method *m, u32 idx, u32 flags, u
                       m->sig, (unsigned)m->regs, (unsigned)m->ins, (unsigned)words, (unsigned)m->ninsns);
             return false;
         }
+        if (mg_atomic_cas(&compact_method_reported, 0, 1) == 0) mg_info("dvm: method code item derived from instructions");
     }
     return true;
 }
 
 static mg_dvm_class *link_dex_class(const cdef *cd, const char *name, link_error *err)
 {
+    static volatile i32 compact_members_reported;
     mg_dvm_dex *d = cd->dex;
     const u8 *def, *end;
     mg_dvm_class *c;
@@ -770,10 +883,10 @@ static mg_dvm_class *link_dex_class(const cdef *cd, const char *name, link_error
             link_fail(err, "java/lang/ClassFormatError", "%s: more members than the file has", name);
             goto fail;
         }
-        c->sfields = (mg_dvm_field *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_field) * (nsf + 1), DVM_META_FIELD);
-        c->ifields = (mg_dvm_field *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_field) * (nif + 1), DVM_META_FIELD);
-        c->direct = (mg_dvm_method *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_method) * (ndm + 1), DVM_META_METHOD);
-        c->virt = (mg_dvm_method *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_method) * (nvm + 1), DVM_META_METHOD);
+        c->sfields = nsf ? (mg_dvm_field *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_field) * nsf, DVM_META_FIELD) : NULL;
+        c->ifields = nif ? (mg_dvm_field *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_field) * nif, DVM_META_FIELD) : NULL;
+        c->direct = ndm ? (mg_dvm_method *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_method) * ndm, DVM_META_METHOD) : NULL;
+        c->virt = nvm ? (mg_dvm_method *)mg_dvm_meta_alloc_kind(sizeof(mg_dvm_method) * nvm, DVM_META_METHOD) : NULL;
         for (group = 0; group < 2; group++) {
             u32 n = group ? nif : nsf;
             idx = 0;
@@ -857,6 +970,7 @@ static mg_dvm_class *link_dex_class(const cdef *cd, const char *name, link_error
     }
     c->state = DVM_CS_LINKED;
     publish(c);
+    if (data_off && mg_atomic_cas(&compact_members_reported, 0, 1) == 0) mg_info("dvm: class member tables sized to their entries");
     return c;
 
 truncated:
@@ -922,11 +1036,13 @@ static void throw_link_error(const link_error *err, const char *asked)
 mg_dvm_class *mg_dvm_find_class_scope(const char *name, int scope)
 {
     link_error err;
-    mg_dvm_class *c;
+    mg_dvm_class *c = known_class(name, scope);
+    if (c) return c;
     err.cls = NULL;
     err.msg[0] = 0;
     mg_dvm_lock();
     c = load_class_scope(name, scope, &err);
+    if (c && scope > 0) found_add(name, scope, c);
     mg_dvm_unlock();
     if (!c) throw_link_error(&err, name);
     return c;
@@ -935,12 +1051,21 @@ mg_dvm_class *mg_dvm_find_class_scope(const char *name, int scope)
 mg_dvm_class *mg_dvm_find_desc_scope(const char *descriptor, int scope)
 {
     link_error err;
-    mg_dvm_class *c;
+    mg_dvm_class *c = NULL;
     char name[512];
+    size_t n = strlen(descriptor);
+    if (descriptor[0] == '[') c = known_class(descriptor, scope);
+    else if (descriptor[0] == 'L' && n > 2 && n - 2 < sizeof(name) && descriptor[n - 1] == ';') {
+        memcpy(name, descriptor + 1, n - 2);
+        name[n - 2] = 0;
+        c = known_class(name, scope);
+    }
+    if (c) return c;
     err.cls = NULL;
     err.msg[0] = 0;
     mg_dvm_lock();
     c = load_desc_scope(descriptor, scope, &err);
+    if (c && scope > 0) found_add(c->name, scope, c);
     mg_dvm_unlock();
     if (!c) throw_link_error(&err, mg_dvm_descriptor_name(descriptor, name, sizeof(name)) ? name : descriptor);
     return c;
@@ -950,7 +1075,10 @@ mg_dvm_class *mg_dvm_find_class(const char *name) { return mg_dvm_find_class_sco
 mg_dvm_class *mg_dvm_find_class_desc(const char *desc) { return mg_dvm_find_desc_scope(desc, 0); }
 bool mg_dvm_class_exists_scope(const char *name, int scope) {
     bool yes;
+    const mg_dvm_class *known;
     if (!scope) return mg_dvm_class_exists(name);
+    known = known_class(name, scope);
+    if (known && !known->prim) return true;
     mg_dvm_lock();
     yes = definition(name, scope) != NULL || loaded_scope(name, scope) != NULL;
     mg_dvm_unlock();
@@ -965,6 +1093,7 @@ bool mg_dvm_class_exists(const char *name)
     if (name[0] == '[') return true;
     for (i = 0; i < MG_COUNT(prims); i++)
         if (!strcmp(prims[i], name)) return true;
+    if (known_class(name, 0)) return true;
     mg_dvm_lock();
     yes = loaded(name) != NULL || cdef_find(name) != NULL;
     mg_dvm_unlock();
@@ -1171,6 +1300,23 @@ bool mg_dvm_assignable(mg_dvm_class *sub, mg_dvm_class *sup)
     return false;
 }
 
+void mg_dvm_icache_put(mg_dvm_class *c, u32 slot, mg_dvm_method *m)
+{
+    static volatile i32 reported;
+    mg_dvm_method *volatile *ic = c->icache;
+    if (!ic) {
+        const size_t bytes = sizeof(*ic) * DVM_ICACHE;
+        void *made = mg_dvm_meta_alloc_kind(bytes, DVM_META_CLASS);
+        ic = (mg_dvm_method *volatile *)mg_atomic_cas_ptr((void *volatile *)&c->icache, NULL, made);
+        if (ic) mg_dvm_meta_free_kind(made, bytes, DVM_META_CLASS);
+        else {
+            ic = (mg_dvm_method *volatile *)made;
+            if (mg_atomic_cas(&reported, 0, 1) == 0) mg_info("dvm: interface call cache allocated lazily");
+        }
+    }
+    ic[slot % DVM_ICACHE] = m;
+}
+
 /* ---------------------------------------------------------------- resolution */
 
 mg_dvm_class *mg_dvm_resolve_type(mg_dvm_dex *d, u32 idx)
@@ -1181,10 +1327,10 @@ mg_dvm_class *mg_dvm_resolve_type(mg_dvm_dex *d, u32 idx)
         mg_dvm_throw("java/lang/VerifyError", "type index %u of %u in %s", (unsigned)idx, (unsigned)d->ntype, d->name);
         return NULL;
     }
-    c = d->tcache[idx];
+    c = mg_dvm_cached_type(d, idx);
     if (c) return c;
     c = mg_dvm_find_desc_scope(mg_dvm_own_desc(d, mg_dvm_dex_type(d, idx), own, sizeof(own)), d->scope);
-    if (c) d->tcache[idx] = c;
+    if (c) mg_dvm_cache_put(d->tcache, idx, c);
     return c;
 }
 
@@ -1299,7 +1445,7 @@ mg_dvm_method *mg_dvm_resolve_method(mg_dvm_dex *d, u32 idx, int kind)
         mg_dvm_throw("java/lang/VerifyError", "method index %u of %u in %s", (unsigned)idx, (unsigned)d->nmeth, d->name);
         return NULL;
     }
-    m = d->mcache[idx];
+    m = mg_dvm_cached_method(d, idx);
     if (!m) {
         mi = d->b + d->meth_off + 8 * idx;
         c = mg_dvm_resolve_type(d, mg_dvm_rd16(mi));
@@ -1321,7 +1467,7 @@ mg_dvm_method *mg_dvm_resolve_method(mg_dvm_dex *d, u32 idx, int kind)
             }
             return NULL;
         }
-        d->mcache[idx] = m;
+        mg_dvm_cache_put(d->mcache, idx, m);
     }
     if (((m->flags & DVM_ACC_STATIC) != 0) != want_static) {
         mg_dvm_throw("java/lang/IncompatibleClassChangeError", "%s.%s%s is %s", m->cls->name, m->name, m->sig, want_static ? "not static" : "static");
@@ -1340,7 +1486,7 @@ mg_dvm_field *mg_dvm_resolve_field(mg_dvm_dex *d, u32 idx, bool is_static)
         mg_dvm_throw("java/lang/VerifyError", "field index %u of %u in %s", (unsigned)idx, (unsigned)d->nfield, d->name);
         return NULL;
     }
-    f = d->fcache[idx];
+    f = mg_dvm_cached_field(d, idx);
     if (!f) {
         fi = d->b + d->field_off + 8 * idx;
         c = mg_dvm_resolve_type(d, mg_dvm_rd16(fi));
@@ -1356,7 +1502,7 @@ mg_dvm_field *mg_dvm_resolve_field(mg_dvm_dex *d, u32 idx, bool is_static)
             }
             return NULL;
         }
-        d->fcache[idx] = f;
+        mg_dvm_cache_put(d->fcache, idx, f);
     }
     if (((f->flags & DVM_ACC_STATIC) != 0) != is_static) {
         mg_dvm_throw("java/lang/IncompatibleClassChangeError", "%s.%s is %s", f->cls->name, f->name, is_static ? "not static" : "static");
@@ -1597,10 +1743,10 @@ void mg_dvm_each_linked(void (*fn)(mg_dvm_class *c, void *user), void *user)
     /* A copy of the list first: `fn` runs without the lock, and classes linked meanwhile are simply not in it. */
     mg_dvm_lock();
     for (i = 0; i < CLASS_BUCKETS; i++)
-        for (c = g_classes[i]; c; c = c->next) cap++;
+        for (c = class_head((u32)i); c; c = c->next) cap++;
     all = (mg_dvm_class **)mg_alloc(sizeof(*all) * (cap + 1));
     for (i = 0; i < CLASS_BUCKETS; i++)
-        for (c = g_classes[i]; c; c = c->next) all[n++] = c;
+        for (c = class_head((u32)i); c; c = c->next) all[n++] = c;
     mg_dvm_unlock();
     for (i = 0; i < n; i++) fn(all[i], user);
     free(all);
@@ -1611,7 +1757,7 @@ void mg_dvm_each_linked_locked(void (*fn)(mg_dvm_class *c, void *user), void *us
     mg_dvm_class *c;
     size_t i;
     for (i = 0; i < CLASS_BUCKETS; i++)
-        for (c = g_classes[i]; c; c = c->next) fn(c, user);
+        for (c = class_head((u32)i); c; c = c->next) fn(c, user);
 }
 
 void mg_dvm_each_linked_part(u32 from, u32 to, void (*fn)(mg_dvm_class *c, void *user), void *user)
@@ -1620,7 +1766,7 @@ void mg_dvm_each_linked_part(u32 from, u32 to, void (*fn)(mg_dvm_class *c, void 
     u32 i;
     if (to > CLASS_BUCKETS) to = CLASS_BUCKETS;
     for (i = from; i < to; i++)
-        for (c = g_classes[i]; c; c = c->next) fn(c, user);
+        for (c = class_head(i); c; c = c->next) fn(c, user);
 }
 
 u32 mg_dvm_class_buckets(void) { return CLASS_BUCKETS; }

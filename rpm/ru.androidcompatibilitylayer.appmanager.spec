@@ -1,7 +1,7 @@
 Name:       ru.androidcompatibilitylayer.appmanager
 Summary:    AndroidCompatibilityLayer for Aurora OS
-Version:    0.4.0
-Release:    23
+Version:    0.4.1
+Release:    18
 License:    GPL-3.0-only AND LGPL-2.1-or-later
 URL:        https://github.com/Arpolend2/AndroidCompatibilityLayer
 Source0:    %{name}-%{version}.tar.bz2

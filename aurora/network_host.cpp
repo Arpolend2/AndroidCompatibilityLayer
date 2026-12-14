@@ -1,4 +1,5 @@
 #include "network_host.h"
+#include "network_default_route.h"
 #include "network_snapshot.h"
 
 #include <QDBusConnection>
@@ -6,7 +7,11 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDebug>
+#include <QFile>
+#include <QHostAddress>
+#include <QNetworkInterface>
 #include <QThread>
+#include <cstring>
 
 namespace {
 int transport(QNetworkConfiguration::BearerType bearer)
@@ -34,6 +39,13 @@ int connmanTransport(const QString &type)
     if (type == QLatin1String("ethernet")) return ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_ETHERNET;
     if (type == QLatin1String("bluetooth")) return ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_BLUETOOTH;
     return 0;
+}
+
+QByteArray defaultGateway(const QString &iface, bool ipv6)
+{
+    QFile file(ipv6 ? QStringLiteral("/proc/net/ipv6_route") : QStringLiteral("/proc/net/route"));
+    if (!file.open(QIODevice::ReadOnly)) return QByteArray();
+    return auroraDefaultGateway(file.readAll(), iface.toLocal8Bit(), ipv6);
 }
 }
 
@@ -130,11 +142,37 @@ void AuroraNetworkHost::refresh()
     const int snapshot = auroraNetworkCapabilities(
         auroraNetworkSnapshot(known, active, activeTransport, online),
         m_route.valid, m_route.valid, connmanTransport(m_route.type),
-        m_route.online, m_route.favorite);
+        m_route.online, m_route.favorite,
+        m_route.metered.type() == QVariant::Bool ? int(m_route.metered.toBool()) : -1,
+        m_route.roaming.type() == QVariant::Bool ? int(m_route.roaming.toBool()) : -1);
     if (snapshot != m_lastSnapshot) {
         qInfo() << "AndroidCompatibilityLayer network: snapshot" << snapshot << "active configurations" << active
                 << "online probe" << online << "ConnMan unique connected route valid" << m_route.valid;
         m_lastSnapshot = snapshot;
     }
-    android_compatibility_layer_network_publish(snapshot);
+    android_compatibility_layer_link link{};
+    if (active == 1 && activeTransport && m_route.valid && connmanTransport(m_route.type) == activeTransport
+            && !m_route.interfaceName.isEmpty()) {
+        const QNetworkInterface iface = QNetworkInterface::interfaceFromName(m_route.interfaceName);
+        if (iface.isValid() && iface.index() > 0 && iface.flags().testFlag(QNetworkInterface::IsUp)) {
+            link.interface_index = static_cast<unsigned int>(iface.index());
+            const QByteArray gateway4 = defaultGateway(iface.name(), false);
+            const QByteArray gateway6 = defaultGateway(iface.name(), true);
+            link.has_default_ipv4 = gateway4.size() == static_cast<int>(sizeof(link.gateway4));
+            link.has_default_ipv6 = gateway6.size() == static_cast<int>(sizeof(link.gateway6));
+            if (link.has_default_ipv4) std::memcpy(link.gateway4, gateway4.constData(), sizeof(link.gateway4));
+            if (link.has_default_ipv6) std::memcpy(link.gateway6, gateway6.constData(), sizeof(link.gateway6));
+            for (const QString &server : m_route.dnsServers) {
+                if (link.dns_server_count >= 8) break;
+                QHostAddress address;
+                if (!address.setAddress(server)) continue;
+                const QByteArray text = address.toString().toUtf8();
+                if (text.isEmpty() || text.size() >= static_cast<int>(sizeof(link.dns_servers[0]))) continue;
+                char *destination = link.dns_servers[link.dns_server_count++];
+                std::memcpy(destination, text.constData(), static_cast<size_t>(text.size()));
+                destination[text.size()] = '\0';
+            }
+        }
+    }
+    android_compatibility_layer_network_publish_link(snapshot, link.interface_index ? &link : nullptr);
 }

@@ -29,6 +29,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <time.h>
+#if !defined(_WIN32) && !defined(MG_CORE_ELF)
+#include <sched.h>
+#endif
 #ifdef _WIN32
 #include <process.h>
 #endif
@@ -38,15 +41,15 @@
 #include "../src/bionic/mg_bionic.h"
 #include "../src/bionic/mg_fd.h"
 #include "../src/drivers/mg_java.h"
+#include "../src/dvm/mg_dvm.h"
+#include "../src/elf/mg_elf.h"
 #include "../src/mg_core.h"
 #include "../src/host/mg_host.h"
 #include "../include/megler.h"
 #include "../src/jni/mg_jni.h"
 #include "../src/jni/mg_jni_loop.h"
 #include "../src/ld/mg_ld.h"
-#if MG_ARCH_ARM32
 #include "../src/ld/mg_ld_internal.h"
-#endif
 #include "../src/ndk/mg_egl.h"
 #include "../src/ndk/mg_audio.h"
 #include "../src/ndk/mg_media.h"
@@ -377,6 +380,258 @@ static void test_dl_open_why(void)
  * handle went, and TikTok Lite's updates, whose archive it deletes as it reads it before renaming their folder into place,
  * never took on a phone (0.1.0.680, mg_path_remove's remove_open).
  */
+/*
+ * The links of /proc/self/fd, as Linux has them: readlink of an open descriptor names the path it was opened by -- under the
+ * process's number and /proc/thread-self too -- a pipe's "pipe:[n]", /dev/null's itself; lstat says a link and stat what the
+ * descriptor is; a number that is not open has no link (ENOENT). MT Manager's protection library reads its APK's
+ * descriptor's link so, and had EINVAL (issue #36).
+ */
+static u32 guest_stat_mode(const void *st);
+
+static void test_fd_links(const char *scratch)
+{
+    typedef int (*open_fn)(const char *, int, ...);
+    typedef int (*close_fn)(int);
+    typedef int (*pipe_fn)(int *);
+    typedef long (*readlink_fn)(const char *, char *, size_t);
+    typedef int (*stat_fn)(const char *, void *);
+    open_fn open_ = (open_fn)mg_bionic_find("open");
+    close_fn close_ = (close_fn)mg_bionic_find("close");
+    pipe_fn pipe_ = (pipe_fn)mg_bionic_find("pipe");
+    readlink_fn readlink_ = (readlink_fn)mg_bionic_find("readlink");
+    stat_fn lstat_ = (stat_fn)mg_bionic_find("lstat64"), stat_ = (stat_fn)mg_bionic_find("stat64");
+    char *dir = mg_sprintf("%s/fd-links", scratch), link[64], got[256];
+    u32 st[64];
+    int fd, null_fd, ends[2] = { -1, -1 };
+    long n;
+    say("the links of /proc/self/fd name what each descriptor is");
+    CHECK(open_ && close_ && pipe_ && readlink_ && lstat_ && stat_);
+    if (!open_ || !close_ || !pipe_ || !readlink_ || !lstat_ || !stat_) {
+        free(dir);
+        return;
+    }
+    CHECK(mg_path_mkdirs(dir));
+    mg_fs_mount("/data/data/megler.fdlinks.test", dir);
+    fd = open_("/data/data/megler.fdlinks.test/base.apk", 0x40 | 0x2 /* O_CREAT | O_RDWR */, 0600);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        memset(got, 0, sizeof(got));
+        n = readlink_(link, got, sizeof(got) - 1);
+        CHECK(n == (long)strlen("/data/data/megler.fdlinks.test/base.apk") && !strcmp(got, "/data/data/megler.fdlinks.test/base.apk"));
+        if (n < 0 || strcmp(got, "/data/data/megler.fdlinks.test/base.apk")) say("  readlink said %ld \"%s\"", n, got);
+        snprintf(link, sizeof(link), "/proc/4242/fd/%d", fd);
+        memset(got, 0, sizeof(got));
+        CHECK(readlink_(link, got, sizeof(got) - 1) > 0 && !strcmp(got, "/data/data/megler.fdlinks.test/base.apk"));
+        snprintf(link, sizeof(link), "/proc/thread-self/fd/%d", fd);
+        memset(got, 0, sizeof(got));
+        CHECK(readlink_(link, got, 5) == 5 && !strncmp(got, "/data", 5));             /* cut to the buffer, as Linux cuts it */
+        memset(st, 0, sizeof(st));
+        CHECK(lstat_(link, st) == 0 && (guest_stat_mode(st) & 0170000u) == 0120000u);
+        memset(st, 0, sizeof(st));
+        CHECK(stat_(link, st) == 0 && (guest_stat_mode(st) & 0170000u) == 0100000u);
+        close_(fd);
+        *mg_errno_ptr() = 0;
+        CHECK(readlink_(link, got, sizeof(got)) == -1 && *mg_errno_ptr() == GE_NOENT);
+        CHECK(lstat_(link, st) == -1);
+    }
+    null_fd = open_("/dev/null", 0, 0);
+    CHECK(null_fd >= 0);
+    if (null_fd >= 0) {
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", null_fd);
+        memset(got, 0, sizeof(got));
+        CHECK(readlink_(link, got, sizeof(got) - 1) == 9 && !strcmp(got, "/dev/null"));
+        close_(null_fd);
+    }
+    CHECK(pipe_(ends) == 0);
+    if (ends[0] >= 0) {
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", ends[0]);
+        memset(got, 0, sizeof(got));
+        CHECK(readlink_(link, got, sizeof(got) - 1) > 6 && !strncmp(got, "pipe:[", 6) && got[strlen(got) - 1] == ']');
+        close_(ends[0]);
+        close_(ends[1]);
+    }
+    free(dir);
+}
+
+static long abi_nr(long arm);
+
+typedef struct fifo_reader_test {
+    const char *path;
+    int (*open)(const char *, int, int);
+    gssize (*read)(int, void *, size_t);
+    int (*close)(int);
+    char value;
+    gssize count;
+} fifo_reader_test;
+
+static MG_HOSTCB void read_named_fifo(void *arg)
+{
+    fifo_reader_test *test = arg;
+    int fd = test->open(test->path, 0, 0);
+    test->count = fd < 0 ? -1 : test->read(fd, &test->value, 1);
+    if (fd >= 0) test->close(fd);
+}
+
+static void test_named_fifo(const char *scratch)
+{
+    typedef struct {
+        u64 ino;
+        i64 off;
+        u16 reclen;
+        u8 type;
+        char name[256];
+    } fifo_dirent;
+    int (*open_)(const char *, int, int) = (void *)mg_bionic_find("open");
+    int (*make)(int, const char *, unsigned) = (void *)mg_bionic_find("mkfifoat");
+    int (*close_)(int) = (void *)mg_bionic_find("close");
+    int (*unlink_)(const char *) = (void *)mg_bionic_find("unlink");
+    int (*rename_)(const char *, const char *) = (void *)mg_bionic_find("rename");
+    gssize (*read_)(int, void *, size_t) = (void *)mg_bionic_find("read");
+    gssize (*write_)(int, const void *, size_t) = (void *)mg_bionic_find("write");
+    int (*stat_)(const char *, void *) = (void *)mg_bionic_find("stat64");
+    int (*fstat_)(int, void *) = (void *)mg_bionic_find("fstat64");
+    int (*poll_)(void *, unsigned, int) = (void *)mg_bionic_find("poll");
+    int (*ioctl_)(int, unsigned, void *) = (void *)mg_bionic_find("ioctl");
+    int (*truncate_)(const char *, goff) = (void *)mg_bionic_find("truncate");
+    int (*umask_)(int) = (void *)mg_bionic_find("umask");
+    void *(*opendir_)(const char *) = (void *)mg_bionic_find("opendir");
+    fifo_dirent *(*readdir_)(void *) = (void *)mg_bionic_find("readdir");
+    int (*closedir_)(void *) = (void *)mg_bionic_find("closedir");
+    struct { int fd; short events, revents; } pollfd;
+    char *dir = mg_sprintf("%s/named-fifo", scratch);
+    char *path = mg_sprintf("%s/pipe", mg_fs_internal_dir());
+    char *moved = mg_sprintf("%s/moved", mg_fs_internal_dir());
+    char *previous = mg_fs_host_path(mg_fs_internal_dir());
+    int root, r = -1, w = -1, peer = -1, fresh = -1, count = -1, mask;
+    u32 st[64];
+    char got = 0;
+    say("named FIFO identity, polling and descriptor I/O");
+    if (!open_ || !make || !close_ || !unlink_ || !rename_ || !read_ || !write_ ||
+        !stat_ || !fstat_ || !poll_ || !ioctl_ || !truncate_ || !umask_ || !opendir_ || !readdir_ || !closedir_) {
+        CHECK(false);
+        free(previous);
+        free(dir);
+        free(path);
+        free(moved);
+        return;
+    }
+    CHECK(mg_path_mkdirs(dir));
+    mg_fs_mount(mg_fs_internal_dir(), dir);
+    root = open_(mg_fs_internal_dir(), 0, 0);
+    CHECK(root >= 0);
+    if (root < 0) goto done;
+    unlink_(path);
+    unlink_(moved);
+    mask = umask_(027);
+    CHECK_INT(make(root, "pipe", 0666), 0);
+    umask_(mask);
+    CHECK_INT(make(root, "pipe", 0600), -1);
+    CHECK_INT(*mg_errno_ptr(), GE_EXIST);
+    CHECK_INT(stat_(path, st), 0);
+    CHECK_INT(guest_stat_mode(st), 0010640);
+    {
+        void *listing = opendir_(mg_fs_internal_dir());
+        fifo_dirent *entry = NULL;
+        CHECK(listing != NULL);
+        if (listing) {
+            while ((entry = readdir_(listing)) != NULL && strcmp(entry->name, "pipe")) {}
+            CHECK(entry && entry->type == 1);
+            CHECK_INT(closedir_(listing), 0);
+        }
+    }
+    CHECK_INT(truncate_(path, 0), -1);
+    CHECK_INT(*mg_errno_ptr(), GE_INVAL);
+    CHECK_INT(open_(path, 04001, 0), -1);
+    CHECK_INT(*mg_errno_ptr(), GE_NXIO);
+    r = open_(path, 04000, 0);
+    CHECK(r >= 0);
+    if (r < 0) goto done;
+    CHECK_INT(read_(r, &got, 1), 0);
+    pollfd.fd = r; pollfd.events = 1; pollfd.revents = 0;
+    CHECK_INT(poll_(&pollfd, 1, 0), 0);
+    w = open_(path, 04001, 0);
+    CHECK(w >= 0);
+    if (w < 0) goto done;
+    CHECK_INT(write_(w, "A", 1), 1);
+    CHECK_INT(poll_(&pollfd, 1, 0), 1);
+    CHECK_INT(pollfd.revents, 1);
+    CHECK_INT(ioctl_(r, 0x541B, &count), 0);
+    CHECK_INT(count, 1);
+    CHECK_INT(rename_(path, moved), 0);
+    peer = open_(moved, 04002, 0);
+    CHECK(peer >= 0);
+    if (peer < 0) goto done;
+    CHECK_INT(read_(peer, &got, 1), 1);
+    CHECK_INT(got, 'A');
+    CHECK_INT(unlink_(moved), 0);
+#if MG_ARCH_ARM32
+    {
+        u32 regs[16] = {0};
+        regs[0] = (u32)root;
+        regs[1] = (u32)(mg_addr)"moved";
+        regs[2] = 0010600u;
+        regs[7] = 324;                       /* ARM mknodat */
+        CHECK_INT(mg_bionic_syscall_raw(regs), 0);
+    }
+#elif MG_GUEST_CODE
+    {
+        long args[6] = { root, (long)(mg_addr)"moved", 0010600u, 0, 0, 0 };
+        CHECK(abi_nr(324) >= 0);
+        CHECK_INT(mg_bionic_syscall(abi_nr(324), args, 0, false), 0);
+    }
+#else
+    CHECK_INT(make(root, "moved", 0600), 0);
+#endif
+    fresh = open_(moved, 04002, 0);
+    CHECK(fresh >= 0);
+    if (fresh < 0) goto done;
+    CHECK_INT(write_(w, "B", 1), 1);
+    CHECK_INT(read_(fresh, &got, 1), -1);
+    CHECK_INT(*mg_errno_ptr(), GE_AGAIN);
+    CHECK_INT(fstat_(peer, st), 0);
+    CHECK_INT(guest_stat_mode(st), 0010640);
+    CHECK_INT(read_(r, &got, 1), 1);
+    CHECK_INT(got, 'B');
+    close_(peer); peer = -1;
+    close_(w); w = -1;
+    CHECK_INT(poll_(&pollfd, 1, 0), 1);
+    CHECK_INT(pollfd.revents, 0x10);
+    close_(fresh); fresh = -1;
+    {
+        fifo_reader_test reader = { moved, open_, read_, close_, 0, -1 };
+        mg_thread *thread = mg_thread_start(read_named_fifo, &reader, 256u * 1024u, "fifo-reader");
+        CHECK(thread != NULL);
+        if (thread) {
+            u64 until = mg_time_monotonic_ns() + 2000000000ull;
+            do {
+                w = open_(moved, 04001, 0);
+                if (w >= 0) break;
+                mg_sleep_ns(1000000ull);
+            } while (mg_time_monotonic_ns() < until);
+            CHECK(w >= 0);
+            if (w < 0) w = open_(moved, 04002, 0);
+            if (w >= 0) CHECK_INT(write_(w, "W", 1), 1);
+            mg_thread_join(thread);
+            CHECK_INT(reader.count, 1);
+            CHECK_INT(reader.value, 'W');
+        }
+    }
+done:
+    if (r >= 0) close_(r);
+    if (w >= 0) close_(w);
+    if (peer >= 0) close_(peer);
+    if (fresh >= 0) close_(fresh);
+    if (root >= 0) close_(root);
+    unlink_(path);
+    unlink_(moved);
+    if (previous) mg_fs_mount(mg_fs_internal_dir(), previous);
+    free(previous);
+    free(dir);
+    free(path);
+    free(moved);
+}
+
 static void test_unlink_open(const char *scratch)
 {
     char *dir = mg_sprintf("%s/unlink-open/139141132--updating", scratch);
@@ -424,6 +679,21 @@ static void test_host(const char *scratch)
     int err = 0;
     u64 t0;
     say("host (%s)", mg_host_name());
+
+#if !MG_HOST_WINDOWS
+    {
+        const size_t size = 16u << 20;
+        const u64 before = mg_process_resident_bytes();
+        volatile u8 *resident = (volatile u8 *)mg_mem_alloc(size);
+        size_t i;
+        CHECK(before > 0 && resident != NULL);
+        if (resident) {
+            for (i = 0; i < size; i += 4096) resident[i] = 1;
+            CHECK(mg_process_resident_bytes() >= before + (8u << 20));
+            mg_mem_release((void *)resident, size);
+        }
+    }
+#endif
 
     p = (u8 *)mg_mem_reserve(1 << 20);
     CHECK(p != NULL);
@@ -1590,6 +1860,132 @@ static long sys(long arm, long a, long b, long c, long d, long e, long f)
     return g_sys(nr < 0 ? 100000 : nr, a, b, c, d, e, f);
 }
 
+static volatile i32 g_signal_test_tid;
+static void record_signal_tid(int sig)
+{
+    (void)sig;
+    mg_atomic_xchg(&g_signal_test_tid, mg_gthread_self()->tid);
+}
+
+static void *signal_test_worker(void *arg)
+{
+    volatile i32 *stop = (volatile i32 *)arg;
+    while (!*stop) mg_gwait(stop, 0, 10000000ull);
+    return NULL;
+}
+
+static void test_syscall_thread_signals(void)
+{
+    int (*create)(mg_gthread **, const void *, mg_addr, void *) =
+        (int (*)(mg_gthread **, const void *, mg_addr, void *))mg_bionic_find("pthread_create");
+    int (*join)(mg_gthread *, void **) = (int (*)(mg_gthread *, void **))mg_bionic_find("pthread_join");
+    mg_addr (*set_handler)(int, mg_addr) = (mg_addr (*)(int, mg_addr))mg_bionic_find("signal");
+    int (*tkill)(int, int) = (int (*)(int, int))mg_bionic_find("tkill");
+    int (*tgkill)(int, int, int) = (int (*)(int, int, int))mg_bionic_find("tgkill");
+    volatile i32 stop = 0;
+    mg_gthread *thread;
+    int tid, pid, i;
+    mg_addr previous;
+    const int sig = 10; /* Guest SIGUSR1. */
+    say("tkill and tgkill deliver to the named guest thread");
+    CHECK(create && join && set_handler && tkill && tgkill && g_sys);
+    if (!create || !join || !set_handler || !tkill || !tgkill || !g_sys) return;
+    pid = (int)sys(20, 0, 0, 0, 0, 0, 0);
+    if (create(&thread, NULL, (mg_addr)signal_test_worker, (void *)&stop) != 0) {
+        CHECK(false);
+        return;
+    }
+    tid = thread->tid;
+    previous = set_handler(sig, (mg_addr)record_signal_tid);
+    CHECK(tkill(tid, 0) == 0 && tgkill(pid, tid, 0) == 0 && g_signal_test_tid == 0);
+    CHECK(tgkill(pid + 1, tid, sig) == -1 && *mg_errno_ptr() == GE_SRCH && g_signal_test_tid == 0);
+    CHECK(tgkill(-1, tid, sig) == -1 && *mg_errno_ptr() == GE_INVAL);
+    CHECK(tkill(tid, 65) == -1 && *mg_errno_ptr() == GE_INVAL);
+    CHECK(sys(268, pid, tid, sig, 0, 0, 0) == 0);
+    for (i = 0; i < 1000 && !g_signal_test_tid; i++) mg_sleep_ns(1000000ull);
+    CHECK(g_signal_test_tid == tid);
+    mg_atomic_xchg(&g_signal_test_tid, 0);
+    CHECK(sys(238, tid, sig, 0, 0, 0, 0) == 0);
+    for (i = 0; i < 1000 && !g_signal_test_tid; i++) mg_sleep_ns(1000000ull);
+    CHECK(g_signal_test_tid == tid);
+    mg_atomic_xchg(&stop, 1);
+    mg_futex_wake(&stop, true);
+    CHECK(join(thread, NULL) == 0);
+    CHECK(tkill(tid, 0) == -1 && *mg_errno_ptr() == GE_SRCH);
+    set_handler(sig, previous);
+}
+
+#if !MG_HOST_WINDOWS
+typedef struct priority_check {
+    volatile i32 request, sampled;
+    int observed[2];
+} priority_check;
+
+static void *priority_worker(void *arg)
+{
+    priority_check *check = (priority_check *)arg;
+    int i;
+    mg_atomic_xchg(&check->sampled, 1);
+    for (i = 0; i < 2; i++) {
+        int request;
+        do {
+            request = mg_atomic_add(&check->request, 0);
+            if (request <= i) mg_gwait(&check->request, request, 10000000ull);
+        } while (request <= i);
+        if (request == 3) break;
+        check->observed[i] = sched_getscheduler(0);
+        mg_atomic_xchg(&check->sampled, i + 2);
+    }
+    return NULL;
+}
+
+static bool wait_priority_sample(priority_check *check, int expected)
+{
+    int retry;
+    for (retry = 0; retry < 1000 && mg_atomic_add(&check->sampled, 0) < expected; retry++) mg_sleep_ns(1000000ull);
+    return mg_atomic_add(&check->sampled, 0) >= expected;
+}
+
+static void test_thread_priority(void)
+{
+    int (*create)(mg_gthread **, const void *, mg_addr, void *) = (void *)mg_bionic_find("pthread_create");
+    int (*join)(mg_gthread *, void **) = (void *)mg_bionic_find("pthread_join");
+    int (*set)(int, int, int) = (void *)mg_bionic_find("setpriority");
+    int (*get)(int, int) = (void *)mg_bionic_find("getpriority");
+    priority_check check = {0};
+    mg_gthread *thread;
+    int tid, nice = 0;
+    say("guest thread priority changes the named Linux thread and can be restored");
+    if (!create || !join || !set || !get || create(&thread, NULL, (mg_addr)priority_worker, &check)) {
+        CHECK(false);
+        return;
+    }
+    tid = thread->tid;
+    if (wait_priority_sample(&check, 1)) {
+        CHECK(!mg_gthread_thread_nice(tid, mg_thread_current(), &nice, false));
+        CHECK_INT(set(0, tid, 50), 0);
+        CHECK_INT(get(0, tid), 19);
+        mg_atomic_xchg(&check.request, 1);
+        mg_futex_wake(&check.request, true);
+        if (wait_priority_sample(&check, 2)) {
+            CHECK_INT(check.observed[0], SCHED_BATCH);
+            CHECK_INT(set(0, tid, -8), 0);
+            CHECK_INT(get(0, tid), -8);
+            mg_atomic_xchg(&check.request, 2);
+            mg_futex_wake(&check.request, true);
+            if (wait_priority_sample(&check, 3)) {
+                CHECK_INT(check.observed[1], SCHED_OTHER);
+                CHECK_INT(get(0, 0), 0);
+            } else CHECK(false);
+        } else CHECK(false);
+    } else CHECK(false);
+    mg_atomic_xchg(&check.request, 3);
+    mg_futex_wake(&check.request, true);
+    CHECK_INT(join(thread, NULL), 0);
+    CHECK(!mg_gthread_thread_nice(tid, NULL, &nice, false));
+}
+#endif
+
 /*
  * syscall() by number for pipes, epoll and eventfd, as Discord's media engine made its event loop (it said "syscall(359) is
  * not supported", and 357, 356, 351): each gives a descriptor that works -- a byte through the pipe, the eventfd's count,
@@ -1643,6 +2039,64 @@ static void test_syscall_fds(const char *scratch)
 #endif
     b = 0;
     CHECK(read_(fds[0], &b, 1) == 1 && b == 42);
+    /* umask by number, as Go's syscall.Umask asks (Haven's rclone ended on -ENOSYS taken for a mask, issue #42): the mask before. */
+    say("syscall() by number: umask");
+    CHECK(sys(60, 027, 0, 0, 0, 0, 0) == 022 && sys(60, 022, 0, 0, 0, 0, 0) == 027);
+    say("sched_getcpu and getcpu report the current processor");
+    {
+        int (*current_cpu)(void) = (int (*)(void))mg_bionic_find("sched_getcpu");
+        int before = mg_cpu_current();
+        int reported = current_cpu ? current_cpu() : -1;
+        int after = mg_cpu_current();
+        u32 cpu = UINT32_MAX, node = UINT32_MAX;
+        CHECK(reported >= 0 && (before != after || reported == before));
+        if (abi_nr(345) >= 0) {
+            before = mg_cpu_current();
+            CHECK(sys(345, (long)(mg_addr)&cpu, (long)(mg_addr)&node, 0, 0, 0, 0) == 0);
+            after = mg_cpu_current();
+            CHECK(cpu != UINT32_MAX && node == 0 && (before != after || cpu == (u32)before));
+            CHECK(sys(345, 0, 0, 0, 0, 0, 0) == 0);
+#if !MG_HOST_WINDOWS
+            CHECK(sys(345, 1, 0, 0, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_FAULT);
+#endif
+        }
+    }
+    {
+        /*
+         * Edge-triggered: every write into an eventfd or a pipe is a new edge, whether or not it was read, as Linux wakes an
+         * EPOLLET waiter at each write. mio, tokio's event loop, wakes itself so, through an eventfd it never reads: only
+         * its first wake was reported, and Pebrel's SSH sessions took keys late and timed out (issue #31).
+         */
+        typedef int (*epoll_create1_fn)(int);
+        typedef int (*epoll_ctl_fn)(int, int, int, void *);
+        typedef int (*epoll_wait_fn)(int, void *, int, int);
+        typedef int (*eventfd_fn)(unsigned, int);
+        typedef int (*pipe_fn)(int *);
+        epoll_create1_fn epoll_create1_ = (epoll_create1_fn)mg_bionic_find("epoll_create1");
+        epoll_ctl_fn epoll_ctl_ = (epoll_ctl_fn)mg_bionic_find("epoll_ctl");
+        epoll_wait_fn epoll_wait_ = (epoll_wait_fn)mg_bionic_find("epoll_wait");
+        eventfd_fn eventfd_ = (eventfd_fn)mg_bionic_find("eventfd");
+        pipe_fn pipe_ = (pipe_fn)mg_bionic_find("pipe");
+        u64 et[2] = { 0x80000001u /* EPOLLIN | EPOLLET, data 0 */, 0 }, seen[8];
+        int e2 = -1, efd = -1, pp[2] = { -1, -1 };
+        say("epoll: EPOLLET's edge at every write into an eventfd or a pipe");
+        CHECK(epoll_create1_ && epoll_ctl_ && epoll_wait_ && eventfd_ && pipe_);
+        if (epoll_create1_ && epoll_ctl_ && epoll_wait_ && eventfd_ && pipe_) {
+            e2 = epoll_create1_(0);
+            efd = eventfd_(0, 0);
+            CHECK(e2 >= 0 && efd >= 0 && pipe_(pp) == 0);
+            CHECK(epoll_ctl_(e2, 1, efd, et) == 0 && epoll_ctl_(e2, 1, pp[0], et) == 0 && epoll_wait_(e2, seen, 2, 0) == 0);
+            CHECK(write_(efd, &one, 8) == 8 && epoll_wait_(e2, seen, 2, 0) == 1 && epoll_wait_(e2, seen, 2, 0) == 0);
+            CHECK(write_(efd, &one, 8) == 8 && epoll_wait_(e2, seen, 2, 0) == 1 && epoll_wait_(e2, seen, 2, 0) == 0);
+            b = 7;
+            CHECK(write_(pp[1], &b, 1) == 1 && epoll_wait_(e2, seen, 2, 0) == 1 && epoll_wait_(e2, seen, 2, 0) == 0);
+            CHECK(write_(pp[1], &b, 1) == 1 && epoll_wait_(e2, seen, 2, 0) == 1 && epoll_wait_(e2, seen, 2, 0) == 0);
+            if (e2 >= 0) close_(e2);
+            if (efd >= 0) close_(efd);
+            if (pp[0] >= 0) close_(pp[0]);
+            if (pp[1] >= 0) close_(pp[1]);
+        }
+    }
     if (ep >= 0) close_(ep);
     close_(fds[0]);
     close_(fds[1]);
@@ -1953,6 +2407,118 @@ static void test_host_fonts(const char *scratch)
     free(font);
     free(gone);
     free(made);
+}
+
+/*
+ * Android's own names of its fonts for Chinese, Japanese and Korean under the root's fonts (bionic/mg_libc_io.c,
+ * k_android_font_names; issue #25: Shattered Pixel Dungeon opens /system/fonts/NotoSansSC-Regular.otf and the rest by path and
+ * drew no Chinese): each the first of the host's fonts for that language, opened, stat'ed and listed as any file of the root;
+ * DroidSansFallback.ttf the Simplified Chinese one; a name the root has a file of its own by kept as the root's; none for a
+ * language the host has no font of, and no NotoSansCJK-Regular.ttc, whose faces by number no file of the host's has.
+ */
+static void test_host_font_names(const char *scratch)
+{
+    typedef int (*open_fn)(const char *, int, int);
+    typedef gssize (*read_fn)(int, void *, size_t);
+    typedef int (*close_fn)(int);
+    typedef int (*stat_fn)(const char *, void *);
+    typedef void *(*opendir_fn)(const char *);
+    typedef int (*closedir_fn)(void *);
+    typedef struct t_dirent {
+        u64 d_ino;
+        i64 d_off;
+        u16 d_reclen;
+        u8 d_type;
+        char d_name[256];
+    } t_dirent;
+    typedef t_dirent *(*readdir_fn)(void *);
+    static const struct {
+        const char *name;
+        char first;                        /* the first byte of the file it is: 'S' Simplified, 'T' Traditional, 'K' Korean, 'R' the root's; 0 none */
+    } want[] = {
+        { "NotoSansSC-Regular.otf", 'S' }, { "NotoSansHans-Regular.otf", 'R' }, { "NotoSansTC-Regular.otf", 'T' }, { "NotoSansHant-Regular.otf", 'T' },
+        { "NotoSansJP-Regular.otf", 0 }, { "NotoSansKR-Regular.otf", 'K' }, { "DroidSansFallback.ttf", 'S' }, { "DroidSansFallbackFull.ttf", 'S' },
+        { "NotoSansCJK-Regular.ttc", 0 }, { "Roboto-Regular.ttf", 'R' },
+    };
+    open_fn open_ = (open_fn)mg_bionic_find("open");
+    read_fn read_ = (read_fn)mg_bionic_find("read");
+    close_fn close_ = (close_fn)mg_bionic_find("close");
+    stat_fn stat_ = (stat_fn)mg_bionic_find("stat");
+    opendir_fn opendir_ = (opendir_fn)mg_bionic_find("opendir");
+    readdir_fn readdir_ = (readdir_fn)mg_bionic_find("readdir");
+    closedir_fn closedir_ = (closedir_fn)mg_bionic_find("closedir");
+    char *root = mg_sprintf("%s/names-root", scratch), *etc = mg_sprintf("%s/names-root/etc", scratch), *fonts_dir = mg_sprintf("%s/names-root/fonts", scratch);
+    char *list = mg_sprintf("%s/names-root/etc/fonts.xml", scratch), *made = mg_sprintf("%s/fonts-made/names.xml", scratch);
+    char *sc = mg_sprintf("%s/host fonts/msyh.ttc", scratch), *tc = mg_sprintf("%s/host fonts/msjh.ttc", scratch), *ko = mg_sprintf("%s/host fonts/malgun.ttf", scratch);
+    char *hans = mg_sprintf("%s/names-root/fonts/NotoSansHans-Regular.otf", scratch), *roboto = mg_sprintf("%s/names-root/fonts/Roboto-Regular.ttf", scratch);
+    char *host_dir = mg_sprintf("%s/host fonts", scratch), said[200], guest[200];
+    static const char root_list[] = "<familyset version=\"23\">\n</familyset>\n";
+    mg_fs_font fonts[4];
+    u8 st[256];
+    int i, n, listed = 0, wanted = 0;
+    say("fonts: Android's names of its fonts for Chinese, Japanese and Korean are the host's fonts of those languages");
+    CHECK(open_ && read_ && close_ && stat_ && opendir_ && readdir_ && closedir_);
+    if (!open_ || !read_ || !close_ || !stat_ || !opendir_ || !readdir_ || !closedir_) return;
+    CHECK(mg_path_mkdirs(etc) && mg_path_mkdirs(fonts_dir) && mg_path_mkdirs(host_dir));
+    CHECK(mg_file_write_all(list, root_list, sizeof(root_list) - 1));
+    CHECK(mg_file_write_all(sc, "S-font", 6) && mg_file_write_all(tc, "T-font", 6) && mg_file_write_all(ko, "K-font", 6));
+    CHECK(mg_file_write_all(hans, "R-font", 6) && mg_file_write_all(roboto, "R-font", 6));
+    /* The root as /system is: its folder mounted, and the host's fonts given as the shell gives them (Microsoft YaHei UI is face 1). */
+    mg_fs_mount("/names-test", root);
+    fonts[0].path = sc, fonts[0].index = 1, fonts[0].langs = "zh-Hans";
+    fonts[1].path = tc, fonts[1].index = 1, fonts[1].langs = "zh-Hant zh-Bopo";
+    fonts[2].path = ko, fonts[2].index = 0, fonts[2].langs = "ko";
+    fonts[3].path = tc, fonts[3].index = 0, fonts[3].langs = "und-Hani zh-Hans";
+    n = mg_fs_host_fonts("/names-test", list, made, fonts, 4, said, sizeof(said));
+    CHECK_INT(n, 4);
+    for (i = 0; i < (int)MG_COUNT(want); i++) {
+        char got[8];
+        gssize r = -1;
+        int fd;
+        snprintf(guest, sizeof(guest), "/names-test/fonts/%s", want[i].name);
+        fd = open_(guest, 0, 0);
+        memset(got, 0, sizeof(got));
+        if (fd >= 0) {
+            r = read_(fd, got, 6);
+            close_(fd);
+        }
+        if (want[i].first) CHECK(fd >= 0 && r == 6 && got[0] == want[i].first && stat_(guest, st) == 0);
+        else CHECK(fd < 0 && stat_(guest, st) != 0);
+        say("  %s: %s", want[i].name, fd >= 0 ? got : "none");
+    }
+    /* The listing of the root's fonts has each name that is there, once. */
+    {
+        void *d = opendir_("/names-test/fonts");
+        t_dirent *e;
+        CHECK(d != NULL);
+        while (d && (e = readdir_(d)) != NULL) {
+            for (i = 0; i < (int)MG_COUNT(want); i++)
+                if (!strcmp(e->d_name, want[i].name)) {
+                    listed++;
+                    CHECK(want[i].first != 0);
+                }
+        }
+        if (d) closedir_(d);
+        for (i = 0; i < (int)MG_COUNT(want); i++)
+            if (want[i].first) wanted++;
+        CHECK_INT(listed, wanted);
+    }
+    /* The fonts are the host's own files, and are not written. */
+    *mg_errno_ptr() = 0;
+    i = open_("/names-test/fonts/NotoSansSC-Regular.otf", 02, 0);
+    CHECK(i < 0 && *mg_errno_ptr() == GE_ROFS);
+    if (i >= 0) close_(i);
+    free(root);
+    free(etc);
+    free(fonts_dir);
+    free(list);
+    free(made);
+    free(sc);
+    free(tc);
+    free(ko);
+    free(hans);
+    free(roboto);
+    free(host_dir);
 }
 
 /*
@@ -2417,6 +2983,82 @@ static void test_libc_gaps(const char *scratch)
 {
     enum { EXT = 1, ICASE = 2, NOSUB = 4, NEWLINE = 8 };
     char out[96];
+    say("directory-relative libc APIs use their directory descriptors");
+    {
+        typedef struct { u64 ino; i64 off; u16 reclen; u8 type; char name[256]; } t_dirent;
+        int (*open_)(const char *, int, ...) = (int (*)(const char *, int, ...))mg_bionic_find("open");
+        int (*close_)(int) = (int (*)(int))mg_bionic_find("close");
+        int (*mkdirat_)(int, const char *, int) = (int (*)(int, const char *, int))mg_bionic_find("mkdirat");
+        int (*renameat_)(int, const char *, int, const char *) = (int (*)(int, const char *, int, const char *))mg_bionic_find("renameat");
+        int (*unlinkat_)(int, const char *, int) = (int (*)(int, const char *, int))mg_bionic_find("unlinkat");
+        int (*fstatat_)(int, const char *, void *, int) = (int (*)(int, const char *, void *, int))mg_bionic_find("fstatat64");
+        int (*fchownat_)(int, const char *, int, int, int) = (int (*)(int, const char *, int, int, int))mg_bionic_find("fchownat");
+        int (*scandirat_)(int, const char *, t_dirent ***, mg_addr, mg_addr) =
+            (int (*)(int, const char *, t_dirent ***, mg_addr, mg_addr))mg_bionic_find("scandirat");
+        int (*linkat_)(int, const char *, int, const char *, int) =
+            (int (*)(int, const char *, int, const char *, int))mg_bionic_find("linkat");
+        int (*symlinkat_)(const char *, int, const char *) = (int (*)(const char *, int, const char *))mg_bionic_find("symlinkat");
+        gssize (*readlinkat_)(int, const char *, char *, size_t) =
+            (gssize (*)(int, const char *, char *, size_t))mg_bionic_find("readlinkat");
+        const char *root = "/data/data/megler.at.test";
+        char *dir = mg_sprintf("%s/at", scratch);
+        int a = -1, b = -1, file = -1;
+        u64 st[32];
+        char link[64];
+        CHECK(open_ && close_ && mkdirat_ && renameat_ && unlinkat_ && fstatat_ && fchownat_ && scandirat_ && linkat_ && symlinkat_);
+        CHECK(readlinkat_ && readlinkat_(-1, "target", link, sizeof(link)) == -1 && *mg_errno_ptr() == GE_BADF);
+        if (open_ && close_ && mkdirat_ && renameat_ && unlinkat_ && fstatat_ && fchownat_ && scandirat_ && linkat_ && symlinkat_) {
+            CHECK(mg_path_mkdirs(dir));
+            mg_fs_mount(root, dir);
+            CHECK(mkdirat_(-1, "/data/data/megler.at.test/a", 0700) == 0);
+            CHECK(mkdirat_(-1, "b", 0700) == -1 && *mg_errno_ptr() == GE_BADF);
+            a = open_("/data/data/megler.at.test/a", 0);
+            CHECK(a >= 0);
+            if (a >= 0) {
+                CHECK(mkdirat_(a, "b", 0700) == 0);
+                b = open_("/data/data/megler.at.test/a/b", 0);
+                file = open_("/data/data/megler.at.test/a/source", 0x42, 0600);
+                CHECK(b >= 0 && file >= 0);
+                if (b >= 0 && file >= 0) {
+                    t_dirent **entries = NULL;
+                    int count, i;
+                    bool found = false;
+                    CHECK(mkdirat_(file, "child", 0700) == -1 && *mg_errno_ptr() == GE_NOTDIR);
+                    CHECK(fstatat_(file, "", st, 0x1000) == 0 && (guest_stat_mode(st) & 0170000u) == 0100000u);
+                    close_(file);
+                    file = -1;
+                    CHECK(renameat_(a, "source", b, "target") == 0);
+                    CHECK(fstatat_(a, "source", st, 0) == -1 && *mg_errno_ptr() == GE_NOENT);
+                    CHECK(fchownat_(b, "target", -1, -1, 0) == 0);
+                    CHECK(fchownat_(a, "target", -1, -1, 0) == -1 && *mg_errno_ptr() == GE_NOENT);
+#if MG_GUEST_CODE && !MG_ARCH_ARM32
+                    if (abi_nr(325) >= 0) {
+                        long args[6] = { b, (long)(mg_addr)"target", -1, -1, 1, 0 };
+                        CHECK(mg_bionic_syscall(abi_nr(325), args, 0, false) == -GE_INVAL);
+                    }
+#endif
+                    count = scandirat_(a, "b", &entries, 0, 0);
+                    for (i = 0; i < count; i++) {
+                        if (!strcmp(entries[i]->name, "target")) found = true;
+                        mg_g_free(entries[i]);
+                    }
+                    if (entries) mg_g_free(entries);
+                    CHECK(count > 0 && found);
+                    CHECK(linkat_(b, "target", -1, "other", 0) == -1 && *mg_errno_ptr() == GE_BADF);
+                    CHECK(symlinkat_("target", b, "other") == -1 && *mg_errno_ptr() == GE_PERM);
+                    CHECK(unlinkat_(b, "target", 1) == -1 && *mg_errno_ptr() == GE_INVAL);
+                    CHECK(unlinkat_(b, "target", 0) == 0);
+                }
+                if (file >= 0) close_(file);
+                if (b >= 0) close_(b);
+                CHECK(unlinkat_(a, "b", 0x200) == 0);
+                close_(a);
+            }
+            CHECK(unlinkat_(-1, "/data/data/megler.at.test/a", 0x200) == 0);
+        }
+        free(dir);
+    }
+
     say("regcomp and regexec: extended and basic, the leftmost longest, subexpressions, classes, flags, errors");
     CHECK(regex_run("a|ab", EXT, "xxab", 0, out, sizeof(out)) == 0 && !strncmp(out, "2-4", 3));
     CHECK(regex_run("^([a-z]+)@([a-z]+)\\.com$", EXT, "bob@mail.com", 0, out, sizeof(out)) == 0 && !strcmp(out, "0-12 0-3 4-8"));
@@ -2511,7 +3153,7 @@ static void test_libc_gaps(const char *scratch)
         }
     }
 
-    say("j0 and j1, eventfd_read and eventfd_write, fchmodat");
+    say("j0 and j1, erfcl and its like, eventfd_read and eventfd_write, eventfd and memfd_create refusing unknown flags, fchmodat");
     {
         typedef gdouble (*d_fn)(gdouble);                /* (as guest code calls them: softfp's bits on 32-bit ARM) */
         typedef int (*eventfd_fn)(unsigned, int);
@@ -2537,12 +3179,66 @@ static void test_libc_gaps(const char *scratch)
 #undef J0
 #undef J1
         }
+        {
+            /* The long double ones (imo Lite's call engine, libimostream.so, imports erfcl): gldouble, computed in double. */
+            typedef gldouble (*l_fn)(gldouble);
+            l_fn erfl_ = (l_fn)mg_bionic_find("erfl"), erfcl_ = (l_fn)mg_bionic_find("erfcl");
+            l_fn tgammal_ = (l_fn)mg_bionic_find("tgammal"), lgammal_ = (l_fn)mg_bionic_find("lgammal");
+            CHECK(erfl_ && erfcl_ && tgammal_ && lgammal_);
+            if (erfl_ && erfcl_ && tgammal_ && lgammal_) {
+#define L(fn, x) mg_gld(fn(mg_gldb(x)))
+                CHECK(fabs(L(erfcl_, 0.5) - 0.4795001221869535) < 1e-12 && fabs(L(erfl_, 0.5) - 0.5204998778130465) < 1e-12);
+                CHECK(L(erfcl_, 0.0) == 1.0 && fabs(L(erfcl_, -2.0) - 1.9953222650189527) < 1e-12);
+                CHECK(fabs(L(tgammal_, 5.0) - 24.0) < 1e-9 && fabs(L(lgammal_, 10.0) - 12.801827480081469) < 1e-9);
+#undef L
+            }
+        }
         if (eventfd_ && efd_read && efd_write && close_) {
+            typedef int (*memfd_fn)(const char *, unsigned);
+            typedef long (*syscall_fn)(long, ...);
+            memfd_fn memfd_ = (memfd_fn)mg_bionic_find("memfd_create");
+            syscall_fn syscall_ = (syscall_fn)mg_bionic_find("syscall");
             fd = eventfd_(0, 0);
             CHECK(fd >= 0 && efd_write(fd, 5) == 0 && efd_write(fd, 2) == 0 && efd_read(fd, &v) == 0 && v == 7);
             if (fd >= 0) close_(fd);
+            /*
+             * Flags the kernel does not know are refused with EINVAL, as Linux refuses them: Chrome's Mojo asks
+             * eventfd2(0, ~0) and memfd_create("", ~0) whether the kernel has them and CHECKs that the answer is EINVAL.
+             */
+            CHECK(eventfd_(0, ~0) == -1 && *mg_errno_ptr() == 22);
+            fd = eventfd_(0, 1 | 04000 | 02000000);         /* EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC */
+            CHECK(fd >= 0);
+            if (fd >= 0) close_(fd);
+            CHECK(memfd_ && syscall_);
+            if (memfd_ && syscall_) {
+                CHECK(memfd_("", ~0u) == -1 && *mg_errno_ptr() == 22);
+                /* (By its number too, as Mojo calls it: 385 on 32-bit ARM.) */
+                if (MG_ARCH_ARM32) CHECK(syscall_(385, "", ~0u) == -1 && *mg_errno_ptr() == 22 && syscall_(356, 0, ~0) == -1 && *mg_errno_ptr() == 22);
+                fd = memfd_("mojo_channel_linux", 1 | 2);     /* MFD_CLOEXEC | MFD_ALLOW_SEALING */
+                CHECK(fd >= 0);
+                if (fd >= 0) close_(fd);
+            }
         }
         if (fchmodat_) CHECK(fchmodat_(-100, "/syscall-files/log.gz", 0644, 0) == 0 && fchmodat_(-100, "/syscall-files/none", 0644, 0) == -1);
+    }
+
+    say("getresuid, getresgid and getdtablesize report the guest identity and file limit");
+    {
+        typedef int (*getres_fn)(u32 *, u32 *, u32 *);
+        struct { gulong cur, max; } lim;
+        int (*getlimit)(int, void *) = (int (*)(int, void *))mg_bionic_find("getrlimit");
+        int (*tablesize)(void) = (int (*)(void))mg_bionic_find("getdtablesize");
+        int (*uid)(void) = (int (*)(void))mg_bionic_find("getuid");
+        int (*gid)(void) = (int (*)(void))mg_bionic_find("getgid");
+        getres_fn users = (getres_fn)mg_bionic_find("getresuid"), groups = (getres_fn)mg_bionic_find("getresgid");
+        u32 real, effective, saved;
+        CHECK(getlimit && tablesize && uid && gid && users && groups);
+        if (getlimit && tablesize && uid && gid && users && groups) {
+            CHECK(getlimit(7, &lim) == 0 && tablesize() == (int)lim.cur);
+            CHECK(users(&real, &effective, &saved) == 0 && real == (u32)uid() && real == effective && real == saved);
+            CHECK(groups(&real, &effective, &saved) == 0 && real == (u32)gid() && real == effective && real == saved);
+            CHECK(users(NULL, &effective, &saved) == -1 && *mg_errno_ptr() == GE_FAULT);
+        }
     }
 
     say("getgrgid, getgrnam and initgroups: the app's one group, none other (Jetpack Joyride's libmortargame.so imports them)");
@@ -2672,6 +3368,171 @@ static void test_libc_gaps(const char *scratch)
             CHECK(killpg_(0, 0) == 0 && killpg_(getpgid_(0), 0) == 0);
             CHECK(killpg_(getpgid_(0) + 1, 0) == -1 && *errno_() == GE_SRCH);
             CHECK(killpg_(-1, 0) == -1 && *errno_() == GE_INVAL);
+        }
+    }
+
+    say("time64: UTC and local calendar dates past 2038");
+    {
+        typedef struct { int sec, min, hour, mday, mon, year, wday, yday, isdst; glong gmtoff; const char *zone; } t_tm;
+        const i64 epoch = 2208988800ll; /* 2040-01-01 00:00:00 UTC */
+        t_tm *(*utc)(const i64 *) = (t_tm *(*)(const i64 *))mg_bionic_find("gmtime64");
+        t_tm *(*local)(const i64 *) = (t_tm *(*)(const i64 *))mg_bionic_find("localtime64");
+        char *(*asc)(const t_tm *) = (char *(*)(const t_tm *))mg_bionic_find("asctime64");
+        char *(*asc_r)(const t_tm *, char *) = (char *(*)(const t_tm *, char *))mg_bionic_find("asctime64_r");
+        char *(*ctime_fn)(const i64 *) = (char *(*)(const i64 *))mg_bionic_find("ctime64");
+        char *(*ctime_r_fn)(const i64 *, char *) = (char *(*)(const i64 *, char *))mg_bionic_find("ctime64_r");
+        i64 (*timelocal_fn)(t_tm *) = (i64 (*)(t_tm *))mg_bionic_find("timelocal64");
+        CHECK(utc && local && asc && asc_r && ctime_fn && ctime_r_fn && timelocal_fn);
+        if (utc && local && asc && asc_r && ctime_fn && ctime_r_fn && timelocal_fn) {
+            t_tm *u = utc(&epoch), *l = local(&epoch);
+            char text[32], expected[32];
+            CHECK(u && u->year == 140 && u->mon == 0 && u->mday == 1 && u->hour == 0 && u->wday == 0);
+            if (u) {
+                CHECK(!strcmp(asc(u), "Sun Jan  1 00:00:00 2040\n"));
+                CHECK(asc_r(u, text) == text && !strcmp(text, "Sun Jan  1 00:00:00 2040\n"));
+            }
+            CHECK(l != NULL);
+            if (l) {
+                CHECK(asc_r(l, expected) == expected);
+                CHECK(ctime_r_fn(&epoch, text) == text && !strcmp(text, expected));
+                CHECK(!strcmp(ctime_fn(&epoch), expected));
+                CHECK(timelocal_fn(l) == epoch);
+            }
+        }
+    }
+
+    say("strptime: an HTTP date, the composite and the twelve-hour conversions, what follows from a date; __pwrite_chk, f*xattr, tmpnam");
+    {
+        typedef struct { int sec, min, hour, mday, mon, year, wday, yday, isdst; glong gmtoff; const char *zone; } t_tm;
+        typedef char *(*strptime_fn)(const char *, const char *, t_tm *);
+        typedef gtime (*timegm_fn)(t_tm *);
+        typedef gssize (*pwrite_chk_fn)(int, const void *, size_t, goff, size_t);
+        typedef gssize (*pread_fn)(int, void *, size_t, goff);
+        typedef int (*open_fn)(const char *, int, int);
+        typedef int (*close_fn)(int);
+        typedef gssize (*fsetx_fn)(int, const char *, const void *, size_t, int);
+        typedef gssize (*fgetx_fn)(int, const char *, void *, size_t);
+        typedef int (*fremovex_fn)(int, const char *);
+        typedef char *(*tmpnam_fn)(char *);
+        typedef int *(*errno_fn)(void);
+        strptime_fn strptime_ = (strptime_fn)mg_bionic_find("strptime");
+        timegm_fn timegm_ = (timegm_fn)mg_bionic_find("timegm");
+        pwrite_chk_fn pwrite_chk_ = (pwrite_chk_fn)mg_bionic_find("__pwrite_chk");
+        pread_fn pread_ = (pread_fn)mg_bionic_find("pread");
+        open_fn open_ = (open_fn)mg_bionic_find("open");
+        close_fn close_ = (close_fn)mg_bionic_find("close");
+        fsetx_fn fsetx_ = (fsetx_fn)mg_bionic_find("fsetxattr");
+        fgetx_fn fgetx_ = (fgetx_fn)mg_bionic_find("fgetxattr");
+        fremovex_fn fremovex_ = (fremovex_fn)mg_bionic_find("fremovexattr");
+        tmpnam_fn tmpnam_ = (tmpnam_fn)mg_bionic_find("tmpnam");
+        errno_fn errno_ = (errno_fn)mg_bionic_find("__errno");
+        t_tm tm;
+        const char *end;
+        char buf[16], first[64], own[64];
+        int fd;
+        CHECK(strptime_ && mg_bionic_find("strptime_l") && timegm_ && pwrite_chk_ && pread_ && open_ && close_ && fsetx_ && fgetx_ && fremovex_ &&
+              mg_bionic_find("flistxattr") && tmpnam_ && errno_);
+        if (strptime_ && timegm_) {
+            /* The Date header of an HTTP answer (RFC 1123), as Google Drive reads it: the whole text, and the day of the
+               week and of the year worked out from the date. */
+            memset(&tm, 0, sizeof(tm));
+            tm.wday = 9;
+            end = strptime_("Tue, 17 Nov 2026 08:06:45 GMT", "%a, %d %b %Y %H:%M:%S GMT", &tm);
+            CHECK(end && !*end && tm.year == 126 && tm.mon == 10 && tm.mday == 17 && tm.hour == 8 && tm.min == 6 && tm.sec == 45);
+            CHECK(tm.wday == 2 && tm.yday == 320 && timegm_(&tm) == (gtime)1794902805);
+            /* An offset from UTC, with and without a colon, and Z; the zone's name. */
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("2026-11-17T08:06:45+0300", "%Y-%m-%dT%H:%M:%S%z", &tm);
+            CHECK(end && !*end && tm.gmtoff == 10800 && tm.year == 126 && tm.mon == 10 && tm.mday == 17);
+            end = strptime_("-05:30|", "%z", &tm);
+            CHECK(end && *end == '|' && tm.gmtoff == -19800);
+            tm.gmtoff = 7;
+            end = strptime_("12:00 Z 13:01 UTC", "%H:%M %z %H:%M %Z", &tm);
+            CHECK(end && !*end && tm.gmtoff == 0 && tm.hour == 13 && tm.min == 1 && tm.zone && !strcmp(tm.zone, "UTC"));
+            CHECK(strptime_("+3", "%z", &tm) == NULL && strptime_("+0560", "%z", &tm) == NULL);
+            /* The composite conversions; a leap second; the names whole and in lower case; spaces of the format for any of the text's. */
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("1999-12-31 23:59:60", "%F %T", &tm);
+            CHECK(end && !*end && tm.year == 99 && tm.mon == 11 && tm.mday == 31 && tm.hour == 23 && tm.min == 59 && tm.sec == 60 && tm.wday == 5 &&
+                  tm.yday == 364);
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("friday   december 31 23:59 1999x", "%A %B %d %R %Y", &tm);
+            CHECK(end && *end == 'x' && tm.year == 99 && tm.mon == 11 && tm.mday == 31 && tm.hour == 23 && tm.min == 59 && tm.wday == 5);
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("Thu Feb 29 01:02:03 2024", "%c", &tm);
+            CHECK(end && !*end && tm.year == 124 && tm.mon == 1 && tm.mday == 29 && tm.hour == 1 && tm.min == 2 && tm.sec == 3 && tm.wday == 4 && tm.yday == 59);
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("11/17/26", "%D", &tm);
+            CHECK(end && !*end && tm.year == 126 && tm.mon == 10 && tm.mday == 17 && tm.wday == 2);
+            /* Two digits of a year alone and with their century; the year's day gives the month and its day. */
+            memset(&tm, 0, sizeof(tm));
+            CHECK(strptime_("01/02/69", "%d/%m/%y", &tm) && tm.year == 69 && tm.mon == 1 && tm.mday == 1 && tm.wday == 6 && tm.yday == 31);
+            CHECK(strptime_("01/02/68", "%d/%m/%y", &tm) && tm.year == 168 && tm.wday == 3);
+            memset(&tm, 0, sizeof(tm));
+            CHECK(strptime_("2026", "%C%y", &tm) && tm.year == 126);
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("2024 060", "%Y %j", &tm);
+            CHECK(end && !*end && tm.year == 124 && tm.yday == 59 && tm.mon == 1 && tm.mday == 29 && tm.wday == 4);
+            /* The twelve-hour clock, its half before or after the hour. */
+            memset(&tm, 0, sizeof(tm));
+            CHECK(strptime_("12:05 am", "%I:%M %p", &tm) && tm.hour == 0 && tm.min == 5);
+            CHECK(strptime_("12:05 PM", "%I:%M %p", &tm) && tm.hour == 12);
+            CHECK(strptime_("PM 7:30", "%p %I:%M", &tm) && tm.hour == 19 && tm.min == 30);
+            CHECK(strptime_("07:30:15 AM", "%r", &tm) && tm.hour == 7 && tm.sec == 15);
+            /* A day of one digit after spaces, a literal '%', and where the text stops being read. */
+            memset(&tm, 0, sizeof(tm));
+            end = strptime_("sep  5 %rest", "%b %e%n%%", &tm);
+            CHECK(end && !strcmp(end, "rest") && tm.mon == 8 && tm.mday == 5);
+            /* What does not match is NULL: a number out of its limits, no such name, another separator, a conversion unknown, a format ending in '%'. */
+            CHECK(strptime_("32", "%d", &tm) == NULL && strptime_("Xyz", "%a", &tm) == NULL && strptime_("2026/11", "%Y-%m", &tm) == NULL);
+            CHECK(strptime_("5", "%Q", &tm) == NULL && strptime_("5", "%d%", &tm) == NULL && strptime_("", "%d", &tm) == NULL);
+        }
+        mg_fs_mount("/syscall-files", scratch);
+        if (pwrite_chk_ && pread_ && open_ && close_ && fsetx_ && fgetx_ && fremovex_ && errno_) {
+            fd = open_("/syscall-files/chk.bin", 2 | 0100 | 01000, 0600);
+            CHECK(fd >= 0 && pwrite_chk_(fd, "abcdef", 6, 0, 6) == 6 && pwrite_chk_(fd, "XY", 2, 2, 2) == 2);
+            memset(buf, 0, sizeof(buf));
+            CHECK(pread_(fd, buf, 6, 0) == 6 && !memcmp(buf, "abXYef", 6));
+            /* No extended attributes on these files, by a descriptor as by a path. */
+            *errno_() = 0;
+            CHECK(fsetx_(fd, "user.megler", "x", 1, 0) == -1 && *errno_() == GE_OPNOTSUPP);
+            *errno_() = 0;
+            CHECK(fgetx_(fd, "user.megler", buf, sizeof(buf)) == -1 && *errno_() == GE_OPNOTSUPP);
+            *errno_() = 0;
+            CHECK(fremovex_(fd, "user.megler") == -1 && *errno_() == GE_OPNOTSUPP);
+            if (fd >= 0) close_(fd);
+        }
+        if (tmpnam_) {
+            /* A name no file has under the temporary directory: in the function's own buffer, then in the caller's, another one. */
+            char *name = tmpnam_(NULL);
+            CHECK(name && !strncmp(name, "/data/local/tmp/tmp.", 20) && strlen(name) == 30);
+            snprintf(first, sizeof(first), "%s", name ? name : "");
+            CHECK(tmpnam_(own) == own && !strncmp(own, "/data/local/tmp/tmp.", 20) && strcmp(own, first) != 0);
+        }
+        if (open_ && close_ && mg_bionic_find("read")) {
+            /* /proc/self/statm, the process's sizes in pages as 2GIS's updater reads it: seven numbers on one line, the
+               resident size not above the size. */
+            typedef gssize (*read_fn)(int, void *, size_t);
+            read_fn read_ = (read_fn)mg_bionic_find("read");
+            char text[160];
+            unsigned long v[7];
+            int n = 0, i = 0;
+            gssize got;
+            fd = open_("/proc/self/statm", 0, 0);
+            CHECK(fd >= 0);
+            if (fd >= 0) {
+                got = read_(fd, text, sizeof(text) - 1);
+                close_(fd);
+                CHECK(got > 0);
+                text[got > 0 ? got : 0] = 0;
+                while (n < 7 && text[i] >= '0' && text[i] <= '9') {
+                    unsigned long x = 0;
+                    while (text[i] >= '0' && text[i] <= '9') x = x * 10 + (unsigned long)(text[i++] - '0');
+                    v[n++] = x;
+                    if (text[i] == ' ') i++;
+                }
+                CHECK(n == 7 && text[i] == '\n' && v[1] <= v[0] && v[3] == 5);
+            }
         }
     }
 }
@@ -2973,6 +3834,46 @@ done:
     free(data);
     free(path);
 }
+
+/*
+ * A fault on a page that is there, committed and writable, by the time the handler looks (mg_mmap_fix_fault): another
+ * thread repaired it, and the instruction runs again; three times running at one address on a thread, the fourth is the
+ * app's own. Faults at that address further apart than 50 ms are each a race of their own: Chrome's renderer met its
+ * fourth such race in Speedometer a second apart from the third, and ended (0.1.0.798). Windows' host only, which can say
+ * whether a page is committed.
+ */
+#if MG_HOST_WINDOWS
+bool mg_mmap_fix_fault(mg_addr address, bool write, bool exec, mg_addr pc);
+static void test_fault_races_apart(void)
+{
+    typedef void *(*mmap_fn)(void *, size_t, int, int, int, goff);
+    typedef int (*munmap_fn)(void *, size_t);
+    enum { RW = 3, PRIVATE = 0x02, ANONYMOUS = 0x20 };
+    mmap_fn mmap_ = (mmap_fn)mg_bionic_find("mmap");
+    munmap_fn munmap_ = (munmap_fn)mg_bionic_find("munmap");
+    u8 *p;
+    mg_addr at;
+    int i, apart = 0;
+    say("mmap: a fault on a page another thread repaired runs again; the fourth running at one address is the app's, faults apart are not");
+    CHECK(mmap_ && munmap_);
+    if (!mmap_ || !munmap_) return;
+    p = (u8 *)mmap_(NULL, 65536, RW, PRIVATE | ANONYMOUS, -1, 0);
+    CHECK(p && p != (u8 *)(mg_addr)-1);
+    if (!p || p == (u8 *)(mg_addr)-1) return;
+    p[0x1bfc] = 1;
+    at = (mg_addr)(p + 0x1bfc);
+    CHECK(mg_mmap_fix_fault(at, true, false, 0) && mg_mmap_fix_fault(at, true, false, 0) && mg_mmap_fix_fault(at, true, false, 0));
+    CHECK(!mg_mmap_fix_fault(at, true, false, 0));
+    for (i = 0; i < 6; i++) {
+        mg_sleep_ns(60000000ull);
+        if (mg_mmap_fix_fault(at, true, false, 0)) apart++;
+    }
+    CHECK_INT(apart, 6);
+    /* (And at another address the count starts again.) */
+    CHECK(mg_mmap_fix_fault(at + 4, true, false, 0));
+    CHECK(munmap_(p, 65536) == 0);
+}
+#endif
 
 static MG_HOSTCB void count_entry(const char *name, bool is_dir, void *user)
 {
@@ -3770,12 +4671,249 @@ static void test_appx_pri(void)
     CHECK(!mg_appx_pri_rename(file, sizeof(file), placeholder, 1, 2, "MeglerApp.short", out, err, sizeof(err)));
 }
 
+#if MG_GUEST_CODE && !MG_HOST_WINDOWS
+/*
+ * fork in the process (fork_emulated, bionic/mg_libc_misc.c): the child runs first on this stack, and the parent gets its
+ * stack back as it was, with what the child wrote into it by ptrace. As libpairipcore.so (Vivino) does it, all by syscall():
+ * clone(0); in the child getppid, PTRACE_ATTACH, wait4(__WCLONE) for the SIGSTOP, PEEKDATA a word of the parent's frame into
+ * the child's, POKEDATA it to another, DETACH, exit(0); the parent wait4(__WALL)s for a status of 0 and reads the second
+ * word -- which it found 0, and loaded through, where no child had written it.
+ */
+static MG_NOINLINE int fork_pairip(volatile long *frame)
+{
+    long pid = sys(120, 0, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        long ppid = sys(64, 0, 0, 0, 0, 0, 0), word = 0;
+        int st = 0;
+        frame[3] = 77;                                                                /* the parent's stack is put back */
+        if (sys(26, 16, ppid, 0, 0, 0, 0) != 0) sys(1, 10, 0, 0, 0, 0, 0);
+        if (sys(114, ppid, (long)&st, 0x40000000, 0, 0, 0) != ppid || st != 0x137f) sys(1, 11, 0, 0, 0, 0, 0);
+        if (sys(26, 2, ppid, (long)&frame[0], (long)&word, 0, 0) != 0) sys(1, 12, 0, 0, 0, 0, 0);
+        if (sys(26, 5, ppid, (long)&frame[2], word, 0, 0) != 0) sys(1, 13, 0, 0, 0, 0, 0);
+        if (sys(26, 17, ppid, 0, 0, 0, 0) != 0) sys(1, 14, 0, 0, 0, 0, 0);
+        sys(1, 0, 0, 0, 0, 0, 0);
+        return -2;                                                                       /* exit does not return */
+    }
+    return (int)pid;
+}
+
+static void test_fork_emulated(void)
+{
+    typedef int (*fork_fn)(void);
+    typedef int (*id_fn)(void);
+    typedef long (*ptrace_fn)(int, int, void *, void *);
+    typedef int (*wait4_fn)(int, int *, int, void *);
+    typedef void (*exit_fn)(int);
+    fork_fn fork_ = (fork_fn)mg_bionic_find("fork");
+    id_fn getpid_ = (id_fn)mg_bionic_find("getpid"), getppid_ = (id_fn)mg_bionic_find("getppid");
+    ptrace_fn ptrace_ = (ptrace_fn)mg_bionic_find("ptrace");
+    wait4_fn wait4_ = (wait4_fn)mg_bionic_find("wait4");
+    exit_fn exit_ = (exit_fn)mg_bionic_find("_exit");
+    static volatile int in_child, heap_word;
+    volatile long frame[4];
+    int pid, st = -1;
+    say("fork emulated in the process: the child first on this stack, its parent's stack back, ptrace of the parent, wait4");
+    g_sys = (syscall_fn)mg_bionic_find("syscall");
+    CHECK(fork_ && getpid_ && getppid_ && ptrace_ && wait4_ && exit_ && g_sys);
+    if (!fork_ || !getpid_ || !getppid_ || !ptrace_ || !wait4_ || !exit_ || !g_sys) return;
+    frame[0] = 0x5d5d; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+    pid = fork_();
+    if (pid == 0) {
+        in_child = getpid_() != 4242 && getppid_() == 4242;
+        frame[1] = 99;                                                          /* undone: the parent's stack comes back */
+        heap_word = 7;                                                                  /* kept: the memory is shared */
+        if (ptrace_(16, 4242, NULL, NULL) == 0 && wait4_(-1, &st, 0x40000000, NULL) == 4242 && st == 0x137f &&
+            ptrace_(2, 4242, (void *)&frame[0], NULL) == 0x5d5d && ptrace_(5, 4242, (void *)&frame[2], (void *)(long)0x5d5e) == 0 &&
+            ptrace_(1, 1234, NULL, NULL) == -1 && *mg_errno_ptr() == GE_SRCH && ptrace_(17, 4242, NULL, NULL) == 0)
+            exit_(5);
+        exit_(6);
+    }
+    CHECK(pid > 4242 && in_child && heap_word == 7);
+    CHECK(frame[0] == 0x5d5d && frame[1] == 0 && frame[2] == 0x5d5e);
+    CHECK(getpid_() == 4242 && getppid_() == 1);
+    CHECK(wait4_(pid, &st, (int)0x80000000u, NULL) == pid && st == 0x500);
+    CHECK(wait4_(pid, &st, 0, NULL) == -1 && *mg_errno_ptr() == GE_CHILD);
+    CHECK(ptrace_(16, pid, NULL, NULL) == -1 && *mg_errno_ptr() == GE_PERM);
+
+    frame[0] = 0x5d5d5d; frame[1] = 0; frame[2] = 0; frame[3] = 0;
+    pid = fork_pairip(frame);
+    CHECK(pid > 4242 && frame[2] == 0x5d5d5d && frame[3] == 0);
+    st = -1;
+    CHECK(sys(114, pid, (long)&st, (long)0x80000000u, 0, 0, 0) == pid && st == 0);
+    CHECK(sys(37, pid, 9, 0, 0, 0, 0) == 0);
+    CHECK(sys(114, -1, (long)&st, 1, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_CHILD);
+    /* A thread's clone, or one with a stack of its own, is not a fork. */
+    CHECK(sys(120, 0x100, 0, 0, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_NOSYS);
+}
+
+static void test_fork_thread_signal(void)
+{
+    int status = -1;
+    long parent = sys(20, 0, 0, 0, 0, 0, 0);
+    long parent_tid = sys(224, 0, 0, 0, 0, 0, 0);
+    long child = sys(120, 0, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        long self = sys(224, 0, 0, 0, 0, 0, 0);
+        if (sys(268, parent, parent, 6, 0, 0, 0) != 0 ||
+            sys(268, parent, parent_tid, 6, 0, 0, 0) != 0 ||
+            sys(268, self, self, 0, 0, 0, 0) != 0)
+            sys(1, 1, 0, 0, 0, 0, 0);
+        sys(268, self, self, 15, 0, 0, 0);
+        sys(1, 2, 0, 0, 0, 0, 0);
+        return;
+    }
+    say("tgkill respects the emulated child's TID and does not signal its suspended parent");
+    CHECK(child > 0);
+    if (child > 0) {
+        CHECK(sys(238, child, 0, 0, 0, 0, 0) == 0);
+        CHECK(sys(114, child, (long)(mg_addr)&status, 0, 0, 0, 0) == child && status == 15);
+    }
+}
+#endif
+
+/* st_mode of bionic's struct stat, where each ABI has it. */
+static u32 guest_stat_mode(const void *st)
+{
+    u32 mode;
+    memcpy(&mode, (const u8 *)st + (MG_ARCH_X86_64 ? 24 : 16), 4);
+    return mode;
+}
+
 static void test_libc_odds(void)
 {
     const u32 *size = (const u32 *)mg_bionic_find("__page_size"), *shift = (const u32 *)mg_bionic_find("__page_shift");
     say("libc's page size as data, setpgrp, ptrace, the ids' setters, res_search, and malloc's alignment");
     CHECK(size && *size == 4096 && shift && *shift == 12);
     CHECK(mg_bionic_find("setpgrp") != NULL && mg_bionic_find("ptrace") != NULL);
+    /* Android 11's pthread_cond_clockwait (Microsoft Word's libmso20android.so imports it): a deadline on either clock is
+       waited for -- the loader's stub came back at once -- and another clock is EINVAL. */
+    {
+        typedef int (*clockwait_fn)(volatile i32 *, volatile i32 *, int, const g_timespec *);
+        typedef int (*mutex_fn)(volatile i32 *);
+        clockwait_fn clockwait = (clockwait_fn)mg_bionic_find("pthread_cond_clockwait");
+        mutex_fn lock = (mutex_fn)mg_bionic_find("pthread_mutex_lock"), unlock = (mutex_fn)mg_bionic_find("pthread_mutex_unlock");
+        volatile i32 cond[12] = { 0 }, mutex[10] = { 0 };
+        g_timespec at;
+        u64 deadline = mg_time_monotonic_ns() + 30000000ull, t0;
+        CHECK(clockwait && lock && unlock);
+        if (clockwait && lock && unlock) {
+            at.tv_sec = (gtime)(deadline / 1000000000ull);
+            at.tv_nsec = (glong)(deadline % 1000000000ull);
+            lock(mutex);
+            t0 = mg_time_monotonic_ns();
+            CHECK_INT(clockwait(cond, mutex, 1, &at), 110);
+            CHECK(mg_time_monotonic_ns() - t0 >= 20000000ull);
+            CHECK_INT(clockwait(cond, mutex, 7, &at), 22);
+            deadline = mg_time_realtime_ns() - 1000000000ull;
+            at.tv_sec = (gtime)(deadline / 1000000000ull);
+            at.tv_nsec = (glong)(deadline % 1000000000ull);
+            CHECK_INT(clockwait(cond, mutex, 0, &at), 110);
+            CHECK_INT(unlock(mutex), 0);
+        }
+    }
+    /* liblog's event log writers (T-Bank's and Mir Pay's unpacked protection code looks up __android_log_btwrite): each
+       answers the bytes of its entry -- 4 of the tag, 1 of the type where there is one, the payload; a string's type and 4
+       bytes of its length too. */
+    {
+        typedef int (*bwrite_fn)(i32, const void *, size_t);
+        typedef int (*btwrite_fn)(i32, char, const void *, size_t);
+        typedef int (*bswrite_fn)(i32, const char *);
+        bwrite_fn bwrite = (bwrite_fn)mg_bionic_find("__android_log_bwrite");
+        btwrite_fn btwrite = (btwrite_fn)mg_bionic_find("__android_log_btwrite");
+        bswrite_fn bswrite = (bswrite_fn)mg_bionic_find("__android_log_bswrite");
+        CHECK(bwrite && btwrite && bswrite);
+        if (bwrite && btwrite && bswrite) {
+            CHECK_INT(bwrite(30014, "12,34", 5), 9);
+            CHECK_INT(btwrite(30014, 2, "12,34", 5), 10);
+            CHECK_INT(bswrite(30014, "12,34"), 14);
+        }
+    }
+    /* What .NET's runtime (NativeAOT) asks as it starts: getgroups, the app's own group; CPU_ALLOC's set, whole words of
+       bits, filled by sched_getaffinity and counted, and CPU_FREE. */
+    {
+        typedef int (*groups_fn)(int, u32 *);
+        typedef void *(*alloc_fn)(size_t);
+        typedef void (*free_fn)(void *);
+        typedef int (*affinity_fn)(int, size_t, void *);
+        typedef int (*count_fn)(size_t, const void *);
+        groups_fn groups = (groups_fn)mg_bionic_find("getgroups");
+        alloc_fn alloc = (alloc_fn)mg_bionic_find("__sched_cpualloc");
+        free_fn release = (free_fn)mg_bionic_find("__sched_cpufree");
+        affinity_fn affinity = (affinity_fn)mg_bionic_find("sched_getaffinity");
+        count_fn count = (count_fn)mg_bionic_find("__sched_cpucount");
+        u32 list[4] = { 0, 0, 0, 0 };
+        CHECK(groups && groups(0, NULL) == 1 && groups(4, list) == 1 && list[0] == 10100 && groups(-1, list) == -1);
+        CHECK(alloc && release && affinity && count);
+        if (alloc && release && affinity && count) {
+            const size_t bytes = (1024 + 8 * sizeof(void *) - 1) / (8 * sizeof(void *)) * sizeof(void *);
+            void *set = alloc(1024);
+            CHECK(set != NULL);
+            if (set) {
+                memset(set, 0, bytes);
+                CHECK(affinity(0, bytes, set) == 0 && count(bytes, set) >= 1);
+                release(set);
+            }
+        }
+    }
+#if MG_GUEST_CODE && !MG_HOST_WINDOWS
+    test_fork_emulated();
+    test_fork_thread_signal();
+#endif
+    {
+        typedef int (*wait_fn)(int *);
+        typedef int (*waitpid_fn)(int, int *, int);
+        typedef int (*wait4_fn)(int, int *, int, void *);
+        typedef int (*prctl_fn)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+        wait_fn wait_ = (wait_fn)mg_bionic_find("wait");
+        waitpid_fn waitpid_ = (waitpid_fn)mg_bionic_find("waitpid");
+        wait4_fn wait4_ = (wait4_fn)mg_bionic_find("wait4");
+        prctl_fn prctl_ = (prctl_fn)mg_bionic_find("prctl");
+        int status = 123;
+        CHECK(wait_ && waitpid_ && wait4_ && prctl_);
+        if (wait_ && waitpid_ && wait4_ && prctl_) {
+            CHECK(wait_(&status) == -1 && *mg_errno_ptr() == GE_CHILD && status == 123);
+            CHECK(waitpid_(-1, &status, 1) == -1 && *mg_errno_ptr() == GE_CHILD && status == 123);
+            CHECK(wait4_(42, NULL, (int)0x80000000u, NULL) == -1 && *mg_errno_ptr() == GE_CHILD);
+            CHECK(wait4_(-1, &status, 4, NULL) == -1 && *mg_errno_ptr() == GE_INVAL && status == 123);
+            CHECK(prctl_(0x59616d61, ~0ul, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_PERM);
+        }
+        g_sys = (syscall_fn)mg_bionic_find("syscall");
+        CHECK(g_sys && abi_nr(114) >= 0 && abi_nr(26) >= 0);
+        if (g_sys && abi_nr(114) >= 0 && abi_nr(26) >= 0) {
+            CHECK(sys(114, -1, 0, 0, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_CHILD);
+            CHECK(sys(114, -1, 0, 4, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_INVAL);
+            CHECK(sys(26, 0, 0, 0, 0, 0, 0) == -1 && *mg_errno_ptr() == GE_PERM);
+#if MG_GUEST_CODE && !MG_ARCH_ARM32
+            {
+                long args[6] = { -1, 0, 0, 0, 0, 0 };
+                *mg_errno_ptr() = 71;
+                CHECK(mg_bionic_syscall(abi_nr(114), args, 0, false) == -GE_CHILD && *mg_errno_ptr() == 71);
+                args[0] = 0;
+                *mg_errno_ptr() = 71;
+                CHECK(mg_bionic_syscall(abi_nr(26), args, 0, false) == -GE_PERM && *mg_errno_ptr() == 71);
+                /* A clone in a fault trap cannot keep its separate frame, unlike one led out on the thread's own stack. */
+                args[0] = 0;
+                CHECK(abi_nr(120) >= 0 && mg_bionic_syscall(abi_nr(120), args, 1, false) == -GE_NOSYS);
+                {
+                    int child_status = -1;
+                    long child_args[6] = { 0, 0, 0, 0, 0, 0 };
+                    long wait_args[6];
+                    long child = mg_bionic_syscall(abi_nr(120), child_args, 1, true);
+                    if (child == 0) {
+                        long exit_args[6] = { 0, 0, 0, 0, 0, 0 };
+                        mg_bionic_syscall(abi_nr(1), exit_args, 1, false);
+                        ((void (*)(int))mg_bionic_find("_exit"))(0);
+                    }
+                    CHECK(child > 4242);
+                    wait_args[0] = child;
+                    wait_args[1] = (long)&child_status;
+                    wait_args[2] = wait_args[3] = wait_args[4] = wait_args[5] = 0;
+                    CHECK(mg_bionic_syscall(abi_nr(114), wait_args, 1, false) == child && child_status == 0);
+                }
+            }
+#endif
+        }
+    }
     /* What Go's syscall and net packages link (WhatsApp's libgojni.so): there, and a DNS query by res_search refused. */
     CHECK(mg_bionic_find("setresuid") && mg_bionic_find("setresgid") && mg_bionic_find("setgroups") && mg_bionic_find("res_search"));
     if (mg_bionic_find("res_search")) {
@@ -3826,15 +4964,38 @@ static void test_libc_odds(void)
     /*
      * getauxval: what every Linux process's vector has -- AT_EXECFN, the path it was started from, an app's its zygote's (it was
      * zero: a string read through null), the clock's ticks, the app's ids -- and zero with ENOENT for what it has not. And the
-     * process's executable through realpath is what readlink says it links to.
+     * process's executable through realpath is what readlink says it links to; lstat, by either of its names and as fstatat
+     * told not to follow, says a link of it, under the process's number too (it said there was no such file, and Dart's
+     * runtime, which asks before it reads the link, copied 4 GB: LocalSend), and a file is no link.
      */
     {
         typedef unsigned long (*auxval_fn)(unsigned long);
         typedef char *(*realpath_fn)(const char *, char *);
+        typedef int (*lstat_fn)(const char *, void *);
+        typedef int (*fstatat_fn)(int, const char *, void *, int);
+        typedef long (*readlink_fn)(const char *, char *, size_t);
         auxval_fn aux = (auxval_fn)mg_bionic_find("getauxval");
         realpath_fn real = (realpath_fn)mg_bionic_find("realpath");
+        lstat_fn lstat_ = (lstat_fn)mg_bionic_find("lstat"), lstat64_ = (lstat_fn)mg_bionic_find("lstat64");
+        fstatat_fn fstatat_ = (fstatat_fn)mg_bionic_find("fstatat64");
+        readlink_fn readlink_ = (readlink_fn)mg_bionic_find("readlink");
         const char *exe = MG_GUEST_LP64 ? "/system/bin/app_process64" : "/system/bin/app_process32";
         static char path[4096];
+        u32 st[64];
+        CHECK(lstat_ && lstat64_ && fstatat_ && readlink_);
+        if (lstat_ && lstat64_ && fstatat_ && readlink_) {
+            memset(st, 0, sizeof(st));
+            CHECK(lstat64_("/proc/self/exe", st) == 0 && guest_stat_mode(st) == (0120000u | 0777));
+            memset(st, 0, sizeof(st));
+            CHECK(lstat_("/proc/4242/exe", st) == 0 && (guest_stat_mode(st) & 0170000u) == 0120000u);
+            memset(st, 0, sizeof(st));
+            CHECK(fstatat_(-100, "/proc/self/exe", st, 0x100 /* AT_SYMLINK_NOFOLLOW */) == 0 && (guest_stat_mode(st) & 0170000u) == 0120000u);
+            memset(path, 0, sizeof(path));
+            CHECK(readlink_("/proc/4242/exe", path, sizeof(path) - 1) == (long)strlen(exe) && !strcmp(path, exe));
+            memset(st, 0, sizeof(st));
+            CHECK(lstat64_("/proc/cpuinfo", st) == 0 && (guest_stat_mode(st) & 0170000u) == 0100000u);
+            CHECK(lstat64_("/proc/self/no-such-link", st) == -1);
+        }
         CHECK(aux && aux(31) != 0 && aux(17) == 100 && aux(11) == 10100 && aux(14) == 10100);
         /* (A string's address fits an unsigned long where the guest's ABI is the host's: not in MSVC's x64 build.) */
         if (aux && sizeof(unsigned long) == sizeof(void *)) CHECK(!strcmp((const char *)(mg_addr)aux(31), exe));
@@ -3849,6 +5010,20 @@ static void test_libc_odds(void)
         const char *storage = env ? env("ANDROID_STORAGE") : NULL, *assets = env ? env("ANDROID_ASSETS") : NULL, *data = env ? env("ANDROID_DATA") : NULL;
         CHECK(storage && !strcmp(storage, "/storage") && assets && !strcmp(assets, "/system/app") && data && !strcmp(data, "/data"));
         CHECK(env && env("ASEC_MOUNTPOINT") && env("ANDROID_BOOTLOGO") && env("ANDROID_ROOT") && env("EXTERNAL_STORAGE") && !env("BOOTCLASSPATH"));
+    }
+    /* bionic's exec family, all of it there and failing with ENOSYS, no program being started here: WhatsApp's
+       libessential.so imports execle. */
+    {
+        static const char *const execs[] = { "execl", "execle", "execlp", "execv", "execve", "execvp", "execvpe", "fexecve" };
+        size_t k;
+        for (k = 0; k < MG_COUNT(execs); k++) {
+            typedef int (*exec_fn)(void);
+            exec_fn f = (exec_fn)mg_bionic_find(execs[k]);
+            CHECK(f != NULL);
+            if (!f) continue;
+            *mg_errno_ptr() = 0;
+            CHECK(f() == -1 && *mg_errno_ptr() == GE_NOSYS);
+        }
     }
     /*
      * malloc's blocks at bionic's alignment, 16 bytes but on 32-bit ARM 8 (x86-64's SSE stores fault on less: exteraGram's
@@ -5308,6 +6483,96 @@ static void test_camera(void)
     mg_java_camera_set_host(NULL);
 }
 
+/* libcamera2ndk's ACameraIdList and ACameraMetadata_const_entry as native code reads them. */
+typedef struct t_camera_ids {
+    int n;
+    const char **ids;
+} t_camera_ids;
+
+typedef struct t_camera_entry {
+    u32 tag;
+    u8 type;
+    u32 count;
+    const void *data;
+} t_camera_entry;
+
+/*
+ * libcamera2ndk's camera manager (drivers/mg_java_camera_ndk.c), called by the names native code binds against, over the
+ * stand-in for the shell's cameras: a list written, empty, with no cameras (it was not written at all when the loader's stub
+ * answered, and T-Bank's libi.so read through it); the ids; each camera's characteristics as libi.so reads them (which way
+ * it faces, the hardware level, not a logical multi-camera) and a few more of each type; what is not there and what is
+ * refused; a copy.
+ */
+static void test_camera_ndk(void)
+{
+    void *(*create)(void) = (void *(*)(void))mg_bionic_find("ACameraManager_create");
+    void (*destroy)(void *) = (void (*)(void *))mg_bionic_find("ACameraManager_delete");
+    int (*id_list)(void *, t_camera_ids **) = (int (*)(void *, t_camera_ids **))mg_bionic_find("ACameraManager_getCameraIdList");
+    void (*delete_list)(t_camera_ids *) = (void (*)(t_camera_ids *))mg_bionic_find("ACameraManager_deleteCameraIdList");
+    int (*chars)(void *, const char *, void **) = (int (*)(void *, const char *, void **))mg_bionic_find("ACameraManager_getCameraCharacteristics");
+    int (*get)(const void *, u32, t_camera_entry *) = (int (*)(const void *, u32, t_camera_entry *))mg_bionic_find("ACameraMetadata_getConstEntry");
+    int (*all_tags)(const void *, i32 *, const u32 **) = (int (*)(const void *, i32 *, const u32 **))mg_bionic_find("ACameraMetadata_getAllTags");
+    void *(*copy)(const void *) = (void *(*)(const void *))mg_bionic_find("ACameraMetadata_copy");
+    void (*md_free)(void *) = (void (*)(void *))mg_bionic_find("ACameraMetadata_free");
+    bool (*multi)(const void *, size_t *, const char *const **) = (bool (*)(const void *, size_t *, const char *const **))mg_bionic_find("ACameraMetadata_isLogicalMultiCamera");
+    t_camera_ids *ids = NULL;
+    t_camera_entry e;
+    void *m, *back = NULL, *front = NULL, *c = NULL;
+    const u32 *tags = NULL;
+    const char *const *phys = NULL;
+    size_t nphys = 7;
+    i32 ntags = 0;
+    say("libcamera2ndk's camera manager over a stand-in for the shell's cameras");
+    CHECK(create && destroy && id_list && delete_list && chars && get && all_tags && copy && md_free && multi);
+    if (!create || !destroy || !id_list || !delete_list || !chars || !get || !all_tags || !copy || !md_free || !multi) return;
+    /* No cameras: a list all the same, of none; no camera "0". */
+    mg_java_camera_set_host(NULL);
+    m = create();
+    CHECK(m != NULL);
+    CHECK(id_list(m, &ids) == 0 && ids && ids->n == 0 && ids->ids);
+    delete_list(ids);
+    CHECK(chars(m, "0", &c) == -10001 && c == NULL);
+    /* The stand-in's two: "0" at the back, "1" at the front. */
+    mg_java_camera_set_host(mg_camera_standin());
+    ids = NULL;
+    CHECK(id_list(m, &ids) == 0 && ids && ids->n == 2 && ids->ids && !strcmp(ids->ids[0], "0") && !strcmp(ids->ids[1], "1"));
+    CHECK(id_list(NULL, &ids) == -10001 && id_list(m, NULL) == -10001);
+    if (ids && ids->n == 2) {
+        CHECK(chars(m, ids->ids[0], &back) == 0 && back);
+        CHECK(chars(m, ids->ids[1], &front) == 0 && front);
+    }
+    delete_list(ids);
+    CHECK(chars(m, "2", &c) == -10001 && chars(m, "01", &c) == -10001 && chars(m, "x", &c) == -10001 && chars(m, NULL, &c) == -10001 && c == NULL);
+    if (back && front) {
+        /* ACAMERA_LENS_FACING (a byte: BACK 1, FRONT 0) and ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL (LEGACY 2), as libi.so asks. */
+        CHECK(get(back, 0x80005, &e) == 0 && e.tag == 0x80005 && e.type == 0 && e.count == 1 && ((const u8 *)e.data)[0] == 1);
+        CHECK(get(front, 0x80005, &e) == 0 && ((const u8 *)e.data)[0] == 0);
+        CHECK(get(back, 0x150000, &e) == 0 && e.type == 0 && e.count == 1 && ((const u8 *)e.data)[0] == 2);
+        CHECK(!multi(back, &nphys, &phys) && !multi(front, &nphys, &phys) && nphys == 7 && phys == NULL);
+        /* ACAMERA_SENSOR_ORIENTATION (int32), ACAMERA_FLASH_INFO_AVAILABLE, the focus modes, the sensor's size (floats), the
+           exposure step (a rational): the stand-in's back camera focuses and has a light, its front one neither. */
+        CHECK(get(back, 0xE000E, &e) == 0 && e.type == 1 && e.count == 1 && *(const i32 *)e.data == 90);
+        CHECK(get(front, 0xE000E, &e) == 0 && *(const i32 *)e.data == 270);
+        CHECK(get(back, 0x50000, &e) == 0 && ((const u8 *)e.data)[0] == 1 && get(front, 0x50000, &e) == 0 && ((const u8 *)e.data)[0] == 0);
+        CHECK(get(back, 0x10017, &e) == 0 && e.count == 4 && ((const u8 *)e.data)[3] == 4);
+        CHECK(get(front, 0x10017, &e) == 0 && e.count == 1 && ((const u8 *)e.data)[0] == 0);
+        CHECK(get(back, 0xF0005, &e) == 0 && e.type == 2 && e.count == 2 && ((const float *)e.data)[0] == 4.8f && ((const float *)e.data)[1] == 3.6f);
+        CHECK(get(back, 0x10016, &e) == 0 && e.type == 5 && e.count == 1 && ((const i32 *)e.data)[0] == 1 && ((const i32 *)e.data)[1] == 2);
+        /* Not there: a logical camera's physical ids, the stream configurations (an open camera's). Refused: no metadata, no entry. */
+        CHECK(get(back, 0x1A0000, &e) == -10004 && get(back, 0xD000A, &e) == -10004);
+        CHECK(get(NULL, 0x80005, &e) == -10001 && get(back, 0x80005, NULL) == -10001);
+        CHECK(all_tags(back, &ntags, &tags) == 0 && ntags > 20 && tags && tags[0] == 0x80005 && all_tags(back, NULL, &tags) == -10001);
+        c = copy(back);
+        CHECK(c && c != back && get(c, 0x80005, &e) == 0 && ((const u8 *)e.data)[0] == 1 && e.data != NULL);
+        md_free(c);
+        CHECK(copy(NULL) == NULL);
+    }
+    md_free(back);
+    md_free(front);
+    destroy(m);
+    mg_java_camera_set_host(NULL);
+}
+
 /* The battery the core answers for (run/mg_run.h): a full one on mains until one is set, then the one set, made safe to divide by and to read as text. */
 static void test_battery(void)
 {
@@ -5430,6 +6695,221 @@ static void test_audio_callback_stack(void)
     mg_voice_destroy(v);
 }
 
+static void test_opensles_queue_capacity(void)
+{
+    typedef struct { const void *const *table; } itf;
+    typedef u32 (*get_interface)(itf *, const void *, void **);
+    typedef void (*destroy_object)(itf *);
+    typedef u32 (*create_player)(itf *, itf **, const void *, const void *, u32, const void *, const void *);
+    u32 (*create_engine)(itf **, u32, const void *, u32, const void *, const void *) =
+        (u32 (*)(itf **, u32, const void *, u32, const void *, const void *))mg_bionic_find("slCreateEngine");
+    const void *const *iid_engine = mg_bionic_find("SL_IID_ENGINE");
+    const void *const *iid_queue = mg_bionic_find("SL_IID_BUFFERQUEUE");
+    const u32 format[] = { 2, 1, 44100000, 16, 16, 4, 2 };
+    const i16 pcm[2] = { 0, 0 };
+    itf *object = NULL, *player = NULL;
+    void *engine_ref = NULL, *queue_ref = NULL;
+    size_t i;
+    say("OpenSL ES: each player enforces the capacity of its buffer queue");
+    CHECK(create_engine && iid_engine && iid_queue);
+    if (!create_engine || !iid_engine || !iid_queue) return;
+    CHECK_INT(create_engine(&object, 0, NULL, 0, NULL, NULL), 0);
+    if (!object) return;
+    CHECK_INT(((get_interface)object->table[3])(object, *iid_engine, &engine_ref), 0);
+    for (i = 0; engine_ref && i < 2; i++) {
+        itf *engine = engine_ref, *queue;
+        const u32 locator[] = { i == 0 ? 6 : 0x800007BDu, (u32)i + 1 };
+        const void *source[] = { locator, format };
+        u32 (*enqueue)(itf *, const void *, u32);
+        u32 (*clear)(itf *);
+        const u32 capacity = locator[1];
+        u32 n;
+        CHECK_INT(((create_player)engine->table[2])(engine, &player, source, NULL, 0, NULL, NULL), 0);
+        if (!player) break;
+        CHECK_INT(((get_interface)player->table[3])(player, *iid_queue, &queue_ref), 0);
+        if (queue_ref) {
+            queue = queue_ref;
+            enqueue = (u32 (*)(itf *, const void *, u32))queue->table[0];
+            clear = (u32 (*)(itf *))queue->table[1];
+            for (n = 0; n < capacity; n++) CHECK_INT(enqueue(queue, pcm, sizeof(pcm)), 0);
+            CHECK_INT(enqueue(queue, pcm, sizeof(pcm)), 7); /* SL_RESULT_BUFFER_INSUFFICIENT */
+            CHECK_INT(clear(queue), 0);
+            CHECK_INT(enqueue(queue, pcm, sizeof(pcm)), 0);
+        }
+        ((destroy_object)player->table[6])(player);
+    }
+    ((destroy_object)object->table[6])(object);
+}
+
+enum { AUDIO_PERIOD = 1000, AUDIO_CAPTURE = 12000 };
+
+typedef struct {
+    i16 pcm[2][AUDIO_PERIOD];
+    float captured[AUDIO_CAPTURE];
+    double phase;
+    unsigned made, next;
+    bool reuse;
+    volatile i32 callbacks, rejected, received;
+} audio_continuity;
+
+static i16 continuity_sample(const audio_continuity *a, unsigned frame)
+{
+    return (i16)(16000.0 * sin(1.0 + a->phase * (double)frame));
+}
+
+static void continuity_fill(audio_continuity *a, i16 *data)
+{
+    unsigned i;
+    for (i = 0; i < AUDIO_PERIOD; i++) data[i] = continuity_sample(a, a->made++);
+}
+
+static void continuity_done(mg_voice *v, void *user)
+{
+    audio_continuity *a = user;
+    i16 *data = a->pcm[a->reuse ? 0 : a->next];
+    a->next ^= 1;
+    continuity_fill(a, data);
+    if (!mg_voice_enqueue(v, data, sizeof(a->pcm[0]))) mg_atomic_add(&a->rejected, 1);
+    mg_atomic_add(&a->callbacks, 1);
+}
+
+static void continuity_tap(void *user, const float *mix, int frames)
+{
+    audio_continuity *a = user;
+    int i, n = a->received;
+    for (i = 0; i < frames && n < AUDIO_CAPTURE; i++)
+        if (n || mix[i * 2] != 0.0f) a->captured[n++] = mix[i * 2];
+    mg_atomic_xchg(&a->received, n);
+}
+
+static void test_audio_continuity_rate(audio_continuity *a, int rate, bool reuse)
+{
+    const u32 step = (u32)(((u64)rate << 16) / MG_AUDIO_RATE);
+    double worst = 0;
+    int n, i;
+    mg_voice *v = mg_voice_create(rate, 1, 16, false);
+    CHECK(v != NULL);
+    if (!v) return;
+    memset(a, 0, sizeof(*a));
+    a->phase = 3769.9111843077517 / (double)rate;  /* 600 Hz, in radians per input frame */
+    a->reuse = reuse;
+    continuity_fill(a, a->pcm[0]);
+    if (!reuse) continuity_fill(a, a->pcm[1]);
+    mg_voice_set_queue_max(v, 2);
+    mg_voice_set_done(v, continuity_done, a);
+    CHECK(mg_voice_enqueue(v, a->pcm[0], sizeof(a->pcm[0])));
+    CHECK(mg_voice_enqueue(v, a->pcm[reuse ? 0 : 1], sizeof(a->pcm[0])));
+    mg_audio_mix_tap(continuity_tap, a);
+    mg_voice_set_playing(v, true);
+    for (i = 0; i < 500 && mg_atomic_add(&a->received, 0) < AUDIO_CAPTURE; i++) mg_sleep_ns(10000000ull);
+    mg_voice_destroy(v);
+    mg_audio_mix_tap(NULL, NULL);
+    n = mg_atomic_add(&a->received, 0);
+    CHECK_INT(n, AUDIO_CAPTURE);
+    CHECK(mg_atomic_add(&a->callbacks, 0) >= 5);
+    CHECK_INT(mg_atomic_add(&a->rejected, 0), 0);
+    for (i = 0; i < n; i++) {
+        u64 at = (u64)i * step;
+        double x = continuity_sample(a, (unsigned)(at >> 16)) / 32768.0;
+        double y = continuity_sample(a, (unsigned)(at >> 16) + 1) / 32768.0;
+        double error = fabs(a->captured[i] - (x + (y - x) * (double)(at & 0xFFFF) / 65536.0));
+        if (error > worst) worst = error;
+    }
+    say("  %d Hz, %s: maximum sample error %.7f", rate, reuse ? "same buffer twice" : "alternating buffers", worst);
+    CHECK(worst < 0.00005);
+}
+
+static void test_audio_callback_continuity(void)
+{
+    static audio_continuity runs[4];
+    say("audio callback continuity across buffers and resampling");
+    test_audio_continuity_rate(&runs[0], MG_AUDIO_RATE, true);
+    test_audio_continuity_rate(&runs[1], 48000, true);
+    test_audio_continuity_rate(&runs[2], 48000, false);
+    test_audio_continuity_rate(&runs[3], 22050, true);
+}
+
+enum { AUDIO_CLEAR, AUDIO_PAUSE, AUDIO_DESTROY };
+
+typedef struct {
+    i16 pcm[3];
+    float captured[4];
+    int action;
+    volatile i32 callbacks, rejected, received;
+} audio_callback_action;
+
+static void audio_action_done(mg_voice *v, void *user)
+{
+    audio_callback_action *a = user;
+    if (mg_atomic_add(&a->callbacks, 1) != 1 || a->action == AUDIO_PAUSE) {
+        mg_voice_set_playing(v, false);
+    } else if (a->action == AUDIO_CLEAR) {
+        mg_voice_clear(v);
+        if (!mg_voice_enqueue(v, &a->pcm[2], sizeof(i16))) mg_atomic_xchg(&a->rejected, 1);
+    } else {
+        mg_voice_destroy(v);
+    }
+}
+
+static void audio_action_tap(void *user, const float *mix, int frames)
+{
+    audio_callback_action *a = user;
+    int i, n = a->received;
+    for (i = 0; i < frames && n < 4; i++)
+        if (mix[i * 2] != 0.0f) a->captured[n++] = mix[i * 2];
+    mg_atomic_xchg(&a->received, n);
+}
+
+static bool audio_action_wait(audio_callback_action *a, int samples)
+{
+    int i;
+    for (i = 0; i < 200; i++) {
+        if (mg_atomic_add(&a->received, 0) >= samples) return true;
+        mg_sleep_ns(5000000);
+    }
+    return false;
+}
+
+static void test_audio_callback_actions(void)
+{
+    static audio_callback_action runs[3];
+    int action;
+    say("audio callback can clear, pause, or destroy a resampled voice");
+    for (action = AUDIO_CLEAR; action <= AUDIO_DESTROY; action++) {
+        audio_callback_action *a = &runs[action];
+        mg_voice *v = mg_voice_create(22050, 1, 16, false);
+        CHECK(v != NULL);
+        if (!v) continue;
+        a->action = action;
+        a->pcm[0] = 8192; a->pcm[1] = 24576; a->pcm[2] = -16384;
+        mg_voice_set_done(v, audio_action_done, a);
+        CHECK(mg_voice_enqueue(v, &a->pcm[0], sizeof(i16)));
+        CHECK(mg_voice_enqueue(v, &a->pcm[1], sizeof(i16)));
+        mg_audio_mix_tap(audio_action_tap, a);
+        mg_voice_set_playing(v, true);
+        if (action == AUDIO_CLEAR) {
+            CHECK(audio_action_wait(a, 2));
+        } else {
+            CHECK(audio_action_wait(a, 1));
+            CHECK_INT(mg_atomic_add(&a->received, 0), 1);
+            if (action == AUDIO_PAUSE) {
+                mg_voice_set_playing(v, true);
+                CHECK(audio_action_wait(a, 3));
+            }
+        }
+        mg_audio_mix_tap(NULL, NULL);
+        if (action != AUDIO_DESTROY) mg_voice_destroy(v);
+        CHECK(a->captured[0] == 0.25f);
+        if (action == AUDIO_CLEAR) {
+            CHECK(a->captured[1] == -0.5f);
+            CHECK_INT(mg_atomic_add(&a->rejected, 0), 0);
+        } else if (action == AUDIO_PAUSE) {
+            CHECK(a->captured[1] == 0.5f && a->captured[2] == 0.75f);
+        }
+        CHECK_INT(mg_atomic_add(&a->callbacks, 0), action == AUDIO_DESTROY ? 1 : 2);
+    }
+}
+
 static bool window_invalid(const mg_nwindow *w) { (void)w; return false; }
 
 static void test_window_dataspace(void)
@@ -5517,6 +6997,185 @@ static void test_choreographer(void)
     CHECK(G_CHOREO.delayed_at >= G_CHOREO.started + 60000000ull);
 }
 
+static int G_INPUT_UNHANDLED_KEY, G_INPUT_UNHANDLED_DOWN, G_INPUT_UNHANDLED_CALLS;
+
+static void native_input_unhandled(void *ctx, int keycode, bool down)
+{
+    (void)ctx;
+    G_INPUT_UNHANDLED_KEY = keycode;
+    G_INPUT_UNHANDLED_DOWN = down;
+    G_INPUT_UNHANDLED_CALLS++;
+}
+
+static void check_native_mouse(mg_input_queue *q)
+{
+    int (*get)(mg_input_queue *, void **) = (int (*)(mg_input_queue *, void **))mg_bionic_find("AInputQueue_getEvent");
+    void (*finish)(mg_input_queue *, void *, int) = (void (*)(mg_input_queue *, void *, int))mg_bionic_find("AInputQueue_finishEvent");
+    int (*device)(const void *) = (int (*)(const void *))mg_bionic_find("AInputEvent_getDeviceId");
+    int (*event_type)(const void *) = (int (*)(const void *))mg_bionic_find("AInputEvent_getType");
+    int (*action)(const void *) = (int (*)(const void *))mg_bionic_find("AMotionEvent_getAction");
+    int (*source)(const void *) = (int (*)(const void *))mg_bionic_find("AInputEvent_getSource");
+    int (*meta)(const void *) = (int (*)(const void *))mg_bionic_find("AMotionEvent_getMetaState");
+    int (*buttons)(const void *) = (int (*)(const void *))mg_bionic_find("AMotionEvent_getButtonState");
+    int (*action_button)(const void *) = (int (*)(const void *))mg_bionic_find("AMotionEvent_getActionButton");
+    int (*edges)(const void *) = (int (*)(const void *))mg_bionic_find("AMotionEvent_getEdgeFlags");
+    int (*keycode)(const void *) = (int (*)(const void *))mg_bionic_find("AKeyEvent_getKeyCode");
+    int (*scancode)(const void *) = (int (*)(const void *))mg_bionic_find("AKeyEvent_getScanCode");
+    int (*repeat)(const void *) = (int (*)(const void *))mg_bionic_find("AKeyEvent_getRepeatCount");
+    int (*tool)(const void *, size_t) = (int (*)(const void *, size_t))mg_bionic_find("AMotionEvent_getToolType");
+    int (*id)(const void *, size_t) = (int (*)(const void *, size_t))mg_bionic_find("AMotionEvent_getPointerId");
+    size_t (*count)(const void *) = (size_t (*)(const void *))mg_bionic_find("AMotionEvent_getPointerCount");
+    gfloat (*axis)(const void *, int, size_t) = (gfloat (*)(const void *, int, size_t))mg_bionic_find("AMotionEvent_getAxisValue");
+    const int actions[] = { 9, 7, 0, 8, 7, 10, 1, 9, 7, 10 };
+    void *event;
+    size_t i;
+    say("native input queue: wheel, hover and complete event payload");
+    CHECK(get && finish && device && event_type && action && source && meta && buttons && action_button && edges &&
+          keycode && scancode && repeat && tool && id && count && axis);
+    if (!get || !finish || !device || !event_type || !action || !source || !meta || !buttons || !action_button ||
+        !edges || !keycode || !scancode || !repeat || !tool || !id || !count || !axis) return;
+    mg_input_queue_hover(q, false, 4.f, 7.f, 2);
+    mg_input_queue_touch(q, 0, 81, 50.f, 60.f);
+    mg_input_queue_scroll(q, 4.f, 7.f, -0.5f, 0.25f, 4096);
+    mg_input_queue_hover(q, false, 5.f, 8.f, 1);
+    mg_input_queue_end_hover(q);
+    mg_input_queue_hover(q, true, 0.f, 0.f, 0);
+    mg_input_queue_touch(q, 2, 81, 51.f, 61.f);
+    mg_input_queue_hover(q, false, 12.f, 18.f, 2);
+    mg_input_queue_hover(q, true, 13.f, 19.f, 2);
+    for (i = 0; i < MG_COUNT(actions); ++i) {
+        event = NULL;
+        CHECK_INT(get(q, &event), 0);
+        if (!event) break;
+        CHECK_INT(action(event), actions[i]);
+        CHECK_INT(count(event), 1);
+        if (i == 2 || i == 6) {
+            CHECK_INT(source(event), 0x1002);
+            CHECK_INT(tool(event, 0), 1);
+            CHECK_INT(id(event, 0), 81);
+            CHECK(mg_gf(axis(event, 9, 0)) == 0.f);
+        } else {
+            CHECK_INT(source(event), 0x2002);
+            CHECK_INT(tool(event, 0), 3);
+            CHECK_INT(id(event, 0), 0);
+            if (i == 3) {
+                CHECK_INT(meta(event), 4096);
+                CHECK(mg_gf(axis(event, 0, 0)) == 4.f && mg_gf(axis(event, 1, 0)) == 7.f);
+                CHECK(mg_gf(axis(event, 9, 0)) == -0.5f && mg_gf(axis(event, 10, 0)) == 0.25f);
+            } else {
+                CHECK(mg_gf(axis(event, 9, 0)) == 0.f && mg_gf(axis(event, 10, 0)) == 0.f);
+                if (i == 5) CHECK(meta(event) == 1 && mg_gf(axis(event, 0, 0)) == 5.f);
+            }
+        }
+        finish(q, event, 1);
+    }
+    CHECK_INT(get(q, &event), -1);
+    {
+        mg_input_desc d;
+        memset(&d, 0, sizeof(d));
+        d.source = 0x2002;
+        d.device = 17;
+        d.action = 5 | (1 << 8);
+        d.meta = 0x1000;
+        d.flags = 3;
+        d.button_state = 3;
+        d.action_button = 1;
+        d.edge_flags = 2;
+        d.pointer_count = 2;
+        d.down_ago_ns = 2000000;
+        d.ids[0] = 4;
+        d.ids[1] = 8;
+        d.tools[0] = 3;
+        d.tools[1] = 2;
+        d.axes[1][0] = 42.5f;
+        d.axes[1][1] = 13.25f;
+        d.axes[1][2] = 0.75f;
+        d.axes[1][9] = -0.5f;
+        d.axes[1][10] = 0.25f;
+        d.axes[1][31] = 9.5f;
+        mg_input_queue_event(q, &d);
+        event = NULL;
+        CHECK_INT(get(q, &event), 0);
+        if (event) {
+            CHECK_INT(event_type(event), 2);
+            CHECK_INT(source(event), 0x2002);
+            CHECK_INT(device(event), 17);
+            CHECK_INT(action(event), 5 | (1 << 8));
+            CHECK_INT(meta(event), 0x1000);
+            CHECK_INT(buttons(event), 3);
+            CHECK_INT(action_button(event), 1);
+            CHECK_INT(edges(event), 2);
+            CHECK_INT(count(event), 2);
+            CHECK_INT(id(event, 1), 8);
+            CHECK_INT(tool(event, 1), 2);
+            CHECK(mg_gf(axis(event, 0, 1)) == 42.5f && mg_gf(axis(event, 1, 1)) == 13.25f);
+            CHECK(mg_gf(axis(event, 2, 1)) == 0.75f && mg_gf(axis(event, 9, 1)) == -0.5f);
+            CHECK(mg_gf(axis(event, 10, 1)) == 0.25f && mg_gf(axis(event, 31, 1)) == 9.5f);
+            finish(q, event, 1);
+        }
+        memset(&d, 0, sizeof(d));
+        d.key = true;
+        d.action = 1;
+        d.source = 0x101;
+        d.device = 29;
+        d.meta = 0x1000;
+        d.flags = 4;
+        d.keycode = 42;
+        d.scancode = 0x1234;
+        d.repeat = 3;
+        d.down_ago_ns = 5000000;
+        G_INPUT_UNHANDLED_CALLS = 0;
+        mg_input_queue_on_unhandled_key(q, native_input_unhandled, NULL);
+        mg_input_queue_event(q, &d);
+        event = NULL;
+        CHECK_INT(get(q, &event), 0);
+        if (event) {
+            CHECK_INT(event_type(event), 1);
+            CHECK_INT(source(event), 0x101);
+            CHECK_INT(device(event), 29);
+            CHECK_INT(keycode(event), 42);
+            CHECK_INT(scancode(event), 0x1234);
+            CHECK_INT(repeat(event), 3);
+            finish(q, event, 0);
+        }
+        CHECK_INT(G_INPUT_UNHANDLED_CALLS, 1);
+        CHECK_INT(G_INPUT_UNHANDLED_KEY, 42);
+        CHECK_INT(G_INPUT_UNHANDLED_DOWN, 0);
+        mg_input_queue_on_unhandled_key(q, NULL, NULL);
+
+        memset(&d, 0, sizeof(d));
+        d.source = 0x2002;
+        d.device = 17;
+        d.action = 2;
+        d.meta = 1;
+        d.pointer_count = 1;
+        d.ids[0] = 4;
+        d.tools[0] = 3;
+        d.axes[0][0] = 11.f;
+        mg_input_queue_event(q, &d);
+        d.meta = 2;
+        d.axes[0][0] = 22.f;
+        mg_input_queue_event(q, &d);
+        d.axes[0][0] = 33.f;
+        mg_input_queue_event(q, &d);
+        event = NULL;
+        CHECK_INT(get(q, &event), 0);
+        if (event) {
+            CHECK_INT(meta(event), 1);
+            CHECK(mg_gf(axis(event, 0, 0)) == 11.f);
+            finish(q, event, 1);
+        }
+        event = NULL;
+        CHECK_INT(get(q, &event), 0);
+        if (event) {
+            CHECK_INT(meta(event), 2);
+            CHECK(mg_gf(axis(event, 0, 0)) == 33.f);
+            finish(q, event, 1);
+        }
+        CHECK_INT(get(q, &event), -1);
+    }
+}
+
 static void test_input(void)
 {
     enum { TAPS = 60000 };
@@ -5529,6 +7188,7 @@ static void test_input(void)
     }
     memset(&G_INPUT, 0, sizeof(G_INPUT));
     G_INPUT.queue = mg_input_queue_create();
+    check_native_mouse(G_INPUT.queue);
     taker = mg_thread_start(input_taker, NULL, 256 * 1024, "test-input");
     for (i = 0; i < TAPS; i++) {
         mg_input_queue_touch(G_INPUT.queue, 0, 1, (float)i, 10.0f);
@@ -5546,6 +7206,8 @@ static void test_input(void)
     /* ...and nothing said to be there once there is not. */
     CHECK_INT(G_INPUT.left_readable, 0);
     say("  wakes with nothing to take: %d", (int)G_INPUT.idle_wakes);
+    mg_input_queue_destroy(G_INPUT.queue);
+    G_INPUT.queue = NULL;
 }
 
 #if MG_GUEST_CODE
@@ -6071,6 +7733,8 @@ static void test_library(mg_lib *lib, const char *what, const char *scratch)
     CHECK_INT(FN(lib, int (*)(int), "t_big_frame")(10), 56);
     /* Signals between threads: a thread stopped and let go twenty times, wherever it was found. */
     CHECK_INT(FN(lib, int (*)(int), "t_signals")(20), 0);
+    /* pause: a thread waits in it past a signal it has blocked, until a handler has run on it. */
+    CHECK_INT(FN(lib, int (*)(void), "t_pause")(), 0);
     /* A thread stopped as the collector stops one, 20000 times while signals keep sending it back: its registers its own. */
     test_stop_signalled(lib);
 #if MG_ARCH_X86_64 || (MG_ARCH_X86 && MG_HOST_WINDOWS)
@@ -6137,7 +7801,10 @@ static void test_library(mg_lib *lib, const char *what, const char *scratch)
 #endif
     CHECK_INT(FN(lib, int (*)(void), "t_boot_id")(), 1);
     CHECK_INT(FN(lib, int (*)(void), "t_cpu_topology")(), 1);
+    CHECK_INT(FN(lib, int (*)(void), "t_cpu_freq")(), 1);
     CHECK_INT(FN(lib, int (*)(void), "t_proc_status")(), 1);
+    CHECK_INT(FN(lib, int (*)(void), "t_proc_statm")(), 1);
+    CHECK_INT(FN(lib, int (*)(void), "t_event_log")(), 0);
     CHECK_INT(FN(lib, int (*)(void), "t_proc_pid")(), 1);
     CHECK_INT(FN(lib, int (*)(void), "t_smaps")(), 4);
     CHECK_INT(FN(lib, int (*)(void), "t_props")(), 28);
@@ -6192,6 +7859,7 @@ static void test_library(mg_lib *lib, const char *what, const char *scratch)
     CHECK(FN(lib, int (*)(void), "t_fonts")() >= 0);
     CHECK_INT(FN(lib, int (*)(void), "t_timerfd")(), 8);
     CHECK_INT(FN(lib, int (*)(void), "t_timerfd_syscall")(), 4);
+    CHECK_INT(FN(lib, int (*)(void), "t_getopt")(), 10);
     CHECK_INT(FN(lib, int (*)(void), "t_fnmatch")(), 16);
     CHECK_INT(FN(lib, int (*)(const char *), "t_stack")("a string that fits"), 18);
 }
@@ -6404,7 +8072,7 @@ static void test_go_reserve(void)
  * said "1 imports are not provided", which one only at the loader's verbosity 2 (0.1.0.678). A function's import is a stub
  * that says so when called and gives 0; a variable's is NULL.
  */
-static char g_unres_line[600], g_unres_called[200];
+static char g_unres_line[600], g_unres_called[200], g_unres_weak_line[600];
 static mg_log_sink g_unres_before;
 static void *g_unres_before_user;
 
@@ -6412,6 +8080,7 @@ static void unres_sink(int level, const char *line, void *user)
 {
     (void)user;
     if (strstr(line, "imports are not provided")) mg_strlcpy(g_unres_line, line, sizeof(g_unres_line));
+    if (strstr(line, "weak imports nobody provides")) mg_strlcpy(g_unres_weak_line, line, sizeof(g_unres_weak_line));
     if (strstr(line, "which nothing provides")) mg_strlcpy(g_unres_called, line, sizeof(g_unres_called));
     if (g_unres_before) g_unres_before(level, line, g_unres_before_user);
 }
@@ -6436,11 +8105,38 @@ static void test_unresolved_imports(void)
     mg_log_get_sink(&g_unres_before, &g_unres_before_user);
     mg_log_set_sink(unres_sink, NULL);
     g_unres_line[0] = 0;
+    g_unres_weak_line[0] = 0;
     lib = mg_ld_load("libt_unres.so");
     say("  %s", g_unres_line[0] ? g_unres_line : "(no line)");
+    say("  %s", g_unres_weak_line[0] ? g_unres_weak_line : "(no line of weak imports)");
     CHECK(lib != NULL && mg_ld_init(lib));
     if (lib) {
+        struct { const char *fname; const void *fbase; const char *sname; const void *saddr; } dl_info = { 0 };
+        int (*dladdr_fn)(const void *, void *) = (int (*)(const void *, void *))mg_bionic_find("dladdr");
+        const void *symbol = SYM(lib, "t_unres_weak"), *instruction = (const void *)MG_CODE_ADDR(symbol);
+        const void *diagnostic_addr = NULL;
+        const char *diagnostic_name;
+        CHECK(symbol != NULL);
+#if MG_ARCH_ARM32
+        CHECK(symbol != instruction);
+#endif
+        CHECK(dladdr_fn && dladdr_fn(instruction, &dl_info) == 1);
+        CHECK(dl_info.sname && !strcmp(dl_info.sname, "t_unres_weak"));
+        CHECK(dl_info.saddr == symbol);
+        diagnostic_name = mg_ld_symbol_at(symbol, NULL, &diagnostic_addr, NULL);
+        CHECK(diagnostic_name && !strcmp(diagnostic_name, "t_unres_weak"));
+        CHECK(diagnostic_addr == instruction);
         mg_ld_get_stats(lib, &st);
+        /*
+         * A weak import nobody provides is 0 and named in its own line; the thread_local initializer is 0 by design and
+         * not named. Test the non-null form without depending on APIs newer than this Android runtime.
+         */
+        CHECK_INT(st.weak_absent, 1);
+        CHECK(strstr(g_unres_weak_line, "ld: libt_unres.so: 1 weak imports nobody provides, 0 as on a phone without them: mg_absent_weak") != NULL);
+        CHECK(!strstr(g_unres_weak_line, "_ZTH"));
+        CHECK(!strstr(g_unres_line, "mg_absent_weak"));
+        CHECK_INT(FN(lib, int (*)(int), "t_unres_weak")(5), -1);
+        CHECK_INT(FN(lib, int (*)(void), "t_unres_tls_init")(), 0);
         CHECK_INT(st.unresolved, 3);
         CHECK_INT((int)(mg_ld_unresolved_count() - before), 3);
         CHECK(strstr(g_unres_line, "ld: libt_unres.so: 3 imports are not provided: ") != NULL);
@@ -6613,14 +8309,536 @@ static void test_droidguard_syscall(const mg_lib *basic)
 }
 #endif
 
+static void test_program_header_size(const char *libdir, const char *scratch)
+{
+    char *source = mg_sprintf("%s/libt_unres.so", libdir);
+    char *path = mg_sprintf("%s/libt_phentsize.so", scratch);
+    size_t size;
+    ElfW(Ehdr) *elf = (ElfW(Ehdr) *)mg_file_read_all(source, &size);
+    if (elf && size >= sizeof(*elf)) {
+        mg_lib *lib;
+        const char *symbol = "t_unres_weak";
+        say("guest loader uses standard ELF program-header stride and checks the full table");
+        elf->e_phentsize = 1;
+        CHECK(mg_file_write_all(path, elf, size));
+        lib = mg_ld_load_file(path);
+        CHECK(lib && mg_ld_sym(lib, symbol));
+        CHECK(mg_path_remove(path, NULL));
+        free(path);
+        path = mg_sprintf("%s/libt_phnum.so", scratch);
+        elf->e_phnum = UINT16_MAX;
+        CHECK(mg_file_write_all(path, elf, size));
+        CHECK(mg_ld_load_file(path) == NULL);
+        CHECK(mg_path_remove(path, NULL));
+    }
+    free(elf);
+    free(path);
+    free(source);
+}
+
+typedef struct loader_path_test {
+    mg_addr bias;
+    const char *expected;
+    bool found;
+} loader_path_test;
+
+static int find_loader_path(const void *info, size_t size, void *arg)
+{
+    struct { mg_addr bias; const char *path; } entry;
+    loader_path_test *test = (loader_path_test *)arg;
+    if (size < sizeof(entry)) return 0;
+    memcpy(&entry, info, sizeof(entry));
+    if (entry.bias != test->bias) return 0;
+    test->found = entry.path && !strcmp(entry.path, test->expected);
+    return 1;
+}
+
+static void check_loader_path(mg_lib *lib, const char *expected)
+{
+    struct { const char *path; const void *base; const char *symbol; const void *addr; } info = { 0 };
+    int (*dladdr_fn)(const void *, void *) = (int (*)(const void *, void *))mg_bionic_find("dladdr");
+    int (*iterate)(mg_addr, void *) = (int (*)(mg_addr, void *))mg_bionic_find("dl_iterate_phdr");
+    const void *symbol = lib ? mg_ld_sym(lib, "t_unres_weak") : NULL;
+    loader_path_test test = { 0 };
+    CHECK(symbol && dladdr_fn && iterate);
+    if (!symbol || !dladdr_fn || !iterate) return;
+    CHECK(dladdr_fn(symbol, &info) == 1 && info.path && !strcmp(info.path, expected));
+    test.bias = (mg_addr)mg_ld_lib_base(lib);
+    test.expected = expected;
+    CHECK(iterate((mg_addr)find_loader_path, &test) == 1 && test.found);
+}
+
+static int first_executable_phdr(const void *info, size_t size, void *arg)
+{
+    struct { mg_addr bias; const char *path; const void *phdr; u16 phnum; } entry;
+    const void *expected = arg;
+    if (size < sizeof(entry)) return 0;
+    memcpy(&entry, info, sizeof(entry));
+    return entry.path && !strcmp(entry.path, mg_ld_executable_path()) && entry.phdr == expected && entry.phnum == 4 ? 17 : 1;
+}
+
+static void test_guest_executable_metadata(void)
+{
+    int (*open_)(const char *, int, int) = (int (*)(const char *, int, int))mg_bionic_find("open");
+    int (*close_)(int) = (int (*)(int))mg_bionic_find("close");
+    gssize (*read_)(int, void *, size_t) = (gssize (*)(int, void *, size_t))mg_bionic_find("read");
+    gulong (*auxval)(gulong) = (gulong (*)(gulong))mg_bionic_find("getauxval");
+    int (*iterate)(mg_addr, void *) = (int (*)(mg_addr, void *))mg_bionic_find("dl_iterate_phdr");
+    char text[1024] = {0}, *last, *field;
+    gulong aux_file[64];
+    mg_addr *stack, aux[32] = {0}, bias = 0;
+    const ElfW(Phdr) *phdr;
+    const ElfW(Dyn) *dynamic = NULL;
+    mg_ld_link_map *map = NULL, *debug_lib = NULL;
+    mg_lib *lib = mg_ld_find_lib("libt_unres.so");
+    size_t i;
+    gssize count;
+    int fd;
+    say("guest executable metadata agrees across stat, auxv, ELF and dl_iterate_phdr");
+    CHECK(open_ && close_ && read_ && auxval && iterate);
+    if (!open_ || !close_ || !read_ || !auxval || !iterate) return;
+    fd = open_("/proc/4242/stat", 0, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    count = read_(fd, text, sizeof(text) - 1);
+    close_(fd);
+    CHECK(count > 0 && !strncmp(text, "4242 (", 6));
+    field = strrchr(text, ')');
+    CHECK(field && !strncmp(field, ") R ", 4));
+    if (!field || strncmp(field, ") R ", 4)) return;
+    field += 4;
+    stack = NULL;
+    for (i = 4; i <= 52; i++) {
+        u64 value = strtoull(field, &last, 10);
+        if (field == last) break;
+        if (i == 28) stack = (mg_addr *)(mg_addr)value;
+        field = last;
+    }
+    CHECK(i == 53 && !strcmp(field, "\n") && (mg_addr)stack == mg_bionic_initial_stack());
+    if (!stack || (mg_addr)stack != mg_bionic_initial_stack()) return;
+    CHECK(stack[0] == 1 && !strcmp((const char *)stack[1], "app_process") && stack[2] == 0 && stack[3] == 0);
+    for (i = 4; i < 64 && stack[i]; i += 2)
+        if (stack[i] < MG_COUNT(aux)) aux[stack[i]] = stack[i + 1];
+    fd = open_("/proc/self/auxv", 0, 0);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        count = read_(fd, aux_file, sizeof(aux_file));
+        close_(fd);
+        CHECK(i < 64 && count == (gssize)((i - 2) * sizeof(gulong)) && !memcmp(aux_file, stack + 4, (size_t)count));
+    }
+    CHECK(aux[3] && aux[4] == sizeof(ElfW(Phdr)) && aux[5] == 4 && aux[9]);
+    if (!aux[3] || aux[5] != 4) return;
+    CHECK(aux[3] == auxval(3) && aux[4] == auxval(4) && aux[5] == auxval(5) && aux[9] == auxval(9));
+    phdr = (const ElfW(Phdr) *)aux[3];
+    for (i = 0; i < aux[5]; i++) if (phdr[i].p_type == PT_PHDR) bias = aux[3] - phdr[i].p_vaddr;
+    CHECK(bias && !memcmp((const void *)bias, "\177ELF", 4) &&
+          bias + ((const ElfW(Ehdr) *)bias)->e_entry == aux[9]);
+    if (!bias) return;
+    for (i = 0; i < aux[5]; i++) if (phdr[i].p_type == PT_DYNAMIC) dynamic = (const ElfW(Dyn) *)(bias + phdr[i].p_vaddr);
+    if (dynamic && dynamic[0].d_tag == DT_DEBUG) {
+        struct { i32 version; mg_ld_link_map *map; } *debug = (void *)(mg_addr)dynamic[0].d_val;
+        if (debug && debug->version == 1) map = debug->map;
+    }
+    CHECK(map && map->bias == bias && map->dynamic == dynamic && !strcmp(map->path, mg_ld_executable_path()));
+    for (; map && !debug_lib; map = map->next)
+        if (lib && map->bias == (mg_addr)mg_ld_lib_base(lib)) debug_lib = map;
+    CHECK(debug_lib && debug_lib->prev && debug_lib->prev->next == debug_lib &&
+          debug_lib->dynamic == lib->dyn && !strcmp(debug_lib->path, lib->guest_path));
+    CHECK_INT(iterate((mg_addr)first_executable_phdr, (void *)phdr), 17);
+}
+
+static void test_loader_paths(const char *libdir, const char *scratch)
+{
+    char *source = mg_sprintf("%s/libt_unres.so", libdir);
+    char *dir = mg_sprintf("%s/loader-paths", scratch);
+    char *main_file = mg_sprintf("%s/libt_path_main.so", dir);
+    char *sibling = mg_sprintf("%s/libt_path_sibling.so", dir);
+    char *system = mg_sprintf("%s/libt_path_system.so", dir);
+    const char *main_path = "/data/user/0/com.example/files/libt_path_main.so";
+    const char *sibling_path = "/data/user/0/com.example/files/libt_path_sibling.so";
+    char *fallback = mg_fs_lib_path("libt_unres.so", false);
+    char *system_path = mg_fs_lib_path("libt_path_system.so", true);
+    size_t size;
+    void *bytes = mg_file_read_all(source, &size);
+    if (bytes) {
+        int (*open_)(const char *, int, int) = (int (*)(const char *, int, int))mg_bionic_find("open");
+        int (*close_)(int) = (int (*)(int))mg_bionic_find("close");
+        gssize (*read_)(int, void *, size_t) = (gssize (*)(int, void *, size_t))mg_bionic_find("read");
+        int fd;
+        say("guest loader gives dladdr, dl_iterate_phdr, and maps the same Android paths");
+        CHECK(mg_path_mkdirs(dir));
+        CHECK(mg_file_write_all(main_file, bytes, size));
+        CHECK(mg_file_write_all(sibling, bytes, size));
+        CHECK(mg_file_write_all(system, bytes, size));
+        check_loader_path(mg_ld_load_file_at(main_file, main_path), main_path);
+        check_loader_path(mg_ld_load("libt_path_sibling.so"), sibling_path);
+        check_loader_path(mg_ld_find_lib("libt_unres.so"), fallback);
+        mg_ld_add_runtime_dir(dir);
+        check_loader_path(mg_ld_load_runtime("libt_path_system.so"), system_path);
+        fd = open_("/proc/self/maps", 0, 0);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            size_t cap = 65536;
+            char *maps = (char *)mg_alloc(cap);
+            gssize got = read_(fd, maps, cap - 1);
+            CHECK(got > 0 && strstr(maps, main_path) && strstr(maps, sibling_path) && strstr(maps, system_path));
+            free(maps);
+            close_(fd);
+        }
+        CHECK(mg_path_remove(main_file, NULL));
+        CHECK(mg_path_remove(sibling, NULL));
+        CHECK(mg_path_remove(system, NULL));
+        CHECK(mg_path_rmdir(dir, NULL));
+    }
+    free(bytes);
+    free(system_path);
+    free(fallback);
+    free(system);
+    free(sibling);
+    free(main_file);
+    free(dir);
+    free(source);
+}
+
+#if !MG_ARCH_ARM64
+typedef struct dynamic_tls_test {
+    int (*access)(unsigned char);
+    int first, second;
+} dynamic_tls_test;
+
+static MG_HOSTCB void access_dynamic_tls(void *arg)
+{
+    dynamic_tls_test *test = (dynamic_tls_test *)arg;
+    test->first = test->access(9);
+    test->second = test->access(0);
+    mg_tls_thread_exit();
+}
+
+static void test_dynamic_tls(void)
+{
+    mg_lib *lib = mg_ld_load("libt_dynamic_tls.so");
+    dynamic_tls_test test = { 0 };
+    mg_thread *worker;
+    say("guest loader gives a TLS module larger than static space a separate block per thread");
+    CHECK(lib != NULL);
+    if (!lib) return;
+    test.access = FN(lib, int (*)(unsigned char), "t_dynamic_tls");
+    CHECK(test.access != NULL);
+    if (!test.access) return;
+    CHECK(test.access(7) == 42 && test.access(0) == 49);
+    worker = mg_thread_start(access_dynamic_tls, &test, 0, "test dynamic TLS");
+    CHECK(worker != NULL);
+    if (worker) {
+        mg_thread_join(worker);
+        CHECK(test.first == 42 && test.second == 51);
+        CHECK(test.access(0) == 49);
+    }
+}
+#endif
+
+#if !MG_HOST_WINDOWS
+typedef struct db_log_test {
+    mg_log_sink previous;
+    void *user;
+    int writes, sizes, moves, replacements, unlinks, conflicts;
+} db_log_test;
+
+static void db_log_seen(int level, const char *line, void *user)
+{
+    db_log_test *seen = (db_log_test *)user;
+    if (strstr(line, "sqlite io: ") && strstr(line, "/scratch/sqlite-diag-")) {
+        if (strstr(line, "write of")) seen->writes++;
+        if (strstr(line, "cannot resize")) seen->sizes++;
+        if (strstr(line, " renamed to ")) seen->moves++;
+        if (strstr(line, " replaced by ")) seen->replacements++;
+        if (strstr(line, " unlinked with ")) seen->unlinks++;
+        if (strstr(line, " received locks from ") && strstr(line, "libt_unres.so") && strstr(line, "libt_unres_many.so"))
+            seen->conflicts++;
+    }
+    if (seen->previous) seen->previous(level, line, seen->user);
+}
+
+static void test_sqlite_diagnostics(void)
+{
+    static const char named[] = "/scratch/sqlite-diag-main.db";
+    static const char alias[] = "/scratch/sqlite-diag-moved.db";
+    static const char unnamed[] = "/scratch/sqlite-diag-unnamed";
+    static const char wal[] = "/scratch/sqlite-diag-main.db-wal";
+    int (*open_)(const char *, int, int) = (void *)mg_bionic_find("open");
+    int (*unlink_)(const char *) = (void *)mg_bionic_find("unlink");
+    int (*rename_)(const char *, const char *) = (void *)mg_bionic_find("rename");
+    int (*fcntl_)(int, int, uintptr_t) = (void *)mg_bionic_find("fcntl");
+    int (*ftruncate_)(int, goff) = (void *)mg_bionic_find("ftruncate");
+    mg_lib *one = mg_ld_find_lib("libt_unres.so"), *two = mg_ld_find_lib("libt_unres_many.so");
+    db_log_test seen = {0};
+    u8 lock[32] = {0};
+    u8 *pages = (u8 *)mg_mem_alloc(2 * MG_PAGE);
+    int a, b, c, d, write_error;
+    size_t off = MG_ARCH_X86 ? 4 : 8;
+    int command = MG_GUEST_LP64 ? 6 : 13;
+
+    say("SQLite I/O diagnostics preserve lock results and use file identity");
+    mg_log_get_sink(&seen.previous, &seen.user);
+    mg_log_set_sink(db_log_seen, &seen);
+    a = open_(named, 0102, 0600);
+    b = open_(named, 0, 0);
+    c = open_(unnamed, 0100, 0600);
+    d = open_(wal, 0102, 0600);
+    CHECK(a >= 0 && b >= 0 && c >= 0 && d >= 0);
+    if (a < 0 || b < 0 || c < 0 || d < 0) goto done;
+
+    CHECK_INT(mg_fd_write(b, "x", 1), -1);
+    write_error = *mg_errno_ptr();
+    CHECK(write_error != 0);
+    CHECK_INT(ftruncate_(b, 16), -1);
+    CHECK_INT(seen.writes, 1);
+    CHECK_INT(seen.sizes, 1);
+
+    CHECK_INT(fcntl_(a, 5, (uintptr_t)lock), 0);
+    CHECK_INT(mg_rd16(lock), 2);
+    mg_wr32(lock + off, 0x40000000u);
+    CHECK_INT(fcntl_(c, command, (uintptr_t)lock), 0); /* unlock */
+    mg_wr16(lock, 1);
+    mg_wr16(lock + 2, 1);
+    CHECK_INT(fcntl_(c, command, (uintptr_t)lock), 0); /* relative */
+    mg_wr16(lock + 2, 0);
+    mg_wr32(lock + off, 0x40000200u);
+    CHECK_INT(fcntl_(c, command, (uintptr_t)lock), 0); /* outside SQLite's bytes */
+    if (off == 8) mg_wr32(lock + 4, 0x40000000u);   /* padding isn't l_start */
+    CHECK_INT(fcntl_(c, command, (uintptr_t)lock), 0);
+    CHECK(pages && mg_mem_protect(pages + MG_PAGE, MG_PAGE, MG_PROT_NONE));
+    if (pages) {
+        memcpy(pages + MG_PAGE - 4, lock, 4);
+        CHECK_INT(fcntl_(c, command, (uintptr_t)(pages + MG_PAGE - 4)), 0);
+        CHECK_INT(fcntl_(c, command, (uintptr_t)(pages + MG_PAGE)), 0);
+    }
+    CHECK_INT(mg_fd_write(c, "x", 1), -1);
+    CHECK_INT(*mg_errno_ptr(), write_error);
+    CHECK_INT(seen.writes, 1);
+    mg_wr32(lock + off, 0x400001ffu);
+    CHECK_INT(fcntl_(c, command, (uintptr_t)lock), 0);
+    CHECK_INT(mg_fd_write(c, "x", 1), -1);
+    CHECK_INT(seen.writes, 2);
+
+    CHECK(one && two);
+    if (one && two) {
+        CHECK_INT(mg_bionic_fcntl_at(a, command, (uintptr_t)lock, mg_ld_lib_base(one)), 0);
+        CHECK_INT(mg_bionic_fcntl_at(b, command, (uintptr_t)lock, mg_ld_lib_base(two)), 0);
+        CHECK_INT(mg_bionic_fcntl_at(b, command, (uintptr_t)lock, mg_ld_lib_base(two)), 0);
+        CHECK_INT(seen.conflicts, 1);
+    }
+    CHECK_INT(rename_(named, alias), 0);
+    CHECK_INT(rename_(unnamed, alias), 0);
+    CHECK_INT(unlink_(wal), 0);
+    CHECK_INT(seen.moves, 2);
+    CHECK_INT(seen.replacements, 1);
+    CHECK_INT(seen.unlinks, 0);
+    CHECK_INT(unlink_(alias), 0);
+    CHECK_INT(seen.unlinks, 1);
+
+done:
+    if (a >= 0) mg_fd_close(a);
+    if (b >= 0) mg_fd_close(b);
+    if (c >= 0) mg_fd_close(c);
+    if (d >= 0) mg_fd_close(d);
+    if (pages) mg_mem_release(pages, 2 * MG_PAGE);
+    mg_log_set_sink(seen.previous, seen.user);
+}
+#endif
+
+static void check_scope_probe(mg_lib *lib, int expected)
+{
+    int (*probe)(void);
+    CHECK(lib != NULL);
+    if (!lib) return;
+    probe = FN(lib, int (*)(void), "t_scope_probe");
+    CHECK(probe != NULL);
+    if (probe) CHECK_INT(probe(), expected);
+}
+
+static void test_weak_scope(const char *libdir)
+{
+    void *(*dlopen_)(const char *, int) = (void *)mg_bionic_find("dlopen");
+    char *path = mg_sprintf("%s/libt_scope_after.so", libdir);
+    mg_lib *provider, *isolated;
+    int previous;
+    say("weak imports see the current load group and namespace globals only");
+    provider = mg_ld_load("libt_scope_provider.so");
+    CHECK(provider != NULL && dlopen_ != NULL);
+    if (provider && dlopen_) {
+        check_scope_probe(mg_ld_load("libt_scope_before.so"), 0);
+        check_scope_probe(mg_ld_load("libt_scope_strong.so"), 73);
+        CHECK(mg_ld_load("libt_scope_root.so") != NULL);
+        check_scope_probe(mg_ld_find_lib("libt_scope_sibling.so"), 73);
+        CHECK(dlopen_("libt_scope_provider.so", MG_GUEST_LP64 ? 0x102 : 2) == provider);
+        check_scope_probe(mg_ld_load("libt_scope_after.so"), 73);
+        previous = mg_ld_set_scope(42);
+        isolated = mg_ld_load_file(path);
+        check_scope_probe(isolated, 0);
+        mg_ld_set_scope(previous);
+    }
+    CHECK(mg_ld_load("libt_scope_flag_global.so") != NULL);
+    check_scope_probe(mg_ld_find_lib("libt_scope_flag_child.so"), 0);
+    check_scope_probe(mg_ld_load("libt_scope_flag_after.so"), 91);
+    free(path);
+}
+
+static MG_GLAPI const u8 *test_named_gpu_string(u32 name)
+{
+    switch (name) {
+    case 0x1F00: return (const u8 *)"freedreno";
+    case 0x1F01: return (const u8 *)"FD530";
+    case 0x1F02: return (const u8 *)"OpenGL ES 3.2 from the test backend";
+    default: return NULL;
+    }
+}
+
+static void *test_named_gpu_proc(const char *name)
+{
+    return !strcmp(name, "glGetString") ? (void *)test_named_gpu_string : NULL;
+}
+
+static void test_guest_gpu_name(void)
+{
+    const char *names[] = {"libt_gpu_name.so", "libwebviewchromium_t_gpu_name.so"};
+    unsigned i;
+    say("guest GLES renderer naming keeps Chromium and driver versions unchanged");
+    mg_egl_set_provider(test_named_gpu_proc);
+    for (i = 0; i < MG_COUNT(names); i++) {
+        mg_lib *lib = mg_ld_load(names[i]);
+        const char *(*get)(u32, int);
+        const char *renderer, *vendor, *version;
+        CHECK(lib != NULL);
+        if (!lib) continue;
+        get = FN(lib, const char *(*)(u32, int), "t_gpu_string");
+        CHECK(get != NULL);
+        if (!get) continue;
+        renderer = get(0x1F01, 0);
+        vendor = get(0x1F00, 1);
+        version = get(0x1F02, 0);
+        CHECK(renderer && !strcmp(renderer, i == 0 ? "Adreno (TM) 530" : "FD530"));
+        CHECK(vendor && !strcmp(vendor, i == 0 ? "Qualcomm" : "freedreno"));
+        CHECK(version && !strcmp(version, "OpenGL ES 3.2 from the test backend"));
+    }
+    mg_egl_set_provider(NULL);
+}
+
+static void test_dependency_onload(void)
+{
+    const char *own_name = "libt_onload_own.so", *consumer_name = "libt_onload_consumer.so";
+    mg_lib *own, *provider;
+    int (*own_calls)(void), (*dependency_calls)(void);
+    say("Java loads a dependency JNI_OnLoad only when the requested library has none");
+    CHECK(mg_dvm_load_library(own_name));
+    own = mg_ld_find_lib(own_name);
+    provider = mg_ld_find_lib("libt_onload_provider.so");
+    CHECK(own && provider);
+    if (!own || !provider) return;
+    own_calls = FN(own, int (*)(void), "t_onload_calls");
+    dependency_calls = FN(provider, int (*)(void), "t_onload_calls");
+    CHECK(own_calls && dependency_calls);
+    if (!own_calls || !dependency_calls) return;
+    CHECK_INT(own_calls(), 1);
+    CHECK_INT(dependency_calls(), 0);
+    CHECK(mg_dvm_load_library("libt_scope_after.so"));
+    CHECK_INT(own_calls(), 1);
+    CHECK_INT(dependency_calls(), 0);
+    CHECK(mg_dvm_load_library(consumer_name));
+    CHECK_INT(dependency_calls(), 1);
+    CHECK(mg_dvm_load_library(consumer_name));
+    CHECK_INT(dependency_calls(), 1);
+    CHECK(mg_dvm_load_library("libt_onload_provider.so"));
+    CHECK_INT(dependency_calls(), 2);
+}
+
+#if !MG_HOST_WINDOWS
+struct gecko_crash_log {
+    mg_log_sink previous;
+    void *user;
+    unsigned faults, reasons;
+    char reason[320];
+};
+
+static void gecko_crash_sink(int level, const char *line, void *user)
+{
+    struct gecko_crash_log *log = user;
+    if (!strncmp(line, "MOZ_CRASH: ", 11)) {
+        log->reasons++;
+        mg_strlcpy(log->reason, line + 11, sizeof(log->reason));
+    }
+    if (!strncmp(line, "fault: ", 7) && strstr(line, " at pc ")) log->faults++;
+    if (log->previous) log->previous(level, line, log->user);
+}
+
+static void test_gecko_crash_report(void)
+{
+    mg_lib *lib = mg_ld_load("libt_gecko_crash.so");
+    const char **slot;
+    void *crash;
+    char *pages, *text;
+    struct gecko_crash_log log = {0};
+    bool faulted = false;
+    say("Gecko crash reason: complete bounded line, including a string ending at an unreadable page");
+    CHECK(lib != NULL);
+    if (!lib) return;
+    slot = (const char **)mg_ld_sym(lib, "gMozCrashReason");
+    crash = mg_ld_sym(lib, "t_gecko_crash");
+    CHECK(slot && crash);
+    if (!slot || !crash) return;
+    pages = mg_mem_alloc(2 * MG_PAGE);
+    CHECK(pages != NULL);
+    if (!pages) return;
+    bool protected = mg_mem_protect(pages + MG_PAGE, MG_PAGE, MG_PROT_NONE);
+    CHECK(protected);
+    if (!protected) {
+        mg_mem_release(pages, 2 * MG_PAGE);
+        return;
+    }
+    text = pages + MG_PAGE - 301;
+    memset(text, 'x', 300);
+    memcpy(text + 296, "tail", 4);
+    text[300] = 0;
+
+    mg_log_get_sink(&log.previous, &log.user);
+    mg_log_set_sink(gecko_crash_sink, &log);
+    *slot = text;
+    (void)mg_jni_call_native_guarded(crash, NULL, "()I", NULL, &faulted);
+    CHECK(faulted && log.faults == 1 && log.reasons == 1 && !strcmp(log.reason, text));
+    *slot = pages + MG_PAGE - 5;
+    (void)mg_jni_call_native_guarded(crash, NULL, "()I", NULL, &faulted);
+    CHECK(faulted && log.faults == 2 && log.reasons == 2 && !strcmp(log.reason, "tail"));
+    *slot = pages + MG_PAGE;
+    (void)mg_jni_call_native_guarded(crash, NULL, "()I", NULL, &faulted);
+    CHECK(faulted && log.faults == 3 && log.reasons == 2);
+    *slot = NULL;
+    mg_log_set_sink(log.previous, log.user);
+    mg_mem_release(pages, 2 * MG_PAGE);
+}
+#endif
+
 static void test_guest(const char *libdir, const char *scratch)
 {
     mg_lib *basic, *dep;
     mg_ld_stats st;
-    u64 images = mg_ld_image_bytes();
+    u64 images;
     mg_ld_add_search_dir(libdir);
     mg_fs_mount("/scratch", scratch);
 
+    test_unresolved_imports();
+    test_weak_scope(libdir);
+    test_guest_gpu_name();
+    test_dependency_onload();
+#if !MG_HOST_WINDOWS
+    test_gecko_crash_report();
+    test_sqlite_diagnostics();
+#endif
+    test_program_header_size(libdir, scratch);
+    test_loader_paths(libdir, scratch);
+    test_guest_executable_metadata();
+#if !MG_ARCH_ARM64
+    test_dynamic_tls();
+#endif
+    images = mg_ld_image_bytes();
     basic = mg_ld_load("libt_basic.so");
     CHECK(basic != NULL);
     if (!basic) return;
@@ -6670,7 +8888,6 @@ static void test_guest(const char *libdir, const char *scratch)
     CHECK(mg_ld_find_lib("libt_basic.so") == basic && mg_ld_lib_of(SYM(basic, "t_add")) == basic);
     CHECK(mg_ld_load("libc.so") == NULL && mg_ld_load("libnothere.so") == NULL);
     test_guest_kinds(libdir);
-    test_unresolved_imports();
 #if MG_ARCH_ARM32
     test_small_pc_report(basic, "Thumb-2");
     test_refused_report(basic, true);
@@ -7037,7 +9254,6 @@ void mg_tests_set_dvm_android(const char *root) { g_dvm_android = root; }
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "../src/elf/mg_elf.h"
 
 typedef struct oom_text {
     mg_addr lo, hi;
@@ -7226,6 +9442,7 @@ static void test_dvm(const char *libdir, const char *scratch, bool guest_code)
     g_checks += checks;
     /* megler.Gfx's native methods make their arrays and strings with the runtime, which is running from here on. */
     checks = 0;
+    mg_gfx_natives_tests_set_scratch(scratch);
     g_failed += mg_gfx_natives_tests_run(g_sink, g_sink_user, &checks);
     g_checks += checks;
     /* And OpenGL ES's natives, likewise, with the stand-in that draws in ANGLE's place. */
@@ -7625,6 +9842,26 @@ static void test_arsc(const char *libdir)
     free(apk);
 }
 
+static void test_preference_lock(const char *scratch)
+{
+    char *path = mg_sprintf("%s/preference.lock", scratch);
+    int owner = mg_fd_open_host(path, MG_O_READ | MG_O_WRITE | MG_O_CREATE);
+    int contender = mg_fd_open_host(path, MG_O_READ | MG_O_WRITE);
+    say("shared preferences: the host lock is held until the guest closes its descriptor");
+    CHECK(owner >= 0 && contender >= 0);
+    if (owner >= 0 && contender >= 0) {
+        CHECK_INT(mg_fd_lock_file(owner, 0), 0);
+        CHECK_INT(mg_fd_lock_file(contender, 20), GE_BUSY);
+        CHECK_INT(mg_fd_close(owner), 0);
+        owner = -1;
+        CHECK_INT(mg_fd_lock_file(contender, 20), 0);
+    }
+    if (owner >= 0) mg_fd_close(owner);
+    if (contender >= 0) mg_fd_close(contender);
+    mg_path_remove(path, NULL);
+    free(path);
+}
+
 int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, void *user)
 {
     bool can_run;
@@ -7637,6 +9874,9 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     test_lock_holders();
     test_log_sink_past_lock();
     test_unlink_open(scratch);
+    test_fd_links(scratch);
+    test_preference_lock(scratch);
+    test_named_fifo(scratch);
 #if defined(MG_DL_TESTS)
     test_dl_open_why();
 #endif
@@ -7653,6 +9893,7 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     test_ndk_demux(scratch);
     test_codecs();
     test_camera();
+    test_camera_ndk();
     test_battery();
     test_libc_odds();
     test_malloc_threads();
@@ -7662,9 +9903,14 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     test_kuser();
     test_palette();
     test_syscall_fds(scratch);
+    test_syscall_thread_signals();
+#if !MG_HOST_WINDOWS
+    test_thread_priority();
+#endif
     test_mmap_commit();
     test_mmap_file(scratch);
     test_host_fonts(scratch);
+    test_host_font_names(scratch);
     test_mmap_file_written(scratch);
     test_mmap_write_back_unlocked(scratch);
     test_mmap_lock_order(scratch);
@@ -7672,6 +9918,9 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     test_libm_rounding();
     test_inotify(scratch);
     test_mmap_madvise(scratch);
+#if MG_HOST_WINDOWS
+    test_fault_races_apart();
+#endif
     test_pread_threads(scratch);
     test_rename_in_use(scratch);
     test_rename_dir_in_use(scratch);
@@ -7682,6 +9931,9 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     test_choreographer();
     test_input();
     test_audio_callback_stack();
+    test_opensles_queue_capacity();
+    test_audio_callback_continuity();
+    test_audio_callback_actions();
     {
         /* The stand-in for the shell's drawing under a Java app: it is what the Java driver's tests see pictures through. */
         int checks = 0;

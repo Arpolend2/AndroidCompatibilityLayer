@@ -33,6 +33,8 @@ void mg_gfx_tests_set_scratch(const char *dir);
  * before an app starts or after it has ended, not while one runs.
  */
 int mg_gfx_natives_tests_run(mg_test_sink sink, void *user, int *checks);
+/* Where the font files' test writes its file (a folder of the host's), before mg_gfx_natives_tests_run; none: not tested. */
+void mg_gfx_natives_tests_set_scratch(const char *dir);
 
 /*
  * OpenGL ES and EGL from an app's Java (core/src/drivers/mg_java_gl.c, mg_java_gles.c) the same way, with the stand-in

@@ -76,7 +76,7 @@ final class MeglerNativeAlert {
     boolean active() { return request != 0; }
 
     void open() {
-        if (request != 0 || dialog instanceof AlertDialog || !dialog.isShowing()) return;
+        if (!megler.NativeUi.enabled() || request != 0 || dialog instanceof AlertDialog || !dialog.isShowing()) return;
         try {
             openNow();
         } catch (RuntimeException failure) {

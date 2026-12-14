@@ -110,15 +110,19 @@ public final class AppRunner {
      *  it (Class.getClassLoader), and resources in the APKs are found through it. */
     public static ClassLoader classLoader() { return sLoader != null ? sLoader : AppRunner.class.getClassLoader(); }
     private static void installClassLoader() {
+        boolean isolated = Splits.isolated();
         try {
             StringBuilder path = new StringBuilder(Native.apkPath());
             String[] splits = Native.splitPaths();
-            if (splits != null) for (String sp : splits) path.append(java.io.File.pathSeparatorChar).append(sp);
+            if (!isolated && splits != null) for (String sp : splits) path.append(java.io.File.pathSeparatorChar).append(sp);
             sLoader = (ClassLoader) Class.forName("dalvik.system.PathClassLoader").getConstructor(String.class, String.class, ClassLoader.class)
                     .newInstance(path.toString(), android.content.pm.ApplicationInfo.self().nativeLibraryDir, AppRunner.class.getClassLoader());
             Native.setAppClassLoader(sLoader);
             Thread.currentThread().setContextClassLoader(sLoader);
-        } catch (Throwable t) { android.util.Log.w("Megler", "the app's class loader: " + t); }
+        } catch (Throwable t) {
+            if (isolated) throw new IllegalStateException("Cannot create the isolated app's base class loader", t);
+            android.util.Log.w("Megler", "the app's class loader: " + t);
+        }
     }
 
     private static AppComponentFactory sFactory = AppComponentFactory.DEFAULT;
@@ -177,6 +181,7 @@ public final class AppRunner {
         catch (ReflectiveOperationException e) { android.util.Log.w("Megler", "no pre-handler for uncaught exceptions: " + e); }
         if (Thread.getDefaultUncaughtExceptionHandler() == null) Thread.setDefaultUncaughtExceptionHandler(uncaught);
         Manifest.read();
+        Broadcasts.startNetworkUpdates(sHandler);
         Screen.started();
         installClassLoader();
         // (the flag cronet-netlog: Cronet's own network log of an app that carries Cronet, hooked before any of its code runs)
@@ -184,28 +189,22 @@ public final class AppRunner {
         MapsNetworkDiagnostics.install(classLoader());
         installComponentFactory();
         if (!sHeadless) ComposeNavigation.install(classLoader());
-        if (!sHeadless) AuroraStoreIcons.install(classLoader());
-        if (!sHeadless) SwitchCompatStyle.install(classLoader());
-        if (!sHeadless) ProgressIndicatorStyle.install(classLoader());
+        boolean nativeUi = !sHeadless && NativeUi.enabled();
+        if (nativeUi) AuroraStoreIcons.install(classLoader());
+        if (nativeUi) SwitchCompatStyle.install(classLoader());
+        if (nativeUi) ProgressIndicatorStyle.install(classLoader());
+        if (nativeUi) ComposeNativeControlStyle.install(classLoader());
         ContextImpl base = ContextImpl.app();
         // As Android's handleBindApplication, before the app's code can make anything of TLS: its network security configuration.
         android.security.net.config.NetworkSecurityConfigProvider.install(base);
         String appCls = applicationClass != null ? applicationClass : Manifest.applicationClass;
-        Application app;
-        try { app = sFactory.instantiateApplication(classLoader(), appCls != null ? appCls : Application.class.getName()); }
-        catch (ClassNotFoundException e) { android.util.Log.w("Megler", "no application class " + appCls); app = new Application(); }
-        sApp = app;
-        // (The process's from now on, for code that asks ActivityThread by reflection, its fields as well as its methods.)
-        android.app.ActivityThread.meglerApplicationMade(app);
-        Application.meglerSet(app);
-        ContextImpl.setApplication(app);
-        app.meglerAttach(base);
+        Application app = makeApplication(appCls, base);
         installProviders(app);
         // (and the provider of the files picked or taken for the app, megler.Pickers: links to them kept from an earlier run work)
         Pickers.install();
         Looper.setInputSink(AppRunner::deliver);
         applyInsets();
-        app.onCreate();
+        android.app.ActivityThread.meglerInstrumentation().callApplicationOnCreate(app);
         SharedMicrogWorker.startIfEnabled(app);
         PersistentAlarms.restore();
         SharedMicrogClientStartup.applicationReady();
@@ -225,10 +224,54 @@ public final class AppRunner {
         String startedAs = entry != null && "activity-alias".equals(entry.kind) && activityClass.equals(entry.parentActivity) ? entry.name : activityClass;
         main.setComponent(new ComponentName(Native.packageName(), startedAs));
         main.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        launch(activityClass, main, null, -1, launcher, null, SHELL_REFERRER);
+        String request = Native.requestedActivity();
+        Intent asked = request == null ? null : requested(request);
+        if (asked != null) {
+            final int launched = sLaunched;
+            AppResults.requested(asked.getComponent().getClassName());
+            try { startActivity(app, asked, -1, null); }
+            catch (RuntimeException e) { android.util.Log.w("Megler", "the activity another app asked for was not started; the app starts as from its launcher", e); }
+            sHandler.post(() -> {
+                if (sLaunched != launched) return;
+                try { launch(activityClass, main, null, -1, launcher, null, SHELL_REFERRER); }
+                catch (RuntimeException e) { throw e; }
+                catch (Exception e) { throw new RuntimeException(e); }
+            });
+        } else {
+            launch(activityClass, main, null, -1, launcher, null, SHELL_REFERRER);
+        }
         Looper.loop();
     }
     public static Application application() { return sApp; }
+    private static Thread sApplicationCreator;
+    private static Application makeApplication(String className, Context base) throws ReflectiveOperationException {
+        Application app;
+        sApplicationCreator = Thread.currentThread();
+        try {
+            app = android.app.ActivityThread.meglerInstrumentation().newApplication(
+                classLoader(), className != null ? className : Application.class.getName(), base);
+        } catch (ClassNotFoundException e) {
+            if (sApp != null) throw e;
+            android.util.Log.w("Megler", "no application class " + className);
+            app = new Application();
+            processApplication(app);
+            app.meglerAttach(base);
+        } finally {
+            sApplicationCreator = null;
+        }
+        if (sApp != app) processApplication(app);
+        return app;
+    }
+    private static void processApplication(Application app) {
+        sApp = java.util.Objects.requireNonNull(app, "Instrumentation returned no Application");
+        android.app.ActivityThread.meglerApplicationMade(app);
+        Application.meglerSet(app);
+        ContextImpl.setApplication(app);
+    }
+    /** Publish the initial Application before attachBaseContext, not applications made later by guest code. */
+    public static void applicationMade(Application app) {
+        if (Thread.currentThread() == sApplicationCreator && sApp == null) processApplication(app);
+    }
     /* Android's LoggingHandler: FATAL EXCEPTION, the thread, the process and the stack. A thread of Google Play services' ends
        alone, as GmsCore's own process would on Android: as the pre-handler runs before any other, it gives the thread a handler
        of its own that says so and goes no further. MicroG's default one (ServiceCrashes) did that, but an app's handler made
@@ -236,7 +279,14 @@ public final class AppRunner {
     static final class UncaughtLogging implements Thread.UncaughtExceptionHandler {
         volatile Throwable logged;
         public void uncaughtException(Thread t, Throwable e) {
-            if (t != Looper.getMainLooper().getThread() && Native.thrownInService(e) != 0) {
+            if (e instanceof Processes.Exited && t != Looper.getMainLooper().getThread()) {
+                t.setUncaughtExceptionHandler(PROCESS_EXITED);
+                return;
+            }
+            int scope;
+            if (t != Looper.getMainLooper().getThread() && (scope = Native.thrownInService(e)) != 0) {
+                // (a thread of another of the app's processes: that process ends alone, as on Android)
+                Processes.endForUncaught(scope, t.getName());
                 t.setUncaughtExceptionHandler(SERVICE_THREAD_ENDS);
                 return;
             }
@@ -246,6 +296,8 @@ public final class AppRunner {
     }
     static final Thread.UncaughtExceptionHandler SERVICE_THREAD_ENDS = (t, e) ->
         android.util.Log.e("Megler", "Google Play services' thread " + t.getName() + " ended with an uncaught exception; on Android its process would, and the app goes on", e);
+    static final Thread.UncaughtExceptionHandler PROCESS_EXITED = (t, e) ->
+        android.util.Log.i("Megler", "thread " + t.getName() + " ends with its process: " + e.getMessage());
     static final class UncaughtLogger implements Thread.UncaughtExceptionHandler {
         final UncaughtLogging logging = new UncaughtLogging();
         public void uncaughtException(Thread t, Throwable e) {
@@ -262,15 +314,17 @@ public final class AppRunner {
         for (Manifest.Component p : ordered) {
             if (!p.enabled) continue;
             try {
-                ContentProvider cp = sFactory.instantiateProvider(classLoader(), p.name);
+                Context context = Splits.contextOf(app, p);
+                ContentProvider cp = sFactory.instantiateProvider(Splits.loaderOf(p), p.name);
                 ProviderInfo info = new ProviderInfo();
                 info.name = p.name; info.authority = p.authorities; info.packageName = Native.packageName(); info.exported = p.exported; info.metaData = p.metaData; info.grantUriPermissions = p.grantUriPermissions;
                 info.applicationInfo = app.getApplicationInfo();
+                info.splitName = p.splitName;
                 // As the manifest says them: android:readPermission and writePermission, else android:permission for both
                 // (Android's SearchIndexablesProvider refuses to start without READ_SEARCH_INDEXABLES there).
                 info.readPermission = p.readPermission != null ? p.readPermission : p.permission;
                 info.writePermission = p.writePermission != null ? p.writePermission : p.permission;
-                cp.attachInfo(app, info);
+                cp.attachInfo(context, info);
                 ContentResolver.register(p.authorities, cp);
             } catch (Throwable t) {
                 android.util.Log.w("Megler", "content provider " + p.name + " did not start", t);
@@ -298,6 +352,8 @@ public final class AppRunner {
         return !sStack.isEmpty() && sStack.get(0) == a;
     }
     public static CharSequence appLabel(Context c) {
+        CharSequence hosted = HostedApps.label(c);
+        if (hosted != null) return hosted;
         try { if (Manifest.appLabel != 0) return c.getResources().getText(Manifest.appLabel); } catch (Exception e) {}
         return Native.packageName();
     }
@@ -307,6 +363,7 @@ public final class AppRunner {
      * platform's own name stands for it, a package every app can see (PackageManager answers for "android").
      */
     static final String SHELL_REFERRER = "android";
+    private static int sLaunched;
 
     static Activity launch(String cls, Intent intent, Activity caller, int request, Manifest.Component info) throws Exception {
         return launch(cls, intent, caller, request, info, null, null);
@@ -320,14 +377,25 @@ public final class AppRunner {
     }
     private static Activity launch(String cls, Intent intent, Activity caller, int request, Manifest.Component info,
                                    Bundle state, String referrer, Activity source, long channel, long generation) throws Exception {
+        return launch(cls, intent, caller, request, info, state, referrer, source, channel, generation, null);
+    }
+    private static Activity launch(String cls, Intent intent, Activity caller, int request, Manifest.Component info,
+                                   Bundle state, String referrer, Activity source, long channel, long generation,
+                                   ComponentName externalCaller) throws Exception {
         android.util.Log.d("Megler", "launch " + cls);
         Activity prev = top();
         Activity a = make(cls, intent, caller, request, info);
+        sLaunched++;
+        if (externalCaller != null) a.meglerSetExternalCaller(externalCaller);
         SharedMicrogWorker.activityCreated(a, source, channel, generation);
         if (referrer != null) a.meglerSetReferrer(referrer);
         final boolean prevResumed = prev != null && prev.isResumedMegler();
         if (prevResumed) prev.meglerPause();
         sStack.add(a);
+        if (sExitQueued) {
+            sHandler.removeCallbacks(sExitIfEmpty);
+            sExitQueued = false;
+        }
         try {
             a.meglerCreate(state);
         } catch (RuntimeException | Error e) {
@@ -359,12 +427,15 @@ public final class AppRunner {
     }
     /** An activity made by whoever makes it, and attached; not created yet. */
     private static Activity make(String cls, Intent intent, Activity caller, int request, Manifest.Component info) throws Exception {
+        Activity hosted = HostedApps.newActivity(cls, intent, caller, request, info);
+        if (hosted != null) return hosted;
         // Megler's screens of Android's Settings are the system's, not the app's: its factory does not make them. Google Play
         // services' activities hosted here are GmsCore's, made in its scope on its context with its Application (MicroG).
-        boolean gms = MicroG.hosts(info);
-        Activity a = SystemScreens.isScreen(cls) ? (Activity) Class.forName(cls).newInstance()
-                : gms ? MicroG.newActivity(cls) : sFactory.instantiateActivity(classLoader(), cls, intent);
-        Context base = gms ? MicroG.activityBase() : ContextImpl.forActivity();
+        boolean gms = MicroG.hosts(info), screen = SystemScreens.isScreen(cls);
+        Activity a = screen ? (Activity) Class.forName(cls).newInstance()
+                : gms ? MicroG.newActivity(cls) : android.app.ActivityThread.meglerInstrumentation().newActivity(Splits.loaderOf(info), cls, intent);
+        if (gms || screen) a.meglerOtherProcess();
+        Context base = gms ? MicroG.activityBase() : screen ? ContextImpl.forActivity() : Splits.contextOf(ContextImpl.forActivity(), info);
         a.meglerAttach(base, gms ? MicroG.activityApplication() : sApp, intent, info, caller, request);
         return a;
     }
@@ -400,6 +471,10 @@ public final class AppRunner {
         try { n = make(cls, a.getIntent(), a.meglerCaller(), a.meglerRequestCode(), info); }
         catch (Exception e) { sStack.remove(idx); exitWhenLast(); throw new RuntimeException(e); }
         SharedMicrogWorker.activityReplaced(a, n);
+        n.meglerSetExternalCaller(a.meglerExternalCaller());
+        if (sWorkerSignInActivity == a) sWorkerSignInActivity = n;
+        if (sClientSignIn != null && sClientSignIn.caller == a) sClientSignIn.caller = n;
+        if (sClientAccountUi != null && sClientAccountUi.caller == a) sClientAccountUi.caller = n;
         n.meglerSetReferrer(a.meglerReferrer());
         n.meglerSetRetained(retained);
         sStack.set(idx, n);
@@ -481,7 +556,7 @@ public final class AppRunner {
         // (An <activity-alias> runs the activity it names, as launch does.)
         String cls = "activity-alias".equals(info.kind) && info.parentActivity != null ? info.parentActivity : info.name;
         android.util.Log.d("Megler", "child " + cls + " of " + parent.getClass().getName());
-        Activity a = sFactory.instantiateActivity(classLoader(), cls, intent);
+        Activity a = android.app.ActivityThread.meglerInstrumentation().newActivity(classLoader(), cls, intent);
         a.meglerSetParent(parent);
         a.meglerAttach(ContextImpl.forActivity(), sApp, intent, info, null, -1);
         return a;
@@ -496,31 +571,101 @@ public final class AppRunner {
      * asks for), from the main loop: started as Android starts an intent that names a component of this app -- if the
      * manifest has the activity and exports it, as Android requires of a component another app starts.
      */
-    public static void startRequested(String cls) {
-        Manifest.Component c = Manifest.activity(cls);
+    public static void startRequested(String request) {
+        Intent i = requested(request);
+        if (i == null) return;
+        AppResults.requested(i.getComponent().getClassName());
+        startActivity(sApp != null ? sApp : ContextImpl.app(), i, -1, null);
+    }
+
+    private static Intent requested(String request) {
+        Object[] asked = PhoneApps.asked(request, classLoader());
+        String cls = (String) asked[0];
+        Manifest.Component c = Manifest.activity(((Intent) asked[1]).getComponent().getClassName());
         if (c == null || !c.exported) {
             android.util.Log.w("Megler", "another app asked for " + cls + ", which this app " + (c == null ? "does not have" : "does not export"));
-            return;
+            return null;
         }
-        Context from = sApp != null ? sApp : ContextImpl.app();
-        Intent i = new Intent().setClassName(Native.packageName(), cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        android.util.Log.i("Megler", "another app asked for " + cls);
-        AppResults.requested(cls);
-        startActivity(from, i, -1, null);
+        Intent i = ((Intent) asked[1]).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Bundle extras = i.getExtras();
+        android.util.Log.i("Megler", "another app asked for " + cls + (request.length() == cls.length() ? "" : " with its intent: action " + i.getAction()
+            + ", type " + i.getType() + ", " + (i.getData() == null ? "no" : i.getData().getScheme() + ":") + " data, flags 0x" + Integer.toHexString(i.getFlags())
+            + ", " + (extras == null ? 0 : extras.size()) + " extra(s)"));
+        return i;
     }
 
     static void startSharedMicrogActivity(Intent i, long channel, long generation) {
+        startSharedMicrogActivity(i, channel, generation, null, null);
+    }
+
+    private static Activity sWorkerSignInActivity;
+    private static SharedMicrogSignIn.Completion sWorkerSignInResult;
+    private static ClientSignIn sClientSignIn;
+    private static ClientAccountUi sClientAccountUi;
+
+    private static final class ClientAccountUi {
+        Activity caller;
+        final int request;
+        ClientAccountUi(Activity caller, int request) { this.caller = caller; this.request = request; }
+
+        void finish(int code, Bundle result) {
+            if (sClientAccountUi != this) return;
+            sClientAccountUi = null;
+            if (caller.isFinishing() || caller.isDestroyed()) return;
+            Intent data = null;
+            if (code == 0 && result != null) {
+                data = new Intent();
+                String name = result.getString(android.accounts.AccountManager.KEY_ACCOUNT_NAME);
+                String type = result.getString(android.accounts.AccountManager.KEY_ACCOUNT_TYPE);
+                if (name != null) data.putExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME, name);
+                if (type != null) data.putExtra(android.accounts.AccountManager.KEY_ACCOUNT_TYPE, type);
+            }
+            caller.meglerActivityResult(request, code == 0 ? Activity.RESULT_OK : Activity.RESULT_CANCELED, data);
+        }
+    }
+
+    private static final class ClientSignIn {
+        Activity caller;
+        final int request;
+        ClientSignIn(Activity caller, int request) { this.caller = caller; this.request = request; }
+
+        void finish(int code, Intent result) {
+            if (sClientSignIn != this) return;
+            sClientSignIn = null;
+            if (!caller.isFinishing() && !caller.isDestroyed()) caller.meglerActivityResult(request, code, result);
+        }
+    }
+
+    static void startSharedMicrogActivity(Intent i, long channel, long generation, ComponentName caller,
+                                         SharedMicrogSignIn.Completion completion) {
         final Manifest.Component component = Manifest.resolve(i);
         if (component == null) throw new IllegalArgumentException("Shared microG activity not found");
+        if (completion != null && (!SharedMicrogSignIn.SCREEN.equals(component.name) || !component.exported ||
+                component.permission != null && !component.permission.isEmpty() || !MicroG.enabled(component)))
+            throw new SecurityException("Google Sign-In activity is unavailable or private");
         final Intent intent = new Intent(i);
         if (intent.getComponent() == null) intent.setComponent(new ComponentName(Native.packageName(), component.name));
         final String cls = "activity-alias".equals(component.kind) && component.parentActivity != null ? component.parentActivity : component.name;
         if (!sHandler.post(() -> {
-            if (!SharedMicrogWorker.activateOnMain(channel, generation)) return;
-            try { launch(cls, intent, null, -1, component, null, null, null, channel, generation); }
+            if (!SharedMicrogWorker.activateOnMain(channel, generation)) {
+                if (completion != null) completion.finish(Activity.RESULT_CANCELED, null);
+                return;
+            }
+            try {
+                Activity launched = launch(cls, intent, null, -1, component, null, null, null, channel, generation, caller);
+                if (completion != null) {
+                    sWorkerSignInActivity = launched;
+                    sWorkerSignInResult = completion;
+                }
+            }
             catch (Throwable t) {
-                android.util.Log.e("Megler", "starting shared microG activity failed", t);
-                SharedMicrogWorker.dismissUi(channel, generation);
+                if (completion == null) {
+                    android.util.Log.e("Megler", "starting shared microG activity failed", t);
+                    SharedMicrogWorker.dismissUi(channel, generation);
+                } else {
+                    android.util.Log.w("ACL", "Could not launch shared Google Sign-In activity");
+                    completion.finish(Activity.RESULT_CANCELED, null);
+                }
             }
         })) throw new IllegalStateException("Shared microG activity could not be scheduled");
     }
@@ -530,6 +675,39 @@ public final class AppRunner {
     }
     /** Context.startActivity: an activity of the app's own, or something the host can open (a web page, mail, the store). */
     public static void startActivity(Context from, Intent i, int request, Bundle opts) {
+        if (SharedMicrogIdentity.isClient() && SharedMicrogAccounts.isAccountUiIntent(i)) {
+            if (!(from instanceof Activity) || request < 0)
+                throw new ActivityNotFoundException("Shared microG account screens require startActivityForResult");
+            Activity caller = (Activity) from;
+            String token = SharedMicrogAccounts.accountUiToken(i);
+            if (token == null) throw new SecurityException("Invalid shared microG account screen request");
+            if (!sHandler.post(() -> {
+                if (caller.isFinishing() || caller.isDestroyed()) return;
+                if (sClientAccountUi != null) {
+                    caller.meglerActivityResult(request, Activity.RESULT_CANCELED, null);
+                    return;
+                }
+                ClientAccountUi pending = new ClientAccountUi(caller, request);
+                sClientAccountUi = pending;
+                try {
+                    Services.startSharedMicrogAccountUi(token, new android.accounts.IAccountAuthenticatorResponse.Stub() {
+                        @Override public void onResult(Bundle result) {
+                            if (!sHandler.post(() -> pending.finish(0, result)))
+                                android.util.Log.w("ACL", "Shared microG account result could not be scheduled");
+                        }
+                        @Override public void onRequestContinued() { }
+                        @Override public void onError(int code, String message) {
+                            if (!sHandler.post(() -> pending.finish(code, null)))
+                                android.util.Log.w("ACL", "Shared microG account error could not be scheduled");
+                        }
+                    });
+                } catch (android.os.RemoteException | RuntimeException failure) {
+                    android.util.Log.w("ACL", "Shared microG account screen request failed");
+                    pending.finish(android.accounts.AccountManager.ERROR_CODE_REMOTE_EXCEPTION, null);
+                }
+            })) throw new IllegalStateException("Shared microG account screen could not be scheduled");
+            return;
+        }
         if (request < 0 && StorePhoenix.request(i)) return;
         // FLAG_ACTIVITY_FORWARD_RESULT: the activity started takes this one's place as its caller's, as on Android -- its result
         // goes to whoever started this one, which gives its own up. GmsCore's UnpackingRedirectActivity starts the sign-in so,
@@ -570,6 +748,27 @@ public final class AppRunner {
         // (an app that takes GET_CONTENT itself, a file manager, asks the system's when it wants a file); and before Google
         // Play services', whose own photo picker an app may name.
         if (Pickers.start(from instanceof Activity ? (Activity) from : top(), i, request)) return;
+        if (SharedMicrogIdentity.isClient() && SharedMicrogSignIn.targets(i)) {
+            if (!(from instanceof Activity) || request < 0)
+                throw new ActivityNotFoundException("Shared Google Sign-In requires startActivityForResult");
+            Activity caller = (Activity) from;
+            Intent intent = new Intent(i);
+            if (!sHandler.post(() -> {
+                if (caller.isFinishing() || caller.isDestroyed()) return;
+                if (sClientSignIn != null) {
+                    caller.meglerActivityResult(request, Activity.RESULT_CANCELED, null);
+                    return;
+                }
+                ClientSignIn pending = new ClientSignIn(caller, request);
+                sClientSignIn = pending;
+                try { Services.startSharedMicrogSignIn(intent, caller.getClass().getClassLoader(), pending::finish); }
+                catch (RuntimeException failure) {
+                    android.util.Log.w("ACL", "Shared Google Sign-In request failed");
+                    pending.finish(Activity.RESULT_CANCELED, null);
+                }
+            })) throw new IllegalStateException("Google Sign-In could not be scheduled");
+            return;
+        }
         // An activity of Google Play services, which this app hosts (megler.MicroG.activity): it runs here, in GmsCore's class
         // scope and with its context, as GmsCore's services do -- its sign-in hands its screens objects of this process.
         final Manifest.Component hosted = MicroG.activity(i);
@@ -589,18 +788,42 @@ public final class AppRunner {
             });
             return;
         }
+        final Manifest.Component plugged = HostedApps.activity(from, i);
+        if (plugged != null) {
+            final Activity caller = from instanceof Activity ? (Activity) from : top();
+            final Activity source = ViewRoot.activityOf(from);
+            final Intent intent = HostedApps.intentFor(plugged, i);
+            final String cls = "activity-alias".equals(plugged.kind) && plugged.parentActivity != null ? plugged.parentActivity : plugged.name;
+            android.util.Log.i("Megler", "hosted apps: " + intent.getComponent().getPackageName() + "/" + cls + " opens inside " + Native.packageName());
+            if (!sHandler.post(() -> {
+                try { launch(cls, intent, caller, request, plugged, null, null, source, 0, 0); }
+                catch (Throwable t) { android.util.Log.e("Megler", "hosted apps: starting " + cls + " failed", t); }
+            })) throw new ActivityNotFoundException("Hosted activity could not be scheduled");
+            return;
+        }
         // An activity of another app the phone has (a launcher's tap, an app opening another): the shell starts that app
         // (megler.PhoneApps), as Android starts another app's activity in its own process. Asked for a result, the caller
         // has it when it is in front again (megler.AppResults).
         String[] other = megler.PhoneApps.target(i);
         if (other != null) {
-            if (request >= 0) AppResults.await(from instanceof Activity ? (Activity) from : top(), request, other[0], other[1]);
-            megler.PhoneApps.start(i);
+            if (request >= 0 && !AppResults.await(from instanceof Activity ? (Activity) from : top(), request, other[0], other[1])) {
+                android.util.Log.w("ACL", "ACL interapp: activity result channel unavailable");
+                throw new ActivityNotFoundException("Cannot receive a result from " + other[0]);
+            }
+            try {
+                if (!megler.PhoneApps.start(i))
+                    throw new ActivityNotFoundException("Could not resolve " + other[0]);
+            } catch (RuntimeException | Error failure) {
+                if (request >= 0) AppResults.cancelAwait();
+                throw failure;
+            }
             return;
         }
         // Android's screens about the Bluetooth radio (BluetoothAdapter.ACTION_REQUEST_ENABLE and the like): the phone's
         // Bluetooth settings, the result as the radio turns out (megler.Bluetooth.request).
         if (Bluetooth.request(from instanceof Activity ? (Activity) from : top(), i, request)) return;
+        // A text-to-speech engine's activities (ACTION_CHECK_TTS_DATA, GET_SAMPLE_TEXT, INSTALL_TTS_DATA): megler.Speech.request.
+        if (Speech.request(from instanceof Activity ? (Activity) from : top(), i, request)) return;
         Manifest.Component c = Manifest.resolve(i);
         android.util.Log.d("Megler", "startActivity " + i + (c != null ? " -> " + c.name : " (not an activity of this app)"));
         if (c != null) {
@@ -614,37 +837,7 @@ public final class AppRunner {
                     return;
                 }
                 try {
-                    if ((intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0) {
-                        // the activity itself, as Android compares realActivity: one started through an <activity-alias> is its target's
-                        String real = "activity-alias".equals(c.kind) && c.parentActivity != null ? c.parentActivity : c.name;
-                        // not one that is finishing, as Android passes over those: Instagram's main activity, finished in
-                        // its onCreate, was started again (onRestart, onStart) and failed for the state it never made
-                        for (int k = sStack.size() - 1; k >= 0; k--) if (!sStack.get(k).isFinishing() && sStack.get(k).getClass().getName().equals(real)) {
-                            Activity existing = sStack.get(k);
-                            while (top() != existing) finishNow(top(), false);
-                            if ((intent.getFlags() & 0x20000000 /* SINGLE_TOP */) != 0 || c.launchMode != 0) {
-                                // singleTop, singleTask, singleInstance, or asked for: the intent comes to it, as Android brings it
-                                // back -- onRestart and onStart when it was stopped, onNewIntent, then onResume
-                                boolean up = existing.isResumedMegler();
-                                // (meeting the screen as it is now first: made again, the intent goes to the new one)
-                                if (!up) existing = ensureConfiguration(existing, TO_STARTED);
-                                if (!up && !existing.meglerVisible()) { existing.meglerRestart(); existing.meglerStart(); }
-                                existing.meglerNewIntent(intent);
-                                if (!up) existing.meglerResume();
-                                updateOrientation();
-                                return;
-                            }
-                            // standard: it goes, and the activity is started again with this intent (below)
-                            finishNow(existing, false);
-                            break;
-                        }
-                    }
-                    if ((intent.getFlags() & 0x20000000 /* SINGLE_TOP */) != 0 || c.launchMode == 1) {
-                        Activity t = top();
-                        if (t != null && !t.isFinishing() && startedAs(t).equals(intent.getComponent().getClassName())) { t.meglerNewIntent(intent); return; }
-                    }
-                    // an <activity-alias> starts the activity it names; the intent keeps the alias as its component, as on Android
-                    launch("activity-alias".equals(c.kind) && c.parentActivity != null ? c.parentActivity : c.name, intent, caller, request, c, null, null, source, 0, 0);
+                    launchResolvedIntent(intent, caller, request, c, source);
                 } catch (Throwable t) {
                     android.util.Log.e("Megler", "starting " + c.name + " failed", t);
                     if (t instanceof RuntimeException) throw (RuntimeException) t;
@@ -653,6 +846,38 @@ public final class AppRunner {
             });
             return;
         }
+        startUnresolvedActivity(from, i, request, opts);
+    }
+
+    private static void launchResolvedIntent(Intent intent, Activity caller, int request,
+            Manifest.Component c, Activity source) throws Exception {
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0) {
+            // Compare the alias's real activity, not the alias component.
+            String real = "activity-alias".equals(c.kind) && c.parentActivity != null ? c.parentActivity : c.name;
+            for (int k = sStack.size() - 1; k >= 0; k--) if (!sStack.get(k).isFinishing() && sStack.get(k).getClass().getName().equals(real)) {
+                Activity existing = sStack.get(k);
+                while (top() != existing) finishNow(top(), false);
+                if ((intent.getFlags() & 0x20000000 /* SINGLE_TOP */) != 0 || c.launchMode != 0) {
+                    boolean up = existing.isResumedMegler();
+                    if (!up) existing = ensureConfiguration(existing, TO_STARTED);
+                    if (!up && !existing.meglerVisible()) { existing.meglerRestart(); existing.meglerStart(); }
+                    existing.meglerNewIntent(intent);
+                    if (!up) existing.meglerResume();
+                    updateOrientation();
+                    return;
+                }
+                finishNow(existing, false);
+                break;
+            }
+        }
+        if ((intent.getFlags() & 0x20000000 /* SINGLE_TOP */) != 0 || c.launchMode == 1) {
+            Activity t = top();
+            if (t != null && !t.isFinishing() && startedAs(t).equals(intent.getComponent().getClassName())) { t.meglerNewIntent(intent); return; }
+        }
+        launch("activity-alias".equals(c.kind) && c.parentActivity != null ? c.parentActivity : c.name, intent, caller, request, c, null, null, source, 0, 0);
+    }
+
+    private static void startUnresolvedActivity(Context from, Intent i, int request, Bundle opts) {
         // The phone's home screen (ACTION_MAIN with CATEGORY_HOME, of no activity of the app's own): the app goes to the back, as
         // on Android when the launcher comes in front, and nothing of it finishes (moveTaskToBack's way).
         if (isHome(i)) {
@@ -671,6 +896,11 @@ public final class AppRunner {
         if (Intent.ACTION_SEND.equals(action)) {
             String text = i.getStringExtra(Intent.EXTRA_TEXT);
             if (text != null) Native.share(text);
+            return;
+        }
+        String hostUri = hostApplicationUri(i);
+        if (hostUri != null) {
+            Native.openUrl(hostUri);
             return;
         }
         if ("android.intent.action.CHOOSER".equals(action)) { Intent inner = i.getParcelableExtra("android.intent.extra.INTENT"); if (inner != null) startActivity(from, inner, request, opts); return; }
@@ -711,8 +941,20 @@ public final class AppRunner {
         }
         throw new ActivityNotFoundException("No Activity found to handle " + i);
     }
+
+    static String hostApplicationUri(Intent intent) {
+        if (!Intent.ACTION_MAIN.equals(intent.getAction()) || intent.getData() != null || intent.getComponent() != null ||
+                intent.getPackage() != null || intent.getSelector() != null) return null;
+        boolean email = intent.hasCategory(Intent.CATEGORY_APP_EMAIL);
+        boolean messaging = intent.hasCategory(Intent.CATEGORY_APP_MESSAGING);
+        if (email == messaging) return null;
+        return email ? "mailto:" : "sms:";
+    }
     /** Activity.finish: the one below comes back (with the result when it asked for one). */
-    public static void finish(Activity a) { sHandler.post(() -> finishNow(a, true)); }
+    public static void finish(Activity a) {
+        boolean deferExit = !finishingFromBack();
+        sHandler.post(() -> finishNow(a, true, deferExit));
+    }
     static void finishSharedMicrogActivities(long channel, long generation) {
         ArrayList<Activity> activities = new ArrayList<>(sStack);
         for (int i = activities.size() - 1; i >= 0; i--) {
@@ -728,12 +970,25 @@ public final class AppRunner {
     }
 
     private static void finishNow(Activity a, boolean resumeBelow) {
+        finishNow(a, resumeBelow, false);
+    }
+
+    private static void finishNow(Activity a, boolean resumeBelow, boolean deferExit) {
         android.util.Log.d("Megler", "finish " + a.getClass().getName());
         int idx = sStack.indexOf(a);
         if (idx < 0) return;
         boolean wasTop = idx == sStack.size() - 1;
         if (a.isResumedMegler()) a.meglerPause();
         sStack.remove(idx);
+        if (sClientSignIn != null && sClientSignIn.caller == a) sClientSignIn = null;
+        if (sClientAccountUi != null && sClientAccountUi.caller == a) sClientAccountUi = null;
+        if (a == sWorkerSignInActivity) {
+            SharedMicrogSignIn.Completion completion = sWorkerSignInResult;
+            sWorkerSignInActivity = null;
+            sWorkerSignInResult = null;
+            // Let the activity finish teardown before releasing its worker surface.
+            sHandler.post(() -> completion.finish(a.meglerResultCode(), a.meglerResultData()));
+        }
         AppResults.finished(a);
         Activity below = top();
         // (one below that is finishing too stays down: it goes when its own finish comes)
@@ -764,13 +1019,33 @@ public final class AppRunner {
         a.meglerStop();
         a.meglerDestroy();
         updateOrientation();
-        exitWhenLast();
+        exitWhenLast(deferExit);
     }
-    /** The app ends with its last activity, unless one it started just before (finish(); startActivity(...)) is still to come. */
     private static boolean sHeadless;
-    private static void exitWhenLast() {
-        if (sHeadless) return;
-        if (sStack.isEmpty()) sHandler.post(() -> { if (sStack.isEmpty()) { endPending(); Native.exit(); } });
+    private static boolean sExitQueued, sExitImmediate;
+    private static final long EXIT_GRACE_MS = 1000;
+    private static final Runnable sExitIfEmpty = () -> {
+        if (!sHeadless && sStack.isEmpty()) {
+            endPending();
+            if (sStack.isEmpty()) Native.exit();
+        }
+        sExitQueued = false;
+    };
+
+    private static void exitWhenLast() { exitWhenLast(false); }
+
+    private static void exitWhenLast(boolean defer) {
+        if (sHeadless || !sStack.isEmpty() || (sExitQueued && (defer || sExitImmediate))) return;
+        if (sExitQueued) sHandler.removeCallbacks(sExitIfEmpty);
+        sExitQueued = true;
+        sExitImmediate = !defer;
+        if (defer) {
+            // Guest code can post its next activity after finishing a splash screen.
+            android.util.Log.i("Megler", "ACL lifecycle: waiting for a replacement activity after finish");
+            sHandler.postDelayed(sExitIfEmpty, EXIT_GRACE_MS);
+        } else {
+            sHandler.post(sExitIfEmpty);
+        }
     }
     /** Reports process-local Android work so the host can keep a standalone app alive without its window. */
     public static synchronized void backgroundWorkChanged() {
@@ -801,7 +1076,7 @@ public final class AppRunner {
             sHandler.removeCallbacks(this);
             activity.meglerStop();
             activity.meglerDestroy();
-            exitWhenLast();
+            exitWhenLast(true);
         }
     }
     private static void endWhenShown(final Activity a) {
@@ -817,6 +1092,7 @@ public final class AppRunner {
         while (!sStack.isEmpty()) finishNow(top(), false);
         endPending();
         if (sHeadless) Native.exit();
+        else exitWhenLast();
     }); }
     /*
      * Activity.finishAffinity(), as Android's ActivityStack.finishActivityAffinityLocked: the activity and those under it of
@@ -831,6 +1107,7 @@ public final class AppRunner {
      */
     public static void finishAffinity(Activity a) {
         a.meglerMarkFinished();     /* isFinishing at once, as Activity.finishAffinity has it once the system took it */
+        boolean deferExit = !finishingFromBack();
         sHandler.post(() -> {
             int i = sStack.indexOf(a);
             if (i < 0) return;
@@ -838,7 +1115,7 @@ public final class AppRunner {
             ArrayList<Activity> going = new ArrayList<>();
             for (int k = i; k >= 0 && java.util.Objects.equals(affinity(sStack.get(k)), affinity); k--) going.add(sStack.get(k));
             for (Activity g : going) g.meglerMarkFinished();
-            for (Activity g : going) finishNow(g, true);
+            for (Activity g : going) finishNow(g, true, deferExit);
         });
     }
     /** An activity's task affinity: its manifest's (megler.Manifest.Component.taskAffinity); the package's for one with none. */
@@ -897,7 +1174,14 @@ public final class AppRunner {
         }
     }
 
-    /** events: [n, then n x (phase, id, xbits, ybits), optional n x (timeLow, timeHigh)] -- phase 0 down, 1 move, 2 up, 3 cancel; 4 key (id = code, x = down); 5 back; 6 host pause (id 1) / resume (0); 7 text waiting; 8 insets changed; 9 web view events waiting; 10 the phone's messages and calls; 11 the surface resized or turned (megler.Screen); 12 the phone's picker or camera answered request `id` (megler.Pickers) */
+    private static final int EV_WHEEL = 15;
+    private static final int EV_HOVER_MOVE = 16, EV_HOVER_EXIT = 17;
+    private static final int EV_MOUSE_BUTTONS = 18;
+    private static int sMouseButtons;
+    private static long sMouseDownTime;
+    private static float sMouseX, sMouseY;
+    /** [n, n x (phase, id, xbits, ybits), n x (timeLow, timeHigh), n x (extra0, extra1)].
+     * The last section is wheel axes, except for keys where it is meta state and scan code. */
     private static void deliver(int[] ev) {
         int n = ev[0];
         for (int k = 0; k < n; k++) {
@@ -907,7 +1191,11 @@ public final class AppRunner {
                 // Anything but a finger: the moves kept before it go out first (moveBatched).
                 if (phase >= 4) movesDispatched();
                 if (phase == 5) { back(id); continue; }
-                if (phase == 6) { hostPause(id != 0); continue; }
+                if (phase == 6) {
+                    if (id != 0) cancelMouseButtons();
+                    hostPause(id != 0);
+                    continue;
+                }
                 if (phase == 7) { InputMethods.deliverPending(); continue; }
                 if (phase == 8) { applyInsets(); continue; }
                 if (phase == 9) { Web.deliver(); continue; }
@@ -916,9 +1204,20 @@ public final class AppRunner {
                 if (phase == 12) { Pickers.answered(id); continue; }
                 if (phase == 13) { UiActions.deliver(id, ev[3 + 4 * k], ev[4 + 4 * k]); continue; }
                 if (phase == 14) { UiActions.deliverText(id, Native.pollUiText(ev[3 + 4 * k])); continue; }
+                if (phase == 19) { android.view.InputDevice.meglerDevicesChanged(); continue; }
+                if (phase == 20) { joystick(id); continue; }
+                if (phase == 4 && ev[3 + 4 * k] >>> 8 != 0) {
+                    int extra = 1 + 6 * n + 2 * k;
+                    deviceKey(id, ev[3 + 4 * k], ev[extra]);
+                    continue;
+                }
                 if (phase == 4) {
                     long t = SystemClock.uptimeMillis();
-                    KeyEvent ke = new KeyEvent(t, t, ev[3 + 4 * k] != 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, id, 0);
+                    int extra = 1 + 6 * n + 2 * k;
+                    KeyEvent ke = new KeyEvent(t, t,
+                            ev[3 + 4 * k] != 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, id,
+                            ev[4 + 4 * k], ev[extra], hardwareKeyDevice(ev[extra + 1]), ev[extra + 1],
+                            KeyEvent.FLAG_FROM_SYSTEM, android.view.InputDevice.SOURCE_KEYBOARD);
                     // A media key (the phone's media controls send them) is the active media session's, as on Android;
                     // with none, it is the window's like any other key.
                     if (android.media.session.MediaSession.meglerMediaKey(ke)) continue;
@@ -931,12 +1230,96 @@ public final class AppRunner {
                 long eventTime = ev.length >= 1 + 6 * n
                         ? ((long) ev[time + 1] << 32) | (ev[time] & 0xffffffffL)
                         : SystemClock.uptimeMillis();
+                if (phase == EV_WHEEL) {
+                    if (ev.length < 1 + 8 * n) {
+                        android.util.Log.w("Megler", "input packet missing wheel axes");
+                        continue;
+                    }
+                    int axes = 1 + 6 * n + 2 * k;
+                    ViewRoot.dispatchGeneric(MotionEvent.meglerScroll(eventTime, x, y,
+                            Float.intBitsToFloat(ev[axes]), Float.intBitsToFloat(ev[axes + 1]), id));
+                    continue;
+                }
+                if (phase == EV_HOVER_MOVE || phase == EV_HOVER_EXIT) {
+                    if (!sPausedByHost)
+                        ViewRoot.dispatchGeneric(MotionEvent.meglerHover(eventTime, phase == EV_HOVER_MOVE
+                                ? MotionEvent.ACTION_HOVER_MOVE : MotionEvent.ACTION_HOVER_EXIT, x, y, id));
+                    continue;
+                }
+                if (phase == EV_MOUSE_BUTTONS) {
+                    if (!sPausedByHost) mouseButtons(id, x, y, eventTime);
+                    continue;
+                }
                 touch(phase, id, x, y, eventTime);
             } catch (RuntimeException e) {
                 android.util.Log.e("Megler", "input threw", e);
                 throw e;
             }
         }
+    }
+    private static void dispatchMouseForwardKey(boolean down, long eventTime) {
+        KeyEvent event = KeyEvent.obtain(eventTime, eventTime,
+                down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD, 0, 0,
+                android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_FROM_SYSTEM,
+                android.view.InputDevice.SOURCE_MOUSE, 0, null);
+        if (!InputMethods.key(event)) ViewRootDispatch.key(event);
+    }
+    private static void mouseButtons(int buttons, float x, float y, long eventTime) {
+        if ((buttons & ~31) != 0) return;
+        int was = sMouseButtons;
+        boolean down = (buttons & MotionEvent.BUTTON_PRIMARY) != 0;
+        boolean wasDown = (was & MotionEvent.BUTTON_PRIMARY) != 0;
+        int state = was;
+        sMouseX = x;
+        sMouseY = y;
+        if (was == 0 && buttons != 0) sMouseDownTime = eventTime;
+        for (int button = MotionEvent.BUTTON_PRIMARY; button <= MotionEvent.BUTTON_FORWARD; button <<= 1) {
+            if ((was & button) == 0 || (buttons & button) != 0) continue;
+            state &= ~button;
+            ViewRoot.dispatchGeneric(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_BUTTON_RELEASE, x, y, state, button, 0));
+        }
+        if (down && !wasDown) {
+            ViewRoot.dispatchTouch(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_DOWN, x, y, buttons, 0, 0));
+        } else if (!down && wasDown) {
+            ViewRoot.dispatchTouch(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_UP, x, y, buttons, 0, 0));
+        } else if (down) {
+            ViewRoot.dispatchTouch(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_MOVE, x, y, buttons, 0, 0));
+        }
+        for (int button = MotionEvent.BUTTON_PRIMARY; button <= MotionEvent.BUTTON_FORWARD; button <<= 1) {
+            if ((buttons & button) == 0 || (was & button) != 0) continue;
+            state |= button;
+            ViewRoot.dispatchGeneric(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_BUTTON_PRESS, x, y, state, button, 0));
+        }
+        sMouseButtons = buttons;
+        int pressed = buttons & ~was;
+        int released = was & ~buttons;
+        if ((released & MotionEvent.BUTTON_BACK) != 0) back(0);
+        if ((pressed & MotionEvent.BUTTON_FORWARD) != 0) dispatchMouseForwardKey(true, eventTime);
+        if ((released & MotionEvent.BUTTON_FORWARD) != 0) dispatchMouseForwardKey(false, eventTime);
+        if (buttons == 0) sMouseDownTime = 0;
+    }
+    private static void cancelMouseButtons() {
+        if (sMouseButtons == 0) return;
+        long eventTime = SystemClock.uptimeMillis();
+        int was = sMouseButtons;
+        if ((was & MotionEvent.BUTTON_PRIMARY) != 0)
+            ViewRoot.dispatchTouch(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_CANCEL, sMouseX, sMouseY, 0, 0, 0));
+        int state = was;
+        for (int button = MotionEvent.BUTTON_PRIMARY; button <= MotionEvent.BUTTON_FORWARD; button <<= 1) {
+            if ((was & button) == 0) continue;
+            state &= ~button;
+            ViewRoot.dispatchGeneric(MotionEvent.meglerMouseButtons(sMouseDownTime, eventTime,
+                    MotionEvent.ACTION_BUTTON_RELEASE, sMouseX, sMouseY, state, button, 0));
+        }
+        if ((was & MotionEvent.BUTTON_FORWARD) != 0) dispatchMouseForwardKey(false, eventTime);
+        sMouseButtons = 0;
+        sMouseDownTime = 0;
     }
     /** The screen's notch / home indicator areas and the keyboard, from the host. */
     private static void applyInsets() {
@@ -951,10 +1334,14 @@ public final class AppRunner {
      * activity, changed what it shows (a frame asked for meanwhile: a page or a dialog went), or none of these yet -- a React
      * Native or Flutter app's Back goes on to JavaScript or Dart, which may send it to the back a little later.
      */
-    private static boolean sBackLeaves;
+    private static boolean sBackLeaves, sDispatchingBack;
+    private static boolean finishingFromBack() {
+        return Looper.myLooper() == Looper.getMainLooper() && sDispatchingBack;
+    }
     private static void back(int seq) {
         int frames = ViewRoot.frameRequests();
         sBackLeaves = false;
+        sDispatchingBack = true;
         try {
             ViewRoot r = ViewRoot.top();
             Activity a = top();
@@ -964,6 +1351,7 @@ public final class AppRunner {
             h |= ViewRoot.dispatchKey(new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
             if (!h && a != null) a.meglerBack();
         } finally {
+            sDispatchingBack = false;
             Native.backDone(seq, sBackLeaves ? 2 : sStack.isEmpty() ? 3 : ViewRoot.frameRequests() != frames ? 0 : 1);
             sBackLeaves = false;
         }
@@ -1029,6 +1417,19 @@ public final class AppRunner {
     }
     /** The activities the host's hidden window stopped (hostPause), in the stack's order: started again as it comes back. */
     private static final ArrayList<Activity> sStoppedByHost = new ArrayList<>();
+    private static void trimHiddenUi() {
+        ArrayList<android.content.ComponentCallbacks2> targets = new ArrayList<>(sStack);
+        targets.addAll(Services.running());
+        if (sApp != null) targets.add(sApp);
+        android.util.Log.i("Megler", "ACL lifecycle: hidden UI trim for " + targets.size() + " component(s)");
+        for (android.content.ComponentCallbacks2 target : targets) {
+            try {
+                target.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+            } catch (RuntimeException e) {
+                android.util.Log.w("Megler", "onTrimMemory failed: " + target.getClass().getName(), e);
+            }
+        }
+    }
     private static void hostPause(boolean pause) {
         if (pause == sPausedByHost) return;
         sPausedByHost = pause;
@@ -1056,6 +1457,7 @@ public final class AppRunner {
                 s.meglerStop(true);
                 sStoppedByHost.add(0, s);
             }
+            trimHiddenUi();
             return;
         }
         // Those it stopped start again, the lowest first, unless they went meanwhile or another covered them (a stop of the
@@ -1153,5 +1555,113 @@ public final class AppRunner {
         ViewRoot.dispatchTouch(m);
     }
 
-    static final class ViewRootDispatch { static void key(KeyEvent e) { if (!ViewRoot.dispatchKey(e)) { Activity a = top(); if (a != null) a.dispatchKeyEvent(e); } } }
+    static final class ViewRootDispatch {
+        /** A key to the window keys go to, or to the top activity where no window took it: whether it was handled. */
+        static boolean key(KeyEvent e) {
+            if (ViewRoot.dispatchKey(e)) return true;
+            Activity a = top();
+            return a != null && a.dispatchKeyEvent(e);
+        }
+    }
+
+    /*
+     * A key of one of the shell's devices (megler_device_key: EV_KEY with the device plus one above bit 8 of xbits, down in bit
+     * 0), as Android's InputReader and InputDispatcher make one: a down while the key is down is its repeat (getRepeatCount,
+     * FLAG_LONG_PRESS at the first, the first down's time its down time), FLAG_FROM_SYSTEM, the device's source (a game
+     * controller's buttons SOURCE_GAMEPAD and a keyboard's). A game controller's key left unhandled falls back as Generic.kcm
+     * says (upstream Megler 071aca6b).
+     */
+    private static final java.util.HashMap<Integer, long[]> sKeysDown = new java.util.HashMap<>();
+    private static final java.util.HashMap<Integer, Integer> sFallbacks = new java.util.HashMap<>();
+    private static boolean sGamepadKeyNoted;
+    /* A Qt key with a native scan code came from a hardware keyboard: the listed one (megler_input_device's
+       MEGLER_DEVICE_ID_KEYBOARD) where the host said there is one, as Android names a key's device; else the virtual keyboard. */
+    private static int hardwareKeyDevice(int scanCode) {
+        return scanCode != 0 && android.view.InputDevice.meglerHas(2) ? 2 : android.view.KeyCharacterMap.VIRTUAL_KEYBOARD;
+    }
+    private static void deviceKey(int code, int xbits, int meta) {
+        boolean down = (xbits & 1) != 0;
+        int device = (xbits >>> 8) - 1;
+        if (device >= 0 && !android.view.InputDevice.meglerHas(device)) device = android.view.KeyCharacterMap.VIRTUAL_KEYBOARD;
+        android.view.InputDevice dev = android.view.InputDevice.getDevice(device);
+        boolean gamepad = dev != null && dev.supportsSource(android.view.InputDevice.SOURCE_GAMEPAD);
+        int source = gamepad ? android.view.InputDevice.SOURCE_GAMEPAD | android.view.InputDevice.SOURCE_KEYBOARD : android.view.InputDevice.SOURCE_KEYBOARD;
+        long t = SystemClock.uptimeMillis();
+        int held = (device << 16) ^ code;
+        long[] was = sKeysDown.get(held);
+        int repeat = 0, flags = KeyEvent.FLAG_FROM_SYSTEM;
+        long downTime = t;
+        if (down) {
+            if (was != null) { repeat = (int) ++was[1]; downTime = was[0]; if (repeat == 1) flags |= KeyEvent.FLAG_LONG_PRESS; }
+            else sKeysDown.put(held, new long[] { t, 0 });
+        } else {
+            if (was != null) downTime = was[0];
+            sKeysDown.remove(held);
+        }
+        KeyEvent ke = new KeyEvent(downTime, t, down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, code, repeat, meta, device, 0, flags, source);
+        if (gamepad && !sGamepadKeyNoted) { sGamepadKeyNoted = true; android.util.Log.i("Megler", "ACL input: delivered a game controller key"); }
+        if (android.media.session.MediaSession.meglerMediaKey(ke)) return;
+        if (InputMethods.key(ke)) return;
+        boolean handled = ViewRootDispatch.key(ke);
+        if (gamepad) gamepadFallback(ke, handled);
+    }
+    /* A game controller's button the app did not take: its fallback key instead, with FLAG_FALLBACK, down and up; Back as the
+       phone's Back. Its up goes as the fallback's up, whatever the app does with it. */
+    private static void gamepadFallback(KeyEvent e, boolean handled) {
+        int held = (e.getDeviceId() << 16) ^ e.getKeyCode();
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (handled || e.getRepeatCount() != 0 && !sFallbacks.containsKey(held)) return;
+            int to;
+            switch (e.getKeyCode()) {
+                case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_BUTTON_C: case KeyEvent.KEYCODE_BUTTON_X: case KeyEvent.KEYCODE_BUTTON_Z:
+                case KeyEvent.KEYCODE_BUTTON_START: to = KeyEvent.KEYCODE_DPAD_CENTER; break;
+                case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_BUTTON_Y: to = KeyEvent.KEYCODE_BACK; break;
+                case KeyEvent.KEYCODE_BUTTON_SELECT: case KeyEvent.KEYCODE_BUTTON_MODE: to = KeyEvent.KEYCODE_MENU; break;
+                default: return;
+            }
+            sFallbacks.put(held, to);
+            if (to != KeyEvent.KEYCODE_BACK) ViewRootDispatch.key(fallbackOf(e, to));
+            return;
+        }
+        Integer to = sFallbacks.remove(held);
+        if (to == null) return;
+        if (to == KeyEvent.KEYCODE_BACK) back(0);
+        else ViewRootDispatch.key(fallbackOf(e, to));
+    }
+    private static KeyEvent fallbackOf(KeyEvent e, int code) {
+        return new KeyEvent(e.getDownTime(), e.getEventTime(), e.getAction(), code, e.getRepeatCount(), e.getMetaState(), e.getDeviceId(), 0,
+                            e.getFlags() | KeyEvent.FLAG_FALLBACK, e.getSource());
+    }
+
+    /*
+     * A game controller's sticks, triggers and hat (EV_JOY), as they are now (Native.gamepadAxes, MEGLER_AXIS_* order):
+     * ACTION_MOVE of SOURCE_JOYSTICK to the focused window, each trigger as AXIS_LTRIGGER and AXIS_BRAKE, AXIS_RTRIGGER and
+     * AXIS_GAS. One the app leaves unhandled moves as the D-pad's keys, the hat first, then the left stick past half way, as
+     * ViewRootImpl's SyntheticJoystickHandler makes them.
+     */
+    private static final int[] JOY_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ, MotionEvent.AXIS_LTRIGGER,
+        MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y, MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_GAS };
+    private static final java.util.HashMap<Integer, int[]> sJoyDirections = new java.util.HashMap<>();
+    private static void joystick(int device) {
+        float[] a = Native.gamepadAxes(device);
+        if (a == null || a.length < 8 || !android.view.InputDevice.meglerHas(device)) return;
+        float[] v = { a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[4], a[5] };
+        boolean handled = !sPausedByHost && ViewRoot.dispatchGeneric(MotionEvent.meglerJoystick(device, JOY_AXES, v, v.length));
+        int[] dir = sJoyDirections.get(device);
+        if (dir == null) sJoyDirections.put(device, dir = new int[2]);
+        int dx = handled ? 0 : direction(a[6]), dy = handled ? 0 : direction(a[7]);
+        if (!handled && dx == 0) dx = direction(a[0]);
+        if (!handled && dy == 0) dy = direction(a[1]);
+        dir[0] = synthDpad(device, dir[0], dx, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT);
+        dir[1] = synthDpad(device, dir[1], dy, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN);
+    }
+    private static int direction(float v) { return v >= 0.5f ? 1 : v <= -0.5f ? -1 : 0; }
+    private static int synthDpad(int device, int was, int now, int negative, int positive) {
+        if (was == now) return now;
+        long t = SystemClock.uptimeMillis();
+        int source = android.view.InputDevice.SOURCE_DPAD;
+        if (was != 0) ViewRootDispatch.key(new KeyEvent(t, t, KeyEvent.ACTION_UP, was < 0 ? negative : positive, 0, 0, device, 0, KeyEvent.FLAG_FALLBACK, source));
+        if (now != 0) ViewRootDispatch.key(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, now < 0 ? negative : positive, 0, 0, device, 0, KeyEvent.FLAG_FALLBACK, source));
+        return now;
+    }
 }

@@ -49,7 +49,10 @@ public final class Geocoder {
     }
 
     /** Whether there is a geocode provider: the Google Play services the app has declare one (megler.MicroG.geocoderPresent). */
-    public static boolean isPresent() { return megler.MicroG.geocoderPresent(ACTION_GEOCODE_PROVIDER); }
+    public static boolean isPresent() {
+        return megler.SharedMicrogIdentity.isClient() ? megler.Services.sharedGeocoderPresent() :
+            megler.MicroG.geocoderPresent(ACTION_GEOCODE_PROVIDER);
+    }
 
     @Deprecated
     public List<Address> getFromLocation(double latitude, double longitude, int maxResults) throws IOException {
@@ -110,6 +113,7 @@ public final class Geocoder {
     private static final java.util.concurrent.atomic.AtomicBoolean sSaid = new java.util.concurrent.atomic.AtomicBoolean();
 
     private static IGeocodeProvider provider() {
+        if (megler.SharedMicrogIdentity.isClient()) return megler.Services.sharedGeocoder();
         IGeocodeProvider p = sProvider;
         if (p != null) return p;
         IBinder binder = megler.MicroG.bindAsSystemNow(new Intent(ACTION_GEOCODE_PROVIDER), 30000);
@@ -137,15 +141,16 @@ public final class Geocoder {
     private static void ask(final String what, final GeocodeListener listener, final Request request) {
         // A synchronous request on the main thread, which will wait for the answer: the provider bound first, there (its service
         // is made and bound on the main thread, and the request's thread would wait for it in vain).
-        if (listener instanceof Waiting && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) provider();
+        if (listener instanceof Waiting && !megler.SharedMicrogIdentity.isClient() &&
+                android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) provider();
         sThreads.execute(() -> {
             final long began = android.os.SystemClock.uptimeMillis();
-            IGeocodeProvider p = provider();
-            if (p == null) {
-                listener.onGeocode(Collections.<Address>emptyList());
-                return;
-            }
             try {
+                IGeocodeProvider p = provider();
+                if (p == null) {
+                    listener.onGeocode(Collections.<Address>emptyList());
+                    return;
+                }
                 request.on(p, new IGeocodeListener.Stub() {
                     @Override public void onResults(String error, List<Address> results) {
                         long ms = android.os.SystemClock.uptimeMillis() - began;

@@ -90,6 +90,22 @@ inline QString theme()
     return value;
 }
 
+inline const QString androidUiOnlyKey()
+{
+    return QStringLiteral("runtime/androidUiOnly");
+}
+
+// On: Android apps keep their own Android controls and use the Android Chromium WebView instead of Aurora's.
+inline bool androidUiOnly()
+{
+    return QSettings().value(androidUiOnlyKey(), true).toBool();
+}
+
+inline bool nativeUi()
+{
+    return !androidUiOnly();
+}
+
 inline bool parseLocation(const QString &value, double *latitude, double *longitude)
 {
     const QStringList parts = value.split(QLatin1Char(','));

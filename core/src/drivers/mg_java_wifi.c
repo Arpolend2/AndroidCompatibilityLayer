@@ -16,6 +16,7 @@
 
 #include "../dvm/mg_dvm.h"
 #include "../host/mg_host.h"
+#include "../bionic/mg_net.h"
 
 #define N(name) static void name(mg_jcall *c)
 
@@ -26,20 +27,107 @@
 static megler_wifi_host g_host;
 static mg_lock g_lock = MG_LOCK_INIT;
 static int g_said_state = -1;
-static volatile i32 g_network = ANDROID_COMPATIBILITY_LAYER_NETWORK_LEGACY;
+/* Read the state and its network ID together so Java never matches an old ID
+   against the capabilities of a new link. */
+static mg_lock g_network_lock = MG_LOCK_INIT;
+static i64 g_network = ((i64)100 << 32) | ANDROID_COMPATIBILITY_LAYER_NETWORK_LEGACY;
+static android_compatibility_layer_link g_link;
+static unsigned int g_last_network_interface;
+
+static i64 network_snapshot(void)
+{
+    i64 snapshot;
+    mg_lock_acquire(&g_network_lock);
+    snapshot = g_network;
+    mg_lock_release(&g_network_lock);
+    return snapshot;
+}
+
+u32 mg_net_default_id(void)
+{
+    u64 snapshot = (u64)network_snapshot();
+    int state = (int)(snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK);
+    return state == ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED || state == ANDROID_COMPATIBILITY_LAYER_NETWORK_LEGACY
+           ? (u32)(snapshot >> 32) : 0;
+}
 
 void android_compatibility_layer_network_publish(int snapshot)
 {
+    android_compatibility_layer_network_publish_link(snapshot, NULL);
+}
+
+void android_compatibility_layer_network_publish_link(int snapshot, const android_compatibility_layer_link *link)
+{
     int state = snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK;
     int transport = snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_MASK;
+    int old;
+    u32 id;
+    unsigned int interface_index;
+    bool new_link;
     if (state > ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED ||
         transport > ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_BLUETOOTH ||
         (snapshot & ~(ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK | ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_MASK |
-                      ANDROID_COMPATIBILITY_LAYER_NETWORK_INTERNET | ANDROID_COMPATIBILITY_LAYER_NETWORK_VALIDATED | ANDROID_COMPATIBILITY_LAYER_NETWORK_TRUSTED)))
+                      ANDROID_COMPATIBILITY_LAYER_NETWORK_INTERNET | ANDROID_COMPATIBILITY_LAYER_NETWORK_VALIDATED |
+                      ANDROID_COMPATIBILITY_LAYER_NETWORK_TRUSTED | ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_METERED |
+                      ANDROID_COMPATIBILITY_LAYER_NETWORK_METERED | ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_ROAMING |
+                      ANDROID_COMPATIBILITY_LAYER_NETWORK_ROAMING | ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_RESTRICTED |
+                      ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_VPN)) ||
+        ((snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_METERED) && (snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_METERED)) ||
+        ((snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_NOT_ROAMING) && (snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_ROAMING)))
         snapshot = ANDROID_COMPATIBILITY_LAYER_NETWORK_UNKNOWN;
-    if ((snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK) != ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED)
-        snapshot &= ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK;
-    mg_atomic_xchg(&g_network, snapshot);
+    state = snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK;
+    if (state != ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED) snapshot = state;
+    transport = snapshot & ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_MASK;
+    interface_index = (state == ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED && transport && link) ? link->interface_index : 0;
+    mg_lock_acquire(&g_network_lock);
+    old = (int)(u32)g_network;
+    id = (u32)((u64)g_network >> 32);
+    if (old == ANDROID_COMPATIBILITY_LAYER_NETWORK_LEGACY)
+        old = ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED | ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_WIFI;
+    new_link = state == ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED &&
+               ((old & ANDROID_COMPATIBILITY_LAYER_NETWORK_STATE_MASK) != ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED ||
+                (old & ANDROID_COMPATIBILITY_LAYER_NETWORK_TRANSPORT_MASK) != transport ||
+                (interface_index && g_last_network_interface && interface_index != g_last_network_interface));
+    if (new_link) id = id == 0x7fffffff ? 100 : id + 1;
+    if (new_link || state != ANDROID_COMPATIBILITY_LAYER_NETWORK_CONNECTED || interface_index)
+        g_last_network_interface = interface_index;
+    g_network = ((i64)id << 32) | (u32)snapshot;
+    if (interface_index) {
+        unsigned int i;
+        g_link = *link;
+        if (g_link.dns_server_count > 8) g_link.dns_server_count = 8;
+        for (i = 0; i < g_link.dns_server_count; i++)
+            g_link.dns_servers[i][sizeof(g_link.dns_servers[i]) - 1] = 0;
+    } else memset(&g_link, 0, sizeof(g_link));
+    mg_lock_release(&g_network_lock);
+    if (new_link) mg_note_once("ACL network: allocated a new default network identity");
+}
+
+static bool current_link(u32 id, mg_gif *out, android_compatibility_layer_link *route)
+{
+    mg_gif *list;
+    unsigned int index;
+    int n, i;
+    bool found = false;
+    mg_lock_acquire(&g_network_lock);
+    index = id == (u32)((u64)g_network >> 32) ? g_link.interface_index : 0;
+    mg_lock_release(&g_network_lock);
+    if (!index) return false;
+    n = mg_net_interfaces_android(&list);
+    for (i = 0; i < n; i++) {
+        if (list[i].host.index != index || list[i].host.kind == MG_IF_LOOPBACK) continue;
+        *out = list[i];
+        found = true;
+        break;
+    }
+    free(list);
+    if (found) {
+        mg_lock_acquire(&g_network_lock);
+        found = id == (u32)((u64)g_network >> 32) && index == g_link.interface_index;
+        if (found) *route = g_link;
+        mg_lock_release(&g_network_lock);
+    }
+    return found;
 }
 /* The scans said one by one, and the minute's summary after them. */
 static int g_scans;
@@ -140,7 +228,7 @@ bool mg_jwifi_connection(megler_wifi_network *out)
 /* What scan() and connection() hand Java, by index in meta (megler.WifiNative's M_*). */
 enum { M_COUNT, M_TIME, M_COUNT_OF };
 /* Each network's numbers in the int[] (megler.WifiNative's I_*). */
-enum { I_SSID_SIZE, I_RSSI, I_FREQUENCY, I_SECURITY, I_PHY, I_ADHOC, I_STRIDE };
+enum { I_SSID_SIZE, I_RSSI, I_FREQUENCY, I_SECURITY, I_PHY, I_ADHOC, I_RX_MBPS, I_TX_MBPS, I_STRIDE };
 
 /* The networks as {long[] bssids, byte[] ssids (32 bytes each), int[] numbers (I_STRIDE each)}. */
 static mg_jobj *networks_of(const megler_wifi_network *v, int n)
@@ -162,6 +250,8 @@ static mg_jobj *networks_of(const megler_wifi_network *v, int n)
         p[I_SECURITY] = v[i].security;
         p[I_PHY] = v[i].phy;
         p[I_ADHOC] = v[i].adhoc;
+        p[I_RX_MBPS] = v[i].rx_mbps;
+        p[I_TX_MBPS] = v[i].tx_mbps;
     }
     mg_dvm_ref_store(&out->u.oarr.v[0], b);
     mg_dvm_ref_store(&out->u.oarr.v[1], s);
@@ -171,7 +261,46 @@ static mg_jobj *networks_of(const megler_wifi_network *v, int n)
 
 /* state(boolean ask): MEGLER_WIFI_* */
 N(Wifi_state) { c->ret.i = mg_jwifi_state(c->args[0].z != 0); }
-N(Network_state) { c->ret.i = mg_atomic_cas(&g_network, 0, 0); }
+N(Network_state) { c->ret.i = (int)(u32)network_snapshot(); }
+N(Network_snapshot) { c->ret.j = network_snapshot(); }
+N(Network_linkInfo)
+{
+    mg_gif link;
+    android_compatibility_layer_link route;
+    char values[MG_NETIF_ADDRS][56], mtu[16];
+    int i, n = 0;
+    mg_jobj *result;
+    c->ret.l = NULL;
+    if (!current_link((u32)c->args[0].i, &link, &route)) return;
+    for (i = 0; i < link.host.naddrs && i < MG_NETIF_ADDRS; i++) {
+        const mg_sockaddr *addr = &link.host.addrs[i].addr;
+        int prefix = link.host.addrs[i].prefix;
+        char text[48];
+        if (prefix < 0 || prefix > (addr->family == MG_AF_INET ? 32 : 128) ||
+            !mg_net_format_address(addr, text, sizeof(text))) continue;
+        snprintf(values[n++], sizeof(values[0]), "%s/%d", text, prefix);
+    }
+    result = mg_dvm_new_array("[Ljava/lang/String;", n + 4 + (int)route.dns_server_count);
+    if (!result) return;
+    snprintf(mtu, sizeof(mtu), "%u", link.host.mtu);
+    mg_dvm_ref_store(&result->u.oarr.v[0], mg_dvm_new_string(link.name));
+    mg_dvm_ref_store(&result->u.oarr.v[1], mg_dvm_new_string(mtu));
+    for (i = 0; i < 2; i++) {
+        mg_sockaddr gateway = { 0 };
+        char text[48];
+        if (i == 0 ? !route.has_default_ipv4 : !route.has_default_ipv6) continue;
+        gateway.family = i == 0 ? MG_AF_INET : MG_AF_INET6;
+        if (i == 0) memcpy(gateway.addr, route.gateway4, sizeof(route.gateway4));
+        else memcpy(gateway.addr, route.gateway6, sizeof(route.gateway6));
+        if (mg_net_format_address(&gateway, text, sizeof(text)))
+            mg_dvm_ref_store(&result->u.oarr.v[i + 2], mg_dvm_new_string(text));
+    }
+    for (i = 0; i < n; i++) mg_dvm_ref_store(&result->u.oarr.v[i + 4], mg_dvm_new_string(values[i]));
+    for (i = 0; i < (int)route.dns_server_count; i++)
+        mg_dvm_ref_store(&result->u.oarr.v[n + 4 + i], mg_dvm_new_string(route.dns_servers[i]));
+    if (route.dns_server_count) mg_note_once("ACL network: reported active per-network DNS servers");
+    c->ret.l = result;
+}
 
 /*
  * scan(long[] meta): a scan, waited for; meta[M_COUNT] the networks' number (-1 for no scan), meta[M_TIME] when Windows' report
@@ -209,11 +338,42 @@ N(Wifi_connection)
     c->ret.l = networks_of(&net, 1);
 }
 
+/*
+ * join(byte[] ssid, String password): the phone joined to that network (WifiManager.connect, from a thread of the framework's:
+ * it waits for the shell's answer): MEGLER_WIFI_JOIN_*, FAILED where the shell cannot. power(boolean on): the radio turned
+ * (WifiManager.setWifiEnabled): true when it was.
+ */
+N(Wifi_join)
+{
+    mg_jobj *ssid = c->args[0].l;
+    const char *password = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    int n = ssid ? (int)ssid->u.arr.len : 0;
+    if (!g_host.join || n <= 0 || n > 32) {
+        c->ret.i = MEGLER_WIFI_JOIN_FAILED;
+        return;
+    }
+    mg_info("wifi: the phone to join \"%.*s\"%s, as the app asks", n, (const char *)ssid->u.arr.data, password && *password ? " with a password" : "");
+    c->ret.i = g_host.join(g_host.user, (const unsigned char *)ssid->u.arr.data, n, password && *password ? password : NULL);
+    mg_info("wifi: joining \"%.*s\": %d", n, (const char *)ssid->u.arr.data, c->ret.i);
+    if (c->ret.i == MEGLER_WIFI_JOIN_OK) mg_note_once("ACL wifi: joined a network for the app");
+}
+N(Wifi_power)
+{
+    bool on = c->args[0].z != 0;
+    c->ret.z = g_host.power && g_host.power(g_host.user, on);
+    mg_info("wifi: the radio to be turned %s, as the app asks: %s", on ? "on" : "off", c->ret.z ? "done" : "not done");
+    if (c->ret.z) mg_note_once("ACL wifi: turned the radio for the app");
+}
+
 static const mg_jhle k_wifi[] = {
     { "megler/NetworkNative", "state", NULL, Network_state },
+    { "megler/NetworkNative", "snapshot", "()J", Network_snapshot },
+    { "megler/NetworkNative", "linkInfo", "(I)[Ljava/lang/String;", Network_linkInfo },
     { "megler/WifiNative", "state", NULL, Wifi_state },
     { "megler/WifiNative", "scan", NULL, Wifi_scan },
     { "megler/WifiNative", "connection", NULL, Wifi_connection },
+    { "megler/WifiNative", "join", NULL, Wifi_join },
+    { "megler/WifiNative", "power", NULL, Wifi_power },
     { NULL, NULL, NULL, NULL },
 };
 

@@ -8,11 +8,12 @@
 package android.app;
 
 import android.content.ComponentCallbacks;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.os.Bundle;
 import java.util.ArrayList;
 
-public class Application extends android.content.ContextWrapper implements android.content.ComponentCallbacks2 {
+public class Application extends android.content.ContextWrapper implements ComponentCallbacks2 {
     public interface ActivityLifecycleCallbacks {
         default void onActivityPreCreated(Activity a, Bundle s) {}
         void onActivityCreated(Activity a, Bundle s);
@@ -52,14 +53,30 @@ public class Application extends android.content.ContextWrapper implements andro
     public ArrayList<ActivityLifecycleCallbacks> meglerLifecycleCallbacks() { return mCallbacks; }
     public void onCreate() {}
     public void onTerminate() {}
-    public void onLowMemory() { for (ComponentCallbacks c : new ArrayList<>(mComponentCallbacks)) c.onLowMemory(); }
-    public void onTrimMemory(int level) {}
-    public void onConfigurationChanged(android.content.res.Configuration c) { for (ComponentCallbacks cb : new ArrayList<>(mComponentCallbacks)) cb.onConfigurationChanged(c); }
+    private ArrayList<ComponentCallbacks> componentCallbacks() {
+        synchronized (mComponentCallbacks) { return new ArrayList<>(mComponentCallbacks); }
+    }
+    public void onLowMemory() { for (ComponentCallbacks c : componentCallbacks()) c.onLowMemory(); }
+    public void onTrimMemory(int level) {
+        for (ComponentCallbacks c : componentCallbacks()) {
+            if (!(c instanceof ComponentCallbacks2)) continue;
+            try {
+                ((ComponentCallbacks2) c).onTrimMemory(level);
+            } catch (RuntimeException e) {
+                android.util.Log.w("Megler", "onTrimMemory callback failed: " + c.getClass().getName(), e);
+            }
+        }
+    }
+    public void onConfigurationChanged(android.content.res.Configuration c) { for (ComponentCallbacks cb : componentCallbacks()) cb.onConfigurationChanged(c); }
     @Override public Context getApplicationContext() { return this; }
     public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks c) { synchronized (mCallbacks) { mCallbacks.add(c); } }
     public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks c) { synchronized (mCallbacks) { mCallbacks.remove(c); } }
-    @Override public void registerComponentCallbacks(ComponentCallbacks c) { mComponentCallbacks.add(c); }
-    @Override public void unregisterComponentCallbacks(ComponentCallbacks c) { mComponentCallbacks.remove(c); }
+    @Override public void registerComponentCallbacks(ComponentCallbacks c) {
+        synchronized (mComponentCallbacks) { mComponentCallbacks.add(c); }
+    }
+    @Override public void unregisterComponentCallbacks(ComponentCallbacks c) {
+        synchronized (mComponentCallbacks) { mComponentCallbacks.remove(c); }
+    }
     public void registerOnProvideAssistDataListener(OnProvideAssistDataListener l) {}
     public void unregisterOnProvideAssistDataListener(OnProvideAssistDataListener l) {}
     /* The process of the code that asks: an Android process of the app's other than its own runs in a class scope of its own

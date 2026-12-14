@@ -91,7 +91,7 @@ public class PackageManager {
         ActivityInfo a = new ActivityInfo();
         a.name = c.name; a.packageName = megler.Native.packageName(); a.theme = c.theme; a.labelRes = c.label; a.icon = c.icon; a.screenOrientation = c.screenOrientation;
         a.configChanges = c.configChanges; a.launchMode = c.launchMode; a.exported = c.exported; a.enabled = c.enabled; a.metaData = c.metaData; a.parentActivityName = c.parentActivity;
-        a.softInputMode = c.windowSoftInputMode; a.processName = process(c); a.taskAffinity = c.taskAffinity;
+        a.softInputMode = c.windowSoftInputMode; a.processName = process(c); a.taskAffinity = c.taskAffinity; a.splitName = c.splitName;
         return a;
     }
     /** An activity of Google Play services that runs here (megler.MicroG.activity), as its package describes it. */
@@ -102,7 +102,7 @@ public class PackageManager {
         if (gms != null) a.applicationInfo = gms.applicationInfo;
         return a;
     }
-    private static ServiceInfo service(megler.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = megler.Native.packageName(); s.exported = c.exported; s.enabled = c.enabled; s.metaData = c.metaData; s.permission = c.permission; s.processName = process(c); return s; }
+    private static ServiceInfo service(megler.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = megler.Native.packageName(); s.exported = c.exported; s.enabled = c.enabled; s.metaData = c.metaData; s.permission = c.permission; s.processName = process(c); s.splitName = c.splitName; return s; }
     private static ProviderInfo provider(megler.Manifest.Component c) {
         ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = megler.Native.packageName(); p.authority = c.authorities; p.exported = c.exported; p.enabled = c.enabled; p.metaData = c.metaData; p.processName = process(c);
         // (Its permissions, as Android's: permission stands for whichever of the two is not given. Yandex's account library
@@ -111,6 +111,7 @@ public class PackageManager {
         p.writePermission = c.writePermission != null ? c.writePermission : c.permission;
         p.grantUriPermissions = c.grantUriPermissions;
         p.initOrder = c.initOrder;
+        p.splitName = c.splitName;
         return p;
     }
     public PackageInfo getPackageInfo(String pkg, int flags) throws NameNotFoundException {
@@ -125,7 +126,9 @@ public class PackageManager {
             p.signingInfo = (flags & GET_SIGNING_CERTIFICATES) != 0 ? new SigningInfo(megler.PlatformSigner.signatures()) : null;
             return p;
         }
+        if (megler.VendingCompanion.mounted(pkg)) return megler.VendingCompanion.packageInfo(flags);
         if (!mine(pkg) && megler.GooglePackages.is(pkg)) return megler.GooglePackages.packageInfo(pkg, flags);
+        if (megler.Speech.PACKAGE.equals(pkg)) return megler.Speech.packageInfo(flags);
         if (!mine(pkg)) {
             // Another app the phone has (megler.PhoneApps), or none.
             megler.PhoneApps.App other = megler.PhoneApps.find(pkg);
@@ -162,7 +165,9 @@ public class PackageManager {
     public static final class ComponentInfoFlags { private final long v; private ComponentInfoFlags(long v) { this.v = v; } public static ComponentInfoFlags of(long v) { return new ComponentInfoFlags(v); } public long getValue() { return v; } }
     public static final class ResolveInfoFlags { private final long v; private ResolveInfoFlags(long v) { this.v = v; } public static ResolveInfoFlags of(long v) { return new ResolveInfoFlags(v); } public long getValue() { return v; } }
     public ApplicationInfo getApplicationInfo(String pkg, int flags) throws NameNotFoundException {
+        if (megler.VendingCompanion.mounted(pkg)) return megler.VendingCompanion.applicationInfo(flags);
         if (!mine(pkg) && megler.GooglePackages.is(pkg)) return megler.GooglePackages.applicationInfo(pkg);
+        if (megler.Speech.PACKAGE.equals(pkg)) return megler.Speech.packageInfo(0).applicationInfo;
         if (!mine(pkg)) {
             megler.PhoneApps.App other = megler.PhoneApps.find(pkg);
             if (other != null) return megler.PhoneApps.applicationInfo(other);
@@ -191,7 +196,7 @@ public class PackageManager {
     public ActivityInfo getReceiverInfo(ComponentName c, ComponentInfoFlags flags) throws NameNotFoundException { return getReceiverInfo(c, (int) flags.getValue()); }
     public ProviderInfo getProviderInfo(ComponentName c, ComponentInfoFlags flags) throws NameNotFoundException { return getProviderInfo(c, (int) flags.getValue()); }
     public ActivityInfo getReceiverInfo(ComponentName c, int flags) throws NameNotFoundException { for (megler.Manifest.Component r : megler.Manifest.receivers) if (r.name.equals(c.getClassName())) return activity(r); throw new NameNotFoundException(c.toString()); }
-    public ServiceInfo getServiceInfo(ComponentName c, int flags) throws NameNotFoundException { ServiceInfo external = megler.MicroG.resolve(new Intent().setComponent(c)); if (external != null) return external; for (megler.Manifest.Component s : megler.Manifest.services) if (s.name.equals(c.getClassName())) return service(s); throw new NameNotFoundException(c.toString()); }
+    public ServiceInfo getServiceInfo(ComponentName c, int flags) throws NameNotFoundException { ServiceInfo speech = megler.Speech.serviceInfo(c); if (speech != null) return speech; ServiceInfo external = megler.MicroG.resolve(new Intent().setComponent(c)); if (external != null) return external; ServiceInfo other = otherService(c); if (other != null) return other; for (megler.Manifest.Component s : megler.Manifest.services) if (s.name.equals(c.getClassName())) return service(s); throw new NameNotFoundException(c.toString()); }
     public ServiceInfo getServiceInfo(ComponentName c, ComponentInfoFlags flags) throws NameNotFoundException { return getServiceInfo(c, (int) flags.getValue()); }
     public ProviderInfo getProviderInfo(ComponentName c, int flags) throws NameNotFoundException { for (megler.Manifest.Component p : megler.Manifest.providers) if (p.name.equals(c.getClassName())) return provider(p); throw new NameNotFoundException(c.toString()); }
     public ProviderInfo resolveContentProvider(String authority, int flags) {
@@ -242,6 +247,8 @@ public class PackageManager {
         if (name.equals(FEATURE_FINGERPRINT)) return megler.Biometrics.available() != megler.Biometrics.NONE;
         // Bluetooth, Low Energy's central side, where the shell has a radio for it (megler.Bluetooth): on or off, it is there.
         if (name.equals(FEATURE_BLUETOOTH) || name.equals(FEATURE_BLUETOOTH_LE)) return megler.Bluetooth.state() != megler.Bluetooth.RADIO_NONE;
+        if (name.equals(FEATURE_NFC) || name.equals(FEATURE_NFC_ANY))
+            return megler.Nfc.has() && (megler.Nfc.features() & megler.Nfc.FEATURE_READER) != 0;
         return false;
     }
     /*
@@ -320,7 +327,22 @@ public class PackageManager {
         try { return megler.ContextImpl.app().getResources().getDrawable(res); } catch (Exception e) { return null; }
     }
     public CharSequence getText(String pkg, int res, ApplicationInfo a) { try { return megler.ContextImpl.app().getResources().getText(res); } catch (Exception e) { return null; } }
-    public android.content.res.Resources getResourcesForApplication(String pkg) throws NameNotFoundException { android.content.Context external = megler.MicroG.context(pkg); if (external == null) external = megler.Gsf.context(pkg); if (external != null) return external.getResources(); if ("android".equals(pkg)) return android.content.res.Resources.meglerPlatform(); if (!mine(pkg)) throw new NameNotFoundException(pkg); return megler.ContextImpl.app().getResources(); }
+    private static ServiceInfo otherService(ComponentName c) {
+        if (c == null || mine(c.getPackageName()) || megler.GooglePackages.is(c.getPackageName())) return null;
+        megler.PhoneApps.App a = megler.PhoneApps.find(c.getPackageName());
+        megler.PhoneApps.Service s = a == null ? null : megler.PhoneApps.service(a, new Intent().setComponent(c));
+        return s == null ? null : megler.PhoneApps.serviceInfo(a, s);
+    }
+    public android.content.res.Resources getResourcesForApplication(String pkg) throws NameNotFoundException {
+        if (megler.VendingCompanion.mounted(pkg)) return megler.VendingCompanion.resources();
+        android.content.Context external = megler.MicroG.context(pkg);
+        if (external == null) external = megler.Gsf.context(pkg);
+        if (external == null) external = megler.HostedApps.context(pkg);
+        if (external != null) return external.getResources();
+        if ("android".equals(pkg)) return android.content.res.Resources.meglerPlatform();
+        if (!mine(pkg)) throw new NameNotFoundException(pkg);
+        return megler.ContextImpl.app().getResources();
+    }
     public android.content.res.Resources getResourcesForApplication(ApplicationInfo a) throws NameNotFoundException { return getResourcesForApplication(a.packageName); }
     public android.content.res.Resources getResourcesForActivity(ComponentName c) { return megler.ContextImpl.app().getResources(); }
     public String getInstallerPackageName(String pkg) { return "com.android.vending"; }
@@ -329,18 +351,22 @@ public class PackageManager {
         ArrayList<ResolveInfo> l = new ArrayList<>();
         String target = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
         boolean other = target != null && !mine(target);
-        megler.Manifest.Component c = other ? null : megler.Manifest.resolve(i);
+        ResolveInfo own = other ? null : new ResolveInfo();
+        megler.Manifest.Component c = other ? null : megler.Manifest.resolve(i, own, (flags & GET_RESOLVED_FILTER) != 0);
+        if (c != null) own.activityInfo = activity(c);
         // The system's documents UI, photo picker and camera app (megler.Pickers: Windows' picker and camera), first: what
         // Android's picker answers is not looked for among Google Play services' activities (read whole for it, 3.8 s on a
         // Lumia 650; and their own photo picker is not one that runs here).
         ResolveInfo system = megler.Pickers.resolveInfo(i);
+        // (or the text-to-speech engine's check for voices and the like: megler.Speech, which an app asks for before it starts one)
+        if (system == null) system = megler.Speech.activityResolveInfo(i);
         if (system != null) {
-            if (c != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c); l.add(r); }
+            if (c != null) l.add(own);
             l.add(system);
             return l;
         }
         megler.Manifest.Component hosted = c == null ? megler.MicroG.activity(i) : null;
-        if (c != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c); l.add(r); }
+        if (c != null) l.add(own);
         else if (hosted != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = hosted(hosted); l.add(r); return l; }
         else if (!other && i.getData() != null && ("http".equals(i.getData().getScheme()) || "https".equals(i.getData().getScheme()) || "mailto".equals(i.getData().getScheme()))) {
             ResolveInfo r = new ResolveInfo(); r.activityInfo = new ActivityInfo(); r.activityInfo.name = "com.android.browser.Browser"; r.activityInfo.packageName = "com.android.browser"; r.nonLocalizedLabel = "Browser"; l.add(r);
@@ -368,7 +394,10 @@ public class PackageManager {
      *  resolves to it, as it is installed (megler.GooglePackages) -- apps take the first answer without checking for none. */
     public List<ResolveInfo> queryIntentServices(Intent i, int flags) {
         ArrayList<ResolveInfo> l = new ArrayList<>();
-        for (megler.Manifest.Component c : megler.Manifest.match(megler.Manifest.services, i)) { ResolveInfo r = new ResolveInfo(); r.serviceInfo = service(c); l.add(r); }
+        for (megler.Manifest.Component c : megler.Manifest.match(megler.Manifest.services, i)) {
+            ResolveInfo r = new ResolveInfo(); r.serviceInfo = service(c);
+            l.add(megler.Manifest.withResolvedFilter(r, c, i, (flags & GET_RESOLVED_FILTER) != 0));
+        }
         for (ServiceInfo external : megler.MicroG.query(i, flags)) { ResolveInfo r = new ResolveInfo(); r.serviceInfo = external; l.add(r); }
         if (l.isEmpty() && !megler.MicroG.installed() && googleService(i)) {
             ResolveInfo r = new ResolveInfo(); ServiceInfo s = new ServiceInfo();
@@ -376,6 +405,9 @@ public class PackageManager {
             try { s.applicationInfo = megler.GooglePackages.applicationInfo(s.packageName); } catch (Exception e) {}
             r.serviceInfo = s; l.add(r);
         }
+        // (the text-to-speech engine, a system package's, which every app's TextToSpeech finds so: megler.Speech)
+        l.addAll(megler.Speech.queryServices(i));
+        l.addAll(megler.PhoneApps.queryServices(i));
         return l;
     }
     private static boolean googleService(Intent i) {
@@ -385,7 +417,10 @@ public class PackageManager {
     }
     public List<ResolveInfo> queryBroadcastReceivers(Intent i, int flags) {
         ArrayList<ResolveInfo> l = new ArrayList<>();
-        for (megler.Manifest.Component c : megler.Manifest.match(megler.Manifest.receivers, i)) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c); l.add(r); }
+        for (megler.Manifest.Component c : megler.Manifest.match(megler.Manifest.receivers, i)) {
+            ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c);
+            l.add(megler.Manifest.withResolvedFilter(r, c, i, (flags & GET_RESOLVED_FILTER) != 0));
+        }
         return l;
     }
     public List<ResolveInfo> queryBroadcastReceivers(Intent i, ResolveInfoFlags flags) { return queryBroadcastReceivers(i, (int) flags.getValue()); }
@@ -413,7 +448,12 @@ public class PackageManager {
     public List<PackageInfo> getInstalledPackages(int flags) {
         ArrayList<PackageInfo> l = new ArrayList<>();
         try { l.add(getPackageInfo(megler.Native.packageName(), flags)); } catch (NameNotFoundException e) {}
-        for (megler.PhoneApps.App a : megler.PhoneApps.all()) l.add(megler.PhoneApps.packageInfo(a, flags));
+        if (megler.VendingCompanion.mounted(megler.GooglePackages.VENDING)) {
+            try { l.add(megler.VendingCompanion.packageInfo(flags)); }
+            catch (NameNotFoundException e) { android.util.Log.w("Megler", "Cannot list Companion", e); }
+        }
+        for (megler.PhoneApps.App a : megler.PhoneApps.all())
+            if (!megler.VendingCompanion.mounted(a.packageName)) l.add(megler.PhoneApps.packageInfo(a, flags));
         return l;
     }
     public List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) { return getInstalledPackages((int) flags.getValue()); }
@@ -421,7 +461,12 @@ public class PackageManager {
     public List<ApplicationInfo> getInstalledApplications(int flags) {
         ArrayList<ApplicationInfo> l = new ArrayList<>();
         l.add(ApplicationInfo.self());
-        for (megler.PhoneApps.App a : megler.PhoneApps.all()) l.add(megler.PhoneApps.applicationInfo(a));
+        if (megler.VendingCompanion.mounted(megler.GooglePackages.VENDING)) {
+            try { l.add(megler.VendingCompanion.applicationInfo(flags)); }
+            catch (NameNotFoundException e) { android.util.Log.w("Megler", "Cannot list Companion", e); }
+        }
+        for (megler.PhoneApps.App a : megler.PhoneApps.all())
+            if (!megler.VendingCompanion.mounted(a.packageName)) l.add(megler.PhoneApps.applicationInfo(a));
         return l;
     }
     /*

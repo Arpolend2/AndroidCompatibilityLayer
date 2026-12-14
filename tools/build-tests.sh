@@ -228,7 +228,7 @@ else
   echo "(no build/webp/src: the core is built without its WebP decoder, and the tests that need it are left out)"
 fi
 AGAIN="the tests again, the Dalvik runtime on Android's libcore (build/android9/root)"
-mapfile -t SRCS < <(cd "$ROOT" && find core/src core/tests -maxdepth 3 -name '*.c' ! -path 'core/tests/guest/*' | sort)
+mapfile -t SRCS < <(cd "$ROOT" && find core/src core/tests -maxdepth 3 -name '*.c' ! -path 'core/tests/guest/*' ! -path 'core/tests/isolated-splits/*' | sort)
 mapfile -t ZSRCS < <(cd "$ROOT" && find core/third_party/zlib -maxdepth 1 -name '*.c' ! -name 'gz*.c' | sort)
 
 if [ "$MODE" = arm ]; then

@@ -101,6 +101,7 @@ public final class AuroraWebViewSession implements UiActions.TextListener {
         default void downloadRequested(String url, String userAgent, String contentDisposition,
                                        String mimeType, long contentLength) {}
         default void webMessage(int port, String token, String data) {}
+        default void webMessageListener(String name, String data, String origin, boolean mainFrame) {}
     }
 
     /** Native_uiRequest rejects JNI modified-UTF-8 payloads longer than MEGLER_UI_MAX_PAYLOAD_BYTES. */
@@ -253,7 +254,28 @@ public final class AuroraWebViewSession implements UiActions.TextListener {
         String kind = request.optString("kind");
         if ("navigation".equals(kind)) return dispatchNavigation(request);
         if ("webMessage".equals(kind)) return dispatchWebMessage(request);
+        if ("webMessageListener".equals(kind)) return dispatchWebMessageListener(request);
         return dispatchJavascriptInterface(request);
+    }
+
+    private String dispatchWebMessageListener(JSONObject request) {
+        try {
+            final int expected = request.getInt("sessionId");
+            final String name = request.getString("name");
+            final String data = request.isNull("data") ? null : request.getString("data");
+            final String origin = request.getString("origin");
+            final boolean mainFrame = request.optBoolean("mainFrame", true);
+            if (id == 0 || id != expected || name.isEmpty()) return errorResult();
+            boolean queued = owner.post(new Runnable() {
+                @Override public void run() {
+                    if (id == expected) client.webMessageListener(name, data, origin, mainFrame);
+                }
+            });
+            return queued ? valueResult(null) : errorResult();
+        } catch (JSONException error) {
+            Log.w("AuroraWebView", "Native WebView: invalid page message");
+            return errorResult();
+        }
     }
 
     private String dispatchWebMessage(JSONObject request) {
@@ -437,6 +459,21 @@ public final class AuroraWebViewSession implements UiActions.TextListener {
                 "data", data == null ? JSONObject.NULL : data);
         return send(request);
     }
+    public boolean addWebMessageListener(String name, String[] rules) {
+        if (name == null || name.isEmpty() || rules == null) return false;
+        JSONArray list = new JSONArray();
+        for (String rule : rules) list.put(rule);
+        return send(put(put(command("addWebMessageListener"), "name", name), "rules", list));
+    }
+    public boolean removeWebMessageListener(String name) {
+        if (name == null || name.isEmpty()) return false;
+        return send(put(command("removeWebMessageListener"), "name", name));
+    }
+    public boolean replyWebMessageListener(String name, String data) {
+        if (name == null || name.isEmpty()) return false;
+        return send(put(put(command("replyWebMessageListener"), "name", name),
+                "data", data == null ? JSONObject.NULL : data));
+    }
     public boolean reload() { return navigate(command("reload")); }
     public boolean stopLoading() { return send(command("stop")); }
     public boolean pause() { return send(command("pause")); }
@@ -492,6 +529,22 @@ public final class AuroraWebViewSession implements UiActions.TextListener {
         if (!send(put(command("userAgent"), "value", next))) return false;
         userAgent = next;
         return true;
+    }
+
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (id == 0 || event.getActionMasked() != MotionEvent.ACTION_SCROLL ||
+                !event.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)) return false;
+        float vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+        float horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+        if (horizontal == 0 && (event.getMetaState() & android.view.KeyEvent.META_SHIFT_ON) != 0) {
+            horizontal = vertical;
+            vertical = 0;
+        }
+        float x = event.getX(), y = event.getY();
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(vertical) ||
+                !Float.isFinite(horizontal) || (vertical == 0 && horizontal == 0)) return false;
+        JSONObject request = put(put(command("wheel"), "x", x), "y", y);
+        return send(put(put(request, "vertical", vertical), "horizontal", horizontal));
     }
 
     public boolean onTouchEvent(MotionEvent event) {

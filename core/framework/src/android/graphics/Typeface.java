@@ -52,13 +52,42 @@ public class Typeface {
         return new Typeface(h, NORMAL);
     }
     public static Typeface createFromFile(java.io.File f) { return createFromFile(f.getPath()); }
+    /*
+     * A font file is the shell's through a view of it (megler.Gfx.tfFromFile), one face for a file asked for again: read into
+     * arrays (Files.readAllBytes, whose channel keeps a direct buffer of the file's size for the thread's next read), with a
+     * copy of the shell's each time, Facebook's 20 MB font held 120 MB of a 32-bit process's addresses. A file the core
+     * cannot reach by its path is read here, through a stream.
+     */
     public static Typeface createFromFile(String path) {
-        try {
-            byte[] d = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path));
-            long h = megler.Gfx.tfFromData(d);
-            if (h != 0) return new Typeface(h, NORMAL);
-        } catch (java.io.IOException e) {}
+        long h = path == null ? 0 : megler.Gfx.tfFromFile(path);
+        if (h == 0 && path != null) {
+            byte[] d = meglerRead(new java.io.File(path));
+            if (d != null) h = megler.Gfx.tfFromData(d);
+        }
+        if (h != 0) return new Typeface(h, NORMAL);
         throw new RuntimeException("Font not found " + path);
+    }
+    /** Megler: a file's bytes through a stream (no direct buffer kept for the thread, as a channel's read keeps); null where it cannot be read. */
+    public static byte[] meglerRead(java.io.File f) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            long length = f.length();
+            if (length > 0 && length < Integer.MAX_VALUE - 8) {
+                byte[] d = new byte[(int) length];
+                int got = 0;
+                for (int n; got < d.length && (n = in.read(d, got, d.length - got)) > 0; ) got += n;
+                if (got == d.length && in.read() < 0) return d;
+                if (got < d.length) return java.util.Arrays.copyOf(d, got);
+            }
+            // (A file whose length is not known, or that grew: as it comes.)
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            try (java.io.FileInputStream again = new java.io.FileInputStream(f)) {
+                byte[] chunk = new byte[1 << 16];
+                for (int n; (n = again.read(chunk)) > 0; ) out.write(chunk, 0, n);
+            }
+            return out.toByteArray();
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
     }
     /** Megler: a face from font bytes (resources' fonts). */
     public static Typeface meglerFromData(byte[] d) { long h = d == null ? 0 : megler.Gfx.tfFromData(d); return h == 0 ? DEFAULT : new Typeface(h, NORMAL); }
@@ -90,8 +119,9 @@ public class Typeface {
     }
 
     public static final class Builder {
-        private byte[] data; private int weight = -1; private boolean italic; private String fallback;
-        public Builder(java.io.File f) { try { data = java.nio.file.Files.readAllBytes(f.toPath()); } catch (java.io.IOException e) {} }
+        private byte[] data; private java.io.File file; private int weight = -1; private boolean italic; private String fallback;
+        /** (The file is the shell's through a view of it at build(), as createFromFile's.) */
+        public Builder(java.io.File f) { file = f; }
         public Builder(android.content.res.AssetManager m, String path) { data = megler.Native.readAsset(path); }
         /** A font file open on a descriptor (Google Play services' downloaded fonts): read from it, the descriptor left open, as
          *  it stays the caller's. */
@@ -109,6 +139,15 @@ public class Typeface {
         public Builder setFallback(String f) { fallback = f; return this; }
         public Builder setFontVariationSettings(String s) { return this; }
         public Typeface build() {
+            if (file != null) {
+                long h = megler.Gfx.tfFromFile(file.getPath());
+                if (h == 0) data = meglerRead(file);
+                else data = null;
+                if (h != 0) {
+                    Typeface t = new Typeface(h, NORMAL);
+                    return weight > 0 || italic ? create(t, weight > 0 ? weight : 400, italic) : t;
+                }
+            }
             Typeface t = data != null ? meglerFromData(data) : create(fallback, NORMAL);
             return weight > 0 || italic ? create(t, weight > 0 ? weight : 400, italic) : t;
         }

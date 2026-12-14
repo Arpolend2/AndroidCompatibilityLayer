@@ -319,6 +319,26 @@
         <translation>Выбрать файл APK</translation>
     </message>
     <message>
+        <source>Companion APK selected</source>
+        <translation>APK Companion выбран</translation>
+    </message>
+    <message>
+        <source>Choose microG Companion APK</source>
+        <translation>Выбрать APK microG Companion</translation>
+    </message>
+    <message>
+        <source>Choose a trusted Companion APK. Its package information and resources will be available the next time an app starts. Its code is not run.</source>
+        <translation>Выберите APK Companion из доверенного источника. При следующем запуске приложения ему будут доступны сведения о пакете и его ресурсы. Код Companion не запускается.</translation>
+    </message>
+    <message>
+        <source>Remove imported copy</source>
+        <translation>Удалить импортированную копию</translation>
+    </message>
+    <message>
+        <source>Select microG Companion APK</source>
+        <translation>Выберите APK microG Companion</translation>
+    </message>
+    <message>
         <source>GitHub downloads are checked against release metadata. APK signatures are not verified.</source>
         <translation>Загрузки с GitHub проверяются по метаданным выпуска. Подписи APK не проверяются.</translation>
     </message>
@@ -472,6 +492,14 @@
     <message>
         <source>Automatically install apps as RPM</source>
         <translation>Автоматически устанавливать приложения как RPM</translation>
+    </message>
+    <message>
+        <source>Android elements only</source>
+        <translation>Только Android-элементы</translation>
+    </message>
+    <message>
+        <source>Turn off all native Aurora elements, including the Aurora WebView: apps show their own Android controls, dialogs and menus and use the Android WebView. Applies when an app is next opened; recreate standalone RPMs. The Android WebView (Chromium) ships in the app&apos;s shared Android runtime.</source>
+        <translation>Отключить все нативные элементы Авроры, включая WebView Авроры: приложения показывают собственные Android-элементы, диалоги и меню и используют Android WebView. Применяется при следующем открытии приложения; отдельные RPM нужно пересоздать. Android WebView (Chromium) поставляется в общей среде Android приложения.</translation>
     </message>
     <message>
         <source>Create an RPM when an app is added to the library. The system installer may ask for confirmation.</source>
@@ -1204,6 +1232,18 @@ Pick an Android app&apos;s APK to add it to the library.</source>
 </context>
 <context>
     <name>Probe</name>
+    <message>
+        <source>Choose a standalone microG Companion APK (com.android.vending).</source>
+        <translation>Выберите APK microG Companion (com.android.vending), не требующий дополнительных APK.</translation>
+    </message>
+    <message>
+        <source>Could not remove the managed copy of microG Companion.</source>
+        <translation>Не удалось удалить импортированную копию microG Companion.</translation>
+    </message>
+    <message>
+        <source>Could not import microG Companion: %1</source>
+        <translation>Не удалось импортировать microG Companion: %1</translation>
+    </message>
     <message><source>Some shared log files could not be deleted.</source><translation>Не удалось удалить некоторые общие файлы журнала.</translation></message>
     <message><source>Could not clear the current log or all saved files. Files deleted: %1.</source><translation>Не удалось полностью очистить текущий журнал или сохранённые файлы. Удалено файлов: %1.</translation></message>
     <message><source>Current log cleared. Files deleted: %1.</source><translation>Текущий журнал очищен. Удалено файлов: %1.</translation></message>
@@ -1407,6 +1447,10 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message>
         <source>Could not save the theme.</source>
         <translation>Не удалось сохранить тему.</translation>
+    </message>
+    <message>
+        <source>Could not save the Android elements setting.</source>
+        <translation>Не удалось сохранить настройку Android-элементов.</translation>
     </message>
     <message>
         <source>Enter a valid latitude and longitude.</source>

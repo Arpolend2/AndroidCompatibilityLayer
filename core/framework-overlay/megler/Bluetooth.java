@@ -18,7 +18,7 @@ public final class Bluetooth {
     private static final String TAG = "Bluetooth";
 
     /* megler.h's numbers. */
-    public static final int RADIO_NONE = 0, RADIO_OFF = 1, RADIO_ON = 2;
+    public static final int RADIO_UNKNOWN = -1, RADIO_NONE = 0, RADIO_OFF = 1, RADIO_ON = 2;
     public static final int SCAN_OFF = 0, SCAN_PASSIVE = 1, SCAN_ACTIVE = 2;
     public static final int ADDRESS_PUBLIC = 0, ADDRESS_RANDOM = 1, ADDRESS_UNKNOWN = 2;
     public static final int WRITE_COMMAND = 0, WRITE_REQUEST = 1, WRITE_SIGNED = 2;
@@ -31,7 +31,7 @@ public final class Bluetooth {
 
     private Bluetooth() {}
 
-    /** The radio: RADIO_*. The shell is asked the first time; changes come as events. */
+    /** The radio: RADIO_*. UNKNOWN means the host is still looking; changes come as events. */
     public static native int state();
     /** The radio's name, the phone's. */
     public static native String name();

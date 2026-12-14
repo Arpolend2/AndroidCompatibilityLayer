@@ -13,6 +13,7 @@ import zipfile
 
 
 APP_ID = "ru.androidcompatibilitylayer.appmanager"
+IRENDERING_METAOBJECT = "_ZN6Aurora7WebView10IRendering16staticMetaObjectE"
 ARCHES = {
     "aarch64": (2, 183, "arm64-v8a"),
     "armv7hl": (1, 40, "armeabi-v7a"),
@@ -149,6 +150,7 @@ def check_stage(prefix, arch, abi_file, readelf):
         raise ValueError("Expected executable manager and read-only standalone payload (0644)")
     if (prefix / "bin" / (APP_ID + ".runtime")).exists():
         raise ValueError("Do not install a sibling runtime executable in private-bin")
+    check_manager_symbols(manager, readelf)
     for path, with_cef in ((manager, True), (payload, False)):
         dynamic = subprocess.check_output([readelf, "-d", str(path)], universal_newlines=True)
         needed = [line for line in dynamic.splitlines() if "(NEEDED)" in line]
@@ -162,6 +164,15 @@ def check_stage(prefix, arch, abi_file, readelf):
     check_runtime(shared, arch)
     if not (shared / "app/webview/webview.apk").is_file():
         raise ValueError("The required {} Android WebView APK was not staged".format(arch))
+
+
+def check_manager_symbols(manager, readelf):
+    symbols = subprocess.check_output(
+        [readelf, "--dyn-syms", "--wide", str(manager)], universal_newlines=True)
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[6] == "UND" and fields[7].split("@")[0] == IRENDERING_METAOBJECT:
+            raise ValueError("{} imports IRendering::staticMetaObject".format(manager))
 
 
 def main():

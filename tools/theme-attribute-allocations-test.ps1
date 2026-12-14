@@ -23,6 +23,7 @@ if ($Baseline) {
 }
 $sources = @(
     $source,
+    (Join-Path $root 'core\framework\src\android\content\res\TypedArray.java'),
     (Join-Path $root 'core\framework\src\android\util\SparseArray.java'),
     (Join-Path $root 'core\framework\src\android\util\SparseIntArray.java'),
     (Join-Path $root 'core\tests\aurora-widget-style\ThemeAttributeAllocationsTest.java')
@@ -30,7 +31,9 @@ $sources = @(
 & $javac -source 8 -target 8 -encoding UTF-8 -cp "$WidgetClasses;$FrameworkClasses" -d $Output @sources
 if ($LASTEXITCODE -ne 0) { throw 'Theme test compilation failed.' }
 $cp = "$Output;$WidgetClasses\geometry-stubs;$WidgetClasses;$WidgetClasses\icon-stubs;$FrameworkClasses"
+$typedArrayPool = 'true'
+if ($Baseline) { $typedArrayPool = 'false' }
 foreach ($test in @('android.content.res.ThemeAttributeAllocationsTest', 'android.content.res.PlatformDefaultStyleTest')) {
-    & $java -XX:-DoEscapeAnalysis -cp $cp $test
+    & $java "-Dmegler.typedarray.pool=$typedArrayPool" -XX:-DoEscapeAnalysis -cp $cp $test
     if ($LASTEXITCODE -ne 0) { throw "Theme test failed: $test" }
 }

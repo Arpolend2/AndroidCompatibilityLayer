@@ -513,6 +513,56 @@ int t_signals(int rounds)
     return 0;
 }
 
+/*
+ * pause: a thread waits in it, with the mask it has, until a handler has run on it, and is told -1 and EINTR (Microsoft
+ * OneDrive's libQt.so imports it). A signal the thread has blocked does not end the wait; the next one, which it has
+ * not, does. 0, or: 1 nothing was set up, 2 the thread did not reach pause, 3 the blocked signal ended it, 4 the other
+ * did not (the thread is left there), 5 its answer was not -1 and EINTR, 6 the handler did not run once, on that thread.
+ */
+int pause(void);
+int sigprocmask(int, const t_word *, t_word *);
+static volatile int g_pause_at, g_pause_said, g_pause_errno, g_pause_handled;
+static void on_pause_signal(int sig, void *info, void *context)
+{
+    (void)info; (void)context;
+    g_pause_handled += tls_index == 9 && sig == SIG_GO ? 1 : 100;
+}
+static void *pauser(void *arg)
+{
+    t_word stop = (t_word)1 << (SIG_STOP - 1);
+    tls_index = 9;
+    sigprocmask(0 /* SIG_BLOCK */, &stop, 0);
+    g_pause_at = 1;
+    g_pause_said = pause();
+    g_pause_errno = *__errno();
+    g_pause_at = 2;
+    return arg;
+}
+int t_pause(void)
+{
+    t_sigaction on = T_SIGACTION(on_pause_signal, 0, 4 | 0x10000000), was_stop, was_go;
+    pthread_t t;
+    long until;
+    int r = 0;
+    g_pause_at = g_pause_handled = g_pause_said = g_pause_errno = 0;
+    if (sigaction(SIG_STOP, &on, &was_stop) || sigaction(SIG_GO, &on, &was_go) || pthread_create(&t, 0, pauser, 0)) return 1;
+    for (until = now_ms() + 3000; !g_pause_at && now_ms() < until;) usleep(1000);
+    if (!g_pause_at) return 2;
+    usleep(20000);                                 /* it is in pause */
+    if (pthread_kill(t, SIG_STOP)) return 1;
+    usleep(50000);
+    if (g_pause_at != 1 || g_pause_handled) r = 3;
+    if (pthread_kill(t, SIG_GO)) return 1;
+    for (until = now_ms() + 3000; g_pause_at != 2 && now_ms() < until;) usleep(1000);
+    if (g_pause_at != 2) return r ? r : 4;
+    pthread_join(t, 0);
+    sigaction(SIG_STOP, &was_stop, 0);
+    sigaction(SIG_GO, &was_go, 0);
+    if (r) return r;
+    if (g_pause_said != -1 || g_pause_errno != 4 /* EINTR */) return 5;
+    return g_pause_handled == 1 ? 0 : 6;
+}
+
 int t_files(const char *dir)
 {
     char path[256], line[64];
@@ -670,6 +720,55 @@ int t_cpu_topology(void)
     return 1;
 }
 
+/* The number a file's first line is, or -1 when the line is not one. */
+static long first_number(const char *path)
+{
+    char line[64];
+    int i;
+    long n = 0;
+    first_line(path, line, sizeof(line));
+    for (i = 0; line[i] >= '0' && line[i] <= '9'; i++) n = n * 10 + (line[i] - '0');
+    return i && line[i] == '\n' ? n : -1;
+}
+
+/* A processor's frequency files (/sys/devices/system/cpu/cpu<N>/cpufreq), as CPU-Z reads them: the lowest and the highest
+   frequency of the processor and of its policy, the frequency now within them, and the governor, a word that agrees with
+   them -- "performance" is the kernel's name for a frequency kept at the policy's highest -- the same for the first and
+   the last processor; the processor after the last has no such files, and no processor a leaf that is not one of these.
+   1 when so. */
+int t_cpu_freq(void)
+{
+    char all[128], line[64], path[96];
+    int i, last = 0, cpu;
+    first_line("/sys/devices/system/cpu/possible", all, sizeof(all));
+    for (i = 0; all[i] && all[i] != '-'; i++) {}
+    if (all[i] == '-') {
+        for (i++; all[i] >= '0' && all[i] <= '9'; i++) last = last * 10 + (all[i] - '0');
+    }
+    for (cpu = 0; cpu <= last; cpu += last ? last : 1) {
+        long lowest, highest, low, high, now;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_min_freq", cpu);
+        lowest = first_number(path);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        highest = first_number(path);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", cpu);
+        low = first_number(path);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
+        high = first_number(path);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+        now = first_number(path);
+        if (lowest <= 0 || lowest > low || low > now || now > high || high > highest) return -1;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", cpu);
+        first_line(path, line, sizeof(line));
+        if (strcmp(line, "performance\n")) return -2;
+        if (now != high) return -3;
+    }
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", last + 1);
+    if (fopen(path, "r")) return -4;
+    if (fopen("/sys/devices/system/cpu/cpu0/cpufreq/no_such_file", "r")) return -5;
+    return 1;
+}
+
 /* A line of /proc/self/status that starts with `key`, as the kernel writes it ("VmHWM:\t    1234 kB"): its number of
    kB, or -1. */
 static long status_kb(const char *key)
@@ -699,6 +798,43 @@ int t_proc_status(void)
 {
     long hwm = status_kb("VmHWM"), rss = status_kb("VmRSS"), peak = status_kb("VmPeak"), size = status_kb("VmSize");
     return hwm >= 0 && rss >= 0 && hwm >= rss && peak >= size && size >= 0 && status_kb("VmSwap") == 0;
+}
+
+/* /proc/self/statm, the process's sizes in pages, as 2GIS's updater reads it: seven numbers on one line, the resident
+   size not above the size. 1 when so. */
+int t_proc_statm(void)
+{
+    char text[160];
+    unsigned long v[7];
+    int fd = open("/proc/self/statm", 0), got, n = 0, i = 0;
+    if (fd < 0) return 0;
+    got = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (got <= 0) return 0;
+    text[got] = 0;
+    while (n < 7 && text[i] >= '0' && text[i] <= '9') {
+        unsigned long x = 0;
+        while (text[i] >= '0' && text[i] <= '9') x = x * 10 + (unsigned long)(text[i++] - '0');
+        v[n++] = x;
+        if (text[i] == ' ') i++;
+    }
+    return n == 7 && text[i] == '\n' && v[1] <= v[0];
+}
+
+/* liblog's event log writers, looked up in liblog.so as T-Bank's and Mir Pay's unpacked protection code does: each answers
+   the bytes of its entry. 0, or the step that failed. */
+int t_event_log(void)
+{
+    void *log = dlopen("liblog.so", 0);
+    int (*bwrite)(int, const void *, size_t) = log ? (int (*)(int, const void *, size_t))dlsym(log, "__android_log_bwrite") : 0;
+    int (*btwrite)(int, char, const void *, size_t) = log ? (int (*)(int, char, const void *, size_t))dlsym(log, "__android_log_btwrite") : 0;
+    int (*bswrite)(int, const char *) = log ? (int (*)(int, const char *))dlsym(log, "__android_log_bswrite") : 0;
+    static const char payload[] = "12,34";
+    if (!bwrite || !btwrite || !bswrite) return 1;
+    if (bwrite(30014, payload, 5) != 9) return 2;
+    if (btwrite(30014, 2, payload, 5) != 10) return 3;
+    if (bswrite(30014, payload) != 14) return 4;
+    return 0;
 }
 
 /* /proc/<its own pid>/status and /proc/thread-self/status, which are /proc/self's on Linux (Tuya's security library reads
@@ -1593,6 +1729,107 @@ int t_timerfd_syscall(void)
     if (syscall(NR_timerfd_gettime, fd, &cur) != 0 || cur.value_sec || cur.value_nsec) { close(fd); return -4; }
     close(fd);
     return 4;
+}
+
+/*
+ * getopt, getopt_long and getopt_long_only, bionic's (OpenBSD's), as Apple Music's libmediaplatform.so parses an argument
+ * vector of its own: short options with and without arguments, joined or apart, an optional one; long ones by name, by
+ * abbreviation, with "=value" and with the value apart, one that sets a flag; the arguments that are not options moved
+ * after the options (optind left on the first of them), "--" ending them, '-' in front returning each as option 1, getopt
+ * stopping at the first; '?' for what is unknown, ':' for a missing argument where the string begins with ':' (optopt
+ * the letter); getopt_long_only's "-name"; optind 0 starting over. 10, or the negated step that failed.
+ */
+typedef struct { const char *name; int has_arg; int *flag; int val; } t_option;
+int getopt(int, char *const *, const char *);
+int getopt_long(int, char *const *, const char *, const t_option *, int *);
+int getopt_long_only(int, char *const *, const char *, const t_option *, int *);
+extern char *optarg;
+extern int opterr, optopt, optreset;
+
+int t_getopt(void)
+{
+    static int verbose;
+    const t_option longs[] = { { "output", 1, 0, 'o' }, { "level", 2, 0, 'l' }, { "verbose", 0, &verbose, 7 }, { "version", 0, 0, 'V' },
+                               { 0, 0, 0, 0 } };
+    char a1[] = "prog", a2[] = "-ab", a3[] = "file1", a4[] = "-o", a5[] = "out.txt", a6[] = "--outp=x.bin", a7[] = "--level",
+         a8[] = "file2", a9[] = "--verbose", a10[] = "--level=3", a11[] = "--", a12[] = "-a", a13[] = "-cfoo";
+    char *v1[] = { a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, 0 };
+    char seen[64];
+    int n = 0, c, index = -1;
+    opterr = 0;
+    optind = 0;                                      /* (starts the parse over, whatever an earlier one left) */
+    verbose = 0;
+    while ((c = getopt_long(12, v1, "abo:l::c:", longs, &index)) != -1 && n < 60) {
+        seen[n++] = (char)c;
+        if (c == 'o' && !(optarg && (!strcmp(optarg, "out.txt") || !strcmp(optarg, "x.bin")))) return -1;
+        if (c == 'l' && optarg && strcmp(optarg, "3")) return -1;
+    }
+    /* a, b, o out.txt, o x.bin (abbreviated), l with none, the flag's 0, l 3; then "--": the rest are not options. */
+    if (n != 7 || seen[0] != 'a' || seen[1] != 'b' || seen[2] != 'o' || seen[3] != 'o' || seen[4] != 'l' || seen[5] != 0 || seen[6] != 'l') return -2;
+    if (verbose != 7 || index != 1) return -2;
+    /* The non-options moved after the options, past "--": optind on the first of them. */
+    if (optind != 9 || strcmp(v1[9], "file1") || strcmp(v1[10], "file2") || strcmp(v1[11], "-a")) return -3;
+    /* getopt stops at the first non-option, and leaves the vector as it was. */
+    {
+        char *v2[] = { a1, a12, a3, a13, 0 };
+        optind = 0;
+        if (getopt(4, v2, "ac:") != 'a' || getopt(4, v2, "ac:") != -1 || optind != 2 || v2[2] != a3) return -4;
+    }
+    /* '-' in front: each non-option as option 1, in its place. */
+    {
+        char b2[] = "x", b3[] = "-a", b4[] = "y";
+        char *v3[] = { a1, b2, b3, b4, 0 };
+        optind = 0;
+        if (getopt_long(4, v3, "-a", longs, 0) != 1 || strcmp(optarg, "x") || getopt_long(4, v3, "-a", longs, 0) != 'a'
+            || getopt_long(4, v3, "-a", longs, 0) != 1 || strcmp(optarg, "y") || getopt_long(4, v3, "-a", longs, 0) != -1)
+            return -5;
+    }
+    /* Unknown options and missing arguments: '?', or ':' where the string begins with ':', optopt the letter. */
+    {
+        char b2[] = "-z", b3[] = "-c";
+        char *v4[] = { a1, b2, b3, 0 };
+        optind = 0;
+        if (getopt_long(3, v4, ":c:", longs, 0) != '?' || optopt != 'z' || getopt_long(3, v4, ":c:", longs, 0) != ':' || optopt != 'c') return -6;
+        optind = 0;
+        if (getopt_long(3, v4, "c:", longs, 0) != '?' || getopt_long(3, v4, "c:", longs, 0) != '?' || optopt != 'c') return -6;
+    }
+    /* An ambiguous abbreviation ("--ver": verbose or version) and an unknown long option are '?'; --output with no value ':'. */
+    {
+        char b2[] = "--ver", b3[] = "--nothing", b4[] = "--output";
+        char *v5[] = { a1, b2, b3, b4, 0 };
+        optind = 0;
+        if (getopt_long(4, v5, ":", longs, 0) != '?' || getopt_long(4, v5, ":", longs, 0) != '?' || getopt_long(4, v5, ":", longs, 0) != ':'
+            || optopt != 'o')
+            return -7;
+    }
+    /* getopt_long_only: "-output name" is the long option, "-a" a short one where no long name begins so. */
+    {
+        char b2[] = "-output", b3[] = "name", b4[] = "-a";
+        char *v6[] = { a1, b2, b3, b4, 0 };
+        optind = 0;
+        if (getopt_long_only(4, v6, "a", longs, &index) != 'o' || strcmp(optarg, "name") || index != 0 || getopt_long_only(4, v6, "a", longs, 0) != 'a'
+            || getopt_long_only(4, v6, "a", longs, 0) != -1)
+            return -8;
+    }
+    /* A value apart for a long option, and a joined short one ("-cfoo"). */
+    {
+        char b2[] = "--output", b3[] = "f.txt";
+        char *v7[] = { a1, b2, b3, a13, 0 };
+        optind = 0;
+        if (getopt_long(4, v7, "c:", longs, 0) != 'o' || strcmp(optarg, "f.txt") || getopt_long(4, v7, "c:", longs, 0) != 'c' || strcmp(optarg, "foo")
+            || getopt_long(4, v7, "c:", longs, 0) != -1 || optind != 4)
+            return -9;
+    }
+    /* optreset starts over too. */
+    {
+        char *v8[] = { a1, a12, 0 };
+        optind = 1;
+        optreset = 1;
+        if (getopt(2, v8, "a") != 'a' || getopt(2, v8, "a") != -1) return -10;
+    }
+    opterr = 1;
+    optind = 1;
+    return 10;
 }
 
 /* A deep enough frame to need the stack protector's cookie, when built with it. */

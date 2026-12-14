@@ -358,7 +358,7 @@ ApplicationWindow {
 
             BackFallbackGlass {
                 requested: !backPage.navigationError &&
-                           (preview.closeOnBackGesture ||
+                           (preview.closeOnBackGesture || preview.androidUiOnly === true ||
                             !(preview.hasBackPreview || preview.hasBlurredCurrentFrame))
                 darkTheme: root.systemDark
                 accentColor: root.systemAccent
@@ -367,6 +367,7 @@ ApplicationWindow {
                 objectName: "backPreviewLoader"
                 anchors.fill: parent
                 active: !backPage.navigationError && !preview.closeOnBackGesture &&
+                        preview.androidUiOnly !== true &&
                         (preview.hasBackPreview || preview.hasBlurredCurrentFrame)
                 sourceComponent: Component {
                     PreviewSurface {

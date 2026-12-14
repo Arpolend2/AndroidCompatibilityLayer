@@ -2,7 +2,7 @@
 // It differs in its sessions, which were the generated stub's: createSession made none (0), openSession gave null, and an
 // app that installs through them (an app store: Aurora Store, F-Droid) ended on a NullPointerException writing into it.
 // Here a session is real as far as the app sees it (megler.Installs): createSession makes one with a folder in the app's
-// cache, openSession opens it, Session.openWrite writes a file into it, getNames lists them, commit hands them to
+// private data, openSession opens it, Session.openWrite writes a file into it, getNames lists them, commit hands them to
 // Megler's installer and tells the session's IntentSender STATUS_SUCCESS, abandon throws them away. And a session is told
 // of as Android tells of it (getSessionInfo, getMySessions, getAllSessions): its id, the app it installs, its installer, its
 // mode, whether it is sealed; they were null and empty lists, and Play Store, which asks for the session's info as soon as
@@ -20,15 +20,20 @@ public class PackageInstaller {
     int meglerId, meglerMode = 1; String meglerPackage, meglerInstaller; boolean meglerSealed;
     static SessionInfo meglerOf(megler.Installs.Session s) {
         SessionInfo i = new SessionInfo();
-        i.meglerId = s.id(); i.meglerPackage = s.packageName(); i.meglerInstaller = megler.Native.packageName(); i.meglerSealed = s.committed();
-        i.isCommitted = s.committed();
+        i.meglerId = s.id(); i.meglerPackage = s.packageName(); i.meglerInstaller = megler.Native.packageName();
+        i.mode = i.meglerMode = s.inherit() ? SessionParams.MODE_INHERIT_EXISTING : SessionParams.MODE_FULL_INSTALL;
+        i.createdMillis = s.createdAt();
+        synchronized (s) {
+            i.meglerSealed = i.isCommitted = s.committed();
+            i.active = s.active();
+        }
         return i;
     }
     public int getSessionId() { return meglerId; }
     public java.lang.String getAppPackageName() { return meglerPackage; }
     public java.lang.String getInstallerPackageName() { return meglerInstaller; }
     public int getMode() { return meglerMode; }
-    public boolean isActive() { return !meglerSealed; }
+    public boolean isActive() { return active; }
     public boolean isSealed() { return meglerSealed; }
     public boolean isCommitted() { return meglerSealed; }
     public float getProgress() { return meglerSealed ? 1f : 0f; }
@@ -99,7 +104,7 @@ public class PackageInstaller {
     public java.lang.CharSequence getAppLabel() { return null; }
     public int getAutoRevokePermissionsMode() { return 0; }
     public int[] getChildSessionIds() { return null; }
-    public long getCreatedMillis() { return 0L; }
+    public long getCreatedMillis() { return createdMillis; }
     public android.content.Intent getDetailsIntent() { return null; }
     public boolean getDontKillApp() { return false; }
     public boolean getEnableRollback() { return false; }
@@ -240,9 +245,11 @@ public class PackageInstaller {
     public void checkInstallConstraints(java.util.List p0, android.content.pm.PackageInstaller.InstallConstraints p1, java.util.concurrent.Executor p2, java.util.function.Consumer p3) {}
     public void commitSessionAfterInstallConstraintsAreMet(int p0, android.content.IntentSender p1, android.content.pm.PackageInstaller.InstallConstraints p2, long p3) {}
     public int createSession(android.content.pm.PackageInstaller.SessionParams p0) {
-        return megler.Installs.create(p0 == null ? null : (java.lang.String) p0.meglerProps.get("AppPackageName"));
+        return megler.Installs.create(p0 == null ? null : (java.lang.String) p0.meglerProps.get("AppPackageName"),
+                p0 != null && p0.mode == SessionParams.MODE_INHERIT_EXISTING);
     }
     public android.content.pm.PackageInstaller.SessionInfo getActiveStagedSession() { return null; }
+    public boolean isPreapprovalAvailable() { return false; }
     public java.util.List getActiveStagedSessions() { return new java.util.ArrayList(); }
     public java.util.List getAllSessions() { return getMySessions(); }
     public int getDeveloperVerificationPolicy() { return (megler.Fill.get(meglerFill, "DeveloperVerificationPolicy") instanceof Integer ? (Integer) megler.Fill.get(meglerFill, "DeveloperVerificationPolicy") : 0); }
@@ -257,8 +264,7 @@ public class PackageInstaller {
     public void installExistingPackage(java.lang.String p0, int p1, android.content.IntentSender p2) {}
     public void installPackageArchived(android.content.pm.ArchivedPackageInfo p0, android.content.pm.PackageInstaller.SessionParams p1, android.content.IntentSender p2) {}
     public android.content.pm.PackageInstaller.Session openSession(int p0) {
-        if (megler.Installs.session(p0) == null) throw new SecurityException("Session " + p0 + " is not there");
-        return new Session(p0, true);
+        return new Session(megler.Installs.openSession(p0));
     }
     public android.content.pm.PackageInstaller.InstallInfo readInstallInfo(android.os.ParcelFileDescriptor p0, java.lang.String p1, int p2) { return null; }
     public android.content.pm.PackageInstaller.InstallInfo readInstallInfo(java.io.File p0, int p1) { return null; }
@@ -350,6 +356,7 @@ public class PackageInstaller {
         public int describeContents() { return 0; }
         public android.graphics.Bitmap getIcon() { return (android.graphics.Bitmap) meglerProps.get("Icon"); }
         public java.lang.CharSequence getLabel() { return (java.lang.CharSequence) meglerProps.get("Label"); }
+        public android.icu.util.ULocale getLocale() { return (android.icu.util.ULocale) meglerProps.get("Locale"); }
         public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
         public void writeToParcel(android.os.Parcel p0, int p1) {}
         public static final class Builder {
@@ -358,6 +365,10 @@ public class PackageInstaller {
             public android.content.pm.PackageInstaller.PreapprovalDetails build() { android.content.pm.PackageInstaller.PreapprovalDetails x = new android.content.pm.PackageInstaller.PreapprovalDetails(); x.meglerProps.putAll(meglerProps); return x; }
             public android.content.pm.PackageInstaller.PreapprovalDetails.Builder setIcon(android.graphics.Bitmap p0) { meglerProps.put("Icon", p0); return this; }
             public android.content.pm.PackageInstaller.PreapprovalDetails.Builder setLabel(java.lang.CharSequence p0) { meglerProps.put("Label", p0); return this; }
+            public Builder setLocale(android.icu.util.ULocale locale) {
+                meglerProps.put("Locale", java.util.Objects.requireNonNull(locale, "locale"));
+                return this;
+            }
             public android.content.pm.PackageInstaller.PreapprovalDetails.Builder setPackageName(java.lang.String p0) { meglerProps.put("PackageName", p0); return this; }
         }
     }
@@ -365,13 +376,18 @@ public class PackageInstaller {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         protected android.content.pm.IPackageInstallerSession mSession;
         private int meglerId = -1;
+        private megler.Installs.Session meglerHandle;
         public Session(android.content.pm.IPackageInstallerSession p0) {}
-        Session(int id, boolean megler) { meglerId = id; }
+        private Session(megler.Installs.Session handle) { meglerHandle = handle; meglerId = handle.id(); }
         public void abandon() { megler.Installs.abandon(meglerId); }
         public void addChildSessionId(int p0) {}
         public void addFile(int p0, java.lang.String p1, long p2, byte[] p3, byte[] p4) {}
         public void addProgress(float p0) {}
-        public void close() {}
+        public synchronized void close() {
+            if (meglerHandle == null) return;
+            meglerHandle.close();
+            meglerHandle = null;
+        }
         public void commit(android.content.IntentSender p0) { megler.Installs.commit(meglerId, p0); }
         public void commitTransferred(android.content.IntentSender p0) {}
         public void fsync(java.io.OutputStream p0) {}
@@ -392,7 +408,12 @@ public class PackageInstaller {
         public void removeFile(int p0, java.lang.String p1) {}
         public void removeSplit(java.lang.String p0) {}
         public void requestChecksums(java.lang.String p0, int p1, java.util.List p2, java.util.concurrent.Executor p3, android.content.pm.PackageManager.OnChecksumsReadyListener p4) {}
-        public void requestUserPreapproval(android.content.pm.PackageInstaller.PreapprovalDetails p0, android.content.IntentSender p1) {}
+        public synchronized void requestUserPreapproval(PreapprovalDetails details, android.content.IntentSender statusReceiver) {
+            java.util.Objects.requireNonNull(details, "details");
+            java.util.Objects.requireNonNull(statusReceiver, "statusReceiver");
+            if (meglerHandle == null) throw new IllegalStateException("Install session handle is closed");
+            megler.Installs.reportPreapprovalUnavailable(meglerId, details.getPackageName(), statusReceiver);
+        }
         public void setAppMetadata(android.os.PersistableBundle p0) { meglerProps.put("AppMetadata", p0); }
         public void setChecksums(java.lang.String p0, java.util.List p1, byte[] p2) {}
         public void setPreVerifiedDomains(java.util.Set p0) { meglerProps.put("PreVerifiedDomains", p0); }
@@ -455,10 +476,15 @@ public class PackageInstaller {
         public int unarchiveId;
         public java.lang.String volumeUuid;
         public java.util.List whitelistedRestrictedPermissions;
-        public SessionParams(int p0) {}
+        public SessionParams(int p0) { mode = p0; }
         public SessionParams(android.os.Parcel p0) {}
         public boolean areHiddenOptionsSet() { return false; }
-        public android.content.pm.PackageInstaller.SessionParams copy() { return new android.content.pm.PackageInstaller.SessionParams(); }
+        public android.content.pm.PackageInstaller.SessionParams copy() {
+            SessionParams copy = new SessionParams();
+            copy.mode = mode;
+            copy.meglerProps.putAll(meglerProps);
+            return copy;
+        }
         public int describeContents() { return 0; }
         public boolean getEnableRollback() { return (meglerProps.get("EnableRollback") instanceof Boolean ? (Boolean) meglerProps.get("EnableRollback") : false); }
         public java.lang.String[] getLegacyGrantedRuntimePermissions() { return (java.lang.String[]) meglerProps.get("LegacyGrantedRuntimePermissions"); }

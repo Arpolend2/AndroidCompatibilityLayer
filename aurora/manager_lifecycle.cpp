@@ -737,6 +737,7 @@ void ManagerLifecycle::releaseClientAppMetadata(quint64 channelId)
 void ManagerLifecycle::disableSharedMicrogWorker()
 {
     m_microgBackground = false;
+    m_resumeMicrogAfterVault = false;
     m_microgRestart.stop();
     m_worker.releaseRetention();
     m_provider.revokeAllChannels();
@@ -748,8 +749,41 @@ void ManagerLifecycle::disableSharedMicrogWorker()
 
 void ManagerLifecycle::enableSharedMicrogBackground()
 {
+    if (m_microgVaultPaused) {
+        m_resumeMicrogAfterVault = true;
+        return;
+    }
     m_microgBackground = true;
     m_microgRestart.start(0);
+}
+
+bool ManagerLifecycle::pauseSharedMicrogForVaultPreview(QString *error)
+{
+    if (error) error->clear();
+    if (m_microgVaultPaused) {
+        if (error) *error = QStringLiteral("The shared microG vault is already in use.");
+        return false;
+    }
+    if (!m_provider.setChannelRequestsEnabled(false, error)) return false;
+    m_microgVaultPaused = true;
+    m_resumeMicrogAfterVault = m_microgBackground;
+    m_microgBackground = false;
+    m_microgRestart.stop();
+    m_worker.releaseRetention();
+    m_worker.stop();
+    return true;
+}
+
+void ManagerLifecycle::resumeSharedMicrogAfterVaultPreview()
+{
+    if (!m_microgVaultPaused) return;
+    m_microgVaultPaused = false;
+    QString error;
+    if (!m_provider.setChannelRequestsEnabled(true, &error))
+        qWarning("Cannot reopen shared microG channels: %s", qPrintable(error));
+    const bool restart = m_resumeMicrogAfterVault;
+    m_resumeMicrogAfterVault = false;
+    if (restart) enableSharedMicrogBackground();
 }
 
 SharedMicrogProviderObject::PackageResolver ManagerLifecycle::registryPackageResolver(

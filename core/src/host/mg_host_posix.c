@@ -23,6 +23,7 @@
 #include <netinet/tcp.h>
 #include <netpacket/packet.h>
 #include <poll.h>
+#include <resolv.h>
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -183,7 +184,7 @@ bool mg_mem_page_state(const void *p, bool *committed, int *prot)
 }
 #define BEFORE_SYSTEM_WRITE(p, n) do { if (g_before_system_write && (n)) g_before_system_write((p), (n)); } while (0)
 
-int mg_mem_copy_to_guest(void *dst, const void *src, size_t size)
+static int copy_small(void *dst, const void *src, size_t size, bool guest_destination)
 {
     int fds[2], err = 0;
     ssize_t n;
@@ -195,7 +196,7 @@ int mg_mem_copy_to_guest(void *dst, const void *src, size_t size)
     if (n < 0) err = errno;
     else if ((size_t)n != size) err = EIO;
     if (!err) {
-        BEFORE_SYSTEM_WRITE(dst, size);
+        if (guest_destination) BEFORE_SYSTEM_WRITE(dst, size);
         do {
             n = read(fds[0], dst, size);
         } while (n < 0 && errno == EINTR);
@@ -205,6 +206,16 @@ int mg_mem_copy_to_guest(void *dst, const void *src, size_t size)
     close(fds[0]);
     close(fds[1]);
     return err;
+}
+
+bool mg_mem_read_small(void *dst, const void *src, size_t size)
+{
+    return copy_small(dst, src, size, false) == 0;
+}
+
+int mg_mem_copy_to_guest(void *dst, const void *src, size_t size)
+{
+    return copy_small(dst, src, size, true);
 }
 
 void mg_mem_release(void *p, size_t size) { munmap(p, size); }
@@ -247,6 +258,19 @@ static u64 (*g_limit)(void), (*g_usage)(void);
 void mg_mem_set_probe(u64 (*limit)(void), u64 (*usage)(void)) { g_limit = limit; g_usage = usage; }
 u64 mg_mem_limit(void) { return g_limit ? g_limit() : 0; }
 u64 mg_mem_usage(void) { return g_usage ? g_usage() : 0; }
+
+u64 mg_process_resident_bytes(void)
+{
+    unsigned long long mapped, resident;
+    long page = sysconf(_SC_PAGESIZE);
+    FILE *statm = fopen("/proc/self/statm", "r");
+    int fields = statm ? fscanf(statm, "%llu %llu", &mapped, &resident) : 0;
+    if (statm) fclose(statm);
+    if (fields == 2 && page > 0 && resident <= UINT64_MAX / (u64)page)
+        return (u64)resident * (u64)page;
+    mg_note_once("host: cannot read the process's resident memory from /proc/self/statm");
+    return 0;
+}
 
 /* Not known here (the tests run on whatever machine), but through a test's probe. */
 static u64 (*g_available_probe)(void);
@@ -293,6 +317,18 @@ bool mg_thread_set_priority(mg_thread *t, int level)
     (void)t;
     (void)level;
     return false;
+}
+
+int mg_thread_set_background(mg_thread *t, bool background)
+{
+    pthread_t thread = t ? t->t : pthread_self();
+    struct sched_param param;
+    int current, wanted = background ? SCHED_BATCH : SCHED_OTHER;
+    int error = pthread_getschedparam(thread, &current, &param);
+    if (error) return error;
+    if (current == wanted) return 0;
+    if (current != SCHED_OTHER && current != SCHED_BATCH) return ENOTSUP;
+    return pthread_setschedparam(thread, wanted, &param);
 }
 
 u64 mg_thread_cpu_ns(mg_thread *t)
@@ -599,6 +635,12 @@ void mg_sleep_ns(u64 ns)
     ts.tv_sec = (time_t)(ns / 1000000000ull);
     ts.tv_nsec = (long)(ns % 1000000000ull);
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+}
+
+int mg_cpu_current(void)
+{
+    int cpu = sched_getcpu();
+    return cpu < 0 ? 0 : cpu;
 }
 
 int mg_cpu_count(void)
@@ -1166,7 +1208,7 @@ static int range_lock(int fd, int cmd_ofd, int cmd_process, struct flock *l)
     return fcntl(fd, cmd_process, l);
 }
 
-bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err)
+static bool file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, bool required, int *err)
 {
     struct flock l;
     memset(&l, 0, sizeof(l));
@@ -1174,15 +1216,25 @@ bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err)
     l.l_whence = SEEK_SET;
     l.l_start = (off_t)offset;
     l.l_len = (off_t)length;
-    if (range_lock(f->fd, F_OFD_SETLK, F_SETLK, &l) == 0) return true;
+    if ((required ? fcntl(f->fd, F_OFD_SETLK, &l) : range_lock(f->fd, F_OFD_SETLK, F_SETLK, &l)) == 0) return true;
     if (errno == EAGAIN || errno == EACCES) {
         if (err) *err = MG_E_BUSY;
         return false;
     }
     /* (A file system without locks: as if granted.) */
-    if (errno == ENOLCK || errno == EOPNOTSUPP || errno == EINVAL) return true;
+    if (!required && (errno == ENOLCK || errno == EOPNOTSUPP || errno == EINVAL)) return true;
     if (err) *err = errno == EBADF ? MG_E_ACCESS : MG_E_IO;
     return false;
+}
+
+bool mg_file_lock(mg_file *f, u64 offset, u64 length, bool exclusive, int *err)
+{
+    return file_lock(f, offset, length, exclusive, false, err);
+}
+
+bool mg_file_lock_required(mg_file *f, int *err)
+{
+    return file_lock(f, 0, 1, true, true, err);
 }
 
 void mg_file_unlock(mg_file *f, u64 offset, u64 length)
@@ -1217,6 +1269,33 @@ static void fill_stat(const struct stat *s, mg_stat *st)
     st->atime_ns = (i64)s->st_atim.tv_sec * 1000000000ll + s->st_atim.tv_nsec;
     st->ctime_ns = (i64)s->st_ctim.tv_sec * 1000000000ll + s->st_ctim.tv_nsec;
     st->id = (u64)s->st_ino;
+}
+
+static bool regular_id(const struct stat *st, u64 *device, u64 *id)
+{
+    if (!S_ISREG(st->st_mode)) return false;
+    *device = (u64)st->st_dev;
+    *id = (u64)st->st_ino;
+    return true;
+}
+
+bool mg_file_id(mg_file *file, u64 *device, u64 *id)
+{
+    struct stat st;
+    return fstat(file->fd, &st) == 0 && regular_id(&st, device, id);
+}
+
+bool mg_path_file_id(const char *path, u64 *device, u64 *id)
+{
+    struct stat st;
+    return !mg_path_is_foreign(path) && lstat(path, &st) == 0 && regular_id(&st, device, id);
+}
+
+bool mg_file_same(mg_file *a, mg_file *b)
+{
+    struct stat x, y;
+    return fstat(a->fd, &x) == 0 && fstat(b->fd, &y) == 0 &&
+           x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
 
 bool mg_file_stat(mg_file *f, mg_stat *st)
@@ -1859,6 +1938,9 @@ static int option_of(int option, int *level)
     *level = SOL_SOCKET;
     switch (option) {
     case MG_SO_REUSEADDR: return SO_REUSEADDR;
+#ifdef SO_REUSEPORT
+    case MG_SO_REUSEPORT: return SO_REUSEPORT;
+#endif
     case MG_SO_KEEPALIVE: return SO_KEEPALIVE;
     case MG_SO_BROADCAST: return SO_BROADCAST;
     case MG_SO_OOBINLINE: return SO_OOBINLINE;
@@ -2082,6 +2164,56 @@ int mg_net_dns_servers(char (*out)[48], int max)
     fclose(f);
     return n;
 }
+
+#if defined(__linux__)
+int mg_net_dns_exchange(const char *name, int klass, int type, const u8 *query, int length,
+                        u8 *answer, int capacity, bool no_retry, int *error)
+{
+    struct __res_state state = { 0 };
+    u8 packet[512];
+    int n = -1;
+    void *lib = dlopen("libresolv.so.2", RTLD_NOW | RTLD_LOCAL);
+    int (*init)(res_state);
+    void (*close_state)(res_state);
+    int (*make_query)(res_state, int, const char *, int, int, const u8 *, int, const u8 *, u8 *, int);
+    int (*send_query)(res_state, const u8 *, int, u8 *, int);
+    *error = MG_NE_OPNOTSUPP;
+    if (!lib) {
+        mg_note_once("network: could not load the host's raw DNS resolver");
+        return -1;
+    }
+    init = dlsym(lib, "__res_ninit");
+    close_state = dlsym(lib, "__res_nclose");
+    make_query = dlsym(lib, "res_nmkquery");
+    if (!make_query) make_query = dlsym(lib, "__res_nmkquery");
+    send_query = dlsym(lib, "res_nsend");
+    if (!send_query) send_query = dlsym(lib, "__res_nsend");
+    if (!init || !close_state || !make_query || !send_query) {
+        mg_note_once("network: the host's raw DNS resolver symbols are unavailable");
+        goto out;
+    }
+    *error = MG_NE_IO;
+    if (init(&state) != 0) goto out;
+    if (no_retry) state.retry = 1;
+    if (!query) {
+        length = make_query(&state, QUERY, name, klass, type, NULL, 0, NULL, packet, sizeof(packet));
+        if (length < 0) {
+            *error = MG_NE_MSGSIZE;
+            goto close;
+        }
+        query = packet;
+    }
+    errno = 0;
+    n = send_query(&state, query, length, answer, capacity);
+    *error = n < 0 ? (errno ? net_err(errno) : MG_NE_IO) : n > capacity ? MG_NE_MSGSIZE : n < 12 ? MG_NE_IO : MG_NE_OK;
+    if (*error != MG_NE_OK) n = -1;
+close:
+    close_state(&state);
+out:
+    dlclose(lib);
+    return n;
+}
+#endif
 
 int mg_net_interfaces(mg_netif *out, int max)
 {

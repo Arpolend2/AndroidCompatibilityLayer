@@ -45,7 +45,7 @@ private:
     QString m_adapterPath;
     QString m_adapterName;
     QMap<unsigned long long, QByteArray> m_lastAdvertisements;
-    int m_radioState = MEGLER_BT_RADIO_NONE;
+    int m_radioState = MEGLER_BT_RADIO_UNKNOWN;
     int m_scanMode = MEGLER_BT_SCAN_OFF;
     bool m_pollPending = false;
     bool m_discoveryStarting = false;

@@ -51,11 +51,21 @@ public class Window {
     private int mFeatures, mLocalFeatures;
     private WindowManager mWindowManager;
     private boolean mFloating, mTranslucent, mDecorFits = true, mActive, mDestroyed, mIsActivityWindow;
+    private boolean mInputQueueAttached;
     private int mStatusBarColor, mNavigationBarColor;
     private CharSequence mTitle;
     private Drawable mBackground;
     private int mDefaultSoftInput;
     private Callback mFallbackCallback;
+    private InputQueue.Callback mTakeInputQueue;
+    private InputQueue mInputQueue;
+    private SurfaceHolder.Callback2 mTakeSurface;
+    private SurfaceHolder.Callback2 mTakenSurfaceOwner;
+    private SurfaceView mTakenView;
+    private boolean mTakenSurfaceCreated, mTakenSurfaceChanged, mTakenSurfaceRedrawn;
+    private int mTakenSurfaceRevision;
+    private int mTakenFormat, mTakenWidth, mTakenHeight;
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_TAKEN_SURFACE = new java.util.concurrent.atomic.AtomicBoolean();
 
     public Window(Context c) { mContext = c; }
     private boolean mStyled;
@@ -111,7 +121,7 @@ public class Window {
     public void setLayout(int w, int h) { mLayoutSet = true; mAttrs.width = w; mAttrs.height = h; dispatchAttrs(); }
     public void setGravity(int g) { mGravitySet = true; mAttrs.gravity = g; dispatchAttrs(); }
     public void setType(int t) { mAttrs.type = t; }
-    public void setFormat(int f) { mAttrs.format = f; }
+    public void setFormat(int f) { mAttrs.format = f; if (mTakenView != null) mTakenView.getHolder().setFormat(f); }
     public void setWindowAnimations(int a) { mAttrs.windowAnimations = a; }
     public void setSoftInputMode(int m) { mSoftInputSet = true; mAttrs.softInputMode = m; }
     public void setDimAmount(float a) { mAttrs.dimAmount = a; dispatchAttrs(); }
@@ -150,7 +160,7 @@ public class Window {
     public boolean isActive() { return mActive; }
     public void makeActive() { mActive = true; }
     public final boolean isDestroyed() { return mDestroyed; }
-    public void meglerDestroy() { mDestroyed = true; }
+    public void meglerDestroy() { mDestroyed = true; meglerDetached(); }
     public boolean isWideColorGamut() { return false; }
 
     // ---- the decor
@@ -170,6 +180,7 @@ public class Window {
         boolean titleBar = !child && !mFloating && !hasFeature(FEATURE_NO_TITLE) && !hasFeature(FEATURE_ACTION_BAR);
         mContentParent = mDecor.makeContent(!child && hasFeature(FEATURE_ACTION_BAR) && !mFloating, titleBar, titleBar && hasFeature(FEATURE_CUSTOM_TITLE),
             mTitle != null ? mTitle : mContext instanceof android.app.Activity ? ((android.app.Activity) mContext).getTitle() : null);
+        meglerPlaceTakenSurface();
     }
     public <T extends View> T findViewById(int id) { return getDecorView().findViewById(id); }
     public final <T extends View> T requireViewById(int id) { T v = getDecorView().findViewById(id); if (v == null) throw new IllegalArgumentException("ID does not reference a View inside this Window"); return v; }
@@ -234,8 +245,101 @@ public class Window {
     public void setLocalFocus(boolean f, boolean inTouch) {}
     public void injectInputEvent(InputEvent e) {}
     public void takeKeyEvents(boolean b) {}
-    public void takeSurface(SurfaceHolder.Callback2 cb) {}
-    public void takeInputQueue(InputQueue.Callback cb) {}
+    public void takeSurface(SurfaceHolder.Callback2 cb) {
+        if (mTakeSurface == cb) return;
+        int revision = ++mTakenSurfaceRevision;
+        SurfaceHolder holder = mTakenView != null ? mTakenView.getHolder() : null;
+        SurfaceHolder.Callback2 previous = mTakenSurfaceOwner;
+        mTakenSurfaceOwner = null;
+        mTakeSurface = cb;
+        if (previous != null) previous.surfaceDestroyed(holder);
+        if (revision != mTakenSurfaceRevision) return;
+        if (cb == null) {
+            if (mTakenView != null && mDecor != null && mTakenView.getParent() == mDecor) mDecor.removeView(mTakenView);
+            mTakenView = null;
+            mTakenSurfaceCreated = mTakenSurfaceChanged = mTakenSurfaceRedrawn = false;
+        } else if (mTakenView == null) {
+            meglerPlaceTakenSurface();
+        } else if (mTakenSurfaceCreated) {
+            mTakenSurfaceOwner = cb;
+            cb.surfaceCreated(holder);
+            if (revision != mTakenSurfaceRevision) return;
+            if (mTakenSurfaceChanged) cb.surfaceChanged(holder, mTakenFormat, mTakenWidth, mTakenHeight);
+            if (revision != mTakenSurfaceRevision) return;
+            if (mTakenSurfaceRedrawn) cb.surfaceRedrawNeeded(holder);
+        }
+        if (mDecor != null) mDecor.invalidate();
+    }
+    private void meglerPlaceTakenSurface() {
+        if (mDecor == null || mTakeSurface == null || mTakenView != null) return;
+        final SurfaceView view = new SurfaceView(mContext);
+        mTakenView = view;
+        view.getHolder().setFormat(mAttrs.format);
+        view.getHolder().addCallback(new SurfaceHolder.Callback2() {
+            public void surfaceCreated(SurfaceHolder holder) {
+                if (mTakenView != view) return;
+                mTakenSurfaceCreated = true;
+                if (REPORTED_TAKEN_SURFACE.compareAndSet(false, true))
+                    android.util.Log.i("Megler", "ACL surface: window surface handed to app");
+                mTakenSurfaceOwner = mTakeSurface;
+                if (mTakenSurfaceOwner != null) mTakenSurfaceOwner.surfaceCreated(holder);
+            }
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                if (mTakenView != view) return;
+                mTakenSurfaceChanged = true;
+                mTakenFormat = format; mTakenWidth = width; mTakenHeight = height;
+                if (mTakenSurfaceOwner != null) mTakenSurfaceOwner.surfaceChanged(holder, format, width, height);
+            }
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                if (mTakenView != view) return;
+                mTakenSurfaceCreated = mTakenSurfaceChanged = mTakenSurfaceRedrawn = false;
+                SurfaceHolder.Callback2 owner = mTakenSurfaceOwner;
+                mTakenSurfaceOwner = null;
+                if (owner != null) owner.surfaceDestroyed(holder);
+            }
+            public void surfaceRedrawNeeded(SurfaceHolder holder) {
+                if (mTakenView != view) return;
+                mTakenSurfaceRedrawn = true;
+                if (mTakenSurfaceOwner != null) mTakenSurfaceOwner.surfaceRedrawNeeded(holder);
+            }
+        });
+        mDecor.addView(view, 0, new android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+    public View meglerTakenSurfaceView() { return mTakeSurface != null ? mTakenView : null; }
+    public void takeInputQueue(InputQueue.Callback cb) {
+        if (mTakeInputQueue == cb) return;
+        boolean attached = mInputQueueAttached;
+        if (mInputQueue != null) meglerDetached();
+        mTakeInputQueue = cb;
+        if (attached && cb != null) meglerAttached();
+    }
+    public void meglerAttached() {
+        mInputQueueAttached = true;
+        if (mTakeInputQueue == null || mInputQueue != null) return;
+        InputQueue queue = new InputQueue(this);
+        if (queue.getNativePtr() == 0) {
+            queue.dispose();
+            return;
+        }
+        mInputQueue = queue;
+        mTakeInputQueue.onInputQueueCreated(queue);
+    }
+    public void meglerDetached() {
+        mInputQueueAttached = false;
+        InputQueue queue = mInputQueue;
+        if (queue == null) return;
+        mInputQueue = null;
+        try {
+            if (mTakeInputQueue != null) mTakeInputQueue.onInputQueueDestroyed(queue);
+        } finally {
+            queue.dispose();
+        }
+    }
+    public boolean meglerTakenInput(InputEvent event) {
+        InputQueue queue = mInputQueue;
+        return queue != null && queue.meglerSend(event);
+    }
     public void openPanel(int f, KeyEvent e) {}
     public void closePanel(int f) {}
     public void togglePanel(int f, KeyEvent e) {}

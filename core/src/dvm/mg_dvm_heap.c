@@ -1466,6 +1466,8 @@ void mg_dvm_heap_stats(mg_dvm_heap_info *out)
     mg_lock_release(&g_heap_lock);
 }
 
+bool mg_dvm_heap_in_block(const void *p) { return block_of((mg_addr)p) != NULL; }
+
 bool mg_dvm_heap_arena_at(const void *p)
 {
     mg_addr a = (mg_addr)p;

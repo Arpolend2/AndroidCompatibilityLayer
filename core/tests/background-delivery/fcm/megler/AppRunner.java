@@ -12,4 +12,8 @@ public final class AppRunner {
     public static void startSharedMicrogActivity(android.content.Intent intent, long channel, long generation) {
         throw new UnsupportedOperationException("No GUI in this fixture");
     }
+    public static void startSharedMicrogActivity(android.content.Intent intent, long channel, long generation,
+            android.content.ComponentName caller, SharedMicrogSignIn.Completion result) {
+        throw new UnsupportedOperationException("No GUI in this fixture");
+    }
 }

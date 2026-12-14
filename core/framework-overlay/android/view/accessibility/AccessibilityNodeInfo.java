@@ -586,18 +586,24 @@ public class AccessibilityNodeInfo implements android.os.Parcelable {
         protected ExtraRenderingInfo() {}
     }
     public static final class RangeInfo {
-        private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.view.accessibility.AccessibilityNodeInfo.RangeInfo INDETERMINATE;
+        private final int type;
+        private final float min, max, current;
         public static final int RANGE_TYPE_FLOAT = 1;
         public static final int RANGE_TYPE_INDETERMINATE = 3;
         public static final int RANGE_TYPE_INT = 0;
         public static final int RANGE_TYPE_PERCENT = 2;
-        public RangeInfo(int p0, float p1, float p2, float p3) {}
-        public static android.view.accessibility.AccessibilityNodeInfo.RangeInfo obtain(int p0, float p1, float p2, float p3) { return new RangeInfo(); }
-        public float getCurrent() { return (meglerProps.get("Current") instanceof Float ? (Float) meglerProps.get("Current") : 0f); }
-        public float getMax() { return (meglerProps.get("Max") instanceof Float ? (Float) meglerProps.get("Max") : 0f); }
-        public float getMin() { return (meglerProps.get("Min") instanceof Float ? (Float) meglerProps.get("Min") : 0f); }
-        public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
+        public static final RangeInfo INDETERMINATE = new RangeInfo(RANGE_TYPE_INDETERMINATE, 0f, 0f, 0f);
+        public RangeInfo(int p0, float p1, float p2, float p3) {
+            type = p0;
+            min = p1;
+            max = p2;
+            current = p3;
+        }
+        public static android.view.accessibility.AccessibilityNodeInfo.RangeInfo obtain(int p0, float p1, float p2, float p3) { return new RangeInfo(p0, p1, p2, p3); }
+        public float getCurrent() { return current; }
+        public float getMax() { return max; }
+        public float getMin() { return min; }
+        public int getType() { return type; }
         RangeInfo() { this((int) 0, (float) 0f, (float) 0f, (float) 0f); }
     }
     public static final class Selection implements android.os.Parcelable {

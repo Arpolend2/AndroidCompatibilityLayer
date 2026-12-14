@@ -20,6 +20,9 @@ public final class Native {
     public static native String apkPath();
     /** The app's split APKs (a Google Play install: libraries, resources, asset packs), in the order they were given. */
     public static native String[] splitPaths();
+    /** Null for a shared class path; otherwise (isFeature, parent index) pairs in splitPaths order. */
+    public static native int[] isolatedSplitGraph();
+    public static native boolean isolatedSplitLoaded(int split, ClassLoader loader);
     /** The NDK looper of this thread: made with the Java one, and its callbacks run between messages. */
     public static native void nativeLooperPrepare();
     public static native boolean nativeLooperPoll();
@@ -28,6 +31,8 @@ public final class Native {
     public static native String dataDir();
     public static native String externalDir();
     public static native String packageName();
+    public static native int lockSharedPreference(java.io.RandomAccessFile file);
+    public static native long memoryInUse();
     public static native int screenWidth();
     public static native int screenHeight();
     public static native float density();

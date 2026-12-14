@@ -10,46 +10,70 @@
  * The block has room for MG_TLS_STATIC_MAX bytes of library data from the
  * start, so a library loaded later -- after threads exist -- still gets its
  * data in every thread without moving anything a thread may be using.
+ * Modules that exceed this space use a per-thread block via __tls_get_addr.
  */
 #include "../host/mg_host.h"
 #include "mg_ld_internal.h"
+
+enum { TLS_MODULE_LIMIT = 64 };
 
 typedef struct tls_block {
     struct tls_block *next, *prev;
     void *tcb[MG_TCB_SLOTS];
     u8 data[MG_TLS_STATIC_MAX];
+    void *dynamic[TLS_MODULE_LIMIT]; /* allocations indexed by module number - 1 */
 } tls_block;
 
 static mg_lock g_tls_lock = MG_LOCK_INIT;
 static tls_block *g_blocks;
-static mg_lib *g_tls_libs[64];
+static mg_lib *g_tls_libs[TLS_MODULE_LIMIT];
 static u32 g_ntls_libs;
 static u32 g_static_used;
 
+static mg_addr tls_alignment(const mg_lib *lib)
+{
+    return lib->tls_align < 4 ? 4 : lib->tls_align;
+}
+
 static void init_lib_data(tls_block *b, const mg_lib *lib)
 {
-    u8 *at = (u8 *)b->tcb + lib->tls_offset;
+    u8 *at;
     if (!lib->tls_ready) return;
-    memcpy(at, lib->tls_image, lib->tls_filesz);
+    if (lib->tls_dynamic) {
+        void *block = b->dynamic[lib->tls_module - 1];
+        if (!block) return;
+        at = (u8 *)MG_ALIGN_UP((mg_addr)block, tls_alignment(lib));
+    } else {
+        at = (u8 *)b->tcb + lib->tls_offset;
+    }
+    if (lib->tls_filesz) memcpy(at, lib->tls_image, lib->tls_filesz);
     memset(at + lib->tls_filesz, 0, lib->tls_memsz - lib->tls_filesz);
 }
 
 bool mg_tls_register(mg_lib *lib)
 {
-    mg_addr align = lib->tls_align < 4 ? 4 : lib->tls_align, start;
+    const mg_addr end = MG_TCB_SLOTS * sizeof(void *) + MG_TLS_STATIC_MAX;
+    mg_addr align = tls_alignment(lib), start;
     mg_lock_acquire(&g_tls_lock);
-    /* Offsets are from the thread pointer, so that is what has to be aligned. */
-    start = MG_ALIGN_UP((mg_addr)(MG_TCB_SLOTS * sizeof(void *) + g_static_used), align);
-    if (start + lib->tls_memsz > MG_TCB_SLOTS * sizeof(void *) + MG_TLS_STATIC_MAX || g_ntls_libs >= MG_COUNT(g_tls_libs) || align > 64) {
+    if (g_ntls_libs >= MG_COUNT(g_tls_libs) || align > 64 || (align & (align - 1)) ||
+        lib->tls_filesz > lib->tls_memsz || lib->tls_memsz > SIZE_MAX - align) {
         mg_lock_release(&g_tls_lock);
         lib->has_tls = false;
         return false;
     }
-    lib->tls_offset = start;
-    g_static_used = (u32)(start + lib->tls_memsz - MG_TCB_SLOTS * sizeof(void *));
+    /* Offsets are from the thread pointer, so that is what has to be aligned. */
+    start = MG_ALIGN_UP((mg_addr)(MG_TCB_SLOTS * sizeof(void *) + g_static_used), align);
+    lib->tls_dynamic = start > end || lib->tls_memsz > end - start;
+    if (!lib->tls_dynamic) {
+        lib->tls_offset = start;
+        g_static_used = (u32)(start + lib->tls_memsz - MG_TCB_SLOTS * sizeof(void *));
+    }
     g_tls_libs[g_ntls_libs++] = lib;
     lib->tls_module = g_ntls_libs;
     mg_lock_release(&g_tls_lock);
+    if (lib->tls_dynamic)
+        mg_info("ld: %s: %u bytes of TLS exceed the static space; allocated on first access per thread",
+                lib->name, (unsigned)lib->tls_memsz);
     return true;
 }
 
@@ -158,6 +182,7 @@ void mg_tls_thread_exit(void)
 {
     void **tp = (void **)mg_guest_tp_get();
     tls_block *b;
+    u32 i;
     if (!tp) return;
     b = (tls_block *)((u8 *)tp - offsetof(tls_block, tcb));
     mg_lock_acquire(&g_tls_lock);
@@ -169,6 +194,7 @@ void mg_tls_thread_exit(void)
 #if (MG_ARCH_X86_64 || MG_ARCH_ARM64 || MG_ARCH_ARM32) && MG_GUEST_CODE
     if (b->tcb[MG_TCB_SYSCALL]) mg_patch_syscall_stack_free(b->tcb[MG_TCB_SYSCALL]);
 #endif
+    for (i = 0; i < MG_COUNT(b->dynamic); i++) free(b->dynamic[i]);
     free(b);
 }
 
@@ -176,6 +202,25 @@ void mg_tls_thread_exit(void)
 void *mg_tls_get_addr(u32 module, mg_addr offset)
 {
     void **tp = mg_tls_thread_pointer();
-    if (!module || module > g_ntls_libs) return NULL;
-    return (u8 *)tp + g_tls_libs[module - 1]->tls_offset + offset;
+    tls_block *b = (tls_block *)((u8 *)tp - offsetof(tls_block, tcb));
+    const mg_lib *lib;
+    u8 *result = NULL;
+    bool exhausted = false;
+    mg_lock_acquire(&g_tls_lock);
+    lib = module && module <= g_ntls_libs ? g_tls_libs[module - 1] : NULL;
+    if (lib && !lib->tls_dynamic) {
+        result = (u8 *)tp + lib->tls_offset + offset;
+    } else if (lib && offset <= lib->tls_memsz) {
+        mg_addr align = tls_alignment(lib);
+        void **block = &b->dynamic[module - 1];
+        if (!*block) {
+            *block = calloc(1, (size_t)(lib->tls_memsz + align));
+            if (*block) init_lib_data(b, lib);
+            else exhausted = true;
+        }
+        if (*block) result = (u8 *)MG_ALIGN_UP((mg_addr)*block, align) + offset;
+    }
+    mg_lock_release(&g_tls_lock);
+    if (exhausted) mg_warn("ld: cannot allocate a dynamic TLS block for module %u", module);
+    return result;
 }

@@ -110,6 +110,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "../bionic/mg_bionic.h"
 #include "../dvm/mg_dvm.h"
 #include "../host/mg_host.h"
 #include "../mg_core.h"
@@ -547,6 +548,7 @@ static float blend_channel(int mode, float s, float d, float sa, float da)
     case MEGLER_GFX_BLEND_OVERLAY: return both + (2 * d <= da ? 2 * s * d : sa * da - 2 * (da - d) * (sa - s));
     case MEGLER_GFX_BLEND_DARKEN: return both + (s * da < d * sa ? s * da : d * sa);
     case MEGLER_GFX_BLEND_LIGHTEN: return both + (s * da > d * sa ? s * da : d * sa);
+    case MEGLER_GFX_BLEND_MULTIPLY: return both + s * d;
     default: return s + d * (1 - sa);
     }
 }
@@ -987,23 +989,27 @@ static bool bm_scale(const gbitmap *s, i32 x, i32 y, i32 w, i32 h, gbitmap *d, b
 
 enum {
     P_COLOR, P_STYLE, P_STROKE, P_FLAGS, P_CAP, P_JOIN, P_TEXTSIZE, P_ALIGN, P_MITER, P_SHRAD, P_SHDX, P_SHDY, P_SHCOL,
-    P_SCALEX, P_SKEWX, P_LSPACE, P_XFER, P_CFCOLOR, P_CFMODE, P_ALPHA, P_COUNT
+    P_SCALEX, P_SKEWX, P_LSPACE, P_XFER, P_CFCOLOR, P_CFMODE, P_ALPHA, P_BLUR, P_BLURSTYLE, P_COUNT,
+    P_BASE_COUNT = P_BLUR
 };
-enum { PF_AA = 1, PF_FILTER = 2, PF_FAKEBOLD = 4, PF_UNDERLINE = 8, PF_STRIKE = 16 };
+enum { PF_AA = 1, PF_FILTER = 2, PF_FAKEBOLD = 4, PF_UNDERLINE = 8, PF_STRIKE = 16, PF_UNDRAWABLE = 32 };
 
 typedef struct gpaint {
     megler_gfx_paint p;
     bool underline, strike;            /* drawn here, as rectangles */
+    bool undrawable;                   /* its shader is one the framework cannot draw (Paint's PF_UNDRAWABLE) */
+    float blur;                        /* a BlurMaskFilter's radius (P_BLUR), 0 for none: what the paint fills is drawn blurred (shape_call) */
+    int blur_style;                    /* ... and its style, BLUR_NORMAL to BLUR_INNER (BlurMaskFilter.Blur's order) */
 } gpaint;
 
 /* A PorterDuff number the shell can be given: what the framework has no number for is SRC_OVER there already. */
-static int blend_number(i32 mode) { return mode >= 0 && mode <= MEGLER_GFX_BLEND_LIGHTEN ? (int)mode : MEGLER_GFX_BLEND_SRC_OVER; }
+static int blend_number(i32 mode) { return mode >= 0 && mode <= MEGLER_GFX_BLEND_MULTIPLY ? (int)mode : MEGLER_GFX_BLEND_SRC_OVER; }
 
 /*
  * The paint of a drawing call, unpacked and made safe to hand on. No array
  * is the default paint: what drawBitmap(bitmap, ..., null) draws with.
  */
-static void paint_unpack(const i32 *a, gpaint *out)
+static void paint_unpack(const i32 *a, u32 count, gpaint *out)
 {
     megler_gfx_paint *p = &out->p;
     memset(out, 0, sizeof(*out));
@@ -1023,6 +1029,7 @@ static void paint_unpack(const i32 *a, gpaint *out)
                (a[P_FLAGS] & PF_FAKEBOLD ? MEGLER_GFX_FAKE_BOLD : 0);
     out->underline = (a[P_FLAGS] & PF_UNDERLINE) != 0;
     out->strike = (a[P_FLAGS] & PF_STRIKE) != 0;
+    out->undrawable = (a[P_FLAGS] & PF_UNDRAWABLE) != 0;
     p->cap = a[P_CAP] == 1 || a[P_CAP] == 2 ? (int)a[P_CAP] : MEGLER_GFX_CAP_BUTT;
     p->join = a[P_JOIN] == 1 || a[P_JOIN] == 2 ? (int)a[P_JOIN] : MEGLER_GFX_JOIN_MITER;
     p->miter_limit = number(mg_f((u32)a[P_MITER]), 4);
@@ -1042,19 +1049,34 @@ static void paint_unpack(const i32 *a, gpaint *out)
     p->shadow_dx = number(mg_f((u32)a[P_SHDX]), 0);
     p->shadow_dy = number(mg_f((u32)a[P_SHDY]), 0);
     p->shadow_color = (u32)a[P_SHCOL];
+    if (count > P_BLUR) {
+        out->blur = number(mg_f((u32)a[P_BLUR]), 0);
+        if (!(out->blur > 0)) out->blur = 0;
+    }
+    if (count > P_BLURSTYLE) out->blur_style = a[P_BLURSTYLE] >= 0 && a[P_BLURSTYLE] <= 3 ? (int)a[P_BLURSTYLE] : 0;
 }
 
-static void paint_of(mg_jobj *array, gpaint *out) { paint_unpack((const i32 *)elements(array, 'I', P_COUNT), out); }
+static void paint_of(mg_jobj *array, gpaint *out)
+{
+    u32 count = length_of(array);
+    paint_unpack((const i32 *)elements(array, 'I', P_BASE_COUNT), count, out);
+}
 
 /*
  * The paint for one drawing call. False when the call draws nothing: DST
- * leaves the picture as it is. `plain` says the paint's own colour is what
- * is drawn (no shader, no bitmap), and then a colour filter is done here.
+ * leaves the picture as it is, and so does a shape or text whose paint has a
+ * shader the framework cannot draw (a RuntimeShader's AGSL): its colours are
+ * not known, and the paint's own colour -- opaque black unless set -- is not
+ * what it would draw (YouTube's light over its buttons made them black pills,
+ * issue #24). A bitmap is drawn all the same, as the shader does not come into
+ * it on Android either. `plain` says the paint's own colour is what is drawn
+ * (no shader, no bitmap), and then a colour filter is done here.
  */
 static bool paint_for(mg_jobj *array, bool plain, gpaint *out)
 {
     paint_of(array, out);
     if (out->p.blend == MEGLER_GFX_BLEND_DST) return false;
+    if (plain && out->undrawable) return false;
     if (plain && out->p.filter_mode >= 0) {
         out->p.color = filtered(out->p.filter_mode, out->p.filter_color, out->p.color);
         out->p.filter_mode = -1;
@@ -1209,6 +1231,37 @@ static void path_oval(gpath *p, float l, float t, float r, float b)
     path_close(p);
 }
 
+/*
+ * A rounded rectangle's radii as Android's Skia takes them (SkRRect::setRectXY, setRectRadii): where the radii along a side
+ * add up to more than its length, every radius is scaled down by the one factor that makes the tightest side fit (the CSS
+ * rule for overlapping curves), so that a radius larger than a tall, narrow rectangle allows gives it round ends -- a
+ * capsule -- and not the ellipse of each radius cut to half its own side, as they were cut here. The Google app's Gemini
+ * screen (17.6.63) has capsules of its emphasis colour beside its suggestions, with a corner radius larger than their
+ * width: they were drawn as ellipses (an "arch" where the row cuts one). rx, ry: the top left, top right, bottom right and
+ * bottom left corners'; a corner without both radii is square, and all are where one is not finite, as Skia's.
+ */
+static void rrect_fit(float w, float h, float *rx, float *ry)
+{
+    double scale = 1, s;
+    int i;
+    for (i = 0; i < 4; i++)
+        if (!isfinite(rx[i]) || !isfinite(ry[i])) {
+            for (i = 0; i < 4; i++) rx[i] = ry[i] = 0;
+            return;
+        }
+    for (i = 0; i < 4; i++)
+        if (!(rx[i] > 0) || !(ry[i] > 0)) rx[i] = ry[i] = 0;
+    if ((s = (double)rx[0] + rx[1]) > w) scale = fmin(scale, w / s);
+    if ((s = (double)ry[1] + ry[2]) > h) scale = fmin(scale, h / s);
+    if ((s = (double)rx[2] + rx[3]) > w) scale = fmin(scale, w / s);
+    if ((s = (double)ry[3] + ry[0]) > h) scale = fmin(scale, h / s);
+    if (scale < 1)
+        for (i = 0; i < 4; i++) {
+            rx[i] = (float)(rx[i] * scale);
+            ry[i] = (float)(ry[i] * scale);
+        }
+}
+
 /* A rectangle with a quarter ellipse at each corner: (rx, ry) for the top left, top right, bottom right, bottom left, as Android's addRoundRect(float[8]). */
 static void path_round_rect(gpath *p, float l, float t, float r, float b, const float *rad)
 {
@@ -1227,11 +1280,10 @@ static void path_round_rect(gpath *p, float l, float t, float r, float b, const 
     w = r - l;
     h = b - t;
     for (i = 0; i < 4; i++) {
-        rx[i] = rad[2 * i] > 0 ? rad[2 * i] : 0;
-        ry[i] = rad[2 * i + 1] > 0 ? rad[2 * i + 1] : 0;
-        if (rx[i] > w / 2) rx[i] = w / 2;
-        if (ry[i] > h / 2) ry[i] = h / 2;
+        rx[i] = rad[2 * i];
+        ry[i] = rad[2 * i + 1];
     }
+    rrect_fit(w, h, rx, ry);
     path_move(p, l + rx[0], t);
     path_line(p, r - rx[1], t);
     path_cubic(p, r - rx[1] + rx[1] * QUARTER, t, r, t + ry[1] - ry[1] * QUARTER, r, t + ry[1]);
@@ -3414,6 +3466,26 @@ static void rec_path(gdlist *l, int kind, const float *f, i32 n, int fill, bool 
     if (n) memcpy(o + 1, f, sizeof(float) * (size_t)n);
 }
 
+/*
+ * What one drawing call fills, as the call records or draws it (shape_put): DL_RECT, DL_RRECT or DL_OVAL with its numbers
+ * in r (four, or six with the radii), DL_PATH with a built path's floats (f, n) and its fill, DL_LINES with the points of
+ * drawLines or drawPoints, DL_TEXT with a run of text. shape_call draws it as the paint says, its blur too.
+ */
+typedef struct gshape {
+    int kind;
+    const float *r;
+    const float *f;
+    i32 n;
+    int fill;
+    bool points;
+    const u16 *text;
+    i32 count;
+    float x, y;
+    void *face;
+} gshape;
+
+static void shape_call(gcanvas *v, const gshape *s, const gpaint *p, gshader *sh);
+
 /* (long, l, t, r, b, int[] paint, long shader) */
 N(G_cvDrawRect)
 {
@@ -3421,11 +3493,14 @@ N(G_cvDrawRect)
     gshader *sh = sh_of(c->args[6].j);
     float r[4];
     gpaint p;
+    gshape s;
     int i;
     if (!paint_for(c->args[5].l, !sh, &p)) return;
     for (i = 0; i < 4; i++) r[i] = c->args[1 + i].f;
-    if (v && v->rec) rec_rect(v->rec, DL_RECT, r, 4, &p, sh);
-    else draw_rect(v, r[0], r[1], r[2], r[3], &p, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_RECT;
+    s.r = r;
+    shape_call(v, &s, &p, sh);
 }
 
 static void draw_round_rect(gcanvas *v, float l, float t, float r, float b, float rx, float ry, const gpaint *p, void *shader)
@@ -3441,10 +3516,14 @@ static void draw_round_rect(gcanvas *v, float l, float t, float r, float b, floa
         t = b;
         b = swap;
     }
-    if (rx > (r - l) / 2) rx = (r - l) / 2;
-    if (ry > (b - t) / 2) ry = (b - t) / 2;
+    /* Radii too large for the rectangle are scaled down together, as Skia's setRectXY does (rrect_fit). */
+    if (isfinite(rx) && isfinite(ry) && rx > 0 && ry > 0 && (r - l < 2 * rx || b - t < 2 * ry)) {
+        double scale = fmin((r - l) / (2.0 * rx), (b - t) / (2.0 * ry));
+        rx = (float)(rx * scale);
+        ry = (float)(ry * scale);
+    }
     /* Without both radii the corners are square. */
-    if (!(rx > 0) || !(ry > 0)) {
+    if (!(rx > 0) || !(ry > 0) || !isfinite(rx) || !isfinite(ry)) {
         draw_rect(v, l, t, r, b, p, shader);
         return;
     }
@@ -3460,11 +3539,14 @@ N(G_cvDrawRRect)
     gshader *sh = sh_of(c->args[8].j);
     float r[6];
     gpaint p;
+    gshape s;
     int i;
     if (!paint_for(c->args[7].l, !sh, &p)) return;
     for (i = 0; i < 6; i++) r[i] = c->args[1 + i].f;
-    if (v && v->rec) rec_rect(v->rec, DL_RRECT, r, 6, &p, sh);
-    else draw_round_rect(v, r[0], r[1], r[2], r[3], r[4], r[5], &p, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_RRECT;
+    s.r = r;
+    shape_call(v, &s, &p, sh);
 }
 
 static void draw_oval(gcanvas *v, float l, float t, float r, float b, const gpaint *p, void *shader)
@@ -3492,11 +3574,14 @@ N(G_cvDrawOval)
     gshader *sh = sh_of(c->args[6].j);
     float r[4];
     gpaint p;
+    gshape s;
     int i;
     if (!paint_for(c->args[5].l, !sh, &p)) return;
     for (i = 0; i < 4; i++) r[i] = c->args[1 + i].f;
-    if (v && v->rec) rec_rect(v->rec, DL_OVAL, r, 4, &p, sh);
-    else draw_oval(v, r[0], r[1], r[2], r[3], &p, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_OVAL;
+    s.r = r;
+    shape_call(v, &s, &p, sh);
 }
 
 /* (long, l, t, r, b, float start, float sweep, boolean useCenter, int[] paint, long shader): the arc alone, or the wedge to the oval's centre. */
@@ -3507,6 +3592,7 @@ N(G_cvDrawArc)
     gshader *sh = sh_of(c->args[9].j);
     gpaint p;
     gpath path;
+    gshape s;
     if (!paint_for(c->args[8].l, !sh, &p)) return;
     path_init(&path);
     if (c->args[7].z) {
@@ -3516,8 +3602,12 @@ N(G_cvDrawArc)
     } else {
         path_arc(&path, l, t, r, b, c->args[5].f, c->args[6].f, true);
     }
-    if (v && v->rec) rec_path(v->rec, DL_PATH, path.v, path.n, MEGLER_GFX_WINDING, false, &p, sh);
-    else draw_path(v, &path, MEGLER_GFX_WINDING, &p, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_PATH;
+    s.f = path.v;
+    s.n = path.n;
+    s.fill = MEGLER_GFX_WINDING;
+    shape_call(v, &s, &p, sh);
     path_free(&path);
 }
 
@@ -3529,9 +3619,14 @@ N(G_cvDrawPath)
     int fill = c->args[3].i & (MEGLER_GFX_EVEN_ODD | FILL_INVERSE);
     gpaint p;
     gpath path;
+    gshape s;
     if (!paint_for(c->args[4].l, !sh, &p) || !path_of(c->args[1].l, c->args[2].i, &path)) return;
-    if (v && v->rec) rec_path(v->rec, DL_PATH, path.v, path.n, fill, false, &p, sh);
-    else draw_path(v, &path, fill, &p, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_PATH;
+    s.f = path.v;
+    s.n = path.n;
+    s.fill = fill;
+    shape_call(v, &s, &p, sh);
     path_free(&path);
 }
 
@@ -3577,9 +3672,15 @@ N(G_cvDrawLines)
     i64 off = c->args[2].i, n = c->args[3].i;
     gshader *sh = sh_of(c->args[5].j);
     gpaint p;
+    gshape s;
     if (!v || !f || off < 0 || n < 0 || off + n > length_of(c->args[1].l) || !paint_for(c->args[4].l, !sh, &p)) return;
-    if (v->rec) rec_path(v->rec, DL_LINES, f + off, (i32)n, MEGLER_GFX_WINDING, c->args[6].z != 0, &p, sh);
-    else draw_lines(v, f + off, (i32)n, c->args[6].z != 0, &p, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_LINES;
+    s.f = f + off;
+    s.n = (i32)n;
+    s.fill = MEGLER_GFX_WINDING;
+    s.points = c->args[6].z != 0;
+    shape_call(v, &s, &p, sh);
 }
 
 /*
@@ -3918,6 +4019,168 @@ static void draw_text(gcanvas *v, const u16 *text, i32 count, float x, float y, 
     if (p.strike) draw_rect(v, x, y - size * 0.3f, x + width, y - size * 0.3f + thick, &p, shader);
 }
 
+/* ------------------------------------------------------- a paint's blur */
+
+static bool path_hull(const float *v, i32 n, float *out);
+static void paint_reach(const gpaint *p, bool stroked, float *r);
+static void rect_sorted(const float *r, float *out);
+static void path_view(gpath *p, const float *f, i32 n);
+
+/* BlurMaskFilter.Blur's order (Paint's P_BLURSTYLE). */
+enum { BLUR_NORMAL, BLUR_SOLID, BLUR_OUTER, BLUR_INNER };
+
+/* One shape of a call put as the call itself puts it: into the recording canvas's list, or drawn. */
+static void shape_put(gcanvas *v, const gshape *s, const gpaint *p, gshader *sh)
+{
+    if (v->rec) {
+        if (s->kind == DL_TEXT) {
+            dl_text *o = (dl_text *)dl_put(v->rec, DL_TEXT, sizeof(*o), sizeof(u16) * (size_t)s->count);
+            o->x = s->x;
+            o->y = s->y;
+            o->face = s->face;
+            o->count = s->count;
+            o->p = *p;
+            shot_of(sh, &o->s);
+            memcpy(o + 1, s->text, sizeof(u16) * (size_t)s->count);
+        } else if (s->kind == DL_PATH || s->kind == DL_LINES) {
+            rec_path(v->rec, s->kind, s->f, s->n, s->fill, s->points, p, sh);
+        } else {
+            rec_rect(v->rec, s->kind, s->r, s->kind == DL_RRECT ? 6 : 4, p, sh);
+        }
+        return;
+    }
+    switch (s->kind) {
+    case DL_RECT: draw_rect(v, s->r[0], s->r[1], s->r[2], s->r[3], p, sh_host(sh)); break;
+    case DL_RRECT: draw_round_rect(v, s->r[0], s->r[1], s->r[2], s->r[3], s->r[4], s->r[5], p, sh_host(sh)); break;
+    case DL_OVAL: draw_oval(v, s->r[0], s->r[1], s->r[2], s->r[3], p, sh_host(sh)); break;
+    case DL_PATH: {
+        gpath path;
+        path_view(&path, s->f, s->n);
+        draw_path(v, &path, s->fill, p, sh_host(sh));
+        break;
+    }
+    case DL_LINES: draw_lines(v, s->f, s->n, s->points, p, sh_host(sh)); break;
+    case DL_TEXT: draw_text(v, s->text, s->count, s->x, s->y, p, s->face, sh_host(sh)); break;
+    default: break;
+    }
+}
+
+/*
+ * The box a shape's ink lies in, in the coordinates it is drawn in, its stroke and shadow included: false when it has none
+ * (a path filled by an inverse rule, which is everything round it). A run of text's box is its advance, a size to each side
+ * and above, half a size below: room for any face's ink.
+ */
+static bool shape_box(const gshape *s, const gpaint *p, float *out)
+{
+    switch (s->kind) {
+    case DL_RECT:
+    case DL_RRECT:
+    case DL_OVAL:
+        rect_sorted(s->r, out);
+        paint_reach(p, p->p.style != MEGLER_GFX_FILL, out);
+        return true;
+    case DL_PATH:
+        if ((s->fill & FILL_INVERSE) && p->p.style != MEGLER_GFX_STROKE) return false;
+        if (!path_hull(s->f, s->n, out)) out[0] = out[1] = out[2] = out[3] = 0;
+        paint_reach(p, p->p.style != MEGLER_GFX_FILL, out);
+        return true;
+    case DL_LINES: {
+        gbox b;
+        i32 i;
+        memset(&b, 0, sizeof(b));
+        for (i = 0; i + 1 < s->n; i += 2) box_point(&b, s->f[i], s->f[i + 1]);
+        out[0] = b.l;
+        out[1] = b.t;
+        out[2] = b.r;
+        out[3] = b.b;
+        paint_reach(p, true, out);
+        return true;
+    }
+    case DL_TEXT: {
+        float size = p->p.text_size, width = text_width(s->text, s->count, p, s->face), x = s->x;
+        if (p->p.text_align == MEGLER_GFX_ALIGN_CENTER) x -= width / 2;
+        else if (p->p.text_align == MEGLER_GFX_ALIGN_RIGHT) x -= width;
+        out[0] = x - size;
+        out[1] = s->y - 2 * size;
+        out[2] = x + width + size;
+        out[3] = s->y + size / 2 + 1;
+        paint_reach(p, false, out);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+/*
+ * A drawing call's shape with its paint, recorded or drawn; blurred when the paint has a BlurMaskFilter, as Skia's mask filter
+ * blurs: what the call covers, by a standard deviation of 0.57735 * radius + 0.5 in the drawing's coordinates, in the paint's
+ * colours. The shape is drawn sharp into a layer that the shell blurs as it puts it onto the picture (save_layer_blur, megler.h),
+ * as large as the shape and three standard deviations round it. The other styles cut the blur with the shape once more, in a
+ * layer of their own round that: OUTER keeps it outside the shape (the shape drawn DST_OUT over it), SOLID the shape whole and
+ * the blur round it (taken out where the shape is, and the shape added: S + B * (1 - S)), INNER inside the shape (the shape
+ * drawn first, and the blur put onto it by a layer of SRC_IN: a shape drawn DST_IN would change nothing outside itself). A
+ * list records the layers and the sharp shapes, and is drawn again so. A shell without the blur has a plain layer: the shape
+ * is drawn sharp, as before.
+ *
+ * Why. The filter was dropped and its shapes drawn sharp. The Google app (17.6.63) draws its Gemini glows with it: the Gemini
+ * screen's glowing rings and borders (drawables of a SweepGradient blurred, its azuz and azvm), and the waves of its voice
+ * search, AI Mode and Lens (a shape filled three times, blurred by eight, four and one times a radius: dvld.e, dvkz.a). Gemini's
+ * first screen on an HP Elite x3 (0.1.0.739) had solid purple ovals beside its first suggestions and a solid pill after its
+ * headline.
+ */
+static void shape_call(gcanvas *v, const gshape *s, const gpaint *p, gshader *sh)
+{
+    gpaint sharp, cut;
+    float box[4], blur[3], grow, sigma, radius;
+    bool boxed, around;
+    if (!v) return;
+    if (!(p->blur > 0)) {
+        shape_put(v, s, p, sh);
+        return;
+    }
+    mg_note_once("ACL gfx: blurred a shape by its paint's BlurMaskFilter");
+    radius = p->blur < 1000 ? p->blur : 1000;
+    sigma = 0.57735f * radius + 0.5f;
+    grow = 3 * sigma + 1;
+    boxed = shape_box(s, p, box);
+    if (boxed) {
+        box[0] -= grow;
+        box[1] -= grow;
+        box[2] += grow;
+        box[3] += grow;
+    }
+    sharp = *p;
+    sharp.blur = 0;
+    blur[0] = blur[1] = radius;
+    blur[2] = 0;
+    /* The shape once more, opaque and of no colour of its own: what the other styles cut the blur with. */
+    cut = sharp;
+    cut.p.color = 0xFF000000u;
+    cut.p.filter_mode = -1;
+    cut.p.shadow_radius = 0;
+    cut.p.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    around = p->blur_style != BLUR_NORMAL;
+    if (around) cv_save(v, boxed ? box : NULL, true, 255, MEGLER_GFX_BLEND_SRC_OVER, NULL);
+    if (p->blur_style == BLUR_INNER) {
+        shape_put(v, s, &cut, NULL);
+        cv_save(v, boxed ? box : NULL, true, 255, MEGLER_GFX_BLEND_SRC_IN, NULL);
+    }
+    cv_save(v, boxed ? box : NULL, true, 255, MEGLER_GFX_BLEND_SRC_OVER, blur);
+    shape_put(v, s, &sharp, sh);
+    cv_restore(v);
+    if (p->blur_style == BLUR_OUTER || p->blur_style == BLUR_SOLID) {
+        cut.p.blend = MEGLER_GFX_BLEND_DST_OUT;
+        shape_put(v, s, &cut, NULL);
+    }
+    if (p->blur_style == BLUR_SOLID) {
+        sharp.p.blend = MEGLER_GFX_BLEND_PLUS;
+        shape_put(v, s, &sharp, sh);
+    }
+    if (p->blur_style == BLUR_INNER) cv_restore(v);
+    if (around) cv_restore(v);
+}
+
 /* (long cv, String, int start, int end, float x, float y, int[] paint, long typeface, long shader): Canvas.drawText, the part of the string as one run. */
 N(G_cvDrawText)
 {
@@ -3927,20 +4190,17 @@ N(G_cvDrawText)
     const u16 *text;
     i32 count;
     gpaint p;
+    gshape s;
     text = text_of(c->args[1].l, c->args[2].i, c->args[3].i, &count);
     if (!v || !text || count <= 0 || !paint_for(c->args[6].l, !sh, &p)) return;
-    if (v->rec) {
-        dl_text *o = (dl_text *)dl_put(v->rec, DL_TEXT, sizeof(*o), sizeof(u16) * (size_t)count);
-        o->x = c->args[4].f;
-        o->y = c->args[5].f;
-        o->face = face;
-        o->count = count;
-        o->p = p;
-        shot_of(sh, &o->s);
-        memcpy(o + 1, text, sizeof(u16) * (size_t)count);
-        return;
-    }
-    draw_text(v, text, count, c->args[4].f, c->args[5].f, &p, face, sh_host(sh));
+    memset(&s, 0, sizeof(s));
+    s.kind = DL_TEXT;
+    s.text = text;
+    s.count = count;
+    s.x = c->args[4].f;
+    s.y = c->args[5].f;
+    s.face = face;
+    shape_call(v, &s, &p, sh);
 }
 
 /* ------------------------------------------------- Gfx: display lists drawn */
@@ -3952,6 +4212,10 @@ static void node_play(gcanvas *v, gnode *n, int depth);
 static MG_THREAD_LOCAL gcanvas *t_cull_v;
 static MG_THREAD_LOCAL u32 t_cull_no;
 static MG_THREAD_LOCAL int t_native_fallback_capture;
+/* The capture open replays a whole scene clipped to its control (MEGLER_GFX_CONTROL_FALLBACK_SCENE): what is drawn wholly
+   outside the clip is left out of it, so that only the control's own drawing is the fallback the shell keeps. */
+static MG_THREAD_LOCAL bool t_native_fallback_scene;
+static int op_local(const dl_head *h, float *out);
 static u32 g_culled;
 /*
  * Bitmaps a frame of the window drew (frame_show) whose pixels had been written since the frame recorded them (their version
@@ -4020,6 +4284,27 @@ static bool native_fallback_end(const gdlist *l, size_t start, size_t *end, size
     return false;
 }
 
+/* In a scene capture (t_native_fallback_scene): whether the call draws nothing inside the canvas's clip, by its box. */
+static bool native_fallback_scene_outside(gcanvas *v, const dl_head *h)
+{
+    const gstate *s = cv_state(v);
+    float r[4], box[4];
+    if (h->kind == DL_NATIVE_CONTROL) {
+        const dl_native_control *o = (const dl_native_control *)(const void *)h;
+        if (o->kind == MEGLER_GFX_SEMANTIC_BEGIN || o->kind == MEGLER_GFX_SEMANTIC_END) return false;
+        r[0] = o->left;
+        r[1] = o->top;
+        r[2] = o->left + o->width;
+        r[3] = o->top + o->height;
+    } else if (op_local(h, r) != 1) {
+        return false;
+    }
+    if (s->empty) return true;
+    matrix_box(s->m, r[0], r[1], r[2], r[3], box);
+    return box[2] + 1 <= s->clip[0] || box[0] - 1 >= s->clip[2] ||
+           box[3] + 1 <= s->clip[1] || box[1] - 1 >= s->clip[3];
+}
+
 /*
  * A list drawn on a canvas: every call again, on this canvas, from the
  * matrix and clip it has now. It is drawn inside a save of its own, as
@@ -4052,6 +4337,9 @@ static void list_play(gcanvas *v, gdlist *l, int depth)
                 t_scene_identity_path + t_scene_identity_start,
                 t_scene_identity_length - t_scene_identity_start));
         }
+        if (t_native_fallback_scene && t_native_fallback_capture && v == t_scene_identity_canvas &&
+            native_fallback_scene_outside(v, h))
+            continue;
         switch (h->kind) {
         case DL_SAVE: cv_save(v, NULL, false, 255, MEGLER_GFX_BLEND_SRC_OVER, NULL); break;
         case DL_SAVE_LAYER: {
@@ -4129,6 +4417,8 @@ static void list_play(gcanvas *v, gdlist *l, int depth)
             bool accepted = false;
             if (t_native_fallback_capture) break;
             if ((o->kind == MEGLER_GFX_CONTROL_BUSY || o->kind == MEGLER_GFX_CONTROL_PANEL ||
+                 o->kind == MEGLER_GFX_CONTROL_SWITCH || o->kind == MEGLER_GFX_CONTROL_RADIO ||
+                 o->kind == MEGLER_GFX_CONTROL_CHECKBOX || o->kind == MEGLER_GFX_CONTROL_SLIDER ||
                  o->kind == MEGLER_GFX_CONTROL_WIDGET_BUSY || o->kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS ||
                  o->kind == MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE) &&
                 v == t_scene_identity_canvas &&
@@ -4140,6 +4430,7 @@ static void list_play(gcanvas *v, gdlist *l, int depth)
                 if (accepted) {
                     fallback_end = end;
                     ++t_native_fallback_capture;
+                    t_native_fallback_scene = (o->flags & MEGLER_GFX_CONTROL_FALLBACK_SCENE) != 0;
                     break;
                 }
             }
@@ -4159,6 +4450,7 @@ static void list_play(gcanvas *v, gdlist *l, int depth)
             if (at == fallback_end) {
                 GFX(G.end_native_control_fallback(G.user, v->host));
                 --t_native_fallback_capture;
+                t_native_fallback_scene = false;
                 fallback_end = (size_t)-1;
             }
             break;
@@ -4222,7 +4514,7 @@ static MG_NOINLINE void node_through_bitmap(gcanvas *v, const gnode *n, gdlist *
     if (!b) return;
     t = cv_make(b);
     list_play(t, l, depth);
-    paint_unpack(n->layer_paint, &p);
+    paint_unpack(n->layer_paint, P_COUNT, &p);
     p.p.color = (p.p.color & 0x00FFFFFFu) | (u32)n->layer_alpha << 24;
     src[0] = src[1] = dst[0] = dst[1] = 0;
     src[2] = dst[2] = (float)b->w;
@@ -5271,13 +5563,19 @@ N(G_rnSet)
 {
     gnode *n = rn_of(c->args[0].j);
     const float *f = (const float *)elements(c->args[1].l, 'F', 20);
-    const i32 *k = (const i32 *)elements(c->args[2].l, 'I', 5), *paint = (const i32 *)elements(c->args[4].l, 'I', P_COUNT);
+    const i32 *k = (const i32 *)elements(c->args[2].l, 'I', 5), *paint = (const i32 *)elements(c->args[4].l, 'I', P_BASE_COUNT);
+    i32 layer_paint[P_COUNT] = { 0 };
+    u32 paint_count = length_of(c->args[4].l);
     gpath p;
     float *path = NULL, *old_path, m[6], alpha, radius;
     i32 path_n = 0, path_fill = 0, kind, flags, layer_alpha;
     bool changed;
     int i;
     if (!n || !f || !k) return;
+    if (paint) {
+        if (paint_count > P_COUNT) paint_count = P_COUNT;
+        memcpy(layer_paint, paint, sizeof(*paint) * paint_count);
+    }
     /* The outline's path built first; then everything set at once, under the lock node_play reads it under. */
     kind = k[1] == 1 || k[1] == 2 ? k[1] : 0;
     if (kind == 2) {
@@ -5304,7 +5602,7 @@ N(G_rnSet)
               (kind == 1 && (memcmp(n->outline, f + 15, sizeof(n->outline)) != 0 || n->radius != radius)) ||
               (kind == 2 && (n->outline_n != path_n || n->outline_fill != path_fill ||
                              (path_n > 0 && memcmp(n->outline_path, path, sizeof(float) * (size_t)path_n) != 0))) ||
-              ((flags & RN_LAYER_PAINT) && memcmp(n->layer_paint, paint, sizeof(n->layer_paint)) != 0);
+              ((flags & RN_LAYER_PAINT) && memcmp(n->layer_paint, layer_paint, sizeof(n->layer_paint)) != 0);
     if (changed) n->ver++;
     n->left = f[0];
     n->top = f[1];
@@ -5324,7 +5622,7 @@ N(G_rnSet)
     n->outline_path = path;
     n->outline_n = path_n;
     if (kind == 2) n->outline_fill = path_fill;
-    if (paint) memcpy(n->layer_paint, paint, sizeof(n->layer_paint));
+    if (paint) memcpy(n->layer_paint, layer_paint, sizeof(n->layer_paint));
     mg_lock_release(&g_lock);
     free(old_path);
 }
@@ -5559,6 +5857,134 @@ N(G_tfFromData)
     if (!data || !HAS(typeface_from_data)) return;
     GFX(host = G.typeface_from_data(G.user, data, length_of(c->args[0].l)));
     if (host) c->ret.j = handle(tf_new(host, 400, false));
+}
+
+/*
+ * (String path) -> long, 0 where the file is not there or not a font: a face from a font file (Typeface.createFromFile,
+ * Typeface.Builder(File)). The Java read the file into an array (Files.readAllBytes) for tfFromData, and libcore's
+ * channel read it through a direct buffer of its size, which it keeps for the thread's next read: Facebook read its 20 MB
+ * font so on two threads (0.1.0.876), six allocations of 20 MB the process held from then on -- the arrays, the buffers and
+ * the shell's copies -- 120 MB of its 2 GB of addresses. Android's maps the file. Here a view of the file is the shell's to
+ * read (its copy is the face's), unmapped at once; and a file asked for again, the same size and time, is the same face --
+ * faces are never freed, so each call made one more copy.
+ *
+ * And the same bytes under the same name are the same face, whatever the file's time says: Facebook's font was a face
+ * twice on 0.1.0.877, five seconds apart -- two allocations of 20288 KB of the shell's the census named no one's, 40 MB
+ * held from then on -- its asset store having written the file again, or touched it. So each face keeps a sum of its
+ * file's bytes (font_sum), and a file of a name and size known whose time or id differ is summed through its view: the
+ * same sum is the same face, which takes the file's new time. And a face is made by one thread at a time
+ * (g_font_making), so that two asking for one file at once make one.
+ */
+#define FONT_FILES 32
+static struct {
+    char *host;
+    u64 size, id, sum;
+    i64 mtime;
+    gface *face;
+} g_font_files[FONT_FILES];
+static u32 g_nfont_files;
+static mg_lock g_font_making = MG_LOCK_INIT;
+
+/* A font file's bytes summed (FNV-1a, a word at a time, then the bytes left): some 10 ms for Facebook's 20 MB on a phone. */
+static u64 font_sum(const u8 *p, size_t n)
+{
+    u64 h = 0xcbf29ce484222325ull ^ (u64)n;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        u32 w;
+        memcpy(&w, p + i, 4);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+
+N(G_tfFromFile)
+{
+    const char *path = c->args[0].l ? mg_dvm_string_utf8(c->args[0].l) : NULL;
+    char *host = path && path[0] ? mg_fs_host_path(path) : NULL;
+    mg_file *f = NULL;
+    mg_stat st;
+    void *base = NULL, *view = NULL, *host_face = NULL;
+    const u8 *data;
+    u8 *bytes = NULL;
+    size_t mapped = 0;
+    gface *face = NULL;
+    u64 sum = 0;
+    int err = 0;
+    bool making = false, named = false, again = false;
+    u32 i;
+    if (!host || !HAS(typeface_from_data)) goto done;
+    f = mg_file_open(host, MG_O_READ, &err);
+    memset(&st, 0, sizeof(st));
+    if (!f || !mg_file_stat(f, &st) || st.is_dir || st.size < 12 || st.size > 0x7fffffffu) goto done;
+    mg_lock_acquire(&g_font_making);
+    making = true;
+    mg_lock_acquire(&g_lock);
+    for (i = 0; i < g_nfont_files && !face; i++) {
+        if (g_font_files[i].size != st.size || strcmp(g_font_files[i].host, host)) continue;
+        if (g_font_files[i].mtime == st.mtime_ns && g_font_files[i].id == st.id) face = g_font_files[i].face;
+        else named = true;
+    }
+    mg_lock_release(&g_lock);
+    if (face) goto done;
+    view = mg_file_map(f, 0, (size_t)st.size, &base, &mapped);
+    if (!view) {
+        u64 at = 0;
+        bytes = (u8 *)malloc((size_t)st.size);
+        while (bytes && at < st.size) {
+            i64 n = mg_file_pread(f, bytes + at, (size_t)(st.size - at), at, &err);
+            if (n <= 0) break;
+            at += (u64)n;
+        }
+        if (bytes && at < st.size) {
+            free(bytes);
+            bytes = NULL;
+        }
+    }
+    data = view ? (const u8 *)view : bytes;
+    if (data) sum = font_sum(data, (size_t)st.size);
+    /* (A name and size known, its time or id not: the face of the same bytes, if there is one, with the file's new time.) */
+    if (data && named) {
+        mg_lock_acquire(&g_lock);
+        for (i = 0; i < g_nfont_files && !face; i++)
+            if (g_font_files[i].size == st.size && g_font_files[i].sum == sum && !strcmp(g_font_files[i].host, host)) {
+                face = g_font_files[i].face;
+                g_font_files[i].mtime = st.mtime_ns;
+                g_font_files[i].id = st.id;
+            }
+        mg_lock_release(&g_lock);
+        again = face != NULL;
+    }
+    if (data && !face) GFX(host_face = G.typeface_from_data(G.user, data, (size_t)st.size));
+    if (view) mg_section_unmap(base, mapped);
+    if (bytes) free(bytes);
+    if (again) {
+        mg_info("gfx: the font file %s is the face it was (its time or id changed, its %llu KB did not)", path, (unsigned long long)(st.size >> 10));
+        goto done;
+    }
+    if (!host_face) goto done;
+    mg_note_once("ACL gfx: made a typeface from a font file");
+    face = tf_new(host_face, 400, false);
+    mg_lock_acquire(&g_lock);
+    if (g_nfont_files < FONT_FILES) {
+        g_font_files[g_nfont_files].host = host;
+        g_font_files[g_nfont_files].size = st.size;
+        g_font_files[g_nfont_files].id = st.id;
+        g_font_files[g_nfont_files].mtime = st.mtime_ns;
+        g_font_files[g_nfont_files].sum = sum;
+        g_font_files[g_nfont_files].face = face;
+        g_nfont_files++;
+        host = NULL;
+    }
+    mg_lock_release(&g_lock);
+    mg_info("gfx: the font file %s is a face now (%llu KB, %s%s)", path, (unsigned long long)(st.size >> 10), view ? "read through a view of it" : "read whole",
+            named ? "; another of its name and size had other bytes" : "");
+done:
+    if (making) mg_lock_release(&g_font_making);
+    if (f) mg_file_close(f);
+    free(host);
+    if (face) c->ret.j = handle(face);
 }
 
 N(G_tfWeight)
@@ -6430,6 +6856,7 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "tfDefault", "()J", G_tfDefault },
     { "megler/Gfx", "tfDerive", "(JII)J", G_tfDerive },
     { "megler/Gfx", "tfFromData", "([B)J", G_tfFromData },
+    { "megler/Gfx", "tfFromFile", "(Ljava/lang/String;)J", G_tfFromFile },
     { "megler/Gfx", "tfWeight", "(J)I", G_tfWeight },
     { "megler/Gfx", "shLinear", "(FFFF[I[FI)J", G_shLinear },
     { "megler/Gfx", "shRadial", "(FFF[I[FI)J", G_shRadial },

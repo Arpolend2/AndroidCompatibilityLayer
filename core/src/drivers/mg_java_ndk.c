@@ -33,6 +33,20 @@
 enum { G_BITMAP_OK = 0, G_BITMAP_BAD_PARAMETER = -1, G_BITMAP_JNI_EXCEPTION = -2 };
 enum { G_BITMAP_FORMAT_RGBA_8888 = 1 };
 
+/*
+ * Window input queues keep their Java owner rooted until Window reports
+ * onInputQueueDestroyed. The native queue itself is consumed by guest code.
+ */
+#define MAX_JAVA_INPUT_QUEUES 8
+typedef struct java_input_queue {
+    mg_input_queue *queue;
+    mg_jobj *owner;
+} java_input_queue;
+
+static java_input_queue g_java_input_queues[MAX_JAVA_INPUT_QUEUES];
+static mg_lock g_java_input_queue_lock = MG_LOCK_INIT;
+static bool g_java_input_queue_roots;
+
 /* AndroidBitmapInfo. */
 typedef struct g_bitmap_info {
     u32 width, height, stride;
@@ -580,19 +594,16 @@ static int vw_unlock(mg_nwindow *b)
     view_window *w = (view_window *)b;
     if (!w->locked) return NW_BAD_VALUE;
     if (vw_valid(b)) {
-        const u64 period = 16666667ull;
-        u64 now;
+        u64 wait;
         if (w->texture) {
             post_texture(w);
             texture_said(w);
         } else {
             post(w);
         }
-        /* No sooner than a sixtieth of a second after the post before, as a queued buffer is taken on Android. */
-        now = mg_time_monotonic_ns();
-        if (!w->due || now > w->due + 100000000ull) w->due = now;
-        w->due += period;
-        if (w->due > now) mg_sleep_ns(w->due - now);
+        /* No sooner than a sixtieth of a second after the post before was due, as a queued buffer is taken on Android. */
+        wait = mg_java_gl_pace(&w->due, mg_time_monotonic_ns());
+        if (wait) mg_sleep_ns(wait);
     }
     mg_atomic_xchg(&w->locked, 0);
     return vw_valid(b) ? 0 : NW_GONE;
@@ -865,6 +876,113 @@ static void texture_free_native(mg_jcall *call)
         free(consumer);
     }
 }
+
+static void input_queue_unhandled_key(void *ctx, int keycode, bool down)
+{
+    java_input_queue *state = (java_input_queue *)ctx;
+    mg_jvalue args[2];
+    mg_lock_acquire(&g_java_input_queue_lock);
+    if (state->owner) {
+        memset(args, 0, sizeof(args));
+        args[0].i = keycode;
+        args[1].z = down;
+        if (!mg_dvm_call_virtual(state->owner, "meglerUnhandledKey", "(IZ)V", args, NULL))
+            mg_dvm_clear_pending();
+    }
+    mg_lock_release(&g_java_input_queue_lock);
+}
+
+static void InputQueue_nativeInit(mg_jcall *call)
+{
+    java_input_queue *state = NULL;
+    int i;
+    call->ret.j = 0;
+    mg_lock_acquire(&g_java_input_queue_lock);
+    if (!g_java_input_queue_roots) {
+        for (i = 0; i < MAX_JAVA_INPUT_QUEUES; i++) mg_dvm_add_root(&g_java_input_queues[i].owner);
+        g_java_input_queue_roots = true;
+    }
+    for (i = 0; i < MAX_JAVA_INPUT_QUEUES && !state; i++)
+        if (!g_java_input_queues[i].queue) state = &g_java_input_queues[i];
+    if (state) {
+        state->queue = mg_input_queue_create();
+        state->owner = state->queue ? call->args[0].l : NULL;
+        if (state->queue) mg_input_queue_on_unhandled_key(state->queue, input_queue_unhandled_key, state);
+    }
+    mg_lock_release(&g_java_input_queue_lock);
+    if (!state || !state->queue) {
+        mg_warn("java: no native InputQueue slot is available; native window input cannot be taken");
+        return;
+    }
+    call->ret.j = (i64)(intptr_t)state->queue;
+}
+
+static void InputQueue_nativeDispose(mg_jcall *call)
+{
+    mg_input_queue *queue = (mg_input_queue *)(intptr_t)call->args[0].j;
+    int i;
+    if (!queue) return;
+    mg_lock_acquire(&g_java_input_queue_lock);
+    for (i = 0; i < MAX_JAVA_INPUT_QUEUES; i++) {
+        if (g_java_input_queues[i].queue == queue) {
+            g_java_input_queues[i].queue = NULL;
+            g_java_input_queues[i].owner = NULL;
+            break;
+        }
+    }
+    mg_lock_release(&g_java_input_queue_lock);
+    if (i < MAX_JAVA_INPUT_QUEUES) mg_input_queue_destroy(queue);
+}
+
+static void InputQueue_nativeEvent(mg_jcall *call)
+{
+    mg_input_queue *queue = (mg_input_queue *)(intptr_t)call->args[0].j;
+    mg_jobj *values = call->args[1].l, *axes = call->args[2].l;
+    mg_input_desc event;
+    const i32 *v;
+    const float *f;
+    int i, pointer_count;
+    if (!queue || !values || values->kind != MG_J_PRIM_ARRAY || values->u.arr.etype != 'I' ||
+        values->u.arr.len < 14) return;
+    v = (const i32 *)values->u.arr.data;
+    memset(&event, 0, sizeof(event));
+    event.key = v[0] != 0;
+    event.action = v[1];
+    event.source = v[2];
+    event.device = v[3];
+    event.meta = v[4];
+    event.flags = v[5];
+    event.keycode = v[6];
+    event.scancode = v[7];
+    event.repeat = v[8];
+    event.button_state = v[9];
+    event.action_button = v[10];
+    event.edge_flags = v[11];
+    pointer_count = event.key ? 0 : v[12];
+    if (pointer_count < 0 || pointer_count > MG_INPUT_POINTERS ||
+        values->u.arr.len < 14u + 2u * (u32)pointer_count) return;
+    if (pointer_count && (!axes || axes->kind != MG_J_PRIM_ARRAY || axes->u.arr.etype != 'F' ||
+                          axes->u.arr.len < (u32)pointer_count * MG_INPUT_AXES)) return;
+    event.pointer_count = pointer_count;
+    event.down_ago_ns = (i64)v[13] * 1000000;
+    f = axes ? (const float *)axes->u.arr.data : NULL;
+    for (i = 0; i < pointer_count; i++) {
+        event.ids[i] = v[14 + i];
+        event.tools[i] = v[14 + pointer_count + i];
+        memcpy(event.axes[i], f + i * MG_INPUT_AXES, sizeof(event.axes[i]));
+    }
+    mg_input_queue_event(queue, &event);
+    mg_note_once("ACL input: forwarded a Java-window event to its native queue");
+}
+
+static const mg_jhle k_input_queue_natives[] = {
+    { "android/view/InputQueue", "nativeInit", "(Landroid/view/InputQueue;)J", InputQueue_nativeInit },
+    { "android/view/InputQueue", "nativeDispose", "(J)V", InputQueue_nativeDispose },
+    { "android/view/InputQueue", "nativeEvent", "(J[I[F)V", InputQueue_nativeEvent },
+    { NULL, NULL, NULL, NULL }
+};
+
+const mg_jhle *mg_java_input_queue_natives(void) { return k_input_queue_natives; }
 
 static const mg_jhle k_surface_texture_natives[] = {
     { "android/graphics/SurfaceTexture", "meglerUpdateTexImage", "()I", texture_update_native },

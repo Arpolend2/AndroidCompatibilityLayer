@@ -63,10 +63,30 @@ bool mg_nwindow_valid(const mg_nwindow *w);
 
 typedef struct mg_input_queue mg_input_queue;
 
+#define MG_INPUT_POINTERS 10
+#define MG_INPUT_AXES 32
+
+typedef struct mg_input_desc {
+    bool key;
+    int action, source, device, meta, flags;
+    int keycode, scancode, repeat;
+    int button_state, action_button, edge_flags;
+    int pointer_count;
+    i64 down_ago_ns;
+    int ids[MG_INPUT_POINTERS], tools[MG_INPUT_POINTERS];
+    float axes[MG_INPUT_POINTERS][MG_INPUT_AXES];
+} mg_input_desc;
+
 mg_input_queue *mg_input_queue_create(void);
+void mg_input_queue_destroy(mg_input_queue *q);
+void mg_input_queue_on_unhandled_key(mg_input_queue *q, void (*fn)(void *ctx, int keycode, bool down), void *ctx);
 /* A touch in surface pixels; phase: 0 down, 1 move, 2 up, 3 cancel. Builds the Android motion event, multi-touch included. */
 void mg_input_queue_touch(mg_input_queue *q, int phase, int pointer_id, float x, float y);
 void mg_input_queue_key(mg_input_queue *q, int keycode, bool down);
+void mg_input_queue_event(mg_input_queue *q, const mg_input_desc *event);
+void mg_input_queue_scroll(mg_input_queue *q, float x, float y, float vertical, float horizontal, int meta_state);
+void mg_input_queue_hover(mg_input_queue *q, bool leaving, float x, float y, int meta_state);
+void mg_input_queue_end_hover(mg_input_queue *q);
 
 /* ----------------------------------------------------------------- ALooper */
 

@@ -12,6 +12,7 @@ import java.util.UUID;
 
 /** Worker-private queue; package authorization comes only from a manager-authorized channel. */
 final class SharedMicrogPendingDeliveries {
+    static final String SEND_PERMISSION = "com.google.android.c2dm.permission.SEND";
     private final PersistentDeliveryQueue authorized, messages;
 
     static final class Message {
@@ -30,7 +31,7 @@ final class SharedMicrogPendingDeliveries {
             if (length < 0 || length > 128 * 1024) throw new IOException("Invalid pending FCM size");
             byte[] bytes = new byte[length];
             input.readFully(bytes);
-            intent = PersistentIntent.decode(bytes);
+            intent = deliveryIntent(PersistentIntent.decode(bytes));
             if (input.read() != -1 || !isFcm(intent) || !target.equals(target(intent)) ||
                     (uid == -1 && sender != null) ||
                     (uid != -1 && (uid <= 0 || !"com.google.android.gms".equals(sender))))
@@ -56,6 +57,15 @@ final class SharedMicrogPendingDeliveries {
         return intent != null && "com.google.android.c2dm.intent.RECEIVE".equals(intent.getAction());
     }
 
+    private static Intent deliveryIntent(Intent intent) throws IOException {
+        // Android's foreground broadcast scheduling hint has no equivalent across the worker bridge.
+        Intent delivery = (intent.getFlags() & Intent.FLAG_RECEIVER_FOREGROUND) == 0 ? intent
+            : new Intent(intent).setFlags(intent.getFlags() & ~Intent.FLAG_RECEIVER_FOREGROUND);
+        if (!SharedMicrogClientRouter.canTransfer(delivery))
+            throw new IOException("Unsupported pending FCM Intent");
+        return delivery;
+    }
+
     static String target(Intent intent) {
         String target = intent.getPackage();
         if (intent.getComponent() != null) {
@@ -76,7 +86,7 @@ final class SharedMicrogPendingDeliveries {
         if (!isFcm(intent) || !known) throw new IOException("FCM target has no authorized standalone mapping");
         if ((uid == -1 && sender != null) || (uid != -1 && (uid <= 0 || !"com.google.android.gms".equals(sender))))
             throw new IOException("Invalid FCM sender");
-        byte[] payload = PersistentIntent.encode(intent);
+        byte[] payload = PersistentIntent.encode(deliveryIntent(intent));
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream output = new DataOutputStream(bytes);
         output.writeUTF(target);

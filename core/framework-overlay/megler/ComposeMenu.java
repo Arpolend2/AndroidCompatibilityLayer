@@ -45,6 +45,7 @@ public final class ComposeMenu {
     private static final long TOUCH_MS = 500;
     private static final long REOPEN_MS = 400;
     private static final long MODEL_UPDATE_INTERVAL_MS = 50;
+    private static final long NATIVE_MODEL_UPDATE_INTERVAL_MS = 100;
     /* A canvas without a bitmap: drawing into it does nothing, but a hidden Compose window still lays out what changed. */
     private static Canvas sNoDraw;
 
@@ -130,7 +131,7 @@ public final class ComposeMenu {
         Scroll scroll;
         String title = "";
         boolean filteredUnsupported;
-        int nodes, panes, containers, rejectedRows;
+        int nodes, panes, containers, rejectedRows, potentialRows;
     }
 
     private final View window;
@@ -169,15 +170,17 @@ public final class ComposeMenu {
     private int openFrames;
     private int stableOpenFrames;
     private long scrollPendingUntil;
-    private boolean hidden, closed, dismissing, hostSeen, openSettlePosted;
+    private boolean hidden, closed, dismissing, hostSeen, openSettlePosted, menuCandidateSeen;
+    private boolean androidSuppressedLogged;
     private boolean waitingLogged;
     private boolean updatePosted;
+    private boolean updateSoon;
     private boolean throttleLogged;
     private long lastUpdateMs;
 
     /** Whether an application popup window may be a Compose menu whose content wraps its rows. */
     public static boolean candidate(WindowManager.LayoutParams lp) {
-        return lp != null && lp.type >= WindowManager.LayoutParams.FIRST_SUB_WINDOW
+        return NativeUi.enabled() && lp != null && lp.type >= WindowManager.LayoutParams.FIRST_SUB_WINDOW
                 && lp.type <= WindowManager.LayoutParams.LAST_SUB_WINDOW
                 && (lp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
     }
@@ -214,6 +217,7 @@ public final class ComposeMenu {
             updatePosted = false;
         }
         lastUpdateMs = SystemClock.uptimeMillis();
+        updateSoon = false;
         try {
             if (hidden) redraw();
             rejected = null;
@@ -222,9 +226,16 @@ public final class ComposeMenu {
                 keepAndroid(rejected);
                 return;
             }
+            if (menuCandidateSeen) {
+                setHidden(true);
+                if (!androidSuppressedLogged) {
+                    androidSuppressedLogged = true;
+                    android.util.Log.i("AuroraStyle", "ACL aurora-style: Android Compose menu hidden while native model settles");
+                }
+            }
             if (content == null) {
                 closeRequest();
-                setHidden(false);
+                if (!menuCandidateSeen) setHidden(false);
                 if (hostSeen && !waitingLogged) {
                     android.util.Log.i("AuroraStyle", "ACL aurora-style: compose menu waiting for actions");
                     waitingLogged = true;
@@ -279,8 +290,11 @@ public final class ComposeMenu {
 
     private void requestUpdate() {
         if (closed || observer == null || dismissing || stopped.getAsBoolean()) return;
-        long delay = MODEL_UPDATE_INTERVAL_MS - (SystemClock.uptimeMillis() - lastUpdateMs);
-        if (delay <= 0) {
+        long interval = hidden && request != 0 && !updateSoon
+                ? NATIVE_MODEL_UPDATE_INTERVAL_MS : MODEL_UPDATE_INTERVAL_MS;
+        long delay = interval - (SystemClock.uptimeMillis() - lastUpdateMs);
+        /* While Android is visible, check before every frame; after handoff, poll the model at 10 Hz. */
+        if (delay <= 0 || !hidden || updateSoon) {
             update();
             return;
         }
@@ -288,9 +302,14 @@ public final class ComposeMenu {
             updatePosted = handler.postDelayed(throttledUpdate, delay);
             if (updatePosted && !throttleLogged) {
                 throttleLogged = true;
-                android.util.Log.i("AuroraStyle", "ACL aurora-style: compose menu model refresh capped at 20 Hz");
+                android.util.Log.i("AuroraStyle", "ACL aurora-style: native compose menu model refresh capped at 10 Hz");
             }
         }
+    }
+
+    private void updateAfterAction() {
+        updateSoon = true;
+        window.invalidate();
     }
 
     private void open(String payload, int rowCount) {
@@ -333,6 +352,7 @@ public final class ComposeMenu {
                 if (now < scrollPendingUntil) return;
                 if (item.provider.performAction(item.row.id, item.scrollAction, null)) {
                     scrollPendingUntil = now + 250;
+                    updateAfterAction();
                     android.util.Log.i("AuroraStyle", "ACL aurora-style: compose menu scroll requested");
                 } else {
                     android.util.Log.w("AuroraStyle", "ACL aurora-style: compose menu scroll refused");
@@ -342,7 +362,8 @@ public final class ComposeMenu {
             }
             /* The app answers as to a tap on the row: a menu that closes removes its window (close), one that stays is
                read again at the next frame (update). */
-            if (item.enabled) item.provider.performAction(item.row.id, AccessibilityNodeInfo.ACTION_CLICK, null);
+            if (item.enabled && item.provider.performAction(item.row.id, AccessibilityNodeInfo.ACTION_CLICK, null))
+                updateAfterAction();
         } else if (action == UiActions.BACK || action == UiActions.DISMISS) {
             closeRequest();
             dismissing = true;
@@ -430,6 +451,7 @@ public final class ComposeMenu {
     // ---- what the popup shows
 
     private Content read() {
+        menuCandidateSeen = false;
         List<View> hosts = new ArrayList<>();
         findHosts(window, hosts);
         if (hosts.isEmpty()) {
@@ -464,6 +486,7 @@ public final class ComposeMenu {
             combined.panes += content.panes;
             combined.containers += content.containers;
             combined.rejectedRows += content.rejectedRows;
+            combined.potentialRows += content.potentialRows;
             if (content.scroll != null
                     && (combined.scroll == null || content.scroll.rowCount > combined.scroll.rowCount))
                 combined.scroll = content.scroll;
@@ -503,6 +526,7 @@ public final class ComposeMenu {
             }
         }
         if (combined.filteredUnsupported) return reject("unsupported or incomplete content");
+        menuCandidateSeen = menuFound && combined.potentialRows != 0;
         return combined.items.isEmpty() ? null : combined;
     }
 
@@ -576,9 +600,15 @@ public final class ComposeMenu {
         List<Node> rows = new ArrayList<>();
         Set<Node> rowSet = new HashSet<>();
         for (Node node : flat) {
-            if (!node.info.isVisibleToUser()) continue;
             if (panes.contains(node) || actionContainer(node)) {
                 content.containers++;
+                continue;
+            }
+            if (!node.info.isVisibleToUser()) {
+                if ((!node.clickable() && !node.checkable()) || node.info.isScrollable() || insideRow(node, rowSet))
+                    continue;
+                String label = label(node);
+                if (!label.isEmpty()) content.potentialRows++;
                 continue;
             }
             if (!panes.isEmpty() && (node.info.getActions() & (AccessibilityNodeInfo.ACTION_DISMISS
@@ -587,6 +617,7 @@ public final class ComposeMenu {
             if (insideRow(node, rowSet)) continue;
             rows.add(node);
             rowSet.add(node);
+            if (!label(node).isEmpty()) content.potentialRows++;
         }
         if (rows.isEmpty()) return content;
 

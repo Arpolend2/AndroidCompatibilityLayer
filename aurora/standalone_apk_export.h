@@ -30,7 +30,7 @@ public:
 
 signals:
     void requested(const QString &path, const QString &name);
-    void launchRequested(const QString &package, const StandaloneLaunchResultPtr &state);
+    void launchRequested(const QString &package, const QString &activity, const StandaloneLaunchResultPtr &state);
 
 private:
     static void MEGLER_CB openUrl(void *, const char *);
@@ -42,7 +42,7 @@ private:
     static bool MEGLER_CB pick(void *, const megler_pick_request *);
     static bool MEGLER_CB openImage(void *, unsigned, const char *, const char *);
     void processRequest(const QString &path, const QString &name);
-    void processLaunch(const QString &package, const StandaloneLaunchResultPtr &state);
+    void processLaunch(const QString &package, const QString &activity, const StandaloneLaunchResultPtr &state);
     void reportFailure(const QString &name, const QString &message);
     void reportResult(const QString &name, bool success, const QString &message);
     void refreshLibrary();

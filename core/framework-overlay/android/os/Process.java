@@ -5,8 +5,8 @@
 // WhatsApp and React Native apps) keeps of Build.SUPPORTED_ABIS those of the process's width, which it asks
 // Process.is64Bit (SysUtil.MarshmallowSysdeps): told 64 bits, it kept none of the two 32-bit ones, and WhatsApp ended at
 // its start with "No supported ABIs found on this device" (package 270). And in myProcessName, which names the process of
-// the code that asks, as Application.getProcessName does (overlaid). And in setThreadPriority, which sets the calling
-// thread's priority (megler.Native.threadNice) where the original did nothing. And in killProcess, which ends nothing when
+// the code that asks, as Application.getProcessName does (overlaid). Thread priorities address live Java threads by
+// myTid(), without treating those IDs as host thread IDs. And in killProcess, which ends nothing when
 // Google Play services' own code asks it or the pid is not the process's, and says who ended the app. Everything else is
 // the original's, unchanged except that an opt-in shared microG client uses its manager-assigned UID.
 package android.os;
@@ -21,11 +21,35 @@ public class Process {
         int uid = megler.SharedMicrogIdentity.clientUid();
         return uid >= 0 ? uid : 10100;
     }
-    /* The calling thread's priority, as the host's after it (megler.Native.threadNice): an app's audio thread above the
-       shell's, as Android's. Another thread's is not set: a thread's id here is not the host's to find it by. */
     public static void setThreadPriority(int p) { megler.Native.threadNice(p); }
-    public static void setThreadPriority(int tid, int p) { if (tid == myTid() || tid == 0) megler.Native.threadNice(p); }
-    public static int getThreadPriority(int tid) { return 0; }
+    public static void setThreadPriority(int tid, int p) {
+        if (tid == 0 || tid == myTid()) {
+            setThreadPriority(p);
+        } else {
+            Thread target = threadOf(tid);
+            if (target != null) megler.Native.threadPriority(target, p, true);
+        }
+    }
+    public static int getThreadPriority(int tid) {
+        if (tid == 0 || tid == myTid()) return megler.Native.threadPriority(null, 0, false);
+        Thread target = threadOf(tid);
+        return target == null ? 0 : megler.Native.threadPriority(target, 0, false);
+    }
+    private static Thread threadOf(int tid) {
+        long id = tid == 4242 ? 1 : (long) tid - 4242;
+        if (id <= 0) return null;
+        ThreadGroup group = Thread.currentThread().getThreadGroup();
+        if (group == null) return null;
+        while (group.getParent() != null) group = group.getParent();
+        for (int size = group.activeCount() + 32; ; size *= 2) {
+            Thread[] threads = new Thread[size];
+            int count = group.enumerate(threads, true);
+            for (int i = 0; i < count; i++) {
+                if (threads[i] != null && threads[i].getId() == id) return threads[i];
+            }
+            if (count < size) return null;
+        }
+    }
     /*
      * Google Play services' own code in an app's process (megler.MicroG) ends what it takes for its own process to start again
      * with its modules changed (ChimeraModuleLdr: "Module config changed, forcing restart due to module ..."). On Android

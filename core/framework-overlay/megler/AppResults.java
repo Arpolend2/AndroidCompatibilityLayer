@@ -54,9 +54,9 @@ public final class AppResults {
     }
 
     /** `caller` asked for the result of `pkg`'s `activity` (request code `request`), which the shell is starting. */
-    static void await(Activity caller, int request, String pkg, String activity) {
+    static boolean await(Activity caller, int request, String pkg, String activity) {
         File dir = folder(pkg);
-        if (caller == null || request < 0 || activity == null || dir == null) return;
+        if (caller == null || request < 0 || activity == null || dir == null || sAwaited != null) return false;
         dir.mkdirs();
         Awaited w = new Awaited();
         w.caller = caller;
@@ -65,9 +65,20 @@ public final class AppResults {
         w.what = pkg + "/" + activity;
         // an earlier result is not this request's
         w.result.delete();
-        if (!write(new File(dir, activity + ".caller"), Native.packageName())) return;
+        if (!write(new File(dir, activity + ".caller"), Native.packageName())) return false;
         sAwaited = w;
         Log.i(TAG, "phone apps: " + caller.getClass().getName() + " waits for the result of " + w.what + " (request " + request + ")");
+        return true;
+    }
+
+    static void cancelAwait() {
+        Awaited w = sAwaited;
+        if (w == null) return;
+        sAwaited = null;
+        File result = w.result;
+        String name = result.getName();
+        File note = new File(result.getParentFile(), name.substring(0, name.length() - 5) + ".caller");
+        if (note.exists() && !note.delete()) Log.w(TAG, "phone apps: cannot remove abandoned result request " + w.what);
     }
 
     /** This app is in front again: the result, when the other app wrote it, goes to the activity that asked. */
@@ -87,7 +98,8 @@ public final class AppResults {
         try {
             JSONObject o = new JSONObject(text);
             code = o.getInt("code");
-            if (o.has("intent")) data = intent(o.getJSONObject("intent"));
+            if (o.has("flat")) data = Flat.intent(android.util.Base64.decode(o.getString("flat"), android.util.Base64.NO_WRAP), AppRunner.classLoader());
+            if (data == null && o.has("intent")) data = intent(o.getJSONObject("intent"));
         } catch (Exception e) {
             Log.w(TAG, "phone apps: the result of " + w.what + " cannot be read: " + e);
         }
@@ -97,8 +109,11 @@ public final class AppResults {
 
     // ---- the side of the app the activity is in
 
-    /** Another app asked for this app's activity `cls`. */
+    /** Another app asked for this activity or an alias of it; the real activity finishes. */
     static void requested(String cls) {
+        Manifest.Component component = Manifest.activity(cls);
+        if (component != null && "activity-alias".equals(component.kind) && component.parentActivity != null)
+            cls = component.parentActivity;
         synchronized (sRequested) { sRequested.add(cls); }
     }
 
@@ -117,12 +132,14 @@ public final class AppResults {
             o.put("code", a.meglerResultCode());
             Intent data = a.meglerResultData();
             if (data != null) o.put("intent", json(data));
+            if (data != null) o.put("flat", android.util.Base64.encodeToString(Flat.intent(data), android.util.Base64.NO_WRAP));
             if (!write(new File(dir, cls + ".json"), o.toString())) return;
         } catch (Exception e) {
             Log.w(TAG, "phone apps: the result of " + cls + " for " + caller + " cannot be written: " + e);
             return;
         }
         Log.i(TAG, "phone apps: " + cls + " finished with " + a.meglerResultCode() + "; back to " + caller);
+        Log.i("ACL", "ACL interapp: activity result file written");
         if (!Native.launchApp(caller, null)) Log.w(TAG, "phone apps: " + caller + " was not brought back");
     }
 

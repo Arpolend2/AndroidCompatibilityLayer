@@ -73,6 +73,8 @@ final class AuroraWebViewProvider implements WebViewProvider, AuroraWebViewSessi
     private WebView.HitTestResult hitTestResult = new WebView.HitTestResult();
     private WebView.PictureListener pictureListener;
     private final Map<Integer, AuroraPort> webMessagePorts = new HashMap<>();
+    private final Map<String, String[]> messageListenerRules = new HashMap<>();
+    private final Map<String, java.lang.reflect.InvocationHandler> messageListeners = new HashMap<>();
     private int nextPort = 1;
 
     private static final Set<String> reported = Collections.synchronizedSet(new HashSet<String>());
@@ -192,6 +194,8 @@ final class AuroraWebViewProvider implements WebViewProvider, AuroraWebViewSessi
         releaseInput();
         for (AuroraPort port : new ArrayList<>(webMessagePorts.values())) port.close();
         webMessagePorts.clear();
+        messageListenerRules.clear();
+        messageListeners.clear();
         view = null;
         access = null;
         client = null;
@@ -233,7 +237,11 @@ final class AuroraWebViewProvider implements WebViewProvider, AuroraWebViewSessi
     }
     @Override public boolean overrideNavigation(String url, boolean gesture, boolean redirect) {
         // Like Chromium's provider, call the request overload; its default delegates to the String one.
-        return view != null && client.shouldOverrideUrlLoading(view, document(url, gesture, redirect));
+        if (view == null) return false;
+        boolean result = client.shouldOverrideUrlLoading(view, document(url, gesture, redirect));
+        Log.i("WebView", "Native WebView: diag shouldOverrideUrlLoading " + client.getClass().getName()
+                + " returned " + result);
+        return result;
     }
     @Override public void findResult(int ordinal, int count, boolean complete) {
         if (view != null && findListener != null) findListener.onFindResultReceived(ordinal, count, complete);
@@ -451,7 +459,9 @@ final class AuroraWebViewProvider implements WebViewProvider, AuroraWebViewSessi
     @Override public void setLayoutParams(ViewGroup.LayoutParams params) { access.super_setLayoutParams(params); }
     @Override public boolean requestFocus(int dir, Rect rect) { return access.super_requestFocus(dir, rect); }
     @Override public boolean dispatchKeyEvent(KeyEvent event) { return access.super_dispatchKeyEvent(event); }
-    @Override public boolean onGenericMotionEvent(MotionEvent event) { return access.super_onGenericMotionEvent(event); }
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        return (session != null && session.onGenericMotionEvent(event)) || access.super_onGenericMotionEvent(event);
+    }
     @Override public boolean onHoverEvent(MotionEvent event) { return access.super_onHoverEvent(event); }
     @Override public boolean performLongClick() { return access.super_performLongClick(); }
     @Override public boolean performAccessibilityAction(int action, Bundle args) { return access.super_performAccessibilityAction(action, args); }
@@ -746,6 +756,43 @@ final class AuroraWebViewProvider implements WebViewProvider, AuroraWebViewSessi
             return;
         }
         transferred.peer.deliver(data);
+    }
+
+    /** androidx.webkit WebViewCompat.addWebMessageListener: a page object `name` with postMessage, in matching origins. */
+    void addWebMessageListener(String name, String[] rules, java.lang.reflect.InvocationHandler listener) {
+        if (name == null || name.isEmpty() || listener == null) throw new IllegalArgumentException("Invalid WebMessageListener");
+        if (rules == null) throw new IllegalArgumentException("allowedOriginRules is null");
+        for (String rule : rules)
+            if (!AuroraSupportLib.validRule(rule)) throw new IllegalArgumentException("Invalid origin rule: " + rule);
+        if (messageListeners.containsKey(name)) throw new IllegalArgumentException(name + " is already registered");
+        if (session == null || session.id() == 0 || !session.addWebMessageListener(name, rules)) {
+            ignored("WebMessageListener without active WebView");
+            return;
+        }
+        messageListenerRules.put(name, rules.clone());
+        messageListeners.put(name, listener);
+        Log.i("WebView", "Native WebView: page message listener " + name + " registered for " + rules.length + " origin rule(s)");
+    }
+    void removeWebMessageListener(String name) {
+        if (messageListeners.remove(name) == null) return;
+        messageListenerRules.remove(name);
+        if (session != null && session.id() != 0) session.removeWebMessageListener(name);
+        Log.i("WebView", "Native WebView: page message listener " + name + " removed");
+    }
+    @Override public void webMessageListener(final String name, String data, String origin, boolean mainFrame) {
+        java.lang.reflect.InvocationHandler listener = messageListeners.get(name);
+        Uri source = origin == null ? null : Uri.parse(origin);
+        if (listener == null || view == null || !AuroraSupportLib.originAllowed(messageListenerRules.get(name), source)) {
+            ignored("page message for unregistered listener or origin");
+            return;
+        }
+        Log.i("WebView", "Native WebView: page message listener " + name + " message delivered from " + origin);
+        AuroraSupportLib.deliver(view, listener, data, source, mainFrame, new AuroraSupportLib.Replier() {
+            @Override public void reply(String value) {
+                if (session != null && session.id() != 0 && messageListeners.containsKey(name))
+                    session.replyWebMessageListener(name, value);
+            }
+        });
     }
 
     @Override public WebMessagePort[] createWebMessageChannel() {

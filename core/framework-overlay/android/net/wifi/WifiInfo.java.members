@@ -19,9 +19,36 @@
         w.meglerProps.put("SupplicantState", SupplicantState.COMPLETED);
         return w;
     }
+    // Unknown link measurements are not replaced with the old synthetic 2.4 GHz values.
+    public static WifiInfo meglerAssociated(int ipAddress) { return meglerLink(ipAddress, true); }
+    public static WifiInfo meglerDisconnected() { return meglerLink(0, false); }
+    private static WifiInfo meglerLink(int ipAddress, boolean connected) {
+        WifiInfo w = new WifiInfo();
+        w.meglerProps.put("SSID", "<unknown ssid>");
+        w.meglerProps.put("MacAddress", "02:00:00:00:00:00");
+        if (connected) w.meglerProps.put("BSSID", "02:00:00:00:00:00");
+        w.meglerProps.put("Rssi", Integer.valueOf(-127));
+        w.meglerProps.put("LinkSpeed", Integer.valueOf(-1));
+        w.meglerProps.put("TxLinkSpeedMbps", Integer.valueOf(-1));
+        w.meglerProps.put("RxLinkSpeedMbps", Integer.valueOf(-1));
+        w.meglerProps.put("Frequency", Integer.valueOf(-1));
+        w.meglerProps.put("IpAddress", Integer.valueOf(ipAddress));
+        w.meglerProps.put("NetworkId", Integer.valueOf(-1));
+        w.meglerProps.put("SupplicantState", connected ? SupplicantState.COMPLETED : SupplicantState.DISCONNECTED);
+        return w;
+    }
+
     // The same network as an app that may have the location is told of it (Android 8.1 and later): its name (getSSID quoted
     // where it is UTF-8, as Android writes it; getWifiSsid), its BSSID, signal, channel and standard, as the phone's Wi-Fi has
     // them (megler.Wifi.connection). The phone's own MAC address stays hidden, as Android hides it from every app.
+    public static WifiInfo meglerConnected(int ipAddress, WifiSsid ssid, String bssid, int rssi, int frequency, int standard, int rxMbps, int txMbps) {
+        WifiInfo w = meglerConnected(ipAddress, ssid, bssid, rssi, frequency, standard);
+        /* A rate the shell does not say is unknown (-1), not the old synthetic 72 Mbps. */
+        w.meglerProps.put("LinkSpeed", Integer.valueOf(txMbps > 0 ? txMbps : -1));
+        w.meglerProps.put("TxLinkSpeedMbps", Integer.valueOf(txMbps > 0 ? txMbps : -1));
+        w.meglerProps.put("RxLinkSpeedMbps", Integer.valueOf(rxMbps > 0 ? rxMbps : -1));
+        return w;
+    }
     public static WifiInfo meglerConnected(int ipAddress, WifiSsid ssid, String bssid, int rssi, int frequency, int standard) {
         WifiInfo w = meglerConnected(ipAddress);
         String name = ssid == null ? "" : ssid.toString();

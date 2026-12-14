@@ -7,6 +7,7 @@
 struct StandalonePaths {
     QString androidRoot;
     QString apk;
+    QString splits;
     QString data;
     QString lock;
     QString displayName;
@@ -18,6 +19,7 @@ struct StandalonePaths {
     bool fileDiagnostics = false;
     bool sharedMicrog = false;
     bool webView = false;
+    bool androidUiOnly = false;
 };
 
 enum class StandaloneRuntimeError { None, Unavailable, Incompatible };

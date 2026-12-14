@@ -11,9 +11,10 @@ $classes = Join-Path $framework 'classes'
 $testClasses = Join-Path $Output 'test-classes'
 $orderedClasses = Join-Path $Output 'ordered-test-classes'
 $bundleClasses = Join-Path $Output 'bundle-test-classes'
+$accountClasses = Join-Path $Output 'account-test-classes'
 $seekClasses = Join-Path $Output 'seek-test-classes'
 $reliableClasses = Join-Path $Output 'reliable-test-classes'
-foreach ($directory in @($stubs, $classes, $testClasses, $orderedClasses, $bundleClasses, $seekClasses, $reliableClasses)) {
+foreach ($directory in @($stubs, $classes, $testClasses, $orderedClasses, $bundleClasses, $accountClasses, $seekClasses, $reliableClasses)) {
     if (Test-Path $directory) { Remove-Item -Recurse -Force $directory }
     New-Item -ItemType Directory -Force $directory | Out-Null
 }
@@ -30,6 +31,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $testSources = @(
     (Join-Path $root 'core\tests\microg-binder-boundary\SharedMicrogClientRouterTest.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\SharedMicrogGeocoderTest.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\SharedMicrogSignInTest.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\signin\com\google\android\gms\auth\api\signin\GoogleSignInAccount.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\signin\com\google\android\gms\auth\api\signin\internal\SignInConfiguration.java'),
     (Join-Path $root 'core\tests\microg-binder-boundary\SharedMicrogClientSessionTest.java'),
     (Join-Path $root 'core\tests\microg-binder-boundary\SharedMicrogModuleOnlyTest.java')
 )
@@ -37,6 +42,10 @@ $testSources = @(
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & (Join-Path $Jdk 'bin\java.exe') -cp ($testClasses + ';' + $classes + ';' + $AndroidJar) megler.SharedMicrogClientRouterTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp ($testClasses + ';' + $classes + ';' + $AndroidJar) megler.SharedMicrogGeocoderTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp ($testClasses + ';' + $classes + ';' + $AndroidJar) megler.SharedMicrogSignInTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp ($testClasses + ';' + $classes + ';' + $AndroidJar) megler.SharedMicrogClientSessionTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -59,6 +68,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp ($bundleClasses + ';' + $classes + ';' + $AndroidJar) BinderBundleBridgeTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp ($bundleClasses + ';' + $classes + ';' + $AndroidJar) BinderBoundaryTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$accountSources = @(
+    (Join-Path $root 'core\tests\microg-binder-boundary\host-stubs\megler\Native.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\host-stubs\megler\ContextImpl.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\host-stubs\megler\Syncs.java'),
+    (Join-Path $root 'core\tests\microg-binder-boundary\SharedMicrogAccountsListenerTest.java')
+)
+& $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp ($classes + ';' + $AndroidJar) -d $accountClasses $accountSources
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp ($accountClasses + ';' + $classes + ';' + $AndroidJar) megler.SharedMicrogAccountsListenerTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $seekSources = @(
     (Join-Path $root 'core\tests\microg-binder-boundary\fd-seek-host-stubs\android\system\Os.java'),

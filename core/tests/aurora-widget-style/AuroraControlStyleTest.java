@@ -338,6 +338,28 @@ public final class AuroraControlStyleTest {
         c.operations.clear();
         check(!AuroraControlStyle.drawIndeterminate(c, p, 100, 0, 1, 0, true, accent)
                 && c.operations.isEmpty(), "empty indeterminate bar");
+
+        megler.Native.nativeUi = false;
+        resetNativeUi();
+        c.operations.clear();
+        check(!AuroraControlStyle.drawSwitch(c, p, 10, 0, 52, 32, 1, 0, true, false, accent, 0xffeeeeee)
+                && !AuroraControlStyle.drawCheckMark(c, p, 10, 4, 24, 32, 1, true, true, accent, 0xffffffff)
+                && !AuroraControlStyle.drawProgress(c, p, 100, 12, 1, 0.25f, 0.75f, true, accent, 0xffffffff)
+                && c.operations.isEmpty(), "Android elements only keeps Android drawing");
+        megler.Native.nativeUi = true;
+        resetNativeUi();
+        check(AuroraControlStyle.drawSwitch(c, p, 10, 0, 52, 32, 1, 0, true, false, accent, 0xffeeeeee),
+                "Aurora elements restored");
         System.out.println("AuroraControlStyleTest passed");
+    }
+
+    private static void resetNativeUi() {
+        try {
+            java.lang.reflect.Method reset = megler.NativeUi.class.getDeclaredMethod("reset");
+            reset.setAccessible(true);
+            reset.invoke(null);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
     }
 }

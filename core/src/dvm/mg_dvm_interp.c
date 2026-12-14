@@ -576,7 +576,7 @@ static bool invoke_native(mg_dvm_thread *t, mg_dvm_method *m, mg_jobj *self, con
     const mg_jvalue *params = cparams;
     u64 native_started = 0, call_started = 0;
     bool is_static = (m->flags & DVM_ACC_STATIC) != 0, outermost, timed = false;
-    int library_scope = mg_ld_set_scope(m->cls->scope);
+    int library_scope = mg_ld_set_scope(mg_dvm_library_scope(m->cls->scope));
     if ((mg_addr)&f < t->c_stack_min) t->c_stack_min = (mg_addr)&f;
     result->j = 0;
     if (!(nat && nat->bound)) {
@@ -1476,7 +1476,7 @@ static const u16 *payload_at(const mg_dvm_method *m, u32 pc, i32 off, u16 ident)
 #define RESOLVE_TYPE(var, idx)                                    \
     {                                                             \
         u32 i_ = (idx);                                           \
-        var = i_ < dex->ntype ? dex->tcache[i_] : NULL;           \
+        var = mg_dvm_cached_type(dex, i_);                        \
         if (!var) {                                               \
             f->pc = pc;                                           \
             var = mg_dvm_resolve_type(dex, i_);                   \
@@ -1502,7 +1502,7 @@ static const u16 *payload_at(const mg_dvm_method *m, u32 pc, i32 off, u16 ident)
     {                                                                                                                            \
         u32 i_ = FETCH(1);                                                                                                       \
         mg_jobj *o_ = RL(B4);                                                                                                    \
-        mg_dvm_field *fld_ = i_ < dex->nfield ? dex->fcache[i_] : NULL;                                                          \
+        mg_dvm_field *fld_ = mg_dvm_cached_field(dex, i_);                                                                       \
         if (!fld_ || (fld_->flags & DVM_ACC_STATIC)) {                                                                           \
             f->pc = pc;                                                                                                          \
             fld_ = mg_dvm_resolve_field(dex, i_, false);                                                                         \
@@ -1516,7 +1516,7 @@ static const u16 *payload_at(const mg_dvm_method *m, u32 pc, i32 off, u16 ident)
 #define SFIELD_IN(dst_, cls_)                                                          \
     {                                                                                   \
         u32 i_ = FETCH(1);                                                              \
-        mg_dvm_field *fld_ = i_ < dex->nfield ? dex->fcache[i_] : NULL;                 \
+        mg_dvm_field *fld_ = mg_dvm_cached_field(dex, i_);                              \
         if (!fld_ || !(fld_->flags & DVM_ACC_STATIC)) {                                 \
             f->pc = pc;                                                                 \
             fld_ = mg_dvm_resolve_field(dex, i_, true);                                 \
@@ -1598,10 +1598,17 @@ enum { DVM_THREW, DVM_RETURNED, DVM_SWITCH };
  * it hands the frame back at the pc the loop goes on at, or returns. (Only in the plain loop: nothing compiled runs while
  * instructions are watched.)
  */
+/* The collector scans the interpreter's host stack while compiled code runs. */
 #define JIT_BACK(at)                                                                 \
     {                                                                                \
         u32 next_;                                                                   \
-        int ran_ = mg_dvm_jit_back(t, f, m, regs, (at), &next_, &result);            \
+        int ran_;                                                                    \
+        if (m->jit || (g_dvm_jit_threshold && (!m->jit_state || m->jit_state == 3) && \
+                       (u32)m->jit_backs + ((at) ? 1u : MG_DVM_JIT_CALL_WEIGHT) >= g_dvm_jit_threshold)) { \
+            volatile mg_dvm_reg *clear_ = inv_five;                                 \
+            clear_[0] = clear_[1] = clear_[2] = clear_[3] = clear_[4] = 0;          \
+        }                                                                            \
+        ran_ = mg_dvm_jit_back(t, f, m, regs, (at), &next_, &result);                \
         if (ran_) {                                                                  \
             if (ran_ == 3) goto do_return;                                           \
             pc = next_;                                                              \
@@ -1631,10 +1638,11 @@ enum { DVM_THREW, DVM_RETURNED, DVM_SWITCH };
 #undef SAFEPOINT
 
 /* Runs from frame `f` until the frame entered from C returns or throws, in whichever loop is wanted, crossing over when that changes. */
-static bool interpret(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
+static bool interpret(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret, bool start_jit)
 {
     for (;;) {
-        int r = g_dvm.slow ? mg_dvm_interpret_watched(t, f, ret) : mg_dvm_interpret(t, f, ret);
+        int r = g_dvm.slow ? mg_dvm_interpret_watched(t, f, ret, start_jit) : mg_dvm_interpret(t, f, ret, start_jit);
+        start_jit = false;
         if (r != DVM_SWITCH) {
             t->running = t->top ? t->top->m : NULL;
             return r == DVM_RETURNED;
@@ -1649,7 +1657,7 @@ static bool interpret(mg_dvm_thread *t, mg_dvm_frame *f, mg_jvalue *ret)
  * native method called, bytecode run to its return in a loop of its own on the host's stack (where do_invoke would have
  * gone on in the same loop) -- with the result in *res, for the move-result after it. 0 done; 1 thrown (pending, f->pc the
  * invoke's); 2 the interpreter's to do, nothing having happened yet: instructions watched, the host's stack too low for
- * another loop (deep recursion through compiled code goes on interpreted, without one), new String, a kind compiled code
+ * another loop (deep recursion through compiled code goes on interpreted, without one), a kind compiled code
  * does not ask for.
  */
 int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
@@ -1657,7 +1665,7 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
     mg_dvm_method *m = f->m, *ref, *target;
     mg_dvm_dex *dex = m->cls->dex;
     const u16 *insns = m->insns;
-    mg_dvm_reg *regs = f->regs, five[5];
+    mg_dvm_reg *regs = f->regs, five[5] = { 0, 0, 0, 0, 0 };
     const mg_dvm_reg *argv;
     u16 w = insns[pc];
     u32 op = w & 0xFF, idx = insns[pc + 1], count;
@@ -1665,6 +1673,7 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
     mg_jobj *self = NULL;
     mg_dvm_frame *nf;
     bool ok;
+    bool start_jit = true;
     res->j = 0;
     g_dvm_calls_general++;
     if (g_dvm.slow || t->c_depth >= DVM_MAX_C_DEPTH - 8 || (t->c_stack_low && (mg_addr)&five < t->c_stack_low + 32u * 1024u)) return 2;
@@ -1690,7 +1699,7 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
         return 2;
     }
     f->pc = pc;
-    ref = idx < dex->nmeth ? dex->mcache[idx] : NULL;
+    ref = mg_dvm_cached_method(dex, idx);
     if (!ref || ((ref->flags & DVM_ACC_STATIC) != 0) != (kind == DVM_INVOKE_STATIC)) {
         ref = mg_dvm_resolve_method(dex, idx, kind);
         if (!ref) return 1;
@@ -1712,14 +1721,14 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
             target = rc->vtab[ref->vidx];
         } else {
             u32 slot = (u32)(((mg_addr)ref->name >> 3) ^ ((mg_addr)ref->sig >> 5)) % DVM_ICACHE;
-            target = rc->icache[slot];
+            target = mg_dvm_icache_at(rc, slot);
             if (!target || target->name != ref->name || target->sig != ref->sig) {
                 target = mg_dvm_find_virtual(rc, ref->name, ref->sig);
                 if (!target) {
                     mg_dvm_throw("java/lang/IncompatibleClassChangeError", "%s does not implement %s.%s%s", rc->name, ref->cls->name, ref->name, ref->sig);
                     return 1;
                 }
-                rc->icache[slot] = target;
+                mg_dvm_icache_put(rc, slot, target);
             }
         }
         break;
@@ -1739,7 +1748,20 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
         if (target->cls->state != DVM_CS_INITIALIZED && !mg_dvm_ensure_init(target->cls)) return 1;
         break;
     default:                                                     /* direct */
-        if (self->kind == MG_J_STRING && ref->cls == g_dvm.c_string && ref->name[0] == '<') return 2;
+        if (self->kind == MG_J_STRING && ref->cls == g_dvm.c_string && ref->name[0] == '<') {
+            mg_jvalue args[8];
+            mg_jobj *s;
+            u32 i;
+            if (ref->nparams > MG_COUNT(args)) {
+                mg_dvm_throw("java/lang/InternalError", "String%s", ref->sig);
+                return 1;
+            }
+            marshal(ref, argv, args);
+            if (!mg_dvm_string_init(ref->sig, args, &s)) return 1;
+            for (i = 0; i < m->regs; i++)
+                if (regs[i] == (mg_dvm_reg)self) regs[i] = (mg_dvm_reg)s;
+            return 0;
+        }
         break;
     }
     if (target->hooked) return mg_dvm_hook_call(t, target, self, argv, NULL, res) ? 0 : 1;
@@ -1782,9 +1804,10 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
      * is the call's end, with no loop of the interpreter's. Not for a method with handlers, whose exceptions the
      * interpreter's loop decides about; one without simply passes them to its caller, as the loop would.
      */
-    if (!target->ntries) {
+    if (!target->ntries && target->jit) {
         u32 next;
         int ran;
+        start_jit = false;
         t->running = target;
         ran = mg_dvm_jit_back(t, nf, target, nf->regs, 0, &next, res);
         if (ran == 2 || ran == 3) {
@@ -1800,7 +1823,7 @@ int mg_dvm_jit_invoke(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc, mg_jvalue *res)
         }
         if (ran == 1) nf->pc = next;
     }
-    ok = interpret(t, nf, res);
+    ok = interpret(t, nf, res, start_jit);
     t->c_depth--;
     return ok ? 0 : 1;
 }
@@ -1845,7 +1868,7 @@ int mg_dvm_jit_fast(mg_dvm_jit_ctx *ctx, mg_dvm_method *m, u32 desc, u32 pc)
             target = rc->vtab[m->vidx];
         } else if (kind == DVM_FAST_INTERFACE) {
             mg_dvm_class *rc = mg_dvm_class_of(self);
-            target = rc->icache[(u32)(((mg_addr)m->name >> 3) ^ ((mg_addr)m->sig >> 5)) % DVM_ICACHE];
+            target = mg_dvm_icache_at(rc, (u32)(((mg_addr)m->name >> 3) ^ ((mg_addr)m->sig >> 5)) % DVM_ICACHE);
             if (!target || target->name != m->name || target->sig != m->sig) FAST_DECLINE
         }
     }
@@ -1875,11 +1898,11 @@ int mg_dvm_jit_fast(mg_dvm_jit_ctx *ctx, mg_dvm_method *m, u32 desc, u32 pc)
     t->sp += FRAME_WORDS + words;
     t->top = nf;
     t->depth++;
-    t->c_depth++;
     t->running = target;
     callee.regs = nf->regs;
     callee.slow = ctx->slow;
     callee.pc = 0;
+    callee.result.j = 0;
     callee.t = t;
     callee.f = nf;
     callee.unused = 0;
@@ -1888,14 +1911,14 @@ int mg_dvm_jit_fast(mg_dvm_jit_ctx *ctx, mg_dvm_method *m, u32 desc, u32 pc)
         /* Handed back inside it: the interpreter goes on with it to its return (an entry frame, which it pops then). */
         bool ok;
         nf->pc = callee.pc;
-        ok = interpret(t, nf, &ctx->result);
+        t->c_depth++;
+        ok = interpret(t, nf, &ctx->result, false);
         t->c_depth--;
         t->running = f->m;
         return ok ? 0 : 1;
     }
     if (r == 2) ctx->result = callee.result;
     pop_frame(t);
-    t->c_depth--;
     t->running = f->m;
     return r == 2 ? 0 : 1;
 }
@@ -1903,7 +1926,7 @@ int mg_dvm_jit_fast(mg_dvm_jit_ctx *ctx, mg_dvm_method *m, u32 desc, u32 pc)
 /* A type an instruction names, resolved as RESOLVE_TYPE does; NULL with an exception pending. */
 static mg_dvm_class *jit_type(mg_dvm_dex *dex, u32 idx)
 {
-    mg_dvm_class *c = idx < dex->ntype ? dex->tcache[idx] : NULL;
+    mg_dvm_class *c = mg_dvm_cached_type(dex, idx);
     return c ? c : mg_dvm_resolve_type(dex, idx);
 }
 
@@ -2003,7 +2026,7 @@ int mg_dvm_jit_op(mg_dvm_thread *t, mg_dvm_frame *f, u32 pc)
     }
     case 0x69: {                                                 /* sput-object: through the collector's barrier */
         u32 idx = insns[pc + 1];
-        mg_dvm_field *fld = idx < dex->nfield ? dex->fcache[idx] : NULL;
+        mg_dvm_field *fld = mg_dvm_cached_field(dex, idx);
         if (!fld || !(fld->flags & DVM_ACC_STATIC)) {
             fld = mg_dvm_resolve_field(dex, idx, true);
             if (!fld) return 1;
@@ -2176,7 +2199,7 @@ static MG_NOINLINE bool invoke_here(mg_dvm_thread *t, mg_dvm_method *m, mg_jobj 
         if (g_dvm.trace >= 2) mg_info("dvm: %*s-> %s.%s%s (from C)", t->depth, "", m->cls->name, m->name, m->sig);
         if (g_call_trace) call_trace_enter(t, m, " (from C)", NULL, 0);
         if (m->stub) mg_dvm_stub_called(NULL, m);
-        ok = interpret(t, f, ret);
+        ok = interpret(t, f, ret, true);
     }
     t->c_depth--;
     return ok;

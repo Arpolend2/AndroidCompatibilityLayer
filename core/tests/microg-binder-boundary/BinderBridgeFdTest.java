@@ -131,10 +131,185 @@ public final class BinderBridgeFdTest {
         check(android.system.Os.openCount() == 0, "invalid frame leaked descriptors");
     }
 
+    private static void providerDescriptorRoundTrip() throws Exception {
+        java.lang.reflect.Field self = android.content.pm.ApplicationInfo.class.getDeclaredField("sSelf");
+        self.setAccessible(true);
+        self.set(null, new android.content.pm.ApplicationInfo());
+        String authority = "com.google.fixture.files";
+        android.net.Uri uri = android.net.Uri.parse("content://" + authority + "/file");
+        android.content.pm.ProviderInfo info = new android.content.pm.ProviderInfo();
+        info.packageName = "com.google.android.gms";
+        info.authority = authority;
+        info.exported = info.enabled = true;
+        LinkedBlockingQueue<int[]> toClient = new LinkedBlockingQueue<>(), toServer = new LinkedBlockingQueue<>();
+        ParcelFileDescriptor[] pair = ParcelFileDescriptor.createReliableSocketPair();
+        ParcelFileDescriptor[] assetPair = ParcelFileDescriptor.createReliableSocketPair();
+        ParcelFileDescriptor[] typedPair = ParcelFileDescriptor.createReliableSocketPair();
+        try (ParcelFileDescriptor providerEnd = pair[0];
+             ParcelFileDescriptor peer = pair[1];
+             ParcelFileDescriptor assetEnd = assetPair[0];
+             ParcelFileDescriptor assetPeer = assetPair[1];
+             ParcelFileDescriptor typedEnd = typedPair[0];
+             ParcelFileDescriptor typedPeer = typedPair[1];
+             ServerSocket listener = new ServerSocket(0);
+             Socket clientSocket = new Socket("127.0.0.1", listener.getLocalPort());
+             Socket serverSocket = listener.accept()) {
+            android.content.ContentProvider provider = new android.content.ContentProvider() {
+                @Override public boolean onCreate() { return true; }
+                @Override public String getType(android.net.Uri u) { return null; }
+                @Override public android.database.Cursor query(android.net.Uri u, String[] p, String s, String[] a,
+                        String sort) { return null; }
+                @Override public android.net.Uri insert(android.net.Uri u, android.content.ContentValues v) { return null; }
+                @Override public int update(android.net.Uri u, android.content.ContentValues v, String s, String[] a) { return 0; }
+                @Override public int delete(android.net.Uri u, String s, String[] a) { return 0; }
+                @Override public ParcelFileDescriptor openFile(android.net.Uri u, String mode) throws java.io.FileNotFoundException {
+                    check("rw".equals(mode) && uri.equals(u), "provider receives the original file mode and URI");
+                    return providerEnd;
+                }
+                @Override public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri u, String mode)
+                        throws java.io.FileNotFoundException {
+                    check("rw".equals(mode) && uri.equals(u), "asset provider receives the original mode and URI");
+                    return new android.content.res.AssetFileDescriptor(assetEnd, 13, 17);
+                }
+                @Override public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri u,
+                        String mime, android.os.Bundle options) throws java.io.FileNotFoundException {
+                    check(uri.equals(u) && "text/plain".equals(mime) &&
+                        "fixture".equals(options.getString("key")), "typed asset parameters");
+                    return new android.content.res.AssetFileDescriptor(typedEnd, 7, 9);
+                }
+            };
+            SharedMicrogServiceRouter router = new SharedMicrogServiceRouter(new android.content.ContextWrapper(null),
+                intent -> null, null, new SharedMicrogServiceRouter.ProviderResolver() {
+                    @Override public android.content.pm.ProviderInfo resolve(String ignored) { return info; }
+                    @Override public android.content.ContentProvider provider(String ignored) { return provider; }
+                });
+            router.enableProviderDescriptors();
+            Marker clientMarker = new Marker(clientSocket.getInputStream(), clientSocket.getOutputStream(), toClient, toServer);
+            Marker serverMarker = new Marker(serverSocket.getInputStream(), serverSocket.getOutputStream(), toServer, toClient);
+            BinderBridge server = new BinderBridge(serverSocket.getInputStream(), serverSocket.getOutputStream(),
+                router.root(), serverSocket::close, -1, 0, serverMarker);
+            BinderBridge client = new BinderBridge(clientSocket.getInputStream(), clientSocket.getOutputStream(),
+                null, clientSocket::close, -1, 0, clientMarker);
+            try {
+                SharedMicrogClientRouter proxy = new SharedMicrogClientRouter(client.remoteRoot(), Runnable::run);
+                try (ParcelFileDescriptor returned = proxy.provider(authority).openFile(uri, "rw")) {
+                    android.system.Os.write(returned.getFileDescriptor(), new byte[] {42}, 0, 1);
+                    byte[] read = new byte[1];
+                    check(android.system.Os.read(peer.getFileDescriptor(), read, 0, 1) == 1 && read[0] == 42,
+                        "client writes directly to the original provider endpoint");
+                    returned.closeWithError("provider error");
+                }
+                try { peer.checkError(); throw new AssertionError("reliable provider status was lost"); }
+                catch (java.io.IOException expected) {
+                    check("provider error".equals(expected.getMessage()), "provider error reaches the client");
+                }
+                try (android.content.res.AssetFileDescriptor asset = proxy.provider(authority).openAssetFile(uri, "rw")) {
+                    check(asset.getStartOffset() == 13 && asset.getLength() == 17 &&
+                        asset.getParcelFileDescriptor().canDetectErrors(),
+                        "asset range and reliable descriptor are preserved over Binder");
+                    asset.getParcelFileDescriptor().closeWithError("asset error");
+                }
+                try { assetPeer.checkError(); throw new AssertionError("asset descriptor status was lost"); }
+                catch (java.io.IOException expected) {
+                    check("asset error".equals(expected.getMessage()), "asset descriptor error reaches the client");
+                }
+                android.os.Bundle options = new android.os.Bundle();
+                options.putString("key", "fixture");
+                try (android.content.res.AssetFileDescriptor asset =
+                        proxy.provider(authority).openTypedAssetFile(uri, "text/plain", options)) {
+                    check(asset.getStartOffset() == 7 && asset.getLength() == 9 &&
+                        asset.getParcelFileDescriptor().canDetectErrors(), "typed asset range and reliable descriptor");
+                    android.system.Os.write(asset.getFileDescriptor(), new byte[] {43}, 0, 1);
+                    byte[] read = new byte[1];
+                    check(android.system.Os.read(typedPeer.getFileDescriptor(), read, 0, 1) == 1 && read[0] == 43,
+                        "typed asset uses the provider descriptor");
+                    asset.getParcelFileDescriptor().closeWithError("typed asset error");
+                }
+                try { typedPeer.checkError(); throw new AssertionError("typed asset descriptor status was lost"); }
+                catch (java.io.IOException expected) {
+                    check("typed asset error".equals(expected.getMessage()), "typed asset descriptor error");
+                }
+            } finally {
+                client.close(); server.close(); router.close();
+                client.awaitClosed(); server.awaitClosed();
+            }
+        }
+        check(android.system.Os.openCount() == 0, "provider descriptor transfer leaked descriptors");
+    }
+
+    private static void providerReplyFailureClosesDescriptor() throws Exception {
+        String authority = "com.google.fixture.failure";
+        android.content.pm.ProviderInfo info = new android.content.pm.ProviderInfo();
+        info.packageName = "com.google.android.gms";
+        info.authority = authority;
+        info.exported = info.enabled = true;
+        ParcelFileDescriptor[] pair = ParcelFileDescriptor.createReliableSocketPair();
+        LinkedBlockingQueue<int[]> toClient = new LinkedBlockingQueue<>(), toServer = new LinkedBlockingQueue<>();
+        try (ParcelFileDescriptor providerEnd = pair[0]; ParcelFileDescriptor peer = pair[1];
+             ServerSocket listener = new ServerSocket(0);
+             Socket clientSocket = new Socket("127.0.0.1", listener.getLocalPort());
+             Socket serverSocket = listener.accept()) {
+            android.content.ContentProvider provider = new android.content.ContentProvider() {
+                @Override public boolean onCreate() { return true; }
+                @Override public String getType(android.net.Uri u) { return null; }
+                @Override public android.database.Cursor query(android.net.Uri u, String[] p, String s, String[] a, String sort) { return null; }
+                @Override public android.net.Uri insert(android.net.Uri u, android.content.ContentValues v) { return null; }
+                @Override public int update(android.net.Uri u, android.content.ContentValues v, String s, String[] a) { return 0; }
+                @Override public int delete(android.net.Uri u, String s, String[] a) { return 0; }
+                @Override public ParcelFileDescriptor openFile(android.net.Uri u, String mode) { return providerEnd; }
+            };
+            SharedMicrogServiceRouter router = new SharedMicrogServiceRouter(new android.content.ContextWrapper(null),
+                intent -> null, null, new SharedMicrogServiceRouter.ProviderResolver() {
+                    @Override public android.content.pm.ProviderInfo resolve(String ignored) { return info; }
+                    @Override public android.content.ContentProvider provider(String ignored) { return provider; }
+                });
+            router.enableProviderDescriptors();
+            Marker serverMarker = new Marker(serverSocket.getInputStream(), serverSocket.getOutputStream(), toServer, toClient);
+            BinderBridge.MarkerTransport failing = new BinderBridge.MarkerTransport() {
+                @Override public void send(int[] descriptors) throws java.io.IOException {
+                    if (descriptors.length != 0) throw new java.io.IOException("injected response failure");
+                    serverMarker.send(descriptors);
+                }
+                @Override public int[] receive() throws java.io.IOException { return serverMarker.receive(); }
+            };
+            BinderBridge server = new BinderBridge(serverSocket.getInputStream(), serverSocket.getOutputStream(),
+                router.root(), serverSocket::close, -1, 0, failing);
+            BinderBridge client = new BinderBridge(clientSocket.getInputStream(), clientSocket.getOutputStream(),
+                null, clientSocket::close, -1, 0,
+                new Marker(clientSocket.getInputStream(), clientSocket.getOutputStream(), toClient, toServer));
+            try {
+                Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+                try {
+                    data.writeString(authority);
+                    data.writeString("content://" + authority + "/file");
+                    data.writeString("r");
+                    try {
+                        client.remoteRoot().transact(SharedMicrogServiceRouter.PROVIDER_OPEN_DESCRIPTOR, data, reply, 0);
+                        throw new AssertionError("provider reply unexpectedly succeeded");
+                    } catch (android.os.RemoteException expected) { }
+                } finally { data.recycle(); reply.recycle(); }
+                server.awaitClosed();
+                try { peer.checkError(); throw new AssertionError("missing failed transfer status"); }
+                catch (java.io.IOException expected) {
+                    check("Binder descriptor transfer failed".equals(expected.getMessage()), "failed transfer status");
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (providerEnd.getFileDescriptor().valid() && System.nanoTime() < deadline) Thread.yield();
+                check(!providerEnd.getFileDescriptor().valid(), "failed provider reply retained its descriptor");
+            } finally {
+                client.close(); server.close(); router.close();
+                client.awaitClosed(); server.awaitClosed();
+            }
+        }
+        check(android.system.Os.openCount() == 0, "failed provider reply leaked descriptors");
+    }
+
     public static void main(String[] args) throws Exception {
         invalidWireDoesNotImport();
         failureKeepsReturnedDescriptor();
         invalidFrameClosesDescriptors();
+        providerDescriptorRoundTrip();
+        providerReplyFailureClosesDescriptor();
         LinkedBlockingQueue<int[]> toClient = new LinkedBlockingQueue<>(), toServer = new LinkedBlockingQueue<>();
         try (ServerSocket listener = new ServerSocket(0);
              Socket clientSocket = new Socket("127.0.0.1", listener.getLocalPort());

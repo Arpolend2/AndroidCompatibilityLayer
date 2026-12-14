@@ -93,5 +93,20 @@ public final class NodeInfoTest {
         check(!child.isHeading(), "removed collection item heading");
         child.setHeading(true);
         check(child.isHeading(), "explicit heading");
+        AccessibilityNodeInfo.RangeInfo range = AccessibilityNodeInfo.RangeInfo.obtain(
+                AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, -10f, 30f, 12.5f);
+        child.setRangeInfo(range);
+        AccessibilityNodeInfo.RangeInfo retained = AccessibilityNodeInfo.obtain(child).getRangeInfo();
+        check(retained != null && retained.getType() == AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT
+                && retained.getMin() == -10f && retained.getMax() == 30f
+                && retained.getCurrent() == 12.5f, "virtual control range semantics");
+        AccessibilityNodeInfo.RangeInfo constructed = new AccessibilityNodeInfo.RangeInfo(
+                AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_PERCENT, 0f, 100f, 80f);
+        check(constructed.getType() == AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_PERCENT
+                && constructed.getMin() == 0f && constructed.getMax() == 100f
+                && constructed.getCurrent() == 80f, "constructed range semantics");
+        check(AccessibilityNodeInfo.RangeInfo.INDETERMINATE != null
+                && AccessibilityNodeInfo.RangeInfo.INDETERMINATE.getType()
+                == AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INDETERMINATE, "indeterminate range");
     }
 }

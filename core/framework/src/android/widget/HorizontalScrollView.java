@@ -104,6 +104,23 @@ public class HorizontalScrollView extends FrameLayout {
         }
         return mIsBeingDragged;
     }
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        if (isEnabled() && event.getActionMasked() == MotionEvent.ACTION_SCROLL &&
+                event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            float amount = (event.getMetaState() & KeyEvent.META_SHIFT_ON) != 0
+                    ? -event.getAxisValue(MotionEvent.AXIS_VSCROLL) : event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            int delta = Math.round(amount * ViewConfiguration.get(getContext()).getScaledHorizontalScrollFactor());
+            if (delta != 0) {
+                int next = (int) Math.max(0, Math.min(getScrollRange(), (long) mScrollX + delta));
+                if (next != mScrollX) {
+                    super.scrollTo(next, mScrollY);
+                    return true;
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent ev) {
         if (mVelocityTracker == null) mVelocityTracker = VelocityTracker.obtain();
         mVelocityTracker.addMovement(ev);

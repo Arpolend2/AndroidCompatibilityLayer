@@ -327,6 +327,7 @@ static bool arsc_raw(const arsc *a, u32 id, u8 *type, u32 *data, char *text, siz
 #define ATTR_TARGET_SDK 0x01010270u
 #define ATTR_MAX_SDK 0x01010271u
 #define ATTR_PERMISSION 0x01010006u
+#define ATTR_ISOLATED_SPLITS 0x0101054bu
 #define ATTR_IS_FEATURE_SPLIT 0x0101055bu
 #define ATTR_IS_SPLIT_REQUIRED 0x01010591u
 #define ATTR_REQUIRED_SPLIT_TYPES 0x0101064eu
@@ -343,6 +344,7 @@ typedef struct manifest_ctx {
     mg_apk_info *info;
     const arsc *res;
     /* where the parser is */
+    int depth;
     bool in_application, in_activity, in_filter;
     char cur_activity[200], cur_lib[96], cur_func[96];
     bool cur_main, cur_launcher, found_launcher;
@@ -437,6 +439,7 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
             /* A split's own name and the feature it is of, which have no resource ids; and what a base says of its splits. */
             if (!attrs[i].id && !strcmp(attrs[i].name, "split")) mg_strlcpy(info->split, attrs[i].text, sizeof(info->split));
             if (!attrs[i].id && !strcmp(attrs[i].name, "configForSplit")) mg_strlcpy(info->config_for_split, attrs[i].text, sizeof(info->config_for_split));
+            if (attrs[i].id == ATTR_ISOLATED_SPLITS && attrs[i].type == 0x12) info->isolated_splits = attrs[i].data != 0;
             if (attrs[i].id == ATTR_IS_FEATURE_SPLIT && attrs[i].type == 0x12) info->feature_split = attrs[i].data != 0;
             if (attrs[i].id == ATTR_IS_SPLIT_REQUIRED && attrs[i].type == 0x12 && attrs[i].data) info->split_required = true;
             if (attrs[i].id == ATTR_REQUIRED_SPLIT_TYPES && attrs[i].text[0]) {
@@ -444,6 +447,10 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
                 info->split_required = true;
             }
         }
+    } else if (c->depth == 2 && !strcmp(tag, "uses-split") && !info->uses_split_declared) {
+        info->uses_split_declared = true;
+        if (name && name->id == ATTR_NAME && name->type == 0x03 && strlen(name->text) < sizeof(info->uses_split))
+            mg_strlcpy(info->uses_split, name->text, sizeof(info->uses_split));
     } else if (!strcmp(tag, "uses-sdk")) {
         for (i = 0; i < nattrs; i++) {
             if (attrs[i].id == ATTR_MIN_SDK) info->min_sdk = (int)attrs[i].data;
@@ -611,8 +618,18 @@ static bool xml_walk(const u8 *xml, u32 size, const xml_walker *w)
     return true;
 }
 
-static void manifest_start(void *user, const char *tag, const attr *attrs, int nattrs) { start_element((manifest_ctx *)user, tag, attrs, nattrs); }
-static void manifest_end(void *user, const char *tag) { end_element((manifest_ctx *)user, tag); }
+static void manifest_start(void *user, const char *tag, const attr *attrs, int nattrs)
+{
+    manifest_ctx *c = (manifest_ctx *)user;
+    c->depth++;
+    start_element(c, tag, attrs, nattrs);
+}
+static void manifest_end(void *user, const char *tag)
+{
+    manifest_ctx *c = (manifest_ctx *)user;
+    end_element(c, tag);
+    c->depth--;
+}
 
 static bool parse_manifest(mg_apk_info *info, const arsc *res, const u8 *xml, u32 size)
 {
@@ -1161,12 +1178,52 @@ static const char *file_name(const char *path)
     return slash ? slash + 1 : path;
 }
 
+typedef struct split_dependency {
+    char name[96];
+    bool required;
+} split_dependency;
+
+static bool resolve_split_graph(mg_apk_info *info, const split_dependency *deps)
+{
+    int i, j;
+    for (i = 0; i < info->nsplits; i++) {
+        const char *name = info->splits[i];
+        for (j = 0; j < i; j++) if (!strcmp(info->splits[j], name)) {
+            snprintf(info->error, sizeof(info->error), "isolated split %.96s occurs more than once", name);
+            return false;
+        }
+    }
+    for (i = 0; i < info->nsplits; i++) {
+        const char *name = info->splits[i], *parent = deps[i].name;
+        info->split_parent[i] = -1;
+        if (!deps[i].required) continue;
+        for (j = 0; j < info->nsplits; j++)
+            if (info->split_feature[j] && !strcmp(info->splits[j], parent)) break;
+        if (j == info->nsplits) {
+            snprintf(info->error, sizeof(info->error), "isolated split %.96s references a missing feature: %.96s",
+                     name, *parent ? parent : "(empty name)");
+            return false;
+        }
+        info->split_parent[i] = j;
+    }
+    for (i = 0; i < info->nsplits; i++) {
+        int node = i, depth = 0;
+        while (node >= 0 && depth < info->nsplits) { node = info->split_parent[node]; depth++; }
+        if (node >= 0) {
+            snprintf(info->error, sizeof(info->error), "isolated split %.96s has a cyclic dependency", info->splits[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplits, const char *record_dir, mg_apk_info *info)
 {
     mg_zip *zips[1 + MG_APK_MAX_SPLITS];
     int given[1 + MG_APK_MAX_SPLITS];      /* for each archive read, 0 the base, or 1 + its place in `splits` */
     mg_apk_info *part = NULL;
     mg_bundle_record *record = NULL;
+    split_dependency *deps = NULL;
     u32 icon_score = 0, label_score = 0;
     int nz, k;
     zips[0] = (mg_zip *)mg_alloc(sizeof(mg_zip));
@@ -1176,6 +1233,8 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
     }
     nz = 1;
     given[0] = 0;
+    if (info->isolated_splits && nsplits > 0)
+        deps = (split_dependency *)mg_alloc(sizeof(*deps) * MG_APK_MAX_SPLITS);
     for (k = 0; k < nsplits; k++) {
         const char *name = file_name(splits[k]);
         if (nz > MG_APK_MAX_SPLITS) {
@@ -1197,10 +1256,33 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
             free(zips[nz]);
             continue;
         }
+        info->split_feature[info->nsplits] = part->feature_split;
+        info->split_parent[info->nsplits] = -1;
+        if (deps) {
+            split_dependency *dep = &deps[info->nsplits];
+            dep->required = part->feature_split ? part->uses_split_declared : part->config_for_split[0] != 0;
+            mg_strlcpy(dep->name, part->feature_split ? part->uses_split : part->config_for_split, sizeof(dep->name));
+        }
         mg_strlcpy(info->splits[info->nsplits++], part->split, sizeof(info->splits[0]));
+        if (!info->activity[0] && part->activity[0]) {
+            mg_strlcpy(info->activity, part->activity, sizeof(info->activity));
+            info->orientation = part->orientation;
+            if (!info->native_library[0])
+                mg_strlcpy(info->native_library, part->native_library, sizeof(info->native_library));
+            if (!info->func_name[0])
+                mg_strlcpy(info->func_name, part->func_name, sizeof(info->func_name));
+        }
         given[nz++] = k + 1;
     }
     free(part);
+    if (deps) {
+        bool valid = resolve_split_graph(info, deps);
+        free(deps);
+        if (!valid) {
+            for (k = 0; k < nz; k++) { mg_zip_close(zips[k]); free(zips[k]); }
+            return false;
+        }
+    }
     if (record_dir) {
         record = (mg_bundle_record *)mg_alloc(sizeof(*record));
         if (mg_bundle_record_read(record_dir, record)) {
@@ -2003,16 +2085,38 @@ bool megler_apk_adaptive_icon_splits(const char *apk_path, const char *splits_di
 #define ATTR_MIME_TYPE 0x01010026u
 #define ATTR_SCHEME 0x01010027u
 #define ATTR_HOST 0x01010028u
+#define ATTR_PORT 0x01010029u
+#define ATTR_PRIORITY 0x0101001cu
+#define ATTR_AUTO_VERIFY 0x010104eeu
+
+static const u32 acts_pattern_ids[2][5] = {
+    {0x0101002au, 0x0101002bu, 0x0101002cu, 0x01010620u, 0x0101061eu},
+    {0x010103e3u, 0x010103e4u, 0x010103e5u, 0x01010621u, 0x0101061fu}
+};
+static const char *const acts_pattern_kinds[] = {"literal", "prefix", "glob", "advanced", "suffix"};
+
+typedef struct acts_pattern {
+    int kind;
+    char text[200];
+} acts_pattern;
 
 typedef struct acts_ctx {
     char package[200];
+    char application_permission[200];
+    bool application_enabled;
     const icon_apks *apks;     /* every APK's resources, for the labels */
     mg_jbuf out, act, filters;  /* the description; the activity being read; its filters */
-    bool in_application, in_activity, in_filter, began, listed, exported_given, exported;
-    int nfilters;
+    mg_jbuf services;
+    bool in_application, in_activity, in_filter, began, listed, exported_given, exported, is_service;
+    bool split_pass, accepted_split;
+    int nfilters, nservices;
     /* the filter being read */
     char actions[16][160], categories[16][160], schemes[8][32], hosts[8][160], types[8][96];
     int nactions, ncategories, nschemes, nhosts, ntypes;
+    int ports[8], priority;
+    acts_pattern patterns[2][16];
+    int npatterns[2];
+    bool auto_verify, incomplete_data;
     /* the icons the app and its activities name, each once */
     u32 icons[64];
     int nicons;
@@ -2064,6 +2168,82 @@ static void acts_array(mg_jbuf *j, const char *key, const char *items, int n, si
     mg_jraw(j, "]");
 }
 
+static int acts_port(const acts_ctx *c, const attr *a)
+{
+    char text[32], *end;
+    long port;
+    if (a->type == 0x10 || a->type == 0x11) return a->data <= 65535 ? (int)a->data : -2;
+    acts_label(c, a, text, sizeof(text));
+    port = strtol(text, &end, 10);
+    return end != text && !*end && port >= 0 && port <= 65535 ? (int)port : -2;
+}
+
+static void acts_data(acts_ctx *c, const attr *attrs, int nattrs)
+{
+    char host[200] = "";
+    int i, port = -1;
+    bool has_host = false;
+    for (i = 0; i < nattrs; i++) {
+        const attr *a = &attrs[i];
+        char text[200];
+        int group, kind;
+        if (a->id == ATTR_PORT) { port = acts_port(c, a); continue; }
+        acts_label(c, a, text, sizeof(text));
+        if (a->id == ATTR_HOST) {
+            has_host = true;
+            mg_strlcpy(host, text, sizeof(host));
+        } else if (a->id == ATTR_SCHEME || a->id == ATTR_MIME_TYPE) {
+            bool scheme = a->id == ATTR_SCHEME;
+            int *n = scheme ? &c->nschemes : &c->ntypes;
+            size_t width = scheme ? sizeof(c->schemes[0]) : sizeof(c->types[0]);
+            int cap = scheme ? (int)MG_COUNT(c->schemes) : (int)MG_COUNT(c->types);
+            if (*n == cap || !text[0] || strlen(text) >= width) c->incomplete_data = true;
+            else {
+                mg_strlcpy(scheme ? c->schemes[*n] : c->types[*n], text, width);
+                (*n)++;
+            }
+        } else {
+            for (group = 0; group < 2; group++) for (kind = 0; kind < (int)MG_COUNT(acts_pattern_kinds); kind++) {
+                acts_pattern *part;
+                if (a->id != acts_pattern_ids[group][kind]) continue;
+                if (c->npatterns[group] == (int)MG_COUNT(c->patterns[group]) || strlen(text) >= sizeof(text) - 1
+                    || (!text[0] && a->type != 0x03)) {
+                    c->incomplete_data = true;
+                    continue;
+                }
+                part = &c->patterns[group][c->npatterns[group]++];
+                part->kind = kind;
+                mg_strlcpy(part->text, text, sizeof(part->text));
+            }
+        }
+    }
+    if (has_host) {
+        if (c->nhosts == (int)MG_COUNT(c->hosts) || !host[0] || strlen(host) >= sizeof(c->hosts[0])) c->incomplete_data = true;
+        else {
+            mg_strlcpy(c->hosts[c->nhosts], host, sizeof(c->hosts[0]));
+            c->ports[c->nhosts++] = port;
+        }
+    }
+}
+
+static void acts_patterns(mg_jbuf *j, const char *key, const acts_pattern *items, int n)
+{
+    int k;
+    if (!n) return;
+    mg_jkey(j, key, false);
+    mg_jraw(j, "[");
+    for (k = 0; k < n; k++) {
+        if (k) mg_jraw(j, ",");
+        mg_jraw(j, "{");
+        mg_jkey(j, "kind", true);
+        mg_jstr(j, acts_pattern_kinds[items[k].kind]);
+        mg_jkey(j, "value", false);
+        mg_jstr(j, items[k].text);
+        mg_jraw(j, "}");
+    }
+    mg_jraw(j, "]");
+}
+
 static void acts_start(void *user, const char *tag, const attr *attrs, int nattrs)
 {
     acts_ctx *c = (acts_ctx *)user;
@@ -2071,7 +2251,19 @@ static void acts_start(void *user, const char *tag, const attr *attrs, int nattr
     int i;
     for (i = 0; i < nattrs; i++)
         if (attrs[i].id == ATTR_NAME || (!attrs[i].id && !strcmp(attrs[i].name, "name"))) name = &attrs[i];
-    if (!strcmp(tag, "manifest")) {
+    if (c->split_pass && !strcmp(tag, "manifest")) {
+        const char *package = NULL, *split = NULL;
+        for (i = 0; i < nattrs; i++) {
+            if (attrs[i].id) continue;
+            if (!strcmp(attrs[i].name, "package")) package = attrs[i].text;
+            if (!strcmp(attrs[i].name, "split")) split = attrs[i].text;
+        }
+        c->accepted_split = package && !strcmp(package, c->package) && split && split[0];
+    } else if (c->split_pass && !c->accepted_split) {
+        return;
+    } else if (c->split_pass && !strcmp(tag, "application")) {
+        c->in_application = true;
+    } else if (!strcmp(tag, "manifest")) {
         for (i = 0; i < nattrs; i++)
             if (!attrs[i].id && !strcmp(attrs[i].name, "package")) mg_strlcpy(c->package, attrs[i].text, sizeof(c->package));
         mg_jraw(&c->out, "{");
@@ -2082,9 +2274,14 @@ static void acts_start(void *user, const char *tag, const attr *attrs, int nattr
         char label[200] = "";
         u32 icon = 0;
         c->in_application = true;
+        c->application_enabled = true;
         for (i = 0; i < nattrs; i++) {
             if (attrs[i].id == ATTR_LABEL) acts_label(c, &attrs[i], label, sizeof(label));
             if (attrs[i].id == ATTR_ICON && attrs[i].type == 0x01) icon = attrs[i].data;
+            if (attrs[i].id == ATTR_PERMISSION && attrs[i].type == 0x03)
+                mg_strlcpy(c->application_permission, attrs[i].text, sizeof(c->application_permission));
+            if (attrs[i].id == ATTR_ENABLED && attrs[i].type == 0x12)
+                c->application_enabled = attrs[i].data != 0;
         }
         mg_jkey(&c->out, "label", false);
         mg_jstr(&c->out, label);
@@ -2094,9 +2291,12 @@ static void acts_start(void *user, const char *tag, const attr *attrs, int nattr
         mg_jraw(&c->out, "[");
         acts_icon(c, icon);
         c->listed = true;
-    } else if (c->in_application && !c->in_activity && (!strcmp(tag, "activity") || !strcmp(tag, "activity-alias")) && name) {
+    } else if (c->in_application && !c->in_activity && (!strcmp(tag, "activity") || !strcmp(tag, "activity-alias") || !strcmp(tag, "service")) && name) {
         char text[200];
+        const char *permission = c->application_permission;
+        bool enabled = c->application_enabled;
         c->in_activity = true;
+        c->is_service = !strcmp(tag, "service");
         c->exported_given = false;
         c->nfilters = 0;
         jbuf_reset(&c->act);
@@ -2121,27 +2321,42 @@ static void acts_start(void *user, const char *tag, const attr *attrs, int nattr
                 mg_jint(&c->act, (long long)a->data);
                 acts_icon(c, a->data);
             } else if (a->id == ATTR_ENABLED && a->type == 0x12) {
-                mg_jkey(&c->act, "enabled", false);
-                mg_jraw(&c->act, a->data ? "true" : "false");
+                if (c->is_service) enabled = enabled && a->data != 0;
+                else {
+                    mg_jkey(&c->act, "enabled", false);
+                    mg_jraw(&c->act, a->data ? "true" : "false");
+                }
             } else if (a->id == ATTR_EXPORTED && a->type == 0x12) {
                 c->exported_given = true;
                 c->exported = a->data != 0;
+            } else if (a->id == ATTR_PERMISSION && c->is_service && a->type == 0x03)
+                permission = a->text;
+        }
+        if (c->is_service) {
+            mg_jkey(&c->act, "enabled", false);
+            mg_jraw(&c->act, enabled ? "true" : "false");
+            if (permission[0]) {
+                mg_jkey(&c->act, "permission", false);
+                mg_jstr(&c->act, permission);
             }
         }
     } else if (c->in_activity && !strcmp(tag, "intent-filter")) {
         c->in_filter = true;
         c->nactions = c->ncategories = c->nschemes = c->nhosts = c->ntypes = 0;
+        c->npatterns[0] = c->npatterns[1] = c->priority = 0;
+        c->auto_verify = c->incomplete_data = false;
+        for (i = 0; i < nattrs; i++) {
+            if (attrs[i].id == ATTR_PRIORITY && (attrs[i].type == 0x10 || attrs[i].type == 0x11))
+                c->priority = (int)(i32)attrs[i].data;
+            if (attrs[i].id == ATTR_AUTO_VERIFY && attrs[i].type == 0x12)
+                c->auto_verify = attrs[i].data != 0;
+        }
     } else if (c->in_filter && !strcmp(tag, "action") && name && c->nactions < (int)MG_COUNT(c->actions)) {
         mg_strlcpy(c->actions[c->nactions++], name->text, sizeof(c->actions[0]));
     } else if (c->in_filter && !strcmp(tag, "category") && name && c->ncategories < (int)MG_COUNT(c->categories)) {
         mg_strlcpy(c->categories[c->ncategories++], name->text, sizeof(c->categories[0]));
     } else if (c->in_filter && !strcmp(tag, "data")) {
-        for (i = 0; i < nattrs; i++) {
-            const attr *a = &attrs[i];
-            if (a->id == ATTR_SCHEME && c->nschemes < (int)MG_COUNT(c->schemes)) mg_strlcpy(c->schemes[c->nschemes++], a->text, sizeof(c->schemes[0]));
-            if (a->id == ATTR_HOST && c->nhosts < (int)MG_COUNT(c->hosts)) mg_strlcpy(c->hosts[c->nhosts++], a->text, sizeof(c->hosts[0]));
-            if (a->id == ATTR_MIME_TYPE && c->ntypes < (int)MG_COUNT(c->types)) mg_strlcpy(c->types[c->ntypes++], a->text, sizeof(c->types[0]));
-        }
+        acts_data(c, attrs, nattrs);
     }
 }
 
@@ -2160,19 +2375,46 @@ static void acts_end(void *user, const char *tag)
         acts_array(j, "schemes", c->schemes[0], c->nschemes, sizeof(c->schemes[0]));
         acts_array(j, "hosts", c->hosts[0], c->nhosts, sizeof(c->hosts[0]));
         acts_array(j, "types", c->types[0], c->ntypes, sizeof(c->types[0]));
+        if (c->nhosts) {
+            int k;
+            mg_jkey(j, "ports", false);
+            mg_jraw(j, "[");
+            for (k = 0; k < c->nhosts; k++) {
+                if (k) mg_jraw(j, ",");
+                mg_jint(j, c->ports[k]);
+            }
+            mg_jraw(j, "]");
+        }
+        acts_patterns(j, "paths", c->patterns[0], c->npatterns[0]);
+        acts_patterns(j, "ssps", c->patterns[1], c->npatterns[1]);
+        if (c->priority) {
+            mg_jkey(j, "priority", false);
+            mg_jint(j, c->priority);
+        }
+        if (c->auto_verify) {
+            mg_jkey(j, "autoVerify", false);
+            mg_jraw(j, "true");
+        }
+        if (c->incomplete_data) {
+            mg_jkey(j, "incompleteData", false);
+            mg_jraw(j, "true");
+        }
         mg_jraw(j, "}");
-    } else if ((!strcmp(tag, "activity") || !strcmp(tag, "activity-alias")) && c->in_activity) {
+    } else if ((!strcmp(tag, "activity") || !strcmp(tag, "activity-alias") || !strcmp(tag, "service")) && c->in_activity &&
+               c->is_service == !strcmp(tag, "service")) {
+        bool exported = c->exported_given ? c->exported : c->nfilters > 0;
+        mg_jbuf *j = c->is_service ? &c->services : &c->out;
         c->in_activity = false;
-        if (c->out.s && c->out.s[c->out.n - 1] != '[') mg_jraw(&c->out, ",");
-        mg_jraw(&c->out, "{");
-        mg_jraw(&c->out, c->act.s ? c->act.s : "");
-        /* Not said: exported when it has a filter, as Android before 12 has it. */
-        mg_jkey(&c->out, "exported", false);
-        mg_jraw(&c->out, (c->exported_given ? c->exported : c->nfilters > 0) ? "true" : "false");
-        mg_jkey(&c->out, "filters", false);
-        mg_jraw(&c->out, "[");
-        mg_jraw(&c->out, c->filters.s ? c->filters.s : "");
-        mg_jraw(&c->out, "]}");
+        if (c->is_service && !exported) return;
+        if (c->is_service ? c->nservices++ > 0 : (c->out.s && c->out.s[c->out.n - 1] != '[')) mg_jraw(j, ",");
+        mg_jraw(j, "{");
+        mg_jraw(j, c->act.s ? c->act.s : "");
+        mg_jkey(j, "exported", false);
+        mg_jraw(j, exported ? "true" : "false");
+        mg_jkey(j, "filters", false);
+        mg_jraw(j, "[");
+        mg_jraw(j, c->filters.s ? c->filters.s : "");
+        mg_jraw(j, "]}");
     } else if (!strcmp(tag, "application")) {
         c->in_application = false;
     }
@@ -2357,7 +2599,8 @@ bool megler_apk_describe_activities(const char *apk_path, const char *splits_dir
     int n = mg_apk_list_splits(splits_dir, &splits), k;
     icon_apks *a = apks_open(apk_path, splits, n);
     acts_ctx *c = (acts_ctx *)mg_alloc(sizeof(*c));
-    const mg_zip_entry *me = a->n ? mg_zip_find(&a->zips[0], "AndroidManifest.xml") : NULL;
+    const mg_zip_entry *me = a->n && !strcmp(a->zips[0].path, apk_path)
+                            ? mg_zip_find(&a->zips[0], "AndroidManifest.xml") : NULL;
     size_t msize = 0;
     u8 *manifest = me ? mg_zip_read(&a->zips[0], me, 16u << 20, &msize) : NULL;
     xml_walker w;
@@ -2368,6 +2611,16 @@ bool megler_apk_describe_activities(const char *apk_path, const char *splits_dir
     w.end = acts_end;
     w.user = c;
     if (manifest && xml_walk(manifest, (u32)msize, &w) && c->began) {
+        for (k = 1; c->listed && k < a->n; k++) {
+            const mg_zip_entry *entry = mg_zip_find(&a->zips[k], "AndroidManifest.xml");
+            size_t size = 0;
+            u8 *split = entry ? mg_zip_read(&a->zips[k], entry, 16u << 20, &size) : NULL;
+            c->split_pass = true;
+            c->accepted_split = c->in_application = c->in_activity = c->in_filter = false;
+            if (!split || !xml_walk(split, (u32)size, &w) || !c->accepted_split)
+                mg_warn("apk: ignoring %s in activity description: not a readable split of %s", a->zips[k].path, c->package);
+            free(split);
+        }
         if (!c->listed) {
             mg_jkey(&c->out, "activities", false);
             mg_jraw(&c->out, "[");
@@ -2380,6 +2633,22 @@ bool megler_apk_describe_activities(const char *apk_path, const char *splits_dir
         mg_path_mkdirs(out_dir);
         path = mg_sprintf("%s/activities.json", out_dir);
         ok = mg_file_write_all(path, c->out.s, c->out.n);
+        free(path);
+        path = mg_sprintf("%s/services.json", out_dir);
+        if (ok && c->nservices) {
+            mg_jbuf s = {0};
+            mg_jraw(&s, "{");
+            mg_jkey(&s, "package", true);
+            mg_jstr(&s, c->package);
+            mg_jkey(&s, "services", false);
+            mg_jraw(&s, "[");
+            mg_jraw(&s, c->services.s);
+            mg_jraw(&s, "]}");
+            ok = mg_file_write_all(path, s.s, s.n);
+            jbuf_reset(&s);
+        } else {
+            mg_path_remove(path, NULL);
+        }
         free(path);
         for (k = 0; ok && k < c->nicons; k++) {
             size_t size = 0;
@@ -2395,6 +2664,7 @@ bool megler_apk_describe_activities(const char *apk_path, const char *splits_dir
     jbuf_reset(&c->out);
     jbuf_reset(&c->act);
     jbuf_reset(&c->filters);
+    jbuf_reset(&c->services);
     free(c);
     apks_close(a);
     mg_apk_free_list(splits, n);

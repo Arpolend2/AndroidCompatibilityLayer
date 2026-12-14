@@ -76,6 +76,7 @@ static mg_lock g_lock = MG_LOCK_INIT;
 
 static struct {
     bool bgra, es1;
+    const char *renderer, *vendor;
     mg_gl_standin_stats stats;
     struct { bool alive; u32 type; char *source; } shaders[MAX_OBJECTS];
     struct {
@@ -1175,8 +1176,8 @@ static MG_GLAPI const u8 *g_GetString(u32 name)
 {
     if (!t_ctx) return NULL;
     switch (name) {
-    case GL_VENDOR: return (const u8 *)"Megler";
-    case GL_RENDERER: return (const u8 *)"stand-in for OpenGL ES";
+    case GL_VENDOR: return (const u8 *)(S.vendor ? S.vendor : "Megler");
+    case GL_RENDERER: return (const u8 *)(S.renderer ? S.renderer : "stand-in for OpenGL ES");
     case GL_VERSION:
         return (const u8 *)(t_ctx->version >= 3 ? "OpenGL ES 3.0 (stand-in)" : t_ctx->version == 2 ? "OpenGL ES 2.0 (stand-in)" : "OpenGL ES-CM 1.1 (stand-in)");
     case GL_SHADING_LANGUAGE_VERSION: return (const u8 *)"OpenGL ES GLSL ES 1.00 (stand-in)";
@@ -1354,6 +1355,7 @@ static void *complete_fn(const char *name)
 }
 
 void mg_gl_standin_set_complete(bool on) { g_complete = on; }
+void mg_gl_standin_set_identity(const char *renderer, const char *vendor) { S.renderer = renderer; S.vendor = vendor; }
 
 /* ------------------------------------------------------------- the table */
 

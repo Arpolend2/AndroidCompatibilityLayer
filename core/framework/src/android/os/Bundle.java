@@ -25,6 +25,7 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     public ClassLoader getClassLoader() { return mLoader; }
     public boolean hasFileDescriptors() { return false; }
     public void putAll(Bundle b) { if (b != null) map.putAll(b.map); }
+    @Override public void putObject(String key, Object value) { super.putObject(key, value); }
     public void putByte(String k, byte v) { map.put(k, v); }
     public byte getByte(String k) { return getByte(k, (byte) 0); }
     public Byte getByte(String k, byte d) { Object v = map.get(k); return v instanceof Byte ? (Byte) v : d; }
@@ -45,7 +46,12 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     public <T> T getParcelable(String k, Class<T> c) { Object v = map.get(k); return c.isInstance(v) ? c.cast(v) : null; }
     public void putParcelableArray(String k, Parcelable[] v) { map.put(k, v); }
     public Parcelable[] getParcelableArray(String k) { Object v = map.get(k); return v instanceof Parcelable[] ? (Parcelable[]) v : null; }
-    @SuppressWarnings("unchecked") public <T> T[] getParcelableArray(String k, Class<T> c) { return (T[]) map.get(k); }
+    @SuppressWarnings("unchecked")
+    public <T> T[] getParcelableArray(String k, Class<T> c) {
+        java.util.Objects.requireNonNull(c, "clazz");
+        Parcelable[] v = getParcelableArray(k);
+        return v != null && c.isAssignableFrom(v.getClass().getComponentType()) ? (T[]) v : null;
+    }
     public void putParcelableArrayList(String k, ArrayList<? extends Parcelable> v) { map.put(k, v); }
     @SuppressWarnings("unchecked") public <T extends Parcelable> ArrayList<T> getParcelableArrayList(String k) { Object v = map.get(k); return v instanceof ArrayList ? (ArrayList<T>) v : null; }
     @SuppressWarnings("unchecked") public <T> ArrayList<T> getParcelableArrayList(String k, Class<? extends T> c) { Object v = map.get(k); return v instanceof ArrayList ? (ArrayList<T>) v : null; }
@@ -99,7 +105,6 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
     public int hasBinders() { return 0; }
     public boolean hasIntent() { return false; }
     public void putIBinder(java.lang.String p0, android.os.IBinder p1) {}
-    public void putObject(java.lang.String p0, java.lang.Object p1) {}
     public void putParcelableList(java.lang.String p0, java.util.List p1) {}
     public boolean setAllowFds(boolean p0) { return false; }
     public void setDefusable(boolean p0) {}

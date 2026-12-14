@@ -41,6 +41,7 @@
 // And disableWebView is said in the log and left undone: here one process is an app's processes and its services' too.
 package android.webkit;
 
+import android.app.ActivityThread;
 import android.app.AppGlobals;
 import android.app.Application;
 import android.content.pm.ApplicationInfo;
@@ -62,6 +63,7 @@ import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 
 /**
  * Top level factory, used creating all the main WebView implementation classes.
@@ -87,7 +89,11 @@ public final class WebViewFactory {
     private static PackageInfo sPackageInfo;
     private static Boolean sWebViewSupported;
     private static boolean sWebViewDisabled;
-    private static String sDataDirectorySuffix; // stored here so it can be set without loading WV
+    private static final HashMap<String, String> sPendingSuffixes = new HashMap<>();
+    private static boolean sProviderStarting;
+    private static String sProviderProcess;
+    private static String sDataDirectorySuffix;
+    private static boolean sReportedOtherProcess;
 
     // Error codes for loadWebViewNativeLibraryFromPackage
     public static final int LIBLOAD_SUCCESS = 0;
@@ -199,6 +205,7 @@ public final class WebViewFactory {
 
     /** The CEF-linked host advertises availability before starting the Android runtime. */
     static boolean isWebViewSupported() {
+        if (!megler.NativeUi.enabled()) return new File(WEBVIEW_APK).isFile();
         return megler.Native.webViewAvailable();
     }
 
@@ -211,10 +218,7 @@ public final class WebViewFactory {
      */
     static void disableWebView() {
         synchronized (sProviderLock) {
-            if (sProviderInstance != null) {
-                throw new IllegalStateException(
-                        "Can't disable WebView: WebView already initialized");
-            }
+            if (!canConfigureProvider(ActivityThread.currentProcessName(), "disable WebView")) return;
         }
         android.util.Log.w(LOGTAG, "WebView.disableWebView(): left enabled, as the process that asks is this one, which others share here", new Throwable());
     }
@@ -224,16 +228,25 @@ public final class WebViewFactory {
      */
     static void setDataDirectorySuffix(String suffix) {
         synchronized (sProviderLock) {
-            if (sProviderInstance != null) {
-                throw new IllegalStateException(
-                        "Can't set data directory suffix: WebView already initialized");
-            }
+            String process = ActivityThread.currentProcessName();
+            boolean canConfigure = canConfigureProvider(process, "set data directory suffix");
             if (suffix.indexOf(File.separatorChar) >= 0) {
                 throw new IllegalArgumentException("Suffix " + suffix
                                                    + " contains a path separator");
             }
-            sDataDirectorySuffix = suffix;
+            if (canConfigure) sPendingSuffixes.put(process, suffix);
         }
+    }
+
+    private static boolean canConfigureProvider(String process, String operation) {
+        if (sProviderInstance == null && !sProviderStarting) return true;
+        if (process == null || sProviderProcess == null || sProviderProcess.equals(process))
+            throw new IllegalStateException("Can't " + operation + ": WebView already initialized");
+        if (!sReportedOtherProcess) {
+            sReportedOtherProcess = true;
+            Log.i(LOGTAG, "ACL WebView: kept the active provider when another guest process configured WebView");
+        }
+        return false;
     }
 
     /**
@@ -241,7 +254,8 @@ public final class WebViewFactory {
      */
     static String getDataDirectorySuffix() {
         synchronized (sProviderLock) {
-            return sDataDirectorySuffix;
+            return sProviderStarting || sProviderInstance != null ? sDataDirectorySuffix
+                    : sPendingSuffixes.get(ActivityThread.currentProcessName());
         }
     }
 
@@ -267,7 +281,8 @@ public final class WebViewFactory {
     static PackageInfo getCurrentWebViewPackage() {
         synchronized (sProviderLock) {
             if (sPackageInfo != null) return sPackageInfo;
-            if (!isWebViewSupported()) return null;
+            // Android WebView mode: the package is known once its APK has been read by getProviderClass.
+            if (!megler.NativeUi.enabled() || !isWebViewSupported()) return null;
             PackageInfo info = new PackageInfo();
             info.packageName = "ru.auroraos.webview";
             info.versionName = megler.Native.webViewEngineVersion();
@@ -287,6 +302,7 @@ public final class WebViewFactory {
      * the WebView package's version; once the WebView is loaded it is asked, as on Android.
      */
     static String meglerDefaultUserAgent(android.content.Context context) {
+        if (!megler.NativeUi.enabled()) return getProvider().getStatics().getDefaultUserAgent(context);
         return AuroraWebSettings.defaultUserAgent();
     }
 
@@ -327,6 +343,7 @@ public final class WebViewFactory {
      */
     public static int loadWebViewNativeLibraryFromPackage(String packageName,
                                                           ClassLoader clazzLoader) {
+        if (!megler.NativeUi.enabled()) return loadChromiumNativeLibraryFromPackage(packageName, clazzLoader);
         PackageInfo nativePackage = getCurrentWebViewPackage();
         return nativePackage != null && nativePackage.packageName.equals(packageName)
                 ? LIBLOAD_SUCCESS : LIBLOAD_WRONG_PACKAGE_NAME;
@@ -350,17 +367,34 @@ public final class WebViewFactory {
     static WebViewFactoryProvider getProvider() {
         synchronized (sProviderLock) {
             if (sProviderInstance != null) return sProviderInstance;
-            if (!isWebViewSupported())
-                throw new UnsupportedOperationException("Native Aurora WebView host is unavailable");
-            sTimestamps.mWebViewLoadStart = SystemClock.uptimeMillis();
-            sPackageInfo = getCurrentWebViewPackage();
-            sProviderInstance = new AuroraWebViewFactoryProvider();
-            Log.i(LOGTAG, "Native WebView: Aurora provider selected; Android Chromium is not loaded");
-            return sProviderInstance;
+            if (sProviderStarting) throw new IllegalStateException("Recursive WebView provider initialization");
+            sProviderProcess = ActivityThread.currentProcessName();
+            sDataDirectorySuffix = sPendingSuffixes.get(sProviderProcess);
+            sProviderStarting = true;
+            try {
+                if (!megler.NativeUi.enabled()) {
+                    Log.i(LOGTAG, "ACL native-ui off: Android Chromium WebView provider selected (" + WEBVIEW_APK + ")");
+                    return getChromiumProvider();
+                }
+                if (!isWebViewSupported())
+                    throw new UnsupportedOperationException("Native Aurora WebView host is unavailable");
+                sTimestamps.mWebViewLoadStart = SystemClock.uptimeMillis();
+                sPackageInfo = getCurrentWebViewPackage();
+                sProviderInstance = new AuroraWebViewFactoryProvider();
+                Log.i(LOGTAG, "Native WebView: Aurora provider selected; Android Chromium is not loaded");
+                return sProviderInstance;
+            } finally {
+                sProviderStarting = false;
+                if (sProviderInstance != null) sPendingSuffixes.clear();
+                else {
+                    sProviderProcess = null;
+                    sDataDirectorySuffix = null;
+                }
+            }
         }
     }
 
-    // Kept for the legacy implementation, not used as a fallback for a failed native browser.
+    // The legacy implementation, chosen only by the "Android elements only" setting; never a fallback for a failed native browser.
     private static WebViewFactoryProvider getChromiumProvider() {
         synchronized (sProviderLock) {
             // For now the main purpose of this function (and the factory abstraction) is to keep

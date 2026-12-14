@@ -92,21 +92,30 @@ class RuntimeAbiTests(unittest.TestCase):
         (shared / ".standalone-abi").write_text("test")
         webview = shared / "app/webview/webview.apk"
         with mock.patch.object(verify.subprocess, "check_output",
-                               side_effect=["(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so", ""]):
+                               side_effect=["", "(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so", ""]):
             with self.assertRaisesRegex(ValueError, "armv7hl Android WebView APK was not staged"):
                 verify.check_stage(prefix, "armv7hl", marker, "readelf")
         webview.parent.mkdir(parents=True)
         with zipfile.ZipFile(str(webview), "w") as apk:
             apk.writestr("lib/arm64-v8a/libwebview.so", b"native")
         with mock.patch.object(verify.subprocess, "check_output",
-                               side_effect=["(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so", ""]):
+                               side_effect=["", "(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so", ""]):
             with self.assertRaisesRegex(ValueError, "foreign Android ABIs"):
                 verify.check_stage(prefix, "armv7hl", marker, "readelf")
         with zipfile.ZipFile(str(webview), "w") as apk:
             apk.writestr("lib/armeabi-v7a/libwebview.so", b"native")
         with mock.patch.object(verify.subprocess, "check_output",
-                               side_effect=["(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so", ""]):
+                               side_effect=["", "(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so", ""]):
             verify.check_stage(prefix, "armv7hl", marker, "readelf")
+
+    def test_manager_rejects_versioned_missing_webview_metaobject(self):
+        symbol = verify.IRENDERING_METAOBJECT
+        line = "224: 00000000 0 OBJECT GLOBAL DEFAULT UND {}@VERSION (2)\n".format(symbol)
+        with mock.patch.object(verify.subprocess, "check_output", return_value=line):
+            with self.assertRaisesRegex(ValueError, "imports IRendering::staticMetaObject"):
+                verify.check_manager_symbols("manager", "readelf")
+        with mock.patch.object(verify.subprocess, "check_output", return_value=line.replace("UND", "12")):
+            verify.check_manager_symbols("manager", "readelf")
 
     def test_android_softfp_is_not_an_aurora_hardfloat_sdk(self):
         path = self.root / "lib/libjavacore.so"

@@ -23,8 +23,11 @@
 static megler_run_config config{};
 static megler_audio_host output{};
 static std::atomic<bool> heard{false};
+static std::atomic<bool> ended{false};
+static std::atomic<int> writes{0};
 
 extern "C" const megler_run_config *mg_run_config() { return &config; }
+extern "C" bool mg_run_over() { return ended.load(); }
 extern "C" bool mg_flag(const char *) { return false; }
 extern "C" const char *megler_data_dir() { return ""; }
 extern "C" mg_addr mg_code_entry(mg_addr fn) { return fn; }
@@ -32,6 +35,7 @@ extern "C" mg_addr mg_code_entry(mg_addr fn) { return fn; }
 static bool MEGLER_CB openOutput(void *, int rate) { return output.open(output.user, rate); }
 static void MEGLER_CB writeOutput(void *, const int16_t *samples, int frames)
 {
+    ++writes;
     for (int i = 0; i < frames * 2; ++i) if (samples[i]) { heard = true; break; }
     output.write(output.user, samples, frames);
 }
@@ -88,10 +92,17 @@ int main(int argc, char **argv)
     CHECK(totalFrames > 18000);
     for (int i = 0; i < 200 && !heard; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(heard);
+    CHECK(mg_audio_heard_within(10000));
     CHECK(mg_pcm_position(stream) > 0);
     mg_pcm_close(stream);
     mg_mcodec_destroy(codec);
     mg_java_media_set_host(nullptr);
+    ended = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const int writesAfterEnd = writes.load();
+    CHECK(writesAfterEnd > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(writes.load() == writesAfterEnd);
     bridge->shutdown();
     std::puts("MP3 MediaCodec PCM reached the mixer and Aurora output callback");
     return 0;

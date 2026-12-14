@@ -42,10 +42,19 @@ public final class Parcel {
     private final java.util.TreeSet<Integer> mObjectPositions = new java.util.TreeSet<>();
     private boolean mDeferFdReturns;
     private final java.util.IdentityHashMap<ParcelFileDescriptor, Boolean> mReturnedFds = new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<ParcelFileDescriptor, Boolean> mOwnedReplyFds = new java.util.IdentityHashMap<>();
     private Parcel() {}
     public static Parcel obtain() { return new Parcel(); }
     public static Parcel obtain(IBinder b) { return new Parcel(); }
-    public void recycle() { mSize = 0; mPos = 0; clearObjects(); mObjectPositions.clear(); mReturnedFds.clear(); mDeferFdReturns = false; }
+    public void recycle() {
+        mSize = 0; mPos = 0; clearObjects(); mObjectPositions.clear(); mReturnedFds.clear();
+        for (ParcelFileDescriptor fd : mOwnedReplyFds.keySet()) {
+            try { fd.closeWithError("Binder descriptor transfer failed"); }
+            catch (java.io.IOException e) { System.err.println("Parcel reply descriptor close failed"); }
+        }
+        mOwnedReplyFds.clear();
+        mDeferFdReturns = false;
+    }
     public int dataSize() { return mSize; }
     public int dataAvail() { return Math.max(0, mSize - mPos); }
     public int dataPosition() { return mPos; }
@@ -103,6 +112,44 @@ public final class Parcel {
     public void marshall(java.nio.ByteBuffer b) { b.put(marshall()); }
     public void unmarshall(byte[] d, int off, int len) { grow(len); System.arraycopy(d, off, mBuf, 0, len); mSize = len; mPos = 0; unmarshalled(); }
     public void unmarshall(java.nio.ByteBuffer b) { int len = b.remaining(); grow(len); b.get(mBuf, 0, len); mSize = len; mPos = 0; unmarshalled(); }
+    // Cross-process SafeParcel payloads must not use the local object-table trailer.
+    public byte[] meglerMarshallDataOnly() {
+        if (!mObjectPositions.isEmpty()) throw new BadParcelableException("Parcel contains object references");
+        return java.util.Arrays.copyOf(mBuf, mSize);
+    }
+    public void meglerUnmarshallDataOnly(byte[] bytes) {
+        clearObjects();
+        mObjectPositions.clear();
+        grow(bytes.length);
+        System.arraycopy(bytes, 0, mBuf, 0, bytes.length);
+        mSize = bytes.length;
+        mPos = 0;
+    }
+    public byte[] meglerBytes() { return java.util.Arrays.copyOf(mBuf, mSize); }
+    public Object[] meglerObjects() {
+        Object[] objects = mObjects.toArray();
+        for (int i = 0; i < objects.length; i++) {
+            if (objects[i] instanceof ParcelableWithFlags) objects[i] = ((ParcelableWithFlags) objects[i]).value;
+            else if (objects[i] instanceof ParcelableArrayWithFlags) objects[i] = ((ParcelableArrayWithFlags) objects[i]).value;
+            else if (objects[i] instanceof OwnedFileDescriptor) objects[i] = ((OwnedFileDescriptor) objects[i]).value;
+        }
+        return objects;
+    }
+    public void meglerRestore(byte[] bytes, Object[] objects) {
+        clearObjects();
+        mObjectPositions.clear();
+        grow(bytes.length);
+        System.arraycopy(bytes, 0, mBuf, 0, bytes.length);
+        mSize = bytes.length;
+        mPos = 0;
+        if (objects != null) mObjects.addAll(java.util.Arrays.asList(objects));
+        // Upstream Flat carries raw bytes and the table, not this port's object-position metadata.
+        for (int at = 0; at + 8 <= mSize; at++)
+            if (word(mBuf, at) == OBJECT) {
+                int index = word(mBuf, at + 4);
+                if (index >= -1 && index < mObjects.size()) mObjectPositions.add(at);
+            }
+    }
     /* The table of the bytes just unmarshalled: what their trailer names, the trailer taken off; none without one. */
     private void unmarshalled() {
         clearObjects();
@@ -353,6 +400,9 @@ public final class Parcel {
         }
     }
     public void meglerEnableDeferredFdReturns() { mDeferFdReturns = true; }
+    public void meglerOwnReplyFd(ParcelFileDescriptor fd) {
+        if (mDeferFdReturns) mOwnedReplyFds.put(fd, Boolean.TRUE);
+    }
     public boolean meglerDeferFdReturn(ParcelFileDescriptor fd) {
         if (!mDeferFdReturns) return false;
         mReturnedFds.put(fd, Boolean.TRUE);
@@ -537,7 +587,7 @@ public final class Parcel {
             if (itemKind != -1) kind = itemKind;
         }
         count[0] += length;
-        out.writeByte(17); out.writeByte(kind == 1 ? 1 : 0); out.writeInt(length);
+        out.writeByte(17); out.writeByte(kind < 0 ? 0 : kind); out.writeInt(length);
         for (Object item : list) {
             out.writeBoolean(item != null);
             if (item != null) {
@@ -557,7 +607,11 @@ public final class Parcel {
         for (int i = 0; i < length; i++) {
             int present = in.readUnsignedByte();
             if (present > 1) throw new IllegalArgumentException("Invalid Binder list element");
-            Object item = present == 0 ? null : kind == 0 ? readWireString(in) : Integer.valueOf(in.readInt());
+            Object item = null;
+            if (present != 0) {
+                if (kind == 1) item = Integer.valueOf(in.readInt());
+                else item = readWireString(in);
+            }
             if (!validateOnly) list.add(item);
         }
         return list;
@@ -933,7 +987,7 @@ public final class Parcel {
             for (int i = 0; i < listLength; i++) {
                 int present = in.readUnsignedByte();
                 if (present > 1) throw new java.io.IOException("Invalid encoded Binder list element");
-                if (present != 0) skipWire(in, listKind == 0 ? in.readInt() : 4);
+                if (present != 0) skipWire(in, listKind == 1 ? 4 : in.readInt());
             }
             return;
         case 7:
@@ -1116,8 +1170,17 @@ public final class Parcel {
     public <T extends Parcelable> List<T> readParcelableList(List<T> o, ClassLoader l) { List<T> v = (List<T>) readObj(); o.clear(); if (v != null) for (T t : v) o.add((T) adapt(t, l)); return o; }
     public List readParcelableList(List o, ClassLoader l, Class c) { return readParcelableList(o, l); }
     public void writeSerializable(java.io.Serializable s) { writeObj(s); }
-    public java.io.Serializable readSerializable() { return (java.io.Serializable) readObj(); }
-    public Object readSerializable(ClassLoader l, Class c) { return readObj(); }
+    public java.io.Serializable readSerializable() {
+        return (java.io.Serializable) adaptSerializable(readObj(), dalvik.system.VMStack.getClosestUserClassLoader());
+    }
+    public Object readSerializable(ClassLoader l, Class c) {
+        if (l == null && c != null) l = c.getClassLoader();
+        if (l == null) l = dalvik.system.VMStack.getClosestUserClassLoader();
+        Object value = adaptSerializable(readObj(), l);
+        if (value != null && (!(value instanceof java.io.Serializable) || (c != null && !c.isInstance(value))))
+            throw new BadParcelableException("Unexpected Serializable type: " + value.getClass().getName());
+        return value;
+    }
     public void writeValue(Object v) { writeObj(v); } public void writeValue(int type, Object v) { writeObj(v); }
     public Object readValue(ClassLoader l) {
         Object v = readObj();
@@ -1296,6 +1359,7 @@ public final class Parcel {
     private <T> ArrayList<T> writtenList(Parcelable.Creator<T> c) {
         int n = readInt();
         if (n < 0) return null;
+        if (n > dataAvail() / 4) throw new BadParcelableException("Invalid typed list size");
         ArrayList<T> out = new ArrayList<>(n);
         for (int i = 0; i < n; i++) out.add(readTypedObject(c));
         return out;
@@ -1345,12 +1409,56 @@ public final class Parcel {
                 return ((Parcelable.ClassLoaderCreator<?>) c).createFromParcel(value.data, loader);
             return c.createFromParcel(value.data);
         }
-        if (!(o instanceof Parcelable) || l == null) return o;
+        if (!(o instanceof Parcelable)) return adaptSerializable(o, l);
+        if (l == null) return o;
         Class<?> have = o.getClass();
         ClassLoader own = have.getClassLoader();
         if (own == null || own == l) return o;
         Parcelable.Creator<?> c = creator(have.getName(), l);
         return c == null ? o : adapt(o, c);
+    }
+
+    // Reconstitute a live in-process object only when the reader defines a different class of the same name.
+    // The wire codec neither accepts Serializable bytes nor calls this helper recursively on wire values.
+    private static Object adaptSerializable(Object value, ClassLoader loader) {
+        if (!(value instanceof java.io.Serializable) || loader == null) return value;
+        Class<?> source = value.getClass();
+        if (source.getClassLoader() == null || source.getClassLoader() == loader) return value;
+        final Class<?> target;
+        try {
+            target = Class.forName(source.getName(), false, loader);
+        } catch (ClassNotFoundException e) {
+            throw new BadParcelableException(e);
+        }
+        if (target == source) return value;
+        if (!java.io.Serializable.class.isAssignableFrom(target))
+            throw new BadParcelableException("Reader's class is not Serializable: " + target.getName());
+        try {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(bytes)) {
+                out.writeObject(value);
+            }
+            try (java.io.ObjectInputStream in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray())) {
+                @Override protected Class<?> resolveClass(java.io.ObjectStreamClass descriptor)
+                        throws java.io.IOException, ClassNotFoundException {
+                    String name = descriptor.getName();
+                    switch (name) {
+                    case "boolean": case "byte": case "char": case "short": case "int":
+                    case "long": case "float": case "double": case "void":
+                        return super.resolveClass(descriptor);
+                    default:
+                        return Class.forName(name, false, loader);
+                    }
+                }
+            }) {
+                Object copy = in.readObject();
+                if (!target.isInstance(copy))
+                    throw new BadParcelableException("Serializable resolved to an unexpected type: " + target.getName());
+                return copy;
+            }
+        } catch (java.io.IOException | ClassNotFoundException e) {
+            throw new BadParcelableException(e);
+        }
     }
     private static Parcelable.Creator<?> creator(String name, ClassLoader l) {
         try {

@@ -49,6 +49,7 @@ public:
     void releaseChannelById(quint64 channelId);
     void revokeAllChannels();
     void refreshProviderSetting();
+    bool setChannelRequestsEnabled(bool enabled, QString *error);
 
 private:
     struct Channel {
@@ -64,6 +65,7 @@ private:
 
     QDBusConnection m_bus;
     bool m_registered = false;
+    bool m_channelRequestsEnabled = true;
     int m_pendingIdentifications = 0;
     int m_nextVirtualPid = 50000;
     QHash<QString, int> m_virtualPids;

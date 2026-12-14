@@ -141,6 +141,17 @@ bool SharedMicrogProviderObject::clearBackend(QString *error)
     return true;
 }
 
+bool SharedMicrogProviderObject::setChannelRequestsEnabled(bool enabled, QString *error)
+{
+    if (error) error->clear();
+    if (!enabled && !m_channels.isEmpty()) {
+        if (error) *error = QStringLiteral("Cannot pause shared microG while app channels are active.");
+        return false;
+    }
+    m_channelRequestsEnabled = enabled;
+    return true;
+}
+
 bool SharedMicrogProviderObject::start(QString *error)
 {
     if (error) error->clear();
@@ -246,6 +257,11 @@ void SharedMicrogProviderObject::openChannel(const QDBusMessage &message, const 
                                             const QByteArray &appMetadata, int uid, int pid,
                                             bool withIdentity)
 {
+    if (!m_channelRequestsEnabled) {
+        sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed,
+            QStringLiteral("The shared microG vault is temporarily in use by its settings screen.")));
+        return;
+    }
     QString provider, error;
     if (!readProviderSetting(&provider, &error)) {
         sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed, error));
@@ -341,7 +357,8 @@ bool SharedMicrogProviderObject::handleMessage(const QDBusMessage &message, cons
     }
     if (message.member() == QLatin1String("EnsureWorker")) {
         QString provider, error;
-        if (!readProviderSetting(&provider, &error) || provider != QLatin1String("microg") ||
+        if (!m_channelRequestsEnabled ||
+            !readProviderSetting(&provider, &error) || provider != QLatin1String("microg") ||
             !m_workerCheckHandler || !m_workerCheckHandler(&error)) {
             if (error.isEmpty()) error = QStringLiteral("The shared microG worker is unavailable.");
             connection.send(message.createErrorReply(QDBusError::Failed, error));

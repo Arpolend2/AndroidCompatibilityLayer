@@ -193,6 +193,44 @@ static bool add_dex_file(const char *path, bool boot)
 
 bool mg_dvm_add_dex_file(const char *path) { return add_dex_file(path, !g_dvm.running); }
 
+#define MAX_APP_LIBRARIES 4
+static struct { u8 *data; size_t size; char label[64]; } g_app_libraries[MAX_APP_LIBRARIES];
+static int g_napp_libraries;
+
+bool mg_dvm_add_app_library_file(const char *path)
+{
+    size_t size = 0;
+    const char *slash = strrchr(path, '/');
+    u8 *data;
+    if (g_napp_libraries >= MAX_APP_LIBRARIES) {
+        mg_warn("dvm: too many app shared libraries to inherit in process scopes");
+        return false;
+    }
+    data = mg_file_read_all(path, &size);
+    if (!data) {
+        mg_warn("dvm: %s cannot be read", path);
+        return false;
+    }
+    if (!add_dex(data, size, slash ? slash + 1 : path, !g_dvm.running)) {
+        free(data);
+        return false;
+    }
+    g_app_libraries[g_napp_libraries].data = data;
+    g_app_libraries[g_napp_libraries].size = size;
+    mg_strlcpy(g_app_libraries[g_napp_libraries].label, slash ? slash + 1 : path, sizeof(g_app_libraries[0].label));
+    g_napp_libraries++;
+    return true;
+}
+
+int mg_dvm_add_app_libraries_scope(int scope)
+{
+    int i;
+    if (scope <= 0) return -1;
+    for (i = 0; i < g_napp_libraries; i++)
+        if (!mg_dvm_add_dex_scope(g_app_libraries[i].data, g_app_libraries[i].size, g_app_libraries[i].label, scope)) return -1;
+    return g_napp_libraries;
+}
+
 /* A boot class path file is mapped where the host can map it: its pages are the file's, there when touched, and no copy of 11 MB is kept. */
 static bool add_boot_file(const char *path)
 {
@@ -214,7 +252,7 @@ static void give_loader(mg_dvm_class *c, void *user)
     mg_jvalue v;
     v.j = 0;
     v.l = (mg_jobj *)user;
-    if (c->dex && c->dex->app && c->mirror) mg_dvm_set_field(c->mirror, "classLoader", v);
+    if (c->dex && c->dex->app && !c->scope && c->mirror) mg_dvm_set_field(c->mirror, "classLoader", v);
 }
 
 void mg_dvm_set_app_loader(mg_jobj *loader)
@@ -314,14 +352,52 @@ bool mg_dvm_start(const char *const *boot, int nboot)
     return true;
 }
 
+typedef struct string_factory {
+    char sig[80];
+    mg_dvm_method *m;
+} string_factory;
+static string_factory *volatile g_string_factories[16];
+static volatile i32 g_nstring_factories;
+
+static mg_dvm_method *string_factory_known(const char *sig)
+{
+    i32 n = g_nstring_factories, i;
+    if (n > (i32)MG_COUNT(g_string_factories)) n = (i32)MG_COUNT(g_string_factories);
+    for (i = 0; i < n; i++) {
+        string_factory *sf = g_string_factories[i];
+        if (sf && !strcmp(sf->sig, sig)) return sf->m;
+    }
+    return NULL;
+}
+
+static void string_factory_keep(const char *sig, mg_dvm_method *m)
+{
+    string_factory *sf;
+    i32 k;
+    if (strlen(sig) >= sizeof(sf->sig) || g_nstring_factories >= (i32)MG_COUNT(g_string_factories)) return;
+    sf = (string_factory *)mg_alloc(sizeof(*sf));
+    mg_strlcpy(sf->sig, sig, sizeof(sf->sig));
+    sf->m = m;
+    k = mg_atomic_add(&g_nstring_factories, 1) - 1;
+    if (k < (i32)MG_COUNT(g_string_factories)) mg_atomic_cas_ptr((void *volatile *)&g_string_factories[k], NULL, sf);
+    else free(sf);
+}
+
 bool mg_dvm_string_init(const char *sig, const mg_jvalue *args, mg_jobj **out)
 {
+    static volatile i32 reported;
     const char *factory, *close = strchr(sig, ')');
     mg_dvm_method *m;
     mg_jvalue r;
     char *fsig;
     *out = NULL;
     if (!g_dvm.c_string_factory) return mg_dvm_boot_string_init(sig, args, out);
+    if ((m = string_factory_known(sig)) != NULL) {
+        if (mg_atomic_cas(&reported, 0, 1) == 0) mg_info("dvm: StringFactory constructor lookup cached");
+        if (!mg_dvm_ensure_init(g_dvm.c_string_factory) || !mg_dvm_invoke(m, NULL, args, &r)) return false;
+        *out = r.l;
+        return true;
+    }
     /*
      * libcore's String has no constructors that work: Android's runtime turns each into the method of
      * java.lang.StringFactory with the same parameters, named for what the string is made from.
@@ -338,6 +414,7 @@ bool mg_dvm_string_init(const char *sig, const mg_jvalue *args, mg_jobj **out)
     m = mg_dvm_find_method(g_dvm.c_string_factory, factory, fsig, true);
     free(fsig);
     if (!m) return mg_dvm_throw("java/lang/NoSuchMethodError", "java/lang/StringFactory.%s for String%s", factory, sig);
+    string_factory_keep(sig, m);
     if (!mg_dvm_ensure_init(g_dvm.c_string_factory) || !mg_dvm_invoke(m, NULL, args, &r)) return false;
     *out = r.l;
     return true;

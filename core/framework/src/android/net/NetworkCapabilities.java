@@ -10,9 +10,17 @@ public final class NetworkCapabilities implements android.os.Parcelable {
         if ((snapshot & 3) == 3) return c == NET_CAPABILITY_INTERNET || c == NET_CAPABILITY_VALIDATED || c == NET_CAPABILITY_NOT_METERED || c == NET_CAPABILITY_NOT_RESTRICTED || c == NET_CAPABILITY_TRUSTED || c == NET_CAPABILITY_NOT_VPN || c == NET_CAPABILITY_NOT_ROAMING || c == NET_CAPABILITY_FOREGROUND || c == NET_CAPABILITY_NOT_CONGESTED || c == NET_CAPABILITY_NOT_SUSPENDED;
         return (c == NET_CAPABILITY_INTERNET && (snapshot & 32) != 0) ||
                (c == NET_CAPABILITY_VALIDATED && (snapshot & 64) != 0) ||
-               (c == NET_CAPABILITY_TRUSTED && (snapshot & 128) != 0);
+               (c == NET_CAPABILITY_TRUSTED && (snapshot & 128) != 0) ||
+               (c == NET_CAPABILITY_NOT_METERED && (snapshot & 256) != 0) ||
+               (c == NET_CAPABILITY_NOT_ROAMING && (snapshot & 1024) != 0) ||
+               (c == NET_CAPABILITY_NOT_RESTRICTED && (snapshot & 4096) != 0) ||
+               (c == NET_CAPABILITY_NOT_VPN && (snapshot & 8192) != 0);
     }
-    boolean isCapabilityKnownAbsent(int c) { return (snapshot & 3) == 3 && !hasCapability(c); }
+    boolean isCapabilityKnownAbsent(int c) {
+        if ((snapshot & 3) == 3) return !hasCapability(c);
+        return (c == NET_CAPABILITY_NOT_METERED && (snapshot & 512) != 0) ||
+               (c == NET_CAPABILITY_NOT_ROAMING && (snapshot & 2048) != 0);
+    }
     public boolean hasTransport(int t) {
         int transport = snapshot & 28;
         if ((snapshot & 3) == 3) return t == TRANSPORT_WIFI;
@@ -20,7 +28,8 @@ public final class NetworkCapabilities implements android.os.Parcelable {
     }
     public int[] getCapabilities() {
         if ((snapshot & 3) == 3) return new int[] { NET_CAPABILITY_INTERNET, NET_CAPABILITY_VALIDATED, NET_CAPABILITY_NOT_METERED };
-        int[] candidates = { NET_CAPABILITY_INTERNET, NET_CAPABILITY_TRUSTED, NET_CAPABILITY_VALIDATED };
+        int[] candidates = { NET_CAPABILITY_NOT_METERED, NET_CAPABILITY_INTERNET, NET_CAPABILITY_NOT_RESTRICTED,
+            NET_CAPABILITY_TRUSTED, NET_CAPABILITY_NOT_VPN, NET_CAPABILITY_VALIDATED, NET_CAPABILITY_NOT_ROAMING };
         int count = 0;
         for (int c : candidates) if (hasCapability(c)) count++;
         int[] result = new int[count];

@@ -45,6 +45,11 @@ int main(int argc, char **argv)
     if (!RuntimeSettings::save(QStringLiteral("runtime/location"), QStringLiteral("55.5, 37.5")) ||
         !RuntimeSettings::save(QStringLiteral("runtime/theme"), QStringLiteral("light")) ||
         RuntimeSettings::location() != QStringLiteral("55.5, 37.5")) return 1;
+    if (!RuntimeSettings::androidUiOnly() || RuntimeSettings::nativeUi() ||
+        !RuntimeSettings::save(RuntimeSettings::androidUiOnlyKey(), false) ||
+        RuntimeSettings::androidUiOnly() || !RuntimeSettings::nativeUi() ||
+        !RuntimeSettings::save(RuntimeSettings::androidUiOnlyKey(), true) ||
+        !RuntimeSettings::androidUiOnly() || RuntimeSettings::nativeUi()) return 1;
     std::puts("Runtime settings OK");
     return 0;
 }

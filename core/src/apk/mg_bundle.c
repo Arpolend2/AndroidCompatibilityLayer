@@ -30,8 +30,7 @@
 enum { K_BASE, K_ABI, K_DENSITY, K_LANGUAGE, K_CONFIG, K_PART, K_STANDALONE };
 
 #define MAX_ITEMS 256
-/* As many splits as are kept: the Java driver reads ten (core/src/drivers/mg_java.c, "2 to 11 the app's splits"). */
-#define MAX_KEPT 10
+#define MAX_KEPT MG_APK_MAX_SPLITS
 
 typedef struct item {
     const mg_zip_entry *e;
@@ -737,7 +736,7 @@ char *megler_bundle_unpack(const char *bundle_path, const char *apk_path, const 
     if (icon_entry) c->total += icon_entry->usize;
 
     /*
-     * The splits: those for this phone's processor, density and languages first, so that of more than ten what is left out
+     * The splits: those for this phone's processor, density and languages first, so that past the limit what is left out
      * is a feature split or an asset pack, never the split with the native code.
      */
     for (pass = 0; pass < 2; pass++) {

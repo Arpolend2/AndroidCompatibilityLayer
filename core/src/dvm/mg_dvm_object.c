@@ -409,6 +409,7 @@ void mg_dvm_get_stats(mg_dvm_stats *out)
     out->meta_fields = (u64)(u32)g_dvm.meta_kind_units[DVM_META_FIELD] * 16;
     out->meta_vtables = (u64)(u32)g_dvm.meta_kind_units[DVM_META_VTABLE] * 16;
     out->meta_dex = (u64)(u32)g_dvm.meta_kind_units[DVM_META_DEX] * 16;
+    out->meta_dex_caches = mg_dvm_dex_cache_bytes();
     out->meta_names = (u64)(u32)g_dvm.meta_kind_units[DVM_META_NAME] * 16;
     out->meta_pools = (u64)(u32)g_dvm.meta_kind_units[DVM_META_POOL] * 16;
 }
@@ -682,7 +683,7 @@ mg_jobj *mg_dvm_const_string(mg_dvm_dex *d, u32 idx)
         mg_dvm_throw("java/lang/VerifyError", "string index %u of %u in %s", (unsigned)idx, (unsigned)d->nstr, d->name);
         return NULL;
     }
-    s = d->scache[idx];
+    s = mg_dvm_cached_string(d, idx);
     if (s) return s;
     p = (const u8 *)mg_dvm_dex_string(d, idx, &len16);
     s = mg_dvm_alloc_string(NULL, (i32)len16);
@@ -702,7 +703,7 @@ mg_jobj *mg_dvm_const_string(mg_dvm_dex *d, u32 idx)
     }
     s->u.str.len16 = (i32)k;
     s = mg_dvm_intern_string(s);
-    d->scache[idx] = s;
+    mg_dvm_cache_put(d->scache, idx, s);
     return s;
 }
 

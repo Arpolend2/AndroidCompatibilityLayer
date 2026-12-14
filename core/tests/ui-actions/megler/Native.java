@@ -2,6 +2,8 @@ package megler;
 
 public final class Native {
     static boolean accept = true;
+    static boolean nativeUi = true;
+    public static boolean nativeUiEnabled() { return nativeUi; }
     static int operation, id, calls;
     static String payload;
     public static String webViewWaitCall(int timeoutMs) {

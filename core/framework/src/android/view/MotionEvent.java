@@ -1,6 +1,10 @@
 package android.view;
 
-/** A touch: the pointers down now, the action and which pointer it is about. Made by Megler from the screen's touches. */
+import android.os.BadParcelableException;
+import android.os.Parcel;
+import android.os.Parcelable;
+
+/** A pointer event from the driver or from an application. */
 public final class MotionEvent extends InputEvent {
     public static final int ACTION_DOWN = 0, ACTION_UP = 1, ACTION_MOVE = 2, ACTION_CANCEL = 3, ACTION_OUTSIDE = 4, ACTION_POINTER_DOWN = 5,
         ACTION_POINTER_UP = 6, ACTION_HOVER_MOVE = 7, ACTION_SCROLL = 8, ACTION_HOVER_ENTER = 9, ACTION_HOVER_EXIT = 10, ACTION_BUTTON_PRESS = 11,
@@ -13,12 +17,16 @@ public final class MotionEvent extends InputEvent {
     public static final int EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4, EDGE_RIGHT = 8, FLAG_WINDOW_IS_OBSCURED = 1;
 
     private int action, count, source = InputDevice.SOURCE_TOUCHSCREEN, buttonState, flags, edgeFlags, metaState;
+    private int deviceId = 1, displayId, classification, actionButton;
+    private float xPrecision = 1f, yPrecision = 1f;
     private int[] ids;
+    private int[] tools;
+    // Internal coordinate records are never mutated after publication, so copies and history can share them.
+    private PointerCoords[] axes, haxes;
     private float[] xs, ys;             /* in the receiving view's coordinates */
     private float[] rxs, rys;           /* on the screen */
     private boolean sharedRaw;
     private long downTime, eventTime;
-    private float[] axisScroll;
     /*
      * The samples a batched move gathered before its current one, oldest first (getHistorySize, getHistorical*): hcount of
      * them, each `count` pointers wide (hxs[sample * count + pointer]), in the receiving view's coordinates and on the
@@ -26,6 +34,7 @@ public final class MotionEvent extends InputEvent {
      * does (megler.AppRunner.touch), and VelocityTracker reads every sample. At most MAX_HISTORY, the oldest dropped.
      */
     private static final int MAX_HISTORY = 256;
+    private static final java.util.concurrent.atomic.AtomicBoolean REPORTED_FACTORY = new java.util.concurrent.atomic.AtomicBoolean();
     private int hcount;
     private long[] htimes;
     private float[] hxs, hys, hrxs, hrys;
@@ -39,18 +48,66 @@ public final class MotionEvent extends InputEvent {
         return e;
     }
     public static MotionEvent obtain(long downTime, long eventTime, int action, float x, float y, int metaState) {
-        MotionEvent e = meglerObtain(downTime, eventTime, action, 1, new int[] { 0 }, new float[] { x }, new float[] { y });
-        e.metaState = metaState;
-        return e;
+        return obtain(downTime, eventTime, action, x, y, 1f, 1f, metaState, 1f, 1f, 0, 0);
     }
     public static MotionEvent obtain(long downTime, long eventTime, int action, float x, float y, float pressure, float size, int metaState, float xPrecision, float yPrecision, int deviceId, int edgeFlags) {
-        return obtain(downTime, eventTime, action, x, y, metaState);
+        return obtain(downTime, eventTime, action, x, y, pressure, size, metaState, xPrecision, yPrecision,
+                deviceId, edgeFlags, InputDevice.SOURCE_UNKNOWN, 0);
+    }
+    public static MotionEvent obtain(long downTime, long eventTime, int action, float x, float y, float pressure, float size,
+            int metaState, float xPrecision, float yPrecision, int deviceId, int edgeFlags, int source, int displayId) {
+        PointerProperties props = new PointerProperties();
+        props.id = 0;
+        PointerCoords coords = new PointerCoords();
+        coords.x = x; coords.y = y; coords.pressure = pressure; coords.size = size;
+        return obtain(downTime, eventTime, action, 1, new PointerProperties[] { props }, new PointerCoords[] { coords },
+                metaState, 0, xPrecision, yPrecision, deviceId, edgeFlags, source, displayId, 0, CLASSIFICATION_NONE);
+    }
+    @Deprecated public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
+            float x, float y, float pressure, float size, int metaState, float xPrecision, float yPrecision, int deviceId, int edgeFlags) {
+        return obtain(downTime, eventTime, action, x, y, pressure, size, metaState, xPrecision, yPrecision, deviceId, edgeFlags);
+    }
+    @Deprecated public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
+            int[] ids, PointerCoords[] coords, int metaState, float xPrecision, float yPrecision, int deviceId, int edgeFlags,
+            int source, int flags) {
+        if (pointerCount < 1 || ids == null || ids.length < pointerCount)
+            throw new IllegalArgumentException("Invalid MotionEvent pointer IDs");
+        PointerProperties[] props = PointerProperties.createArray(pointerCount);
+        for (int i = 0; i < pointerCount; i++) {
+            props[i].id = ids[i]; props[i].toolType = TOOL_TYPE_FINGER;
+        }
+        return obtain(downTime, eventTime, action, pointerCount, props, coords, metaState, 0, xPrecision, yPrecision,
+                deviceId, edgeFlags, source, flags);
     }
     public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount, PointerProperties[] props, PointerCoords[] coords, int metaState, int buttonState, float xPrecision, float yPrecision, int deviceId, int edgeFlags, int source, int flags) {
+        return obtain(downTime, eventTime, action, pointerCount, props, coords, metaState, buttonState, xPrecision, yPrecision,
+                deviceId, edgeFlags, source, 0, flags, CLASSIFICATION_NONE);
+    }
+    public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
+            PointerProperties[] props, PointerCoords[] coords, int metaState, int buttonState, float xPrecision, float yPrecision,
+            int deviceId, int edgeFlags, int source, int displayId, int flags) {
+        return obtain(downTime, eventTime, action, pointerCount, props, coords, metaState, buttonState, xPrecision, yPrecision,
+                deviceId, edgeFlags, source, displayId, flags, CLASSIFICATION_NONE);
+    }
+    public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
+            PointerProperties[] props, PointerCoords[] coords, int metaState, int buttonState, float xPrecision, float yPrecision,
+            int deviceId, int edgeFlags, int source, int displayId, int flags, int classification) {
+        if (pointerCount < 1 || props == null || coords == null || props.length < pointerCount || coords.length < pointerCount)
+            throw new IllegalArgumentException("Invalid MotionEvent pointer arrays");
         int[] ids = new int[pointerCount]; float[] x = new float[pointerCount], y = new float[pointerCount];
-        for (int i = 0; i < pointerCount; i++) { ids[i] = props[i].id; x[i] = coords[i].x; y[i] = coords[i].y; }
+        int[] tools = new int[pointerCount];
+        PointerCoords[] axes = new PointerCoords[pointerCount];
+        for (int i = 0; i < pointerCount; i++) {
+            if (props[i] == null || coords[i] == null) throw new IllegalArgumentException("Missing MotionEvent pointer at " + i);
+            ids[i] = props[i].id; tools[i] = props[i].toolType; x[i] = coords[i].x; y[i] = coords[i].y;
+            axes[i] = new PointerCoords(coords[i]);
+        }
         MotionEvent e = meglerObtain(downTime, eventTime, action, pointerCount, ids, x, y);
         e.source = source; e.buttonState = buttonState; e.metaState = metaState; e.flags = flags;
+        e.deviceId = deviceId; e.edgeFlags = edgeFlags; e.displayId = displayId; e.classification = classification;
+        e.xPrecision = xPrecision; e.yPrecision = yPrecision; e.tools = tools; e.axes = axes;
+        if (REPORTED_FACTORY.compareAndSet(false, true))
+            android.util.Log.i("Megler", "ACL input: created a pointer event with Android metadata");
         return e;
     }
     public static MotionEvent obtain(MotionEvent o) {
@@ -61,6 +118,7 @@ public final class MotionEvent extends InputEvent {
             e.htimes = java.util.Arrays.copyOf(o.htimes, o.hcount);
             e.hxs = java.util.Arrays.copyOf(o.hxs, n); e.hys = java.util.Arrays.copyOf(o.hys, n);
             e.hrxs = java.util.Arrays.copyOf(o.hrxs, n); e.hrys = java.util.Arrays.copyOf(o.hrys, n);
+            if (o.haxes != null) e.haxes = java.util.Arrays.copyOf(o.haxes, n);
         }
         return e;
     }
@@ -69,13 +127,14 @@ public final class MotionEvent extends InputEvent {
         e.copyState(o);
         e.count = o.count; e.ids = o.ids.clone(); e.xs = o.xs.clone(); e.ys = o.ys.clone();
         e.rxs = o.rxs.clone(); e.rys = o.rys.clone();
+        e.tools = o.tools; e.axes = o.axes == null ? null : o.axes.clone();
         return e;
     }
     private void copyState(MotionEvent o) {
         downTime = o.downTime; eventTime = o.eventTime; action = o.action;
         source = o.source; buttonState = o.buttonState; flags = o.flags; metaState = o.metaState;
-        edgeFlags = o.edgeFlags;
-        axisScroll = o.axisScroll == null ? null : o.axisScroll.clone();
+        edgeFlags = o.edgeFlags; deviceId = o.deviceId; displayId = o.displayId; classification = o.classification;
+        actionButton = o.actionButton; xPrecision = o.xPrecision; yPrecision = o.yPrecision;
     }
     public final MotionEvent copy() { return obtain(this); }
     public final void recycle() {}
@@ -99,34 +158,53 @@ public final class MotionEvent extends InputEvent {
     public final float getRawY() { return rys[0]; }
     public float getRawX(int i) { return rxs[i]; }
     public float getRawY(int i) { return rys[i]; }
-    public final float getPressure() { return getActionMasked() == ACTION_UP ? 0f : 1f; }
-    public final float getPressure(int i) { return getPressure(); }
-    public final float getSize() { return 0.1f; }
-    public final float getSize(int i) { return 0.1f; }
-    public final float getTouchMajor() { return 10f; }
-    public final float getTouchMajor(int i) { return 10f; }
-    public final float getTouchMinor() { return 10f; }
-    public final float getTouchMinor(int i) { return 10f; }
-    public final float getToolMajor() { return 10f; }
-    public final float getToolMinor() { return 10f; }
-    public final float getOrientation() { return 0f; }
-    public final float getOrientation(int i) { return 0f; }
-    public final float getXPrecision() { return 1f; }
-    public final float getYPrecision() { return 1f; }
+    public final float getPressure() { return getPressure(0); }
+    public final float getPressure(int i) { return getAxisValue(AXIS_PRESSURE, i); }
+    public final float getSize() { return getSize(0); }
+    public final float getSize(int i) { return getAxisValue(AXIS_SIZE, i); }
+    public final float getTouchMajor() { return getTouchMajor(0); }
+    public final float getTouchMajor(int i) { return getAxisValue(AXIS_TOUCH_MAJOR, i); }
+    public final float getTouchMinor() { return getTouchMinor(0); }
+    public final float getTouchMinor(int i) { return getAxisValue(AXIS_TOUCH_MINOR, i); }
+    public final float getToolMajor() { return getToolMajor(0); }
+    public final float getToolMinor() { return getToolMinor(0); }
+    public final float getOrientation() { return getOrientation(0); }
+    public final float getOrientation(int i) { return getAxisValue(AXIS_ORIENTATION, i); }
+    public final float getXPrecision() { return xPrecision; }
+    public final float getYPrecision() { return yPrecision; }
     public final float getAxisValue(int axis) { return getAxisValue(axis, 0); }
     public final float getAxisValue(int axis, int i) {
         if (axis == AXIS_X) return getX(i);
         if (axis == AXIS_Y) return getY(i);
-        if (axis == AXIS_PRESSURE) return getPressure();
-        if (axisScroll != null && (axis == AXIS_VSCROLL || axis == AXIS_HSCROLL)) return axisScroll[axis == AXIS_VSCROLL ? 0 : 1];
-        return 0f;
+        PointerCoords.checkAxis(axis);
+        return axis(axes == null ? null : axes[i], axis, false);
     }
-    public final void getPointerCoords(int i, PointerCoords out) { out.x = xs[i]; out.y = ys[i]; out.pressure = getPressure(); out.size = 0.1f; }
-    public final void getPointerProperties(int i, PointerProperties out) { out.id = ids[i]; out.toolType = TOOL_TYPE_FINGER; }
-    public final int getToolType(int i) { return TOOL_TYPE_FINGER; }
+    private float axis(PointerCoords coords, int axis, boolean historical) {
+        if (coords != null) return coords.getAxisValue(axis);
+        switch (axis) {
+            case AXIS_PRESSURE: return historical || getActionMasked() != ACTION_UP ? 1f : 0f;
+            case AXIS_SIZE: return 0.1f;
+            case AXIS_TOUCH_MAJOR: case AXIS_TOUCH_MINOR: case AXIS_TOOL_MAJOR: case AXIS_TOOL_MINOR: return 10f;
+            default: return 0f;
+        }
+    }
+    private void copyCoords(PointerCoords coords, PointerCoords out, float x, float y, boolean historical) {
+        if (coords != null) out.copyFrom(coords);
+        else {
+            out.clear();
+            out.pressure = axis(null, AXIS_PRESSURE, historical); out.size = 0.1f;
+            out.touchMajor = out.touchMinor = out.toolMajor = out.toolMinor = 10f;
+        }
+        out.x = x; out.y = y;
+    }
+    public final void getPointerCoords(int i, PointerCoords out) {
+        copyCoords(axes == null ? null : axes[i], out, xs[i], ys[i], false);
+    }
+    public final void getPointerProperties(int i, PointerProperties out) { out.id = ids[i]; out.toolType = getToolType(i); }
+    public final int getToolType(int i) { return tools == null ? TOOL_TYPE_FINGER : tools[i]; }
     public final int getButtonState() { return buttonState; }
     public final void setButtonState(int b) { buttonState = b; }
-    public final int getActionButton() { return 0; }
+    public final int getActionButton() { return actionButton; }
     public final int getHistorySize() { return hcount; }
     public final float getHistoricalX(int h) { return getHistoricalX(0, h); }
     public final float getHistoricalY(int h) { return getHistoricalY(0, h); }
@@ -136,17 +214,18 @@ public final class MotionEvent extends InputEvent {
     public final float getHistoricalAxisValue(int axis, int p, int h) {
         if (axis == AXIS_X) return getHistoricalX(p, h);
         if (axis == AXIS_Y) return getHistoricalY(p, h);
-        if (axis == AXIS_PRESSURE) return 1f;
-        return getAxisValue(axis, p);
+        PointerCoords.checkAxis(axis);
+        if (h < 0 || h >= hcount) return getAxisValue(axis, p);
+        return axis(haxes == null ? null : haxes[h * count + p], axis, true);
     }
     public final float getHistoricalAxisValue(int axis, int h) { return getHistoricalAxisValue(axis, 0, h); }
-    public final float getHistoricalPressure(int p, int h) { return 1f; }
-    public final float getHistoricalPressure(int h) { return 1f; }
+    public final float getHistoricalPressure(int p, int h) { return getHistoricalAxisValue(AXIS_PRESSURE, p, h); }
+    public final float getHistoricalPressure(int h) { return getHistoricalPressure(0, h); }
     public final long getHistoricalEventTime(int h) { return h >= 0 && h < hcount ? htimes[h] : eventTime; }
     public final long getHistoricalEventTimeNanos(int h) { return getHistoricalEventTime(h) * 1000000L; }
     public final void getHistoricalPointerCoords(int p, int h, PointerCoords out) {
-        getPointerCoords(p, out);
-        out.x = getHistoricalX(p, h); out.y = getHistoricalY(p, h); out.pressure = 1f;
+        if (h < 0 || h >= hcount) getPointerCoords(p, out);
+        else copyCoords(haxes == null ? null : haxes[h * count + p], out, getHistoricalX(p, h), getHistoricalY(p, h), true);
     }
     /* Megler: a sample's place on the screen, for VelocityTracker, which goes by the screen. */
     final float meglerHistoricalRawX(int p, int h) { return h >= 0 && h < hcount ? hrxs[h * count + p] : getRawX(p); }
@@ -158,28 +237,46 @@ public final class MotionEvent extends InputEvent {
         detachRaw();
         float dx = rxs[0] - xs[0], dy = rys[0] - ys[0];
         xs[0] = x; ys[0] = y; rxs[0] = x + dx; rys[0] = y + dy;
+        PointerCoords coords = new PointerCoords();
+        copyCoords(axes == null ? null : axes[0], coords, x, y, false);
+        coords.pressure = pressure; coords.size = size;
+        if (axes == null) axes = new PointerCoords[count];
+        axes[0] = coords;
         this.eventTime = eventTime;
-        this.metaState = metaState;
+        this.metaState |= metaState;
     }
     /** Android's: the current sample into the history, and every pointer where `coords` says the current. */
     public final void addBatch(long eventTime, PointerCoords[] coords, int metaState) {
+        if (coords == null || coords.length < count) throw new IllegalArgumentException("Invalid MotionEvent batch coordinates");
+        PointerCoords[] next = new PointerCoords[count];
+        for (int i = 0; i < count; i++) {
+            if (coords[i] == null) throw new IllegalArgumentException("Missing MotionEvent batch pointer at " + i);
+            next[i] = new PointerCoords(coords[i]);
+        }
         saveSample();
         detachRaw();
-        for (int i = 0; i < count && i < coords.length; i++) {
+        for (int i = 0; i < count; i++) {
             float dx = rxs[i] - xs[i], dy = rys[i] - ys[i];
-            xs[i] = coords[i].x; ys[i] = coords[i].y; rxs[i] = xs[i] + dx; rys[i] = ys[i] + dy;
+            xs[i] = next[i].x; ys[i] = next[i].y; rxs[i] = xs[i] + dx; rys[i] = ys[i] + dy;
         }
+        axes = next;
         this.eventTime = eventTime;
-        this.metaState = metaState;
+        this.metaState |= metaState;
     }
     /** Android's: another move of the same pointers, its samples after this one's; false (nothing added) for anything else. */
     public final boolean addBatch(MotionEvent e) {
-        if (e == null || getActionMasked() != ACTION_MOVE || e.getActionMasked() != ACTION_MOVE || e.count != count || e.source != source) return false;
-        for (int i = 0; i < count; i++) if (e.ids[i] != ids[i]) return false;
+        if (e == null || e == this || (action != ACTION_MOVE && action != ACTION_HOVER_MOVE)
+                || e.action != action || e.count != count || e.source != source || e.deviceId != deviceId
+                || e.displayId != displayId || e.flags != flags || e.classification != classification) return false;
+        for (int i = 0; i < count; i++) if (e.ids[i] != ids[i] || e.getToolType(i) != getToolType(i)) return false;
         for (int h = 0; h < e.hcount; h++) {
-            addSample(e.htimes[h], e.hrxs, e.hrys, h * count);
+            int offset = h * count;
+            addSample(e.htimes[h], e.hrxs, e.hrys, offset);
+            axes = e.haxes == null ? null : java.util.Arrays.copyOfRange(e.haxes, offset, offset + count);
         }
         addSample(e.eventTime, e.rxs, e.rys, 0);
+        axes = e.axes == null ? null : e.axes.clone();
+        metaState |= e.metaState;
         return true;
     }
     /** Megler's driver: one more sample of a batched move, its pointers -- the same ones, in the same order -- at (sx, sy) on the screen. */
@@ -199,6 +296,7 @@ public final class MotionEvent extends InputEvent {
             System.arraycopy(htimes, 1, htimes, 0, hcount - 1);
             System.arraycopy(hxs, n, hxs, 0, (hcount - 1) * n); System.arraycopy(hys, n, hys, 0, (hcount - 1) * n);
             System.arraycopy(hrxs, n, hrxs, 0, (hcount - 1) * n); System.arraycopy(hrys, n, hrys, 0, (hcount - 1) * n);
+            if (haxes != null) System.arraycopy(haxes, n, haxes, 0, (hcount - 1) * n);
             hcount--;
         }
         if (htimes == null || hcount == htimes.length) {
@@ -208,11 +306,16 @@ public final class MotionEvent extends InputEvent {
             hys = hys == null ? new float[cap * n] : java.util.Arrays.copyOf(hys, cap * n);
             hrxs = hrxs == null ? new float[cap * n] : java.util.Arrays.copyOf(hrxs, cap * n);
             hrys = hrys == null ? new float[cap * n] : java.util.Arrays.copyOf(hrys, cap * n);
+            if (haxes != null) haxes = java.util.Arrays.copyOf(haxes, cap * n);
         }
         int at = hcount * n;
         htimes[hcount] = eventTime;
         System.arraycopy(xs, 0, hxs, at, n); System.arraycopy(ys, 0, hys, at, n);
         System.arraycopy(rxs, 0, hrxs, at, n); System.arraycopy(rys, 0, hrys, at, n);
+        if (axes != null) {
+            if (haxes == null) haxes = new PointerCoords[htimes.length * n];
+            System.arraycopy(axes, 0, haxes, at, n);
+        } else if (haxes != null) java.util.Arrays.fill(haxes, at, at + n, null);
         hcount++;
     }
     private void addSample(long t, float[] nx, float[] ny, int offset) {
@@ -242,9 +345,9 @@ public final class MotionEvent extends InputEvent {
     public final int getFlags() { return flags; }
     public final int getEdgeFlags() { return edgeFlags; }
     public final void setEdgeFlags(int f) { edgeFlags = f; }
-    public final int getDeviceId() { return 1; }
-    public final InputDevice getDevice() { return InputDevice.getDevice(1); }
-    public final int getDisplayId() { return 0; }
+    public final int getDeviceId() { return deviceId; }
+    public final InputDevice getDevice() { return InputDevice.getDevice(deviceId); }
+    public final int getDisplayId() { return displayId; }
     public final void offsetLocation(float dx, float dy) {
         if (dx == 0 && dy == 0) return;
         for (int i = 0; i < count; i++) { xs[i] += dx; ys[i] += dy; }
@@ -257,11 +360,57 @@ public final class MotionEvent extends InputEvent {
         for (int i = 0, n = hcount * count; i < n; i++) { p[0] = hxs[i]; p[1] = hys[i]; m.mapPoints(p); hxs[i] = p[0]; hys[i] = p[1]; }
     }
     public final void applyTransform(android.graphics.Matrix m) { transform(m); }
+    /** Megler: a game controller's sticks, triggers and hat (megler.AppRunner): ACTION_MOVE of SOURCE_JOYSTICK from `deviceId`. */
+    public static MotionEvent meglerJoystick(int deviceId, int[] axisIds, float[] values, int n) {
+        long t = android.os.SystemClock.uptimeMillis();
+        PointerProperties props = new PointerProperties();
+        props.id = 0;
+        props.toolType = TOOL_TYPE_UNKNOWN;
+        PointerCoords coords = new PointerCoords();
+        for (int i = 0; i < n; i++) coords.setAxisValue(axisIds[i], values[i]);
+        return obtain(t, t, ACTION_MOVE, 1, new PointerProperties[] { props }, new PointerCoords[] { coords },
+                0, 0, 1f, 1f, deviceId, 0, InputDevice.SOURCE_JOYSTICK, 0);
+    }
     /** Megler: a mouse wheel or trackpad scroll. */
     public static MotionEvent meglerScroll(float x, float y, float v, float h) {
-        MotionEvent e = obtain(android.os.SystemClock.uptimeMillis(), android.os.SystemClock.uptimeMillis(), ACTION_SCROLL, x, y, 0);
-        e.axisScroll = new float[] { v, h }; e.source = InputDevice.SOURCE_MOUSE;
-        return e;
+        return meglerScroll(android.os.SystemClock.uptimeMillis(), x, y, v, h, 0);
+    }
+    public static MotionEvent meglerScroll(long time, float x, float y, float v, float h, int metaState) {
+        return meglerMouse(time, ACTION_SCROLL, x, y, v, h, metaState);
+    }
+
+    public static MotionEvent meglerHover(long time, int action, float x, float y, int metaState) {
+        return meglerMouse(time, action, x, y, 0, 0, metaState);
+    }
+
+    public static MotionEvent meglerMouseButtons(long downTime, long eventTime, int action, float x, float y,
+            int buttonState, int actionButton, int metaState) {
+        PointerProperties props = new PointerProperties();
+        props.id = 0;
+        props.toolType = TOOL_TYPE_MOUSE;
+        PointerCoords coords = new PointerCoords();
+        coords.x = x;
+        coords.y = y;
+        coords.pressure = buttonState == 0 ? 0f : 1f;
+        coords.size = 0.1f;
+        MotionEvent event = obtain(downTime, eventTime, action, 1, new PointerProperties[] { props },
+                new PointerCoords[] { coords }, metaState, buttonState, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_MOUSE, 0);
+        event.setActionButton(actionButton);
+        return event;
+    }
+
+    private static MotionEvent meglerMouse(long time, int action, float x, float y, float v, float h, int metaState) {
+        PointerProperties props = new PointerProperties();
+        props.id = 0; props.toolType = TOOL_TYPE_MOUSE;
+        PointerCoords coords = new PointerCoords();
+        coords.x = x; coords.y = y;
+        if (action == ACTION_SCROLL) {
+            coords.pressure = 1f; coords.size = 0.1f;
+            coords.setAxisValue(AXIS_VSCROLL, v); coords.setAxisValue(AXIS_HSCROLL, h);
+        }
+        return obtain(time, time, action, 1, new PointerProperties[] { props }, new PointerCoords[] { coords },
+                metaState, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
     }
     /** A copy holding only the pointers in idBits, its action recast for them (ViewGroup's split touches). */
     public final MotionEvent split(int idBits) {
@@ -270,6 +419,8 @@ public final class MotionEvent extends InputEvent {
         MotionEvent e = new MotionEvent();
         e.copyState(this);
         e.count = n; e.ids = new int[n]; e.xs = new float[n]; e.ys = new float[n];
+        if (tools != null) e.tools = new int[n];
+        if (axes != null) e.axes = new PointerCoords[n];
         boolean all = n == count && n > 0;
         if (all) {
             // Screen coordinates are unchanged by dispatch; detach if either event later batches input.
@@ -280,16 +431,20 @@ public final class MotionEvent extends InputEvent {
             if (i == ai) newIndex = k;
             e.ids[k] = ids[i]; e.xs[k] = xs[i]; e.ys[k] = ys[i];
             if (!all) { e.rxs[k] = rxs[i]; e.rys[k] = rys[i]; }
+            if (e.tools != null) e.tools[k] = tools[i];
+            if (e.axes != null) e.axes[k] = axes[i];
             k++;
         }
         if (hcount > 0 && n > 0) {
             e.hcount = hcount;
             e.htimes = java.util.Arrays.copyOf(htimes, hcount);
             e.hxs = new float[hcount * n]; e.hys = new float[hcount * n]; e.hrxs = new float[hcount * n]; e.hrys = new float[hcount * n];
+            if (haxes != null) e.haxes = new PointerCoords[hcount * n];
             for (int h = 0; h < hcount; h++) {
                 int j = 0;
                 for (int i = 0; i < count; i++) if ((idBits & (1 << ids[i])) != 0) {
                     e.hxs[h * n + j] = hxs[h * count + i]; e.hys[h * n + j] = hys[h * count + i];
+                    if (e.haxes != null) e.haxes[h * n + j] = haxes[h * count + i];
                     e.hrxs[h * n + j] = hrxs[h * count + i]; e.hrys[h * n + j] = hrys[h * count + i]; j++;
                 }
             }
@@ -301,7 +456,7 @@ public final class MotionEvent extends InputEvent {
         }
         return e;
     }
-    public final boolean isButtonPressed(int b) { return (buttonState & b) != 0; }
+    public final boolean isButtonPressed(int b) { return b != 0 && (buttonState & b) == b; }
     public static String actionToString(int a) {
         switch (a & ACTION_MASK) { case ACTION_DOWN: return "ACTION_DOWN"; case ACTION_UP: return "ACTION_UP"; case ACTION_MOVE: return "ACTION_MOVE"; case ACTION_CANCEL: return "ACTION_CANCEL";
         case ACTION_POINTER_DOWN: return "ACTION_POINTER_DOWN(" + ((a & ACTION_POINTER_INDEX_MASK) >> 8) + ")"; case ACTION_POINTER_UP: return "ACTION_POINTER_UP(" + ((a & ACTION_POINTER_INDEX_MASK) >> 8) + ")"; }
@@ -310,28 +465,85 @@ public final class MotionEvent extends InputEvent {
     @Override public String toString() { return "MotionEvent { action=" + actionToString(action) + ", x=" + xs[0] + ", y=" + ys[0] + ", pointers=" + count + " }"; }
     public static final class PointerCoords {
         public float x, y, pressure, size, touchMajor, touchMinor, toolMajor, toolMinor, orientation;
+        private static final int AXIS_COUNT = 64;
+        private float[] otherAxes;
         public PointerCoords() {}
         public PointerCoords(PointerCoords o) { copyFrom(o); }
-        public void copyFrom(PointerCoords o) { x = o.x; y = o.y; pressure = o.pressure; size = o.size; }
-        public void clear() { x = y = pressure = size = 0; }
-        public float getAxisValue(int a) { return a == AXIS_X ? x : a == AXIS_Y ? y : a == AXIS_PRESSURE ? pressure : 0; }
-        public void setAxisValue(int a, float v) { if (a == AXIS_X) x = v; else if (a == AXIS_Y) y = v; else if (a == AXIS_PRESSURE) pressure = v; }
+        public void copyFrom(PointerCoords o) {
+            x = o.x; y = o.y; pressure = o.pressure; size = o.size;
+            touchMajor = o.touchMajor; touchMinor = o.touchMinor; toolMajor = o.toolMajor; toolMinor = o.toolMinor;
+            orientation = o.orientation; relativeX = o.relativeX; relativeY = o.relativeY; isResampled = o.isResampled;
+            otherAxes = o.otherAxes == null ? null : o.otherAxes.clone();
+        }
+        public void clear() {
+            x = y = pressure = size = touchMajor = touchMinor = toolMajor = toolMinor = orientation = relativeX = relativeY = 0;
+            otherAxes = null;
+            isResampled = false;
+        }
+        public float getAxisValue(int a) {
+            switch (a) {
+                case AXIS_X: return x;
+                case AXIS_Y: return y;
+                case AXIS_PRESSURE: return pressure;
+                case AXIS_SIZE: return size;
+                case AXIS_TOUCH_MAJOR: return touchMajor;
+                case AXIS_TOUCH_MINOR: return touchMinor;
+                case AXIS_TOOL_MAJOR: return toolMajor;
+                case AXIS_TOOL_MINOR: return toolMinor;
+                case AXIS_ORIENTATION: return orientation;
+                case AXIS_RELATIVE_X: return relativeX;
+                case AXIS_RELATIVE_Y: return relativeY;
+                default:
+                    checkAxis(a);
+                    return otherAxes == null ? 0f : otherAxes[a];
+            }
+        }
+        public void setAxisValue(int a, float v) {
+            switch (a) {
+                case AXIS_X: x = v; break;
+                case AXIS_Y: y = v; break;
+                case AXIS_PRESSURE: pressure = v; break;
+                case AXIS_SIZE: size = v; break;
+                case AXIS_TOUCH_MAJOR: touchMajor = v; break;
+                case AXIS_TOUCH_MINOR: touchMinor = v; break;
+                case AXIS_TOOL_MAJOR: toolMajor = v; break;
+                case AXIS_TOOL_MINOR: toolMinor = v; break;
+                case AXIS_ORIENTATION: orientation = v; break;
+                case AXIS_RELATIVE_X: relativeX = v; break;
+                case AXIS_RELATIVE_Y: relativeY = v; break;
+                default:
+                    checkAxis(a);
+                    if (otherAxes == null) otherAxes = new float[AXIS_COUNT];
+                    otherAxes[a] = v;
+            }
+        }
+        private static void checkAxis(int axis) {
+            if (axis < 0 || axis >= AXIS_COUNT) throw new IllegalArgumentException("Invalid MotionEvent axis: " + axis);
+        }
         // ---- generated by tools/compat/fillmembers.py (PointerCoords): the platform's members this class does not write (signatures only)
         public boolean isResampled;
         public float relativeX;
         public float relativeY;
-        public static android.view.MotionEvent.PointerCoords[] createArray(int p0) { return null; }
-        public boolean isResampled() { return false; }
+        public static PointerCoords[] createArray(int size) {
+            PointerCoords[] values = new PointerCoords[size];
+            for (int i = 0; i < size; i++) values[i] = new PointerCoords();
+            return values;
+        }
+        public boolean isResampled() { return isResampled; }
         // ---- end of generated members (PointerCoords)
     }
     public static final class PointerProperties {
-        public int id, toolType;
+        public int id = INVALID_POINTER_ID, toolType;
         public PointerProperties() {}
         public PointerProperties(PointerProperties o) { copyFrom(o); }
         public void copyFrom(PointerProperties o) { id = o.id; toolType = o.toolType; }
         public void clear() { id = -1; toolType = 0; }
         // ---- generated by tools/compat/fillmembers.py (PointerProperties): the platform's members this class does not write (signatures only)
-        public static android.view.MotionEvent.PointerProperties[] createArray(int p0) { return null; }
+        public static PointerProperties[] createArray(int size) {
+            PointerProperties[] values = new PointerProperties[size];
+            for (int i = 0; i < size; i++) values[i] = new PointerProperties();
+            return values;
+        }
         // ---- end of generated members (PointerProperties)
     }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
@@ -381,7 +593,13 @@ public final class MotionEvent extends InputEvent {
     public static final int CLASSIFICATION_NONE = 0;
     public static final int CLASSIFICATION_PINCH = 5;
     public static final int CLASSIFICATION_TWO_FINGER_SWIPE = 3;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final Parcelable.Creator<MotionEvent> CREATOR = new Parcelable.Creator<MotionEvent>() {
+        @Override public MotionEvent createFromParcel(Parcel in) {
+            if (in.readInt() != PARCEL_TOKEN_MOTION_EVENT) throw new BadParcelableException("Expected a MotionEvent");
+            return createFromParcelBody(in);
+        }
+        @Override public MotionEvent[] newArray(int size) { return new MotionEvent[size]; }
+    };
     public static final int FLAG_CANCELED = 32;
     public static final int FLAG_HOVER_EXIT_PENDING = 4;
     public static final int FLAG_INJECTED_FROM_ACCESSIBILITY_TOOL = 4096;
@@ -409,38 +627,50 @@ public final class MotionEvent extends InputEvent {
     public static java.lang.String axisToString(int p0) { return null; }
     public static java.lang.String buttonStateToString(int p0) { return null; }
     public static java.lang.String classificationToString(int p0) { return null; }
-    public static android.view.MotionEvent createFromParcelBody(android.os.Parcel p0) { return null; }
+    public static MotionEvent createFromParcelBody(Parcel in) {
+        Object value = in.readValue(null);
+        if (!(value instanceof MotionEvent)) throw new BadParcelableException("Missing MotionEvent data");
+        reportRestoredFromParcel();
+        return ((MotionEvent) value).parcelCopy();
+    }
     public static android.graphics.Matrix createRotateMatrix(int p0, int p1, int p2) { return null; }
-    public static android.view.MotionEvent obtain(long p0, long p1, int p2, float p3, float p4, float p5, float p6, int p7, float p8, float p9, int p10, int p11, int p12, int p13) { return null; }
-    public static android.view.MotionEvent obtain(long p0, long p1, int p2, int p3, float p4, float p5, float p6, float p7, int p8, float p9, float p10, int p11, int p12) { return null; }
-    public static android.view.MotionEvent obtain(long p0, long p1, int p2, int p3, int[] p4, android.view.MotionEvent.PointerCoords[] p5, int p6, float p7, float p8, int p9, int p10, int p11, int p12) { return null; }
-    public static android.view.MotionEvent obtain(long p0, long p1, int p2, int p3, android.view.MotionEvent.PointerProperties[] p4, android.view.MotionEvent.PointerCoords[] p5, int p6, int p7, float p8, float p9, int p10, int p11, int p12, int p13, int p14) { return null; }
-    public static android.view.MotionEvent obtain(long p0, long p1, int p2, int p3, android.view.MotionEvent.PointerProperties[] p4, android.view.MotionEvent.PointerCoords[] p5, int p6, int p7, float p8, float p9, int p10, int p11, int p12, int p13, int p14, int p15) { return null; }
     public static java.lang.String toolTypeToString(int p0) { return null; }
-    public void cancel() {}
-    public android.view.MotionEvent clampNoHistory(float p0, float p1, float p2, float p3) { return this; }
-    public int getClassification() { return 0; }
-    public float getHistoricalOrientation(int p0) { return 0f; }
-    public float getHistoricalOrientation(int p0, int p1) { return 0f; }
-    public float getHistoricalSize(int p0) { return 0f; }
-    public float getHistoricalSize(int p0, int p1) { return 0f; }
-    public float getHistoricalToolMajor(int p0) { return 0f; }
-    public float getHistoricalToolMajor(int p0, int p1) { return 0f; }
-    public float getHistoricalToolMinor(int p0) { return 0f; }
-    public float getHistoricalToolMinor(int p0, int p1) { return 0f; }
-    public float getHistoricalTouchMajor(int p0) { return 0f; }
-    public float getHistoricalTouchMajor(int p0, int p1) { return 0f; }
-    public float getHistoricalTouchMinor(int p0) { return 0f; }
-    public float getHistoricalTouchMinor(int p0, int p1) { return 0f; }
+    public void cancel() { action = ACTION_CANCEL; flags |= FLAG_CANCELED; }
+    public MotionEvent clampNoHistory(float left, float top, float right, float bottom) {
+        MotionEvent copy = obtainNoHistory(this);
+        for (int p = 0; p < count; p++) {
+            float x = Math.max(left, Math.min(right, xs[p]));
+            float y = Math.max(top, Math.min(bottom, ys[p]));
+            copy.xs[p] = x; copy.ys[p] = y;
+            copy.rxs[p] += x - xs[p]; copy.rys[p] += y - ys[p];
+        }
+        return copy;
+    }
+    public int getClassification() { return classification; }
+    public float getHistoricalOrientation(int h) { return getHistoricalOrientation(0, h); }
+    public float getHistoricalOrientation(int p, int h) { return getHistoricalAxisValue(AXIS_ORIENTATION, p, h); }
+    public float getHistoricalSize(int h) { return getHistoricalSize(0, h); }
+    public float getHistoricalSize(int p, int h) { return getHistoricalAxisValue(AXIS_SIZE, p, h); }
+    public float getHistoricalToolMajor(int h) { return getHistoricalToolMajor(0, h); }
+    public float getHistoricalToolMajor(int p, int h) { return getHistoricalAxisValue(AXIS_TOOL_MAJOR, p, h); }
+    public float getHistoricalToolMinor(int h) { return getHistoricalToolMinor(0, h); }
+    public float getHistoricalToolMinor(int p, int h) { return getHistoricalAxisValue(AXIS_TOOL_MINOR, p, h); }
+    public float getHistoricalTouchMajor(int h) { return getHistoricalTouchMajor(0, h); }
+    public float getHistoricalTouchMajor(int p, int h) { return getHistoricalAxisValue(AXIS_TOUCH_MAJOR, p, h); }
+    public float getHistoricalTouchMinor(int h) { return getHistoricalTouchMinor(0, h); }
+    public float getHistoricalTouchMinor(int p, int h) { return getHistoricalAxisValue(AXIS_TOUCH_MINOR, p, h); }
     public int getId() { return 0; }
     public int getSurfaceRotation() { return 0; }
-    public float getToolMajor(int p0) { return 0f; }
-    public float getToolMinor(int p0) { return 0f; }
+    public float getToolMajor(int p) { return getAxisValue(AXIS_TOOL_MAJOR, p); }
+    public float getToolMinor(int p) { return getAxisValue(AXIS_TOOL_MINOR, p); }
     public float getXCursorPosition() { return 0f; }
     public float getXDispatchLocation(int p0) { return 0f; }
     public float getYCursorPosition() { return 0f; }
     public float getYDispatchLocation(int p0) { return 0f; }
-    public boolean isHoverEvent() { return false; }
+    public boolean isHoverEvent() {
+        int masked = getActionMasked();
+        return masked == ACTION_HOVER_ENTER || masked == ACTION_HOVER_MOVE || masked == ACTION_HOVER_EXIT;
+    }
     public boolean isHoverExitPending() { return (megler.Fill.get(meglerFill, "HoverExitPending") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "HoverExitPending") : false); }
     public boolean isInjectedFromAccessibilityService() { return false; }
     public boolean isInjectedFromAccessibilityTool() { return false; }
@@ -448,14 +678,33 @@ public final class MotionEvent extends InputEvent {
     public boolean isSynthesizedTouchpadGesture() { return false; }
     public boolean isTainted() { return (megler.Fill.get(meglerFill, "Tainted") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "Tainted") : false); }
     public boolean isTargetAccessibilityFocus() { return (megler.Fill.get(meglerFill, "TargetAccessibilityFocus") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "TargetAccessibilityFocus") : false); }
-    public boolean isTouchEvent() { return false; }
-    public boolean isWithinBoundsNoHistory(float p0, float p1, float p2, float p3) { return false; }
+    public boolean isTouchEvent() {
+        if (!isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return false;
+        switch (getActionMasked()) {
+            case ACTION_DOWN: case ACTION_UP: case ACTION_MOVE: case ACTION_CANCEL: case ACTION_OUTSIDE:
+            case ACTION_POINTER_DOWN: case ACTION_POINTER_UP: return true;
+            default: return false;
+        }
+    }
+    public boolean isWithinBoundsNoHistory(float left, float top, float right, float bottom) {
+        for (int p = 0; p < count; p++)
+            if (!(xs[p] >= left && xs[p] <= right && ys[p] >= top && ys[p] <= bottom)) return false;
+        return true;
+    }
     public void scale(float p0) {}
-    public void setActionButton(int p0) {}
-    public void setDisplayId(int p0) {}
+    public void setActionButton(int button) { actionButton = button; }
+    public void setDisplayId(int display) { displayId = display; }
     public void setHoverExitPending(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "HoverExitPending", Boolean.valueOf(p0)); }
     public void setTainted(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "Tainted", Boolean.valueOf(p0)); }
     public void setTargetAccessibilityFocus(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "TargetAccessibilityFocus", Boolean.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    private MotionEvent parcelCopy() {
+        MotionEvent copy = obtain(this);
+        if (meglerFill != null) copy.meglerFill = new java.util.HashMap<>(meglerFill);
+        return copy;
+    }
+    @Override public void writeToParcel(Parcel out, int flags) {
+        out.writeInt(PARCEL_TOKEN_MOTION_EVENT);
+        out.writeValue(parcelCopy());
+    }
     // ---- end of generated members
 }

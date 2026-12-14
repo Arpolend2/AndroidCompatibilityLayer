@@ -175,7 +175,7 @@ void AuroraBluetoothHost::readObjects()
                 qWarning() << "bluetooth: cannot read BlueZ objects:" << error;
                 m_lastPollError = error;
             }
-            if (m_radioState != MEGLER_BT_RADIO_NONE) updateObjects(ManagedObjects());
+            if (m_radioState > MEGLER_BT_RADIO_NONE) updateObjects(ManagedObjects());
             return;
         }
         m_lastPollError.clear();

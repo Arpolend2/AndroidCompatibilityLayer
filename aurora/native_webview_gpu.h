@@ -5,6 +5,7 @@ using NativeWebViewGpuCheck = bool (*)(QObject *);
 using NativeWebViewInputSource = QObject *(*)(QObject *);
 enum class NativeWebViewTouchPhase { Press, Move, Release, Cancelled };
 using NativeWebViewTouchSender = bool (*)(QObject *, NativeWebViewTouchPhase, int, double, double);
+using NativeWebViewWheelSender = bool (*)(QObject *, double, double, double, double);
 
 // Only the CEF-linked launcher installs a probe. The common scene stays CEF-free.
 inline NativeWebViewGpuCheck &nativeWebViewGpuCheck()
@@ -22,6 +23,12 @@ inline NativeWebViewInputSource &nativeWebViewInputSource()
 inline NativeWebViewTouchSender &nativeWebViewTouchSender()
 {
     static NativeWebViewTouchSender sender = nullptr;
+    return sender;
+}
+
+inline NativeWebViewWheelSender &nativeWebViewWheelSender()
+{
+    static NativeWebViewWheelSender sender = nullptr;
     return sender;
 }
 
