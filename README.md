@@ -34,7 +34,7 @@
 
 ## Сборка
 
-Подготовьте SQLite и Android runtime по [инструкции](aurora/README.md), затем откройте корневой `CMakeLists.txt` в Aurora IDE, выберите комплект Aurora SDK для архитектуры и версии ОС устройства, соберите и установите `ru.androidcompatibilitylayer.appmanager`. Для ARMv7 необходим отдельный runtime `armeabi-v7a` и соответствующий WebView; подробнее — в [инструкции по ARM-сборке](tools/aurora/README.md). Новые самостоятельные RPM используют общий Android runtime, устанавливаемый менеджером в `/usr/share/common/ru.androidcompatibilitylayer/appmanager/android-runtime`; совместимость проверяется по маркеру ABI. Старые RPM со встроенным runtime автоматически на общий не переключаются — для перехода их нужно заново создать и установить. Изменения самого лаунчера также требуют пересоздания самостоятельного RPM.
+Подготовьте SQLite и Android runtime по [инструкции](aurora/README.md), затем откройте корневой `CMakeLists.txt` в Aurora IDE, выберите комплект Aurora SDK для архитектуры и версии ОС устройства, соберите и установите `ru.androidcompatibilitylayer.appmanager`. Для ARMv7 необходим отдельный runtime `armeabi-v7a`; подробнее — в [инструкции по ARM-сборке](tools/aurora/README.md).
 
 ## Использованные проекты
 
