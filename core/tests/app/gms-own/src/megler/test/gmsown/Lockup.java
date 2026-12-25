@@ -43,7 +43,24 @@ public class Lockup extends Activity {
         Log.i("GmsOwnTest", "lockup " + own + " wrapped " + picture(other) + " word=" + word(other) + " label=" + label
             + " splits=" + (info.splitNames == null ? "none" : Arrays.toString(info.splitNames)) + " host theme attribute " + hostAttribute()
             + " theme " + themeId());
+        Log.i("GmsOwnTest", "lockup started by " + caller());
         finish();
+    }
+
+    /*
+     * Who it is told started it, for a result: the app's package (getCallingPackage) and activity, as their sign-in activity
+     * is told on Android when Outlook starts it -- it was told its own package, and asked for a token for itself (issue #46);
+     * and Android 14's getLaunchedFromPackage and getLaunchedFromUid, which are not told another uid's launch.
+     */
+    private String caller() {
+        String launched;
+        try {
+            launched = Activity.class.getMethod("getLaunchedFromPackage").invoke(this) + " uid "
+                + ((Integer) Activity.class.getMethod("getLaunchedFromUid").invoke(this) == android.os.Process.INVALID_UID ? "none" : "some");
+        } catch (ReflectiveOperationException e) {
+            launched = e.toString();
+        }
+        return getCallingPackage() + " (" + (getCallingActivity() == null ? null : getCallingActivity().getClassName()) + "), launched by " + launched;
     }
 
     /* The theme this activity was given (Android's hidden getThemeResId): it names none, nor does its application. */

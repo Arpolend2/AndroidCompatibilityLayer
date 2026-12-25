@@ -32,6 +32,13 @@
 # platform's resources with a ResourcesLoader, as Google Play services'
 # DynamiteLoader puts a module's.
 #
+# An app with a carries/ folder (an AndroidManifest.xml and src/) carries an
+# APK made of those two alone, as assets/carried.apk: the manifest as aapt2
+# links it with no resources, and the sources' classes.dex. It is a split of
+# another app -- its manifest names that app's package and the split -- which
+# the stand-in for the Play Store (playstore) adds to that app (playclient)
+# as the Play Store adds an app's on-demand feature module.
+#
 # An app with a stubs/ folder is compiled against those classes before
 # android.jar's, and they are not in its DEX file: the platform's classes as a
 # later Android has them, for code that calls what android.jar has not (the data
@@ -53,6 +60,8 @@
 #   MEGLER_ANDROID_PLATFORM     platform name (default android-29)
 #   MEGLER_NDK          an Android NDK (android-ndk-r21e in the user's
 #                          Documents folder), for the apps with jni/.
+#   MEGLER_TEST_APPS    directory containing the test applications
+#   MEGLER_JOBS         maximum number of concurrent builds (default 6)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 JDK="${MEGLER_JDK:-/c/Program Files/Java/jdk1.8.0_202}"
@@ -63,7 +72,8 @@ BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 NDK="${MEGLER_NDK:-$USERPROFILE/Documents/android-ndk-r21e}"
 NDKCC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
 JAR="$SDK/platforms/$ANDROID_PLATFORM/android.jar"
-APPS="$ROOT/core/tests/app"
+# (MEGLER_TEST_APPS: another folder of apps, laid out the same: the iOS shell's own, app/ios-tests.)
+APPS="${MEGLER_TEST_APPS:-$ROOT/core/tests/app}"
 OUT="$ROOT/build/guest/java"
 FORCE=0
 APP_NAME="${1:-}"
@@ -80,7 +90,7 @@ fi
 m() { cygpath -m "$1"; }
 mkdir -p "$OUT"
 
-MARK="$APPS/hello/res/drawable/mark.png"
+MARK="$ROOT/core/tests/app/hello/res/drawable/mark.png"
 if [ ! -f "$MARK" ]; then
   python - "$(m "$MARK")" <<'EOF'
 import struct, sys, zlib
@@ -101,39 +111,41 @@ open(sys.argv[1], 'wb').write(png)
 EOF
 fi
 
-for app in "$APPS"/*/; do
+# Each app is built by a process of its own, MEGLER_JOBS at once (each in its own folder, build/guest/java/<name>.tmp); what
+# each says is printed when it is done, in the apps' order, and the script fails if any failed.
+build_app() {
+  local app="$1" name
   name="$(basename "$app")"
-  [ -z "$APP_NAME" ] || [ "$name" = "$APP_NAME" ] || continue
   if [ -f "$app/built-by" ]; then
     echo "(the test app $name is built by $(head -1 "$app/built-by"))"
-    continue
+    return 0
   fi
   if [ -f "$app/splits" ]; then
     # An app in several APKs: a base and splits, bundled as an .apks and an .xapk (tools/build-split-app.py says how).
     if [ "$FORCE" = 0 ] && [ -f "$OUT/$name.xapk" ] && [ -z "$(find "$app" "$0" "$ROOT/tools/build-split-app.py" -newer "$OUT/$name.xapk" -type f -print -quit)" ]; then
       echo "build/guest/java/$name.apks and .xapk are newer than their sources"
-      continue
+      return 0
     fi
     CC=-
     [ -f "$NDKCC" ] && CC="$(m "$NDKCC")"
     if [ -d "$app/jni" ] && [ "$CC" = - ]; then
       echo "(no NDK at $NDK (MEGLER_NDK): the test app $name, which has native code, is not built)"
       rm -f "$OUT/$name.apks" "$OUT/$name.xapk" "$OUT/$name-base.apk"
-      continue
+      return 0
     fi
     python "$(m "$ROOT/tools/build-split-app.py")" "$(m "$app")" "$(m "$OUT")" "$(m "$BT")" "$(m "$JAR")" "$(m "$JDK")" "$CC" \
       || { rm -f "$OUT/$name.apks" "$OUT/$name.xapk" "$OUT/$name-base.apk"; echo "the split test app $name could not be built" >&2; exit 1; }
-    continue
+    return 0
   fi
   apk="$OUT/$name.apk"
   if [ "$FORCE" = 0 ] && [ -f "$apk" ] && [ -z "$(find "$app" "$0" -newer "$apk" -type f -print -quit)" ]; then
     echo "build/guest/java/$name.apk is newer than its sources"
-    continue
+    return 0
   fi
   if [ -d "$app/jni" ] && [ ! -f "$NDKCC" ]; then
     echo "(no NDK at $NDK (MEGLER_NDK): the test app $name, which has native code, is not built)"
     rm -f "$apk"
-    continue
+    return 0
   fi
   W="$OUT/$name.tmp"
   rm -rf "$W" && mkdir -p "$W/gen" "$W/classes" "$W/dex" "$W/lib"
@@ -198,14 +210,35 @@ for app in "$APPS"/*/; do
     [ -f "$W/loader.apk" ] || { echo "aapt2 could not make $name's loader APK" >&2; exit 1; }
     LOADER="$(m "$W/loader.apk")"
   fi
-  python - "$(m "$W/base.apk")" "$(m "$W/dex/classes.dex")" "$(m "$apk")" "$(m "$W/lib")" "$MODULE" "$LOADER" <<'EOF'
+  CARRIED=-
+  CARRIEDDEX=-
+  if [ -d "$app/carries" ]; then
+    # A split APK of another app: a manifest that names that app and the split, linked with no resources, and code.
+    mkdir -p "$W/carried-classes" "$W/carried-dex"
+    "$BT/aapt2.exe" link -o "$(m "$W/carried.apk")" -I "$(m "$JAR")" --manifest "$(m "$app/carries/AndroidManifest.xml")" 2>&1 | { grep -v "is compressed" || true; }
+    [ -f "$W/carried.apk" ] || { echo "aapt2 could not make the APK $name carries" >&2; exit 1; }
+    find "$app/carries/src" -name '*.java' | sed -E 's|^/([a-zA-Z])/|\1:/|; s|.*|"&"|' > "$W/carried-sources.arg"
+    "$JDK/bin/javac" -nowarn -source 8 -target 8 -encoding UTF-8 -bootclasspath "$(m "$JAR")" -d "$(m "$W/carried-classes")" "@$(m "$W/carried-sources.arg")" 2> "$W/javac.log" \
+      || { grep -v '^Note:\|^warning:' "$W/javac.log" | head -40 >&2; echo "javac failed for the APK $name carries" >&2; exit 1; }
+    (cd "$W/carried-classes" && "$JDK/bin/jar" cf ../carried.jar .)
+    "$JDK/bin/java" -cp "$(m "$BT/lib/d8.jar")" com.android.tools.r8.D8 --release --min-api 26 --lib "$(m "$JAR")" --output "$(m "$W/carried-dex")" "$(m "$W/carried.jar")" 2> "$W/d8.log" \
+      || { head -40 "$W/d8.log" >&2; echo "d8 failed for the APK $name carries" >&2; exit 1; }
+    CARRIED="$(m "$W/carried.apk")"
+    CARRIEDDEX="$(m "$W/carried-dex/classes.dex")"
+  fi
+  python - "$(m "$W/base.apk")" "$(m "$W/dex/classes.dex")" "$(m "$apk")" "$(m "$W/lib")" "$MODULE" "$LOADER" "$CARRIED" "$CARRIEDDEX" <<'EOF'
 import os, shutil, sys, zipfile
-base, dex, out, libs, module, loader = sys.argv[1:7]
+base, dex, out, libs, module, loader, carried, carried_dex = sys.argv[1:9]
 shutil.copyfile(base, out)
+if carried != '-':
+    with zipfile.ZipFile(carried, 'a', zipfile.ZIP_DEFLATED) as z:
+        z.write(carried_dex, 'classes.dex')
 with zipfile.ZipFile(out, 'a', zipfile.ZIP_DEFLATED) as z:
     z.write(dex, 'classes.dex')
     if loader != '-':
         z.write(loader, 'assets/loader.apk', zipfile.ZIP_STORED)
+    if carried != '-':
+        z.write(carried, 'assets/carried.apk', zipfile.ZIP_STORED)
     if module != '-':
         z.write(module, 'assets/module.dex')
         # 3 MB of a pattern that deflates well, byte i being (i * 31 + (i >> 12)) & 255: AssetManager.open inflates an
@@ -217,4 +250,52 @@ with zipfile.ZipFile(out, 'a', zipfile.ZIP_DEFLATED) as z:
 EOF
   rm -rf "$W"
   echo "built build/guest/java/$name.apk ($(stat -c%s "$apk") bytes: $(python -c "import zipfile,sys; print(' '.join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))" "$(m "$apk")"))"
+}
+JOBS="${MEGLER_JOBS:-6}"
+LOGS="$OUT/.build-logs"
+rm -rf "$LOGS"
+mkdir -p "$LOGS"
+NAMES=()
+RUNNING=0
+# (Which apps' APKs are newer than their sources -- most of them, most times -- found in one pass over the sources and one
+# over the APKs, and said so here, with no process of their own: this script and build-split-app.py are sources of each.)
+declare -A FRESH=()
+if [ "$FORCE" = 0 ]; then
+  while read -r name; do FRESH[$name]=1; done < <(
+    { find "$APPS" -type f -printf 'S %T@ %P\n'; find "$0" "$ROOT/tools/build-split-app.py" -printf 'T %T@ -\n'
+      find "$OUT" -maxdepth 1 -type f \( -name '*.apk' -o -name '*.xapk' \) -printf 'O %T@ %f\n'; } |
+    awk '$1 == "S" { split($3, p, "/"); if ($2 > src[p[1]]) src[p[1]] = $2 }
+         $1 == "T" { if ($2 > tool) tool = $2 }
+         $1 == "O" { out[$3] = $2 }
+         END { for (a in src) { o = out[a ".apk"]; if (a ".xapk" in out) o = out[a ".xapk"]
+                                if (o != "" && o > src[a] && o > tool) print a } }')
+fi
+for app in "$APPS"/*/; do
+  name="${app%/}"
+  name="${name##*/}"
+  [ -z "$APP_NAME" ] || [ "$name" = "$APP_NAME" ] || continue
+  NAMES+=("$name")
+  if [ ! -f "$app/built-by" ] && [ -n "${FRESH[$name]:-}" ]; then
+    if [ -f "$app/splits" ]; then
+      echo "build/guest/java/$name.apks and .xapk are newer than their sources"
+    else
+      echo "build/guest/java/$name.apk is newer than its sources"
+    fi > "$LOGS/$name.log"
+    echo 0 > "$LOGS/$name.status"
+    continue
+  fi
+  if [ "$RUNNING" -ge "$JOBS" ]; then
+    wait -n 2> /dev/null || true
+    RUNNING=$((RUNNING - 1))
+  fi
+  ( build_app "$app"; echo $? > "$LOGS/$name.status" ) > "$LOGS/$name.log" 2>&1 &
+  RUNNING=$((RUNNING + 1))
 done
+wait
+FAILED=0
+for name in "${NAMES[@]}"; do
+  cat "$LOGS/$name.log"
+  [ "$(cat "$LOGS/$name.status" 2> /dev/null)" = 0 ] || FAILED=1
+done
+rm -rf "$LOGS"
+exit $FAILED

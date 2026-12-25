@@ -16,6 +16,7 @@
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
 
 #include "megler.h"
@@ -371,7 +372,7 @@ void tick(ui::AppShell& shell) {
         for (const auto& entry : entries)
             if (entry.id == "hello.apk") pick = &entry;
         if (!pick || !pick->report.ready()) {
-            autoLine("java: hello.apk cannot be started: " + (pick ? pick->report.status() : std::string("it is not in the library")));
+            autoLine("java: hello.apk cannot be started: " + (pick ? i18n::english([&] { return pick->report.status(); }) : std::string("it is not in the library")));
             finish();
             stage = Stage::done;
             return;

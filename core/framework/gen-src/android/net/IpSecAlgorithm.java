@@ -14,7 +14,7 @@ public final class IpSecAlgorithm implements android.os.Parcelable {
     public static final java.lang.String AUTH_HMAC_SHA256 = "hmac(sha256)";
     public static final java.lang.String AUTH_HMAC_SHA384 = "hmac(sha384)";
     public static final java.lang.String AUTH_HMAC_SHA512 = "hmac(sha512)";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.IpSecAlgorithm.class);
     public static final java.lang.String CRYPT_AES_CBC = "cbc(aes)";
     public static final java.lang.String CRYPT_AES_CTR = "rfc3686(ctr(aes))";
     public static final java.lang.String CRYPT_NULL = "ecb(cipher_null)";
@@ -30,6 +30,6 @@ public final class IpSecAlgorithm implements android.os.Parcelable {
     public boolean isAead() { return (meglerProps.get("Aead") instanceof Boolean ? (Boolean) meglerProps.get("Aead") : false); }
     public boolean isAuthentication() { return (meglerProps.get("Authentication") instanceof Boolean ? (Boolean) meglerProps.get("Authentication") : false); }
     public boolean isEncryption() { return (meglerProps.get("Encryption") instanceof Boolean ? (Boolean) meglerProps.get("Encryption") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     IpSecAlgorithm() { this((java.lang.String) null, (byte[]) null); }
 }

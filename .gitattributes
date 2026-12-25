@@ -1,7 +1,10 @@
 * text=auto eol=lf
 *.bat text eol=crlf
+*.cmd text eol=crlf
 *.ps1 text eol=crlf
 *.so binary
 *.apk binary
 *.png binary
 *.dll binary
+# The compatibility reports' fixtures (megler-reports/inbox's, byte for byte): TEST-ONLY keys, sample reports, known answers.
+app/Megler/reports/fixtures/** -text

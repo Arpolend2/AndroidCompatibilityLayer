@@ -1,0 +1,73 @@
+From 3454389c295cada46bd8fc77f53274b949e18609 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Fri, 27 Nov 2026 22:45:37 +0700
+Subject: [PATCH] freedreno/a5xx: autotune only for blend/logicop, never for
+ depth/stencil
+
+In GMEM mode z/s resources are linear, but in bypass rendering the
+Adreno 530 RB reads and writes depth/stencil in a tiled (2x2 block)
+layout.  Letting autotune send depth/stencil passes to sysmem therefore
+scrambled depth in blocks (square artifacts in Asphalt 9).  Keep
+FD_GMEM_{CLEARS_DEPTH_STENCIL,DEPTH_ENABLED,STENCIL_ENABLED} out of
+gmem_reason_mask so such passes stay in GMEM; skip autotune entirely
+with FD_DBG(SYSMEM).  Add %TEMP%\fd5_autotune_off.on as a switch for UWP
+apps that cannot set FD5_AUTOTUNE=0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/a5xx/fd5_screen.c       | 30 ++++++++++++++++---
+ 1 file changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index e108f5a..ac0d6d3 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -14,6 +14,11 @@
+ #include "fd5_emit.h"
+ #include "fd5_format.h"
+ #include "fd5_resource.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
++#include <stdlib.h>
++#include <string.h>
+ #include "fd5_screen.h"
+ #include "util/u_debug.h"
+ #include "fd5_gmem.h"
+@@ -146,12 +151,29 @@ fd5_screen_init(struct pipe_screen *pscreen)
+    /* Autotune GMEM/sysmem theo lich su moi render target (samples-passed do
+     * fd5_gmem.c ghi), nhu a6xx. Truoc day a5xx chi co luat du phong (sysmem
+     * khi khong clear va <= 5 draw) -> moi pass nho van di GMEM + binning ep.
+-    * FD5_AUTOTUNE=0 de tat.
++    *
++    * Chi cho blend/logicop: pass dung depth/stencil (test, ghi, clear) PHAI o
++    * GMEM khi z/s linear (che do GMEM, xem fd5_tile_mode): o sysmem RB doc/ghi
++    * z/s theo layout tile 2x2 -> depth bi xao theo khoi, hinh vo o vuong
++    * (Asphalt 9, ban 0045 dau tien cho ca DEPTH/STENCIL vao mask).
++    * Khi FD_DBG(SYSMEM) (z/s tile) moi pass da la sysmem, autotune khong can.
++    *
++    * Tat: FD5_AUTOTUNE=0 hoac file %TEMP%d5_autotune_off.on (app UWP).
+     */
+-   if (debug_get_bool_option("FD5_AUTOTUNE", true)) {
++   bool autotune = debug_get_bool_option("FD5_AUTOTUNE", true);
++#ifdef _WIN32
++   if (autotune && !getenv("FD5_AUTOTUNE")) {
++      char p[MAX_PATH];
++      DWORD n = GetTempPathA(MAX_PATH, p);
++      if (n && n + 24 < MAX_PATH) {
++         strcat(p, "fd5_autotune_off.on");
++         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
++            autotune = false;
++      }
++   }
++#endif
++   if (autotune && !FD_DBG(SYSMEM)) {
+       screen->gmem_reason_mask = (enum fd_gmem_reason)(
+-            FD_GMEM_CLEARS_DEPTH_STENCIL |
+-            FD_GMEM_DEPTH_ENABLED | FD_GMEM_STENCIL_ENABLED |
+             FD_GMEM_BLEND_ENABLED | FD_GMEM_LOGICOP_ENABLED);
+    }
+ 
+-- 
+2.35.1.windows.2
+

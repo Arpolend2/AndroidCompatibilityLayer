@@ -1,0 +1,77 @@
+From 22f99b27884cb5fd02f13354d46fef82633b7b0c Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 00:15:33 +0700
+Subject: [PATCH] freedreno/a5xx: make the autotune clear prediction opt-in
+
+Asphalt 9 at 1280x720 ran out of GPU memory with the 0055 build (heap
+188 -> 968 MB in ~10 s, ~27k live suballocations, then
+STATUS_GRAPHICS_NO_VIDEO_MEMORY and a crash); the cause is not understood
+yet and does not reproduce in dEQP.  Default back to fast clears (0051
+behaviour); FD5_CLEAR_PREDICT=1 or %TEMP%\fd5_clear_predict.on enables
+the prediction for testing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_draw.c | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index 25e0850..8253b19 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -15,6 +15,12 @@
+ #include "freedreno_state.h"
+ 
+ #include "fd5_context.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
++#include <stdlib.h>
++#include <string.h>
++#include "util/u_debug.h"
+ #include "fd5_draw.h"
+ #include "freedreno_autotune.h"
+ #include "fd5_emit.h"
+@@ -223,6 +229,31 @@ fd5_clear_lrz(struct fd_batch *batch, struct fd_resource *zsbuf, double depth)
+    fd5_emit_blit(batch, ring);
+ }
+ 
++/* Du doan clear theo autotune (0055): MAC DINH TAT - Asphalt 9 o 1280x720
++ * het bo nho GPU (heap 188 -> 968 MB trong ~10 s, 26k suballoc) voi ban co
++ * du doan, chua ro co che. Bat: FD5_CLEAR_PREDICT=1 hoac file
++ * %TEMP%\fd5_clear_predict.on.
++ */
++static bool
++clear_predict_enabled(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      v = debug_get_bool_option("FD5_CLEAR_PREDICT", false);
++#ifdef _WIN32
++      if (!v && !getenv("FD5_CLEAR_PREDICT")) {
++         char p[MAX_PATH];
++         DWORD n = GetTempPathA(MAX_PATH, p);
++         if (n && n + 24 < MAX_PATH) {
++            strcat(p, "fd5_clear_predict.on");
++            v = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++         }
++      }
++#endif
++   }
++   return v;
++}
++
+ static bool
+ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+           const union pipe_color_union *color, double depth,
+@@ -248,6 +279,7 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+     * Clear z/s luon nhanh: pass dung z/s khong bao gio di sysmem tren a5xx.
+     */
+    if (!(buffers & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
++       clear_predict_enabled() &&
+        fd_autotune_predict_bypass(&ctx->autotune, ctx->batch))
+       return false;
+ 
+-- 
+2.35.1.windows.2
+

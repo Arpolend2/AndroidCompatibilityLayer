@@ -8,6 +8,7 @@
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/TpmHello.h"
 
 #include "megler.h"
 
@@ -75,6 +76,10 @@ std::string run(Kind kind) {
         emit(sink, std::string("code-generation: ") + (platform::canRunAndroidCode() ? "granted (megler_init succeeded)" : "NOT granted (megler_init returned false)"));
         emit(sink, "memory: " + platform::memorySummary());
         megler_probe(&coreLine, &sink);
+        // The TPM's Windows Runtime half after the core's: the system id's source, Windows Hello's keys, and with the flag
+        // probe-tpm-hello a Windows Hello key and its attestation, which shows Windows Hello's dialog (shell/TpmHello.h).
+        tpmHello::probe([&sink](const std::string& line) { emit(sink, line); },
+                        files::exists(platform::localStateDirectory() + L"\\flags\\" + tpmHello::flagName));
         // And the one answer that takes an ear: a second of a tone through
         // the output an app's sound goes to.
         AudioHost::testTone([&sink](const std::string& line) { emit(sink, line); });

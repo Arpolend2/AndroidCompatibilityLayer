@@ -5,13 +5,13 @@ package android.media;
 public final class RouteListingPreference implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String ACTION_TRANSFER_MEDIA = "android.media.action.TRANSFER_MEDIA";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.RouteListingPreference.class);
     public static final java.lang.String EXTRA_ROUTE_ID = "android.media.extra.ROUTE_ID";
     public int describeContents() { return 0; }
     public java.util.List getItems() { return (meglerProps.get("Items") != null ? (java.util.List) meglerProps.get("Items") : new java.util.ArrayList()); }
     public android.content.ComponentName getLinkedItemComponentName() { return (android.content.ComponentName) meglerProps.get("LinkedItemComponentName"); }
     public boolean getUseSystemOrdering() { return (meglerProps.get("UseSystemOrdering") instanceof Boolean ? (Boolean) meglerProps.get("UseSystemOrdering") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RouteListingPreference() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -23,7 +23,7 @@ public final class RouteListingPreference implements android.os.Parcelable {
     }
     public static final class Item implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.RouteListingPreference.Item.class);
         public static final int FLAG_ONGOING_SESSION = 1;
         public static final int FLAG_ONGOING_SESSION_MANAGED = 2;
         public static final int FLAG_SUGGESTED = 4;
@@ -45,7 +45,7 @@ public final class RouteListingPreference implements android.os.Parcelable {
         public java.lang.String getRouteId() { return (java.lang.String) meglerProps.get("RouteId"); }
         public int getSelectionBehavior() { return (meglerProps.get("SelectionBehavior") instanceof Integer ? (Integer) meglerProps.get("SelectionBehavior") : 0); }
         public int getSubText() { return (meglerProps.get("SubText") instanceof Integer ? (Integer) meglerProps.get("SubText") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Item() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

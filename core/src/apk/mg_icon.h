@@ -32,6 +32,10 @@ u8 *mg_icon_rgba(const mg_icon_src *src, const char *path, int size);
 u8 *mg_icon_adaptive_layer_png(const mg_icon_src *src, const char *path, int size,
                                bool foreground, size_t *png_size);
 
+/* PNG header dimensions and decoding into a premultiplied BGRA bitmap. */
+bool mg_png_size(const void *data, size_t size, int *width, int *height);
+bool mg_png_decode_bgra(const void *data, size_t size, void *pixels, int width, int height, int stride);
+
 /* A PNG of R, G, B, A straight pixels, malloc'd. */
 u8 *mg_png_encode(const u8 *rgba, int width, int height, size_t *png_size);
 

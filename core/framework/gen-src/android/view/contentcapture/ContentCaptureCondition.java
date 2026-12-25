@@ -5,12 +5,12 @@ package android.view.contentcapture;
 public final class ContentCaptureCondition implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static android.view.contentcapture.ContentCaptureCondition CONDITION_ENABLE_EXPORTING_VIRTUAL_CHILDREN;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.contentcapture.ContentCaptureCondition.class);
     public static final int FLAG_IS_REGEX = 2;
     public ContentCaptureCondition(android.content.LocusId p0, int p1) {}
     public int describeContents() { return 0; }
     public int getFlags() { return (meglerProps.get("Flags") instanceof Integer ? (Integer) meglerProps.get("Flags") : 0); }
     public android.content.LocusId getLocusId() { return (android.content.LocusId) meglerProps.get("LocusId"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ContentCaptureCondition() { this((android.content.LocusId) null, (int) 0); }
 }

@@ -17,7 +17,7 @@ import android.util.Log;
 public final class Bluetooth {
     private static final String TAG = "Bluetooth";
 
-    /* megler.h's numbers. */
+    /* megler.h's numbers; RADIO_UNKNOWN is state()'s while the shell has not said what radio there is. */
     public static final int RADIO_UNKNOWN = -1, RADIO_NONE = 0, RADIO_OFF = 1, RADIO_ON = 2;
     public static final int SCAN_OFF = 0, SCAN_PASSIVE = 1, SCAN_ACTIVE = 2;
     public static final int ADDRESS_PUBLIC = 0, ADDRESS_RANDOM = 1, ADDRESS_UNKNOWN = 2;
@@ -31,9 +31,16 @@ public final class Bluetooth {
 
     private Bluetooth() {}
 
-    /** The radio: RADIO_*. UNKNOWN means the host is still looking; changes come as events. */
+    /**
+     * The radio: RADIO_*, at once. The shell is asked the first time, on a thread of the core's, and the first queries wait
+     * for its answer no more than half a second; while it has not answered (Windows' Bluetooth may take 15 seconds and more
+     * to say what radio there is) the radio is RADIO_UNKNOWN, and its answer comes as a STATE event, as its changes do
+     * (core/src/run/mg_bluetooth.c, mg_bluetooth_state_soon). An unknown radio is one that is there, off -- the
+     * phone's features have Bluetooth, BluetoothAdapter is off -- until the answer says otherwise: an app that asked in its
+     * onCreate stood still until Windows answered (GitHub issue 61).
+     */
     public static native int state();
-    /** The radio's name, the phone's. */
+    /** The radio's name, the phone's; null while state() is RADIO_UNKNOWN. */
     public static native String name();
     /** SCAN_*: the radio's scan, as the app's scans want it. */
     public static native boolean scan(int mode);
@@ -50,10 +57,26 @@ public final class Bluetooth {
     public static native void pairingReply(long address, int answer, String pin);
     /** The phone's Bluetooth settings shown, for the user to turn the radio on; false with no shell to show them. */
     public static native boolean settings();
+    /** The radio turned on or off (BluetoothAdapter.enable, disable); false where the shell cannot. A STATE event says when it is. */
+    public static native boolean power(boolean on);
     /** What the core knows of a device: its bond (BluetoothDevice.BOND_*), its address's kind (ADDRESS_*), its name or null. */
     public static native int bondState(long address);
     public static native int addressType(long address);
     public static native String deviceName(long address);
+
+    /* A device's alias (BluetoothDevice.setAlias), Megler's for every app: Windows lets no app rename a paired device. */
+    private static final String ALIAS = "bluetooth_alias.";
+    /** The alias Android's Settings gave the device of that address, or null. */
+    public static String alias(String address) {
+        return address != null ? Defaults.get(ALIAS + address.toUpperCase(java.util.Locale.ROOT)) : null;
+    }
+    /** The device's alias for every app (none for null or ""), as Android 9's setAlias keeps it in its Bluetooth stack. */
+    public static boolean setAlias(String address, String alias) {
+        if (address == null) return false;
+        boolean ok = Defaults.set(ALIAS + address.toUpperCase(java.util.Locale.ROOT), alias == null || alias.isEmpty() ? null : alias);
+        android.util.Log.i(TAG, "the alias of " + address + " for every app: " + alias + " (Windows keeps its own name of the device)");
+        return ok;
+    }
     /** The devices paired with the phone; those the app has a connection to. */
     public static native long[] bonded();
     public static native long[] connected();
@@ -104,10 +127,13 @@ public final class Bluetooth {
 
     /**
      * Android's own screens about the radio, which an app starts (AppRunner.startActivity). ACTION_REQUEST_ENABLE, Android's
-     * dialog that turns the radio on: Megler cannot turn it on, so the phone's Bluetooth settings are shown, and the result
-     * is RESULT_OK once the radio is on, RESULT_CANCELED when the app is in front again with the radio still off -- RESULT_OK
-     * at once when it is on already, as Android answers. Settings.ACTION_BLUETOOTH_SETTINGS shows the phone's settings.
-     * ACTION_REQUEST_DISCOVERABLE (classic Bluetooth's) is refused. False for any other intent.
+     * dialog that turns the radio on: the radio is asked to turn on (power; Windows asks the user whether the app may, as
+     * Android's dialog does), and the result is RESULT_OK once it is on, RESULT_CANCELED when it does not come on or the app
+     * is in front again with it still off -- RESULT_OK at once when it is on already, as Android answers. Where the shell
+     * cannot turn the radio, the phone's Bluetooth settings are shown instead, the result likewise.
+     * Settings.ACTION_BLUETOOTH_SETTINGS shows the phone's settings to an app that has no screen of its own for it
+     * (Android's own Settings has, and opens its own). ACTION_REQUEST_DISCOVERABLE (classic Bluetooth's) is refused. False
+     * for any other intent.
      */
     public static boolean request(final android.app.Activity caller, android.content.Intent i, final int request) {
         String action = i != null ? i.getAction() : null;
@@ -118,11 +144,26 @@ public final class Bluetooth {
                 result(caller, request, android.app.Activity.RESULT_OK);
                 return true;
             }
-            if (!settings()) {
+            boolean powered = state() != RADIO_NONE && power(true);
+            if (!powered && !settings()) {
                 result(caller, request, android.app.Activity.RESULT_CANCELED);
                 return true;
             }
-            Log.i(TAG, "asked to turn the radio on: the phone's Bluetooth settings are shown, for the user to");
+            Log.i(TAG, powered ? "asked to turn the radio on: it is turning on" : "asked to turn the radio on: the phone's Bluetooth settings are shown, for the user to");
+            if (powered && request >= 0) {
+                // (The radio that does not come on -- the user said no to Windows -- leaves the request unanswered: no, after a while.)
+                sMain.postDelayed(() -> {
+                    android.app.Activity c;
+                    int r;
+                    synchronized (Bluetooth.class) {
+                        if (sEnableCaller != caller || sEnableRequest != request) return;
+                        c = sEnableCaller;
+                        r = sEnableRequest;
+                        sEnableCaller = null;
+                    }
+                    result(c, r, state() == RADIO_ON ? android.app.Activity.RESULT_OK : android.app.Activity.RESULT_CANCELED);
+                }, 30000);
+            }
             synchronized (Bluetooth.class) {
                 // (One that waited before has its answer now: no.)
                 if (sEnableCaller != null) result(sEnableCaller, sEnableRequest, android.app.Activity.RESULT_CANCELED);
@@ -132,6 +173,7 @@ public final class Bluetooth {
             return true;
         }
         if (android.provider.Settings.ACTION_BLUETOOTH_SETTINGS.equals(action)) {
+            if (Manifest.resolve(i) != null) return false;
             settings();
             result(caller, request, android.app.Activity.RESULT_CANCELED);
             return true;

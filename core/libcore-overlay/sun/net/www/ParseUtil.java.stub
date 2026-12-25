@@ -1,0 +1,6 @@
+package sun.net.www;
+
+/** A stand-in for javac (the platform's own class runs): what ClassPathURLStreamHandler calls of it. */
+public class ParseUtil {
+    public static String encodePath(String path, boolean flag) { return path; }
+}

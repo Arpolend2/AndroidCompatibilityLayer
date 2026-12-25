@@ -13,6 +13,11 @@ foreach(field Version Release)
     endif()
     set(MANAGER_${field} "${CMAKE_MATCH_1}")
 endforeach()
+file(STRINGS "${MANAGER_SPEC}" native_runtime_abi_line REGEX "^%global acl_native_runtime_abi ")
+if(NOT native_runtime_abi_line MATCHES "^%global acl_native_runtime_abi ([1-9][0-9]*)$")
+    message(FATAL_ERROR "The manager RPM spec must contain a literal native runtime ABI")
+endif()
+set(ACL_NATIVE_RUNTIME_ABI "${CMAKE_MATCH_1}")
 set_source_files_properties(aurora/main.cpp PROPERTIES COMPILE_DEFINITIONS
     "ACL_MANAGER_BUILD_VERSION=\"${MANAGER_Version}-${MANAGER_Release}\"")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -53,6 +58,10 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
 if(NOT WIN32)
     list(FILTER CORE_SOURCES EXCLUDE REGEX "/host/(win32/|mg_host_win32\\.c$)")
 endif()
+set(XAAC_SOURCES ${CORE_SOURCES})
+list(FILTER XAAC_SOURCES INCLUDE REGEX "/xaac/[^/]*\\.c$")
+set_source_files_properties(${XAAC_SOURCES} PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/core/third_party/libxaac")
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/tests/*.c")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "/mg_tests_main\\.c$")
 file(GLOB ZLIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/core/third_party/zlib/*.c")
@@ -72,6 +81,8 @@ endforeach()
 
 add_library(acl_runtime_objects OBJECT
     aurora/main.cpp
+    aurora/application_entry.cpp
+    aurora/native_runtime_api.h
     aurora/system_cacerts.c
     aurora/system_cacerts.h
     aurora/microg_watchdog.cpp
@@ -201,7 +212,6 @@ add_library(acl_runtime_objects OBJECT
     aurora/preview_scene_command_model.h
     aurora/preview_scene_image_item.cpp
     aurora/preview_scene_image_item.h
-    aurora/native_gpu_metrics.cpp aurora/native_gpu_metrics.h
     aurora/preview_scene_path_item.cpp
     aurora/preview_scene_path_item.h
     aurora/preview_scene_composition.cpp
@@ -213,7 +223,7 @@ add_library(acl_runtime_objects OBJECT
     aurora/preview_scene_frame.h
     aurora/preview_scene_wire.cpp
     aurora/preview_scene_wire.h
-    aurora/standalone_splash_gate.cpp aurora/standalone_splash_gate.h
+    aurora/standalone_splash_gate.cpp aurora/standalone_splash_gate.h aurora/scene_frame_probe.cpp aurora/scene_frame_probe.h
     aurora/preview_frame_export.cpp
     aurora/preview_frame_export.h
     aurora/notification_host.cpp aurora/notification_host.h
@@ -364,21 +374,69 @@ if(ANDROID_COMPATIBILITY_LAYER_FFMPEG7_INCLUDE_DIR)
     target_compile_definitions(acl_runtime_objects PRIVATE ACL_WITH_FFMPEG7_BACKEND)
 endif()
 qt5_wrap_cpp(NATIVE_WEBVIEW_FRAME_COUNTER_MOC aurora/native_webview_frame_counter.h)
-add_executable(${APP_ID} aurora/application_entry.cpp aurora/report_webview.cpp aurora/native_webview_gpu.cpp
+add_executable(${APP_ID} aurora/native_runtime_launcher.cpp aurora/native_runtime_load.cpp aurora/native_runtime_tls.c
+    aurora/native_gpu_metrics.cpp
+    aurora/report_webview.cpp aurora/native_webview_gpu.cpp
     ${NATIVE_WEBVIEW_FRAME_COUNTER_MOC}
     aurora/native_webview_cookie.cpp aurora/native_webview_cookie.h aurora/cef_cookie_store.cpp aurora/cef_cookie_store.h)
-add_executable(acl-runtime aurora/application_entry.cpp)
+add_executable(acl-runtime aurora/native_runtime_launcher.cpp aurora/native_runtime_load.cpp aurora/native_runtime_tls.c
+    aurora/native_gpu_metrics.cpp)
 set_target_properties(${APP_ID} acl-runtime PROPERTIES AUTOMOC OFF)
+set_target_properties(acl_runtime_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(acl_runtime_shared SHARED $<TARGET_OBJECTS:acl_ffmpeg8>)
+if(TARGET acl_ffmpeg7)
+    target_sources(acl_runtime_shared PRIVATE $<TARGET_OBJECTS:acl_ffmpeg7>)
+endif()
+set_target_properties(acl_runtime_shared PROPERTIES
+    OUTPUT_NAME "acl-runtime-abi${ACL_NATIVE_RUNTIME_ABI}")
+target_link_libraries(acl_runtime_shared PRIVATE acl_runtime_objects)
+target_link_libraries(acl_runtime_shared PUBLIC
+    "$<TARGET_PROPERTY:acl_runtime_objects,INTERFACE_LINK_LIBRARIES>")
+set(ACL_RUNTIME_LIBRARY_INSTALL_DIR "share/common/ru.androidcompatibilitylayer/appmanager/native")
+target_compile_definitions(acl_runtime_objects PRIVATE ACL_RUNTIME_ENTRY=acl_runtime_entry_abi${ACL_NATIVE_RUNTIME_ABI})
+set_property(SOURCE core/src/host/mg_host_posix.c APPEND PROPERTY COMPILE_DEFINITIONS ACL_EXTERNAL_STATIC_TLS)
 foreach(target ${APP_ID} acl-runtime)
-    target_sources(${target} PRIVATE $<TARGET_OBJECTS:acl_ffmpeg8>)
-    if(TARGET acl_ffmpeg7)
-        target_sources(${target} PRIVATE $<TARGET_OBJECTS:acl_ffmpeg7>)
-    endif()
+    target_compile_definitions(${target} PRIVATE
+        ACL_RUNTIME_ENTRY=acl_runtime_entry_abi${ACL_NATIVE_RUNTIME_ABI}
+        ACL_NATIVE_RUNTIME_ABI="${ACL_NATIVE_RUNTIME_ABI}")
+    target_include_directories(${target} PRIVATE ${AURORA_INCLUDE_DIRS})
+    target_link_libraries(${target} PRIVATE Qt5::Quick dl)
+    target_link_options(${target} PRIVATE "LINKER:--export-dynamic")
 endforeach()
 set_target_properties(acl-runtime PROPERTIES OUTPUT_NAME "${APP_ID}.runtime")
-target_link_libraries(${APP_ID} PRIVATE acl_runtime_objects)
-target_link_libraries(acl-runtime PRIVATE acl_runtime_objects)
-add_dependencies(${APP_ID} acl-runtime android_compatibility_layer_translations)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(acl_runtime_objects PRIVATE -g)
+    target_compile_options(acl-runtime PRIVATE -g)
+endif()
+set(ACL_RUNTIME_PACKAGE_FILE "${CMAKE_CURRENT_BINARY_DIR}/${APP_ID}.runtime.stripped")
+set(ACL_RUNTIME_LIBRARY_PACKAGE_FILE
+    "${CMAKE_CURRENT_BINARY_DIR}/libacl-runtime-abi${ACL_NATIVE_RUNTIME_ABI}.so.stripped")
+set(ACL_RUNTIME_SPLIT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/split-runtime-debug.cmake")
+add_custom_command(
+    OUTPUT "${ACL_RUNTIME_PACKAGE_FILE}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT=$<TARGET_FILE:acl-runtime>"
+        "-DOUTPUT=${ACL_RUNTIME_PACKAGE_FILE}"
+        "-DDEBUG_DIR=${CMAKE_CURRENT_BINARY_DIR}/debug-symbols"
+        "-DOBJCOPY=${CMAKE_OBJCOPY}"
+        "-DSTRIP=${CMAKE_STRIP}"
+        -P "${ACL_RUNTIME_SPLIT_SCRIPT}"
+    DEPENDS acl-runtime "${ACL_RUNTIME_SPLIT_SCRIPT}"
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${ACL_RUNTIME_LIBRARY_PACKAGE_FILE}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT=$<TARGET_FILE:acl_runtime_shared>"
+        "-DOUTPUT=${ACL_RUNTIME_LIBRARY_PACKAGE_FILE}"
+        "-DDEBUG_DIR=${CMAKE_CURRENT_BINARY_DIR}/debug-symbols"
+        "-DOBJCOPY=${CMAKE_OBJCOPY}"
+        "-DSTRIP=${CMAKE_STRIP}"
+        -P "${ACL_RUNTIME_SPLIT_SCRIPT}"
+    DEPENDS acl_runtime_shared "${ACL_RUNTIME_SPLIT_SCRIPT}"
+    VERBATIM)
+add_custom_target(acl-runtime-package ALL
+    DEPENDS "${ACL_RUNTIME_PACKAGE_FILE}" "${ACL_RUNTIME_LIBRARY_PACKAGE_FILE}")
+add_dependencies(${APP_ID} acl-runtime-package android_compatibility_layer_translations)
 set_target_properties(${APP_ID} PROPERTIES CXX_STANDARD 17)
 target_compile_definitions(${APP_ID} PRIVATE ACL_WITH_REPORT_WEBVIEW)
 target_include_directories(${APP_ID} PRIVATE ${AURORA_WEBVIEW_INCLUDE_DIRS})
@@ -413,6 +471,10 @@ target_compile_definitions(acl_runtime_objects PRIVATE ACL_AURORA_CACERTS)
 target_compile_definitions(acl_runtime_objects PRIVATE STANDALONE_RUNTIME_ABI="${STANDALONE_RUNTIME_ABI}")
 pkg_check_modules(EGL REQUIRED egl)
 pkg_check_modules(GLES2 REQUIRED glesv2)
+foreach(target ${APP_ID} acl-runtime)
+    target_include_directories(${target} PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS})
+    target_link_libraries(${target} PRIVATE ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+endforeach()
 pkg_check_modules(WAYLAND_EGL QUIET wayland-client wayland-egl)
 set(ACL_QT_WAYLAND_NATIVE_HEADERS FALSE)
 foreach(path IN LISTS Qt5Gui_PRIVATE_INCLUDE_DIRS)
@@ -437,9 +499,13 @@ if(WAYLAND_EGL_FOUND AND ACL_QT_WAYLAND_NATIVE_HEADERS)
     target_include_directories(acl_runtime_objects PRIVATE ${WAYLAND_EGL_INCLUDE_DIRS} ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
     target_link_libraries(acl_runtime_objects PUBLIC ${WAYLAND_EGL_LDFLAGS})
 endif()
+set(ACL_AURORA_SHARED_LDFLAGS ${AURORA_LDFLAGS})
+list(REMOVE_ITEM ACL_AURORA_SHARED_LDFLAGS -pie -rdynamic)
+target_link_libraries(${APP_ID} PRIVATE ${ACL_AURORA_SHARED_LDFLAGS})
+target_link_libraries(acl-runtime PRIVATE ${ACL_AURORA_SHARED_LDFLAGS})
 target_link_libraries(acl_runtime_objects PUBLIC
     Qt5::Quick Qt5::Multimedia Qt5::Sensors Qt5::Network Qt5::DBus Qt5::Positioning
-    OpenSSL::Crypto ${AURORA_LDFLAGS} ${RUNTIME_MANAGER_LDFLAGS} ${SILICA_LIBRARY} m pthread dl
+    OpenSSL::Crypto ${ACL_AURORA_SHARED_LDFLAGS} ${RUNTIME_MANAGER_LDFLAGS} ${SILICA_LIBRARY} m pthread dl
 )
 
 if(ANDROID_COMPATIBILITY_LAYER_BUILD_TEST_TARGETS)
@@ -520,8 +586,13 @@ add_executable(android_compatibility_layer_preview_gpu_order_test EXCLUDE_FROM_A
     add_executable(android_compatibility_layer_preview_gpu_state_test EXCLUDE_FROM_ALL
         aurora/tests/preview_gpu_state_test.cpp aurora/preview_gpu.cpp aurora/preview_gpu.h
         aurora/preview_frame_export.cpp aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h
+        aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+        aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+        aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+        aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+        aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
         aurora/egl_frame_transport.c)
-    target_include_directories(android_compatibility_layer_preview_gpu_state_test PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS})
+    target_include_directories(android_compatibility_layer_preview_gpu_state_test PRIVATE ${EGL_INCLUDE_DIRS} ${GLES2_INCLUDE_DIRS} ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
     target_link_libraries(android_compatibility_layer_preview_gpu_state_test PRIVATE Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS} pthread)
     add_executable(android_compatibility_layer_embedded_gpu_transport_test EXCLUDE_FROM_ALL
         aurora/tests/embedded_gpu_transport_test.cpp aurora/embedded_gpu_transport.cpp aurora/embedded_gpu_transport.h)
@@ -568,15 +639,18 @@ target_link_libraries(android_compatibility_layer_opensles_recorder_test PRIVATE
     add_executable(android_compatibility_layer_gpu_canvas_test EXCLUDE_FROM_ALL
         aurora/tests/preview_gpu_canvas_test.cpp
         aurora/preview_gpu_canvas.cpp
+        aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+        aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+        aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
         aurora/egl_video_nv12.cpp
         aurora/egl_frame_transport.c
         core/tests/mg_gfx_standin.c
         ${CORE_SOURCES}
         ${ZLIB_SOURCES}
     )
-    target_include_directories(android_compatibility_layer_gpu_canvas_test PRIVATE core/third_party/zlib)
+    target_include_directories(android_compatibility_layer_gpu_canvas_test PRIVATE core/third_party/zlib ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
     target_compile_definitions(android_compatibility_layer_gpu_canvas_test PRIVATE _GNU_SOURCE MEGLER_NO_EMBEDDED_TESTS)
-    target_link_libraries(android_compatibility_layer_gpu_canvas_test PRIVATE Qt5::Gui ${EGL_LDFLAGS} ${GPU_CANVAS_TEST_GLES2_LDFLAGS} m pthread dl)
+    target_link_libraries(android_compatibility_layer_gpu_canvas_test PRIVATE Qt5::Quick ${EGL_LDFLAGS} ${GPU_CANVAS_TEST_GLES2_LDFLAGS} m pthread dl)
     if(WAYLAND_EGL_FOUND AND ACL_QT_WAYLAND_NATIVE_HEADERS)
         target_compile_definitions(android_compatibility_layer_gpu_canvas_test PRIVATE ACL_HAVE_WAYLAND_EGL)
         target_include_directories(android_compatibility_layer_gpu_canvas_test PRIVATE ${WAYLAND_EGL_INCLUDE_DIRS} ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
@@ -696,7 +770,7 @@ add_executable(android_compatibility_layer_standalone_runtime_error_test EXCLUDE
 target_link_libraries(android_compatibility_layer_standalone_runtime_error_test PRIVATE Qt5::Quick)
 
 add_executable(android_compatibility_layer_standalone_splash_test EXCLUDE_FROM_ALL
-    aurora/tests/standalone_splash_test.cpp aurora/standalone_splash_gate.cpp aurora/standalone_splash_gate.h)
+    aurora/tests/standalone_splash_test.cpp aurora/standalone_splash_gate.cpp aurora/standalone_splash_gate.h aurora/scene_frame_probe.cpp aurora/scene_frame_probe.h)
 target_link_libraries(android_compatibility_layer_standalone_splash_test PRIVATE Qt5::Quick)
 
 add_executable(android_compatibility_layer_runtime_settings_test EXCLUDE_FROM_ALL aurora/tests/runtime_settings_test.cpp)
@@ -1066,7 +1140,7 @@ target_link_libraries(android_compatibility_layer_notification_host_test PRIVATE
 
 set(EMBEDDED_PREVIEW_TEST_SOURCES
     aurora/tests/embedded_preview_test.cpp
-    aurora/embedded_preview.cpp aurora/embedded_preview.h
+    aurora/embedded_preview.cpp aurora/embedded_preview.h aurora/scene_frame_probe.cpp aurora/scene_frame_probe.h
     aurora/preview_scene_wire.cpp aurora/preview_scene_wire.h
     aurora/preview.cpp aurora/preview.h
     aurora/native_text_input.cpp aurora/native_text_input.h
@@ -1189,6 +1263,18 @@ add_executable(android_compatibility_layer_preview_scene_segment_test EXCLUDE_FR
 target_link_libraries(android_compatibility_layer_preview_scene_segment_test PRIVATE
     Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
 target_include_directories(android_compatibility_layer_preview_scene_segment_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
+
+add_executable(android_compatibility_layer_preview_scene_control_clip_test EXCLUDE_FROM_ALL
+    aurora/tests/preview_scene_control_clip_test.cpp
+    aurora/refresh_offscreen_surface.cpp aurora/refresh_offscreen_surface.h
+    aurora/preview_scene_composition.cpp aurora/preview_scene_composition.h
+    aurora/preview_scene_segment.cpp aurora/preview_scene_segment.h
+    aurora/preview_scene_path_item.cpp aurora/preview_scene_path_item.h
+    aurora/preview_scene_image_item.cpp aurora/preview_scene_image_item.h
+    aurora/egl_frame_transport.c)
+target_link_libraries(android_compatibility_layer_preview_scene_control_clip_test PRIVATE
+    Qt5::Quick ${EGL_LDFLAGS} ${GLES2_LDFLAGS})
+target_include_directories(android_compatibility_layer_preview_scene_control_clip_test PRIVATE ${Qt5Gui_PRIVATE_INCLUDE_DIRS})
 
 add_executable(android_compatibility_layer_native_pull_refresh_test EXCLUDE_FROM_ALL
     aurora/tests/native_pull_refresh_test.cpp)
@@ -1421,8 +1507,15 @@ target_compile_definitions(acl_runtime_objects PRIVATE MG_HAVE_SQLITE=1)
 install(TARGETS ${APP_ID} RUNTIME DESTINATION bin)
 # This ELF is read only to build standalone RPMs; workers self-spawn within
 # Sailjail's private-bin instead of executing another binary.
-install(FILES "$<TARGET_FILE:acl-runtime>" DESTINATION share/${APP_ID}
+install(FILES "${ACL_RUNTIME_PACKAGE_FILE}" DESTINATION share/${APP_ID}
+    RENAME "${APP_ID}.runtime"
     PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+install(FILES "${ACL_RUNTIME_LIBRARY_PACKAGE_FILE}" DESTINATION "${ACL_RUNTIME_LIBRARY_INSTALL_DIR}"
+    RENAME "libacl-runtime-abi${ACL_NATIVE_RUNTIME_ABI}.so"
+    PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/native-runtime-abi" "${ACL_NATIVE_RUNTIME_ABI}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/native-runtime-abi"
+    DESTINATION "${ACL_RUNTIME_LIBRARY_INSTALL_DIR}" RENAME .native-abi)
 set(ANDROID_ROOT "" CACHE PATH "Override the ABI-matched Android runtime to install")
 if(ANDROID_ROOT STREQUAL "")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(armv7.*|arm)$")
@@ -1456,55 +1549,54 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|armv7.*|arm)$")
 endif()
 set(SHARED_ANDROID_RUNTIME share/common/ru.androidcompatibilitylayer/appmanager/android-runtime)
 set(SHARED_FFMPEG8 share/common/ru.androidcompatibilitylayer/appmanager/ffmpeg8)
+set(ACL_FRAMEWORK_RES "${CMAKE_CURRENT_BINARY_DIR}/framework-res-acl.apk")
+set(ACL_ICON_MAPPINGS "${CMAKE_CURRENT_SOURCE_DIR}/core/framework-overlay/android/content/res/AuroraThemeIcons.java")
+set(ACL_ICON_NAMES "${CMAKE_CURRENT_SOURCE_DIR}/core/framework-overlay/megler/SystemThemeIcons.java")
+add_custom_command(OUTPUT "${ACL_FRAMEWORK_RES}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/replace_framework_icons.py"
+            "${ANDROID_ROOT}/framework/framework-res.apk" "${ACL_FRAMEWORK_RES}" "${ACL_ICON_MAPPINGS}" "${ACL_ICON_NAMES}"
+    DEPENDS "${ANDROID_ROOT}/framework/framework-res.apk" "${ACL_ICON_MAPPINGS}" "${ACL_ICON_NAMES}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/replace_framework_icons.py"
+    VERBATIM)
+add_custom_target(acl-framework-res ALL DEPENDS "${ACL_FRAMEWORK_RES}")
+add_dependencies(${APP_ID} acl-framework-res)
 install(DIRECTORY "${FFMPEG8_OUTPUT}/lib/" DESTINATION "${SHARED_FFMPEG8}"
-    FILES_MATCHING PATTERN "libavformat-acl.so*" PATTERN "libavcodec-acl.so*" PATTERN "libavutil-acl.so*")
-install(FILES "${FFMPEG8_OUTPUT}/COPYING.LGPLv2.1" "${FFMPEG8_ARCHIVE}" "${FFMPEG8_PATCH}"
-    DESTINATION "${SHARED_FFMPEG8}/source")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|armv7.*|arm)$")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        set(WEBVIEW_PROVIDER "${CMAKE_CURRENT_SOURCE_DIR}/build/webview/arm64-v8a/webview.apk")
-        set(WEBVIEW_PROVIDER_SHA256 "492c3d054e4123ae0c1e6f3541e5ab515633e1fb4006e33bf343749ef1b66ae2")
-        set(WEBVIEW_ABI "arm64-v8a")
-    else()
-        set(WEBVIEW_PROVIDER "${CMAKE_CURRENT_SOURCE_DIR}/build/webview/webview.apk")
-        set(WEBVIEW_PROVIDER_SHA256 "19a2cdf16d451ee1a3dea8e5d5b369dc85e7bbc616701d6a41a51e851cfd37c4")
-        set(WEBVIEW_ABI "armeabi-v7a")
-    endif()
-    if(NOT EXISTS "${WEBVIEW_PROVIDER}")
-        message(FATAL_ERROR
-            "The required ${WEBVIEW_ABI} WebView provider is missing: ${WEBVIEW_PROVIDER}. "
-            "Fetch it with tools/webview-fetch.sh --aosp-chromium-128 ${WEBVIEW_ABI}.")
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${WEBVIEW_PROVIDER}")
-    file(SHA256 "${WEBVIEW_PROVIDER}" local_webview_sha256)
-    if(NOT local_webview_sha256 STREQUAL WEBVIEW_PROVIDER_SHA256)
-        message(FATAL_ERROR "The ${WEBVIEW_ABI} WebView provider does not match the pinned AOSP Chromium 128 APK.")
-    endif()
-    set(WEBVIEW_SUPPORT_STUB
-        "${CMAKE_CURRENT_BINARY_DIR}/webview/libwebviewchromium_plat_support.so")
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/webview")
-    file(WRITE "${WEBVIEW_SUPPORT_STUB}"
-        "The platform support of the WebView: its natives are answered by the core (core/src/drivers/mg_java_webview.c).\n")
-    install(CODE "
-        file(SHA256 \"${WEBVIEW_PROVIDER}\" staged_webview_sha256)
-        if(NOT staged_webview_sha256 STREQUAL \"${WEBVIEW_PROVIDER_SHA256}\")
-            message(FATAL_ERROR \"The ${WEBVIEW_ABI} WebView provider changed after CMake configuration.\")
-        endif()
-    ")
-    install(FILES "${WEBVIEW_PROVIDER}"
-        DESTINATION "${SHARED_ANDROID_RUNTIME}/app/webview"
-        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-    install(FILES "${WEBVIEW_SUPPORT_STUB}"
-        DESTINATION "${SHARED_ANDROID_RUNTIME}/lib"
-        PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-endif()
+    FILES_MATCHING PATTERN "libavformat-acl.so*" PATTERN "libavcodec-acl.so*" PATTERN "libavutil-acl.so*"
+    PATTERN "pkgconfig" EXCLUDE)
+install(FILES "${FFMPEG8_OUTPUT}/COPYING.LGPLv2.1"
+              "${CMAKE_CURRENT_SOURCE_DIR}/aurora/third_party/ffmpeg/SOURCE-INFO.txt"
+    DESTINATION "${SHARED_FFMPEG8}")
+# Android's own Chromium WebView is not shipped: every app uses the native Aurora WebView (aurora/README.md).
 install(DIRECTORY "${ANDROID_ROOT}/" DESTINATION "${SHARED_ANDROID_RUNTIME}"
     FILE_PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ
     PATTERN "fixtures" EXCLUDE
+    PATTERN "fonts" EXCLUDE
+    PATTERN "webview" EXCLUDE
     PATTERN "platform-framework*.dex" EXCLUDE
+    PATTERN "framework-res.apk" EXCLUDE
     PATTERN "webview.apk" EXCLUDE
     PATTERN "libwebviewchromium_plat_support.so" EXCLUDE
     PATTERN ".standalone-abi" EXCLUDE)
+install(CODE "
+    execute_process(
+        COMMAND \"${Python3_EXECUTABLE}\" -c
+            \"import os, sys; p = sys.argv[1]; os.path.isdir(p) and not os.listdir(p) and os.rmdir(p)\"
+            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${SHARED_ANDROID_RUNTIME}/app\"
+        RESULT_VARIABLE empty_app_result)
+    if(NOT empty_app_result EQUAL 0)
+        message(FATAL_ERROR \"Unable to remove the empty Android app directory: \${empty_app_result}\")
+    endif()
+")
+install(CODE "
+    execute_process(
+        COMMAND \"${Python3_EXECUTABLE}\" \"${CMAKE_CURRENT_SOURCE_DIR}/tools/aurora/install_system_fonts.py\"
+            \"${ANDROID_ROOT}/fonts\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${SHARED_ANDROID_RUNTIME}/fonts\"
+        RESULT_VARIABLE font_install_result)
+    if(NOT font_install_result EQUAL 0)
+        message(FATAL_ERROR \"Unable to install system font links: \${font_install_result}\")
+    endif()
+")
+install(FILES "${ACL_FRAMEWORK_RES}" DESTINATION "${SHARED_ANDROID_RUNTIME}/framework" RENAME framework-res.apk)
 install(FILES aurora/standalone-runtime-abi DESTINATION "${SHARED_ANDROID_RUNTIME}"
     RENAME .standalone-abi)
 install(DIRECTORY qml DESTINATION share/${APP_ID})
@@ -1526,6 +1618,7 @@ add_custom_target(project_files SOURCES
     qml/StandaloneSplash.qml
     qml/NativeSceneLayer.qml
     qml/NativeSceneComposition.qml
+    qml/NativeSceneControlClip.qml
     qml/AndroidWebViewHost.qml
     qml/NativeSceneWebView.qml
     aurora/preview_scene_transform.cpp

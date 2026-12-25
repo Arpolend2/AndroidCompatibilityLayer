@@ -4,7 +4,7 @@ package android.bluetooth.le;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdvertiseData implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.le.AdvertiseData.class);
     public int describeContents() { return 0; }
     public boolean getIncludeDeviceName() { return (meglerProps.get("IncludeDeviceName") instanceof Boolean ? (Boolean) meglerProps.get("IncludeDeviceName") : false); }
     public boolean getIncludeTxPowerLevel() { return (meglerProps.get("IncludeTxPowerLevel") instanceof Boolean ? (Boolean) meglerProps.get("IncludeTxPowerLevel") : false); }
@@ -13,7 +13,7 @@ public final class AdvertiseData implements android.os.Parcelable {
     public java.util.List getServiceSolicitationUuids() { return (meglerProps.get("ServiceSolicitationUuids") != null ? (java.util.List) meglerProps.get("ServiceSolicitationUuids") : new java.util.ArrayList()); }
     public java.util.List getServiceUuids() { return (meglerProps.get("ServiceUuids") != null ? (java.util.List) meglerProps.get("ServiceUuids") : new java.util.ArrayList()); }
     public java.util.List getTransportDiscoveryData() { return (meglerProps.get("TransportDiscoveryData") != null ? (java.util.List) meglerProps.get("TransportDiscoveryData") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdvertiseData() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

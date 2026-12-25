@@ -54,6 +54,16 @@ static unsigned char loader_load(JNIEnv *env, jobject cls, jobject dir)
     void *engine, *onload;
     (void)cls;
     if (!d || n + sizeof(name) > sizeof(path)) return 0;
+    /* dlopen can resolve by basename even if Unity received a directory for the wrong CPU. */
+#if defined(__x86_64__)
+    if (strcmp(d, "/data/app/org.megler.test.unity-1/lib/x86_64")) return 0;
+#elif defined(__aarch64__)
+    if (strcmp(d, "/data/app/org.megler.test.unity-1/lib/arm64")) return 0;
+#elif defined(__arm__)
+    if (strcmp(d, "/data/app/org.megler.test.unity-1/lib/arm")) return 0;
+#elif defined(__i386__)
+    if (strcmp(d, "/data/app/org.megler.test.unity-1/lib/x86")) return 0;
+#endif
     for (i = 0; i < n; i++) path[i] = d[i];
     for (i = 0; i < sizeof(name); i++) path[n + i] = name[i];
     engine = dlopen(path, 2 /* RTLD_NOW */);
@@ -82,7 +92,7 @@ struct t_unity_state {
     int found_path, loaded, fb_onload_calls, fb_env, fb_vm_same, loaded_again, fb_calls_after, by_name, fb_calls_by_name;
     int missing_threw, relative_threw, player_false, player_clean, bad_threw, system_lib, steps_done;
     int current_activity;              /* UnityPlayer.currentActivity: the Context initJni was given (1), null (0), another (-1) */
-    int bad_again_threw, slash_threw;
+    int bad_again_threw, slash_threw, wm_display;
 };
 struct t_unity_state t_unity_state;
 
@@ -153,18 +163,34 @@ static void firebase_steps(JNIEnv *env)
         jobject current = fid ? JNI(env, 145, jobject (*)(JNIEnv *, jobject, void *))(env, player, fid) : 0;           /* GetStaticObjectField */
         s->current_activity = !current ? 0 : JNI(env, 24, unsigned char (*)(JNIEnv *, jobject, jobject))(env, current, g_context) ? 1 : -1;
     }
+    /*
+     * Unity 6's frame pacing: the activity's window manager and its default display, for the refresh rate. getWindowManager()
+     * was answered as getSystemService with a name it has not, a service of no kind, whose getDefaultDisplay() was null.
+     */
+    {
+        jobject act_cls = JNI(env, 6, jobject (*)(JNIEnv *, const char *))(env, "android/app/Activity");
+        jobject wm_cls = JNI(env, 6, jobject (*)(JNIEnv *, const char *))(env, "android/view/WindowManager");
+        jobject disp_cls = JNI(env, 6, jobject (*)(JNIEnv *, const char *))(env, "android/view/Display");
+        void *get_wm = JNI(env, 33, void *(*)(JNIEnv *, jobject, const char *, const char *))(env, act_cls, "getWindowManager", "()Landroid/view/WindowManager;");
+        void *get_disp = JNI(env, 33, void *(*)(JNIEnv *, jobject, const char *, const char *))(env, wm_cls, "getDefaultDisplay", "()Landroid/view/Display;");
+        void *get_rate = JNI(env, 33, void *(*)(JNIEnv *, jobject, const char *, const char *))(env, disp_cls, "getRefreshRate", "()F");
+        jobject wm = g_context ? JNI(env, 36, jobject (*)(JNIEnv *, jobject, void *, const jvalue *))(env, g_context, get_wm, 0) : 0;
+        jobject disp = wm ? JNI(env, 36, jobject (*)(JNIEnv *, jobject, void *, const jvalue *))(env, wm, get_disp, 0) : 0;
+        float rate = disp ? JNI(env, 57, float (*)(JNIEnv *, jobject, void *, const jvalue *))(env, disp, get_rate, 0) : 0;   /* CallFloatMethodA */
+        s->wm_display = !wm ? -1 : !disp ? 0 : rate > 0 ? 1 : -2;
+    }
     a[0].j = 0;
     a[0].l = string(env, "t_unity_fb");
     found = loader ? JNI(env, 36, jobject (*)(JNIEnv *, jobject, void *, const jvalue *))(env, loader, find, a) : 0;
     path = found ? JNI(env, 169, const char *(*)(JNIEnv *, jobject, void *))(env, found, 0) : 0;
 #if defined(__aarch64__)
-    s->found_path = path && ends_with(path, "/lib/arm64/libt_unity_fb.so") ? 1 : -1;
+    s->found_path = path && path[0] == '/' && ends_with(path, "/lib/arm64/libt_unity_fb.so") ? 1 : -1;
 #elif defined(__arm__)
-    s->found_path = path && ends_with(path, "/lib/arm/libt_unity_fb.so") ? 1 : -1;
+    s->found_path = path && path[0] == '/' && ends_with(path, "/lib/arm/libt_unity_fb.so") ? 1 : -1;
 #elif defined(__x86_64__)
-    s->found_path = path && ends_with(path, "/lib/x86_64/libt_unity_fb.so") ? 1 : -1;
+    s->found_path = path && path[0] == '/' && ends_with(path, "/lib/x86_64/libt_unity_fb.so") ? 1 : -1;
 #else
-    s->found_path = path && ends_with(path, "/lib/x86/libt_unity_fb.so") ? 1 : -1;
+    s->found_path = path && path[0] == '/' && ends_with(path, "/lib/x86/libt_unity_fb.so") ? 1 : -1;
 #endif
     if (!path) return;
 

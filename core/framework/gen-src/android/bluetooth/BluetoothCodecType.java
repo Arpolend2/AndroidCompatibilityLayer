@@ -11,7 +11,7 @@ public final class BluetoothCodecType implements android.os.Parcelable {
     public static final long CODEC_ID_LHDCV5 = 327307049727L;
     public static final long CODEC_ID_OPUS = 16834815L;
     public static long CODEC_ID_SBC;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothCodecType.class);
     public BluetoothCodecType(int p0, long p1, java.lang.String p2) {}
     public static android.bluetooth.BluetoothCodecType createFromParcel(android.os.Parcel p0) { return new BluetoothCodecType(); }
     public static android.bluetooth.BluetoothCodecType createFromType(int p0) { return new BluetoothCodecType(); }
@@ -20,6 +20,6 @@ public final class BluetoothCodecType implements android.os.Parcelable {
     public java.lang.String getCodecName() { return (java.lang.String) meglerProps.get("CodecName"); }
     public int getNativeCodecType() { return (meglerProps.get("NativeCodecType") instanceof Integer ? (Integer) meglerProps.get("NativeCodecType") : 0); }
     public boolean isMandatoryCodec() { return (meglerProps.get("MandatoryCodec") instanceof Boolean ? (Boolean) meglerProps.get("MandatoryCodec") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     BluetoothCodecType() { this((int) 0, (long) 0L, (java.lang.String) null); }
 }

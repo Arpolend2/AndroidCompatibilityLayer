@@ -21,6 +21,11 @@ public class PatternMatcher implements Parcelable {
     public String getPath() { return mPattern; }
     public int getType() { return mType; }
     public boolean check() { return mPattern != null; }
+    @Override public String toString() {
+        String kind = mType == PATTERN_LITERAL ? "LITERAL: " : mType == PATTERN_PREFIX ? "PREFIX: " : mType == PATTERN_SIMPLE_GLOB ? "GLOB: "
+                : mType == PATTERN_ADVANCED_GLOB ? "ADVANCED: " : mType == PATTERN_SUFFIX ? "SUFFIX: " : "? ";
+        return "PatternMatcher{" + kind + mPattern + "}";
+    }
     public boolean match(String value) {
         if (mPattern == null || value == null) return false;
         switch (mType) {

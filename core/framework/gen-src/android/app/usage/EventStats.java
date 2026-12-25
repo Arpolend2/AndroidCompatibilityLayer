@@ -4,7 +4,7 @@ package android.app.usage;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class EventStats implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.usage.EventStats.class);
     public long mBeginTimeStamp;
     public int mCount;
     public long mEndTimeStamp;
@@ -21,5 +21,5 @@ public final class EventStats implements android.os.Parcelable {
     public long getLastEventTime() { return (meglerProps.get("LastEventTime") instanceof Long ? (Long) meglerProps.get("LastEventTime") : 0L); }
     public long getLastTimeStamp() { return (meglerProps.get("LastTimeStamp") instanceof Long ? (Long) meglerProps.get("LastTimeStamp") : 0L); }
     public long getTotalTime() { return (meglerProps.get("TotalTime") instanceof Long ? (Long) meglerProps.get("TotalTime") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

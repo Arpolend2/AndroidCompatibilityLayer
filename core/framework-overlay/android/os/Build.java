@@ -17,17 +17,38 @@
 package android.os;
 
 public class Build {
-    public static final String MODEL = "Pixel", MANUFACTURER = "Google", BRAND = "google", DEVICE = "sailfish", PRODUCT = "sailfish";
-    public static final String HARDWARE = "sailfish", BOARD = "sailfish", DISPLAY = "AP1A", ID = "AP1A", TAGS = "release-keys", TYPE = "user";
+    /*
+     * The flag device-midrange (an app's own): a phone of the middle instead, Motorola's Moto G5 Plus of 2017 (potter: a
+     * Snapdragon 625 with an Adreno 506), for a game that chooses its detail by the device and draws too much for the
+     * processor at the Pixel's (Asphalt 9's main thread bound by its own work). The system properties
+     * (bionic/mg_bionic.c) say the same then; OpenGL ES still names the graphics processor the app runs on
+     * (ndk/mg_gpuname.c).
+     */
+    private static final boolean MIDRANGE = midrange();
+
+    /* Build may be initialised before megler.Native's methods are registered: the Pixel then, rather than no Build at all. */
+    private static boolean midrange() {
+        try {
+            return megler.Native.flag("device-midrange");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+    public static final String MODEL = MIDRANGE ? "Moto G (5) Plus" : "Pixel", MANUFACTURER = MIDRANGE ? "motorola" : "Google",
+                               BRAND = MIDRANGE ? "motorola" : "google", DEVICE = MIDRANGE ? "potter" : "sailfish",
+                               PRODUCT = MIDRANGE ? "potter" : "sailfish";
+    public static final String HARDWARE = MIDRANGE ? "qcom" : "sailfish", BOARD = MIDRANGE ? "msm8953" : "sailfish", DISPLAY = "AP1A", ID = "AP1A",
+                               TAGS = "release-keys", TYPE = "user";
     /* Android 12's system-on-chip fields: engines print them (Unity reads SOC_MODEL into its device info and cannot take null). */
-    public static final String SOC_MANUFACTURER = "Qualcomm", SOC_MODEL = "MSM8996pro", SKU = "sailfish", ODM_SKU = "sailfish";
+    public static final String SOC_MANUFACTURER = "Qualcomm", SOC_MODEL = MIDRANGE ? "MSM8953" : "MSM8996pro", SKU = DEVICE, ODM_SKU = DEVICE;
     public static final String BRAND_FOR_ATTESTATION = BRAND, DEVICE_FOR_ATTESTATION = DEVICE, MANUFACTURER_FOR_ATTESTATION = MANUFACTURER,
                                MODEL_FOR_ATTESTATION = MODEL, PRODUCT_FOR_ATTESTATION = PRODUCT;
     public static final boolean IS_USER = true;
     public static String getRadioVersion() { return ""; }
     public static boolean is64BitAbi(String abi) { return abi != null && abi.contains("64"); }
     public static boolean isBuildConsistent() { return true; }
-    public static final String FINGERPRINT = "google/sailfish/sailfish:14/AP1A/1:user/release-keys", HOST = "megler", USER = "megler";
+    public static final String FINGERPRINT = MIDRANGE ? "motorola/potter/potter:14/AP1A/1:user/release-keys"
+                                                      : "google/sailfish/sailfish:14/AP1A/1:user/release-keys", HOST = "megler", USER = "megler";
     public static final String SERIAL = "unknown", BOOTLOADER = "unknown", RADIO = "unknown";
     public static final String CPU_ABI = megler.Abis.PRIMARY, CPU_ABI2 = megler.Abis.SECOND;
     public static final String[] SUPPORTED_ABIS = megler.Abis.ALL, SUPPORTED_64_BIT_ABIS = megler.Abis.ALL_64, SUPPORTED_32_BIT_ABIS = megler.Abis.ALL_32;

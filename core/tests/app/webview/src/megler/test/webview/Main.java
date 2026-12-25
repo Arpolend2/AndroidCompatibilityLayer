@@ -46,6 +46,8 @@ import java.nio.charset.StandardCharsets;
  *    and the test finds whole in the picture; the test's key F12 lets the app go on.
  *  - file-input: a page's <input type=file> in a WebView the app gives no chrome client, which the test taps (file-at): the
  *    phone's picker -- the test's stand-in, which picks a picture of its own -- and the page reads the file it was handed.
+ *  - render-process: whether the renderer is in a process of its own; if so it is ended, the WebView is told so
+ *    (onRenderProcessGone) and the app goes on, and a new WebView's page is drawn by a new renderer (renderer-again).
  * The test (core/tests/mg_java_tests.c, run_webview) reads the lines, taps, types, and looks at the picture.
  */
 public class Main extends Activity {
@@ -83,6 +85,15 @@ public class Main extends Activity {
         // the WebView itself gives once it is loaded (checked at "user-agent" below).
         defaultAgent = android.webkit.WebSettings.getDefaultUserAgent(this);
         Log.i(T, "default user-agent " + defaultAgent + " ms=" + (SystemClock.uptimeMillis() - started));
+        // A WebView made for its user agent alone and dropped, as Gameloft's games make one (GLUtils.Device): in a 32-bit
+        // process its provider waits (megler.LazyWebView), and Chromium is not loaded for it; the agent is the default one.
+        try {
+            WebView agentOnly = new WebView(this);
+            String agent = agentOnly.getSettings().getUserAgentString();
+            Log.i(T, "agent-only " + (defaultAgent.equals(agent) ? "ok" : "FAILED " + agent) + " ms=" + (SystemClock.uptimeMillis() - started));
+        } catch (Throwable t) {
+            Log.e(T, "agent-only FAILED " + t, t);
+        }
         try {
             web = new WebView(this);
         } catch (Throwable t) {
@@ -173,6 +184,16 @@ public class Main extends Activity {
                 return true;
             }
             return false;
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+            Log.i(T, "render-process-gone " + (stage == 20 && !detail.didCrash() ? "ok" : "FAILED") + " stage=" + stage + " did-crash=" + detail.didCrash());
+            if (stage == 20) {
+                stage = 21;
+                main.post(Main.this::again);
+            }
+            return true;
         }
 
         @Override
@@ -355,6 +376,14 @@ public class Main extends Activity {
             }
             return true;
         }
+        // (The mouse's steps: F10 the wheel over the list, F9 the page taller than its WebView.)
+        if (mouseWeb != null && (e.getKeyCode() == android.view.KeyEvent.KEYCODE_F10 || e.getKeyCode() == android.view.KeyEvent.KEYCODE_F9)) {
+            if (e.getAction() == android.view.KeyEvent.ACTION_UP) {
+                if (e.getKeyCode() == android.view.KeyEvent.KEYCODE_F10) mouseWheel();
+                else mouseScroll();
+            }
+            return true;
+        }
         return super.dispatchKeyEvent(e);
     }
 
@@ -439,8 +468,397 @@ public class Main extends Activity {
             String[] f = what.split(" ");
             boolean ok = f.length == 4 && f[0].equals("photo.png") && f[1].equals("image/png") && f[2].equals(f[3]) && !f[2].equals("0");
             Log.i(T, "file-input " + (ok ? "ok" : "FAILED") + " " + what);
-            Log.i(T, "done");
+            main.post(Main.this::popup);
         }
+    }
+
+    /*
+     * An in-app message as Spotify's client messaging platform shows one (9.x, p.my3 and p.eyr): a WebView over the window,
+     * set in from its edges, its page handed over with loadData (base64, so a data: URL), and an object "Android" whose
+     * methods are overloaded (documentReady() and documentReady(String)) and take a boolean (callV2). The page says where its
+     * touchable parts are -- CSS pixels, which the app multiplies by its DisplayMetrics.density -- and a filter round the
+     * WebView keeps every touch outside them from it (Spotify's p.rxr, a swipe-to-dismiss filter: getX and getY against
+     * those rectangles). The page's button calls callV2 when it is clicked. The test taps the button's middle (popup-at). The
+     * message's container is raised by its elevation over a flat sibling added after it, which takes touches: the tap is the
+     * raised one's, as on Android, where a pointer finds the children by Z.
+     */
+    private volatile float[] mPopupRects = new float[0];
+
+    final class Messaging {
+        @JavascriptInterface
+        public void documentReady() {
+            Log.i(T, "popup document-ready without rectangles");
+        }
+
+        @JavascriptInterface
+        public void documentReady(String json) {
+            float density = getResources().getDisplayMetrics().density;
+            String[] f = json.replaceAll("[^0-9.,-]", " ").trim().split("[ ,]+");
+            float[] r = new float[f.length];
+            for (int i = 0; i < f.length; i++) r[i] = Float.parseFloat(f[i]) * density;
+            mPopupRects = r;
+            Log.i(T, "popup document-ready " + json + " density=" + density + " main=" + (Looper.myLooper() == Looper.getMainLooper()));
+            main.post(() -> {
+                if (r.length < 4) return;
+                int[] at = new int[2];
+                popupWeb.getLocationOnScreen(at);
+                // The page's CSS pixel is the app's density in the WebView's pixels, as on Android: Chromium's scale is the display's.
+                popupWeb.evaluateJavascript("window.devicePixelRatio", dpr -> {
+                    Log.i(T, "popup-scale " + (Math.abs(Float.parseFloat(dpr) - density) < 0.01f ? "ok" : "FAILED") + " dpr=" + dpr + " density=" + density);
+                    Log.i(T, "popup-at " + Math.round(at[0] + r[0] + r[3] / 2) + "," + Math.round(at[1] + r[1] + r[2] / 2));
+                });
+            });
+        }
+
+        @JavascriptInterface
+        public void callV2(String id, String metadata, boolean dismiss) {
+            Log.i(T, "popup " + ("open".equals(id) && metadata.contains("wrapped") && dismiss ? "ok" : "FAILED") + " id=" + id + " metadata=" + metadata
+                    + " dismiss=" + dismiss + " main=" + (Looper.myLooper() == Looper.getMainLooper()));
+            main.post(Main.this::mouse);
+        }
+    }
+
+    /*
+     * A mouse over WebViews, as Android has one (issues #97, #98, #104): a WebView as tall as its page in a list that scrolls
+     * (a ScrollView, as GitHub's README in its RecyclerView), its page a button whose pointer and mouse events the page tells
+     * the app (Pointer) and a paragraph of text. The test clicks the button with the left button (mouse-at): the page has
+     * pointerdown, mousedown, pointerup, mouseup and click of a mouse; it right-clicks the text (mouse-text-at): Chromium's
+     * menu for a mouse's selection, a window of its own over the app's; it turns the wheel over the WebView (mouse-wheel-at);
+     * then a WebView whose page is taller than it (mouse-scroll-at): the wheel scrolls the page.
+     */
+    private android.widget.ScrollView mouseList;
+    private final java.util.ArrayList<android.view.View> mouseHidden = new java.util.ArrayList<>();
+    private WebView mouseWeb;
+    private final StringBuilder mouseEvents = new StringBuilder();
+    private volatile boolean mouseClicked;
+
+    /** The list's WebView: what of the mouse it was given and whether it took it, in the log (mouse-view). */
+    final class MouseWeb extends WebView {
+        MouseWeb() { super(Main.this); }
+        MouseWeb(android.content.Context c) { super(c); }
+
+        private void say(String how, android.view.MotionEvent e, boolean took) {
+            Log.i(T, "mouse-view " + how + " " + android.view.MotionEvent.actionToString(e.getAction()) + " at " + Math.round(e.getX()) + "," + Math.round(e.getY())
+                    + " buttons=" + e.getButtonState() + " button=" + e.getActionButton() + " tool=" + e.getToolType(0) + " took=" + took);
+        }
+
+        @Override
+        public boolean onTouchEvent(android.view.MotionEvent e) {
+            boolean took = super.onTouchEvent(e);
+            say("touch", e, took);
+            return took;
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(android.view.MotionEvent e) {
+            boolean took = super.onGenericMotionEvent(e);
+            say("generic", e, took);
+            return took;
+        }
+
+        @Override
+        public boolean onHoverEvent(android.view.MotionEvent e) {
+            boolean took = super.onHoverEvent(e);
+            if (e.getActionMasked() != android.view.MotionEvent.ACTION_HOVER_MOVE) say("hover", e, took);
+            return took;
+        }
+    }
+
+    final class Pointer {
+        @JavascriptInterface
+        public void event(String what) {
+            Log.i(T, "mouse-page " + what);
+            if (what.startsWith("page-")) return;
+            synchronized (mouseEvents) {
+                if (mouseEvents.length() > 0) mouseEvents.append(' ');
+                mouseEvents.append(what);
+            }
+            if (what.startsWith("click:") && !mouseClicked) {
+                mouseClicked = true;
+                String all;
+                synchronized (mouseEvents) { all = mouseEvents.toString(); }
+                // A mouse's click, as Android's Chromium makes it of ACTION_BUTTON_PRESS and _RELEASE: each event once, a mouse's.
+                boolean ok = all.equals("pointerdown:mouse:0 mousedown:0 pointerup:mouse:0 mouseup:0 click:0");
+                Log.i(T, "mouse-click " + (ok ? "ok" : "FAILED") + " events=" + all);
+                main.postDelayed(Main.this::mouseText, 300);
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focus) {
+        Log.i(T, "window-focus " + focus);
+    }
+
+    private void mouse() {
+        final android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
+        // (The steps' views before are hidden while the mouse's steps run, and shown again for the renderer's step after them.)
+        for (int i = 0; i < root.getChildCount(); i++) {
+            android.view.View v = root.getChildAt(i);
+            if (v.getVisibility() == android.view.View.VISIBLE) { mouseHidden.add(v); v.setVisibility(android.view.View.GONE); }
+        }
+        android.util.TypedValue tv = new android.util.TypedValue();
+        boolean has = getTheme().resolveAttribute(android.R.attr.listPreferredItemHeight, tv, true);
+        // Chromium's wheel moves a notch by the theme's listPreferredItemHeight (WindowAndroid's mouse wheel scroll factor).
+        Log.i(T, "mouse-wheel-factor " + (has ? tv.getDimension(getResources().getDisplayMetrics()) : 0f));
+        // (A WebView filling the window, as a Capacitor app's; its context a tablet's, 640 dp wide and more, as a PC's window
+        // is: Chromium's menu for a mouse's selection is its drop-down there, min_screen_width_bucket 2.)
+        android.view.ContextThemeWrapper wide = new android.view.ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_Light);
+        android.content.res.Configuration c = new android.content.res.Configuration(getResources().getConfiguration());
+        c.smallestScreenWidthDp = Math.max(c.smallestScreenWidthDp, 640);
+        c.screenWidthDp = Math.max(c.screenWidthDp, 640);
+        wide.applyOverrideConfiguration(c);
+        mouseWeb = new MouseWeb(wide);
+        mouseWeb.getSettings().setJavaScriptEnabled(true);
+        mouseWeb.addJavascriptInterface(new Pointer(), "pointer");
+        mouseWeb.setWebViewClient(new WebViewClient() {
+            boolean once;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (once) return;
+                once = true;
+                main.postDelayed(() -> at(mouseWeb, "b", "mouse-at"), 800);
+                // (No click in a minute: said, and the steps after it go on.)
+                main.postDelayed(() -> {
+                    if (mouseClicked) return;
+                    String all;
+                    synchronized (mouseEvents) { all = mouseEvents.toString(); }
+                    Log.i(T, "mouse-click FAILED no click; events=" + all);
+                    mouseText();
+                }, 60000);
+            }
+        });
+        root.addView(mouseWeb, new android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        mouseWeb.loadUrl(base + "/mouse");
+    }
+
+    /** Where the element `id` of the page of `view` is on the screen, its middle: logged as "<what> x,y". */
+    private void at(final WebView view, final String id, final String what) { at(view, id, what, 0); }
+    private void at(final WebView view, final String id, final String what, final int tries) {
+        view.evaluateJavascript("(function(){ var e = document.getElementById('" + id + "'); if (!e) return 'none ' + location.href + ' '"
+                + " + document.readyState + ' ' + (document.documentElement ? document.documentElement.outerHTML.length : -1) + ' ' + document.title;"
+                + " var r = e.getBoundingClientRect();"
+                + " return [r.left + r.width / 2, r.top + r.height / 2, window.devicePixelRatio].join(','); })()", value -> {
+            String[] f = (value == null ? "" : value).replace("\"", "").split(",");
+            // (The page's element not there yet -- the script ran before the document had it: asked again.)
+            if (f.length < 3) {
+                if (tries == 0 || tries == 20) Log.i(T, what + " not yet: " + value);
+                // (Two runs in five had the page without its elements for good after its load: loaded again, and said.)
+                if (tries == 20) {
+                    Log.w(T, what + ": the page is loaded again");
+                    view.reload();
+                }
+                if (tries < 100) main.postDelayed(() -> at(view, id, what, tries + 1), 300);
+                else Log.i(T, what + " FAILED no #" + id + " in the page: " + value);
+                return;
+            }
+            int[] on = new int[2];
+            view.getLocationOnScreen(on);
+            float dpr = Float.parseFloat(f[2]);
+            Log.i(T, what + " " + (on[0] + Math.round(Float.parseFloat(f[0]) * dpr)) + "," + (on[1] + Math.round(Float.parseFloat(f[1]) * dpr)));
+        });
+    }
+
+    /** The text for the test's right-click; then, once the test has turned the wheel over the list, where the list is. */
+    private void mouseText() {
+        // (Its words selected first, as a drag of the left button selects them: the right-click is on a selection, whose menu
+        // Chromium shows for a mouse as its drop-down.)
+        mouseWeb.evaluateJavascript("(function(){ var s = window.getSelection(); s.removeAllRanges(); var r = document.createRange();"
+                + " r.selectNodeContents(document.getElementById('t')); s.addRange(r); return s.toString().length; })()",
+                n -> at(mouseWeb, "t", "mouse-text-at"));
+    }
+
+    /** Called by the test's key F10 (after the right-click): a WebView as tall as its page in a list, for the wheel. */
+    private void mouseWheel() {
+        final android.view.ViewGroup root = (android.view.ViewGroup) mouseWeb.getParent();
+        root.removeView(mouseWeb);
+        mouseWeb.destroy();
+        int tall = 3 * root.getHeight();
+        mouseList = new android.widget.ScrollView(this);
+        mouseList.setBackgroundColor(0xFF202020);
+        android.widget.LinearLayout column = new android.widget.LinearLayout(this);
+        column.setOrientation(android.widget.LinearLayout.VERTICAL);
+        android.view.View head = new android.view.View(this);
+        head.setBackgroundColor(0xFF3060A0);
+        column.addView(head, new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 60));
+        mouseWeb = new MouseWeb();
+        mouseWeb.setWebViewClient(new WebViewClient() {
+            boolean once;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (once) return;
+                once = true;
+                main.postDelayed(() -> {
+                    int[] on = new int[2];
+                    mouseWeb.getLocationOnScreen(on);
+                    Log.i(T, "mouse-wheel-at " + (on[0] + mouseWeb.getWidth() / 2) + "," + Math.max(on[1] + 200, 200) + " list-y=" + mouseList.getScrollY());
+                }, 800);
+            }
+        });
+        column.addView(mouseWeb, new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, tall));
+        android.view.View foot = new android.view.View(this);
+        foot.setBackgroundColor(0xFF30A060);
+        column.addView(foot, new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, root.getHeight()));
+        mouseList.addView(column);
+        root.addView(mouseList, new android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        mouseWeb.loadUrl(base + "/mouse");
+    }
+
+    /** Called by the test's key F9 (after the wheel): what the list did, and a WebView whose page is taller than it. */
+    private void mouseScroll() {
+        Log.i(T, "mouse-wheel-list y=" + mouseList.getScrollY() + " web-y=" + mouseWeb.getScrollY());
+        final android.view.ViewGroup root = (android.view.ViewGroup) mouseList.getParent();
+        root.removeView(mouseList);
+        mouseWeb.destroy();
+        final WebView page = new WebView(this);
+        page.setWebViewClient(new WebViewClient() {
+            boolean once;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (once) return;
+                once = true;
+                main.postDelayed(() -> {
+                    int[] on = new int[2];
+                    page.getLocationOnScreen(on);
+                    Log.i(T, "mouse-scroll-at " + (on[0] + page.getWidth() / 2) + "," + (on[1] + page.getHeight() / 2) + " y=" + page.getScrollY());
+                    watchScroll(page, 0);
+                }, 800);
+            }
+        });
+        root.addView(page, new android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        page.loadUrl(base + "/long");
+    }
+
+    private void watchScroll(final WebView page, final int tries) {
+        if (page.getScrollY() > 0 || tries > 100) {
+            Log.i(T, "mouse-scroll " + (page.getScrollY() > 0 ? "ok" : "FAILED") + " y=" + page.getScrollY());
+            // (The mouse's views go, the steps' before come back, and the renderer's step follows.)
+            ((android.view.ViewGroup) page.getParent()).removeView(page);
+            page.destroy();
+            for (android.view.View v : mouseHidden) v.setVisibility(android.view.View.VISIBLE);
+            mouseHidden.clear();
+            mouseWeb = null;
+            main.post(Main.this::renderer);
+            return;
+        }
+        main.postDelayed(() -> watchScroll(page, tries + 1), 300);
+    }
+
+    private WebView popupWeb;
+    private android.view.View popupFilter, popupUnder;
+
+    /** Spotify's touch filter: a touch outside the page's rectangles (the WebView's pixels) is the filter's, never the WebView's. */
+    final class PopupFilter extends android.widget.FrameLayout {
+        PopupFilter() { super(Main.this); }
+
+        @Override
+        public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            float[] r = mPopupRects;
+            boolean inside = false;
+            for (int i = 0; i + 3 < r.length; i += 4)
+                if (e.getX() > r[i] && e.getY() > r[i + 1] && e.getX() < r[i] + r[i + 3] && e.getY() < r[i + 1] + r[i + 2]) inside = true;
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
+                Log.i(T, "popup-touch " + Math.round(e.getX()) + "," + Math.round(e.getY()) + (inside ? " inside" : " outside") + " the page's rectangles");
+            return inside ? super.dispatchTouchEvent(e) : true;
+        }
+    }
+
+    private static final String POPUP = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>popup</title>"
+            + "<style>body{margin:0;background:#121212;color:#fff;font:16px sans-serif}"
+            + "#cards{height:160px;margin:24px;background:linear-gradient(90deg,#1db954,#509bf5);animation:spin 2s linear infinite}"
+            + "@keyframes spin{from{transform:translateX(0)}to{transform:translateX(40px)}}"
+            + "#go{display:block;margin:40px auto;width:160px;height:48px;border:0;border-radius:24px;background:#fff;color:#000}</style></head>"
+            + "<body><p>Who is your top artist?</p><div id=\"cards\"></div><button id=\"go\">Show me</button><script>"
+            + "Android.documentReady();"
+            + "document.getElementById('go').addEventListener('click', function() {"
+            + " Android.callV2('open', JSON.stringify({uri: 'spotify:wrapped'}), true); });"
+            + "window.addEventListener('load', function() { var r = document.getElementById('go').getBoundingClientRect();"
+            + " Android.documentReady(JSON.stringify([{mXPos: r.left, mYPos: r.top, mHeight: r.height, mWidth: r.width}])); });"
+            + "</script></body></html>";
+
+    private void popup() {
+        final android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
+        popupWeb = new WebView(this);
+        popupWeb.setBackgroundColor(0);
+        popupWeb.getSettings().setJavaScriptEnabled(true);
+        popupWeb.addJavascriptInterface(new Messaging(), "Android");
+        popupWeb.setWebViewClient(new WebViewClient());
+        PopupFilter filter = new PopupFilter();
+        filter.addView(popupWeb, new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        int inset = Math.round(24 * getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+        lp.setMargins(inset, inset * 2, inset, inset * 2);
+        root.addView(filter, lp);
+        popupFilter = filter;
+        // The message's container raised over the window (its elevation, as a card's), and a sibling added after it that takes
+        // any touch, flat: drawn under the raised one, and so, as on Android, never touched where the raised one is
+        // (ViewGroup's buildTouchDispatchChildList orders the children by Z).
+        filter.setElevation(8 * getResources().getDisplayMetrics().density);
+        android.view.View under = new android.view.View(this);
+        under.setOnClickListener(v -> Log.i(T, "popup-under FAILED: the flat view under the raised message took the tap"));
+        popupUnder = under;
+        root.addView(under, new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        String data = android.util.Base64.encodeToString(POPUP.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+        popupWeb.loadData(data, "text/html; charset=utf-8", "base64");
+    }
+
+    private WebView form;
+
+    /*
+     * Where the renderer runs (WebView.getWebViewRenderProcess: null in a single process). In a process of its own -- a 64-bit
+     * Megler, or the app's flag webview-multiprocess -- it is ended (WebViewRenderProcess.terminate), and the WebView the app
+     * watches is told onRenderProcessGone, not crashed; the app destroys it, as Android asks, and a new WebView's page is
+     * drawn by a new renderer. The form's WebView, whose client would not take the end, is let go first: an unhandled end
+     * ends the app, as on Android.
+     */
+    private void renderer() {
+        android.webkit.WebViewRenderProcess rp = web.getWebViewRenderProcess();
+        Log.i(T, "render-process " + (rp != null ? "apart" : "none"));
+        if (rp == null) {
+            Log.i(T, "done");
+            return;
+        }
+        if (form != null) {
+            ((android.view.ViewGroup) form.getParent()).removeView(form);
+            form.destroy();
+            form = null;
+        }
+        // (And the popup's WebView, likewise, with what it brought over the window.)
+        if (popupWeb != null) {
+            final android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
+            root.removeView(popupFilter);
+            root.removeView(popupUnder);
+            popupWeb.destroy();
+            popupWeb = null;
+        }
+        stage = 20;
+        Log.i(T, "terminate " + rp.terminate());
+    }
+
+    /* After the renderer's end (onRenderProcessGone): a new WebView, whose page a new renderer draws. */
+    private void again() {
+        final android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
+        root.removeView(web);
+        web.destroy();
+        web = new WebView(this);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.setWebViewClient(new WebViewClient() {
+            boolean once;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (once) return;
+                once = true;
+                Log.i(T, "renderer-again " + (url.endsWith("/page") && view.getWebViewRenderProcess() != null ? "ok" : "FAILED") + " title=" + view.getTitle());
+                Log.i(T, "done");
+            }
+        });
+        root.addView(web, new android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        web.loadUrl(base + "/page");
     }
 
     /**
@@ -450,7 +868,7 @@ public class Main extends Activity {
      * handed -- its name, its type and its bytes, through the picked file's content: URI -- and tells the app (Upload).
      */
     private void fileInput() {
-        final WebView form = new WebView(this);
+        form = new WebView(this);
         final android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
         form.getSettings().setJavaScriptEnabled(true);
         form.addJavascriptInterface(new Upload(), "upload");
@@ -550,6 +968,10 @@ public class Main extends Activity {
                     send(out, "200 OK", "text/html; charset=utf-8", "<!DOCTYPE html><html><body style=\"background:#1e78c8\">cookie=" + cookie + "</body></html>", "");
                 } else if (path.equals("/upload")) {
                     send(out, "200 OK", "text/html; charset=utf-8", UPLOAD, "");
+                } else if (path.equals("/mouse")) {
+                    send(out, "200 OK", "text/html; charset=utf-8", MOUSE, "");
+                } else if (path.equals("/long")) {
+                    send(out, "200 OK", "text/html; charset=utf-8", LONG, "");
                 } else if (path.equals("/layers")) {
                     send(out, "200 OK", "text/html; charset=utf-8", LAYERS, "");
                 } else if (path.equals("/login")) {
@@ -590,6 +1012,32 @@ public class Main extends Activity {
             + " #full { position: absolute; left: 240px; top: 120px; width: 100px; height: 100px; will-change: transform; background: #1fd07a; }</style>"
             + "</head><body><div id=\"check\"><input type=\"checkbox\"><div id=\"box\"></div></div>"
             + "<div id=\"plain\"><div id=\"inner\"></div></div><div id=\"full\"></div></body></html>";
+
+    /**
+     * A page no taller than its WebView (as a README sized to its content): a button that tells the app each pointer and mouse
+     * event it has, with its pointer type and button (Pointer), and a paragraph of text.
+     */
+    private static final String MOUSE = "<!DOCTYPE html><html><head>"
+            + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>mouse</title>"
+            + "<style>html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; font: 20px sans-serif; }"
+            + " #b { position: absolute; left: 20px; top: 20px; width: 160px; height: 48px; }"
+            + " #t { position: absolute; left: 20px; top: 100px; width: 260px; margin: 0; }</style></head>"
+            + "<body><button id=\"b\">Card</button><p id=\"t\">Select these words with the mouse</p><script>"
+            + "var b = document.getElementById('b');"
+            + "['pointerdown', 'pointerup'].forEach(function(n) { b.addEventListener(n, function(e) { pointer.event(n + ':' + e.pointerType + ':' + e.button); }); });"
+            + "['mousedown', 'mouseup', 'click'].forEach(function(n) { b.addEventListener(n, function(e) { pointer.event(n + ':' + e.button); }); });"
+            // (where the page has the pointer: the first move over it, and each press anywhere, with what is under it)
+            + "var moved = false; document.addEventListener('mousemove', function(e) { if (!moved) { moved = true;"
+            + " pointer.event('page-mousemove:' + e.clientX + ',' + e.clientY); } });"
+            + "['pointerdown', 'mousedown', 'contextmenu'].forEach(function(n) { document.addEventListener(n, function(e) {"
+            + " pointer.event('page-' + n + ':' + e.clientX + ',' + e.clientY + ':' + (e.target.id || e.target.tagName)); }, true); });"
+            + "</script></body></html>";
+
+    /** A page three times as tall as its WebView, for the wheel to scroll. */
+    private static final String LONG = "<!DOCTYPE html><html><head>"
+            + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>long</title>"
+            + "<style>html, body { margin: 0; background: linear-gradient(#ffd200, #1e78c8); height: 300vh; }</style></head>"
+            + "<body></body></html>";
 
     /** A form of one file input, as big as the page; what it is given is read whole and told to the app (Upload). */
     private static final String UPLOAD = "<!DOCTYPE html><html><head>"

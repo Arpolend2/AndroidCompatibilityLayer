@@ -2,9 +2,9 @@
 //
 // A SwapChainPanel the app's frames are shown in (player/WindowHost.h), with
 // a transparent layer over it that takes the touches. The frames arrive
-// upside down, so the panel carries a ScaleTransform of -1 in y; the touch
-// layer is not transformed, which makes a touch's position what the user
-// sees: y down from the top of the picture, as megler_touch wants it.
+// upside down. Xbox flips them in the GPU copy and centres the panel in
+// XAML. Elsewhere the panel carries a ScaleTransform of -1 in y.
+// The touch layer always measures y down from the top of the picture.
 //
 // The surface the app draws to is the panel's size in pixels, capped so the
 // longer side is at most the Render Size setting (1280 by default): a phone
@@ -35,6 +35,7 @@
 #include "library/Library.h"
 #include "player/BarsHost.h"
 #include "player/DisplayHost.h"
+#include "player/InputDevices.h"
 #include "player/KeyboardHost.h"
 #include "player/MediaControls.h"
 #include "player/Session.h"
@@ -43,18 +44,30 @@
 #include "shell/AppPackage.h"
 #include "shell/Files.h"
 #include "shell/Platform.h"
+#include "shell/Report.h"
+#include "shell/ReportText.h"
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
 #include "ui/Components.h"
+#include "ui/ReportScreen.h"
 
+#include <winrt/Windows.Devices.Input.h>
 #include <winrt/Windows.Storage.AccessCache.h>
 #include <winrt/Windows.Globalization.h>
+#include <winrt/Windows.Gaming.Input.h>
+#include <winrt/Windows.System.Threading.h>
 #include <winrt/Windows.UI.Text.Core.h>
 
 #include <cmath>
+#include <algorithm>
 #include <map>
+#include <set>
+
+// Left out of the app partition by the SDK's headers, in every Windows's kernelbase all the same (player/WifiHost.cpp).
+extern "C" __declspec(dllimport) HMODULE WINAPI GetModuleHandleW(LPCWSTR moduleName);
 
 namespace megler::app::ui {
 
@@ -74,6 +87,12 @@ namespace {
 /// opened the menu over the app's own dialog.
 constexpr double menuCorner = 56;
 constexpr auto menuTapWindow = std::chrono::milliseconds(700);
+
+/// Whether the app's picture is presented the Xbox's way (PR #124, player/WindowHost.cpp): turned the right way up in the
+/// graphics processor's copy, the panel centred and sized by XAML. Only the Xbox's package has that presentation compiled
+/// in (core/include/megler_graphics_config.h), and it takes it on an Xbox alone; every other Megler -- the desktop's x64
+/// one put on a console among them -- turns the panel over itself, as it always did.
+bool xboxPresentation() { return !MG_MOBILE_GRAPHICS && platform::isXbox(); }
 
 // MARK: Saving the log
 //
@@ -140,9 +159,9 @@ winrt::fire_and_forget saveTheLog(std::weak_ptr<AppShell> weakShell, std::string
     auto shell = weakShell.lock();
     if (!shell) co_return;
     if (!error.empty())
-        shell->alert("Couldn't Save the Log", error);
+        shell->alert(i18n::t("player.logNotSaved"), error);
     else
-        shell->alert("Log Saved", format("%u files in %s.", saved, where.c_str()));
+        shell->alert(i18n::t("player.logSaved.title"), i18n::plural("player.logSaved", saved, {{"where", where}}));
 }
 
 class PlayerScreen final : public Page {
@@ -151,6 +170,7 @@ public:
         if (const auto entry = Library::instance().find(id_)) {
             title_ = entry->title();
             java_ = entry->report.engine == "java";
+            gamepadMode_ = entry->report.declaresGamepad;
             // How the app asks to be held until it says so itself (its manifest's, as the report reduces it): a game lying down
             // whatever it says, as games always were here; an app as the phone is held. The app's own wish, once its activity
             // is up, comes through orientationWanted.
@@ -164,9 +184,18 @@ public:
     }
 
     ~PlayerScreen() override {
+        unwireWindowTouches();
+        stopGamepad();
         if (keyToken_) {
             try {
-                Window::Current().CoreWindow().KeyDown(keyToken_);
+                auto core = Window::Current().CoreWindow();
+                core.KeyDown(keyToken_);
+            } catch (...) {
+            }
+        }
+        if (keyUpToken_) {
+            try {
+                Window::Current().CoreWindow().KeyUp(keyUpToken_);
             } catch (...) {
             }
         }
@@ -190,6 +219,10 @@ public:
 
     bool backIsTheSystems() override { return backLeaves_; }
 
+    // The app's own window once its first picture has come and until it ends; the busy overlay before ("Starting ...",
+    // "Stopping ...") and the end's panel after are Megler's screens, the screen saver's to cover (ui/ScreenSaver.h).
+    bool showsAppWindow() override { return started_ && !busyUp_ && !endShown_; }
+
     bool quitAndClose() override {
         const session::State state = session::snapshot().state;
         if (state != session::State::running && state != session::State::starting) return false;
@@ -203,6 +236,8 @@ public:
         const session::State state = session::snapshot().state;
         backLeaves_ = false;
         if (state == session::State::running) {
+            // Windows can also report B as Back. In gamepad mode it belongs to Android as BUTTON_B.
+            if (padActive_) return true;
             // (Back in the settings goes back within them first: from the app's App Permissions to them.)
             if (settingsShown_) {
                 if (!settings_ || !settings_->back()) showSettings(false);
@@ -226,7 +261,7 @@ public:
         if (state == session::State::starting || (state == session::State::idle && !started_)) return true;
         // An app's own package has nothing but the app (shell/AppPackage.h): once it has ended, Back leaves.
         if (appPackage::isSingleApp()) {
-            Application::Current().Exit();
+            closeMegler();
             return true;
         }
         return false;
@@ -239,11 +274,19 @@ public:
         root.Background(brush(rgb(0x000000)));
 
         panel_ = SwapChainPanel();
-        // Row 0 of what the app renders is the bottom of its picture.
-        Media::ScaleTransform flip;
-        flip.ScaleY(-1);
-        panel_.RenderTransform(flip);
-        panel_.RenderTransformOrigin(Point{0.5f, 0.5f});
+        // Row 0 of the app's texture is the bottom. On Xbox the host flips it before presenting.
+        if (xboxPresentation()) {
+            panel_.HorizontalAlignment(HorizontalAlignment::Center);
+            panel_.VerticalAlignment(VerticalAlignment::Center);
+            panel_.SizeChanged([](auto&&, SizeChangedEventArgs const& e) {
+                if (auto window = session::window()) window->setPanelSize(e.NewSize().Width, e.NewSize().Height);
+            });
+        } else {
+            Media::ScaleTransform flip;
+            flip.ScaleY(-1);
+            panel_.RenderTransform(flip);
+            panel_.RenderTransformOrigin(Point{0.5f, 0.5f});
+        }
         root.Children().Append(panel_);
 
         // Over the panel, untransformed: touches in what the user sees.
@@ -267,8 +310,8 @@ public:
         busyText_.HorizontalAlignment(HorizontalAlignment::Center);
         busyText_.TextAlignment(TextAlignment::Center);
         add(busy, busyText_);
-        closeWhileBusy_ = button(text("Close Megler", font::subheadline, weightSemibold(), p.label),
-                                 [] { Application::Current().Exit(); }, ButtonKind::pill, "Close Megler");
+        closeWhileBusy_ = button(text(i18n::t("player.closeMegler"), font::subheadline, weightSemibold(), p.label),
+                                 [] { closeMegler(); }, ButtonKind::pill, i18n::t("player.closeMegler"));
         closeWhileBusy_.Background(brush(p.card));
         closeWhileBusy_.Padding(ThicknessHelper::FromLengths(20, 9, 20, 9));
         closeWhileBusy_.HorizontalAlignment(HorizontalAlignment::Center);
@@ -283,7 +326,10 @@ public:
         root.Children().Append(buildEndPanel());
 
         root.SizeChanged([this](auto&&, SizeChangedEventArgs const& e) {
-            if (auto window = session::window()) window->setPanelSize(e.NewSize().Width, e.NewSize().Height);
+            if (auto window = session::window()) {
+                if (xboxPresentation()) layoutXboxPanel(e.NewSize(), window->surfaceWidth(), window->surfaceHeight());
+                else window->setPanelSize(e.NewSize().Width, e.NewSize().Height);
+            }
             // The display turned (the window's shape with it): the surface follows at once, not after the next poll, as
             // nothing drags a phone's window. A PC's window being resized settles first (refresh).
             const bool turned = (e.NewSize().Width > e.NewSize().Height) != (windowW_ > windowH_);
@@ -296,9 +342,23 @@ public:
 
     void appeared() override {
         attachKeyboard();
+        if (platform::isXbox() && !padTimer_) {
+            padTimer_ = DispatcherTimer();
+            padTimer_.Interval(std::chrono::milliseconds(16));
+            const auto alive = weak_from_this();
+            padTimer_.Tick([alive](auto&&, auto&&) {
+                if (auto page = alive.lock()) static_cast<PlayerScreen*>(page.get())->pollGamepad();
+            });
+            padTimer_.Start();
+        }
         if (!keyToken_) {
             try {
-                keyToken_ = Window::Current().CoreWindow().KeyDown([this](auto&&, winrt::Windows::UI::Core::KeyEventArgs const& e) {
+                auto core = Window::Current().CoreWindow();
+                keyToken_ = core.KeyDown([this](auto&&, winrt::Windows::UI::Core::KeyEventArgs const& e) {
+                    if (padActive_ && isGamepadKey(e.VirtualKey())) {
+                        e.Handled(true);
+                        return;
+                    }
                     if (e.VirtualKey() == winrt::Windows::System::VirtualKey::Enter && keyboardWanted_ && editFocused_) {
                         // (Unless the same Enter came as a line feed in the text a moment ago: see editTextUpdating.)
                         keyboardNote("an Enter key");
@@ -313,8 +373,19 @@ public:
                         e.Handled(true);
                         return;
                     }
-                    if (e.VirtualKey() != winrt::Windows::System::VirtualKey::Escape) return;
+                    if (e.VirtualKey() != winrt::Windows::System::VirtualKey::Escape) {
+                        if (keyToApp(e, true)) e.Handled(true);
+                        return;
+                    }
                     if (session::snapshot().state == session::State::running) showMenu(!menuShown_);
+                });
+            } catch (const hresult_error&) {
+            }
+        }
+        if (!keyUpToken_) {
+            try {
+                keyUpToken_ = Window::Current().CoreWindow().KeyUp([this](auto&&, winrt::Windows::UI::Core::KeyEventArgs const& e) {
+                    if ((padActive_ && isGamepadKey(e.VirtualKey())) || keyToApp(e, false)) e.Handled(true);
                 });
             } catch (const hresult_error&) {
             }
@@ -322,9 +393,15 @@ public:
     }
 
     void disappeared() override {
+        stopGamepad();
         if (mediaControls_) mediaControls::stop(), mediaControls_ = false;
+        if (inputDevices_) inputDevices::stop(), inputDevices_ = false;
         releaseAllTouches();
         detachKeyboard();
+        const auto state = session::snapshot().state;
+        if (platform::isXbox() && (state == session::State::exited || state == session::State::failed)) {
+            if (auto window = session::window()) window->detachPanel();
+        }
         // A start that failed left nothing running: the next Play may try again.
         session::forget();
     }
@@ -335,16 +412,22 @@ public:
         if (snap.state == session::State::idle && !started_) {
             turnWindow();
             waitForShape();
-            busyText_.Text(hs("Starting " + title_ + "…"));
+            busyText_.Text(hs(i18n::t("player.starting", {{"app", title_}})));
         }
         const auto window = session::window();
+        if (window && platform::isXbox()) {
+            // Native renderers may acquire a surface of a different aspect ratio.
+            layoutXboxPanel({float(host_.ActualWidth()), float(host_.ActualHeight())}, window->surfaceWidth(), window->surfaceHeight());
+        }
         const uint32_t frames = window ? window->presented() : 0, pictures = window ? window->pictures() : 0;
         // The busy overlay first: nothing after it here (the system's media controls, the display's questions) may keep it up.
         showBusy(snap, pictures, "at the player's poll");
         sayNoPicture(snap, window.get());
         measureFrameRate(frames);
+        if (window && running_ && !snap.stopRequested && platform::isXbox()) window->retryPanelPresent();
 
         const bool ended = snap.state == session::State::exited || snap.state == session::State::failed;
+        if (ended && window && platform::isXbox()) window->detachPanel();
         // A Java app's sound goes on in the background only while the system media controls stand for it. (Windows' media
         // controls may refuse: the app plays on without them, and the rest of this poll is done all the same.)
         try {
@@ -359,19 +442,22 @@ public:
             mediaControlsFailed_ = true;
             if (ended) mediaControls_ = false;
         }
+        // The keyboard, the mouse and the game controllers, as Android's input devices, while the app runs.
+        if (running_ && !inputDevices_ && !platform::isXbox()) inputDevices::start(), inputDevices_ = true;
+        if (ended && inputDevices_) inputDevices::stop(), inputDevices_ = false;
         if (started_ && (snap.state == session::State::starting || running_)) followWindow(false);
         if (ended && settingsShown_) showSettings(false);
         if (ended && menuShown_) showMenu(false);
         if (settingsShown_ && settings_) settings_->refresh();
         if (ended && exitWhenEnded_) {
-            Application::Current().Exit();
+            closeMegler();
             return;
         }
         if (ended && !endShown_) showEnd(snap);
         if (menuShown_ && window) {
             const auto audio = session::audio();
-            menuStatus_.Text(hs(window->description() + format(" · %d frames a second", framesPerSecond_) +
-                                (audio ? " · sound: " + audio->status() : std::string())));
+            menuStatus_.Text(hs(window->description() + " · " + i18n::plural("player.fps", framesPerSecond_) +
+                                (audio ? " · " + i18n::t("player.sound", {{"status", audio->status()}}) : std::string())));
         }
     }
 
@@ -471,6 +557,16 @@ private:
         if (portraitOnly(want) && width > height) return {float(height * height / width), float(height)};
         if (landscapeOnly(want) && height > width) return {float(width), float(width * width / height)};
         return {float(width), float(height)};
+    }
+
+    /// Size the Xbox panel to the same rectangle that the touch layer uses.
+    /// XAML centres it in the window, leaving only the buffer-to-DIP scale in DXGI.
+    winrt::Windows::Foundation::Size layoutXboxPanel(winrt::Windows::Foundation::Size area, int contentWidth, int contentHeight) {
+        const auto rect = WindowHost::letterbox(area.Width, area.Height, float(contentWidth), float(contentHeight));
+        if (rect.width <= 0 || rect.height <= 0) return area;
+        if (panel_.Width() != rect.width) panel_.Width(rect.width);
+        if (panel_.Height() != rect.height) panel_.Height(rect.height);
+        return {rect.width, rect.height};
     }
 
     /// Android's rotation of the display now (Surface.ROTATION_*): quarter turns of the picture from the screen's natural way
@@ -598,7 +694,7 @@ private:
         started_ = true;
         const auto entry = Library::instance().find(id_);
         if (!entry) {
-            failBeforeStart("This app is no longer in the library.");
+            failBeforeStart(i18n::t("app.gone"));
             return;
         }
         if (const std::string blocked = session::unavailable(); !blocked.empty()) {
@@ -671,13 +767,24 @@ private:
         surfaceH_ = surfaceHeight;
         surfaceDpi_ = density;
         rotation_ = rotation;
-        if (!session::start(*entry, panel_, surfaceWidth, surfaceHeight, density, rotation)) {
-            failBeforeStart("An app has already run since Megler was opened. Close Megler and open it again to play.");
+        winrt::Windows::Foundation::Size displayPanel{float(panelWidth), float(panelHeight)};
+        if (xboxPresentation()) displayPanel = layoutXboxPanel(displayPanel, surfaceWidth, surfaceHeight);
+        bool initialPad = false;
+        if (platform::isXbox()) {
+            try {
+                initialPad = bool(readGamepad());
+            } catch (const hresult_error& e) {
+                shellLog::write("player: Xbox gamepad at startup: " + narrow(e.message()));
+            }
+        }
+        if (!session::start(*entry, panel_, surfaceWidth, surfaceHeight, density, rotation, initialPad)) {
+            failBeforeStart(i18n::t("player.alreadyRan"));
             return;
         }
+        padButtons_ = initialPad ? MEGLER_PAD_CONNECTED : 0;
         playAt_ = std::chrono::steady_clock::now();
         if (auto window = session::window()) {
-            window->setPanelSize(float(panelWidth), float(panelHeight));
+            window->setPanelSize(displayPanel.Width, displayPanel.Height);
             // The busy overlay goes as soon as the app's first picture has come: the window says so from the thread the picture
             // came on, and this posts it to the UI thread ahead of everything else waiting there (the poll would see it within
             // 250 ms, but only when nothing else holds the UI thread up).
@@ -714,6 +821,7 @@ private:
         const bool stopping = snap.state == session::State::running && snap.stopRequested;
         const bool up = !ended && (!started_ || waitingForPicture || stopping);
         setVisible(busyOverlay_, up);
+        busyUp_ = up;
         if (!up && started_ && pictures > 0 && !firstPictureSaid_) {
             firstPictureSaid_ = true;
             const auto window = session::window();
@@ -733,7 +841,7 @@ private:
                                    how, first.ms, first.width, first.height, first.came ? WindowHost::wayName(first.way) : "?", shown.c_str(), panel.c_str()));
         }
         if (stopping) {
-            busyText_.Text(hs("Stopping " + title_ + "…"));
+            busyText_.Text(hs(i18n::t("player.stopping", {{"app", title_}})));
             // An app that does not answer the stop: the process can still be ended.
             setVisible(closeWhileBusy_, std::chrono::steady_clock::now() - stopAsked_ > std::chrono::seconds(4));
         }
@@ -744,6 +852,18 @@ private:
         const auto window = session::window();
         if (!window) return;
         showBusy(session::snapshot(), window->pictures(), "at once, on the window's word");
+        if (platform::isXbox() && window->firstPicture().way == WindowHost::Way::gpu) {
+            using winrt::Windows::System::Threading::ThreadPoolTimer;
+            const std::weak_ptr<WindowHost> pending = window;
+            try {
+                // A static screen may never call Present again to collect another sample.
+                ThreadPoolTimer::CreateTimer([pending](auto&&) {
+                    if (auto active = pending.lock()) active->logXboxStartupStats();
+                }, std::chrono::milliseconds(300));
+            } catch (const hresult_error& e) {
+                shellLog::write("player: could not schedule Xbox startup frame statistics: " + narrow(e.message()));
+            }
+        }
     }
 
     /// No picture of the app's on the screen 10 s after Play, and again at 60 s, while it starts or runs: where the window
@@ -795,18 +915,28 @@ private:
         menuStatus_.HorizontalAlignment(HorizontalAlignment::Center);
         menuStatus_.Margin(ThicknessHelper::FromLengths(0, 4, 0, 16));
         add(column, menuStatus_);
-        auto resume = primaryButton("Resume", glyphs::play, [this] { showMenu(false); });
+        auto resume = primaryButton(i18n::t("player.resume"), glyphs::play, [this] { showMenu(false); });
         add(column, resume);
+        if (platform::isXbox()) {
+            auto inputMode = primaryButton("Switch input mode", glyphs::settings, [this] {
+                gamepadMode_ = !gamepadMode_;
+                gamepadModeOverride_ = true;
+                showMenu(false);
+                pollGamepad();
+            }, p.fill);
+            inputMode.Margin(ThicknessHelper::FromLengths(0, 10, 0, 0));
+            add(column, inputMode);
+        }
         // An app's own package: its own settings, and its folders (SettingsScreen.cpp).
         if (appPackage::isSingleApp()) {
-            auto settings = primaryButton("Settings", glyphs::settings, [this] { showSettings(true); }, p.fill);
+            auto settings = primaryButton(i18n::t("tab.settings"), glyphs::settings, [this] { showSettings(true); }, p.fill);
             settings.Margin(ThicknessHelper::FromLengths(0, 10, 0, 0));
             add(column, settings);
         }
-        auto quitButton = primaryButton("Quit", glyphs::close, [this] { quit(); }, p.fill);
+        auto quitButton = primaryButton(i18n::t("player.quit"), glyphs::close, [this] { quit(); }, p.fill);
         quitButton.Margin(ThicknessHelper::FromLengths(0, 10, 0, 0));
         add(column, quitButton);
-        auto hint = text("Three quick taps in the top left corner open this menu. Back goes to the app.", font::caption,
+        auto hint = text(platform::isXbox() ? std::string("Press View + Menu to open this menu.") : i18n::t("player.menuHint"), font::caption,
                          weightNormal(), p.tertiaryLabel);
         hint.TextAlignment(TextAlignment::Center);
         hint.Margin(ThicknessHelper::FromLengths(0, 14, 0, 0));
@@ -830,6 +960,7 @@ private:
             if (keyboardWanted_ || keyboardUp_) putKeyboardAway(true);
         }
         setVisible(menuOverlay_, show);
+        if (show) setGamepadActive(false);
         shellLog::write(show ? "player: menu opened" : "player: menu closed");
     }
 
@@ -842,10 +973,11 @@ private:
         c1.Width(GridLengthHelper::Auto());
         bar.ColumnDefinitions().Append(c0);
         bar.ColumnDefinitions().Append(c1);
-        auto heading = text("Settings", font::headline, weightSemibold(), p.label);
+        auto heading = text(i18n::t("tab.settings"), font::headline, weightSemibold(), p.label);
         heading.VerticalAlignment(VerticalAlignment::Center);
         bar.Children().Append(heading);
-        auto done = button(text("Done", font::body, weightSemibold(), p.accentText), [this] { showSettings(false); }, ButtonKind::plain, "Done");
+        auto done = button(text(i18n::t("player.done"), font::body, weightSemibold(), p.accentText), [this] { showSettings(false); }, ButtonKind::plain,
+                           i18n::t("player.done"));
         Grid::SetColumn(done, 1);
         bar.Children().Append(done);
         bar.Padding(ThicknessHelper::FromLengths(16, 10, 12, 10));
@@ -883,6 +1015,13 @@ private:
         shellLog::write(show ? "player: settings opened" : "player: settings closed");
     }
 
+    static void closeMegler() {
+        if (platform::isXbox()) {
+            if (auto current = session::window()) current->detachPanel();
+        }
+        Application::Current().Exit();
+    }
+
     void quit() {
         showMenu(false);
         stopAsked_ = std::chrono::steady_clock::now();
@@ -915,11 +1054,11 @@ private:
         endNote_.TextAlignment(TextAlignment::Center);
         endNote_.Margin(ThicknessHelper::FromLengths(0, 12, 0, 16));
         add(column, endNote_);
-        endPrimary_ = primaryButton("Close Megler", glyphs::close, [] { Application::Current().Exit(); });
+        endPrimary_ = primaryButton(i18n::t("player.closeMegler"), glyphs::close, [] { closeMegler(); });
         add(column, endPrimary_);
         // The log says more than a dialog can; the library and the other
         // tabs stay usable, only Play is gone until Megler is opened again.
-        auto log = primaryButton("Show the Log", glyphs::log, [this] {
+        auto log = primaryButton(i18n::t("player.showLog"), glyphs::log, [this] {
             AppShell& shell = shell_;
             shell.pop();
             shell.selectTab(2);
@@ -928,11 +1067,17 @@ private:
         endSecondary_ = log;
         add(column, log);
         // The log to the phone's Documents, to be sent on from there (saveTheLog).
-        auto save = primaryButton("Save the Log to Documents", glyphs::download, [this] {
+        auto save = primaryButton(i18n::t("player.saveLog"), glyphs::download, [this] {
             saveTheLog(shell_.weak_from_this(), title_);
         }, p.fill);
         save.Margin(ThicknessHelper::FromLengths(0, 10, 0, 0));
         add(column, save);
+        // An app that ended with a fault: its log to the Megler project, from a report's form (ui/ReportScreen.h), which
+        // shows what goes and sends nothing until its Send.
+        endReport_ = primaryButton(reportText::t("crash.send"), glyphs::send, [this] { reportTheEnd(); }, p.fill);
+        endReport_.Margin(ThicknessHelper::FromLengths(0, 10, 0, 0));
+        setVisible(endReport_, false);
+        add(column, endReport_);
         auto box = card(column, 18, 20);
         box.HorizontalAlignment(HorizontalAlignment::Center);
         box.VerticalAlignment(VerticalAlignment::Center);
@@ -949,31 +1094,63 @@ private:
         releaseAllTouches();
         const bool neverStarted = snap.state == session::State::failed;
         std::string heading;
+        const i18n::Values app = {{"app", title_}};
         if (neverStarted)
-            heading = title_ + " couldn't start";
+            heading = i18n::t("player.end.couldNotStart", app);
+        else if (snap.restart && snap.restartFailed.empty())
+            heading = i18n::t("player.end.restarts", app);
         else if (snap.stopRequested)
-            heading = "You quit " + title_;
+            heading = i18n::t("player.end.quit", app);
         else if (!snap.reason.empty())
-            heading = title_ + " has stopped";
+            heading = i18n::t("player.end.stopped", app);
         else
-            heading = title_ + " has ended";
+            heading = i18n::t("player.end.ended", app);
         endTitle_.Text(hs(heading));
+        // (A fault's end, or a start that failed: not a stop the user asked for, nor a restart.)
+        setVisible(endReport_, report::available() && !snap.stopRequested && !snap.restart && (neverStarted || !snap.reason.empty()));
         // ("stopped" is all there is to say about a stop the user asked for.)
         const bool showReason = !snap.reason.empty() && !(snap.stopRequested && snap.reason.size() < 16);
         setVisible(endReasonHost_, showReason);
         endReason_.Text(hs(showReason ? snap.reason : std::string()));
         if (neverStarted) {
             // Nothing ran: the session is as it was, and Back leads back.
-            endNote_.Text(L"Nothing was started. The log has the details.");
+            endNote_.Text(hs(i18n::t("player.end.nothingStarted")));
             setVisible(endPrimary_, false);
         } else {
             std::string note;
-            if (snap.reason.empty() && !snap.stopRequested) note = format("It exited with status %d. ", snap.exitStatus);
-            note += "One app runs each time Megler is opened: close Megler and open it again to play.";
+            if (snap.restart && snap.restartFailed.empty()) {
+                // (Its process ended to be started again, as Android starts an app's process anew: ProcessPhoenix's way.)
+                note = i18n::t("player.end.restart");
+            } else if (snap.restart) {
+                note = i18n::t("player.end.restartFailed", {{"why", snap.restartFailed}});
+            } else {
+                if (snap.reason.empty() && !snap.stopRequested) note = i18n::t("player.end.status", {{"status", std::to_string(snap.exitStatus)}}) + " ";
+                note += i18n::t("player.end.oneApp");
+            }
             endNote_.Text(hs(note));
             setVisible(endPrimary_, true);
         }
         setVisible(endOverlay_, true);
+    }
+
+    /// The end's Send the Log: the report's form for this app, the fault's reason given to it, over the library.
+    void reportTheEnd() {
+        report::Subject subject;
+        subject.label = title_;
+        if (const auto entry = Library::instance().find(id_)) {
+            subject.package = entry->report.package;
+            subject.versionName = entry->report.versionName;
+            subject.versionCode = entry->report.versionCode;
+        }
+        if (subject.package.empty() && appPackage::isSingleApp()) subject.package = appPackage::single().package;
+        subject.crash = endReason_ ? narrow(std::wstring(endReason_.Text())) : std::string();
+        if (subject.crash.empty()) subject.crash = "-";
+        shellLog::write("player: Send the Log for " + subject.package);
+        // (Over the Log screen, as Show the Log goes there: it says where the report stands once it is sent.)
+        AppShell& shell = shell_;
+        shell.pop();
+        shell.selectTab(2);
+        shell.push(makeReportScreen(shell, subject));
     }
 
     // MARK: The keyboard
@@ -1455,6 +1632,8 @@ private:
 
     /// The keyboard changed the text: a range of it replaced. Taken as asked, and the difference told to the app.
     void editTextUpdating(winrt::Windows::UI::Text::Core::CoreTextTextUpdatingEventArgs const& e) {
+        // (Typing on the phone's keyboard touches no window of Megler's: it keeps the screen saver away all the same.)
+        shell_.inputElsewhere();
         const winrt::Windows::UI::Text::Core::CoreTextRange range = e.Range();
         const int32_t size = int32_t(keyboardText_.size());
         const int32_t start = std::min(std::max(range.StartCaretPosition, 0), size);
@@ -1613,13 +1792,126 @@ private:
         session::keyboardHeight(pixels);
     }
 
+    static bool isGamepadKey(winrt::Windows::System::VirtualKey key) {
+        using winrt::Windows::System::VirtualKey;
+        return key >= VirtualKey::GamepadA && key <= VirtualKey::GamepadRightThumbstickLeft;
+    }
+
+    winrt::Windows::Gaming::Input::Gamepad readGamepad() {
+        using winrt::Windows::Gaming::Input::Gamepad;
+        const auto pads = Gamepad::Gamepads();
+        for (const auto& pad : pads) {
+            if (pad == gamepad_) return gamepad_;
+        }
+        gamepad_ = pads.Size() ? pads.GetAt(0) : Gamepad{nullptr};
+        return gamepad_;
+    }
+
+    void setGamepadActive(bool active) {
+        if (padActive_ == active) return;
+        padActive_ = active;
+        if (active) releaseAllTouches();
+        if (platform::deviceFamily() == "Windows.Xbox") {
+            using winrt::Windows::UI::Xaml::Application;
+            using winrt::Windows::UI::Xaml::ApplicationRequiresPointerMode;
+            try {
+                Application::Current().RequiresPointerMode(active ? ApplicationRequiresPointerMode::WhenRequested
+                                                                   : ApplicationRequiresPointerMode::Auto);
+            } catch (const hresult_error& e) {
+                shellLog::write("player: Xbox mouse mode: " + narrow(e.message()));
+            }
+            auto core = Window::Current().CoreWindow();
+            try {
+                if (active) {
+                    savedCursor_ = core.PointerCursor();
+                    core.PointerCursor(nullptr);
+                    cursorHidden_ = true;
+                } else if (cursorHidden_) {
+                    core.PointerCursor(savedCursor_);
+                    cursorHidden_ = false;
+                    savedCursor_ = nullptr;
+                }
+            } catch (const hresult_error&) {
+                // Touch forwarding is also gated below if the Xbox cannot change the cursor.
+            }
+        }
+    }
+
+    void sendGamepad(unsigned buttons, const std::array<float, 6>& axes) {
+        if (padButtons_ == buttons && padAxes_ == axes) return;
+        padButtons_ = buttons;
+        padAxes_ = axes;
+        session::gamepad(buttons, axes);
+    }
+
+    static float stickAxis(double value) {
+        constexpr double deadZone = 0.12;
+        const double magnitude = std::abs(value);
+        if (magnitude <= deadZone) return 0;
+        const double scaled = (magnitude - deadZone) / (1 - deadZone);
+        return static_cast<float>(std::copysign(std::round(scaled * 1000) / 1000, value));
+    }
+
+    void pollGamepad() {
+        if (!platform::isXbox()) return;
+        try {
+            const auto pad = readGamepad();
+            if (!running_ || !session::inputForeground() || !pad) {
+                setGamepadActive(false);
+                if (running_) sendGamepad(pad ? MEGLER_PAD_CONNECTED : 0, {});
+                chordHeld_ = false;
+                return;
+            }
+            const auto reading = pad.GetCurrentReading();
+            // Windows.Gaming.Input uses the public Megler button layout for these 14 buttons.
+            unsigned buttons = static_cast<unsigned>(reading.Buttons) & (MEGLER_PAD_CONNECTED - 1);
+            constexpr unsigned chord = MEGLER_PAD_VIEW | MEGLER_PAD_MENU;
+            if ((buttons & chord) == chord && !chordHeld_) {
+                chordHeld_ = true;
+                if (!busyUp_ && !settingsShown_) showMenu(!menuShown_);
+            }
+            if (!(buttons & chord)) chordHeld_ = false;
+            if (chordHeld_) buttons &= ~chord;
+
+            if (!gamepadModeOverride_ && session::gamepadRequested()) gamepadMode_ = true;
+            const bool active = gamepadMode_ && !busyUp_ && !menuShown_ && !settingsShown_ && !keyboardWanted_ && !keyboardUp_;
+            setGamepadActive(active);
+            if (!active) {
+                sendGamepad(MEGLER_PAD_CONNECTED, {});
+                return;
+            }
+            sendGamepad(buttons | MEGLER_PAD_CONNECTED,
+                        {stickAxis(reading.LeftThumbstickX), stickAxis(-reading.LeftThumbstickY),
+                         stickAxis(reading.RightThumbstickX), stickAxis(-reading.RightThumbstickY),
+                         static_cast<float>(reading.LeftTrigger), static_cast<float>(reading.RightTrigger)});
+        } catch (const hresult_error& e) {
+            setGamepadActive(false);
+            if (running_) sendGamepad(0, {});
+            if (!padErrorSaid_) shellLog::write("player: Xbox gamepad: " + narrow(e.message()));
+            padErrorSaid_ = true;
+        }
+    }
+
+    void stopGamepad() {
+        if (!padTimer_) return;
+        padTimer_.Stop();
+        padTimer_ = nullptr;
+        setGamepadActive(false);
+        if (running_) sendGamepad(0, {});
+    }
+
     // MARK: Touches
 
     void wireTouches() {
         touchLayer_.PointerPressed([this](auto&&, PointerRoutedEventArgs const& e) {
+            if (padActive_) {
+                e.Handled(true);
+                return;
+            }
             auto point = e.GetCurrentPoint(touchLayer_);
             const Point position = point.Position();
-            noteCornerTap(position);
+            cornerTap(point.PointerId(), position);
+            if (!isMouse(point)) noteInputAxes(point);
             if (!running_ || menuShown_) return;
             // (Where the app was last touched, in the window: where the text being typed is taken to be when the keyboard
             // asks -- the edit context's LayoutRequested.)
@@ -1629,55 +1921,527 @@ private:
             } catch (const hresult_error&) {
             }
             const uint32_t pointer = point.PointerId();
-            if (touches_.count(pointer)) return;
-            // The lowest pointer id no finger is using: the first finger is 0,
-            // as Android numbers them.
-            int id = 0;
-            auto used = [this](int candidate) {
-                for (const auto& entry : touches_)
-                    if (entry.second == candidate) return true;
-                return false;
-            };
-            while (used(id)) ++id;
-            touches_[pointer] = id;
+            // A mouse's button: the mouse's, as Android has one (MEGLER_MOUSE_BUTTONS: SOURCE_MOUSE, its buttons), not a finger.
+            if (isMouse(point)) {
+                if (mouseButtonsChanged(point)) {
+                    touchLayer_.CapturePointer(e.Pointer());
+                    e.Handled(true);
+                }
+                return;
+            }
+            if (!fingerDown(pointer, position, false)) return;
             touchLayer_.CapturePointer(e.Pointer());
-            send(0, id, position);
             e.Handled(true);
         });
         touchLayer_.PointerMoved([this](auto&&, PointerRoutedEventArgs const& e) {
             auto point = e.GetCurrentPoint(touchLayer_);
-            auto it = touches_.find(point.PointerId());
-            if (it == touches_.end()) return;
-            send(1, it->second, point.Position());
+            // A mouse: a drag with its buttons held, or a press or release of another (a pointer's buttons may change in a
+            // move: Windows sends one press and one release for the first and the last); else it hovers (ACTION_HOVER_MOVE).
+            if (isMouse(point)) {
+                if (mouseButtons_ || mouseButtonsOf(point)) {
+                    if (mouseButtonsChanged(point, true)) e.Handled(true);
+                    return;
+                }
+                if (running_ && !menuShown_) {
+                    float x = 0, y = 0;
+                    if (surfacePoint(point.Position(), x, y)) {
+                        inputDevices::mouseUsed();
+                        session::mouse(MEGLER_MOUSE_HOVER, x, y, 0);
+                        hovering_ = true;
+                    }
+                }
+                return;
+            }
+            if (!fingerMovedAll(point.PointerId(), e.GetIntermediatePoints(touchLayer_), point, false)) return;
+            e.Handled(true);
+        });
+        touchLayer_.PointerExited([this](auto&&, PointerRoutedEventArgs const& e) {
+            if (isMouse(e.GetCurrentPoint(touchLayer_))) mouseLeft();
+        });
+        // A mouse's wheel, notches of 120 (WHEEL_DELTA), positive away from the user or to the right: ACTION_SCROLL where the
+        // pointer is, as Android has it. It was dropped, and a list or a page could only be dragged.
+        touchLayer_.PointerWheelChanged([this](auto&&, PointerRoutedEventArgs const& e) {
+            if (!running_ || menuShown_) return;
+            auto point = e.GetCurrentPoint(touchLayer_);
+            float x = 0, y = 0;
+            const int delta = point.Properties().MouseWheelDelta();
+            if (!delta || !surfacePoint(point.Position(), x, y)) return;
+            session::mouse(point.Properties().IsHorizontalMouseWheel() ? MEGLER_MOUSE_HWHEEL : MEGLER_MOUSE_WHEEL, x, y, float(delta) / 120.0f);
             e.Handled(true);
         });
         auto end = [this](PointerRoutedEventArgs const& e, int phase) {
             auto point = e.GetCurrentPoint(touchLayer_);
-            auto it = touches_.find(point.PointerId());
-            if (it == touches_.end()) return;
-            const int id = it->second;
-            touches_.erase(it);
-            send(phase, id, point.Position());
+            if (isMouse(point)) {
+                // (A release, or the capture lost: the buttons as they are, none where it was lost.)
+                if (phase == 3) mouseButtonsGone(point.Position());
+                else mouseButtonsChanged(point, true);
+                if (!mouseButtons_) touchLayer_.ReleasePointerCapture(e.Pointer());
+                e.Handled(true);
+                return;
+            }
+            if (!fingerUp(point.PointerId(), phase, point.Position(), false)) return;
             touchLayer_.ReleasePointerCapture(e.Pointer());
             e.Handled(true);
         };
         touchLayer_.PointerReleased([end](auto&&, PointerRoutedEventArgs const& e) { end(e, 2); });
         touchLayer_.PointerCanceled([end](auto&&, PointerRoutedEventArgs const& e) { end(e, 3); });
         touchLayer_.PointerCaptureLost([end](auto&&, PointerRoutedEventArgs const& e) { end(e, 3); });
+        wireWindowTouches();
+    }
+
+    /// Where Windows does not turn touches with a turned window (upright), XAML hit-tests them on the panel's natural axes
+    /// too: a finger on the part of a landscape window that is not also inside it as a portrait one never reached the touch
+    /// layer (on the Lumia 950 XL only the half by the earpiece answered). There the fingers are also taken from the window
+    /// itself, which hit-tests nothing; each finger is the source's that saw it first, so none comes twice.
+    void wireWindowTouches() {
+        // (With trace-input too, so that the window's own moves are said beside the touch layer's: the touch layer is the
+        // first to take a finger, and the window's then only say what Windows gave it.)
+        if (!touchTurnOn() && !traceInputAxes()) return;
+        try {
+            auto core = Window::Current().CoreWindow();
+            using winrt::Windows::UI::Core::PointerEventArgs;
+            corePressed_ = core.PointerPressed([this](auto&&, PointerEventArgs const& e) {
+                auto point = e.CurrentPoint();
+                if (isMouse(point)) return;
+                const Point position = point.Position();
+                cornerTap(point.PointerId(), position);
+                noteInputAxes(point);
+                // (The controller is the app's in gamepad mode: no finger then, as on the touch layer.)
+                if (!running_ || menuShown_ || padActive_) return;
+                if (fingerDown(point.PointerId(), position, true)) {
+                    lastTouch_ = upright(position);
+                    lastTouchKnown_ = true;
+                }
+            });
+            coreMoved_ = core.PointerMoved([this](auto&&, PointerEventArgs const& e) {
+                auto point = e.CurrentPoint();
+                if (!isMouse(point)) fingerMovedAll(point.PointerId(), e.GetIntermediatePoints(), point, true);
+            });
+            coreReleased_ = core.PointerReleased([this](auto&&, PointerEventArgs const& e) {
+                auto point = e.CurrentPoint();
+                if (!isMouse(point)) fingerUp(point.PointerId(), 2, point.Position(), true);
+            });
+            coreLost_ = core.PointerCaptureLost([this](auto&&, PointerEventArgs const& e) {
+                auto point = e.CurrentPoint();
+                if (!isMouse(point)) fingerUp(point.PointerId(), 3, point.Position(), true);
+            });
+            shellLog::write("player: fingers are also taken from the window itself, which does not hit-test them on the wrong axes");
+        } catch (const hresult_error& e) {
+            shellLog::write("player: the window's own touches could not be had: " + narrow(e.message()));
+        }
+    }
+
+    /// What Windows says of a finger's axes, once for each rotation of the display (and at every finger down with the flag
+    /// trace-input): the pointer device's screen rectangle and the input transform Windows keeps for the pointer
+    /// (GetPointerInputTransform). Where Windows turns touches with the window these are turned too; where it does not (the
+    /// Lumia 950 XL's 15254 arm64) they should stay the panel's -- what touch-turn may be decided by, once both phones say.
+    void noteInputAxes(winrt::Windows::UI::Input::PointerPoint const& point) {
+        if (axesNoted_.count(rotation_) && !traceInputAxes()) return;
+        axesNoted_.insert(rotation_);
+        std::string device = "no device", transform = "no transform";
+        try {
+            const auto d = point.PointerDevice();
+            const auto r = d.ScreenRect(), ph = d.PhysicalDeviceRect();
+            device = format("screen rect %.0f,%.0f %.0fx%.0f, physical %.0f,%.0f %.0fx%.0f", double(r.X), double(r.Y), double(r.Width),
+                            double(r.Height), double(ph.X), double(ph.Y), double(ph.Width), double(ph.Height));
+        } catch (const hresult_error& e) {
+            device = "device: " + narrow(e.message());
+        }
+        using GetTransform = int(__stdcall*)(uint32_t, uint32_t, float*);
+        static GetTransform get = [] {
+            for (const wchar_t* name : {L"user32.dll", L"minuser.dll", L"ext-ms-win-ntuser-window-l1-1-0.dll"}) {
+                if (HMODULE m = GetModuleHandleW(name))
+                    if (auto f = GetProcAddress(m, "GetPointerInputTransform")) return reinterpret_cast<GetTransform>(reinterpret_cast<void*>(f));
+            }
+            return GetTransform(nullptr);
+        }();
+        if (get) {
+            float m[16] = {};
+            if (get(point.PointerId(), 1, m))
+                transform = format("transform [%.3g %.3g %.3g %.3g | %.3g %.3g %.3g %.3g | %.3g %.3g %.3g %.3g | %.3g %.3g %.3g %.3g]", m[0], m[1],
+                                   m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+            else transform = format("no transform (GetPointerInputTransform: error %lu)", (unsigned long)GetLastError());
+        } else {
+            transform = "no GetPointerInputTransform here";
+        }
+        const auto at = point.Position();
+        shellLog::write(format("player: touch axes, the display turned %d degrees, the window %.0fx%.0f DIPs, a finger at %.0f,%.0f: %s; %s",
+                               rotation_ * 90, double(touchLayer_.ActualWidth()), double(touchLayer_.ActualHeight()), double(at.X), double(at.Y),
+                               device.c_str(), transform.c_str()));
+    }
+
+    /// With the flag trace-input, each move Windows gives (the first 200 of a run): from the touch layer or the window, whether
+    /// this source took the finger, the point's time, place and contact, and the points gathered with it.
+    void traceMove(uint32_t pointer, winrt::Windows::Foundation::Collections::IVector<winrt::Windows::UI::Input::PointerPoint> const& points,
+                   winrt::Windows::UI::Input::PointerPoint const& current, bool fromWindow, bool taken) {
+        if (!traceInputAxes() || movesTraced_ >= 200) return;
+        ++movesTraced_;
+        std::string gathered;
+        try {
+            if (points)
+                for (const auto& q : points)
+                    gathered += format(" %llu@%.1f,%.1f", (unsigned long long)q.Timestamp(), double(q.Position().X), double(q.Position().Y));
+        } catch (const hresult_error&) {
+            gathered = " (not had)";
+        }
+        shellLog::write(format("player: move of pointer %u from the %s (%s): %llu at %.1f,%.1f, in contact %d; gathered:%s", pointer,
+                               fromWindow ? "window" : "touch layer", taken ? "taken" : "not this source's", (unsigned long long)current.Timestamp(),
+                               double(current.Position().X), double(current.Position().Y), current.IsInContact() ? 1 : 0, gathered.c_str()));
+    }
+
+    bool traceInputAxes() {
+        if (traceInputAxes_ < 0) traceInputAxes_ = files::exists(platform::localStateDirectory() + L"\\flags\\trace-input") ? 1 : 0;
+        return traceInputAxes_ > 0;
+    }
+
+    /// A finger down counted once toward the corner's three taps (noteCornerTap), whichever source saw it first.
+    void cornerTap(uint32_t pointer, Point position) {
+        if (cornerPointerKnown_ && pointer == cornerPointer_) return;
+        cornerPointer_ = pointer;
+        cornerPointerKnown_ = true;
+        noteCornerTap(upright(position));
+    }
+
+    void unwireWindowTouches() {
+        if (!corePressed_) return;
+        try {
+            auto core = Window::Current().CoreWindow();
+            core.PointerPressed(corePressed_);
+            core.PointerMoved(coreMoved_);
+            core.PointerReleased(coreReleased_);
+            core.PointerCaptureLost(coreLost_);
+        } catch (...) {
+        }
+        corePressed_ = {};
+    }
+
+    /// A finger down (Windows' `pointer`, at `position` on the touch layer or the window): the lowest Android id no finger
+    /// is using, the first finger 0 as Android numbers them. False where that finger is already down (the other source saw it).
+    bool fingerDown(uint32_t pointer, Point position, bool fromWindow) {
+        if (traceInputAxes() && movesTraced_ < 200)
+            shellLog::write(format("player: down of pointer %u from the %s at %.1f,%.1f%s", pointer, fromWindow ? "window" : "touch layer",
+                                   double(position.X), double(position.Y), touches_.count(pointer) ? " (the other source has it)" : ""));
+        if (touches_.count(pointer)) return false;
+        int id = 0;
+        auto used = [this](int candidate) {
+            for (const auto& entry : touches_)
+                if (entry.second == candidate) return true;
+            return false;
+        };
+        while (used(id)) ++id;
+        touches_[pointer] = id;
+        lastMoveStamp_[pointer] = 0;
+        lastMovePoint_[pointer] = position;
+        if (fromWindow) fromWindow_.insert(pointer);
+        else fromWindow_.erase(pointer);
+        send(0, id, position);
+        return true;
+    }
+
+    /// A finger's move with the points Windows gathered since the last (GetIntermediatePoints): each one the app has not had
+    /// yet, oldest first, as Android gives a MOVE's history. Windows gives the UI thread a finger's moves together where it
+    /// is slow to take them -- on the Lumia 950 XL's 15254 arm64 one every 110 ms whatever the app draws -- and with only the
+    /// newest a game's camera jumped by a hundred pixels at a time. A point whose time is not newer than the last one given is
+    /// still given where it moved: the touches the WP8.1 projection client injects keep one time, and every move after the
+    /// first was dropped -- a drag reached the app as a tap where it began, and no list scrolled (0.1.0.923).
+    bool fingerMovedAll(uint32_t pointer, winrt::Windows::Foundation::Collections::IVector<winrt::Windows::UI::Input::PointerPoint> const& points,
+                        winrt::Windows::UI::Input::PointerPoint const& current, bool fromWindow) {
+        auto it = touches_.find(pointer);
+        traceMove(pointer, points, current, fromWindow, it != touches_.end() && fromWindow_.count(pointer) == (fromWindow ? 1u : 0u));
+        if (it == touches_.end() || fromWindow_.count(pointer) != (fromWindow ? 1u : 0u)) return false;
+        std::vector<std::pair<uint64_t, Point>> fresh;
+        uint64_t& last = lastMoveStamp_[pointer];
+        try {
+            if (points)
+                for (const auto& q : points)
+                    if (q.PointerId() == pointer && q.Timestamp() > last) fresh.emplace_back(q.Timestamp(), q.Position());
+        } catch (const hresult_error&) {
+        }
+        bool haveCurrent = false;
+        for (const auto& f : fresh) haveCurrent = haveCurrent || f.first == current.Timestamp();
+        if (!haveCurrent && current.Timestamp() > last) fresh.emplace_back(current.Timestamp(), current.Position());
+        std::sort(fresh.begin(), fresh.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        Point& lastPoint = lastMovePoint_[pointer];
+        if (fresh.empty()) {
+            const Point p = current.Position();
+            if (p.X == lastPoint.X && p.Y == lastPoint.Y) return true;
+            ++movesUntimed_;
+            fresh.emplace_back(last, p);
+        }
+        if (fresh.size() > 1) ++movesGathered_;
+        ++movesTaken_;
+        pointsGiven_ += fresh.size();
+        for (const auto& f : fresh) send(1, it->second, f.second);
+        last = fresh.back().first;
+        lastPoint = fresh.back().second;
+        return true;
+    }
+
+    bool fingerMoved(uint32_t pointer, Point position, bool fromWindow) {
+        auto it = touches_.find(pointer);
+        if (it == touches_.end() || fromWindow_.count(pointer) != (fromWindow ? 1u : 0u)) return false;
+        send(1, it->second, position);
+        return true;
+    }
+
+    bool fingerUp(uint32_t pointer, int phase, Point position, bool fromWindow) {
+        if (traceInputAxes() && movesTraced_ < 200)
+            shellLog::write(format("player: %s of pointer %u from the %s at %.1f,%.1f", phase == 2 ? "up" : "cancel", pointer,
+                                   fromWindow ? "window" : "touch layer", double(position.X), double(position.Y)));
+        auto it = touches_.find(pointer);
+        if (it == touches_.end() || fromWindow_.count(pointer) != (fromWindow ? 1u : 0u)) return false;
+        const int id = it->second;
+        touches_.erase(it);
+        fromWindow_.erase(pointer);
+        lastMoveStamp_.erase(pointer);
+        lastMovePoint_.erase(pointer);
+        send(phase, id, position);
+        if (movesTaken_ >= 50) {
+            shellLog::write(format("player: fingers' moves: %llu taken, %llu of them with points Windows gathered, %llu points given the app, "
+                                   "%llu moves whose time was not newer given by where they went",
+                                   (unsigned long long)movesTaken_, (unsigned long long)movesGathered_, (unsigned long long)pointsGiven_,
+                                   (unsigned long long)movesUntimed_));
+            movesTaken_ = movesGathered_ = pointsGiven_ = movesUntimed_ = 0;
+        }
+        return true;
     }
 
     /// A position on the touch layer, in DIPs, to the app's surface pixels,
-    /// through the letterbox the swap chain is shown with.
-    void send(int phase, int id, Point position) {
+    /// through the letterbox the swap chain is shown with. False with no surface.
+    bool surfacePoint(Point position, float& x, float& y) {
         const auto window = session::window();
-        if (!window) return;
+        if (!window) return false;
         const float surfaceWidth = float(window->surfaceWidth()), surfaceHeight = float(window->surfaceHeight());
+        position = upright(position);
         const auto shown = WindowHost::letterbox(float(touchLayer_.ActualWidth()), float(touchLayer_.ActualHeight()), surfaceWidth,
                                                  surfaceHeight);
-        if (shown.width <= 0 || shown.height <= 0) return;
-        const float x = std::min(std::max((position.X - shown.x) / shown.width, 0.0f), 1.0f) * (surfaceWidth - 1);
-        const float y = std::min(std::max((position.Y - shown.y) / shown.height, 0.0f), 1.0f) * (surfaceHeight - 1);
-        session::touch(phase, id, x, y);
+        if (shown.width <= 0 || shown.height <= 0) return false;
+        x = std::min(std::max((position.X - shown.x) / shown.width, 0.0f), 1.0f) * (surfaceWidth - 1);
+        y = std::min(std::max((position.Y - shown.y) / shown.height, 0.0f), 1.0f) * (surfaceHeight - 1);
+        return true;
+    }
+
+    /// A touch's position on the touch layer as the layer is shown. Windows 10 Mobile's ARM64 builds (15254 on the Lumia
+    /// 950 and 950 XL) turn the window of an app held in landscape but not its touches: those come on the panel's natural
+    /// (portrait) axes, so a finger at the top left of a landscape game reached the middle of it and one near the bottom
+    /// stopped at its last row (Minecraft's menu lit up under the logo). There, and wherever a touch comes from outside the
+    /// layer's bounds while the display is turned, the position is turned back by the display's rotation. The flag
+    /// touch-turn turns them on any phone, no-touch-turn never.
+    /// Whether touches are turned (upright), decided once: the flags, else on Windows 10 Mobile's ARM64 builds.
+    bool touchTurnOn() {
+        if (touchTurn_ < 0) {
+            const std::wstring flags = platform::localStateDirectory() + L"\\flags\\";
+            if (files::exists(flags + L"no-touch-turn")) touchTurn_ = 0;
+            else if (files::exists(flags + L"touch-turn")) touchTurn_ = 1;
+            else {
+#if defined(_M_ARM64)
+                touchTurn_ = platform::isMobile() ? 1 : 0;
+#else
+                touchTurn_ = 0;
+#endif
+            }
+            if (touchTurn_ > 0)
+                shellLog::write("player: touches are turned by the display's rotation (Windows 10 Mobile's ARM64 builds give them on the "
+                                "panel's natural axes; the flag no-touch-turn keeps them as Windows gives them)");
+        }
+        return touchTurn_ > 0;
+    }
+
+    Point upright(Point position) {
+        const float w = float(touchLayer_.ActualWidth()), h = float(touchLayer_.ActualHeight());
+        const int rotation = rotation_;  // the display's, as the app was last told it
+        touchTurnOn();
+        if (rotation == 0 || w <= 0 || h <= 0) return position;
+        if (!touchTurn_ && platform::isMobile() && !touchTurnSeen_ &&
+            (position.X > w + 2.0f || position.Y > h + 2.0f || position.X < -2.0f || position.Y < -2.0f)) {
+            touchTurnSeen_ = true;
+            if (!files::exists(platform::localStateDirectory() + L"\\flags\\no-touch-turn")) {
+                touchTurn_ = 1;
+                shellLog::write(format("player: a touch came at %.0f,%.0f, outside the %.0fx%.0f DIPs of the turned window: Windows gives "
+                                       "touches on the panel's natural axes here, and they are turned from now on",
+                                       double(position.X), double(position.Y), double(w), double(h)));
+            }
+        }
+        if (touchTurn_ <= 0) return position;
+        // On the natural axes the layer is h wide and w tall (a quarter turn) or w by h (a half turn).
+        switch (rotation) {
+        case 1: return Point(position.Y, h - position.X);  // Landscape: the panel's top is the window's left
+        case 3: return Point(w - position.Y, position.X);  // LandscapeFlipped
+        case 2: return Point(w - position.X, h - position.Y);
+        default: return position;
+        }
+    }
+
+    void send(int phase, int id, Point position) {
+        float x = 0, y = 0;
+        if (surfacePoint(position, x, y)) session::touch(phase, id, x, y);
+    }
+
+    // MARK: Mouse and keyboard
+
+    static bool isMouse(winrt::Windows::UI::Input::PointerPoint const& point) {
+        try {
+            return point.PointerDevice().PointerDeviceType() == winrt::Windows::Devices::Input::PointerDeviceType::Mouse;
+        } catch (const hresult_error&) {
+            return false;
+        }
+    }
+
+    /// The mouse hovers over the app no more (ACTION_HOVER_EXIT): it left the window.
+    void mouseLeft() {
+        if (!hovering_ || mouseButtons_) return;
+        hovering_ = false;
+        session::mouse(MEGLER_MOUSE_LEAVE, 0, 0, 0);
+    }
+
+    /// The mouse's buttons held in `point`, as Android's MotionEvent.BUTTON_* (MEGLER_BUTTON_*).
+    static int mouseButtonsOf(winrt::Windows::UI::Input::PointerPoint const& point) {
+        const auto p = point.Properties();
+        return (p.IsLeftButtonPressed() ? MEGLER_BUTTON_PRIMARY : 0) | (p.IsRightButtonPressed() ? MEGLER_BUTTON_SECONDARY : 0) |
+               (p.IsMiddleButtonPressed() ? MEGLER_BUTTON_TERTIARY : 0) | (p.IsXButton1Pressed() ? MEGLER_BUTTON_BACK : 0) |
+               (p.IsXButton2Pressed() ? MEGLER_BUTTON_FORWARD : 0);
+    }
+
+    /*
+     * The mouse's buttons are those of `point` now: sent to the app (MEGLER_MOUSE_BUTTONS) where they changed, or where
+     * `moved` and some are held (a drag). The first press goes only to a running app outside the player's menu; the rest of
+     * that press goes to it whatever comes, so that its up always arrives. False: nothing went.
+     */
+    bool mouseButtonsChanged(winrt::Windows::UI::Input::PointerPoint const& point, bool moved = false) {
+        const int buttons = mouseButtonsOf(point);
+        if (buttons == mouseButtons_ && !(moved && buttons)) return false;
+        if (!mouseButtons_ && (!running_ || menuShown_)) return false;
+        float x = 0, y = 0;
+        if (!surfacePoint(point.Position(), x, y)) return false;
+        inputDevices::mouseUsed();
+        mouseButtons_ = buttons;
+        if (buttons) hovering_ = false;   // (the core says ACTION_HOVER_EXIT before the press itself)
+        session::mouse(MEGLER_MOUSE_BUTTONS, x, y, float(buttons));
+        return true;
+    }
+
+    /// The mouse's press ended without its release (the capture lost, the player went): every button up where it was.
+    void mouseButtonsGone(Point position) {
+        if (!mouseButtons_) return;
+        float x = 0, y = 0;
+        surfacePoint(position, x, y);
+        mouseButtons_ = 0;
+        session::mouse(MEGLER_MOUSE_BUTTONS, x, y, 0.0f);
+    }
+
+    /*
+     * A keyboard's key to the app, as Android has a hardware keyboard's: its key code and the meta state of the moment
+     * (Shift, Ctrl, Alt, Caps Lock, Num Lock), down and up. While a text field has the text service, the keys that type are
+     * the text service's (they come as text), and only the others go as keys: the arrows, Home, End, the page keys, Delete,
+     * Insert, Tab, the function keys, and any key with Ctrl. Enter and Backspace there are the text service's own (above);
+     * Escape is the player's menu. A key held repeats as Windows repeats it (each a down: the app counts them). The right
+     * Shift, Ctrl and Alt are their own keys (the scan code, the extended bit). False: not the app's (the window has it).
+     */
+    bool keyToApp(winrt::Windows::UI::Core::KeyEventArgs const& e, bool down) {
+        if (!running_ || menuShown_) return false;
+        const int vk = int(e.VirtualKey());
+        int code = androidKeycode(vk);
+        if (!code) return false;
+        try {
+            const auto status = e.KeyStatus();
+            if (vk == 16 && status.ScanCode == 0x36) code = 60;          // KEYCODE_SHIFT_RIGHT
+            if (vk == 17 && status.IsExtendedKey) code = 114;            // KEYCODE_CTRL_RIGHT
+            if (vk == 18 && status.IsExtendedKey) code = 58;             // KEYCODE_ALT_RIGHT
+            if (vk == 13 && status.IsExtendedKey) code = 160;            // the number pad's Enter: KEYCODE_NUMPAD_ENTER
+        } catch (const hresult_error&) {
+        }
+        inputDevices::keyboardUsed();
+        const int meta = metaState();
+        if (keyboardWanted_ && editFocused_) {
+            const bool typing = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || (vk >= 96 && vk <= 111) || (vk >= 186 && vk <= 192) ||
+                                (vk >= 219 && vk <= 222) || vk == 32 || vk == 8 || vk == 13;
+            if (typing && !(meta & 0x1000)) return false;
+        }
+        session::keyboardKey(code, down, meta);
+        return true;
+    }
+
+    /// Windows' virtual key to Android's key code (KeyEvent.KEYCODE_*); 0 for one the app is not given.
+    static int androidKeycode(int vk) {
+        if (vk >= 'A' && vk <= 'Z') return 29 + (vk - 'A');
+        if (vk >= '0' && vk <= '9') return 7 + (vk - '0');
+        if (vk >= 96 && vk <= 105) return 144 + (vk - 96);    // the number pad's digits
+        if (vk >= 112 && vk <= 123) return 131 + (vk - 112);  // F1 to F12
+        switch (vk) {
+        case 8: return 67;      // Backspace: KEYCODE_DEL
+        case 9: return 61;      // Tab
+        case 13: return 66;     // Enter
+        case 16: case 160: return 59;  // Shift (left)
+        case 161: return 60;
+        case 17: case 162: return 113; // Ctrl (left)
+        case 163: return 114;
+        case 18: case 164: return 57;  // Alt (left)
+        case 165: return 58;
+        case 20: return 115;    // Caps Lock
+        case 32: return 62;     // Space
+        case 33: return 92;     // Page Up
+        case 34: return 93;     // Page Down
+        case 35: return 123;    // End: KEYCODE_MOVE_END
+        case 36: return 122;    // Home: KEYCODE_MOVE_HOME
+        case 37: return 21;     // the arrows: DPAD_LEFT, UP, RIGHT, DOWN
+        case 38: return 19;
+        case 39: return 22;
+        case 40: return 20;
+        case 45: return 124;    // Insert
+        case 46: return 112;    // Delete: KEYCODE_FORWARD_DEL
+        case 91: return 117;    // the Windows keys: KEYCODE_META_LEFT, _RIGHT
+        case 92: return 118;
+        case 93: return 82;     // the context menu key: KEYCODE_MENU
+        case 106: return 155;   // the number pad's *, +, -, . and /
+        case 107: return 157;
+        case 109: return 156;
+        case 110: return 158;
+        case 111: return 154;
+        case 144: return 143;   // Num Lock
+        case 145: return 116;   // Scroll Lock
+        case 186: return 74;    // ;
+        case 187: return 70;    // =
+        case 188: return 55;    // ,
+        case 189: return 69;    // -
+        case 190: return 56;    // .
+        case 191: return 76;    // /
+        case 192: return 68;    // `
+        case 219: return 71;    // [
+        case 220: return 73;    // backslash
+        case 221: return 72;    // ]
+        case 222: return 75;    // '
+        default: return 0;
+        }
+    }
+
+    /// Android's meta state (KeyEvent.META_*) of the keys held and locked now.
+    static int metaState() {
+        using winrt::Windows::System::VirtualKey;
+        using winrt::Windows::UI::Core::CoreVirtualKeyStates;
+        int meta = 0;
+        try {
+            const auto core = Window::Current().CoreWindow();
+            auto held = [&](VirtualKey k) { return (core.GetKeyState(k) & CoreVirtualKeyStates::Down) == CoreVirtualKeyStates::Down; };
+            auto locked = [&](VirtualKey k) { return (core.GetKeyState(k) & CoreVirtualKeyStates::Locked) == CoreVirtualKeyStates::Locked; };
+            // Each side's own (META_SHIFT_LEFT_ON, _RIGHT_ON...) with the side-less one, as Android's keyboard says them.
+            if (held(VirtualKey::LeftShift)) meta |= 0x41;      // META_SHIFT_ON | META_SHIFT_LEFT_ON
+            if (held(VirtualKey::RightShift)) meta |= 0x81;     // META_SHIFT_ON | META_SHIFT_RIGHT_ON
+            if (held(VirtualKey::LeftMenu)) meta |= 0x12;       // META_ALT_ON | META_ALT_LEFT_ON
+            if (held(VirtualKey::RightMenu)) meta |= 0x22;      // META_ALT_ON | META_ALT_RIGHT_ON
+            if (held(VirtualKey::LeftControl)) meta |= 0x3000;  // META_CTRL_ON | META_CTRL_LEFT_ON
+            if (held(VirtualKey::RightControl)) meta |= 0x5000; // META_CTRL_ON | META_CTRL_RIGHT_ON
+            if (held(VirtualKey::LeftWindows)) meta |= 0x30000; // META_META_ON | META_META_LEFT_ON
+            if (held(VirtualKey::RightWindows)) meta |= 0x50000;
+            // (Where the system says only the side-less key, as some keyboards' drivers do: its left one.)
+            if (!(meta & 0x1) && held(VirtualKey::Shift)) meta |= 0x41;
+            if (!(meta & 0x2) && held(VirtualKey::Menu)) meta |= 0x12;
+            if (!(meta & 0x1000) && held(VirtualKey::Control)) meta |= 0x3000;
+            if (locked(VirtualKey::CapitalLock)) meta |= 0x100000;
+            if (locked(VirtualKey::NumberKeyLock)) meta |= 0x200000;
+            if (locked(VirtualKey::Scroll)) meta |= 0x400000;
+        } catch (const hresult_error&) {
+        }
+        return meta;
     }
 
     void releaseAllTouches() {
@@ -1686,6 +2450,7 @@ private:
             session::touch(3, id, 0, 0);
         }
         touches_.clear();
+        mouseButtonsGone(Point{0, 0});
     }
 
     void noteCornerTap(Point position) {
@@ -1704,7 +2469,7 @@ private:
     }
 
     std::string id_;
-    std::string title_ = "App";
+    std::string title_ = i18n::t("app.title");
     UIElement view_{nullptr};
     Grid host_{nullptr};
     SwapChainPanel panel_{nullptr};
@@ -1724,15 +2489,27 @@ private:
     TextBlock endNote_{nullptr};
     Button endPrimary_{nullptr};
     Button endSecondary_{nullptr};
-    winrt::event_token keyToken_{};
+    Button endReport_{nullptr};
+    winrt::event_token keyToken_{}, keyUpToken_{};
+    DispatcherTimer padTimer_{nullptr};
+    winrt::Windows::Gaming::Input::Gamepad gamepad_{nullptr};
+    winrt::Windows::UI::Core::CoreCursor savedCursor_{nullptr};
+    std::array<float, 6> padAxes_{};
+    unsigned padButtons_ = 0;
+    bool gamepadModeOverride_ = false;
+    bool gamepadMode_ = false, padActive_ = false, chordHeld_ = false, cursorHidden_ = false, padErrorSaid_ = false;
+    bool hovering_ = false;       // the mouse hovers over the app (MEGLER_MOUSE_HOVER said, no LEAVE since)
 
     bool started_ = false;
     bool running_ = false;
+    bool busyUp_ = true; // the busy overlay is up (showBusy): Megler's screen, not yet the app's window
     std::chrono::steady_clock::time_point playAt_{}; // when the app was started (start)
     bool firstPictureSaid_ = false;                  // the log has said the busy overlay went with the app's first picture
     int noPictureSaid_ = 0;                          // times the log said no picture was on the screen (sayNoPicture)
     bool mediaControls_ = false; // the system media controls stand for the app (a Java app's, while it runs)
     bool mediaControlsFailed_ = false; // Windows' media controls refused something (said once)
+    bool inputDevices_ = false;   // the keyboard, the mouse and the controllers are said and read (inputDevices::start)
+    int mouseButtons_ = 0;        // the mouse's buttons held over the app (MEGLER_BUTTON_*), sent with MEGLER_MOUSE_BUTTONS
     bool menuShown_ = false;
     bool settingsShown_ = false; // an app's own package: its settings are over the menu
     bool endShown_ = false;
@@ -1746,6 +2523,18 @@ private:
     // The surface as the app was last told of it (start, followWindow), and what it follows the window with: the pixels for
     // a DIP of the window and the density as at the start, and the display's scale then.
     int surfaceW_ = 0, surfaceH_ = 0, surfaceDpi_ = 0, rotation_ = 0;
+    int touchTurn_ = -1;                        // touches turned by the display's rotation (upright): -1 not yet decided
+    bool touchTurnSeen_ = false;                // a touch outside the turned window was looked for and seen
+    uint32_t cornerPointer_ = 0;                // the finger last counted toward the corner's taps (cornerTap)
+    bool cornerPointerKnown_ = false;
+    std::map<uint32_t, uint64_t> lastMoveStamp_; // the newest point of each finger given the app (fingerMovedAll)
+    std::map<uint32_t, Point> lastMovePoint_;    // where that point was: a move of no newer time is given where it moved
+    uint64_t movesTaken_ = 0, movesGathered_ = 0, pointsGiven_ = 0, movesUntimed_ = 0;
+    int movesTraced_ = 0;
+    std::set<int> axesNoted_;                   // the display's rotations noteInputAxes has said Windows' axes for
+    int traceInputAxes_ = -1;
+    std::set<uint32_t> fromWindow_;             // fingers taken from the window itself (wireWindowTouches), not the touch layer
+    winrt::event_token corePressed_{}, coreMoved_{}, coreReleased_{}, coreLost_{};
     double pixelsPerDip_ = 0, density_ = 0, startScale_ = 0;
     int cap_ = 0;                          // the render cap the app was started with (a game's surface keeps within it)
     double windowW_ = 0, windowH_ = 0;     // the window that surface was made of, in DIPs

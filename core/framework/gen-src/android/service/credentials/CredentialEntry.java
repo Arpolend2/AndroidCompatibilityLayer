@@ -4,7 +4,7 @@ package android.service.credentials;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CredentialEntry implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.credentials.CredentialEntry.class);
     public CredentialEntry(android.service.credentials.BeginGetCredentialOption p0, android.app.slice.Slice p1) {}
     public CredentialEntry(java.lang.String p0, android.app.slice.Slice p1) {}
     public CredentialEntry(java.lang.String p0, java.lang.String p1, android.app.slice.Slice p2) {}
@@ -12,6 +12,6 @@ public final class CredentialEntry implements android.os.Parcelable {
     public java.lang.String getBeginGetCredentialOptionId() { return (java.lang.String) meglerProps.get("BeginGetCredentialOptionId"); }
     public android.app.slice.Slice getSlice() { return (android.app.slice.Slice) meglerProps.get("Slice"); }
     public java.lang.String getType() { return (java.lang.String) meglerProps.get("Type"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CredentialEntry() { this((android.service.credentials.BeginGetCredentialOption) null, (android.app.slice.Slice) null); }
 }

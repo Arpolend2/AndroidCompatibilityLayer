@@ -10,7 +10,7 @@ public final class ResponderConfig implements android.os.Parcelable {
     public static final int CHANNEL_WIDTH_40MHZ = 1;
     public static final int CHANNEL_WIDTH_80MHZ = 2;
     public static final int CHANNEL_WIDTH_80MHZ_PLUS_MHZ = 4;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.rtt.ResponderConfig.class);
     public static final int PREAMBLE_EHT = 4;
     public static final int PREAMBLE_HE = 3;
     public static final int PREAMBLE_HT = 1;
@@ -59,7 +59,7 @@ public final class ResponderConfig implements android.os.Parcelable {
     public boolean isValid(boolean p0) { return false; }
     public void setNtbMaxTimeBetweenMeasurementsMicros(long p0) { meglerProps.put("NtbMaxTimeBetweenMeasurementsMicros", Long.valueOf(p0)); }
     public void setNtbMinTimeBetweenMeasurementsMicros(long p0) { meglerProps.put("NtbMinTimeBetweenMeasurementsMicros", Long.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ResponderConfig() { this((android.net.wifi.rtt.ResponderConfig.Builder) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

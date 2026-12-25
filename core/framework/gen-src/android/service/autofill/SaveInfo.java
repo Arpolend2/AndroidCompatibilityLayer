@@ -4,7 +4,7 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SaveInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.SaveInfo.class);
     public static final int FLAG_DELAY_SAVE = 4;
     public static final int FLAG_DONT_SAVE_ON_FINISH = 2;
     public static final int FLAG_SAVE_ON_ALL_VIEWS_INVISIBLE = 1;
@@ -37,7 +37,7 @@ public final class SaveInfo implements android.os.Parcelable {
     public android.view.autofill.AutofillId getTriggerId() { return (android.view.autofill.AutofillId) meglerProps.get("TriggerId"); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public android.service.autofill.InternalValidator getValidator() { return (android.service.autofill.InternalValidator) meglerProps.get("Validator"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SaveInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

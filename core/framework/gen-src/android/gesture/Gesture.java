@@ -4,7 +4,7 @@ package android.gesture;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class Gesture implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.gesture.Gesture.class);
     public Gesture() {}
     public void addStroke(android.gesture.GestureStroke p0) {}
     public java.lang.Object clone() { return null; }
@@ -20,5 +20,5 @@ public class Gesture implements android.os.Parcelable {
     public android.graphics.Path toPath(int p0, int p1, int p2, int p3) { return null; }
     public android.graphics.Path toPath(android.graphics.Path p0) { return null; }
     public android.graphics.Path toPath(android.graphics.Path p0, int p1, int p2, int p3, int p4) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

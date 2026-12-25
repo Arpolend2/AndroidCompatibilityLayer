@@ -12,7 +12,7 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
     protected VolumeShaper() {}
     public static final class Configuration implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.VolumeShaper.Configuration.class);
         public static android.media.VolumeShaper.Configuration CUBIC_RAMP;
         public static final int INTERPOLATOR_TYPE_CUBIC = 2;
         public static final int INTERPOLATOR_TYPE_CUBIC_MONOTONIC = 3;
@@ -35,7 +35,7 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
         public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
         public float[] getVolumes() { return (float[]) meglerProps.get("Volumes"); }
         public android.media.VolumeShaperConfiguration toParcelable() { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         Configuration() { this((int) 0); }
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -55,13 +55,13 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
     }
     public static final class Operation implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.VolumeShaper.Operation.class);
         public static android.media.VolumeShaper.Operation PLAY;
         public static android.media.VolumeShaper.Operation REVERSE;
         public static android.media.VolumeShaper.Operation fromParcelable(android.media.VolumeShaperOperation p0) { return new Operation(); }
         public int describeContents() { return 0; }
         public android.media.VolumeShaperOperation toParcelable() { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Operation() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -78,13 +78,13 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
     }
     public static final class State implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.VolumeShaper.State.class);
         public static android.media.VolumeShaper.State fromParcelable(android.media.VolumeShaperState p0) { return new State(); }
         public int describeContents() { return 0; }
         public float getVolume() { return (meglerProps.get("Volume") instanceof Float ? (Float) meglerProps.get("Volume") : 0f); }
         public float getXOffset() { return (meglerProps.get("XOffset") instanceof Float ? (Float) meglerProps.get("XOffset") : 0f); }
         public android.media.VolumeShaperState toParcelable() { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected State() {}
     }
 }

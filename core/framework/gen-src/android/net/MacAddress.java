@@ -6,7 +6,7 @@ public final class MacAddress implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static android.net.MacAddress ALL_ZEROS_ADDRESS;
     public static android.net.MacAddress BROADCAST_ADDRESS;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.MacAddress.class);
     public static final int TYPE_BROADCAST = 3;
     public static final int TYPE_MULTICAST = 2;
     public static final int TYPE_UNICAST = 1;
@@ -25,6 +25,6 @@ public final class MacAddress implements android.os.Parcelable {
     public boolean matches(android.net.MacAddress p0, android.net.MacAddress p1) { return false; }
     public byte[] toByteArray() { return null; }
     public java.lang.String toOuiString() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected MacAddress() {}
 }

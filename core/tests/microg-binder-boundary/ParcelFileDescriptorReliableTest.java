@@ -32,11 +32,25 @@ public final class ParcelFileDescriptorReliableTest {
         copied.close(); sockets[1].close(); parcel.recycle();
 
         ParcelFileDescriptor[] detached = ParcelFileDescriptor.createReliableSocketPair();
+        java.io.FileDescriptor formerOwner = detached[0].getFileDescriptor();
         int raw = detached[0].detachFd();
+        check(!formerOwner.valid());
         try { detached[1].checkError(); throw new AssertionError(); }
         catch (ParcelFileDescriptor.FileDescriptorDetachedException expected) {}
         android.system.Os.close(ParcelFileDescriptor.adoptFd(raw).getFileDescriptor());
         detached[1].close();
+
+        ParcelFileDescriptor[] rawPair = ParcelFileDescriptor.createSocketPair();
+        Parcel rawParcel = Parcel.obtain();
+        rawParcel.writeRawFileDescriptor(rawPair[0].getFileDescriptor());
+        rawParcel.setDataPosition(0);
+        java.io.FileDescriptor rawCopy = rawParcel.readRawFileDescriptor();
+        check(rawCopy != null && rawCopy.valid());
+        rawPair[0].close();
+        check(rawCopy.valid());
+        android.system.Os.close(rawCopy);
+        rawPair[1].close();
+        rawParcel.recycle();
         check(android.system.Os.openCount() == 0);
         System.out.println("ParcelFileDescriptorReliableTest: PASS");
     }

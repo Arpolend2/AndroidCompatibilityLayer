@@ -15,8 +15,9 @@
             mBack = null;
             mBackCanvas = null;
             mTimestamp = timestamp;
-            mPostedAt = System.nanoTime();
+            mPostedAt = meglerStamp();
             mMeglerGpuAt = 0;
+            mThird = null;
         }
         android.view.View v = meglerView;
         if (v != null) v.postInvalidate();
@@ -35,14 +36,14 @@
     private volatile int mMeglerGpuWidth, mMeglerGpuHeight;
     /** The id the shell keeps this texture's frames under, while a TextureView shows it; 0: its frames are read back. */
     public int meglerGpuId() {
-        if (meglerView == null || mTex != 0 || mReleased) return 0;
-        synchronized (this) {
+        synchronized (mLock) {
+            if (meglerView == null || mTex != 0 || mReleased) return 0;
             if (mMeglerGpuId == 0) mMeglerGpuId = sMeglerGpuIds.incrementAndGet();
             return mMeglerGpuId;
         }
     }
     /** The id, whether or not it has been given out; 0 for none. */
-    public int meglerGpuIdGiven() { return mMeglerGpuId; }
+    public int meglerGpuIdGiven() { synchronized (mLock) { return mMeglerGpuId; } }
     /** A new id of the same kind, for a surface that is not a texture's (a SurfaceView's, MediaCodec's pictures shown in it). */
     public static int meglerNewGpuId() { return sMeglerGpuIds.incrementAndGet(); }
     /** A frame of `id`, w x h, is the shell's now (core/src/drivers/mg_java_ndk.c, on the thread that swapped): shown, and told. */
@@ -53,9 +54,12 @@
      * listener only told, as Android tells it of each frame.
      */
     public void meglerGpuFrame(int id, int w, int h, boolean shown) {
-        mMeglerGpuWidth = w;
-        mMeglerGpuHeight = h;
-        mMeglerGpuAt = System.nanoTime();
+        synchronized (mLock) {
+            if (mReleased || id == 0 || id != mMeglerGpuId) return;
+            mMeglerGpuWidth = w;
+            mMeglerGpuHeight = h;
+            mMeglerGpuAt = meglerStamp();
+        }
         android.view.View v = meglerView;
         if (v != null && !shown) v.postInvalidate();
         else if (v instanceof android.view.TextureView) ((android.view.TextureView) v).meglerFrameShown();
@@ -64,6 +68,9 @@
         if (l != null && hd != null) hd.post(() -> l.onFrameAvailable(this));
     }
     /** Whether the newest frame is the shell's, on the graphics processor, rather than a bitmap of this texture's (meglerFront). */
-    public boolean meglerGpuNewest() { return mMeglerGpuId != 0 && mMeglerGpuAt != 0 && mMeglerGpuAt >= mPostedAt; }
+    public boolean meglerGpuNewest() { synchronized (mLock) { return mMeglerGpuId != 0 && mMeglerGpuAt != 0 && mMeglerGpuAt > mPostedAt; } }
+    /** The size of the newest frame on the graphics processor (meglerGpuFrame's), 0 before the first. */
+    public int meglerGpuWidth() { return mMeglerGpuWidth; }
+    public int meglerGpuHeight() { return mMeglerGpuHeight; }
     /** When the newest frame on the graphics processor came (System.nanoTime): a new one for every frame, 0 before the first. */
     public long meglerGpuAt() { return mMeglerGpuAt; }

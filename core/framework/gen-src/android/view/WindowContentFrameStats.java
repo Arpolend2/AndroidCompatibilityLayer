@@ -4,11 +4,11 @@ package android.view;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WindowContentFrameStats extends android.view.FrameStats implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.WindowContentFrameStats.class);
     public WindowContentFrameStats() { super(); }
     public int describeContents() { return 0; }
     public long getFramePostedTimeNano(int p0) { return 0L; }
     public long getFrameReadyTimeNano(int p0) { return 0L; }
     public void init(long p0, long[] p1, long[] p2, long[] p3) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

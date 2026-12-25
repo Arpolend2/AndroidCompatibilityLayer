@@ -21,6 +21,8 @@ struct PreviewSceneImageData
     quint32 bitmapVersion = 0;
     bool smooth = false;
     bool retainTextTexture = false;
+    int filter = 0;
+    QColor filterColor;
 };
 
 QSGNode *previewSceneUpdateImageNode(QQuickWindow *window, QSGNode *oldNode,

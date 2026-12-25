@@ -16,7 +16,6 @@ import android.icu.text.NumberingSystem;
 import android.icu.util.Currency;
 import android.icu.util.Measure;
 import android.icu.util.MeasureUnit;
-import android.icu.util.NoUnit;
 import android.icu.util.ULocale;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -135,7 +134,7 @@ final class Formatting {
             alone = nf;
         }
         BigDecimal rounded = value == null ? null : rounded(nf, df, sign == NumberFormatter.SignDisplay.NEVER ? value.abs() : value, mode, !compact && scientific == null);
-        return new FormattedNumber(text, alone, shown, rounded, unit != null ? unit : NoUnit.BASE);
+        return new FormattedNumber(text, alone, shown, rounded, unit != null ? unit : android.icu.util.NoUnit.BASE);
     }
 
     /* The number exactly, as a decimal: a double as its shortest form (0.1, not 0.1000000000000000055511151231257827). NaN and the infinities: null. */

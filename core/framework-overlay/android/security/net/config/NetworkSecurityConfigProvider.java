@@ -17,9 +17,10 @@
 // given to checkServerTrusted(chain, authType, host), which X509TrustManagerExtensions calls -- and the configuration whose
 // <domain> names it most closely, else the base one. That configuration's trust manager (NetworkSecurityTrustManager) is
 // conscrypt's TrustManagerImpl over the configuration's anchors, then its pins (<pin-set>, with its expiration, and
-// anchors that override pins). The anchors: "system", the Android root's etc/security/cacerts; "user", none (Megler has no
-// store a user adds certificates to); "@raw/...", the app's files, PEM or DER, one certificate or several. A KeyStore
-// given to init is a configuration of its own whose only anchors are that store's certificates (KeyStoreConfigSource).
+// anchors that override pins). The anchors: "system", the Android root's etc/security/cacerts; "user", the authorities the
+// user installed (megler.UserCerts: the user's cacerts-added folder, every app's), which an app targeting API 23 or lower
+// has in its default configuration as on Android; "@raw/...", the app's files, PEM or DER, one certificate or several. A
+// KeyStore given to init is a configuration of its own whose only anchors are that store's certificates (KeyStoreConfigSource).
 // <debug-overrides> count only for an app whose manifest says android:debuggable.
 //
 // Where Megler differs. A configuration that cannot be read is said in the log and the platform's default is used (Android's

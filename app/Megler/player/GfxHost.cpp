@@ -17,7 +17,7 @@
 //     Windows 10): as wide as a pixel is under the matrix's mean scale,
 //     which is not one pixel under a matrix that stretches one way.
 //   - A transfer mode or a colour filter's mode whose number is not one of
-//     the eighteen: drawn as SRC_OVER, the filter left out. A coordinate
+//     the nineteen: drawn as SRC_OVER, the filter left out. A coordinate
 //     that is no number, or beyond a thousand million: the call draws
 //     nothing.
 //
@@ -122,7 +122,7 @@
 //     picture itself has a sharp edge.
 //   - Blending and effects work in floating point and round to whole 255ths
 //     at the end of each step, where this file's arithmetic rounds every
-//     product: the eighteen modes, as drawing calls, layers, drawColor and
+//     product: the nineteen modes, as drawing calls, layers, drawColor and
 //     colour filters, are within a step of megler.h's table (the scenes' check
 //     allows two). OVERLAY's choice between its two formulas can fall the
 //     other way on a pixel where 2*D is Da to within rounding.
@@ -264,6 +264,21 @@ struct Typeface;
 struct Surface;
 struct GpuContext;
 
+/// A Direct3D 11 device of the graphics processor's and Direct2D's device on it: what canvases on the graphics processor
+/// are drawn with, and what everything made for them there belongs to. One is the current one (State::dev). A lost one is
+/// replaced by a new one (recoverGpu) and kept, everything this file kept of it let go of, for whatever still holds an
+/// object of it: a thread may be in a call with it, and the device is not for another to free under that thread.
+struct GpuDevice {
+    uint32_t generation = 0;          // 1 for the first device, one more for each made after a loss
+    Ref<ID3D11Device> d3d;
+    Ref<ID2D1Device> d2dDevice;
+    Ref<ID2D1DeviceContext> resource; // makes what several canvases share: a shader's brush, kept bitmaps
+    UINT32 maxSize = 4096;            // the largest bitmap the device takes, each way
+    std::string name;                 // the adapter's, for the log
+    bool videoSupport = false;        // made with D3D11_CREATE_DEVICE_VIDEO_SUPPORT (decoders and the video processor on it)
+    uint64_t madeAt = 0;              // ticksNow() as it was made
+};
+
 /// A bitmap of the core's kept on the graphics processor (draw_bitmap,
 /// shader_bitmap), under its megler_gfx_image id.
 struct Kept {
@@ -271,6 +286,7 @@ struct Kept {
     Ref<ID2D1Bitmap1> bitmap;
     uint64_t bytes = 0;
     uint64_t used = 0; // when it was last drawn, by keptClock
+    const GpuDevice* dev = nullptr; // the device it is on
 };
 
 /// Everything of the host's that outlives a call.
@@ -288,25 +304,55 @@ struct State {
     bool copying = false;
 
     // The graphics processor (GfxHost.h): made at the first call too. `gpu`
-    // is set once, before any canvas is made; `gpuLost` from then on, by
-    // whichever thread finds the device gone.
+    // is set once, before any canvas is made: canvases are drawn there. `dev`
+    // is the device they are drawn with; `gpuLost` is set by whichever thread
+    // finds it gone, and cleared once a new one is made ("A lost device").
     GfxHost::Drawing drawingAsked = GfxHost::Drawing::graphicsProcessor;
     bool gpu = false;
     std::atomic<bool> gpuLost{false};
-    Ref<ID3D11Device> d3d;
-    Ref<ID2D1Device> d2dDevice;
-    Ref<ID2D1DeviceContext> gpuResource; // makes what several canvases share: a shader's brush, kept bitmaps
-    UINT32 gpuMaxSize = 4096;            // the largest bitmap the device takes, each way
-    std::string gpuName;                 // the adapter's, for the log
-    bool videoSupport = false;           // made with D3D11_CREATE_DEVICE_VIDEO_SUPPORT (decoders and the video processor on it)
+    std::atomic<GpuDevice*> dev{nullptr};
+    // A lost device made again (recoverGpu), under recoverMutex; the losses counted under lossMutex.
+    std::mutex recoverMutex, lossMutex;
+    std::vector<GpuDevice*> retired;     // devices lost and replaced, kept for whatever still holds their objects (recoverMutex)
+    std::atomic<uint64_t> recoverAt{0};  // ticksNow() before which no new device is tried
+    std::atomic<bool> gaveUp{false};     // lost too often: everything is drawn in memory for the rest of the process
+    int lostInRow = 0;                   // losses and failed tries in a row, each soon after the device before was made (lossMutex)
+    int recoveries = 0;                  // devices made after a loss, in the process (lossMutex)
+    uint64_t lostAtTicks = 0;            // when the device last was found lost (lossMutex)
+    uint32_t recoveryUnitMs = 1000;      // the unit the waits between tries are in (GfxHost::setRecoveryDelays)
     bool videoUnder = true;              // a TextureView's video drawn on the window's canvas goes under the views (setVideoUnder)
-    std::atomic<uint64_t> videosPlaced{0}, videosComposed{0}; // places taken (drawTexture), pictures composed with no views drawn
-    uint64_t videosPlacedSaid = 0, videosComposedSaid = 0;    // as the last line about them had them (statsMutex)
-    // Contexts and target bitmaps of canvases that are gone, for the next ones (gpuMutex).
+#if !MG_MOBILE_GRAPHICS
+    std::atomic<bool> xboxSharedFrames{false};      // require a confirmed handoff for shared textures on Xbox
+#endif
+    bool copyFrames = false;             // every OpenGL ES frame copied, none drawn from its texture as it is (setCopyFrames)
+    // The videos under the views, for the line about them every 5 s (sayStats), each counted as it happens and said as the
+    // last line had it (videoSaid, statsMutex): what a flicker of a video comes from shows there, without a line a picture.
+    enum VideoCount {
+        videoPlaced,      // places taken as the views were drawn (drawTexture)
+        videoComposed,    // pictures composed with the views as last shown, nothing of them drawn (showVideoFrame)
+        videoAhead,       // ... of them while a drawing of the views under way had the video elsewhere (composed where the views shown have it)
+        videoMoved,       // places moved or grown when the drawing that took them was shown (takePlaces)
+        videoGone,        // videos given up when a drawing was shown: the views drawn where they were, without them
+        videoForgotten,   // videos let go with their textures (texture_frame's NULL: the view's surface gone)
+        videoLeft,        // pictures of a video not under the views: left to its view to draw (showVideoFrame's 1)
+        videoEmpty,       // holes composed with no picture of the video in them (composeWindow): shown empty
+        videoAmongOther,  // a decoder's pictures drawn among the views (drawTexture): on another canvas than the window's,
+        videoAmongLayer,  // ... into a layer of the window's,
+        videoAmongAlpha,  // ... translucent,
+        videoAmongShape,  // ... through a clip of a shape,
+        videoAmongTurned, // ... turned or mirrored,
+        videoAmongFlag,   // ... as the flag that keeps videos among the views asks (setVideoUnder)
+        videoCounts
+    };
+    std::atomic<uint64_t> videoCount[videoCounts] = {};
+    uint64_t videoSaid[videoCounts] = {};
+    // Contexts and target bitmaps of canvases that are gone, for the next ones (gpuMutex), all of them of the device
+    // `freeDev`: those of another are let go of.
     std::mutex gpuMutex;
     std::vector<GpuContext*> freeContexts;
     std::vector<Ref<ID2D1Bitmap1>> freeTargets, freeReadables;
     uint64_t freeBytes = 0;
+    const GpuDevice* freeDev = nullptr;
     // Bitmaps of the core's kept on the processor (keptMutex), and how many bytes of them there are; and the same through
     // a colour filter at a paint's alpha (a tinted icon), under the bitmap's id and what tinted it.
     std::mutex keptMutex;
@@ -332,6 +378,7 @@ struct State {
         Ref<ID2D1Bitmap1> bitmap;
         int ox = 0, oy = 0, w = 0, h = 0; // where its pixels lie from the ink's whole-pixel origin
         uint64_t used = 0;
+        const GpuDevice* dev = nullptr;   // the device its bitmap is on
     };
     std::unordered_map<uint64_t, KeptShadow> shadows;
     uint64_t shadowBytes = 0, shadowClock = 0;
@@ -342,20 +389,38 @@ struct State {
     GfxHost::Window window;
     ID3D11Texture2D* windowTexture = nullptr;
     Ref<ID2D1Bitmap1> windowBitmap;
+    const GpuDevice* windowDev = nullptr; // the device windowBitmap was made by
     uint64_t windowCanvas = 0; // the serial of the canvas whose picture was shown last
     // ... and the one over the swap chain's back buffer, where the picture is drawn straight in (GfxHost::Window::back).
     ID3D11Texture2D* backTexture = nullptr;
     Ref<ID2D1Bitmap1> backBitmap;
+    const GpuDevice* backDev = nullptr;
     /// The last picture went straight into the back buffer: the target texture does not have it (any thread).
     std::atomic<bool> windowDirect{false};
     /// The flag gfx-profile (GfxHost::setProfiling, "The calls profiled"), and the thread that shows the window's pictures.
     std::atomic<bool> profiling{false};
+    /// The flag trace-text (GfxHost::setTraceText): short runs of text drawn, each the first time, as drawText found them.
+    std::atomic<bool> traceText{false};
+    std::atomic<int> textTraced{0};
+    /// The flag trace-text-gpu (GfxHost::setTraceTextGpu): each short run of big text drawn on the graphics processor and
+    /// what became of its pixels ("The flag trace-text-gpu").
+    std::atomic<bool> traceTextGpu{false};
+    std::atomic<int> textGpuLines{0};
+    /// Which glyphs on the graphics processor are filled as their outlines (GfxHost::setTextOutlines, drawGlyphs): 0 the
+    /// big ones, 1 all (the flag gfx-text-outline), 2 none (gfx-text-glyph-runs).
+    std::atomic<int> textOutlines{0};
+    // Addresses short (gpuTrimForAddresses): whether to cut what is kept, and whether it is cut now.
+    std::atomic<bool> addressTrim{true};
+    bool trimmed = false;
     std::atomic<DWORD> presentThread{0};
     /// Clips found to be one rounded rectangle (clipPath), and the drawings under such clips: with the box alone, filled
     /// through the rectangle (fillThroughRound), with a layer.
     std::atomic<uint64_t> roundClips{0}, roundUses[3] = {};
     std::atomic<uint64_t> canvasSerial{1};
     std::atomic<uint64_t> glFrames{0}, glWaitTicks{0}; // OpenGL ES frames taken (gl_frame), and the waits for their copies
+    // ... of them, frames in turn from a surface's textures (Mesa's ring) whose copy of the frame before was waited for, and of
+    // those, the copies not done by then: the texture would have been drawn into while it was being copied.
+    std::atomic<uint64_t> glTurnWaited{0}, glTurnLate{0};
     Ref<ID2D1Factory> d2d;
     Ref<ID2D1Factory1> d2d1;
     Ref<IDWriteFactory> dwrite;
@@ -425,7 +490,7 @@ struct State {
     enum EffectsWhy { whyInkMode, whyInkShaderFilter, whyInkSweep, whyInkFillStroke, whyBitmapMode, whyColour, whyShadowPath,
                       whyShadowText, whyShadowShape, whyShadowLarge, whyShadowMode, whyRestore, whyBlurRestore, whyCanvas, whyOther,
                       effectsWhys };
-    enum { blendModes = 18 };
+    enum { blendModes = 19 };
     std::atomic<uint64_t> effectsBy[effectsWhys] = {}, effectsMode[blendModes] = {};
     std::mutex statsMutex;
     uint64_t statsAt = 0; // when the last line was written (ticks); 0: never
@@ -433,7 +498,7 @@ struct State {
         uint64_t sessions = 0, direct = 0, composed = 0, layers = 0, layerBlurs = 0, layerPixels = 0, partTargets = 0, targetsMade = 0, makeTicks = 0, endTicks = 0, composeTicks = 0,
                  composedPixels = 0, sessionPixels = 0, uploads = 0, uploadPixels = 0, uploadTicks = 0, readBacks = 0, readBackPixels = 0,
                  readBackTicks = 0, byEffects = 0, throughMemory = 0, keptMade = 0, keptReused = 0, shown = 0, showTicks = 0, windowReadBacks = 0,
-                 windowReadBackPixels = 0, windowReadBackTicks = 0, glFrames = 0, glWaitTicks = 0;
+                 windowReadBackPixels = 0, windowReadBackTicks = 0, glFrames = 0, glWaitTicks = 0, glTurnWaited = 0, glTurnLate = 0;
         uint64_t endsBy[endWhys] = {}, endTicksBy[endWhys] = {};
         uint64_t effectsBy[effectsWhys] = {}, effectsMode[blendModes] = {};
     } statsLast;
@@ -518,6 +583,15 @@ inline uint64_t ticksNow() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return uint64_t(t.QuadPart);
+}
+
+inline uint64_t msToTicks(uint64_t ms) {
+    static const uint64_t perSecond = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return uint64_t(f.QuadPart);
+    }();
+    return ms * perSecond / 1000;
 }
 
 inline double ticksToMs(uint64_t ticks) {
@@ -608,12 +682,13 @@ inline uint32_t blendChannel(int mode, uint32_t s, uint32_t d, uint32_t sa, uint
     }
     case MEGLER_GFX_BLEND_DARKEN: v = mul255(s, 255 - da) + mul255(d, 255 - sa) + std::min(mul255(s, da), mul255(d, sa)); break;
     case MEGLER_GFX_BLEND_LIGHTEN: v = mul255(s, 255 - da) + mul255(d, 255 - sa) + std::max(mul255(s, da), mul255(d, sa)); break;
+    case MEGLER_GFX_BLEND_MULTIPLY: v = mul255(s, 255 - da) + mul255(d, 255 - sa) + mul255(s, d); break;
     default: v = s + mul255(d, 255 - sa); break;
     }
     return v > 255 ? 255 : v;
 }
 
-/// S put on D by one of megler.h's eighteen numbers; both premultiplied.
+/// S put on D by one of megler.h's nineteen numbers; both premultiplied.
 inline uint32_t blended(int mode, uint32_t s, uint32_t d) {
     const uint32_t sa = s >> 24, da = d >> 24;
     if (mode == MEGLER_GFX_BLEND_SRC_OVER) {
@@ -923,23 +998,106 @@ IWICImagingFactory* wic() {
 
 // MARK: The graphics processor's device, and what is kept on it
 
-/// Whether a failure of Direct2D on the graphics processor is the device
-/// going away; that is said once, and from then on everything is drawn in
-/// memory (GfxHost.h). Any other failure is said once for its call.
-bool gpuFailed(const char* what, HRESULT hr) {
+/// The device canvases are drawn with now; null before the first and while there is none.
+inline GpuDevice* gpuDev() { return G().dev.load(std::memory_order_acquire); }
+
+inline bool gpuGone() { return G().gpuLost.load(std::memory_order_relaxed); }
+
+/// Whether `d` is the device to draw with now: the current one, and not lost.
+inline bool gpuCurrent(const GpuDevice* d) { return d && d == gpuDev() && !gpuGone(); }
+
+/// Whether an HRESULT is one Direct3D or Direct2D gives for a device that has gone.
+inline bool lossResult(HRESULT hr) {
+    return hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG;
+}
+
+/// 1st, 2nd, 3rd, 4th...
+std::string ordinal(int n) {
+    const int tens = n % 100;
+    return std::to_string(n) + (tens >= 11 && tens <= 13 ? "th" : n % 10 == 1 ? "st" : n % 10 == 2 ? "nd" : n % 10 == 3 ? "rd" : "th");
+}
+
+/*
+ * A lost device ("A lost device" in GfxHost.h). A Direct3D device the driver gave up on -- the graphics processor hung
+ * (DXGI_ERROR_DEVICE_HUNG), was reset or removed -- is replaced by a new one, as Android's apps get their surfaces and
+ * contexts back after a GPU reset: everything is drawn in memory meanwhile, and then on the new device again. The HP Elite
+ * x3 lost its device under TikTok Lite (0.1.0.933, reason DXGI_ERROR_DEVICE_HUNG), and the app was drawn in memory and its
+ * videos decoded in software for the 30 minutes it ran after, every frame late.
+ *
+ * A device lost soon after it was made (within lostSoonMs) is not made again at once: a device that hangs the graphics
+ * processor again and again would have the app make devices without end (Chrome's contexts, reset 30 times a second on
+ * 0.1.0.793, were such an end). So the losses and failed tries in a row, each within lostSoonMs of the device before, wait
+ * longer and longer before the next try (recoveryWaits, in units of recoveryUnitMs), and after the last of them everything
+ * is drawn in memory for the rest of the process; so it is after recoveriesMost devices made again, however far apart.
+ */
+constexpr uint64_t lostSoonMs = 30000;
+constexpr uint32_t recoveryWaits[] = {0, 1, 4, 16}; // before the first try after a loss, the second in a row, ...
+constexpr int recoveriesMost = 8;
+
+/// The device `d` found lost (`what` said `hr`, the device `reason`), said in the log once for it, with what is done now.
+void deviceLost(GpuDevice* d, const char* what, HRESULT hr, HRESULT reason, bool asked = false) {
     State& s = G();
-    const HRESULT reason = s.d3d ? s.d3d->GetDeviceRemovedReason() : S_OK;
-    if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || FAILED(reason)) {
-        if (!s.gpuLost.exchange(true))
-            say("the graphics processor's device is lost (%s: 0x%08lX, the device's reason 0x%08lX): from now on everything is drawn in memory", what,
-                static_cast<unsigned long>(hr), static_cast<unsigned long>(reason));
+    if (!d || d != gpuDev()) return;
+    std::lock_guard<std::mutex> lock(s.lossMutex);
+    if (d != gpuDev() || s.gpuLost.load()) return;
+    const uint64_t now = ticksNow();
+    const double lived = ticksToMs(now - d->madeAt);
+    if (lived >= double(lostSoonMs)) s.lostInRow = 0;
+    s.lostInRow++;
+    s.lostAtTicks = now;
+    char found[200];
+    if (asked) snprintf(found, sizeof(found), "taken as lost (a test asks)");
+    else snprintf(found, sizeof(found), "lost (%s: 0x%08lX, the device's reason 0x%08lX)", what, static_cast<unsigned long>(hr), static_cast<unsigned long>(reason));
+    const int tries = int(sizeof(recoveryWaits) / sizeof(recoveryWaits[0]));
+    if (s.lostInRow > tries || s.recoveries >= recoveriesMost) {
+        s.gaveUp = true;
+        s.gpuLost = true;
+        if (s.recoveries >= recoveriesMost)
+            say("the graphics processor's device is %s, after %d devices made again since the app started: from now on everything is drawn in memory, for "
+                "the rest of the app's run",
+                found, s.recoveries);
+        else
+            say("the graphics processor's device is %s, the %s time in a row within %llu s of being made: from now on everything is drawn in memory, for the "
+                "rest of the app's run",
+                found, ordinal(s.lostInRow).c_str(), static_cast<unsigned long long>(lostSoonMs / 1000));
+        return;
+    }
+    const uint64_t waitMs = uint64_t(recoveryWaits[s.lostInRow - 1]) * s.recoveryUnitMs;
+    s.recoverAt = now + msToTicks(waitMs);
+    s.gpuLost = true;
+    if (!waitMs)
+        say("the graphics processor's device (its %s) is %s, %.1f s after it was made: everything is drawn in memory until a new device is made, which "
+            "is tried at once",
+            ordinal(int(d->generation)).c_str(), found, lived / 1000.0);
+    else
+        say("the graphics processor's device (its %s) is %s, %.1f s after it was made, the %s time in a row within %llu s: everything is drawn in "
+            "memory until a new device is made, which is tried in %.1f s",
+            ordinal(int(d->generation)).c_str(), found, lived / 1000.0, ordinal(s.lostInRow).c_str(), static_cast<unsigned long long>(lostSoonMs / 1000), double(waitMs) / 1000.0);
+}
+
+/// Whether a failure of Direct2D or Direct3D on the graphics processor is
+/// the device going away (`on`: the device what failed belongs to, where
+/// the caller knows it). Lost, it is said once and a new one made
+/// ("A lost device"); a call on a device lost and replaced before (a canvas
+/// not yet moved to the new one) is no news, and says nothing. Any other
+/// failure is said once for its call.
+bool gpuFailed(const char* what, HRESULT hr, const GpuDevice* on = nullptr) {
+    GpuDevice* d = gpuDev();
+    if (on && on != d) {
+        if (lossResult(hr)) return true;
+        failed(what, hr);
+        return false;
+    }
+    const HRESULT reason = d && d->d3d ? d->d3d->GetDeviceRemovedReason() : S_OK;
+    // (Without `on` a result that says a device is gone may be of one lost before: only the device itself says it of itself.)
+    if (FAILED(reason) || (on && lossResult(hr))) {
+        deviceLost(d, what, hr, reason);
         return true;
     }
+    if (lossResult(hr)) return true;
     failed(what, hr);
     return false;
 }
-
-inline bool gpuGone() { return G().gpuLost.load(std::memory_order_relaxed); }
 
 /// How many bytes of target bitmaps (and the bitmaps read-backs go through)
 /// of canvases that are gone are kept for the next ones: a few windows'
@@ -947,17 +1105,17 @@ inline bool gpuGone() { return G().gpuLost.load(std::memory_order_relaxed); }
 constexpr uint64_t freeBitmapBytes = 12ull << 20;
 
 /// A bitmap on the graphics processor of this size, B, G, R, A premultiplied,
-/// with these options: a target, one the processor's bitmaps are copied into
-/// for reading, or one to draw from. Its pixels are not set.
-Ref<ID2D1Bitmap1> gpuBitmap(int w, int h, D2D1_BITMAP_OPTIONS options) {
-    State& s = G();
+/// with these options, on the device `d`: a target, one the processor's
+/// bitmaps are copied into for reading, or one to draw from. Its pixels are
+/// not set.
+Ref<ID2D1Bitmap1> gpuBitmap(const GpuDevice* d, int w, int h, D2D1_BITMAP_OPTIONS options) {
     Ref<ID2D1Bitmap1> made;
-    if (!s.gpuResource || gpuGone() || w <= 0 || h <= 0 || UINT32(w) > s.gpuMaxSize || UINT32(h) > s.gpuMaxSize) return made;
-    const HRESULT hr = s.gpuResource->CreateBitmap(
+    if (!d || !d->resource || (d == gpuDev() && gpuGone()) || w <= 0 || h <= 0 || UINT32(w) > d->maxSize || UINT32(h) > d->maxSize) return made;
+    const HRESULT hr = d->resource->CreateBitmap(
         D2D1::SizeU(UINT32(w), UINT32(h)), nullptr, 0,
         D2D1::BitmapProperties1(options, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f), made.put());
     if (FAILED(hr)) {
-        gpuFailed("ID2D1DeviceContext::CreateBitmap", hr);
+        gpuFailed("ID2D1DeviceContext::CreateBitmap", hr, d);
         made.reset();
     } else {
         trackGpu(made.get(), int64_t(w) * int64_t(h) * 4);
@@ -968,14 +1126,14 @@ Ref<ID2D1Bitmap1> gpuBitmap(int w, int h, D2D1_BITMAP_OPTIONS options) {
 constexpr D2D1_BITMAP_OPTIONS targetOptions = D2D1_BITMAP_OPTIONS_TARGET;
 constexpr D2D1_BITMAP_OPTIONS readableOptions = D2D1_BITMAP_OPTIONS(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW);
 
-/// A bitmap of that size from those kept (`readable`: one to read through,
-/// else a target), or a new one.
-Ref<ID2D1Bitmap1> takeBitmap(int w, int h, bool readable) {
+/// A bitmap of that size on `d` from those kept (`readable`: one to read
+/// through, else a target), or a new one.
+Ref<ID2D1Bitmap1> takeBitmap(const GpuDevice* d, int w, int h, bool readable) {
     State& s = G();
     {
         std::lock_guard<std::mutex> lock(s.gpuMutex);
         std::vector<Ref<ID2D1Bitmap1>>& kept = readable ? s.freeReadables : s.freeTargets;
-        for (size_t i = kept.size(); i-- > 0;) {
+        for (size_t i = kept.size(); s.freeDev == d && i-- > 0;) {
             const D2D1_SIZE_U size = kept[i]->GetPixelSize();
             if (size.width != UINT32(w) || size.height != UINT32(h)) continue;
             Ref<ID2D1Bitmap1> found = std::move(kept[i]);
@@ -984,18 +1142,21 @@ Ref<ID2D1Bitmap1> takeBitmap(int w, int h, bool readable) {
             return found;
         }
     }
-    return gpuBitmap(w, h, readable ? readableOptions : targetOptions);
+    return gpuBitmap(d, w, h, readable ? readableOptions : targetOptions);
 }
 
-/// A bitmap a canvas is done with, kept for the next one of its size while
-/// the kept ones are few; the oldest go first.
-void giveBitmap(Ref<ID2D1Bitmap1>&& bitmap, bool readable) {
+/// A bitmap of `d` a canvas is done with, kept for the next one of its size
+/// while the kept ones are few; the oldest go first. One of a device lost
+/// since is let go of.
+void giveBitmap(Ref<ID2D1Bitmap1>&& bitmap, bool readable, const GpuDevice* d) {
     State& s = G();
-    if (!bitmap || gpuGone()) return;
+    if (!bitmap || !gpuCurrent(d)) return;
     const D2D1_SIZE_U size = bitmap->GetPixelSize();
     const uint64_t bytes = uint64_t(size.width) * size.height * 4;
     if (bytes > freeBitmapBytes / 2) return;
     std::lock_guard<std::mutex> lock(s.gpuMutex);
+    // (None kept while the addresses run short: gpuTrimForAddresses.)
+    if (s.freeDev != d || s.trimmed) return;
     (readable ? s.freeReadables : s.freeTargets).push_back(std::move(bitmap));
     s.freeBytes += bytes;
     while (s.freeBytes > freeBitmapBytes) {
@@ -1014,6 +1175,7 @@ void giveBitmap(Ref<ID2D1Bitmap1>&& bitmap, bool readable) {
 /// another, and ends it (handing what was drawn to the processor) before
 /// memory is uploaded or read back.
 struct GpuContext {
+    const GpuDevice* dev = nullptr; // the device it is of, and everything drawn through it
     Ref<ID2D1DeviceContext> dc;
     Ref<ID2D1SolidColorBrush> brush, second;
     Ref<ID2D1ImageBrush> imageBrush; // a part of a kept bitmap, for draw_bitmap; made at the first
@@ -1048,6 +1210,9 @@ struct GpuContext {
 
     /// Nothing drawing through it, and what was drawn handed over; `why` (State::EndWhy) for the log's count.
     void finish(int why);
+    /// What was drawn has been handed over (an EndDraw, finish's or present's own): the layers' bitmaps laid from in it
+    /// are kept for others now, or let go of.
+    void handedOver();
 };
 
 /// With the flag gfx-profile ("The calls profiled"): the context the call on this thread drew with (Surface::beginGpu), to be
@@ -1073,30 +1238,32 @@ ID2D1Effect* GpuContext::effect(Role role) {
     }
     const HRESULT hr = dc->CreateEffect(*id, e.put());
     if (FAILED(hr)) {
-        gpuFailed("ID2D1DeviceContext::CreateEffect", hr);
+        gpuFailed("ID2D1DeviceContext::CreateEffect", hr, dev);
         e.reset();
     }
     return e.get();
 }
 
-/// A context from those kept, or a new one.
-GpuContext* takeContext() {
+/// A context of `d`: one of those kept, or a new one (`fresh`: never one kept, as a new device's try wants it).
+GpuContext* takeContext(const GpuDevice* d, bool fresh = false) {
     State& s = G();
-    {
+    if (!d || !d->d2dDevice) return nullptr;
+    if (!fresh) {
         std::lock_guard<std::mutex> lock(s.gpuMutex);
-        if (!s.freeContexts.empty()) {
+        if (s.freeDev == d && !s.freeContexts.empty()) {
             GpuContext* c = s.freeContexts.back();
             s.freeContexts.pop_back();
             return c;
         }
     }
-    if (!s.d2dDevice || gpuGone()) return nullptr;
+    if (!fresh && gpuGone()) return nullptr;
     std::unique_ptr<GpuContext> c(new GpuContext());
-    HRESULT hr = s.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, c->dc.put());
+    c->dev = d;
+    HRESULT hr = d->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, c->dc.put());
     if (SUCCEEDED(hr)) hr = c->dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), c->brush.put());
     if (SUCCEEDED(hr)) hr = c->dc->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), c->second.put());
     if (FAILED(hr)) {
-        gpuFailed("ID2D1Device::CreateDeviceContext", hr);
+        gpuFailed("ID2D1Device::CreateDeviceContext", hr, d);
         return nullptr;
     }
     // Text in grey levels, never ClearType (megler.h): the bitmap may be scaled or blended afterwards.
@@ -1104,11 +1271,11 @@ GpuContext* takeContext() {
     return c.release();
 }
 
-/// A context a canvas is done with: kept, a few of them.
+/// A context a canvas is done with: kept, a few of them, while its device is the one drawn with.
 void giveContext(GpuContext* c) {
     if (!c) return;
     State& s = G();
-    if (!gpuGone()) {
+    if (gpuCurrent(c->dev)) {
         c->finish(State::endOther);
         c->dc->SetTarget(nullptr);
         c->target = nullptr;
@@ -1117,7 +1284,7 @@ void giveContext(GpuContext* c) {
             if (e)
                 for (UINT32 i = 0, n = e->GetInputCount(); i < n; i++) e->SetInput(i, nullptr);
         std::lock_guard<std::mutex> lock(s.gpuMutex);
-        if (s.freeContexts.size() < 8) {
+        if (s.freeDev == c->dev && s.freeContexts.size() < 8) {
             s.freeContexts.push_back(c);
             return;
         }
@@ -1159,6 +1326,14 @@ struct Clip {
                !hits(ir - cx, ib - cy, ir, ib);
     }
 };
+
+struct Surface;
+struct Canvas;
+/// The flag trace-text-gpu ("The flag trace-text-gpu"): `box` of the surface's picture on the processor was just made the
+/// memory's (an upload); the canvas is presented now; whether another line may be said.
+void watchedUpload(Surface& s, const Box& box);
+void watchedPresent(Canvas& cv);
+bool textGpuLine();
 
 struct Surface {
     uint8_t* px = nullptr; // B, G, R, A premultiplied, top row first
@@ -1210,7 +1385,7 @@ struct Surface {
     /// made when something has to be put on in memory.
     bool allocateGpu(const Box& box, GpuContext* context) {
         if (box.empty() || !context) return false;
-        gpu = takeBitmap(box.width(), box.height(), false);
+        gpu = takeBitmap(context->dev, box.width(), box.height(), false);
         if (!gpu) return false;
         gc = context;
         rt = Ref<ID2D1RenderTarget>(context->dc);
@@ -1244,8 +1419,8 @@ struct Surface {
         }
         gc->finish(State::endOther);
         unbind();
-        giveBitmap(std::move(gpu), false);
-        giveBitmap(std::move(readable), true);
+        giveBitmap(std::move(gpu), false, gc->dev);
+        giveBitmap(std::move(readable), true, gc->dev);
         forgetGpu();
     }
 
@@ -1291,7 +1466,7 @@ struct Surface {
     /// `box` of the memory, as it is, onto the processor's picture.
     void upload(Box box) {
         box.intersect(bounds());
-        if (box.empty() || !px || !gpu || gpuGone()) return;
+        if (box.empty() || !px || !gpu || !gpuCurrent(gc->dev)) return;
         gc->finish(State::endUpload);
         const uint64_t from = ticksNow();
         const D2D1_RECT_U rect = D2D1::RectU(UINT32(box.l - ox), UINT32(box.t - oy), UINT32(box.r - ox), UINT32(box.b - oy));
@@ -1299,7 +1474,8 @@ struct Surface {
         G().uploadTicks += ticksNow() - from;
         ++G().uploads;
         G().uploadPixels += uint64_t(box.width()) * uint64_t(box.height());
-        if (FAILED(hr)) gpuFailed("ID2D1Bitmap::CopyFromMemory", hr);
+        if (FAILED(hr)) gpuFailed("ID2D1Bitmap::CopyFromMemory", hr, gc->dev);
+        else if (G().traceTextGpu.load(std::memory_order_relaxed)) watchedUpload(*this, box);
     }
 
     /// The memory has in `want` what the processor has drawn there: what it
@@ -1314,7 +1490,7 @@ struct Surface {
         box.intersect(bounds());
         gpuAhead = Box();
         if (box.empty()) return true;
-        if (gpuGone()) return false;
+        if (!gpuCurrent(gc->dev)) return false;
         gc->finish(State::endReadBack);
         const uint64_t from = ticksNow();
         struct Timed {
@@ -1332,20 +1508,20 @@ struct Surface {
             ++G().windowReadBacks;
             G().windowReadBackPixels += uint64_t(box.width()) * uint64_t(box.height());
         }
-        if (!readable) readable = takeBitmap(w, h, true);
+        if (!readable) readable = takeBitmap(gc->dev, w, h, true);
         if (!readable) return false;
         const D2D1_POINT_2U at = D2D1::Point2U(UINT32(box.l - ox), UINT32(box.t - oy));
         const D2D1_RECT_U part = D2D1::RectU(UINT32(box.l - ox), UINT32(box.t - oy), UINT32(box.r - ox), UINT32(box.b - oy));
         HRESULT hr = readable->CopyFromBitmap(&at, gpu.get(), &part);
         if (FAILED(hr)) {
-            gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr);
+            gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr, gc->dev);
             return false;
         }
         // (Mapping waits for the processor to have drawn everything before it: that wait is most of what a read-back costs.)
         D2D1_MAPPED_RECT mapped = {};
         hr = readable->Map(D2D1_MAP_OPTIONS_READ, &mapped);
         if (FAILED(hr) || !mapped.bits) {
-            gpuFailed("ID2D1Bitmap1::Map", hr);
+            gpuFailed("ID2D1Bitmap1::Map", hr, gc->dev);
             return false;
         }
         const size_t bytes = size_t(box.width()) * 4;
@@ -1375,7 +1551,7 @@ struct Surface {
     bool beginGpu() {
         if (gc && G().profiling.load(std::memory_order_relaxed)) tlProfileContext = gc;
         if (drawing) return true;
-        if (!gpu || gpuGone()) return false;
+        if (!gpu || !gpuCurrent(gc->dev)) return false;
         if (gc->owner && gc->owner != this) gc->owner->detach();
         // What the memory has goes up before anything is drawn over it.
         if (!memAhead.empty()) {
@@ -1424,7 +1600,7 @@ struct Surface {
 
     bool make() {
         State& s = G();
-        if (gc) return gpu && rt && !gpuGone();
+        if (gc) return gpu && rt && gpuCurrent(gc->dev);
         if (rt) return true;
         if (!px || w <= 0 || h <= 0) return false;
         const uint64_t from = ticksNow();
@@ -1584,17 +1760,23 @@ struct Surface {
 
 void GpuContext::finish(int why) {
     if (owner) owner->detach();
-    if (!inDraw) return;
-    inDraw = false;
-    const uint64_t from = ticksNow();
-    const HRESULT hr = dc->EndDraw();
-    const uint64_t took = ticksNow() - from;
-    State& s = G();
-    s.endTicks += took;
-    s.endsBy[why]++;
-    s.endTicksBy[why] += took;
-    if (FAILED(hr)) gpuFailed("ID2D1DeviceContext::EndDraw", hr);
-    for (Ref<ID2D1Bitmap1>& b : givenAfter) giveBitmap(std::move(b), false);
+    if (inDraw) {
+        inDraw = false;
+        const uint64_t from = ticksNow();
+        const HRESULT hr = dc->EndDraw();
+        const uint64_t took = ticksNow() - from;
+        State& s = G();
+        s.endTicks += took;
+        s.endsBy[why]++;
+        s.endTicksBy[why] += took;
+        if (FAILED(hr)) gpuFailed("ID2D1DeviceContext::EndDraw", hr, dev);
+    }
+    // (Not drawing, what is waiting here was handed over by an EndDraw of present's: kept now all the same.)
+    handedOver();
+}
+
+void GpuContext::handedOver() {
+    for (Ref<ID2D1Bitmap1>& b : givenAfter) giveBitmap(std::move(b), false, dev);
     givenAfter.clear();
 }
 
@@ -1721,6 +1903,7 @@ struct Shader {
     std::mutex mutex;
     Ref<ID2D1Brush> brushes[2];
     Ref<ID2D1BitmapBrush> bitmapBrushes[2];
+    const GpuDevice* brushDev = nullptr;       // the device brushes[1] is of: made again once another is drawn with
     Matrix3x2F local = Matrix3x2F::Identity(); // shader coordinates to the drawing's
     bool opaque = false;                       // every colour it can give has alpha 255
     // What it was made of. A gradient: the line from `from` to `to`, or the circle round `from`, and the stops.
@@ -1794,11 +1977,14 @@ std::vector<D2D1_GRADIENT_STOP> stopsOf(const uint32_t* colors, const float* pos
 /// for the others (a device's contexts share what they make).
 ID2D1RenderTarget* resourceMaker(bool onGpu) {
     State& s = G();
-    if (onGpu) return s.gpuResource && !gpuGone() ? s.gpuResource.get() : nullptr;
+    if (onGpu) {
+        const GpuDevice* d = gpuDev();
+        return d && d->resource && !gpuGone() ? d->resource.get() : nullptr;
+    }
     return s.resource ? s.resource->rt.get() : nullptr;
 }
 
-Ref<ID2D1Bitmap1> keptBitmap(const megler_gfx_image& image);
+Ref<ID2D1Bitmap1> keptBitmap(const GpuDevice* d, const megler_gfx_image& image);
 
 /// A gradient's stops made into a collection by `maker`, kept: Yandex Maps made a LinearGradient in one drawing after
 /// another, each stops' collection made anew -- on the graphics processor a texture of its own -- and Gfx.shLinear was 13%
@@ -1830,6 +2016,12 @@ Ref<ID2D1GradientStopCollection> gradientStops(ID2D1RenderTarget* maker, const s
 
 ID2D1Brush* Shader::brushFor(bool onGpu) {
     const int k = onGpu ? 1 : 0;
+    if (onGpu && brushDev != gpuDev()) {
+        // (A device lost and replaced since it was made: a brush of the new one's, a bitmap's from the shader's own pixels.)
+        brushes[1].reset();
+        bitmapBrushes[1].reset();
+        brushDev = gpuDev();
+    }
     if (brushes[k] || kind == sweep) return brushes[k].get();
     ID2D1RenderTarget* maker = resourceMaker(onGpu);
     if (!maker) return nullptr;
@@ -1855,7 +2047,7 @@ ID2D1Brush* Shader::brushFor(bool onGpu) {
         }
     }
     if (FAILED(hr)) {
-        if (onGpu) gpuFailed("making a shader's brush", hr);
+        if (onGpu) gpuFailed("making a shader's brush", hr, brushDev);
         else failed("making a shader's brush", hr);
         brushes[k].reset();
         bitmapBrushes[k].reset();
@@ -1899,6 +2091,10 @@ struct Canvas {
     uint8_t* memory = nullptr;     // the canvas's memory as a whole
     int memoryW = 0, memoryH = 0, memoryStride = 0;
     GpuContext* gc = nullptr;      // on the graphics processor: what base and the layers are drawn through
+    // Drawn in memory for want of a device (the device lost under it, or made while there was none): back on the graphics
+    // processor at its first call once there is one (canvasOf), tried once for each device.
+    bool wantsGpu = false;
+    const GpuDevice* triedDev = nullptr;
     std::vector<PartTarget> parts; // render targets made over parts of it before, newest last
     std::vector<Level> levels;     // levels.back() is the state in force; levels[0] is the canvas's own
     Matrix3x2F matrix = Matrix3x2F::Identity();
@@ -1935,11 +2131,12 @@ struct Canvas {
     }
 
     /// The graphics processor's device is gone: the canvas is drawn in
-    /// memory from now on. Its memory has what the last flush put there; an
-    /// open layer keeps what was read back of it, which is nothing unless
-    /// something had to be put on in memory.
+    /// memory until a new one is made. Its memory has what the last flush put
+    /// there; an open layer keeps what was read back of it, which is nothing
+    /// unless something had to be put on in memory.
     void leaveGpu() {
         if (!gc) return;
+        wantsGpu = true;
         for (Changing& c : changing) c = Changing();
         for (Level& level : levels)
             if (level.layer && level.layer->gc) {
@@ -1955,6 +2152,43 @@ struct Canvas {
         base.ox = base.oy = 0;
         delete gc;
         gc = nullptr;
+    }
+
+    /// Drawn on the graphics processor from here on, with the device `d`: a
+    /// context and a target bitmap of the canvas's size, the memory going up
+    /// before the first drawing that does not replace it (as canvas_new makes
+    /// one; and again once a lost device is replaced, what was drawn in
+    /// memory meanwhile put into the memory first). False, the canvas left in
+    /// memory, where the device takes no bitmap of its size or has no room.
+    bool enterGpu(const GpuDevice* d) {
+        if (gc || !d || !memory || UINT32(memoryW) > d->maxSize || UINT32(memoryH) > d->maxSize) return false;
+        GpuContext* context = takeContext(d);
+        Ref<ID2D1Bitmap1> picture = context ? takeBitmap(d, memoryW, memoryH, false) : Ref<ID2D1Bitmap1>();
+        if (!picture) {
+            giveContext(context);
+            return false;
+        }
+        // (What the software render targets have drawn goes into the memory, and they go: the memory is the picture's.)
+        base.end();
+        base.rt.reset();
+        base.brush.reset();
+        base.second.reset();
+        base.mirror.reset();
+        parts.clear();
+        base.px = memory;
+        base.w = memoryW;
+        base.h = memoryH;
+        base.stride = memoryStride;
+        base.ox = base.oy = 0;
+        gc = context;
+        base.gc = gc;
+        base.gpu = std::move(picture);
+        base.rt = Ref<ID2D1RenderTarget>(gc->dc);
+        base.brush = gc->brush;
+        base.second = gc->second;
+        base.gpuAhead = Box();
+        base.memAhead = base.bounds();
+        return true;
     }
 
     /// The bitmap's render target made over the part of the memory the clip
@@ -2018,11 +2252,25 @@ struct Canvas {
     }
 };
 
+/// A lost device made again, if it is time to (GfxHost.h, "A lost device"); by one thread, the others drawing in memory meanwhile.
+void maybeRecover();
+
 Canvas* canvasOf(void* handle) {
     Canvas* c = static_cast<Canvas*>(handle);
     if (!c || c->magic != canvasMagic) return nullptr;
-    // (Every call on a canvas comes through here, on the thread that draws it: the place to leave a lost device.)
-    if (c->gc && gpuGone()) c->leaveGpu();
+    // (Every call on a canvas comes through here, on the thread that draws it: the place to leave a lost device, and to come
+    // back to the graphics processor once another is made -- at a call with no layer open, which would have to move too.)
+    maybeRecover();
+    if (c->gc && !gpuCurrent(c->gc->dev)) c->leaveGpu();
+    if (!c->gc && c->wantsGpu && !gpuGone()) {
+        GpuDevice* d = gpuDev();
+        bool layer = false;
+        for (const Level& level : c->levels) layer = layer || level.isLayer;
+        if (d && d != c->triedDev && !layer) {
+            c->triedDev = d;
+            if (c->enterGpu(d)) c->wantsGpu = false;
+        }
+    }
     return c;
 }
 
@@ -2230,6 +2478,7 @@ struct Ink {
 };
 
 void drawGlyphs(Surface& s, const Ink& ink, const Matrix3x2F& world, ID2D1Brush* brush, bool ownColours, uint32_t alpha);
+Ref<ID2D1Geometry> glyphOutlines(const Shaped& shaped, const Matrix3x2F& textMatrix);
 
 /// The pixels of the canvas the ink can touch: for memory to draw it in.
 Box inkCover(const Ink& ink, const Matrix3x2F& m) {
@@ -2411,18 +2660,18 @@ void drawShadow(Canvas& cv, Surface& target, const Ink& ink, const megler_gfx_pa
 /// shown. Null where the box is larger than the device's bitmaps.
 Surface* workSurface(Canvas& cv, int which, const Box& box, bool keep = false) {
     Surface& s = cv.work[which];
-    if (!cv.gc || box.empty() || gpuGone()) return nullptr;
+    if (!cv.gc || box.empty() || !gpuCurrent(cv.gc->dev)) return nullptr;
     s.detach();
     const D2D1_SIZE_U size = s.gpu ? s.gpu->GetPixelSize() : D2D1::SizeU(0, 0);
     if (UINT32(box.width()) > size.width || UINT32(box.height()) > size.height) {
         // (Grown by 64 pixels at a time each way, so that a box a little larger than the last does not make another.)
-        const UINT32 most = G().gpuMaxSize;
+        const UINT32 most = cv.gc->dev->maxSize;
         const UINT32 w = std::min(most, std::max(size.width, (UINT32(box.width()) + 63) & ~63u));
         const UINT32 h = std::min(most, std::max(size.height, (UINT32(box.height()) + 63) & ~63u));
         if (UINT32(box.width()) > w || UINT32(box.height()) > h) return nullptr;
         s.gc = cv.gc;
         s.unbind();
-        s.gpu = gpuBitmap(int(w), int(h), targetOptions);
+        s.gpu = gpuBitmap(cv.gc->dev, int(w), int(h), targetOptions);
         if (!s.gpu) return nullptr;
     }
     s.gc = cv.gc;
@@ -2466,16 +2715,17 @@ bool compositeOf(int blend, D2D1_COMPOSITE_MODE* mode, bool* bounded) {
     }
 }
 
-/// Direct2D's Blend effect's mode for the four of megler.h's that are blends
-/// (its formula, W3C's, is megler.h's for these four: S*(1-Da) + D*(1-Sa) +
-/// Sa*Da*B(S/Sa, D/Da)); false for the others. Its MULTIPLY is not
-/// MODULATE, whose alpha is Sa*Da.
+/// Direct2D's Blend effect's mode for the five of megler.h's that are blends
+/// (its formula, W3C's, is megler.h's for these five: S*(1-Da) + D*(1-Sa) +
+/// Sa*Da*B(S/Sa, D/Da)); false for the others. Its MULTIPLY is megler.h's
+/// MULTIPLY (Android's BlendMode.MULTIPLY), not MODULATE, whose alpha is Sa*Da.
 bool blendOf(int blend, D2D1_BLEND_MODE* mode) {
     switch (blend) {
     case MEGLER_GFX_BLEND_SCREEN: *mode = D2D1_BLEND_MODE_SCREEN; return true;
     case MEGLER_GFX_BLEND_OVERLAY: *mode = D2D1_BLEND_MODE_OVERLAY; return true;
     case MEGLER_GFX_BLEND_DARKEN: *mode = D2D1_BLEND_MODE_DARKEN; return true;
     case MEGLER_GFX_BLEND_LIGHTEN: *mode = D2D1_BLEND_MODE_LIGHTEN; return true;
+    case MEGLER_GFX_BLEND_MULTIPLY: *mode = D2D1_BLEND_MODE_MULTIPLY; return true;
     default: return false;
     }
 }
@@ -2493,9 +2743,9 @@ inline D2D1_VECTOR_4F vectorOf(uint32_t premultipliedColour) {
 
 /// A colour filter (megler.h, THE PAINT) over `colours`: each colour C becomes
 /// the blend of S = the filter's colour and D = C. With S fixed, fifteen of
-/// the eighteen are a sum of C, C's alpha and S, which the ColorMatrix effect
-/// works out as it stands (premultiplied, clamped to 0..1); OVERLAY, DARKEN
-/// and LIGHTEN are the Blend effect with the colour as a Flood.
+/// the nineteen are a sum of C, C's alpha and S, which the ColorMatrix effect
+/// works out as it stands (premultiplied, clamped to 0..1); OVERLAY, DARKEN,
+/// LIGHTEN and MULTIPLY are the Blend effect with the colour as a Flood.
 Ref<ID2D1Image> filtered(GpuContext& g, ID2D1Image* colours, int mode, uint32_t filterColour) {
     Ref<ID2D1Image> out;
     const uint32_t f = premultiplied(filterColour);
@@ -2562,7 +2812,7 @@ Ref<ID2D1Image> filtered(GpuContext& g, ID2D1Image* colours, int mode, uint32_t 
 /// that take colour away where a pixel is partly covered. As GfxHost.cpp's
 /// top says: a bounded composite mode by DrawImage; the rest worked out over
 /// a copy of the box, D, and copied into it:
-///     the four blends               Blend(D, A)
+///     the five blends               Blend(D, A)
 ///     the seven that take colour    D * (1 - C) + mode(A, D), the mode a
 ///     away                          Composite (SRC_IN, DST_IN, SRC_OUT,
 ///                                   DST_ATOP), A itself (SRC), an
@@ -2590,7 +2840,7 @@ bool gpuPut(Canvas& cv, Surface& target, const Box& box, ID2D1Image* a, ID2D1Ima
         const D2D1_RECT_U from = D2D1::RectU(UINT32(box.l - target.ox), UINT32(box.t - target.oy), UINT32(box.r - target.ox), UINT32(box.b - target.oy));
         const HRESULT hr = d->gpu->CopyFromBitmap(&origin, target.gpu.get(), &from);
         if (FAILED(hr)) {
-            gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr);
+            gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr, cv.gc->dev);
             return false;
         }
         ID2D1Image* there = d->gpu.get();
@@ -2691,7 +2941,7 @@ Ref<ID2D1Image> gpuColours(Canvas& cv, const Box& box, const megler_gfx_paint& p
         ++G().uploads;
         G().uploadPixels += uint64_t(pixels.size());
         if (FAILED(hr)) {
-            gpuFailed("ID2D1Bitmap::CopyFromMemory", hr);
+            gpuFailed("ID2D1Bitmap::CopyFromMemory", hr, cv.gc->dev);
             return out;
         }
     } else {
@@ -2829,7 +3079,7 @@ bool gpuRestore(Canvas& cv, Surface& outer, Surface& layer, const Box& box, int 
     const D2D1_RECT_U from = D2D1::RectU(UINT32(box.l - layer.ox), UINT32(box.t - layer.oy), UINT32(box.r - layer.ox), UINT32(box.b - layer.oy));
     const HRESULT hr = s->gpu->CopyFromBitmap(&origin, layer.gpu.get(), &from);
     if (FAILED(hr)) {
-        gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr);
+        gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr, cv.gc->dev);
         return false;
     }
     Ref<ID2D1Image> a(s->gpu);
@@ -2873,7 +3123,7 @@ bool gpuBlurRestore(Canvas& cv, Surface& outer, Surface& layer, const Box& box, 
     const D2D1_RECT_U from = D2D1::RectU(UINT32(box.l - layer.ox), UINT32(box.t - layer.oy), UINT32(box.r - layer.ox), UINT32(box.b - layer.oy));
     const HRESULT hr = s->gpu->CopyFromBitmap(&origin, layer.gpu.get(), &from);
     if (FAILED(hr)) {
-        gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr);
+        gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr, cv.gc->dev);
         return false;
     }
     ID2D1Effect* crop = g.effect(GpuContext::layerCrop);
@@ -3016,12 +3266,13 @@ bool gpuShadowKept(Canvas& cv, Surface& target, const Ink& ink, uint32_t colour,
     std::vector<uint8_t> key;
     int ix = 0, iy = 0, ox = 0, oy = 0, w = 0, h = 0;
     Ref<ID2D1Bitmap1> bm;
-    if (gpuGone() || !shadowKey(ink, cv.matrix, colour, sigma, dx, dy, &key, &ix, &iy)) return false;
+    if (!cv.gc || !gpuCurrent(cv.gc->dev) || !shadowKey(ink, cv.matrix, colour, sigma, dx, dy, &key, &ix, &iy)) return false;
+    const GpuDevice* const dev = cv.gc->dev;
     const uint64_t hash = keyHash(key);
     {
         std::lock_guard<std::mutex> lock(s.shadowMutex);
         auto found = s.shadows.find(hash);
-        if (found != s.shadows.end() && found->second.key == key) {
+        if (found != s.shadows.end() && found->second.key == key && found->second.dev == dev) {
             found->second.used = ++s.shadowClock;
             bm = found->second.bitmap;
             ox = found->second.ox;
@@ -3067,7 +3318,7 @@ bool gpuShadowKept(Canvas& cv, Surface& target, const Ink& ink, uint32_t colour,
         g.finish(State::endEffects);
         w = full.width();
         h = full.height();
-        bm = gpuBitmap(w, h, D2D1_BITMAP_OPTIONS_NONE);
+        bm = gpuBitmap(dev, w, h, D2D1_BITMAP_OPTIONS_NONE);
         if (!bm) return false;
         const D2D1_POINT_2U origin = D2D1::Point2U(0, 0);
         const D2D1_RECT_U src = D2D1::RectU(0, 0, UINT32(w), UINT32(h));
@@ -3076,6 +3327,8 @@ bool gpuShadowKept(Canvas& cv, Surface& target, const Ink& ink, uint32_t colour,
         oy = full.t - iy;
         const uint64_t bytes = uint64_t(w) * uint64_t(h) * 4;
         std::lock_guard<std::mutex> lock(s.shadowMutex);
+        // (Kept while its device is the one drawn with: what a loss let go of is not filled again with the lost device's.)
+        if (!gpuCurrent(dev)) return false;
         auto old = s.shadows.find(hash);
         if (old != s.shadows.end()) {
             s.shadowBytes -= uint64_t(old->second.w) * uint64_t(old->second.h) * 4;
@@ -3096,6 +3349,7 @@ bool gpuShadowKept(Canvas& cv, Surface& target, const Ink& ink, uint32_t colour,
         kept.w = w;
         kept.h = h;
         kept.used = ++s.shadowClock;
+        kept.dev = dev;
         s.shadowBytes += bytes;
         ++s.shadowsMade;
     }
@@ -3394,7 +3648,7 @@ void profiled(const char* what, uint64_t from) {
     uint64_t flushed = 0;
     GpuContext* gc = tlProfileContext;
     tlProfileContext = nullptr;
-    if (gc && gc->inDraw && !gpuGone()) {
+    if (gc && gc->inDraw && gpuCurrent(gc->dev)) {
         const uint64_t flushing = ticksNow();
         gc->dc->Flush();
         flushed = ticksNow() - flushing;
@@ -3433,8 +3687,8 @@ inline bool sane(float a, float b, float c, float d) { return sane(a) && sane(b)
 
 /// A transfer mode's number as megler.h has it; any other is drawn as SRC_OVER, and the log says so once.
 int knownBlend(int blend) {
-    if (blend >= MEGLER_GFX_BLEND_CLEAR && blend <= MEGLER_GFX_BLEND_LIGHTEN) return blend;
-    note("blend-number", "a transfer mode numbered %d is not one of megler.h's eighteen: it is drawn as SRC_OVER (said once)", blend);
+    if (blend >= MEGLER_GFX_BLEND_CLEAR && blend <= MEGLER_GFX_BLEND_MULTIPLY) return blend;
+    note("blend-number", "a transfer mode numbered %d is not one of megler.h's nineteen: it is drawn as SRC_OVER (said once)", blend);
     return MEGLER_GFX_BLEND_SRC_OVER;
 }
 
@@ -3455,8 +3709,8 @@ megler_gfx_paint checked(const megler_gfx_paint& given) {
     if (!std::isfinite(p.text_skew_x)) p.text_skew_x = 0;
     if (!std::isfinite(p.letter_spacing)) p.letter_spacing = 0;
     if (p.text_align < MEGLER_GFX_ALIGN_LEFT || p.text_align > MEGLER_GFX_ALIGN_RIGHT) p.text_align = MEGLER_GFX_ALIGN_LEFT;
-    if (p.filter_mode > MEGLER_GFX_BLEND_LIGHTEN) {
-        note("filter-number", "a colour filter by a mode numbered %d, which is not one of megler.h's eighteen, is left out (said once)", p.filter_mode);
+    if (p.filter_mode > MEGLER_GFX_BLEND_MULTIPLY) {
+        note("filter-number", "a colour filter by a mode numbered %d, which is not one of megler.h's nineteen, is left out (said once)", p.filter_mode);
         p.filter_mode = -1;
     }
     if (p.filter_mode < 0) p.filter_mode = -1;
@@ -3472,6 +3726,7 @@ void* canvasNew(void*, void* pixels, int width, int height, int stride) {
     Canvas* cv = nullptr;
     guarded("canvas_new", [&] {
         if (!started() || !pixels || width <= 0 || height <= 0 || stride < width * 4) return;
+        maybeRecover();
         std::unique_ptr<Canvas> made(new Canvas());
         made->memory = static_cast<uint8_t*>(pixels);
         made->memoryW = width;
@@ -3482,21 +3737,15 @@ void* canvasNew(void*, void* pixels, int width, int height, int stride) {
         made->base.h = height;
         made->base.stride = stride;
         State& s = G();
-        if (s.gpu && !gpuGone() && UINT32(width) <= s.gpuMaxSize && UINT32(height) <= s.gpuMaxSize) {
+        if (s.gpu && !gpuGone()) {
             // On the graphics processor: a context and a target of the canvas's size; the memory goes up before the first
             // drawing that does not replace it. (A canvas too large for the device's bitmaps is drawn in memory.)
-            made->gc = takeContext();
-            if (made->gc) made->base.gpu = takeBitmap(width, height, false);
-            if (made->base.gpu) {
-                made->base.gc = made->gc;
-                made->base.rt = Ref<ID2D1RenderTarget>(made->gc->dc);
-                made->base.brush = made->gc->brush;
-                made->base.second = made->gc->second;
-                made->base.memAhead = made->base.bounds();
-            } else {
-                giveContext(made->gc);
-                made->gc = nullptr;
-            }
+            GpuDevice* d = gpuDev();
+            made->triedDev = d;
+            made->enterGpu(d);
+        } else if (s.gpu && !s.gaveUp.load()) {
+            // (Made while the device is lost: on the graphics processor once a new one is.)
+            made->wantsGpu = true;
         }
         if (!made->base.make()) return;
         made->levels.emplace_back();
@@ -3578,6 +3827,9 @@ void sayProfile(double seconds) {
     }
 }
 
+/// Addresses short: what the graphics processor keeps cut, or kept again (below, after the kept bitmaps).
+void gpuTrimForAddresses();
+
 /// Every 5 s while canvases are flushed: where the drawing's time went since the last line. Direct2D's own drawing
 /// is what remains of the core's "the shell's drawing" after these.
 void noteDrawing() {
@@ -3616,6 +3868,8 @@ void noteDrawing() {
     t.windowReadBackTicks = s.windowReadBackTicks;
     t.glFrames = s.glFrames;
     t.glWaitTicks = s.glWaitTicks;
+    t.glTurnWaited = s.glTurnWaited;
+    t.glTurnLate = s.glTurnLate;
     for (int k = 0; k < State::endWhys; k++) {
         t.endsBy[k] = s.endsBy[k];
         t.endTicksBy[k] = s.endTicksBy[k];
@@ -3644,13 +3898,14 @@ void noteDrawing() {
         const uint64_t windowBacks = t.windowReadBacks - l.windowReadBacks;
         say("%.1f s (graphics processor): %llu drawings begun and ended (%.1f ms ending them), %llu calls drawn by Direct2D, %llu by its effects, %llu "
             "through memory (%.1f ms), %llu layers of %.1f Mpx (%llu of them blurred); %llu pictures shown without the memory (%.1f ms), %llu OpenGL ES frames composed under them (%.1f "
-            "ms waiting for their copies); %llu uploads of %.2f Mpx (%.1f ms); read-backs "
+            "ms waiting for their copies; %llu in turn from Mesa's textures, the copy of the frame before waited for, %llu of those not done by then); %llu uploads of %.2f Mpx (%.1f ms); read-backs "
             "(the wait for the processor in them): %llu of other canvases, %.2f Mpx (%.1f ms), %llu of the shown window's, %.2f Mpx (%.1f ms); bitmaps: "
             "%llu uploaded, %llu drawn from those kept, %zu kept in %.1f MB; canvases' bitmaps there now: %lld in %.1f MB (%.1f MB of them spare)",
             seconds, ull(t.sessions - l.sessions), ticksToMs(t.endTicks - l.endTicks), ull(t.direct - l.direct), ull(t.byEffects - l.byEffects),
             ull(t.throughMemory - l.throughMemory), ticksToMs(t.composeTicks - l.composeTicks), ull(t.layers - l.layers),
             double(t.layerPixels - l.layerPixels) / 1e6, ull(t.layerBlurs - l.layerBlurs), ull(t.shown - l.shown),
-            ticksToMs(t.showTicks - l.showTicks), ull(t.glFrames - l.glFrames), ticksToMs(t.glWaitTicks - l.glWaitTicks), ull(t.uploads - l.uploads),
+            ticksToMs(t.showTicks - l.showTicks), ull(t.glFrames - l.glFrames), ticksToMs(t.glWaitTicks - l.glWaitTicks),
+            ull(t.glTurnWaited - l.glTurnWaited), ull(t.glTurnLate - l.glTurnLate), ull(t.uploads - l.uploads),
             double(t.uploadPixels - l.uploadPixels) / 1e6,
             ticksToMs(t.uploadTicks - l.uploadTicks), ull(t.readBacks - l.readBacks - windowBacks),
             double((t.readBackPixels - l.readBackPixels) - (t.windowReadBackPixels - l.windowReadBackPixels)) / 1e6,
@@ -3679,7 +3934,7 @@ void noteDrawing() {
                                                                    "a blurred layer", "a canvas in another mode", "other"};
         static const char* const modes[State::blendModes] = {"CLEAR", "SRC", "DST", "SRC_OVER", "DST_OVER", "SRC_IN", "DST_IN",
                                                             "SRC_OUT", "DST_OUT", "SRC_ATOP", "DST_ATOP", "XOR", "PLUS", "MODULATE",
-                                                            "SCREEN", "OVERLAY", "DARKEN", "LIGHTEN"};
+                                                            "SCREEN", "OVERLAY", "DARKEN", "LIGHTEN", "MULTIPLY"};
         char why[700];
         used = 0;
         for (int k = 0; k < State::effectsWhys && used + 100 < sizeof(why); k++) {
@@ -3710,16 +3965,32 @@ void noteDrawing() {
             ull(t.composed - l.composed), double(t.composedPixels - l.composedPixels) / 1e6, ticksToMs(t.composeTicks - l.composeTicks), ull(t.layers - l.layers),
             ull(t.targetsMade - l.targetsMade), ticksToMs(t.makeTicks - l.makeTicks), ull(t.partTargets - l.partTargets));
     }
-    // And the videos laid under the views (drawTexture, GfxHost::showVideoFrame): a picture composed so cost no drawing.
-    const uint64_t placed = s.videosPlaced.load(), videos = s.videosComposed.load();
-    if (s.statsAt && (placed != s.videosPlacedSaid || videos != s.videosComposedSaid))
+    // And the videos laid under the views (drawTexture, GfxHost::showVideoFrame): a picture composed so cost no drawing. And
+    // what else became of them, which is where a picture of a video shown wrong would come from: composed while a drawing of
+    // the views had the video elsewhere, moved, given up, shown with no picture, or drawn among the views, and why.
+    uint64_t v[State::videoCounts];
+    bool changed = false;
+    for (int k = 0; k < State::videoCounts; k++) {
+        const uint64_t count = s.videoCount[k].load();
+        v[k] = count - s.videoSaid[k];
+        s.videoSaid[k] = count;
+        changed = changed || v[k];
+    }
+    if (s.statsAt && changed)
         say("%.1f s: videos under the views: %llu places taken as the views were drawn, %llu pictures composed with the views as they were last shown and "
-            "shown, nothing of the views drawn for them",
-            ticksToMs(now - s.statsAt) / 1000.0, ull(placed - s.videosPlacedSaid), ull(videos - s.videosComposedSaid));
-    s.videosPlacedSaid = placed;
-    s.videosComposedSaid = videos;
+            "shown, nothing of the views drawn for them (%llu of them while a drawing of the views had the video elsewhere, composed where the views "
+            "shown had it); as drawings were shown %llu places moved or grew and %llu videos were given up, the views drawn where they were without "
+            "them; %llu let go with their textures; %llu pictures of videos not under the views, left to their views; %llu holes composed with no "
+            "picture in them; a decoder's pictures drawn among the views: %llu on another canvas, %llu in a layer, %llu translucent, %llu through a "
+            "shaped clip, %llu turned, %llu by the flag",
+            ticksToMs(now - s.statsAt) / 1000.0, ull(v[State::videoPlaced]), ull(v[State::videoComposed]), ull(v[State::videoAhead]),
+            ull(v[State::videoMoved]), ull(v[State::videoGone]), ull(v[State::videoForgotten]), ull(v[State::videoLeft]), ull(v[State::videoEmpty]),
+            ull(v[State::videoAmongOther]), ull(v[State::videoAmongLayer]), ull(v[State::videoAmongAlpha]), ull(v[State::videoAmongShape]),
+            ull(v[State::videoAmongTurned]), ull(v[State::videoAmongFlag]));
     s.statsLast = t;
     s.statsAt = now;
+    // (And whether what the graphics processor keeps is to be cut for the addresses, or kept again.)
+    gpuTrimForAddresses();
 }
 
 void flush(void*, void* canvas) {
@@ -3756,44 +4027,70 @@ void touched(void*, void* canvas) {
     // core has flushed). On the graphics processor the memory is uploaded before the next drawing (Surface::beginGpu).
     Canvas* cv = canvasOf(canvas);
     if (!cv || !cv->base.gc) return;
+    if (G().traceTextGpu.load(std::memory_order_relaxed) && !cv->base.gpuAhead.empty() && textGpuLine())
+        say("canvas %llu touched: what the processor drew in %d,%d to %d,%d and nothing read back is given up for the memory",
+            static_cast<unsigned long long>(cv->serial), cv->base.gpuAhead.l, cv->base.gpuAhead.t, cv->base.gpuAhead.r, cv->base.gpuAhead.b);
     cv->base.gpuAhead = Box();
     cv->base.memAhead = cv->base.bounds();
 }
 
-/// A target bitmap over a texture of the window host's, kept in `bitmap` for
-/// the texture it was made for (`kept`), under windowMutex, and made again
+/// Whether `texture` is of the device `d`: a texture of another device's (the window host's of a device lost and replaced,
+/// before it has made its own again) is not for d's contexts, which Direct3D does not always refuse.
+bool textureOf(ID3D11Texture2D* texture, const GpuDevice* d) {
+    if (!texture || !d || !d->d3d) return false;
+    Ref<ID3D11Device> owner;
+    texture->GetDevice(owner.put());
+    return owner.get() == d->d3d.get();
+}
+
+/// A target bitmap over a texture of the window host's on the device `d`, kept in `bitmap` for
+/// the texture it was made for (`kept`, and the device `keptDev`), under windowMutex, and made again
 /// when it gives another texture (`fresh`: it did, and what that holds is
 /// not known). (The bitmap holds the texture, so a new one is never at the
-/// address of the old while the old is kept.)
-Ref<ID2D1Bitmap1> targetBitmapFor(ID3D11Texture2D* texture, bool* fresh, Ref<ID2D1Bitmap1>& bitmap, ID3D11Texture2D*& kept) {
+/// address of the old while the old is kept.) Null for a texture of another device's.
+Ref<ID2D1Bitmap1> targetBitmapFor(const GpuDevice* d, ID3D11Texture2D* texture, bool* fresh, Ref<ID2D1Bitmap1>& bitmap, ID3D11Texture2D*& kept,
+                                  const GpuDevice*& keptDev) {
     State& s = G();
     std::lock_guard<std::mutex> lock(s.windowMutex);
     *fresh = false;
-    if (texture == kept && bitmap) return bitmap;
+    if (texture == kept && bitmap && keptDev == d) return bitmap;
     *fresh = true;
     bitmap.reset();
     kept = nullptr;
+    keptDev = nullptr;
+    if (!textureOf(texture, d)) {
+        note("window-device", "the window host gave a texture of another device than the one drawn with (one lost and replaced): its picture goes through "
+                              "the memory until it gives one of the new device (said once)");
+        return bitmap;
+    }
     Ref<IDXGISurface> surface;
     HRESULT hr = texture->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
     if (SUCCEEDED(hr))
-        hr = s.gpuResource->CreateBitmapFromDxgiSurface(
+        hr = d->resource->CreateBitmapFromDxgiSurface(
             surface.get(),
             D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
                                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f),
             bitmap.put());
     if (FAILED(hr)) {
-        gpuFailed("ID2D1DeviceContext::CreateBitmapFromDxgiSurface", hr);
+        gpuFailed("ID2D1DeviceContext::CreateBitmapFromDxgiSurface", hr, d);
         bitmap.reset();
         return bitmap;
     }
     kept = texture;
+    keptDev = d;
     return bitmap;
 }
 
 /// The one over the window host's target texture.
-Ref<ID2D1Bitmap1> windowBitmapFor(ID3D11Texture2D* texture, bool* fresh) {
+Ref<ID2D1Bitmap1> windowBitmapFor(const GpuDevice* d, ID3D11Texture2D* texture, bool* fresh) {
     State& s = G();
-    return targetBitmapFor(texture, fresh, s.windowBitmap, s.windowTexture);
+    return targetBitmapFor(d, texture, fresh, s.windowBitmap, s.windowTexture, s.windowDev);
+}
+
+/// ... and the one over the swap chain's back buffer.
+Ref<ID2D1Bitmap1> backBitmapFor(const GpuDevice* d, ID3D11Texture2D* texture, bool* fresh) {
+    State& s = G();
+    return targetBitmapFor(d, texture, fresh, s.backBitmap, s.backTexture, s.backDev);
 }
 
 /// The parts the last two pictures that went straight into the swap chain's buffers changed, newest first (present's).
@@ -3806,6 +4103,7 @@ void releaseBack() {
     std::lock_guard<std::mutex> lock(s.windowMutex);
     s.backBitmap.reset();
     s.backTexture = nullptr;
+    s.backDev = nullptr;
 }
 
 // MARK: The window composed of OpenGL ES frames and the views (megler_gfx_host.gl_frame, gl_place)
@@ -3821,6 +4119,7 @@ void releaseBack() {
 struct KeptTextures {
     struct Texture {
         void* handle = nullptr;      // the shared handle ANGLE's texture was opened by
+        int width = 0, height = 0;   // the frames' size as the core said it then (sameTexture)
         Ref<ID3D11Texture2D> shared; // ANGLE's texture, opened on this device
         Ref<IDXGIKeyedMutex> mutex;  // its keyed mutex, where ANGLE shares it with one
         Ref<ID3D11Texture2D> copy;   // its last frame, copied out of it
@@ -3831,6 +4130,7 @@ struct KeptTextures {
     std::mutex mutex;
     std::unordered_map<int, Texture> byId;
     Ref<ID3D11Query> copied;         // signalled when a copy is done, for a texture without a keyed mutex
+    const GpuDevice* dev = nullptr;  // the device all of it is of (keptOn)
 };
 
 KeptTextures& keptTextures() {
@@ -3844,41 +4144,115 @@ struct Composition {
         Box rect;                    // where its frames go, in the window's (the views') pixels; empty: nowhere
         int flags = 0;               // gl_place's MEGLER_GL_*: over the views, translucent, a media overlay
         void* handle = nullptr;      // the shared handle its surface's texture was opened by
+        int width = 0, height = 0;   // the frames' size as the core said it then (sameTexture)
         Ref<ID3D11Texture2D> shared; // ANGLE's texture of the surface, opened on this device
         Ref<IDXGIKeyedMutex> mutex;  // its keyed mutex, where ANGLE shares it with one (gecko-w10m's does)
         Ref<ID3D11Texture2D> copy;   // its last frame, copied out of it
         Ref<ID2D1Bitmap1> frame;     // the copy as Direct2D draws it: rows bottom first, alpha ignored (a frame is opaque)
         Ref<ID2D1Bitmap1> translucent; // the same copy with its alpha, premultiplied, for a layer over the views that keeps it
+        /// The textures of a surface whose frames come in turn from several (the core's ring, on Mesa): each opened once, by its
+        /// handle. Such a texture is drawn into again one frame after it came: mg_java_gl.c's ring of three hands the frame in
+        /// texture k over at swap k+1 and has the app draw into texture k again right after swap k+2. So its copy is not waited
+        /// for as it is made but at the layer's next frame (turnCopied), before the core gives the texture back to the app.
+        std::vector<std::pair<void*, Ref<ID3D11Texture2D>>> opened;
+        /// The queries that end the copies out of the ring's textures in turn, taken in turn; turnPending: the other one
+        /// (turnCopied[turnNext ^ 1]) ends a copy not waited for yet.
+        Ref<ID3D11Query> turnCopied[2];
+        int turnNext = 0;
+        bool turnPending = false;
+        int srcW = 0, srcH = 0;      // the part of the frames the app draws in (gl_content), at their bottom left; 0: all
+        /// The copy's bitmap (`frame` is it, or one of `direct`).
+        Ref<ID2D1Bitmap1> copied;
+        /// Mesa's ring textures drawn from as they are, with no copy (takeFrame, directFrame): a bitmap over each, by its handle.
+        std::vector<std::pair<void*, Ref<ID2D1Bitmap1>>> direct;
+        std::vector<void*> seen;     // handles that have come before (the last eight)
+        void* last = nullptr;        // the handle of the frame before
+        bool noDirect = false;       // a texture could not be drawn from as it is: copied from then on
     };
     /// A layer started again for another texture: its place and flags kept, all else let go.
     static void reset(Layer& l) {
         const Box rect = l.rect;
         const int flags = l.flags;
+        const int srcW = l.srcW, srcH = l.srcH;
+        const bool noDirect = l.noDirect;
         l = Layer();
         l.rect = rect;
         l.flags = flags;
+        l.srcW = srcW;
+        l.srcH = srcH;
+        l.noDirect = noDirect;
     }
-    /// A TextureView's video under the views (drawTexture on the window's canvas): its picture is the id's newest in
-    /// KeptTextures, rows top first, scaled to `rect`, shown where the views left `clip` open for it.
+    /// A TextureView's or a SurfaceView's video under the views (drawTexture on the window's canvas): its picture is the id's
+    /// newest in KeptTextures, rows top first, scaled to `rect`, shown where the views left `clip` open for it.
     struct Video {
         int id = 0;
         Box rect, clip;              // in the window's (the views') pixels
         uint64_t order = 0;          // later ones over earlier ones: the order the views last drew them in
-        uint64_t seen = 0;           // the drawing of the views (cycle) that last drew it
     };
     std::mutex mutex;
     bool layered = false;            // frames or places have come: present keeps the views and composes the window here
     Layer layers[8];
+    /// The videos as the views were last shown (present): where `views` has their holes, and what the window is composed of.
     std::vector<Video> videos;
+    /// The places the drawing of the views going on now took (drawTexture), the videos' from that drawing's present on. Not
+    /// before: a picture that comes meanwhile (showVideoFrame) is composed with the views as they were last shown, which have
+    /// the holes where `videos` has the places.
+    std::vector<Video> placing;
     uint64_t videoOrder = 0;
-    uint64_t cycle = 1;              // the drawing of the views going on now: one more at each present
     Ref<ID2D1Bitmap1> views;         // the views' picture as present last showed it, rows top first
     int width = 0, height = 0;
     bool haveViews = false;
     Box pending;                     // composed again at the next showing: where a layer was, or is now
     Ref<ID2D1DeviceContext> dc;      // what composes, on any of those threads
     Ref<ID3D11Query> copied;         // signalled when a frame's copy is done
+    const GpuDevice* dev = nullptr;  // the device all of it is of (compositionOn)
+    /// Whether the views' picture has anything over a layer's frame (showStraight): one more each time present copies them
+    /// in; and what the last look at its alpha found, for which picture and rectangle (viewsClearIn).
+    uint64_t viewsVersion = 1;
+    struct Probe {
+        Ref<ID2D1Bitmap1> bitmap;    // the views' part copied out, to be read (CPU_READ)
+        Ref<ID3D11Query> done;       // signalled once the copy is
+        bool busy = false;
+        uint64_t version = 0;
+        Box rect;
+        uint64_t started = 0;        // ticksNow() at the copy
+    } probe;
+    uint64_t clearVersion = 0;       // 0: nothing found yet
+    Box clearRect;
+    bool clear = false;
+    bool straight = false;           // the last showing put the frame straight into the swap chain's buffer
+    int turnsSaid = 0;               // lines the log has had of the way changing (the first twenty)
+    std::atomic<uint64_t> straightShown{0}, composedShown{0};
 };
+
+/// The window of an app whose whole window is one OpenGL ES surface of native code's on Mesa (megler_gfx_host.window_frame):
+/// its last frame, copied out of the shared texture as a layer's is, and what draws it into the window. Under `mutex`, on
+/// the thread that swaps.
+struct NativeWindow {
+    std::mutex mutex;
+    Composition::Layer layer;
+    Ref<ID2D1DeviceContext> dc;
+    Ref<ID3D11Query> copied;
+    uint64_t frames = 0, straight = 0;
+    const GpuDevice* dev = nullptr;  // the device all of it is of (nativeWindowOn)
+};
+
+NativeWindow& nativeWindow() {
+    // Never destroyed, as State is not.
+    static NativeWindow* const n = new NativeWindow();
+    return *n;
+}
+
+Box boxOf(int l, int t, int r, int b) {
+    Box x;
+    x.l = l;
+    x.t = t;
+    x.r = r;
+    x.b = b;
+    return x;
+}
+
+bool sameBox(const Box& a, const Box& b) { return a.l == b.l && a.t == b.t && a.r == b.r && a.b == b.b; }
 
 Composition& composition() {
     // Never destroyed, as State is not.
@@ -3886,8 +4260,50 @@ Composition& composition() {
     return *c;
 }
 
-/// A video no longer under the views (its view draws it among them now, or its texture is gone): what it covered is
-/// composed again at the next showing.
+/// With the composition's lock held: what it has of a device other than `d` (one lost and replaced) let go of -- the
+/// layers' textures, copies and queries, the views' picture as present last showed it, what composes -- and `d` the one
+/// for what is made from now on. The layers' places and flags and the videos' places stay, and the window is composed
+/// whole once the views are shown again. False where `d` is not the device drawn with now.
+bool compositionOn(Composition& c, const GpuDevice* d) {
+    if (!gpuCurrent(d)) return false;
+    if (c.dev == d) return true;
+    for (Composition::Layer& l : c.layers) Composition::reset(l);
+    c.views.reset();
+    c.haveViews = false;
+    c.dc.reset();
+    c.copied.reset();
+    c.probe = Composition::Probe();
+    c.clearVersion = 0;
+    c.clear = false;
+    c.straight = false;
+    c.pending = boxOf(0, 0, c.width, c.height);
+    c.dev = d;
+    return true;
+}
+
+/// The same for the native window's (window_frame), with its lock held.
+bool nativeWindowOn(NativeWindow& n, const GpuDevice* d) {
+    if (!gpuCurrent(d)) return false;
+    if (n.dev == d) return true;
+    Composition::reset(n.layer);
+    n.dc.reset();
+    n.copied.reset();
+    n.dev = d;
+    return true;
+}
+
+/// And for the pictures kept for views to draw (texture_frame, a decoder's), with their lock held: every id's let go of,
+/// and its next frame kept on `d`.
+bool keptOn(KeptTextures& k, const GpuDevice* d) {
+    if (!gpuCurrent(d)) return false;
+    if (k.dev == d) return true;
+    k.byId.clear();
+    k.copied.reset();
+    k.dev = d;
+    return true;
+}
+
+/// A video no longer under the views (its texture is gone): what it covered is composed again at the next showing.
 void forgetVideo(int id) {
     Composition& c = composition();
     std::lock_guard<std::mutex> lock(c.mutex);
@@ -3895,21 +4311,116 @@ void forgetVideo(int id) {
         if (c.videos[i].id != id) continue;
         c.pending.include(c.videos[i].clip);
         c.videos.erase(c.videos.begin() + std::ptrdiff_t(i));
+        ++G().videoCount[State::videoForgotten];
     }
+    for (size_t i = c.placing.size(); i-- > 0;)
+        if (c.placing[i].id == id) c.placing.erase(c.placing.begin() + std::ptrdiff_t(i));
+}
+
+/// With the composition's lock held, as present shows a drawing of the views that changed `part`: the places that drawing
+/// took (drawTexture) are the videos' from now on, and what they covered and cover now is composed again. Drawn again where
+/// it was, a place keeps what the views left open for it before too: a drawing of a part of the window (a small view's
+/// animation over the video) clips the list to that part, and what it did not draw keeps the hole it had. Drawn elsewhere
+/// (moved), it is where it is now. And a video the drawing did not place where it drew is no longer under the views (its
+/// view scrolled away, was hidden, or draws it among them now): every view in a part drawn again is drawn again, the video's
+/// view too. It no longer goes under them, nor over another video put there since.
+/// Only here, with the views that have the holes. Taken at once, a picture that came while the views were being drawn with
+/// the video moved was composed with the views as last shown and the video at its new place, where they have no hole yet:
+/// the video hidden, and its old hole shown empty, black -- for a picture, whenever one came so while the video moved or
+/// grew (suspected of the flicker of YouTube's Shorts, swiped from one to the next, on an HP Elite x3, 748).
+void takePlaces(Composition& c, const Box& part) {
+    for (size_t i = c.videos.size(); i-- > 0;) {
+        const Composition::Video& v = c.videos[i];
+        bool placed = false;
+        for (const Composition::Video& p : c.placing) placed = placed || p.id == v.id;
+        Box both = v.clip;
+        both.intersect(part);
+        if (placed || both.empty()) continue;
+        c.pending.include(v.clip);
+        c.videos.erase(c.videos.begin() + std::ptrdiff_t(i));
+        ++G().videoCount[State::videoGone];
+    }
+    for (Composition::Video& p : c.placing) {
+        bool known = false;
+        for (Composition::Video& w : c.videos) {
+            if (w.id != p.id) continue;
+            if (w.rect.l == p.rect.l && w.rect.t == p.rect.t && w.rect.r == p.rect.r && w.rect.b == p.rect.b) {
+                p.clip.include(w.clip);
+            } else {
+                c.pending.include(w.clip);
+                ++G().videoCount[State::videoMoved];
+            }
+            w = p;
+            known = true;
+        }
+        if (!known) c.videos.push_back(p);
+        c.pending.include(p.clip);
+    }
+    c.placing.clear();
+}
+
+/// The flag gl-copy-frames (GfxHost::setCopyFrames): every OpenGL ES frame copied out of its texture (no drawing from Mesa's
+/// as it is, directFrame) and the copy waited for, a ring's too -- to tell a frame the shell read too early from one the
+/// driver drew wrong.
+bool glCopyFrames() { return G().copyFrames; }
+
+/// Whether the OpenGL ES frames' shared textures hold their rows top first: Mesa's (freedreno over D3DKMT), which renders into
+/// the D3D11 texture as Direct3D lays it out, where ANGLE's keep OpenGL's order, the bottom row first, which the composing
+/// here is made for. GTA: Vice City's frames came out upside down on Mesa. Which of the two the app draws with is its setting
+/// Graphics, or ANGLE where Mesa could not be had: the core says which it came to (megler_gles) once the app has used EGL,
+/// before any frame comes. (Not whether Mesa's DLLs are in the package: a phone's package carries both.)
+bool glFramesTopFirst() {
+    const char* gles = megler_gles();
+    return gles && strcmp(gles, "mesa") == 0;
+}
+
+/// The part of an OpenGL ES frame's copy that holds the frame of width x height the core said: the copy's first rows and
+/// columns where Mesa's texture is larger, NULL (the whole) where it is not. Mesa makes a shared pbuffer's texture with its
+/// height rounded up to 32, the rows past the pbuffer's left to the GPU (drivers/mesa-arm32, megler-0028: an exact one hung
+/// it at Asphalt 9's windows of 888x499 and 1142x642), and its rows come top first, so the frame is the texture's first rows.
+/// ANGLE's textures are the frame whole: one of another size is drawn whole, as ever (noteOtherSize).
+const D2D1_RECT_F* glFramePart(ID2D1Bitmap* bitmap, int width, int height, D2D1_RECT_F& part) {
+    if (!bitmap || width <= 0 || height <= 0 || !glFramesTopFirst()) return nullptr;
+    const D2D1_SIZE_U have = bitmap->GetPixelSize();
+    if (int(have.width) <= width && int(have.height) <= height) return nullptr;
+    part = D2D1::RectF(0.0f, 0.0f, float(std::min(width, int(have.width))), float(std::min(height, int(have.height))));
+    return &part;
+}
+
+/// The part of a layer's frame to draw, in its bitmap `bitmap`; NULL: the whole bitmap, which is the frame. Mesa's texture
+/// has rows to spare below the frame (glFramePart: the frame is its first rows and columns, layer.width x layer.height as
+/// the core said them). And where the app draws in less than its surface (gl_content: ANativeWindow_setBuffersGeometry
+/// asked for less than the view's size, which the surface keeps), the part shown is the app's, srcW x srcH at the bottom
+/// left of the frame as OpenGL has it: the frame's last rows where its rows are the top first (Mesa's), its first where
+/// they are the bottom first (ANGLE's). `smooth`: the app's part is scaled up, to be drawn smoothly.
+const D2D1_RECT_F* framePart(const Composition::Layer& layer, ID2D1Bitmap* bitmap, D2D1_RECT_F& part, bool* smooth = nullptr) {
+    if (smooth) *smooth = false;
+    if (!bitmap) return nullptr;
+    const D2D1_SIZE_U size = bitmap->GetPixelSize();
+    D2D1_RECT_F frame = D2D1::RectF(0.0f, 0.0f, float(size.width), float(size.height));
+    const D2D1_RECT_F* spare = glFramePart(bitmap, layer.width, layer.height, frame);
+    if (layer.srcW <= 0 || layer.srcH <= 0 || (float(layer.srcW) >= frame.right && float(layer.srcH) >= frame.bottom)) {
+        if (!spare) return nullptr;
+        part = frame;
+        return &part;
+    }
+    const float w = std::min(float(layer.srcW), frame.right), h = std::min(float(layer.srcH), frame.bottom);
+    part = glFramesTopFirst() ? D2D1::RectF(0.0f, frame.bottom - h, w, frame.bottom) : D2D1::RectF(0.0f, 0.0f, w, h);
+    if (smooth) *smooth = true;
+    return &part;
 }
 
 /// The premultiplied picture of a translucent layer's last frame (the same
 /// copy, its alpha kept): made at its first use; NULL when it cannot be.
-ID2D1Bitmap1* translucentFrame(Composition::Layer& layer) {
+ID2D1Bitmap1* translucentFrame(Composition::Layer& layer, const GpuDevice* d) {
     if (layer.translucent) return layer.translucent.get();
-    if (!layer.copy) return nullptr;
-    State& s = G();
+    if (!layer.copy || !d) return nullptr;
     D3D11_TEXTURE2D_DESC desc = {};
     layer.copy->GetDesc(&desc);
     Ref<IDXGISurface> surface;
     HRESULT hr = layer.copy->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
     if (SUCCEEDED(hr))
-        hr = s.gpuResource->CreateBitmapFromDxgiSurface(
+        hr = d->resource->CreateBitmapFromDxgiSurface(
             surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f),
             layer.translucent.put());
     if (FAILED(hr)) {
@@ -3939,10 +4450,11 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part) {
     all.b = c.height;
     part.intersect(all);
     if (part.empty() || !c.views) return true;
+    if (!c.dev) return false;
     if (!c.dc) {
-        const HRESULT hr = s.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, c.dc.put());
+        const HRESULT hr = c.dev->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, c.dc.put());
         if (FAILED(hr)) {
-            gpuFailed("ID2D1Device::CreateDeviceContext", hr);
+            gpuFailed("ID2D1Device::CreateDeviceContext", hr, c.dev);
             c.dc.reset();
             return false;
         }
@@ -3965,7 +4477,11 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part) {
             dc->SetTransform(Matrix3x2F::Identity());
             dc->PushAxisAlignedClip(D2D1::RectF(float(b.l), h - float(b.b), float(b.r), h - float(b.t)), D2D1_ANTIALIAS_MODE_ALIASED);
             const D2D1_RECT_F at = D2D1::RectF(float(layer.rect.l), h - float(layer.rect.b), float(layer.rect.r), h - float(layer.rect.t));
-            dc->DrawBitmap(layer.frame.get(), &at, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr, nullptr);
+            if (glFramesTopFirst()) dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, at.top + at.bottom));
+            D2D1_RECT_F src;
+            bool smooth = false;
+            const D2D1_RECT_F* from = framePart(layer, layer.frame.get(), src, &smooth);
+            dc->DrawBitmap(layer.frame.get(), &at, 1.0f, smooth ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, from, nullptr);
             dc->PopAxisAlignedClip();
             dc->SetTransform(turned);
             const D2D1_RECT_F over = D2D1::RectF(float(b.l), float(b.t), float(b.r), float(b.b));
@@ -3989,9 +4505,12 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part) {
                 KeptTextures& k = keptTextures();
                 std::lock_guard<std::mutex> lock(k.mutex);
                 const auto found = k.byId.find(v.id);
-                if (found != k.byId.end() && found->second.have && found->second.topFirst) frame = found->second.frame;
+                if (k.dev == c.dev && found != k.byId.end() && found->second.have && found->second.topFirst) frame = found->second.frame;
             }
-            if (!frame) continue;
+            if (!frame) {
+                ++s.videoCount[State::videoEmpty];
+                continue;
+            }
             dc->SetTransform(turned);
             const D2D1_RECT_F open = D2D1::RectF(float(b.l), float(b.t), float(b.r), float(b.b));
             dc->PushAxisAlignedClip(open, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -4009,21 +4528,231 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part) {
         Box b = layer.rect;
         b.intersect(part);
         if (b.empty()) continue;
-        ID2D1Bitmap1* frame = (layer.flags & MEGLER_GL_TRANSLUCENT) ? translucentFrame(layer) : nullptr;
+        ID2D1Bitmap1* frame = (layer.flags & MEGLER_GL_TRANSLUCENT) ? translucentFrame(layer, c.dev) : nullptr;
         dc->SetTransform(Matrix3x2F::Identity());
         dc->SetPrimitiveBlend(frame ? D2D1_PRIMITIVE_BLEND_SOURCE_OVER : D2D1_PRIMITIVE_BLEND_COPY);
         dc->PushAxisAlignedClip(D2D1::RectF(float(b.l), h - float(b.b), float(b.r), h - float(b.t)), D2D1_ANTIALIAS_MODE_ALIASED);
         const D2D1_RECT_F at = D2D1::RectF(float(layer.rect.l), h - float(layer.rect.b), float(layer.rect.r), h - float(layer.rect.t));
-        dc->DrawBitmap(frame ? frame : layer.frame.get(), &at, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr, nullptr);
+        if (glFramesTopFirst()) dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, at.top + at.bottom));
+        ID2D1Bitmap1* const drawn = frame ? frame : layer.frame.get();
+        D2D1_RECT_F src;
+        bool smooth = false;
+        const D2D1_RECT_F* from = framePart(layer, drawn, src, &smooth);
+        dc->DrawBitmap(drawn, &at, 1.0f, smooth ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, from, nullptr);
         dc->PopAxisAlignedClip();
         dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     }
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     const HRESULT hr = dc->EndDraw();
     if (FAILED(hr)) {
-        gpuFailed("ID2D1DeviceContext::EndDraw", hr);
+        gpuFailed("ID2D1DeviceContext::EndDraw", hr, c.dev);
         return false;
     }
+    return true;
+}
+
+/// A layer's frame drawn into `at` (the window's pixels, rows top first) of a texture whose rows are the bottom first (the
+/// window host's target, or the swap chain's buffer), `height` pixels high, opaque, with the context's target set and drawing.
+void drawFrameAt(ID2D1DeviceContext* dc, ID2D1Bitmap1* frame, const Box& at, int height, const D2D1_RECT_F* from = nullptr) {
+    const float h = float(height);
+    const D2D1_RECT_F to = D2D1::RectF(float(at.l), h - float(at.b), float(at.r), h - float(at.t));
+    dc->SetTransform(glFramesTopFirst() ? Matrix3x2F(1, 0, 0, -1, 0, to.top + to.bottom) : Matrix3x2F::Identity());
+    dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+    dc->DrawBitmap(frame, &to, 1.0f, from ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, from, nullptr);
+    dc->SetTransform(Matrix3x2F::Identity());
+}
+
+/// With the composition's lock held: whether the views' picture, as present last showed it, is clear -- every pixel's
+/// alpha 0 -- in `in`, so that nothing of theirs lies over a frame there. What is known for this picture and rectangle;
+/// else false, and a look started: the part copied, on the graphics processor, into a bitmap the processor can read, and
+/// read once its copy is done, at a later showing (nothing waits for it). One look a fifth of a second at the most, so a
+/// window whose views change at every frame costs a copy and a read five times a second, and is composed as before.
+bool viewsClearIn(const Box& in) {
+    Composition& c = composition();
+    if (c.clearVersion == c.viewsVersion && sameBox(c.clearRect, in)) return c.clear;
+    if (!c.dev) return false;
+    Composition::Probe& p = c.probe;
+    Ref<ID3D11DeviceContext> context;
+    c.dev->d3d->GetImmediateContext(context.put());
+    GfxHost& host = GfxHost::shared();
+    if (p.busy) {
+#if MG_MOBILE_GRAPHICS
+        HRESULT hr = S_OK;
+        if (p.done) {
+            host.lockDevice();
+            hr = context->GetData(p.done.get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            host.unlockDevice();
+        }
+        // (Not done: asked again at the next showing; after a second, read anyway, the map waiting for it.)
+        if (hr == S_FALSE && ticksToMs(ticksNow() - p.started) < 1000.0) return false;
+        p.busy = false;
+        bool clear = false;
+        D2D1_MAPPED_RECT mapped = {};
+        if (SUCCEEDED(p.bitmap->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+#else
+        host.lockDevice();
+        const HRESULT hr = context->GetData(p.done.get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        host.unlockDevice();
+        if (hr == S_FALSE && ticksToMs(ticksNow() - p.started) < 1000.0) return false;
+        p.busy = false;
+        if (hr != S_OK) {
+            // Mapping a pending copy can block composition. Release both objects before trying again.
+            p.bitmap.reset();
+            p.done.reset();
+            p.started = ticksNow();
+            if (FAILED(hr)) gpuFailed("checking whether the views cover an OpenGL ES layer", hr, c.dev);
+            return false;
+        }
+        bool clear = false;
+        D2D1_MAPPED_RECT mapped = {};
+        const HRESULT mappedResult = p.bitmap->Map(D2D1_MAP_OPTIONS_READ, &mapped);
+        if (SUCCEEDED(mappedResult)) {
+#endif
+            clear = true;
+            const int w = p.rect.width(), rows = p.rect.height();
+            for (int y = 0; y < rows && clear; y++) {
+                const uint32_t* row = reinterpret_cast<const uint32_t*>(mapped.bits + size_t(y) * mapped.pitch);
+                uint32_t any = 0;
+                for (int x = 0; x < w; x++) any |= row[x];
+                if (any & 0xFF000000u) clear = false;
+            }
+            p.bitmap->Unmap();
+#if !MG_MOBILE_GRAPHICS
+        } else {
+            gpuFailed("reading whether the views cover an OpenGL ES layer", mappedResult, c.dev);
+#endif
+        }
+        c.clearVersion = p.version;
+        c.clearRect = p.rect;
+        c.clear = clear;
+        if (c.clearVersion == c.viewsVersion && sameBox(c.clearRect, in)) return c.clear;
+    }
+    if (p.started && ticksToMs(ticksNow() - p.started) < 200.0) return false;
+    D2D1_SIZE_U have = p.bitmap ? p.bitmap->GetPixelSize() : D2D1::SizeU(0, 0);
+    if (!p.bitmap || int(have.width) != in.width() || int(have.height) != in.height()) {
+        p.bitmap = gpuBitmap(c.dev, in.width(), in.height(), readableOptions);
+        if (!p.bitmap) return false;
+    }
+#if MG_MOBILE_GRAPHICS
+    const D2D1_POINT_2U origin = D2D1::Point2U(0, 0);
+    const D2D1_RECT_U source = D2D1::RectU(UINT32(in.l), UINT32(in.t), UINT32(in.r), UINT32(in.b));
+    if (FAILED(p.bitmap->CopyFromBitmap(&origin, c.views.get(), &source))) {
+        p.bitmap.reset();
+        return false;
+    }
+    if (!p.done) {
+        D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+        if (FAILED(c.dev->d3d->CreateQuery(&query, p.done.put()))) p.done.reset();
+    }
+    if (p.done) {
+        host.lockDevice();
+        context->End(p.done.get());
+        context->Flush();
+        host.unlockDevice();
+    }
+#else
+    if (!p.done) {
+        D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+        const HRESULT hr = c.dev->d3d->CreateQuery(&query, p.done.put());
+        if (FAILED(hr) || !p.done) {
+            p.done.reset();
+            p.started = ticksNow();
+            if (FAILED(hr)) gpuFailed("creating the query for a copy of the views", hr, c.dev);
+            return false;
+        }
+    }
+    const D2D1_POINT_2U origin = D2D1::Point2U(0, 0);
+    const D2D1_RECT_U source = D2D1::RectU(UINT32(in.l), UINT32(in.t), UINT32(in.r), UINT32(in.b));
+    if (FAILED(p.bitmap->CopyFromBitmap(&origin, c.views.get(), &source))) {
+        p.bitmap.reset();
+        return false;
+    }
+    host.lockDevice();
+    context->End(p.done.get());
+    context->Flush();
+    host.unlockDevice();
+#endif
+    p.busy = true;
+    p.version = c.viewsVersion;
+    p.rect = in;
+    p.started = ticksNow();
+    return false;
+}
+
+/// With the composition's lock held: the window shown with its one OpenGL ES frame put straight into the swap chain's back
+/// buffer, without the composing: where a single layer has a frame, no video is under the views, and the
+/// views have nothing over that frame -- the layer is over them and opaque, or they are clear where it is (viewsClearIn,
+/// which a SurfaceView's hole is). The frame goes into its rectangle, scaled, and the views only into what of the window
+/// the rectangle leaves (a navigation bar's strip); nothing is copied from the target afterwards. False: not now, and the
+/// window is composed as ever. The flag gfx-window-copy (WindowHost: no back buffer is given) keeps the composing.
+bool showStraight(const GfxHost::Window& window) {
+    State& s = G();
+    Composition& c = composition();
+    if (!window.back || !window.showBack || !c.views || !c.videos.empty() || !c.dev) return false;
+    Composition::Layer* only = nullptr;
+    for (Composition::Layer& l : c.layers) {
+        if (!l.frame || l.rect.empty()) continue;
+        if (only) return false;
+        only = &l;
+    }
+    if (!only || ((only->flags & MEGLER_GL_ABOVE) && (only->flags & MEGLER_GL_TRANSLUCENT))) return false;
+    const Box all = boxOf(0, 0, c.width, c.height);
+    Box in = only->rect;
+    in.intersect(all);
+    if (in.empty() || (!(only->flags & MEGLER_GL_ABOVE) && !viewsClearIn(in))) return false;
+    int age = 0;
+    ID3D11Texture2D* back = window.back(window.user, c.width, c.height, &age);
+    if (!back) {
+        releaseBack();
+        return false;
+    }
+    bool fresh = false;
+    Ref<ID2D1Bitmap1> onto = backBitmapFor(c.dev, back, &fresh);
+    if (!onto) return false;
+    if (!c.dc) {
+        const HRESULT hr = c.dev->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, c.dc.put());
+        if (FAILED(hr)) {
+            gpuFailed("ID2D1Device::CreateDeviceContext", hr, c.dev);
+            c.dc.reset();
+            return false;
+        }
+    }
+    ID2D1DeviceContext* dc = c.dc.get();
+    dc->SetTarget(onto.get());
+    dc->BeginDraw();
+    // What of the window the frame leaves: the views there, turned over as the target has them.
+    const Box around[4] = {boxOf(0, 0, c.width, in.t), boxOf(0, in.b, c.width, c.height), boxOf(0, in.t, in.l, in.b), boxOf(in.r, in.t, c.width, in.b)};
+    dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, float(c.height)));
+    dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+    for (const Box& b : around) {
+        if (b.empty()) continue;
+        const D2D1_RECT_F rect = D2D1::RectF(float(b.l), float(b.t), float(b.r), float(b.b));
+        dc->DrawBitmap(c.views.get(), &rect, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &rect, nullptr);
+    }
+    // (The frame is drawn at its whole rectangle and clipped to the window, as the composing scales it.)
+    dc->SetTransform(Matrix3x2F::Identity());
+    dc->PushAxisAlignedClip(D2D1::RectF(float(in.l), float(c.height - in.b), float(in.r), float(c.height - in.t)), D2D1_ANTIALIAS_MODE_ALIASED);
+    D2D1_RECT_F src;
+    drawFrameAt(dc, only->frame.get(), only->rect, c.height, framePart(*only, only->frame.get(), src));
+    dc->PopAxisAlignedClip();
+    dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    const HRESULT hr = dc->EndDraw();
+    // (No context keeps the buffer as its target between pictures: resizing the swap chain's buffers wants every reference gone.)
+    dc->SetTarget(nullptr);
+    if (FAILED(hr)) {
+        gpuFailed("ID2D1DeviceContext::EndDraw", hr, c.dev);
+        return false;
+    }
+    s.windowDirect = true;
+    c.pending = Box();
+    if (!c.straight) {
+        c.straight = true;
+        if (c.turnsSaid++ < 20) say("the OpenGL ES frame (%dx%d at %d,%d) goes straight into the swap chain's buffer: nothing of the views over it, "
+            "the window not composed (%llu shown straight, %llu composed before)",
+            only->rect.width(), only->rect.height(), only->rect.l, only->rect.t, (unsigned long long)c.straightShown.load(), (unsigned long long)c.composedShown.load());
+    }
+    ++c.straightShown;
+    window.showBack(window.user);
     return true;
 }
 
@@ -4037,11 +4766,27 @@ bool showComposed(Box part, bool fresh) {
         std::lock_guard<std::mutex> lock(s.windowMutex);
         window = s.window;
     }
-    if (!window.target || !window.show || !c.views) return false;
+    if (!window.target || !window.show || !c.views || !c.dev) return false;
+    if (showStraight(window)) return true;
+    if (c.straight) {
+        c.straight = false;
+        if (c.turnsSaid++ < 20) say("the window with OpenGL ES frames is composed again (%s; %llu shown straight so far)",
+            !c.videos.empty() ? "a video under the views" : c.clearVersion != c.viewsVersion ? "the views were drawn again" : "something lies over the frame",
+            (unsigned long long)c.straightShown.load());
+    }
+    ++c.composedShown;
+#if MG_MOBILE_GRAPHICS
     ID3D11Texture2D* texture = window.target(window.user, c.width, c.height);
     if (!texture) return false;
     bool newTexture = false;
-    Ref<ID2D1Bitmap1> onto = windowBitmapFor(texture, &newTexture);
+    Ref<ID2D1Bitmap1> onto = windowBitmapFor(c.dev, texture, &newTexture);
+#else
+    Ref<ID3D11Texture2D> texture;
+    texture.attach(window.target(window.user, c.width, c.height));
+    if (!texture) return false;
+    bool newTexture = false;
+    Ref<ID2D1Bitmap1> onto = windowBitmapFor(c.dev, texture.get(), &newTexture);
+#endif
     if (!onto) return false;
     // (Pictures that went straight into the swap chain's buffers are not in the target: it is composed whole.)
     if (s.windowDirect.exchange(false)) newTexture = true;
@@ -4053,7 +4798,407 @@ bool showComposed(Box part, bool fresh) {
     part.include(c.pending);
     c.pending = Box();
     if (!composeWindow(onto.get(), part)) return false;
+#if MG_MOBILE_GRAPHICS
     window.show(window.user);
+#else
+    window.show(window.user, texture.get());
+#endif
+    return true;
+}
+
+/// Whether a frame handed over by `handle` at width x height is in the texture
+/// opened for the last one, so that the copy made for that one takes it: the
+/// same handle, and the same size. A texture's size never changes, so a frame
+/// of another size under a handle opened before is in another texture, which
+/// the handle names now; and CopyResource between textures that differ in size
+/// or format does nothing at all, so a copy of the old size would keep the
+/// frame before for good (issue #26 suspected it of a libGDX game whose
+/// surface grew after its first frames). Opened again, its copy is made after
+/// its own size and format. The handles Megler is given are ANGLE's
+/// pbuffers', and a pbuffer has one size, so a surface of another size comes
+/// with another handle (mg_java_gl.c makes a new pbuffer); this is the guard
+/// for a handle given again.
+bool sameTexture(void* had, int hadWidth, int hadHeight, void* handle, int width, int height) {
+    return had == handle && hadWidth == width && hadHeight == height;
+}
+
+/// A texture opened by its shared handle for frames said to be width x height: said once in the log when it is of another
+/// size, which the copy then follows (the frame is scaled to its place in any case).
+void noteOtherSize(const char* what, const D3D11_TEXTURE2D_DESC& desc, int width, int height) {
+    if (int(desc.Width) != width || int(desc.Height) != height)
+        note("gl-size", "%s's frames said to be %dx%d come in a texture of %ux%u: the copies are of the texture's size (said once)", what, width, height,
+             unsigned(desc.Width), unsigned(desc.Height));
+}
+
+/// megler_gfx_host.gl_content: the part of a layer's frames the app draws in, from the next frame on (framePart).
+void glContent(void*, int layer, int width, int height) {
+    if (layer < 0 || layer >= 8) return;
+    guarded("gl_content", [&] {
+        Composition& c = composition();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        Composition::Layer& l = c.layers[layer];
+        l.srcW = width > 0 && height > 0 ? width : 0;
+        l.srcH = width > 0 && height > 0 ? height : 0;
+    });
+}
+
+/// A frame of Mesa's ring drawn from its texture as it is: a bitmap over the texture, made once for its handle, is the layer's
+/// frame, and nothing is copied or waited for -- the core's ring draws into it again only two frames later (the copy cost
+/// the graphics processor, which is what holds the frames back, 2 MB read and written a frame at 960x540). False
+/// where Direct2D cannot draw from it (a keyed mutex, no shader resource, a typeless or other format): the layer's frames are
+/// copied from then on.
+bool directFrame(const GpuDevice* d, Composition::Layer& l, void* handle) {
+    State& s = G();
+    for (auto& d : l.direct)
+        if (d.first == handle) {
+            l.frame = d.second;
+            l.handle = handle;
+            ++s.glFrames;
+            return true;
+        }
+    Ref<ID3D11Texture2D> texture;
+    HRESULT hr = d->d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(texture.put()));
+    D3D11_TEXTURE2D_DESC desc = {};
+    if (SUCCEEDED(hr)) texture->GetDesc(&desc);
+    const bool usable = SUCCEEDED(hr) && !(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+                        (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    Ref<ID2D1Bitmap1> bitmap;
+    Ref<IDXGISurface> surface;
+    if (usable) hr = texture->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
+    if (usable && SUCCEEDED(hr))
+        hr = d->resource->CreateBitmapFromDxgiSurface(
+            surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
+            bitmap.put());
+    if (!usable || FAILED(hr) || !bitmap) {
+        note("gl-direct", "an OpenGL ES frame cannot be drawn from Mesa's texture as it is (format %u, bind 0x%X, misc 0x%X, 0x%08lX): copied, as before",
+             unsigned(desc.Format), unsigned(desc.BindFlags), unsigned(desc.MiscFlags), static_cast<unsigned long>(hr));
+        l.noDirect = true;
+        return false;
+    }
+    // (A new surface's ring: the textures of the one before let go of once there are more than its three and the next's.)
+    if (l.direct.size() >= 6) l.direct.erase(l.direct.begin(), l.direct.begin() + 3);
+    l.direct.emplace_back(handle, bitmap);
+    l.frame = bitmap;
+    l.handle = handle;
+    note("gl-direct-on", "OpenGL ES frames are drawn from Mesa's shared textures as they are (format %u, %ux%u): nothing copied", unsigned(desc.Format),
+         unsigned(desc.Width), unsigned(desc.Height));
+    ++s.glFrames;
+    return true;
+}
+
+/// A layer's new frame (gl_frame, window_frame), in the texture `handle` names, of width x height as the core said: drawn from
+/// that texture as it is where it is one of Mesa's ring that came again (directFrame), else -- ANGLE's, a texture new to the
+/// layer, a translucent layer's (translucentFrame), the flag gl-copy-frames -- opened by its shared handle, once, or once for
+/// each of a ring's textures, and copied into the layer's own (`copied`; `frame` draws whichever it is). The copy waited for
+/// where nothing else orders it, a ring's at the layer's next frame (turnCopied); with the flag gl-copy-frames at once.
+/// `copied`: the caller's query for the copies waited for at once. With the lock of whoever keeps `l`. False: it cannot be
+/// (said in the log).
+#if MG_MOBILE_GRAPHICS
+bool takeFrame(const GpuDevice* d, Composition::Layer& l, void* handle, int width, int height, Ref<ID3D11Query>& copied) {
+    State& s = G();
+#else
+bool takeFrame(const GpuDevice* d, Composition::Layer& l, void* handle, int width, int height, Ref<ID3D11Query>& copied, bool nativeRing) {
+    State& s = G();
+    const bool xbox = s.xboxSharedFrames;
+#endif
+    // Mesa's ring: its textures drawn from as they are (directFrame). A handle counts as the ring's once it has come before
+    // and another came between: a texture drawn into again at once (one surface's only texture, a new surface's first frame)
+    // never does, and is copied as ever. ANGLE's textures, and a translucent layer's (translucentFrame), are copied.
+    const bool turned = l.last && l.last != handle && std::find(l.seen.begin(), l.seen.end(), handle) != l.seen.end();
+    if (std::find(l.seen.begin(), l.seen.end(), handle) == l.seen.end()) {
+        if (l.seen.size() >= 8) l.seen.erase(l.seen.begin());
+        l.seen.push_back(handle);
+    }
+    l.last = handle;
+#if MG_MOBILE_GRAPHICS
+    if (turned && glFramesTopFirst() && !glCopyFrames() && !l.noDirect && !(l.flags & MEGLER_GL_TRANSLUCENT) && l.width == width &&
+#else
+    if (!xbox && turned && glFramesTopFirst() && !glCopyFrames() && !l.noDirect && !(l.flags & MEGLER_GL_TRANSLUCENT) && l.width == width &&
+#endif
+        l.height == height && directFrame(d, l, handle)) {
+        // (A copy of the ring's before this one, not waited for yet: waited for now, before the core draws into its texture.)
+        if (l.turnPending) {
+            Ref<ID3D11DeviceContext> context;
+            d->d3d->GetImmediateContext(context.put());
+            const uint64_t from = ticksNow();
+            GfxHost& host = GfxHost::shared();
+            ID3D11Query* const before = l.turnCopied[l.turnNext ^ 1].get();
+            while (before) {
+                host.lockDevice();
+#if MG_MOBILE_GRAPHICS
+                const HRESULT hr = context->GetData(before, nullptr, 0, 0);
+#else
+                const HRESULT hr = context->GetData(before, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+#endif
+                host.unlockDevice();
+                if (hr != S_FALSE || ticksToMs(ticksNow() - from) > 500.0) break;
+                SwitchToThread();
+            }
+            l.turnPending = false;
+        }
+        return true;
+    }
+    // Whether this frame's texture is one of the surface's that came before and comes again, in turn (the core's ring):
+    // only then is its copy not waited for. A texture new to the layer is waited for as ever -- ANGLE's of a surface made
+    // again at the same size among them, which ANGLE's device draws into again as soon as this returns.
+    bool inTurn = false;
+    if (l.handle != handle && l.shared && l.copied && l.copy && l.width == width && l.height == height) {
+        // Another of the same surface's textures, in turn: the one opened before, or opened now if it is of the same size.
+        Ref<ID3D11Texture2D> other;
+        for (auto& o : l.opened)
+            if (o.first == handle) other = o.second;
+#if MG_MOBILE_GRAPHICS
+        inTurn = bool(other);
+#else
+        inTurn = bool(other) && !xbox;
+#endif
+        if (!other) {
+            D3D11_TEXTURE2D_DESC have = {}, desc = {};
+            l.copy->GetDesc(&have);
+            if (SUCCEEDED(d->d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(other.put())))) {
+                other->GetDesc(&desc);
+                // (Of the copy's format too, a typeless one taken as the copy was made of it: CopyResource between formats
+                // does nothing.)
+                if (desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                if (desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                if (desc.Width != have.Width || desc.Height != have.Height || desc.Format != have.Format ||
+                    (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) || l.mutex || l.opened.size() >= 4)
+                    other.reset();
+                else
+                    l.opened.emplace_back(handle, other);
+            }
+        }
+        if (other) {
+            l.shared = other;
+            l.handle = handle;
+        }
+    }
+    if (!sameTexture(l.handle, l.width, l.height, handle, width, height) || !l.shared || !l.copied) {
+        Composition::reset(l);
+        HRESULT hr = d->d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(l.shared.put()));
+        if (FAILED(hr)) {
+            note("gl-shared", "an OpenGL ES surface's texture could not be opened by its shared handle (0x%08lX): the core composes the window",
+                 static_cast<unsigned long>(hr));
+            Composition::reset(l);
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc = {};
+        l.shared->GetDesc(&desc);
+        noteOtherSize("an OpenGL ES surface", desc, width, height);
+#if MG_MOBILE_GRAPHICS
+        if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+            l.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(l.mutex.put()));
+#else
+        if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
+            hr = l.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(l.mutex.put()));
+            if (FAILED(hr)) {
+                gpuFailed("querying an OpenGL ES texture's keyed mutex", hr, d);
+                Composition::reset(l);
+                return false;
+            }
+        }
+#endif
+        // (A texture made typeless, to be seen in more than one format, is copied into one of the format it is drawn in.)
+        if (desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+        hr = d->d3d->CreateTexture2D(&desc, nullptr, l.copy.put());
+        Ref<IDXGISurface> surface;
+        if (SUCCEEDED(hr)) hr = l.copy->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
+        if (SUCCEEDED(hr))
+            hr = d->resource->CreateBitmapFromDxgiSurface(
+                surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
+                l.copied.put());
+        if (FAILED(hr)) {
+            note("gl-frame", "an OpenGL ES frame of format %u cannot be drawn here (0x%08lX): the core composes the window", unsigned(desc.Format),
+                 static_cast<unsigned long>(hr));
+            Composition::reset(l);
+            return false;
+        }
+        l.handle = handle;
+        l.width = width;
+        l.height = height;
+        l.opened.emplace_back(handle, l.shared);
+    }
+#if MG_MOBILE_GRAPHICS
+    if (!copied) {
+        D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+        if (FAILED(d->d3d->CreateQuery(&query, copied.put()))) copied.reset();
+    }
+    // The query that ends this copy: the caller's (the composition's, the native window's), waited for below; for a texture
+    // of the ring in turn, the layer's own of the two in turn, waited for at its next frame. (Without one to be had, waited
+    // for at once as any other.)
+    ID3D11Query* ending = copied.get();
+#else
+    // Java can resume drawing into the same texture on return. Without a mutex, a
+    // timed-out copy would still be reading it. The native ring can retire that texture.
+    if (xbox && !l.mutex && !nativeRing) {
+        note("gl-xbox-share", "an Xbox OpenGL ES layer uses readback because its texture has no keyed mutex");
+        return false;
+    }
+    if (!copied && !l.mutex) {
+        D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+        if (FAILED(d->d3d->CreateQuery(&query, copied.put()))) copied.reset();
+    }
+    // The query that ends this copy: the caller's (the composition's, the native window's), waited for below; for a texture
+    // of the ring in turn, the layer's own of the two in turn, waited for at its next frame. (Without one to be had, waited
+    // for at once as any other.)
+    ID3D11Query* ending = l.mutex ? nullptr : copied.get();
+#endif
+    if (inTurn) {
+        Ref<ID3D11Query>& q = l.turnCopied[l.turnNext];
+        if (!q) {
+            D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+            if (FAILED(d->d3d->CreateQuery(&query, q.put()))) q.reset();
+        }
+        if (q) ending = q.get();
+        else inTurn = false;
+    }
+#if MG_MOBILE_GRAPHICS
+    Ref<ID3D11DeviceContext> context;
+    d->d3d->GetImmediateContext(context.put());
+    const uint64_t from = ticksNow();
+    GfxHost& host = GfxHost::shared();
+    host.lockDevice();
+    if (l.mutex) {
+        // (Half a second at the most: the core has released it before calling, so it is there at once.)
+        const HRESULT got = l.mutex->AcquireSync(0, 500);
+        if (got != S_OK) {
+            host.unlockDevice();
+            note("gl-mutex", "an OpenGL ES surface's keyed mutex was not to be had (0x%08lX): its frame is not taken", static_cast<unsigned long>(got));
+            return false;
+        }
+    }
+    context->CopyResource(l.copy.get(), l.shared.get());
+    if (ending) context->End(ending);
+    if (l.mutex) l.mutex->ReleaseSync(0);
+    context->Flush();
+    host.unlockDevice();
+    // A query waited for, half a second at the most; whether it was done when first asked.
+    const auto wait = [&](ID3D11Query* query) {
+        bool first = true, done = false;
+        while (query) {
+            host.lockDevice();
+            const HRESULT hr = context->GetData(query, nullptr, 0, 0);
+            host.unlockDevice();
+            if (hr != S_FALSE) {
+                done = first;
+                break;
+            }
+            first = false;
+            if (ticksToMs(ticksNow() - from) > 500.0) {
+                note("gl-wait", "a copy of an OpenGL ES frame was not done after half a second: not waited for any longer (said once)");
+                break;
+            }
+            SwitchToThread();
+        }
+        return done;
+#else
+    if (xbox && !l.mutex && !ending) {
+        note("gl-xbox-query", "an Xbox OpenGL ES frame uses readback because no copy query could be created");
+        return false;
+    }
+    Ref<ID3D11DeviceContext> context;
+    d->d3d->GetImmediateContext(context.put());
+    const uint64_t from = ticksNow();
+    GfxHost& host = GfxHost::shared();
+    // Direct2D only draws from l.copy. Wait for ownership of l.shared before locking the drawing device.
+    if (l.mutex) {
+        const HRESULT got = l.mutex->AcquireSync(0, 500);
+        if (got != S_OK) {
+            note("gl-mutex", "an OpenGL ES surface's keyed mutex was not to be had (0x%08lX): its frame is not taken", static_cast<unsigned long>(got));
+            // An abandoned mutex invalidates the resource. A timeout leaves the previous copy valid.
+            if (got == WAIT_ABANDONED) Composition::reset(l);
+            if (FAILED(got)) gpuFailed("acquiring an OpenGL ES texture's keyed mutex", got, d);
+            return false;
+        }
+    }
+    host.lockDevice();
+    context->CopyResource(l.copy.get(), l.shared.get());
+    if (ending) context->End(ending);
+    context->Flush();
+    const HRESULT released = l.mutex ? l.mutex->ReleaseSync(0) : S_OK;
+    host.unlockDevice();
+    if (released != S_OK) {
+        // The queued copy may already have overwritten the bitmap another present would draw.
+        Composition::reset(l);
+        gpuFailed("releasing an OpenGL ES texture's keyed mutex", released, d);
+        return false;
+    }
+    // Poll without keeping the device locked between attempts.
+    const auto wait = [&](ID3D11Query* query, bool* immediate = nullptr) {
+        if (immediate) *immediate = true;
+        while (query) {
+            host.lockDevice();
+            const HRESULT hr = context->GetData(query, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            host.unlockDevice();
+            if (hr == S_OK) return true;
+            if (hr != S_FALSE) {
+                gpuFailed("checking an OpenGL ES frame copy", hr, d);
+                return false;
+            }
+            if (immediate) *immediate = false;
+            if (ticksToMs(ticksNow() - from) > 500.0) {
+                note("gl-wait", "a copy of an OpenGL ES frame was not done after half a second: not waited for any longer (said once)");
+                break;
+            }
+            SwitchToThread();
+        }
+        return false;
+#endif
+    };
+    // Without a mutex, the copy waited for: ANGLE's device may draw into its texture as soon as this returns. Not for a
+    // texture of the core's ring that came again (inTurn), drawn into again only one frame from now; but the copy out of
+    // the ring's texture of the frame before, which the core makes the one its GL thread draws into next as this returns
+    // (ring_frame). Mesa's device and this one share no keyed mutex nor fence, and a copy queued behind this device's busy
+    // context -- the graphics processor not done with the picture before at most of the HP Elite x3's showings -- could
+    // read a texture Mesa was already drawing the next frame into. Done by then as a rule, when the wait costs nothing; how
+    // often it was not, the gfx line says (glTurnLate).
+#if MG_MOBILE_GRAPHICS
+    if (!l.mutex && (!inTurn || glCopyFrames())) wait(ending);
+    if (l.turnPending) {
+        // (After a copy waited for at once, the one before it on the same context is done too.)
+        if (inTurn) {
+            ++s.glTurnWaited;
+            if (!wait(l.turnCopied[l.turnNext ^ 1].get())) ++s.glTurnLate;
+#else
+    if (!l.mutex && (!inTurn || glCopyFrames()) && !wait(ending) && xbox) {
+        // The queued copy can still overwrite the layer's published bitmap. Drop it and its event query.
+        Composition::reset(l);
+        copied.reset();
+        return false;
+    }
+    if (l.turnPending) {
+        // (After a copy waited for at once, the one before it on the same context is done too.)
+        if (inTurn) {
+            ++s.glTurnWaited;
+            bool immediate;
+            if (!wait(l.turnCopied[l.turnNext ^ 1].get(), &immediate) || !immediate) ++s.glTurnLate;
+#endif
+        }
+        l.turnPending = false;
+    }
+    if (inTurn) {
+        l.turnPending = true;
+        l.turnNext ^= 1;
+    }
+    s.glWaitTicks += ticksNow() - from;
+    ++s.glFrames;
+    l.frame = l.copied;
+    return true;
+}
+
+/// An OpenGL ES frame handed over while the device is lost (gl_frame, window_frame): dropped, and said to be taken, so that
+/// the core goes on handing them here -- refused once, it composes the window itself for good, the frames read back --
+/// until a new device is made ("A lost device"). Refused once the device is given up on: the core's way is the one then.
+bool lostFrame() {
+    if (G().gaveUp.load()) return false;
+    note("gl-lost", "OpenGL ES frames that come while the graphics processor's device is lost are dropped until a new device is made (said once)");
     return true;
 }
 
@@ -4070,93 +5215,33 @@ bool showComposed(Box part, bool fresh) {
 /// back before it draws the next frame, which therefore lands after this
 /// copy on the graphics processor; so the copy is not waited for then (nor
 /// has the core finished the frame: it only flushed it).
+/// A frame of a texture that comes again in turn (the core's ring of Mesa's
+/// textures, which have no mutex) has its copy waited for at the layer's next
+/// frame instead, before the core lets the app draw into that texture again --
+/// where it is copied at all: on Mesa such a texture is drawn from as it is,
+/// nothing copied (takeFrame, directFrame; the flag gl-copy-frames copies it).
 /// The first frame may come before any view has been drawn: Direct2D and the
 /// graphics processor are started for it then, as for a canvas (refused, the
 /// core composes the window for good, the frames read back).
 bool glFrame(void*, int layer, void* handle, int width, int height) {
     State& s = G();
-    if (layer < 0 || layer >= 8 || !handle || width <= 0 || height <= 0 || !started() || !s.gpu || gpuGone()) return false;
+    if (layer < 0 || layer >= 8 || !handle || width <= 0 || height <= 0 || !started() || !s.gpu) return false;
+    if (gpuGone()) return lostFrame();
     bool taken = false;
     guarded("gl_frame", [&] {
         Composition& c = composition();
         std::lock_guard<std::mutex> lock(c.mutex);
+        if (!compositionOn(c, gpuDev())) {
+            taken = gpuGone() && lostFrame();
+            return;
+        }
         c.layered = true;
         Composition::Layer& l = c.layers[layer];
-        if (l.handle != handle || !l.shared || !l.frame) {
-            Composition::reset(l);
-            HRESULT hr = s.d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(l.shared.put()));
-            if (FAILED(hr)) {
-                note("gl-shared", "an OpenGL ES surface's texture could not be opened by its shared handle (0x%08lX): the core composes the window",
-                     static_cast<unsigned long>(hr));
-                Composition::reset(l);
-                return;
-            }
-            D3D11_TEXTURE2D_DESC desc = {};
-            l.shared->GetDesc(&desc);
-            if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
-                l.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(l.mutex.put()));
-            // (A texture made typeless, to be seen in more than one format, is copied into one of the format it is drawn in.)
-            if (desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            if (desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            hr = s.d3d->CreateTexture2D(&desc, nullptr, l.copy.put());
-            Ref<IDXGISurface> surface;
-            if (SUCCEEDED(hr)) hr = l.copy->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
-            if (SUCCEEDED(hr))
-                hr = s.gpuResource->CreateBitmapFromDxgiSurface(
-                    surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
-                    l.frame.put());
-            if (FAILED(hr)) {
-                note("gl-frame", "an OpenGL ES frame of format %u cannot be drawn here (0x%08lX): the core composes the window", unsigned(desc.Format),
-                     static_cast<unsigned long>(hr));
-                Composition::reset(l);
-                return;
-            }
-            l.handle = handle;
-        }
-        if (!c.copied) {
-            D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
-            if (FAILED(s.d3d->CreateQuery(&query, c.copied.put()))) c.copied.reset();
-        }
-        Ref<ID3D11DeviceContext> context;
-        s.d3d->GetImmediateContext(context.put());
-        const uint64_t from = ticksNow();
-        GfxHost& host = GfxHost::shared();
-        host.lockDevice();
-        if (l.mutex) {
-            // (Half a second at the most: the core has released it before calling, so it is there at once.)
-            const HRESULT got = l.mutex->AcquireSync(0, 500);
-            if (got != S_OK) {
-                host.unlockDevice();
-                note("gl-mutex", "an OpenGL ES surface's keyed mutex was not to be had (0x%08lX): its frame is not taken", static_cast<unsigned long>(got));
-                return;
-            }
-        }
-        context->CopyResource(l.copy.get(), l.shared.get());
-        if (c.copied) context->End(c.copied.get());
-        if (l.mutex) l.mutex->ReleaseSync(0);
-        context->Flush();
-        host.unlockDevice();
-        // Without a mutex, the copy waited for, half a second at the most: ANGLE's device may draw into its texture as soon as
-        // this returns.
-        while (c.copied && !l.mutex) {
-            host.lockDevice();
-            const HRESULT hr = context->GetData(c.copied.get(), nullptr, 0, 0);
-            host.unlockDevice();
-            if (hr != S_FALSE) break;
-            if (ticksToMs(ticksNow() - from) > 500.0) {
-                note("gl-wait", "a copy of an OpenGL ES frame was not done after half a second: not waited for any longer (said once)");
-                break;
-            }
-            SwitchToThread();
-        }
-        s.glWaitTicks += ticksNow() - from;
-        ++s.glFrames;
+#if MG_MOBILE_GRAPHICS
+        if (!takeFrame(c.dev, l, handle, width, height, c.copied)) return;
+#else
+        if (!takeFrame(c.dev, l, handle, width, height, c.copied, false)) return;
+#endif
         taken = true;
         if (c.haveViews && !l.rect.empty()) {
             Box part = l.rect;
@@ -4164,6 +5249,109 @@ bool glFrame(void*, int layer, void* handle, int width, int height) {
         }
     });
     return taken;
+}
+
+/// megler_gfx_host.window_frame: a frame of a window that is native code's OpenGL ES surface alone (a NativeActivity's, on
+/// Mesa), in the shared texture of one of the core's pbuffers, which take turns. Copied out as a layer's frame is
+/// (takeFrame: Mesa's texture is R8G8B8A8, the swap chain's buffers B8G8R8A8, so it is drawn, not copied, into them), and
+/// drawn, scaled to the whole window and turned over as the window host has its pictures, into the swap chain's back buffer
+/// -- or, before there is one of this size (the first frame, which makes the swap chain), into the window host's target --
+#if MG_MOBILE_GRAPHICS
+/// and shown. Nothing read back, nothing waited for but the copy where no ring orders it. False: the core reads its frames
+/// back and hands them to present_pixels, as without this.
+#else
+/// and shown. On Xbox the copy must complete before the frame is accepted. False: the core reads its frames back and
+/// hands them to present_pixels.
+#endif
+bool windowFrame(void*, void* handle, int width, int height) {
+    State& s = G();
+    if (!handle || width <= 0 || height <= 0 || !started() || !s.gpu) return false;
+    if (gpuGone()) return lostFrame();
+    bool shown = false;
+    guarded("window_frame", [&] {
+        NativeWindow& n = nativeWindow();
+        std::lock_guard<std::mutex> lock(n.mutex);
+        if (!nativeWindowOn(n, gpuDev())) {
+            shown = gpuGone() && lostFrame();
+            return;
+        }
+        const GpuDevice* const d = n.dev;
+        GfxHost::Window window;
+        {
+            std::lock_guard<std::mutex> windowLock(s.windowMutex);
+            window = s.window;
+        }
+        if (!window.target || !window.show) return;
+        s.presentThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        const uint64_t from = ticksNow();
+#if MG_MOBILE_GRAPHICS
+        if (!takeFrame(d, n.layer, handle, width, height, n.copied)) return;
+        int age = 0;
+        ID3D11Texture2D* back = window.back && window.showBack ? window.back(window.user, width, height, &age) : nullptr;
+        if (!back) releaseBack();
+        bool fresh = false;
+        Ref<ID2D1Bitmap1> onto;
+        if (back) {
+            onto = backBitmapFor(d, back, &fresh);
+        } else {
+            ID3D11Texture2D* texture = window.target(window.user, width, height);
+            if (!texture) return;
+            onto = windowBitmapFor(d, texture, &fresh);
+#else
+        if (!takeFrame(d, n.layer, handle, width, height, n.copied, true)) return;
+        int age = 0;
+        ID3D11Texture2D* back = window.back && window.showBack ? window.back(window.user, width, height, &age) : nullptr;
+        if (!back) releaseBack();
+        bool fresh = false;
+        Ref<ID3D11Texture2D> texture;
+        Ref<ID2D1Bitmap1> onto;
+        if (back) {
+            onto = backBitmapFor(d, back, &fresh);
+        } else {
+            texture.attach(window.target(window.user, width, height));
+            if (!texture) return;
+            onto = windowBitmapFor(d, texture.get(), &fresh);
+#endif
+        }
+        if (!onto || !gpuCurrent(d)) return;
+        if (!n.dc) {
+            const HRESULT hr = d->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, n.dc.put());
+            if (FAILED(hr)) {
+                gpuFailed("ID2D1Device::CreateDeviceContext", hr, d);
+                n.dc.reset();
+                return;
+            }
+        }
+        ID2D1DeviceContext* dc = n.dc.get();
+        dc->SetTarget(onto.get());
+        dc->BeginDraw();
+        D2D1_RECT_F src;
+        drawFrameAt(dc, n.layer.frame.get(), boxOf(0, 0, width, height), height, framePart(n.layer, n.layer.frame.get(), src));
+        dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        const HRESULT hr = dc->EndDraw();
+        dc->SetTarget(nullptr);
+        if (FAILED(hr)) {
+            gpuFailed("ID2D1DeviceContext::EndDraw", hr, d);
+            return;
+        }
+        if (n.frames++ == 0)
+            say("a %dx%d window of native code's OpenGL ES is shown from its shared textures (window_frame): nothing read back", width, height);
+        if (back) {
+            if (n.straight++ == 0) say("its frames go straight into the swap chain's buffers");
+            s.windowDirect = true;
+            window.showBack(window.user);
+        } else {
+#if MG_MOBILE_GRAPHICS
+            window.show(window.user);
+#else
+            window.show(window.user, texture.get());
+#endif
+        }
+        ++s.shown;
+        s.showTicks += ticksNow() - from;
+        shown = true;
+    });
+    return shown;
 }
 
 // MARK: Pictures kept on the graphics processor for views to draw (megler_gfx_host.texture_frame, draw_texture)
@@ -4187,10 +5375,12 @@ bool textureFrame(void*, int id, void* handle, int width, int height) {
     bool taken = false;
     guarded("texture_frame", [&] {
         std::lock_guard<std::mutex> lock(k.mutex);
+        if (!keptOn(k, gpuDev())) return;
+        const GpuDevice* const d = k.dev;
         KeptTextures::Texture& t = k.byId[id];
-        if (t.handle != handle || !t.shared || !t.frame || t.topFirst) {
+        if (!sameTexture(t.handle, t.width, t.height, handle, width, height) || !t.shared || !t.frame || t.topFirst) {
             t = KeptTextures::Texture{};
-            HRESULT hr = s.d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(t.shared.put()));
+            HRESULT hr = d->d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(t.shared.put()));
             if (FAILED(hr)) {
                 note("texture-shared", "a TextureView's OpenGL ES texture could not be opened by its shared handle (0x%08lX): its frames are read back",
                      static_cast<unsigned long>(hr));
@@ -4199,8 +5389,25 @@ bool textureFrame(void*, int id, void* handle, int width, int height) {
             }
             D3D11_TEXTURE2D_DESC desc = {};
             t.shared->GetDesc(&desc);
+            noteOtherSize("a TextureView", desc, width, height);
+#if MG_MOBILE_GRAPHICS
             if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
                 t.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(t.mutex.put()));
+#else
+            if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
+                hr = t.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(t.mutex.put()));
+                if (FAILED(hr)) {
+                    gpuFailed("querying a TextureView's keyed mutex", hr, d);
+                    k.byId.erase(id);
+                    return;
+                }
+            }
+            if (s.xboxSharedFrames && !t.mutex) {
+                note("texture-xbox-share", "an Xbox TextureView uses readback because its texture has no keyed mutex");
+                k.byId.erase(id);
+                return;
+            }
+#endif
             if (desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             if (desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             desc.MipLevels = 1;
@@ -4209,11 +5416,11 @@ bool textureFrame(void*, int id, void* handle, int width, int height) {
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
-            hr = s.d3d->CreateTexture2D(&desc, nullptr, t.copy.put());
+            hr = d->d3d->CreateTexture2D(&desc, nullptr, t.copy.put());
             Ref<IDXGISurface> surface;
             if (SUCCEEDED(hr)) hr = t.copy->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
             if (SUCCEEDED(hr))
-                hr = s.gpuResource->CreateBitmapFromDxgiSurface(
+                hr = d->resource->CreateBitmapFromDxgiSurface(
                     surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f),
                     t.frame.put());
             if (FAILED(hr)) {
@@ -4223,15 +5430,18 @@ bool textureFrame(void*, int id, void* handle, int width, int height) {
                 return;
             }
             t.handle = handle;
+            t.width = width;
+            t.height = height;
         }
         if (!t.mutex && !k.copied) {
             D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
-            if (FAILED(s.d3d->CreateQuery(&query, k.copied.put()))) k.copied.reset();
+            if (FAILED(d->d3d->CreateQuery(&query, k.copied.put()))) k.copied.reset();
         }
         Ref<ID3D11DeviceContext> context;
-        s.d3d->GetImmediateContext(context.put());
+        d->d3d->GetImmediateContext(context.put());
         GfxHost& host = GfxHost::shared();
         const uint64_t from = ticksNow();
+#if MG_MOBILE_GRAPHICS
         host.lockDevice();
         if (t.mutex) {
             const HRESULT got = t.mutex->AcquireSync(0, 500);
@@ -4251,6 +5461,35 @@ bool textureFrame(void*, int id, void* handle, int width, int height) {
         while (!t.mutex && k.copied) {
             host.lockDevice();
             const HRESULT hr = context->GetData(k.copied.get(), nullptr, 0, 0);
+#else
+        // Direct2D only draws from t.copy. Wait for ownership of t.shared before locking the drawing device.
+        if (t.mutex) {
+            const HRESULT got = t.mutex->AcquireSync(0, 500);
+            if (got != S_OK) {
+                note("texture-mutex", "a TextureView's OpenGL ES texture's keyed mutex was not to be had (0x%08lX): its frame is not taken",
+                     static_cast<unsigned long>(got));
+                if (got == WAIT_ABANDONED) k.byId.erase(id);
+                if (FAILED(got)) gpuFailed("acquiring a TextureView's keyed mutex", got, d);
+                return;
+            }
+        }
+        host.lockDevice();
+        context->CopyResource(t.copy.get(), t.shared.get());
+        if (!t.mutex && k.copied) context->End(k.copied.get());
+        context->Flush();
+        const HRESULT released = t.mutex ? t.mutex->ReleaseSync(0) : S_OK;
+        host.unlockDevice();
+        if (released != S_OK) {
+            // A later draw must not use the bitmap that this failed handoff just wrote to.
+            k.byId.erase(id);
+            gpuFailed("releasing a TextureView's keyed mutex", released, d);
+            return;
+        }
+        // Without a mutex, the copy waited for, half a second at the most: ANGLE may draw into its texture as soon as this returns.
+        while (!t.mutex && k.copied) {
+            host.lockDevice();
+            const HRESULT hr = context->GetData(k.copied.get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+#endif
             host.unlockDevice();
             if (hr != S_FALSE || ticksToMs(ticksNow() - from) > 500.0) break;
             SwitchToThread();
@@ -4262,20 +5501,27 @@ bool textureFrame(void*, int id, void* handle, int width, int height) {
 }
 
 /// megler_gfx_host.draw_texture: the id's last frame drawn into the canvas, into (l, t, r, b) under its matrix and clip, the
-/// right way up (its rows are bottom first), smoothly, at `alpha`. On a canvas drawn in memory nothing is drawn (said once).
+/// right way up (its rows are bottom first; top first for a video's and for Mesa's), smoothly, at `alpha`. On a canvas drawn
+/// in memory nothing is drawn (said once).
 void drawTexture(void*, void* canvas, int id, float l, float t, float r, float b, int alpha) {
     Canvas* cv = canvasOf(canvas);
     if (!cv || id <= 0 || !sane(l, t, r, b) || !(r > l) || !(b > t)) return;
     guarded("draw_texture", [&] {
         Ref<ID2D1Bitmap1> frame;
         bool topFirst = false;
+        int frameWidth = 0, frameHeight = 0; // an OpenGL ES frame's size as the core said it (glFramePart), not a video's
         {
             KeptTextures& k = keptTextures();
             std::lock_guard<std::mutex> lock(k.mutex);
             const auto found = k.byId.find(id);
-            if (found != k.byId.end() && found->second.have) {
+            // (Only what is kept on the device the canvas draws with: one lost and replaced has nothing for the other's contexts.)
+            if (found != k.byId.end() && found->second.have && (!cv->gc || k.dev == cv->gc->dev)) {
                 frame = found->second.frame;
                 topFirst = found->second.topFirst;
+                if (!topFirst) {
+                    frameWidth = found->second.width;
+                    frameHeight = found->second.height;
+                }
             }
         }
         if (!frame) return;
@@ -4297,9 +5543,10 @@ void drawTexture(void*, void* canvas, int id, float l, float t, float r, float b
         // no turn): the window is composed of the picture and the views over it, as of an OpenGL ES view's frames, and here
         // the views get a hole where it shows. A new picture then needs the views neither drawn again nor shown from them,
         // only the composition (GfxHost::showVideoFrame), as a SurfaceView's surface on Android or a video's layer in
-        // Chromium. Its place is taken as the list is drawn, so it follows the view through a scroll that only moves it.
-        if (topFirst && alpha >= 255 && s.videoUnder && windowCanvas && target == &cv->base && !cv->clip().g && m._12 == 0.0f && m._21 == 0.0f &&
-            m._11 > 0.0f && m._22 > 0.0f) {
+        // Chromium. Its place is taken as the list is drawn, so it follows the view through a scroll that only moves it; it is
+        // the window's once this drawing of the views is shown (present), whose hole it is.
+        const bool straight = m._12 == 0.0f && m._21 == 0.0f && m._11 > 0.0f && m._22 > 0.0f;
+        if (topFirst && alpha >= 255 && s.videoUnder && windowCanvas && target == &cv->base && !cv->clip().g && straight) {
             Composition::Video v;
             v.id = id;
             v.rect.l = int(std::lround(l * m._11 + m._31));
@@ -4322,35 +5569,39 @@ void drawTexture(void*, void* canvas, int id, float l, float t, float r, float b
             Composition& c = composition();
             std::lock_guard<std::mutex> lock(c.mutex);
             c.layered = true;
-            // Drawn again where it was, the place keeps what the views left open for it before too: a drawing of a part of the
-            // window (a small view's animation over the video) clips the list to that part, and what it did not draw keeps the
-            // hole it had. Drawn elsewhere (moved), it is where it is now. Either way it is over what the views drew before it.
-            v.seen = c.cycle;
+            // Taken for this drawing; present makes it the window's (takePlaces). Drawn twice in it, the place keeps what both
+            // left open where they are the same; else the later one's. Either way it is over what the views drew before it.
             v.order = ++c.videoOrder;
             bool known = false;
-            for (Composition::Video& w : c.videos) {
+            for (Composition::Video& w : c.placing) {
                 if (w.id != id) continue;
-                if (w.rect.l == v.rect.l && w.rect.t == v.rect.t && w.rect.r == v.rect.r && w.rect.b == v.rect.b) {
-                    v.clip.include(w.clip);
-                } else {
-                    c.pending.include(w.clip);
-                }
+                if (w.rect.l == v.rect.l && w.rect.t == v.rect.t && w.rect.r == v.rect.r && w.rect.b == v.rect.b) v.clip.include(w.clip);
                 w = v;
                 known = true;
             }
-            if (!known) c.videos.push_back(v);
-            c.pending.include(v.clip);
-            ++s.videosPlaced;
+            if (!known) c.placing.push_back(v);
+            ++s.videoCount[State::videoPlaced];
             return;
         }
-        // (Drawn among the views: no longer under them, if it was.)
-        if (topFirst) forgetVideo(id);
+        // Drawn among the views. On the window's canvas the video is no longer under them once this drawing is shown: present
+        // gives up a video the drawing did not place where it drew. Not before, as the views shown until then have its hole.
+        // On another canvas nothing of the window changes: a bitmap an app draws a view into (a snapshot for an animation,
+        // TextureView.getBitmap's) while the view itself draws the video under the window's views. That drawing once took
+        // the video from under them at once, and the window composed before its view drew it again showed the hole empty.
+        if (topFirst)
+            ++s.videoCount[!s.videoUnder ? State::videoAmongFlag : !windowCanvas ? State::videoAmongOther : target != &cv->base ? State::videoAmongLayer
+                           : alpha < 255 ? State::videoAmongAlpha : cv->clip().g ? State::videoAmongShape : State::videoAmongTurned];
         target->useClip(cv->clip());
-        const Matrix3x2F turned = topFirst ? cv->matrix : Matrix3x2F::Scale(1.0f, -1.0f, D2D1::Point2F(0.0f, (t + b) / 2.0f)) * cv->matrix;
+        // An OpenGL ES picture is turned over, its rows bottom first -- but Mesa's, whose rows come top first as a video's do
+        // (glFramesTopFirst): a TextureView's frames and the WebView's pages of an app set to Mesa.
+        const bool upright = topFirst || glFramesTopFirst();
+        const Matrix3x2F turned = upright ? cv->matrix : Matrix3x2F::Scale(1.0f, -1.0f, D2D1::Point2F(0.0f, (t + b) / 2.0f)) * cv->matrix;
         target->setMatrix(turned);
         target->rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         const D2D1_RECT_F onto = D2D1::RectF(l, t, r, b);
-        target->rt->DrawBitmap(frame.get(), &onto, float(std::max(0, std::min(255, alpha))) / 255.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+        D2D1_RECT_F framePart;
+        target->rt->DrawBitmap(frame.get(), &onto, float(std::max(0, std::min(255, alpha))) / 255.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                               glFramePart(frame.get(), frameWidth, frameHeight, framePart));
         target->setMatrix(cv->matrix);
         Ink ink;
         ink.kind = Ink::rectangle;
@@ -4401,11 +5652,12 @@ void glPlace(void*, int layer, int x, int y, int width, int height, int flags) {
 /// thread back.
 bool present(void*, void* canvas, int x, int y, int width, int height) {
     Canvas* cv = canvasOf(canvas);
-    if (!cv || !cv->gc || !cv->base.gc || gpuGone()) return false;
+    if (!cv || !cv->gc || !cv->base.gc || !gpuCurrent(cv->gc->dev)) return false;
     noteDrawing();
     bool shown = false;
     guarded("present", [&] {
         State& s = G();
+        const GpuDevice* const d = cv->gc->dev;
         s.presentThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         GfxHost::Window window;
         {
@@ -4420,6 +5672,7 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
             base.upload(base.memAhead);
             base.memAhead = Box();
         }
+        if (s.traceTextGpu.load(std::memory_order_relaxed)) watchedPresent(*cv);
         Box part;
         part.l = x;
         part.t = y;
@@ -4433,10 +5686,11 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
             Composition& comp = composition();
             std::lock_guard<std::mutex> lock(comp.mutex);
             if (comp.layered) {
+                if (!compositionOn(comp, d)) return;
                 cv->gc->finish(State::endCompose);
                 bool fresh = false;
                 if (!comp.views || comp.width != cv->memoryW || comp.height != cv->memoryH) {
-                    comp.views = gpuBitmap(cv->memoryW, cv->memoryH, D2D1_BITMAP_OPTIONS_NONE);
+                    comp.views = gpuBitmap(d, cv->memoryW, cv->memoryH, D2D1_BITMAP_OPTIONS_NONE);
                     comp.width = cv->memoryW;
                     comp.height = cv->memoryH;
                     fresh = true;
@@ -4448,26 +5702,18 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
                     s.windowCanvas = cv->serial;
                 }
                 if (fresh) part = base.bounds();
-                // A video under the views that this drawing of them did not draw where it drew is no longer there (its view
-                // scrolled away, or was hidden): every view in a part drawn again is drawn again, its TextureView too. It no
-                // longer goes under them, nor over another video put there since.
-                for (size_t i = comp.videos.size(); i-- > 0;) {
-                    const Composition::Video& v = comp.videos[i];
-                    Box both = v.clip;
-                    both.intersect(part);
-                    if (v.seen == comp.cycle || both.empty()) continue;
-                    comp.pending.include(v.clip);
-                    comp.videos.erase(comp.videos.begin() + std::ptrdiff_t(i));
-                }
-                comp.cycle++;
+                // The videos under the views where this drawing of them put them, as the views get their holes.
+                takePlaces(comp, part);
                 const D2D1_POINT_2U at = D2D1::Point2U(UINT32(part.l), UINT32(part.t));
                 const D2D1_RECT_U source = D2D1::RectU(UINT32(part.l), UINT32(part.t), UINT32(part.r), UINT32(part.b));
                 const HRESULT hr = comp.views->CopyFromBitmap(&at, base.gpu.get(), &source);
                 if (FAILED(hr)) {
-                    gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr);
+                    gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr, d);
                     return;
                 }
                 comp.haveViews = true;
+                // (What was found of the views' alpha over a frame is of the picture before: looked at again, showStraight.)
+                comp.viewsVersion++;
                 if (!showComposed(part, fresh)) return;
                 base.window = true;
                 ++s.shown;
@@ -4485,17 +5731,28 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
         if (!back) releaseBack();
         const bool direct = back != nullptr;
         bool fresh = false;
+#if MG_MOBILE_GRAPHICS
         Ref<ID2D1Bitmap1> onto;
         if (direct) {
-            onto = targetBitmapFor(back, &fresh, s.backBitmap, s.backTexture);
+            onto = backBitmapFor(d, back, &fresh);
         } else {
             ID3D11Texture2D* texture = window.target(window.user, cv->memoryW, cv->memoryH);
             if (!texture) return;
-            onto = windowBitmapFor(texture, &fresh);
+            onto = windowBitmapFor(d, texture, &fresh);
+#else
+        Ref<ID3D11Texture2D> texture;
+        Ref<ID2D1Bitmap1> onto;
+        if (direct) {
+            onto = backBitmapFor(d, back, &fresh);
+        } else {
+            texture.attach(window.target(window.user, cv->memoryW, cv->memoryH));
+            if (!texture) return;
+            onto = windowBitmapFor(d, texture.get(), &fresh);
+#endif
             // (Pictures that went straight into the swap chain's buffers are not in the target: it gets the whole picture.)
             if (s.windowDirect.exchange(false)) fresh = true;
         }
-        if (!onto || gpuGone()) return;
+        if (!onto || !gpuCurrent(d)) return;
         // A texture not drawn into before (the first picture, another size, a window made again), or another canvas than the
         // one shown last (a new bitmap for the screen), gets the whole picture.
         {
@@ -4542,6 +5799,12 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
         s.endTicks += took;
         s.endsBy[State::endPresent]++;
         s.endTicksBy[State::endPresent] += took;
+        // The layers this frame restored were laid from in what that handed over: their bitmaps go to be kept for the next
+        // ones now. They stayed in the context before, which finish then found not drawing, so every layer of every frame
+        // shown so held a bitmap of its own for good: Top Reader's pages, a few dozen layers each 5 s as they were turned,
+        // came to 1358 such bitmaps in 647 MB on a Lumia 550 in seven minutes, and Windows ended the app at its 390 MB
+        // limit (0.1.0.734).
+        g.handedOver();
         if (direct) {
             // No context keeps the buffer as its target between pictures: resizing the swap chain's buffers wants every
             // reference to them gone.
@@ -4549,14 +5812,18 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
             g.target = nullptr;
         }
         if (FAILED(hr)) {
-            gpuFailed("ID2D1DeviceContext::EndDraw", hr);
+            gpuFailed("ID2D1DeviceContext::EndDraw", hr, d);
             return;
         }
         if (direct) {
             s.windowDirect = true;
             window.showBack(window.user);
         } else {
+#if MG_MOBILE_GRAPHICS
             window.show(window.user);
+#else
+            window.show(window.user, texture.get());
+#endif
         }
         base.window = true;
         ++s.shown;
@@ -5118,12 +6385,15 @@ constexpr int64_t sharedFromPixels = 256 * 256;
 /// larger than half of it (six million pixels) is not kept: the part drawn
 /// is copied for each drawing, as in memory.
 constexpr uint64_t keptBudget = 48ull << 20;
+/// What they may hold now: keptBudget, or less while the addresses run short (gpuTrimForAddresses).
+std::atomic<uint64_t> keptBudgetNow{keptBudget};
 
 /// Room for `bytes` more among the kept bitmaps, plain and tinted: the least
 /// recently drawn go. Under keptMutex.
 void makeRoomForKept(uint64_t bytes) {
     State& s = G();
-    while (s.keptBytes + bytes > keptBudget && (!s.kept.empty() || !s.tinted.empty())) {
+    const uint64_t budget = keptBudgetNow.load(std::memory_order_relaxed);
+    while (s.keptBytes + bytes > budget && (!s.kept.empty() || !s.tinted.empty())) {
         auto oldest = s.kept.begin();
         for (auto it = s.kept.begin(); it != s.kept.end(); ++it)
             if (it->second.used < oldest->second.used) oldest = it;
@@ -5140,23 +6410,93 @@ void makeRoomForKept(uint64_t bytes) {
     }
 }
 
+/// The largest stretch of free addresses of the process, in MB.
+uint32_t largestFreeMb() {
+    MEMORY_BASIC_INFORMATION info;
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    uintptr_t at = uintptr_t(si.lpMinimumApplicationAddress), end = uintptr_t(si.lpMaximumApplicationAddress);
+    SIZE_T largest = 0;
+    while (at < end && VirtualQuery(reinterpret_cast<LPCVOID>(at), &info, sizeof(info)) == sizeof(info) && info.RegionSize) {
+        if (info.State == MEM_FREE && info.RegionSize > largest) largest = info.RegionSize;
+        at = uintptr_t(info.BaseAddress) + info.RegionSize;
+    }
+    return uint32_t(largest >> 20);
+}
+
+/*
+ * Addresses short. Qualcomm's Direct3D driver maps the graphics processor's memory into the process, write-combined, in
+ * blocks of 32 MB that it makes as the memory in use grows and never gives back: Facebook on the HP Elite x3 (0.1.0.950)
+ * had seven of them, 238 MB of its 2 GB of addresses -- the next made as its videos came on screen -- and a picture of
+ * 12 MB found no room once its largest free stretch was 7 MB. Of that memory, what Direct2D keeps of its textures for use
+ * again (48 MB at most), the core's bitmaps kept (48 MB) and the canvases' spare bitmaps (12 MB) are what nothing draws
+ * with now. While the largest free stretch of a 32-bit process is under 32 MB they are cut -- Direct2D's to 8 MB, the kept
+ * bitmaps to 16 MB, no spare ones -- so that what the app draws next finds room in the blocks there are rather than in a
+ * new one; as before once the stretch is 128 MB again -- not at 64, which the heap's tail given back makes it at once
+ * (core/src/artvm/mg_artvm.c), and whose room is for what found none then. Checked every 5 s while canvases are flushed
+ * (noteDrawing). The flag no-gpu-trim: never.
+ */
+void gpuTrimForAddresses() {
+    State& s = G();
+    if (sizeof(void*) != 4 || !s.addressTrim.load(std::memory_order_relaxed)) return;
+    GpuDevice* d = gpuDev();
+    if (!d || gpuGone()) return;
+    const uint32_t largest = largestFreeMb();
+    if (!s.trimmed && largest < 32) {
+        uint64_t keptWas, spare;
+        {
+            std::lock_guard<std::mutex> lock(s.gpuMutex);
+            s.trimmed = true;
+            spare = s.freeBytes;
+            s.freeTargets.clear();
+            s.freeReadables.clear();
+            s.freeBytes = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(s.keptMutex);
+            keptWas = s.keptBytes;
+            keptBudgetNow.store(16ull << 20, std::memory_order_relaxed);
+            makeRoomForKept(0);
+        }
+        if (d->d2dDevice) {
+            d->d2dDevice->SetMaximumTextureMemory(8ull << 20);
+            d->d2dDevice->ClearResources(0);
+        }
+        say("addresses short (the largest free stretch %u MB): what the graphics processor keeps for use again is cut -- the kept bitmaps "
+            "%.1f MB to 16 at most, Direct2D's own textures to 8 MB, %.1f MB of spare canvases' bitmaps let go of -- so that the driver "
+            "needs no new block of 32 MB (the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0,
+            double(spare) / 1048576.0);
+    } else if (s.trimmed && largest >= 128) {
+        {
+            std::lock_guard<std::mutex> lock(s.gpuMutex);
+            s.trimmed = false;
+        }
+        keptBudgetNow.store(keptBudget, std::memory_order_relaxed);
+        if (d->d2dDevice) d->d2dDevice->SetMaximumTextureMemory(48ull << 20);
+        say("addresses no longer short (the largest free stretch %u MB): the graphics processor keeps as before", unsigned(largest));
+    }
+}
+
+
 /// The core's bitmap through a paint's colour filter at the paint's alpha
 /// (each pixel what megler.h's filter makes of it, as bitmapCopy makes it), on
 /// the graphics processor and kept like the bitmap itself, under its id and
 /// what tinted it: an app's tinted icons, drawn every frame, are tinted and
 /// uploaded once. Null when it is not to be kept.
-Ref<ID2D1Bitmap1> keptTinted(const megler_gfx_image& image, const megler_gfx_paint& paint) {
+Ref<ID2D1Bitmap1> keptTinted(const GpuDevice* d, const megler_gfx_image& image, const megler_gfx_paint& paint) {
     State& s = G();
     Ref<ID2D1Bitmap1> out;
     const uint64_t bytes = uint64_t(image.width) * uint64_t(image.height) * 4;
-    if (!s.gpuResource || gpuGone() || !image.id || !image.pixels || bytes > keptBudget / 8 || UINT32(image.width) > s.gpuMaxSize ||
-        UINT32(image.height) > s.gpuMaxSize)
+    if (!d || !d->resource || !image.id || !image.pixels || bytes > keptBudget / 8 || UINT32(image.width) > d->maxSize ||
+        UINT32(image.height) > d->maxSize)
         return out;
     State::TintKey key = {image.id, paint.filter_color, paint.filter_mode, paint.color >> 24};
     std::lock_guard<std::mutex> lock(s.keptMutex);
+    // (Kept, and found, while `d` is the device drawn with: what a loss let go of is not filled again with the lost device's.)
+    if (!gpuCurrent(d)) return out;
     auto found = s.tinted.find(key);
     if (found != s.tinted.end()) {
-        if (found->second.version == image.version) {
+        if (found->second.version == image.version && found->second.dev == d) {
             found->second.used = ++s.keptClock;
             ++s.keptReused;
             return found->second.bitmap;
@@ -5172,12 +6512,12 @@ Ref<ID2D1Bitmap1> keptTinted(const megler_gfx_image& image, const megler_gfx_pai
         uint32_t* to = pixels.data() + size_t(y) * size_t(image.width);
         for (int x = 0; x < image.width; x++) to[x] = blended(paint.filter_mode, filter, faded(in[x], alpha));
     }
-    const HRESULT hr = s.gpuResource->CreateBitmap(
+    const HRESULT hr = d->resource->CreateBitmap(
         D2D1::SizeU(UINT32(image.width), UINT32(image.height)), pixels.data(), UINT32(image.width) * 4,
         D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f), out.put());
     s.uploadTicks += ticksNow() - from;
     if (FAILED(hr)) {
-        gpuFailed("ID2D1DeviceContext::CreateBitmap", hr);
+        gpuFailed("ID2D1DeviceContext::CreateBitmap", hr, d);
         out.reset();
         return out;
     }
@@ -5188,6 +6528,7 @@ Ref<ID2D1Bitmap1> keptTinted(const megler_gfx_image& image, const megler_gfx_pai
     entry.bitmap = out;
     entry.bytes = bytes;
     entry.used = ++s.keptClock;
+    entry.dev = d;
     s.keptBytes += bytes;
     return out;
 }
@@ -5196,17 +6537,19 @@ Ref<ID2D1Bitmap1> keptTinted(const megler_gfx_image& image, const megler_gfx_pai
 /// kept if its version is the image's, else uploaded now and kept, the least
 /// recently drawn going while the kept are over the budget. Null when it is
 /// not to be kept, or cannot be made.
-Ref<ID2D1Bitmap1> keptBitmap(const megler_gfx_image& image) {
+Ref<ID2D1Bitmap1> keptBitmap(const GpuDevice* d, const megler_gfx_image& image) {
     State& s = G();
     Ref<ID2D1Bitmap1> out;
     const uint64_t bytes = uint64_t(image.width) * uint64_t(image.height) * 4;
-    if (!s.gpuResource || gpuGone() || !image.id || !image.pixels || bytes > keptBudget / 2 || UINT32(image.width) > s.gpuMaxSize ||
-        UINT32(image.height) > s.gpuMaxSize)
+    if (!d || !d->resource || !image.id || !image.pixels || bytes > keptBudget / 2 || UINT32(image.width) > d->maxSize ||
+        UINT32(image.height) > d->maxSize)
         return out;
     std::lock_guard<std::mutex> lock(s.keptMutex);
+    // (Kept, and found, while `d` is the device drawn with: what a loss let go of is not filled again with the lost device's.)
+    if (!gpuCurrent(d)) return out;
     auto found = s.kept.find(image.id);
     if (found != s.kept.end()) {
-        if (found->second.version == image.version) {
+        if (found->second.version == image.version && found->second.dev == d) {
             found->second.used = ++s.keptClock;
             ++s.keptReused;
             return found->second.bitmap;
@@ -5215,12 +6558,12 @@ Ref<ID2D1Bitmap1> keptBitmap(const megler_gfx_image& image) {
         s.kept.erase(found);
     }
     const uint64_t from = ticksNow();
-    const HRESULT hr = s.gpuResource->CreateBitmap(
+    const HRESULT hr = d->resource->CreateBitmap(
         D2D1::SizeU(UINT32(image.width), UINT32(image.height)), image.pixels, UINT32(image.stride),
         D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f), out.put());
     s.uploadTicks += ticksNow() - from;
     if (FAILED(hr)) {
-        gpuFailed("ID2D1DeviceContext::CreateBitmap", hr);
+        gpuFailed("ID2D1DeviceContext::CreateBitmap", hr, d);
         out.reset();
         return out;
     }
@@ -5231,8 +6574,26 @@ Ref<ID2D1Bitmap1> keptBitmap(const megler_gfx_image& image) {
     entry.bitmap = out;
     entry.bytes = bytes;
     entry.used = ++s.keptClock;
+    entry.dev = d;
     s.keptBytes += bytes;
     return out;
+}
+
+/*
+ * The core's bitmap `id` no longer among the kept where what is kept of it is not `version`: a version a canvas's slot has
+ * taken over from (bitmapForDrawing), which no drawing asks of the kept again -- one asking for a newer one uploads that. A video's frames come in
+ * bitmaps that change as it plays (a SurfaceTexture's three, SurfaceTexture.meglerPostRgba): each was kept as first
+ * drawn, then drawn from a slot, and its first frame stayed among the kept, 3.5 MB at 720x1280, until 48 MB of them
+ * pushed it out. Facebook keeps a video's SurfaceTexture when its view goes, and the graphics driver's 32 MB blocks of
+ * write-combined memory grew 3 -> 5 -> 6 -> 7 as its feed's videos came (0.1.0.950, HP Elite x3), never given back.
+ */
+void forgetKept(uint32_t id, uint32_t version) {
+    State& s = G();
+    std::lock_guard<std::mutex> lock(s.keptMutex);
+    auto found = s.kept.find(id);
+    if (found == s.kept.end() || found->second.version == version) return;
+    s.keptBytes -= found->second.bytes;
+    s.kept.erase(found);
 }
 
 // Repeated versions of one large source should not allocate a GPU texture
@@ -5240,7 +6601,8 @@ Ref<ID2D1Bitmap1> keptBitmap(const megler_gfx_image& image) {
 // images may still be referenced by other contexts or long-lived shaders.
 Ref<ID2D1Bitmap1> bitmapForDrawing(Canvas& cv, const megler_gfx_image& image) {
     const uint64_t pixels = uint64_t(image.width) * uint64_t(image.height);
-    if (!image.id || pixels < 256 * 256 || pixels > (4u << 20) / 4) return keptBitmap(image);
+    const GpuDevice* const d = cv.gc ? cv.gc->dev : nullptr;
+    if (!image.id || pixels < 256 * 256 || pixels > (4u << 20) / 4) return keptBitmap(d, image);
     Canvas::Changing* slot = nullptr;
     for (Canvas::Changing& c : cv.changing)
         if (c.id == image.id && c.w == image.width && c.h == image.height) slot = &c;
@@ -5255,11 +6617,12 @@ Ref<ID2D1Bitmap1> bitmapForDrawing(Canvas& cv, const megler_gfx_image& image) {
         slot->w = image.width;
         slot->h = image.height;
         slot->used = ++cv.changingClock;
-        return keptBitmap(image);
+        return keptBitmap(d, image);
     }
     slot->used = ++cv.changingClock;
     if (slot->bitmap && slot->version == image.version) return slot->bitmap;
-    if (!slot->bitmap && slot->version == image.version) return keptBitmap(image);
+    if (!slot->bitmap && slot->version == image.version) return keptBitmap(d, image);
+    forgetKept(image.id, image.version);
     const uint64_t started = ticksNow();
     HRESULT hr;
     if (slot->bitmap) {
@@ -5279,7 +6642,7 @@ Ref<ID2D1Bitmap1> bitmapForDrawing(Canvas& cv, const megler_gfx_image& image) {
         return slot->bitmap;
     }
     slot->bitmap.reset();
-    return keptBitmap(image);
+    return keptBitmap(d, image);
 }
 
 /// The part `part` (whole pixels) of an image, `src` of it stretched onto
@@ -5303,7 +6666,7 @@ ID2D1ImageBrush* keptBrush(GpuContext& gc, ID2D1Bitmap1* kept, const Box& part, 
         const HRESULT hr = gc.dc->CreateImageBrush(kept, D2D1::ImageBrushProperties(within, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, interpolation),
                                                    D2D1::BrushProperties(opacity, placed), gc.imageBrush.put());
         if (FAILED(hr)) {
-            gpuFailed("ID2D1DeviceContext::CreateImageBrush", hr);
+            gpuFailed("ID2D1DeviceContext::CreateImageBrush", hr, gc.dev);
             gc.imageBrush.reset();
             return nullptr;
         }
@@ -5325,7 +6688,7 @@ bool gpuBitmapOn(Surface& s, Canvas& cv, const megler_gfx_image& image, const Bo
     const D2D1_INTERPOLATION_MODE interpolation = filterBitmap ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
     // (Through a filter the kept copy is the tinted one, the paint's alpha in it already.)
     const float opacity = filtered ? 1.0f : float(paint.color >> 24) / 255.0f;
-    Ref<ID2D1Bitmap1> kept = filtered ? keptTinted(image, paint) : bitmapForDrawing(cv, image);
+    Ref<ID2D1Bitmap1> kept = filtered ? keptTinted(cv.gc ? cv.gc->dev : nullptr, image, paint) : bitmapForDrawing(cv, image);
     const Clip& clip = cv.clip();
     const Box lands = coverOf(cv.matrix, dst[0], dst[1], dst[2], dst[3], 1);
     // Under a rounded rectangle's clip, a kept bitmap that reaches its corners (an album's cover in a rounded tile) is filled
@@ -5506,7 +6869,7 @@ bool drawCanvas(void*, void* canvas, void* source, const float* src, const float
     if (!cv || !from || cv == from || !src || !dst || !given) return false;
     bool drawn = false;
     guarded("draw_canvas", [&] {
-        if (!cv->gc || !from->gc || gpuGone() || !from->base.gpu) return;
+        if (!cv->gc || !from->gc || cv->gc->dev != from->gc->dev || !gpuCurrent(cv->gc->dev) || !from->base.gpu) return;
         for (const Level& level : from->levels) if (level.isLayer) return;
         // Subrectangles retain draw_bitmap's exact edge sampling fallback.
         if (src[0] != 0 || src[1] != 0 || src[2] != float(from->memoryW) || src[3] != float(from->memoryH)) return;
@@ -5656,11 +7019,13 @@ void* shaderBitmap(void*, const megler_gfx_image* image, int tile) {
             memcpy(s->pixels.data() + size_t(y) * size_t(image->width), static_cast<const uint8_t*>(image->pixels) + size_t(y) * size_t(image->stride),
                    size_t(image->width) * 4);
         if (drawingOnGpu()) {
-            if (Ref<ID2D1Bitmap1> kept = keptBitmap(*image)) {
-                const HRESULT hr = G().gpuResource->CreateBitmapBrush(
+            const GpuDevice* d = gpuDev();
+            if (Ref<ID2D1Bitmap1> kept = keptBitmap(d, *image)) {
+                const HRESULT hr = d->resource->CreateBitmapBrush(
                     kept.get(), D2D1::BitmapBrushProperties(s->extend, s->extend, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR), s->bitmapBrushes[1].put());
                 if (SUCCEEDED(hr)) s->brushes[1] = Ref<ID2D1Brush>(s->bitmapBrushes[1]);
                 else s->bitmapBrushes[1].reset();
+                s->brushDev = d;
             }
         }
         if (!s->brushFor(drawingOnGpu())) return;
@@ -6191,6 +7556,11 @@ struct Shaped {
     std::vector<TextRun> runs;   // with a colour glyph's layers in place of the glyph
     std::vector<TextRun> plain;  // the same without them: for outlines, and for coverage
     bool coloured = false;
+    // The plain runs' outlines in the run's own coordinates (the baseline's start at 0, 0), made the first time its glyphs
+    // are filled as outlines on the graphics processor (drawGlyphs) and kept: a run is drawn again frame after frame.
+    mutable std::mutex outlineMutex;
+    mutable Ref<ID2D1Geometry> outline;
+    mutable bool outlineMade = false;
 };
 
 /// DirectWrite hands a layout's glyph runs to this, which keeps them.
@@ -6478,9 +7848,48 @@ void putShapedKey(const Shaped& shaped, std::vector<uint8_t>* key) {
     }
 }
 
+/*
+ * On the graphics processor glyphs of 64 px or more (the run's size through the matrix) are filled as their outlines, not
+ * drawn as glyph runs. Direct2D on the HP Elite x3's Adreno 530 (Windows 10 Mobile 15254) left such glyph runs out when
+ * other drawings shared their batch: Sberbank Online's PIN pad (0.1.0.787) showed none of its 105 px digits but the 1,
+ * and each digit was on the processor's picture as soon as its call ended in a batch of its own (the flag trace-text-gpu);
+ * a pressed key, scaled down, showed its own digit, and the user saw digits come on other keys now and then. Filled as
+ * outlines every digit is drawn, as Android draws text that big as paths. A run's outlines are made once
+ * (Shaped::outline). The flag gfx-text-outline fills every glyph on the processor so, gfx-text-glyph-runs none.
+ */
+constexpr float outlineFromPx = 64.0f;
+
+/// The run's outlines in its own coordinates, made the first time they are asked for and kept with it.
+Ref<ID2D1Geometry> outlineOf(const Shaped& shaped) {
+    std::lock_guard<std::mutex> lock(shaped.outlineMutex);
+    if (!shaped.outlineMade) {
+        shaped.outlineMade = true;
+        shaped.outline = glyphOutlines(shaped, Matrix3x2F::Identity());
+    }
+    return shaped.outline;
+}
+
+/// Whether the run's glyphs are filled as outlines onto `s` through `m` (the run's coordinates to the canvas's pixels).
+bool fillsOutline(const Surface& s, const Shaped& shaped, const Matrix3x2F& m, bool ownColours) {
+    if (!s.gc || (ownColours && shaped.coloured)) return false;
+    const int mode = G().textOutlines.load(std::memory_order_relaxed);
+    if (mode != 0) return mode == 1;
+    float em = 0;
+    for (const TextRun& run : shaped.plain) em = std::max(em, run.em);
+    return em * meanScale(m) >= outlineFromPx;
+}
+
 void drawGlyphs(Surface& s, const Ink& ink, const Matrix3x2F& world, ID2D1Brush* brush, bool ownColours, uint32_t alpha) {
     const Shaped& shaped = *ink.text;
-    s.setMatrix(ink.textMatrix * world);
+    const Matrix3x2F m = ink.textMatrix * world;
+    s.setMatrix(m);
+    if (fillsOutline(s, shaped, m, ownColours)) {
+        if (Ref<ID2D1Geometry> outline = outlineOf(shaped)) {
+            s.rt->SetAntialiasMode(ink.smooth ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE : D2D1_ANTIALIAS_MODE_ALIASED);
+            s.rt->FillGeometry(outline.get(), brush);
+            return;
+        }
+    }
     const std::vector<TextRun>& runs = ownColours ? shaped.runs : shaped.plain;
     for (const TextRun& run : runs) {
         const DWRITE_GLYPH_RUN glyphRun = glyphRunOf(run);
@@ -6523,6 +7932,191 @@ Ref<ID2D1Geometry> glyphOutlines(const Shaped& shaped, const Matrix3x2F& textMat
 
 // MARK: megler_gfx_host: text
 
+/// The flag trace-text (GfxHost::setTraceText): a short run of text (eight units at most) the first time it is drawn at a
+/// size, 120 lines at most -- laid out or not, its glyphs, where its ink lands and the clip's box in the canvas's pixels,
+/// whether the clip is a rounded rectangle the ink keeps off the corners of, how deep in saves and layers the canvas is.
+void traceText(Canvas& cv, const uint16_t* text, int count, const megler_gfx_paint& paint, const Shaped* shaped, const Ink* ink) {
+    State& s = G();
+    if (!s.traceText.load(std::memory_order_relaxed) || count > 8 || s.textTraced.load(std::memory_order_relaxed) >= 120) return;
+    std::string run;
+    for (int i = 0; i < count; i++) {
+        char unit[8];
+        if (text[i] >= 0x20 && text[i] < 0x7F && text[i] != '"') snprintf(unit, sizeof(unit), "%c", char(text[i]));
+        else snprintf(unit, sizeof(unit), "\\u%04x", unsigned(text[i]));
+        run += unit;
+    }
+    {
+        static std::set<std::string>* traced = new std::set<std::string>();
+        char sized[32];
+        snprintf(sized, sizeof(sized), "@%.1f", paint.text_size);
+        std::lock_guard<std::mutex> lock(s.logMutex);
+        if (!traced->insert(run + sized).second) return;
+    }
+    s.textTraced.fetch_add(1);
+    const Clip& clip = cv.clip();
+    int layers = 0;
+    for (const Level& level : cv.levels)
+        if (level.isLayer) layers++;
+    if (!shaped || !ink) {
+        say("text \"%s\" size %.1f: not laid out (%s), nothing drawn", run.c_str(), paint.text_size, shaped ? "no glyph runs" : "DirectWrite laid nothing out");
+        return;
+    }
+    size_t glyphs = 0;
+    for (const TextRun& r : shaped->plain) glyphs += r.glyphs.size();
+    const Box lands = inkCover(*ink, cv.matrix);
+    say("text \"%s\" size %.1f colour %08x: %zu glyph runs, %zu glyphs, %.1f wide; ink %d,%d to %d,%d; clip box %d,%d to %d,%d%s%s; %zu saves, %d of "
+        "them layers; %s",
+        run.c_str(), paint.text_size, paint.color, shaped->plain.size(), glyphs, shaped->width, lands.l, lands.t, lands.r, lands.b, clip.box.l, clip.box.t,
+        clip.box.r, clip.box.b, clip.g ? (clip.round ? ", a rounded rectangle" : ", a shape") : "", clip.round ? (clip.offCorners(lands) ? " the ink keeps off the corners of" : " whose corners the ink reaches") : "",
+        cv.levels.size() - 1, layers, drawsDirect(paint, nullptr, paint.style) ? "drawn by Direct2D" : "drawn another way (a mode or a shader)");
+}
+
+// MARK: The flag trace-text-gpu
+
+/*
+ * Sberbank Online's PIN pad (0.1.0.787 on the HP Elite x3) shows none of its big digits but the 1's while its canvases
+ * are drawn on the graphics processor, and every one of them with gfx-software. With the flag trace-text-gpu each run of
+ * eight units at most, 60 px or larger, drawn on the processor is said: the surface it went to, the clip and how it was
+ * put on, the matrix, its ink's box, and how many pixels of that box are light (each colour above 200) on the
+ * processor's picture before the call and after it. The box is then watched: an upload of the memory over it, and each
+ * of the canvas's next three presents, say its light pixels again. 400 lines at most.
+ */
+struct TextWatch {
+    std::string run;
+    Box box;
+    const Surface* surface = nullptr;
+    uint64_t canvas = 0;
+    int presentsLeft = 0;
+};
+std::mutex gTextWatchMutex;
+std::vector<TextWatch> gTextWatches;
+
+bool textGpuLine() { return G().textGpuLines.fetch_add(1) < 400; }
+
+std::string runText(const uint16_t* text, int count) {
+    std::string run;
+    for (int i = 0; i < count; i++) {
+        char unit[8];
+        if (text[i] >= 0x20 && text[i] < 0x7F && text[i] != '"') snprintf(unit, sizeof(unit), "%c", char(text[i]));
+        else snprintf(unit, sizeof(unit), "\\u%04x", unsigned(text[i]));
+        run += unit;
+    }
+    return run;
+}
+
+/// How many pixels of `box` (the canvas's pixels) are light on the surface's picture on the processor, read back through
+/// a bitmap of the box's size; -1 when it cannot be read. What the surface was drawing is ended first, as a read-back does.
+int lightPixels(Surface& s, Box box) {
+    box.intersect(s.bounds());
+    if (box.empty()) return 0;
+    if (!s.gc || !s.gpu || !gpuCurrent(s.gc->dev)) return -1;
+    s.gc->finish(State::endReadBack);
+    Ref<ID2D1Bitmap1> readable = takeBitmap(s.gc->dev, box.width(), box.height(), true);
+    if (!readable) return -1;
+    const D2D1_POINT_2U at = D2D1::Point2U(0, 0);
+    const D2D1_RECT_U part = D2D1::RectU(UINT32(box.l - s.ox), UINT32(box.t - s.oy), UINT32(box.r - s.ox), UINT32(box.b - s.oy));
+    int light = -1;
+    if (SUCCEEDED(readable->CopyFromBitmap(&at, s.gpu.get(), &part))) {
+        D2D1_MAPPED_RECT mapped = {};
+        if (SUCCEEDED(readable->Map(D2D1_MAP_OPTIONS_READ, &mapped)) && mapped.bits) {
+            light = 0;
+            for (int y = 0; y < box.height(); y++) {
+                const uint8_t* p = mapped.bits + size_t(y) * mapped.pitch;
+                for (int x = 0; x < box.width(); x++, p += 4)
+                    if (p[0] > 200 && p[1] > 200 && p[2] > 200) light++;
+            }
+            readable->Unmap();
+        }
+    }
+    giveBitmap(std::move(readable), true, s.gc->dev);
+    return light;
+}
+
+/// Whether this run is one the flag follows: short, big, and drawn now on the processor.
+bool watchesText(Canvas& cv, int count, const megler_gfx_paint& paint) {
+    State& s = G();
+    if (!s.traceTextGpu.load(std::memory_order_relaxed) || count > 8 || !(paint.text_size >= 60) || s.textGpuLines.load() >= 400) return false;
+    const Surface* target = cv.target();
+    return target && target->gc && target->gpu;
+}
+
+void traceTextGpu(Canvas& cv, const uint16_t* text, int count, const megler_gfx_paint& paint, const Box& box, int before) {
+    Surface* target = cv.target();
+    if (!target) return;
+    // (How the clip was put on, before the read-back takes it off.)
+    const int pushed = target->pushed;
+    const bool pushedLayer = target->pushedLayer;
+    const int after = lightPixels(*target, box);
+    const Clip& clip = cv.clip();
+    int layers = 0;
+    for (const Level& level : cv.levels)
+        if (level.isLayer) layers++;
+    const Matrix3x2F& m = cv.matrix;
+    const std::string run = runText(text, count);
+    char round[96] = "";
+    if (clip.round)
+        snprintf(round, sizeof(round), " (%.1f,%.1f to %.1f,%.1f, radii %.1f %.1f)", clip.rr.rect.left, clip.rr.rect.top, clip.rr.rect.right,
+                 clip.rr.rect.bottom, clip.rr.radiusX, clip.rr.radiusY);
+    if (textGpuLine())
+        say("text on the processor \"%s\" size %.1f colour %08x after %llu presents: into %s of canvas %llu (%d,%d %dx%d%s), %d layers open; clip "
+            "box %d,%d to %d,%d%s%s, serial %llu, pushed %d%s; matrix %.3f %.3f %.3f %.3f %.1f %.1f; ink %d,%d to %d,%d; light pixels %d before, %d after",
+            run.c_str(), paint.text_size, paint.color, static_cast<unsigned long long>(G().shown.load()), target == &cv.base ? "the picture" : "a layer",
+            static_cast<unsigned long long>(cv.serial), target->ox, target->oy, target->w, target->h, target->window ? ", the window's" : "", layers,
+            clip.box.l, clip.box.t, clip.box.r, clip.box.b, clip.g ? (clip.round ? ", a rounded rectangle" : ", a shape") : "", round,
+            static_cast<unsigned long long>(clip.serial), pushed, pushedLayer ? " with a layer" : "", m._11, m._12, m._21, m._22, m._31,
+            m._32, box.l, box.t, box.r, box.b, before, after);
+    std::lock_guard<std::mutex> lock(gTextWatchMutex);
+    for (TextWatch& w : gTextWatches)
+        if (w.run == run && w.canvas == cv.serial) {
+            w.box = box;
+            w.surface = target;
+            w.presentsLeft = 3;
+            return;
+        }
+    if (gTextWatches.size() >= 40) gTextWatches.erase(gTextWatches.begin());
+    TextWatch w;
+    w.run = run;
+    w.box = box;
+    w.surface = target;
+    w.canvas = cv.serial;
+    w.presentsLeft = 3;
+    gTextWatches.push_back(std::move(w));
+}
+
+void watchedUpload(Surface& s, const Box& box) {
+    std::vector<TextWatch> hit;
+    {
+        std::lock_guard<std::mutex> lock(gTextWatchMutex);
+        for (const TextWatch& w : gTextWatches) {
+            Box common = w.box;
+            common.intersect(box);
+            if (w.surface == &s && !common.empty()) hit.push_back(w);
+        }
+    }
+    for (const TextWatch& w : hit)
+        if (textGpuLine())
+            say("text on the processor \"%s\" of canvas %llu: the memory's %d,%d to %d,%d uploaded over its box %d,%d to %d,%d, light pixels now %d", w.run.c_str(),
+                static_cast<unsigned long long>(w.canvas), box.l, box.t, box.r, box.b, w.box.l, w.box.t, w.box.r, w.box.b, lightPixels(s, w.box));
+}
+
+/// The canvas is presented now (its picture as it goes to the window): its watched boxes said.
+void watchedPresent(Canvas& cv) {
+    std::vector<TextWatch> due;
+    {
+        std::lock_guard<std::mutex> lock(gTextWatchMutex);
+        for (TextWatch& w : gTextWatches)
+            if (w.canvas == cv.serial && w.presentsLeft > 0) {
+                w.presentsLeft--;
+                due.push_back(w);
+            }
+    }
+    for (const TextWatch& w : due)
+        if (textGpuLine())
+            say("text on the processor \"%s\" of canvas %llu at present %llu: its box %d,%d to %d,%d has %d light pixels", w.run.c_str(),
+                static_cast<unsigned long long>(w.canvas), static_cast<unsigned long long>(G().shown.load()), w.box.l, w.box.t, w.box.r, w.box.b,
+                lightPixels(cv.base, w.box));
+}
+
 void drawText(void*, void* canvas, const uint16_t* text, int count, float x, float y, const megler_gfx_paint* given, void* typeface, void* shader) {
     Canvas* cv = canvasOf(canvas);
     if (!cv || !given) return;
@@ -6532,7 +8126,10 @@ void drawText(void*, void* canvas, const uint16_t* text, int count, float x, flo
         const megler_gfx_paint* paint = &fixed;
         if (!sane(x) || !sane(y)) return;
         std::shared_ptr<Shaped> shaped = shapedRun(typeface, *paint, text, count);
-        if (!shaped || shaped->plain.empty()) return;
+        if (!shaped || shaped->plain.empty()) {
+            traceText(*cv, text, count, *paint, shaped.get(), nullptr);
+            return;
+        }
         const float sx = scaleOf(*paint), skew = std::isfinite(paint->text_skew_x) ? paint->text_skew_x : 0.0f;
         const float width = shaped->width * sx;
         if (paint->text_align == MEGLER_GFX_ALIGN_CENTER) x -= width / 2;
@@ -6553,6 +8150,7 @@ void drawText(void*, void* canvas, const uint16_t* text, int count, float x, flo
         ink.b = y + inkB;
         const bool bold = (paint->flags & MEGLER_GFX_FAKE_BOLD) != 0;
         Shader* brush = shaderOf(shader);
+        traceText(*cv, text, count, *paint, shaped.get(), &ink);
         Ref<ID2D1Geometry> outlines;
         if (paint->style != MEGLER_GFX_FILL || bold) {
             // Stroked, or thickened (by a stroke of a twenty-fourth of the size, the original's): the glyphs' outlines, as a shape like any other.
@@ -6576,7 +8174,16 @@ void drawText(void*, void* canvas, const uint16_t* text, int count, float x, flo
         }
         if (shaped->coloured && (brush || !drawsDirect(*paint, brush, MEGLER_GFX_FILL)))
             note("colour-glyph-mode", "a colour glyph drawn by a transfer mode other than SRC_OVER, or through a shader, is drawn in the paint's colour or the shader's (said once)");
+        // The flag trace-text-gpu: the run's box on the processor's picture before and after.
+        const bool watch = watchesText(*cv, count, *paint);
+        Box watched;
+        int before = 0;
+        if (watch) {
+            watched = inkCover(ink, cv->matrix);
+            before = lightPixels(*cv->target(), watched);
+        }
         paintInk(*cv, ink, *paint, brush);
+        if (watch) traceTextGpu(*cv, text, count, *paint, watched, before);
     });
 }
 
@@ -7224,35 +8831,41 @@ bool drawsIntoMemory() {
     return s.rt && pixels[4 * 16 + 4] == 0xFFFF0000u && pixels[11 * 16 + 11] == 0xFFFF0000u && pixels[3 * 16 + 3] == 0 && pixels[12 * 16 + 12] == 0;
 }
 
-/// Whether a canvas on the graphics processor draws and reads back as this
-/// file makes them now: a red square on nothing, and its pixels read back.
-bool drawsOnGpu() {
-    uint32_t pixels[16 * 16] = {};
-    GpuContext* gc = takeContext();
+/// Whether a canvas on the graphics processor draws and reads back on the
+/// device `d` (not yet the one drawn with, or just made): a red square on
+/// nothing drawn by a context of its own, and its pixels read back.
+bool drawsOnGpu(const GpuDevice* d) {
+    GpuContext* gc = takeContext(d, true);
     if (!gc) return false;
     bool ok = false;
-    {
-        Surface s;
-        s.px = reinterpret_cast<uint8_t*>(pixels);
-        s.w = s.h = 16;
-        s.stride = 64;
-        s.gc = gc;
-        s.gpu = takeBitmap(16, 16, false);
-        s.rt = Ref<ID2D1RenderTarget>(gc->dc);
-        s.brush = gc->brush;
-        if (s.gpu && s.begin()) {
-            s.rt->Clear(D2D1::ColorF(0, 0, 0, 0));
-            s.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            s.rt->SetTransform(Matrix3x2F::Identity());
-            s.brush->SetColor(D2D1::ColorF(1, 0, 0, 1));
-            s.rt->FillRectangle(D2D1::RectF(4, 4, 12, 12), s.brush.get());
-            s.drew(s.bounds());
-            ok = s.pull(s.bounds()) && !gpuGone() && pixels[4 * 16 + 4] == 0xFFFF0000u && pixels[11 * 16 + 11] == 0xFFFF0000u && pixels[3 * 16 + 3] == 0 &&
-                 pixels[12 * 16 + 12] == 0;
+    Ref<ID2D1Bitmap1> target = gpuBitmap(d, 16, 16, targetOptions), readable = gpuBitmap(d, 16, 16, readableOptions);
+    if (target && readable) {
+        gc->dc->SetTarget(target.get());
+        gc->dc->BeginDraw();
+        gc->dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        gc->dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        gc->dc->SetTransform(Matrix3x2F::Identity());
+        gc->brush->SetColor(D2D1::ColorF(1, 0, 0, 1));
+        gc->dc->FillRectangle(D2D1::RectF(4, 4, 12, 12), gc->brush.get());
+        HRESULT hr = gc->dc->EndDraw();
+        gc->dc->SetTarget(nullptr);
+        const D2D1_POINT_2U at = D2D1::Point2U(0, 0);
+        const D2D1_RECT_U all = D2D1::RectU(0, 0, 16, 16);
+        if (SUCCEEDED(hr)) hr = readable->CopyFromBitmap(&at, target.get(), &all);
+        D2D1_MAPPED_RECT mapped = {};
+        if (SUCCEEDED(hr)) hr = readable->Map(D2D1_MAP_OPTIONS_READ, &mapped);
+        if (SUCCEEDED(hr) && mapped.bits) {
+            const auto pixel = [&](int x, int y) {
+                uint32_t v = 0;
+                memcpy(&v, mapped.bits + size_t(y) * mapped.pitch + size_t(x) * 4, 4);
+                return v;
+            };
+            ok = pixel(4, 4) == 0xFFFF0000u && pixel(11, 11) == 0xFFFF0000u && pixel(3, 3) == 0 && pixel(12, 12) == 0;
+            readable->Unmap();
         }
-        s.giveBackGpu();
+        if (FAILED(hr)) failed("drawing on a new device of the graphics processor's", hr);
     }
-    giveContext(gc);
+    delete gc;
     return ok;
 }
 
@@ -7269,58 +8882,74 @@ const char* levelName(D3D_FEATURE_LEVEL level) {
     }
 }
 
-/// Everything of the graphics processor's let go: canvases are drawn in memory.
-void dropGpu() {
-    State& s = G();
-    s.gpu = false;
-    {
-        std::lock_guard<std::mutex> lock(s.gpuMutex);
-        for (GpuContext* c : s.freeContexts) delete c;
-        s.freeContexts.clear();
-        s.freeTargets.clear();
-        s.freeReadables.clear();
-        s.freeBytes = 0;
+/// A hardware Direct3D 11 device that Direct2D can draw with (BGRA support;
+/// or WARP, for a test), Direct2D's device on it and a context to make what
+/// canvases share; null, with why in `why`, where there is none.
+/// The process's private memory mapped write-combined or uncached -- what the graphics driver maps of the processor's memory,
+/// Qualcomm's in blocks of 32 MB (gpuTrimForAddresses) -- in MB, and in how many allocations.
+uint32_t combinedMb(uint32_t* count) {
+    MEMORY_BASIC_INFORMATION info;
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    uintptr_t at = uintptr_t(si.lpMinimumApplicationAddress), end = uintptr_t(si.lpMaximumApplicationAddress);
+    void* base = nullptr;
+    uint64_t bytes = 0, current = 0;
+    uint32_t n = 0;
+    bool combined = false;
+    for (;;) {
+        const bool more = at < end && VirtualQuery(reinterpret_cast<LPCVOID>(at), &info, sizeof(info)) == sizeof(info) && info.RegionSize;
+        if (base && (!more || info.Type != MEM_PRIVATE || info.State == MEM_FREE || info.AllocationBase != base)) {
+            if (combined) {
+                bytes += current;
+                n++;
+            }
+            base = nullptr;
+            current = 0;
+            combined = false;
+        }
+        if (!more) break;
+        if (info.State != MEM_FREE && info.Type == MEM_PRIVATE) {
+            base = info.AllocationBase;
+            current += info.RegionSize;
+            if ((info.AllocationProtect | info.Protect) & (PAGE_WRITECOMBINE | PAGE_NOCACHE)) combined = true;
+        }
+        at = uintptr_t(info.BaseAddress) + info.RegionSize;
     }
-    s.gpuResource.reset();
-    s.d2dDevice.reset();
-    s.d3d.reset();
+    *count = n;
+    return uint32_t(bytes >> 20);
 }
 
-/// The graphics processor, unless drawing in memory was asked for: a
-/// hardware Direct3D 11 device that Direct2D can draw with (BGRA support; or
-/// WARP, for a test), Direct2D's device on it, and a canvas there tried.
-/// False, said in the log, when canvases are to be drawn in memory.
-bool startGpu() {
+GpuDevice* makeGpuDevice(std::string* why) {
     State& s = G();
-    if (s.drawingAsked == GfxHost::Drawing::memory || s.copying) return false;
-    if (!s.d2d1) {
-        say("Direct2D has no ID2D1Factory1 here: canvases are drawn in memory");
-        return false;
-    }
     const bool warp = s.drawingAsked == GfxHost::Drawing::warp;
+    // (What the device takes of the graphics driver's write-combined blocks as it is made, for the line below.)
+    uint32_t combinedBefore = 0, combinedAfter = 0;
+    const uint32_t combinedMbBefore = combinedMb(&combinedBefore);
     static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
                                                D3D_FEATURE_LEVEL_9_3,  D3D_FEATURE_LEVEL_9_2,  D3D_FEATURE_LEVEL_9_1};
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_9_1;
     const D3D_DRIVER_TYPE type = warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+    std::unique_ptr<GpuDevice> d(new GpuDevice());
     // With the video interfaces where the driver has them: an app's MediaCodec decodes on this device (CodecHost, DXVA), and
     // its pictures are drawn from here as they are, as venetium-w10m's Chromium decodes on ANGLE's. Without, where it refuses.
     HRESULT hr = E_FAIL;
     for (const UINT flags : {UINT(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT), UINT(D3D11_CREATE_DEVICE_BGRA_SUPPORT)}) {
         if (warp && (flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)) continue;
-        hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels, UINT(sizeof(levels) / sizeof(levels[0])), D3D11_SDK_VERSION, s.d3d.put(), &level, nullptr);
+        hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels, UINT(sizeof(levels) / sizeof(levels[0])), D3D11_SDK_VERSION, d->d3d.put(), &level, nullptr);
         // (A Direct3D that does not know 11_1 refuses a list with it in.)
         if (hr == E_INVALIDARG)
-            hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels + 1, UINT(sizeof(levels) / sizeof(levels[0]) - 1), D3D11_SDK_VERSION, s.d3d.put(),
+            hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels + 1, UINT(sizeof(levels) / sizeof(levels[0]) - 1), D3D11_SDK_VERSION, d->d3d.put(),
                                    &level, nullptr);
-        s.videoSupport = SUCCEEDED(hr) && (flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
+        d->videoSupport = SUCCEEDED(hr) && (flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
         if (SUCCEEDED(hr)) break;
     }
+    char text[240];
     if (FAILED(hr)) {
-        s.d3d.reset();
-        say("no Direct3D device of the graphics processor's that Direct2D can draw with (0x%08lX): canvases are drawn in memory", static_cast<unsigned long>(hr));
-        return false;
+        snprintf(text, sizeof(text), "no Direct3D device of the graphics processor's that Direct2D can draw with (0x%08lX)", static_cast<unsigned long>(hr));
+        *why = text;
+        return nullptr;
     }
-    Ref<IDXGIDevice> dxgi = s.d3d.as<IDXGIDevice>();
+    Ref<IDXGIDevice> dxgi = d->d3d.as<IDXGIDevice>();
     Ref<IDXGIAdapter> adapter;
     DXGI_ADAPTER_DESC desc = {};
     char name[96] = "a graphics processor";
@@ -7328,30 +8957,156 @@ bool startGpu() {
         WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
     char described[160];
     snprintf(described, sizeof(described), "%s, Direct3D feature level %s%s%s", name, levelName(level), warp ? " (WARP, Direct3D's software device)" : "",
-             warp || s.videoSupport ? "" : ", no video interfaces");
-    s.gpuName = described;
-    hr = dxgi ? s.d2d1->CreateDevice(dxgi.get(), s.d2dDevice.put()) : E_NOINTERFACE;
-    if (SUCCEEDED(hr)) hr = s.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, s.gpuResource.put());
+             warp || d->videoSupport ? "" : ", no video interfaces");
+    d->name = described;
+    hr = dxgi ? s.d2d1->CreateDevice(dxgi.get(), d->d2dDevice.put()) : E_NOINTERFACE;
+    if (SUCCEEDED(hr)) hr = d->d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d->resource.put());
     if (FAILED(hr)) {
-        say("Direct2D cannot draw on %s (0x%08lX): canvases are drawn in memory", described, static_cast<unsigned long>(hr));
-        dropGpu();
-        return false;
+        snprintf(text, sizeof(text), "Direct2D cannot draw on %s (0x%08lX)", described, static_cast<unsigned long>(hr));
+        *why = text;
+        return nullptr;
     }
-    s.gpuMaxSize = s.gpuResource->GetMaximumBitmapSize();
+    d->maxSize = d->resource->GetMaximumBitmapSize();
     // Direct2D keeps the textures it drew layers, effects and bitmaps with, for use again, up to this much. On a phone the
     // graphics processor's memory is the process's own 2 GB of addresses: Yandex Maps ended in GL_OUT_OF_MEMORY with 357 MB
     // of it in use and no 16 MB stretch of addresses left (package 540). 48 MB is a screen of 1440x2560 three times over.
-    const UINT64 kept = s.d2dDevice->GetMaximumTextureMemory();
-    s.d2dDevice->SetMaximumTextureMemory(48ull << 20);
-    say("Direct2D keeps at most 48 MB of textures for use again (it would have kept %llu MB)", static_cast<unsigned long long>(kept >> 20));
-    s.gpu = true;
-    if (!drawsOnGpu()) {
-        say("a canvas on %s does not draw or read back as it should: canvases are drawn in memory", described);
-        dropGpu();
-        s.gpuLost = false;
+    const UINT64 kept = d->d2dDevice->GetMaximumTextureMemory();
+    // (A device made again after a loss while the addresses run short keeps as little as the one before: gpuTrimForAddresses.)
+    d->d2dDevice->SetMaximumTextureMemory(s.trimmed ? 8ull << 20 : 48ull << 20);
+    if (!s.dev.load()) {
+        const uint32_t combinedMbAfter = combinedMb(&combinedAfter);
+        say("Direct2D keeps at most 48 MB of textures for use again (it would have kept %llu MB); the graphics driver's write-combined memory "
+            "as its device was made: %u blocks, %u MB (%u, %u MB before)", static_cast<unsigned long long>(kept >> 20), unsigned(combinedAfter),
+            unsigned(combinedMbAfter), unsigned(combinedBefore), unsigned(combinedMbBefore));
+    }
+    if (!drawsOnGpu(d.get())) {
+        snprintf(text, sizeof(text), "a canvas on %s does not draw or read back as it should", described);
+        *why = text;
+        return nullptr;
+    }
+    d->madeAt = ticksNow();
+    return d.release();
+}
+
+/// The graphics processor, unless drawing in memory was asked for: its
+/// device made (makeGpuDevice) and drawn with from now on. False, said in
+/// the log, when canvases are to be drawn in memory.
+bool startGpu() {
+    State& s = G();
+    if (s.drawingAsked == GfxHost::Drawing::memory || s.copying) return false;
+    if (!s.d2d1) {
+        say("Direct2D has no ID2D1Factory1 here: canvases are drawn in memory");
         return false;
     }
+    std::string why;
+    GpuDevice* d = makeGpuDevice(&why);
+    if (!d) {
+        say("%s: canvases are drawn in memory", why.c_str());
+        return false;
+    }
+    d->generation = 1;
+    {
+        std::lock_guard<std::mutex> lock(s.gpuMutex);
+        s.freeDev = d;
+    }
+    s.dev.store(d, std::memory_order_release);
+    s.gpu = true;
     return true;
+}
+
+/// With recoverMutex held, the device lost and its wait over: a new device
+/// made and drawn with, what was kept of the lost one let go of; or, where
+/// none can be made, the next try put off as a loss in a row is (deviceLost).
+void recoverGpu() {
+    State& s = G();
+    GpuDevice* old = s.dev.load();
+    const uint64_t from = ticksNow();
+    std::string why;
+    GpuDevice* d = makeGpuDevice(&why);
+    if (!d) {
+        // (Counted as a loss in a row: the waits grow, and the tries end.)
+        std::lock_guard<std::mutex> lock(s.lossMutex);
+        s.lostInRow++;
+        const int tries = int(sizeof(recoveryWaits) / sizeof(recoveryWaits[0]));
+        if (s.lostInRow > tries) {
+            s.gaveUp = true;
+            say("%s, the %s try in a row: from now on everything is drawn in memory, for the rest of the app's run", why.c_str(), ordinal(s.lostInRow - 1).c_str());
+            return;
+        }
+        const uint64_t waitMs = uint64_t(recoveryWaits[s.lostInRow - 1]) * s.recoveryUnitMs;
+        s.recoverAt = ticksNow() + msToTicks(waitMs);
+        say("%s: everything is still drawn in memory; a new device is tried again in %.1f s", why.c_str(), double(waitMs) / 1000.0);
+        return;
+    }
+    d->generation = (old ? old->generation : 0) + 1;
+    double afterLoss = 0;
+    {
+        std::lock_guard<std::mutex> lock(s.lossMutex);
+        s.recoveries++;
+        afterLoss = s.lostAtTicks ? ticksToMs(from - s.lostAtTicks) / 1000.0 : 0.0;
+    }
+    // The new device is drawn with from now on; what was kept on the lost one goes, each table under its own lock, so that
+    // nothing of the lost device's is put back after (each puts in only what is of the device drawn with: gpuCurrent).
+    // The composition, the native window and the pictures kept for views let go of theirs as they are next used (compositionOn).
+    {
+        std::lock_guard<std::mutex> lock(s.gpuMutex);
+        s.dev.store(d, std::memory_order_release);
+        for (GpuContext* c : s.freeContexts) delete c;
+        s.freeContexts.clear();
+        s.freeTargets.clear();
+        s.freeReadables.clear();
+        s.freeBytes = 0;
+        s.freeDev = d;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.keptMutex);
+        s.kept.clear();
+        s.tinted.clear();
+        s.keptBytes = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.shadowMutex);
+        s.shadows.clear();
+        s.shadowBytes = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.gradientMutex);
+        s.gradients.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.windowMutex);
+        s.windowBitmap.reset();
+        s.windowTexture = nullptr;
+        s.windowDev = nullptr;
+        s.backBitmap.reset();
+        s.backTexture = nullptr;
+        s.backDev = nullptr;
+        s.windowCanvas = 0;
+    }
+    // The lost one is kept (a thread may be in a call with it), Direct2D's own textures of it let go of.
+    if (old) {
+        if (old->d2dDevice) old->d2dDevice->ClearResources(0);
+        s.retired.push_back(old);
+    }
+    s.gpuLost.store(false, std::memory_order_release);
+    say("a new device of the graphics processor's is made, its %s (%s), %.2f s after the loss: canvases, bitmaps and text are drawn there again, the "
+        "window's pictures shown from there, and videos decoded there",
+        ordinal(int(d->generation)).c_str(), d->name.c_str(), afterLoss);
+}
+
+void maybeRecover() {
+    State& s = G();
+    if (!s.gpuLost.load(std::memory_order_relaxed) || s.gaveUp.load(std::memory_order_relaxed) || !s.gpu) return;
+    if (ticksNow() < s.recoverAt.load(std::memory_order_relaxed)) return;
+    std::unique_lock<std::mutex> lock(s.recoverMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    if (!s.gpuLost.load() || s.gaveUp.load() || ticksNow() < s.recoverAt.load()) return;
+    try {
+        recoverGpu();
+    } catch (...) {
+        note("recover-exception", "making a new device of the graphics processor's ended in an exception: everything is drawn in memory (said once)");
+        s.gaveUp = true;
+    }
 }
 
 bool start() {
@@ -7393,7 +9148,7 @@ bool start() {
                     char name[96] = "";
                     WideCharToMultiByte(CP_UTF8, 0, s.defaultFace->family.c_str(), -1, name, sizeof(name), nullptr, nullptr);
                     const bool gpu = startGpu();
-                    const std::string where = gpu ? "on the graphics processor (" + s.gpuName + "), read back into the app's bitmaps at each flush"
+                    const std::string where = gpu ? "on the graphics processor (" + gpuDev()->name + "), read back into the app's bitmaps at each flush"
                                               : s.copying ? "into WIC bitmaps that are copied from and to the app's memory"
                                                           : "straight into the app's bitmaps";
                     say("Direct2D %s, DirectWrite %s; canvases draw %s; the default face is %s%s", s.d2d1 ? "1.1 or later" : "1.0 (no ID2D1Factory1: hairlines are approximate)",
@@ -7617,21 +9372,71 @@ void GfxHost::setDrawing(Drawing drawing) {
 
 void GfxHost::loseDevice() {
     State& s = G();
-    if (!s.gpu || s.gpuLost.exchange(true)) return;
-    say("the graphics processor's device is taken as lost (a test asks): from now on everything is drawn in memory");
+    if (!s.gpu) return;
+    deviceLost(gpuDev(), "", S_OK, S_OK, true);
 }
 
+void GfxHost::setRecoveryDelays(unsigned unitMs) {
+    State& s = G();
+    std::lock_guard<std::mutex> lock(s.lossMutex);
+    s.recoveryUnitMs = unitMs;
+    s.lostInRow = 0;
+}
+
+unsigned GfxHost::deviceGeneration() {
+    const GpuDevice* d = gpuDev();
+    return d ? d->generation : 0;
+}
+
+void GfxHost::deviceFailed(const char* what, long hr, ID3D11Device* on) {
+    GpuDevice* d = gpuDev();
+    if (!d || !on || on != d->d3d.get() || gpuGone()) return;
+    const HRESULT reason = d->d3d->GetDeviceRemovedReason();
+    if (FAILED(reason) || lossResult(HRESULT(hr))) deviceLost(d, what, HRESULT(hr), reason);
+}
+
+#if !MG_MOBILE_GRAPHICS
+void GfxHost::reportDeviceLoss(HRESULT reason) {
+    gpuFailed("presenting the window", reason);
+}
+
+#endif
 void GfxHost::setWindow(const Window& window) {
     State& s = G();
     std::lock_guard<std::mutex> lock(s.windowMutex);
     s.window = window;
     s.windowBitmap.reset();
     s.windowTexture = nullptr;
+    s.windowDev = nullptr;
     s.backBitmap.reset();
     s.backTexture = nullptr;
+    s.backDev = nullptr;
 }
 
 void GfxHost::releaseWindowBack() { releaseBack(); }
+
+void GfxHost::setTraceText(bool on) {
+    G().traceText.store(on);
+    if (on) say("the flag trace-text: the first drawing of each short run of text at each size is said, as drawText finds it");
+}
+
+void GfxHost::setTraceTextGpu(bool on) {
+    G().traceTextGpu.store(on);
+    if (on)
+        say("the flag trace-text-gpu: each short run of text 60 px or larger drawn on the graphics processor is said, with its box's light pixels "
+            "before and after, and again at uploads over it and the next presents");
+}
+
+void GfxHost::setTextOutlines(int which) {
+    G().textOutlines.store(which);
+    if (which == 1) say("the flag gfx-text-outline: every glyph on the graphics processor is filled as its outline, not drawn as a glyph run");
+    if (which == 2) say("the flag gfx-text-glyph-runs: glyphs on the graphics processor are drawn as glyph runs, the big ones too");
+}
+
+void GfxHost::setAddressTrim(bool on) {
+    G().addressTrim.store(on);
+    if (!on) say("the flag no-gpu-trim: what the graphics processor keeps for use again is kept when the addresses run short too");
+}
 
 void GfxHost::setProfiling(bool on) {
     G().profiling.store(on);
@@ -7641,7 +9446,8 @@ void GfxHost::setProfiling(bool on) {
 ID3D11Device* GfxHost::device() {
     State& s = G();
     if (s.started.load(std::memory_order_acquire) <= 0 || !s.gpu || gpuGone()) return nullptr;
-    return s.d3d.get();
+    const GpuDevice* d = gpuDev();
+    return d ? d->d3d.get() : nullptr;
 }
 
 void GfxHost::lockDevice() {
@@ -7657,14 +9463,28 @@ void GfxHost::unlockDevice() {
 }
 
 bool GfxHost::videoSupport() {
-    State& s = G();
-    return device() && s.videoSupport;
+    const GpuDevice* d = gpuDev();
+    return device() && d && d->videoSupport;
 }
 
 void GfxHost::setVideoUnder(bool under) {
     State& s = G();
     std::lock_guard<std::mutex> lock(s.startMutex);
     s.videoUnder = under;
+}
+
+void GfxHost::setCopyFrames(bool copy) {
+    State& s = G();
+    std::lock_guard<std::mutex> lock(s.startMutex);
+    s.copyFrames = copy;
+#if !MG_MOBILE_GRAPHICS
+}
+
+void GfxHost::setXboxSharedFrames(bool xbox) {
+    State& s = G();
+    std::lock_guard<std::mutex> lock(s.startMutex);
+    s.xboxSharedFrames = xbox;
+#endif
 }
 
 int GfxHost::showVideoFrame(int id, ID3D11Texture2D* picture, int width, int height) {
@@ -7675,6 +9495,15 @@ int GfxHost::showVideoFrame(int id, ID3D11Texture2D* picture, int width, int hei
     guarded("show_video_frame", [&] {
         {
             std::lock_guard<std::mutex> lock(k.mutex);
+            if (!keptOn(k, gpuDev())) return;
+            const GpuDevice* const d = k.dev;
+            // (A decoder's picture made on a device lost since -- the decoder not yet moved to the new one -- is not for this
+            // device's context, which Direct3D does not always refuse: read back instead, as the caller does with 0.)
+            if (!textureOf(picture, d)) {
+                note("video-device", "a decoder's picture on a device lost since is not shown from there: it is read back until the decoder moves to the "
+                                     "new device (said once)");
+                return;
+            }
             KeptTextures::Texture& t = k.byId[id];
             D3D11_TEXTURE2D_DESC have = {};
             if (t.copy) t.copy->GetDesc(&have);
@@ -7689,11 +9518,11 @@ int GfxHost::showVideoFrame(int id, ID3D11Texture2D* picture, int width, int hei
                 desc.SampleDesc.Count = 1;
                 desc.Usage = D3D11_USAGE_DEFAULT;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                HRESULT hr = s.d3d->CreateTexture2D(&desc, nullptr, t.copy.put());
+                HRESULT hr = d->d3d->CreateTexture2D(&desc, nullptr, t.copy.put());
                 Ref<IDXGISurface> surface;
                 if (SUCCEEDED(hr)) hr = t.copy->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()));
                 if (SUCCEEDED(hr))
-                    hr = s.gpuResource->CreateBitmapFromDxgiSurface(
+                    hr = d->resource->CreateBitmapFromDxgiSurface(
                         surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
                         t.frame.put());
                 if (FAILED(hr)) {
@@ -7705,7 +9534,7 @@ int GfxHost::showVideoFrame(int id, ID3D11Texture2D* picture, int width, int hei
                 t.topFirst = true;
             }
             Ref<ID3D11DeviceContext> context;
-            s.d3d->GetImmediateContext(context.put());
+            d->d3d->GetImmediateContext(context.put());
             const D3D11_BOX box = {0, 0, 0, UINT(width), UINT(height), 1};
             lockDevice();
             context->CopySubresourceRegion(t.copy.get(), 0, 0, 0, 0, picture, 0, &box);
@@ -7713,18 +9542,23 @@ int GfxHost::showVideoFrame(int id, ID3D11Texture2D* picture, int width, int hei
             t.have = true;
             shown = 1;
         }
-        // A video under the views already (drawTexture placed it): composed with them as present last showed them, and
-        // shown, nothing of the views drawn or shown again.
+        // A video under the views already (drawTexture placed it, and present showed the views with its hole): composed with
+        // them as present last showed them, at the place they have its hole -- not at one a drawing of them under way took,
+        // shown at that drawing's present -- and shown, nothing of the views drawn or shown again.
         Composition& c = composition();
         std::lock_guard<std::mutex> lock(c.mutex);
         for (const Composition::Video& v : c.videos) {
             if (v.id != id) continue;
             if (c.haveViews && showComposed(v.clip, false)) {
                 shown = 2;
-                ++s.videosComposed;
+                ++s.videoCount[State::videoComposed];
+                for (const Composition::Video& p : c.placing)
+                    if (p.id == id && (p.rect.l != v.rect.l || p.rect.t != v.rect.t || p.rect.r != v.rect.r || p.rect.b != v.rect.b))
+                        ++s.videoCount[State::videoAhead];
             }
             break;
         }
+        if (shown == 1) ++s.videoCount[State::videoLeft];
     });
     if (shown == 2) noteDrawing();
     return shown;
@@ -7889,7 +9723,12 @@ GfxHost::Counts GfxHost::counts() {
     c.throughMemory = s.throughMemory;
     c.keptMade = s.keptMade;
     c.keptReused = s.keptReused;
-    if (c.started && s.gpu) snprintf(c.device, sizeof(c.device), "%s", s.gpuName.c_str());
+    c.glTurnWaited = s.glTurnWaited;
+    c.bitmapsLive = s.targetsLive.load();
+    c.bitmapBytesLive = s.targetBytesLive.load();
+    if (const GpuDevice* d = c.started && s.gpu ? gpuDev() : nullptr) snprintf(c.device, sizeof(c.device), "%s", d->name.c_str());
+    c.generation = GfxHost::shared().deviceGeneration();
+    c.gaveUp = s.gaveUp.load();
     return c;
 }
 
@@ -7936,6 +9775,8 @@ megler_gfx_host GfxHost::callbacks() {
     host.present = &present;
     host.gl_frame = &glFrame;
     host.gl_place = &glPlace;
+    host.gl_content = &glContent;
+    host.window_frame = &windowFrame;
     host.texture_frame = &textureFrame;
     host.draw_texture = &drawTexture;
     host.draw_canvas = &drawCanvas;

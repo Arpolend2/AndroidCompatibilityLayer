@@ -1,0 +1,84 @@
+From 2a9a00cdfd2f02511932cdfae0cc62fc8d9c74ac Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Fri, 27 Nov 2026 22:13:57 +0700
+Subject: [PATCH] ir3: release NIR also when the first variant came from the
+ disk cache
+
+ir3_disk_cache_retrieve() returns before ir3_nir_post_finalize(), so
+nir_finalized stayed false and ir3_shader_release_nir() kept the full NIR
+forever on cache hits (Asphalt 9: 903 shaders / 165 MB). Serialize the
+unfinalized NIR too; remember in nir_blob_finalized whether the blob was
+taken after finalize, restore nir_finalized from it on acquire, and
+re-snapshot the blob once the NIR has been finalized.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_shader.c | 19 ++++++++++++++++---
+ src/freedreno/ir3/ir3_shader.h |  2 ++
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index cd8c47b..0c0d36f 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -672,14 +672,25 @@ release_nir_enabled(void)
+    return v;
+ }
+ 
+-/* Goi khi giu variants_lock. */
++/* Goi khi giu variants_lock.
++ * Ca khi NIR chua finalize (bien the dau lay tu disk cache tra ve truoc
++ * ir3_nir_post_finalize): truoc day bo qua -> trung cache thi NIR day du
++ * nam lai mai (Asphalt 9: 903 shader / 165 MB). Blob nho trang thai finalize;
++ * acquire dat lai nir_finalized theo blob nen finalize chay lai khi can.
++ */
+ static void
+ ir3_shader_release_nir(struct ir3_shader *shader)
+ {
+-   if (!release_nir_enabled() || shader->nir_released ||
+-       !shader->nir_finalized || !shader->nir)
++   if (!release_nir_enabled() || shader->nir_released || !shader->nir)
+       return;
+ 
++   if (shader->nir_blob && shader->nir_blob_finalized != shader->nir_finalized) {
++      /* blob cu chua finalize, NIR gio da finalize: chup lai */
++      free(shader->nir_blob);
++      shader->nir_blob = NULL;
++      shader->nir_blob_size = 0;
++   }
++
+    if (!shader->nir_blob) {
+       struct blob b;
+       blob_init(&b);
+@@ -689,6 +700,7 @@ ir3_shader_release_nir(struct ir3_shader *shader)
+          return;
+       }
+       blob_finish_get_buffer(&b, &shader->nir_blob, &shader->nir_blob_size);
++      shader->nir_blob_finalized = shader->nir_finalized;
+    }
+ 
+    nir_shader *stub = nir_shader_create(NULL, shader->nir->info.stage,
+@@ -724,6 +736,7 @@ ir3_shader_acquire_nir(struct ir3_shader *shader)
+    full->info.label = shader->nir_label;
+    nir_shader_replace(shader->nir, full);
+    shader->nir_released = false;
++   shader->nir_finalized = shader->nir_blob_finalized;
+    return true;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index feb4e6d..9e755cf 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1072,6 +1072,8 @@ struct ir3_shader {
+    void *nir_blob;
+    size_t nir_blob_size;
+    bool nir_released;
++   /* nir_blob chua NIR da qua ir3_nir_post_finalize hay chua */
++   bool nir_blob_finalized;
+    const nir_shader_compiler_options *nir_options;
+    const char *nir_name, *nir_label;  /* ben vung (cha = shader) */
+ 
+-- 
+2.35.1.windows.2
+

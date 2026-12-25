@@ -4,7 +4,7 @@ package android.net.wifi.aware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiAwareNetworkInfo implements android.net.TransportInfo, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.aware.WifiAwareNetworkInfo.class);
     public WifiAwareNetworkInfo() {}
     public WifiAwareNetworkInfo(java.net.Inet6Address p0) {}
     public WifiAwareNetworkInfo(java.net.Inet6Address p0, int p1, int p2, java.util.List p3) {}
@@ -13,5 +13,5 @@ public final class WifiAwareNetworkInfo implements android.net.TransportInfo, an
     public java.net.Inet6Address getPeerIpv6Addr() { return (java.net.Inet6Address) meglerProps.get("PeerIpv6Addr"); }
     public int getPort() { return (meglerProps.get("Port") instanceof Integer ? (Integer) meglerProps.get("Port") : 0); }
     public int getTransportProtocol() { return (meglerProps.get("TransportProtocol") instanceof Integer ? (Integer) meglerProps.get("TransportProtocol") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

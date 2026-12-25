@@ -65,7 +65,7 @@ public class SecurityLog {
     public static int writeEvent(int p0, java.lang.Object[] p1) { return 0; }
     public static final class SecurityEvent implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.admin.SecurityLog.SecurityEvent.class);
         public SecurityEvent(long p0, byte[] p1) {}
         public int describeContents() { return 0; }
         public boolean eventEquals(android.app.admin.SecurityLog.SecurityEvent p0) { return false; }
@@ -78,7 +78,7 @@ public class SecurityLog {
         public long getTimeNanos() { return (meglerProps.get("TimeNanos") instanceof Long ? (Long) meglerProps.get("TimeNanos") : 0L); }
         public android.app.admin.SecurityLog.SecurityEvent redact(int p0) { return this; }
         public void setId(long p0) { meglerProps.put("Id", Long.valueOf(p0)); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         SecurityEvent() { this((long) 0L, (byte[]) null); }
     }
 }

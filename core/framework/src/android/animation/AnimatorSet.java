@@ -17,18 +17,22 @@ public final class AnimatorSet extends Animator {
     private final android.os.Handler mHandler = new android.os.Handler();
 
     public AnimatorSet() {}
-    private void node(Animator a) { if (!mNodes.contains(a)) mNodes.add(a); }
+    /*
+     * A null child is no child: Chrome's WindowAndroid started a set one of whose children was null, and the set ended the
+     * app with a NullPointerException as it started that child (HP Elite x3, 0.1.0.804).
+     */
+    private void node(Animator a) { if (a != null && !mNodes.contains(a)) mNodes.add(a); }
     public void playTogether(Animator... items) { for (Animator a : items) if (a != null) node(a); }
     public void playTogether(Collection<Animator> items) { for (Animator a : items) if (a != null) node(a); }
     public void playSequentially(Animator... items) { for (int i = 0; i < items.length; i++) { node(items[i]); if (i > 0) link(items[i - 1], items[i]); } }
     public void playSequentially(List<Animator> items) { playSequentially(items.toArray(new Animator[0])); }
-    private void link(Animator first, Animator then) { ArrayList<Animator> l = mAfter.get(first); if (l == null) mAfter.put(first, l = new ArrayList<>()); if (!l.contains(then)) l.add(then); }
+    private void link(Animator first, Animator then) { if (first == null || then == null) return; ArrayList<Animator> l = mAfter.get(first); if (l == null) mAfter.put(first, l = new ArrayList<>()); if (!l.contains(then)) l.add(then); }
     public ArrayList<Animator> getChildAnimations() { return new ArrayList<>(mNodes); }
     public Builder play(Animator a) { node(a); return new Builder(a); }
-    public final class Builder {
+    public class Builder {
         private final Animator mCurrent;
         Builder(Animator a) { mCurrent = a; }
-        public Builder with(Animator a) { node(a); ArrayList<Animator> deps = deps(mCurrent); for (Animator d : deps) link(d, a); ArrayList<Animator> l = mWith.get(mCurrent); if (l == null) mWith.put(mCurrent, l = new ArrayList<>()); l.add(a); return this; }
+        public Builder with(Animator a) { if (a == null || mCurrent == null) { node(a); return this; } node(a); ArrayList<Animator> deps = deps(mCurrent); for (Animator d : deps) link(d, a); ArrayList<Animator> l = mWith.get(mCurrent); if (l == null) mWith.put(mCurrent, l = new ArrayList<>()); l.add(a); return this; }
         public Builder before(Animator a) { node(a); link(mCurrent, a); return this; }
         public Builder after(Animator a) { node(a); link(a, mCurrent); return this; }
         public Builder after(long delay) { ValueAnimator d = ValueAnimator.ofFloat(0, 1); d.setDuration(delay); return after(d); }
@@ -59,6 +63,7 @@ public final class AnimatorSet extends Animator {
     private final ArrayList<Animator> mDone = new ArrayList<>();
     private boolean allDepsDone(Animator n) { for (Animator d : deps(n)) if (!mDone.contains(d) && d != null && d.isStarted()) return false; return true; }
     private void startChild(Animator a) {
+        if (a == null) return;
         if (mDuration >= 0) a.setDuration(mDuration);
         if (mInterpolator != null) a.setInterpolator(mInterpolator);
         a.addListener(mChildListener);

@@ -11,7 +11,7 @@ public class MediaDescription implements android.os.Parcelable {
     public static final long BT_FOLDER_TYPE_PLAYLISTS = 5L;
     public static final long BT_FOLDER_TYPE_TITLES = 1L;
     public static final long BT_FOLDER_TYPE_YEARS = 6L;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.MediaDescription.class);
     public static final java.lang.String EXTRA_BT_FOLDER_TYPE = "android.media.extra.BT_FOLDER_TYPE";
     public int describeContents() { return 0; }
     public java.lang.CharSequence getDescription() { return (java.lang.CharSequence) meglerProps.get("Description"); }
@@ -22,7 +22,7 @@ public class MediaDescription implements android.os.Parcelable {
     public android.net.Uri getMediaUri() { return (android.net.Uri) meglerProps.get("MediaUri"); }
     public java.lang.CharSequence getSubtitle() { return (java.lang.CharSequence) meglerProps.get("Subtitle"); }
     public java.lang.CharSequence getTitle() { return (java.lang.CharSequence) meglerProps.get("Title"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected MediaDescription() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

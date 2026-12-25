@@ -47,7 +47,7 @@ public final class E2eeContactKeysManager {
     }
     public static final class E2eeContactKey extends android.provider.E2eeContactKeysManager.E2eeBaseKey implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.provider.E2eeContactKeysManager.E2eeContactKey.class);
         public E2eeContactKey(java.lang.String p0, java.lang.String p1, java.lang.String p2, long p3, byte[] p4, int p5, int p6, java.lang.String p7, java.lang.String p8, java.lang.String p9) { super((java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (long) 0L, (byte[]) null, (int) 0); }
         public int describeContents() { return 0; }
         public java.lang.String getAccountId() { return (java.lang.String) meglerProps.get("AccountId"); }
@@ -60,7 +60,7 @@ public final class E2eeContactKeysManager {
         public java.lang.String getPhoneNumber() { return (java.lang.String) meglerProps.get("PhoneNumber"); }
         public int getRemoteVerificationState() { return (meglerProps.get("RemoteVerificationState") instanceof Integer ? (Integer) meglerProps.get("RemoteVerificationState") : 0); }
         public long getTimeUpdated() { return (meglerProps.get("TimeUpdated") instanceof Long ? (Long) meglerProps.get("TimeUpdated") : 0L); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         E2eeContactKey() { this((java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (long) 0L, (byte[]) null, (int) 0, (int) 0, (java.lang.String) null, (java.lang.String) null, (java.lang.String) null); }
     }
     public static final class E2eeContactKeys {
@@ -96,7 +96,7 @@ public final class E2eeContactKeysManager {
     }
     public static final class E2eeSelfKey extends android.provider.E2eeContactKeysManager.E2eeBaseKey implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.provider.E2eeContactKeysManager.E2eeSelfKey.class);
         public E2eeSelfKey(java.lang.String p0, java.lang.String p1, java.lang.String p2, long p3, byte[] p4, int p5) { super(p0, p1, p2, p3, p4, p5); }
         public int describeContents() { return 0; }
         public java.lang.String getAccountId() { return (java.lang.String) meglerProps.get("AccountId"); }
@@ -105,7 +105,7 @@ public final class E2eeContactKeysManager {
         public java.lang.String getOwnerPackageName() { return (java.lang.String) meglerProps.get("OwnerPackageName"); }
         public int getRemoteVerificationState() { return (meglerProps.get("RemoteVerificationState") instanceof Integer ? (Integer) meglerProps.get("RemoteVerificationState") : 0); }
         public long getTimeUpdated() { return (meglerProps.get("TimeUpdated") instanceof Long ? (Long) meglerProps.get("TimeUpdated") : 0L); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         E2eeSelfKey() { this((java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (long) 0L, (byte[]) null, (int) 0); }
     }
 }

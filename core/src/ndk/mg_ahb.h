@@ -57,6 +57,13 @@ typedef struct mg_ahb {
 /* The buffer an EGLClientBuffer (an ANativeWindowBuffer *) or an AHardwareBuffer * is, or NULL when it is not one of these. */
 mg_ahb *mg_ahb_of_client_buffer(const void *client_buffer);
 mg_ahb *mg_ahb_of(const void *ahardwarebuffer);
+/*
+ * A reference to a buffer taken and let go of by the layer itself, as the app's AHardwareBuffer_acquire and _release take and
+ * let go of one: an EGL image of the buffer holds one for as long as it lives (ndk/mg_egl.c, "hardware buffers"), as
+ * Android's EGL holds the GraphicBuffer an image is made of. The last one let go of ends the buffer.
+ */
+void mg_ahb_hold(mg_ahb *b);
+void mg_ahb_let_go(mg_ahb *b);
 /* What OpenGL ES calls its pixels, for glTexImage2D and glReadPixels; false for a format no texture is made of (BLOB). */
 bool mg_ahb_gl_format(const mg_ahb *b, u32 *format, u32 *type);
 

@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class ServiceState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.ServiceState.class);
     public static final int DUPLEX_MODE_FDD = 1;
     public static final int DUPLEX_MODE_TDD = 2;
     public static final int DUPLEX_MODE_UNKNOWN = 0;
@@ -142,5 +142,5 @@ public class ServiceState implements android.os.Parcelable {
     public void setVoiceRegState(int p0) { meglerProps.put("VoiceRegState", Integer.valueOf(p0)); }
     public void setVoiceRoaming(boolean p0) { meglerProps.put("VoiceRoaming", Boolean.valueOf(p0)); }
     public void setVoiceRoamingType(int p0) { meglerProps.put("VoiceRoamingType", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

@@ -4,7 +4,7 @@ package android.telecom;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ConnectionRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.ConnectionRequest.class);
     public ConnectionRequest(android.telecom.PhoneAccountHandle p0, android.net.Uri p1, android.os.Bundle p2) {}
     public ConnectionRequest(android.telecom.PhoneAccountHandle p0, android.net.Uri p1, android.os.Bundle p2, int p3) {}
     public ConnectionRequest(android.telecom.PhoneAccountHandle p0, android.net.Uri p1, android.os.Bundle p2, int p3, java.lang.String p4, boolean p5) {}
@@ -21,7 +21,7 @@ public final class ConnectionRequest implements android.os.Parcelable {
     public boolean isAdhocConferenceCall() { return (meglerProps.get("AdhocConferenceCall") instanceof Boolean ? (Boolean) meglerProps.get("AdhocConferenceCall") : false); }
     public boolean isRequestingRtt() { return (meglerProps.get("RequestingRtt") instanceof Boolean ? (Boolean) meglerProps.get("RequestingRtt") : false); }
     public boolean shouldShowIncomingCallUi() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ConnectionRequest() { this((android.telecom.PhoneAccountHandle) null, (android.net.Uri) null, (android.os.Bundle) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

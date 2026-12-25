@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PreciseDataConnectionState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.PreciseDataConnectionState.class);
     public static final int NETWORK_VALIDATION_FAILURE = 4;
     public static final int NETWORK_VALIDATION_IN_PROGRESS = 2;
     public static final int NETWORK_VALIDATION_NOT_REQUESTED = 1;
@@ -27,7 +27,7 @@ public final class PreciseDataConnectionState implements android.os.Parcelable {
     public int getNetworkValidationStatus() { return (meglerProps.get("NetworkValidationStatus") instanceof Integer ? (Integer) meglerProps.get("NetworkValidationStatus") : 0); }
     public int getState() { return (meglerProps.get("State") instanceof Integer ? (Integer) meglerProps.get("State") : 0); }
     public int getTransportType() { return (meglerProps.get("TransportType") instanceof Integer ? (Integer) meglerProps.get("TransportType") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PreciseDataConnectionState() { this((int) 0, (int) 0, (int) 0, (java.lang.String) null, (android.net.LinkProperties) null, (int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

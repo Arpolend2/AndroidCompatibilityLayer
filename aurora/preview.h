@@ -131,6 +131,10 @@ public:
     QString mediaArt() const { return m_mediaState ? m_mediaArt : QString(); }
     int mediaState() const { return m_mediaState; }
     QVariantList coverNotifications() const;
+    QVariantList activeTransfers() const;
+    bool notificationActivityKnown() const { return m_notificationHost != nullptr; }
+    bool hasActiveNotifications() const;
+    bool hasRecentTransfer() const;
     QStringList coverShortcuts() const;
     QVariantList nativeSceneCommands() const { return m_nativeSceneCommands; }
     int nativeSceneWidth() const { return m_nativeSceneWidth; }
@@ -246,6 +250,7 @@ signals:
     void pointerCapabilitiesChanged(bool scroll, bool hover);
     void coverIdentityChanged();
     void coverNotificationsChanged();
+    void activeTransfersChanged();
     void coverShortcutsChanged();
     void nativeSceneChanged();
     void nativeUiRequest(int operation, int id, const QString &payload);
@@ -283,6 +288,7 @@ private slots:
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     bool queueNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height);
     void publishNativeTypedSceneFrame();
+    void publishSceneSurfaceLayers();
 #endif
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     void requestGpuFrame();
@@ -290,6 +296,9 @@ private slots:
     void ended(int status, const QString &reason);
 
 private:
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    bool rebuildSceneSurfaceLayers();
+#endif
     virtual bool setBackWindowPaused(bool paused);
     bool hasCurrentInputFrame();
     static void MEGLER_CB presentPixels(void *user, const void *pixels, int width, int height, int stride);
@@ -358,6 +367,12 @@ private:
     QVariantList m_pendingNativeSceneCommands;
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     PreviewSceneFrame m_nativeTypedSceneCommands;
+    PreviewSceneFrame m_nativeBaseSceneCommands;
+    int m_nativeBaseSceneWidth = 0;
+    int m_nativeBaseSceneHeight = 0;
+    int m_nativeBaseSceneGeneration = 0;
+    QAtomicInt m_surfaceSceneUpdateQueued = 0;
+    bool m_surfaceClipUnsupported = false;
     PreviewSceneFrame m_pendingNativeTypedSceneCommands;
     PreviewSceneFrame m_heldNativeTypedSceneCommands;
     QPointer<PreviewSceneComposition> m_nativeSceneComposition;
@@ -536,6 +551,7 @@ signals:
     void playerChanged();
 
 protected:
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
     void touchEvent(QTouchEvent *event) override;
     void touchUngrabEvent() override;
     void mousePressEvent(QMouseEvent *event) override;

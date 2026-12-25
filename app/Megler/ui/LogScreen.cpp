@@ -3,20 +3,27 @@
 // same lines are in LocalState\megler.log, the run before in megler.prev.log.
 // Above them, Save All Logs: every package's logs, Megler's and each app's
 // own package's, in one ZIP for a problem report (shell/LogArchive.h), with
-// where it went and Share, which sends it from the phone itself.
+// where it went and Share, which sends it from the phone itself; and Send All Logs, the same logs scrubbed and sent to the
+// Megler project from a report's form (ui/ReportScreen.h), with where the reports sent stand.
 #include "pch.h"
 
 #include "shell/LogArchive.h"
 #include "shell/Platform.h"
+#include "shell/Report.h"
+#include "shell/ReportText.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
+#include "ui/ReportScreen.h"
 #include "ui/Theme.h"
 
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 
 namespace megler::app::ui {
 
+using i18n::plural;
+using i18n::t;
 using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
@@ -43,7 +50,7 @@ class LogScreen final : public Page {
 public:
     using Page::Page;
 
-    std::string title() override { return "Log"; }
+    std::string title() override { return t("tab.log"); }
 
     UIElement view() override {
         if (view_) return view_;
@@ -57,15 +64,41 @@ public:
         }
         auto top = vstack(8);
         top.Margin(ThicknessHelper::FromLengths(16, 6, 16, 8));
-        add(top, text("LocalState\\megler.log · the run before: megler.prev.log", font::caption, weightNormal(), p.secondaryLabel));
-        auto buttons = hstack(8);
-        saveButton_ = tonalButton("Save All Logs", glyphs::download, [this] { save(); });
+        add(top, text(t("log.files"), font::caption, weightNormal(), p.secondaryLabel));
+        auto buttons = flow(8);
+        saveButton_ = tonalButton(t("log.saveAll"), glyphs::download, [this] { save(); });
         add(buttons, saveButton_);
-        shareButton_ = textButton("Share", [this] { share(); });
+        shareButton_ = textButton(t("log.share"), [this] { share(); });
         setVisible(shareButton_, false);
         add(buttons, shareButton_);
         add(top, buttons);
-        saveText_ = text("Megler's logs and every app's in one ZIP file, for a problem report.", font::bodySmall, weightNormal(),
+        // Every log to the Megler project, from a report's form (ui/ReportScreen.h): what Save All Logs gathers, scrubbed.
+        sendAllButton_ = textButton(reportText::t("log.sendAll"), [this] {
+            report::Subject subject;
+            subject.kind = report::Kind::all;
+            subject.label = reportText::t("all.label");
+            shell_.push(makeReportScreen(shell_, subject));
+        });
+        sendAllButton_.Margin(ThicknessHelper::FromLengths(-12, -8, 0, 0));
+        add(top, sendAllButton_);
+        queueText_ = text("", font::bodySmall, weightNormal(), p.onSurfaceVariant);
+        queueText_.TextWrapping(TextWrapping::Wrap);
+        add(top, queueText_);
+        // A report that must go again under a new report_id, which Windows Hello signs: only with the user there.
+        sendAgainButton_ = textButton(reportText::t("queue.sendAgain"), [this] {
+            sendAgainButton_.IsEnabled(false);
+            auto said = std::make_shared<std::string>();
+            const std::weak_ptr<Page> weak = shared_from_this();
+            shell_.runInBackground([said] { report::sendAgain(*said); }, [this, weak, said] {
+                if (!weak.lock()) return;
+                sendAgainButton_.IsEnabled(true);
+                if (!said->empty()) shell_.alert(reportText::t("send.failedTitle"), *said);
+            });
+        });
+        sendAgainButton_.Margin(ThicknessHelper::FromLengths(-12, -8, 0, 0));
+        setVisible(sendAgainButton_, false);
+        add(top, sendAgainButton_);
+        saveText_ = text(t("log.saveAll.detail"), font::bodySmall, weightNormal(),
                          p.onSurfaceVariant);
         saveText_.TextWrapping(TextWrapping::Wrap);
         add(top, saveText_);
@@ -88,7 +121,7 @@ public:
         auto content = hstack(6);
         add(content, followGlyph_);
         add(content, followLabel_);
-        followButton_ = button(content, [this] { setFollowing(!lines_->following()); }, ButtonKind::plain, "Follow the log");
+        followButton_ = button(content, [this] { setFollowing(!lines_->following()); }, ButtonKind::plain, t("log.follow.name"));
         followButton_.Padding(ThicknessHelper::FromLengths(8, 6, 4, 6));
         setFollowing(true);
 
@@ -103,12 +136,13 @@ public:
         cursor_ = shellLog::take(cursor_, fresh);
         lines_->append(fresh);
         showSaving();
+        showReports();
     }
 
 private:
     void setFollowing(bool following) {
         lines_->setFollowing(following);
-        followLabel_.Text(following ? L"Hold" : L"Follow");
+        followLabel_.Text(hs(t(following ? "log.hold" : "log.follow")));
         followGlyph_.Text(hstring(std::wstring(1, following ? glyphs::pause : glyphs::play)));
     }
 
@@ -125,7 +159,7 @@ private:
         setVisible(shareButton_, !s.running && s.saved && shareable() && logArchive::file());
         if (s.running) {
             saveBar_.Value(s.total ? double(s.done) / double(s.total) : 0);
-            setSaveText(s.step + " " + formattedByteCount(s.done) + " of " + formattedByteCount(s.total), false);
+            setSaveText(s.step + " " + t("common.sizeOf", {{"done", formattedByteCount(s.done)}, {"total", formattedByteCount(s.total)}}), false);
             return;
         }
         if (s.generation == shownGeneration_) return;
@@ -133,15 +167,31 @@ private:
         if (!s.error.empty()) {
             setSaveText(s.error, true);
         } else if (s.saved) {
-            std::string said = format("Saved in %s: %s, %s, %u files.", s.where.c_str(), s.name.c_str(), formattedByteCount(s.size).c_str(), s.files);
+            // (Where, as the phone's file manager names it: Pictures is the folder's name in the phone's language.)
+            const std::string where = s.where == "Pictures\\Megler\\logs" ? t("log.where.pictures") : s.where;
+            std::string said = plural("log.saved", s.files, {{"where", where}, {"name", s.name}, {"size", formattedByteCount(s.size)}});
             if (!s.note.empty())
                 said += " " + s.note;
             else if (platform::isMobile())
-                said += " The phone's file manager finds it there, and a PC over USB in the phone's Pictures.";
+                said += " " + t("log.saved.phone");
             else
-                said += " That is this PC's Pictures folder.";
+                said += " " + t("log.saved.pc");
             setSaveText(said, false);
         }
+    }
+
+    /// Send All Logs where reports are on, and where the reports sent from here stand (shell/Report.h), looked at every
+    /// two seconds and whenever the queue changes.
+    void showReports() {
+        const bool on = report::available();
+        setVisible(sendAllButton_, on);
+        const unsigned generation = report::queueGeneration();
+        if (generation == reportsGeneration_ && ++reportTicks_ % 8 != 0) return;
+        reportsGeneration_ = generation;
+        const std::string said = on ? report::queueText() : std::string();
+        if (narrow(std::wstring(queueText_.Text())) != said) queueText_.Text(hs(said));
+        setVisible(queueText_, !said.empty());
+        setVisible(sendAgainButton_, on && report::needsUser());
     }
 
     void setSaveText(const std::string& said, bool error) {
@@ -162,7 +212,7 @@ private:
                     const auto saved = logArchive::file();
                     auto request = e.Request();
                     if (!saved) {
-                        request.FailWithDisplayText(L"No logs have been saved yet.");
+                        request.FailWithDisplayText(hs(t("log.share.none")));
                         return;
                     }
                     request.Data().Properties().Title(L"Megler's logs");
@@ -175,7 +225,7 @@ private:
             shellLog::write("logs: " + narrow(std::wstring(file.Name())) + " handed to Share");
         } catch (hresult_error const& e) {
             shellLog::write("logs: Share could not be opened: " + narrow(e.message()));
-            shell_.alert("Couldn't Share", "Windows did not open Share: " + narrow(e.message()));
+            shell_.alert(t("log.share.failed.title"), t("log.share.failed", {{"why", narrow(e.message())}}));
         }
     }
 
@@ -186,6 +236,10 @@ private:
     TextBlock followGlyph_{nullptr};
     Button saveButton_{nullptr};
     Button shareButton_{nullptr};
+    Button sendAllButton_{nullptr};
+    Button sendAgainButton_{nullptr};
+    TextBlock queueText_{nullptr};
+    unsigned reportsGeneration_ = 0, reportTicks_ = 0;
     TextBlock saveText_{nullptr};
     ProgressBar saveBar_{nullptr};
     unsigned shownGeneration_ = 0;

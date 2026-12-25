@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class NeighboringCellInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.NeighboringCellInfo.class);
     public static final int UNKNOWN_CID = -1;
     public static final int UNKNOWN_RSSI = 99;
     public NeighboringCellInfo() {}
@@ -21,5 +21,5 @@ public class NeighboringCellInfo implements android.os.Parcelable {
     public int getRssi() { return (meglerProps.get("Rssi") instanceof Integer ? (Integer) meglerProps.get("Rssi") : 0); }
     public void setCid(int p0) { meglerProps.put("Cid", Integer.valueOf(p0)); }
     public void setRssi(int p0) { meglerProps.put("Rssi", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

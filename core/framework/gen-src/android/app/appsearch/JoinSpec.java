@@ -10,14 +10,14 @@ public abstract class JoinSpec extends android.app.appsearch.safeparcel.Abstract
     public static final int AGGREGATION_SCORING_OUTER_RESULT_RANKING_SIGNAL = 0;
     public static final int AGGREGATION_SCORING_RESULT_COUNT = 1;
     public static final int AGGREGATION_SCORING_SUM_RANKING_SIGNAL = 5;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.JoinSpec.class);
     public static final java.lang.String QUALIFIED_ID = "this.qualifiedId()";
     public int getAggregationScoringStrategy() { return (meglerProps.get("AggregationScoringStrategy") instanceof Integer ? (Integer) meglerProps.get("AggregationScoringStrategy") : 0); }
     public java.lang.String getChildPropertyExpression() { return (java.lang.String) meglerProps.get("ChildPropertyExpression"); }
     public int getMaxJoinedResultCount() { return (meglerProps.get("MaxJoinedResultCount") instanceof Integer ? (Integer) meglerProps.get("MaxJoinedResultCount") : 0); }
     public java.lang.String getNestedQuery() { return (java.lang.String) meglerProps.get("NestedQuery"); }
     public android.app.appsearch.SearchSpec getNestedSearchSpec() { return (android.app.appsearch.SearchSpec) meglerProps.get("NestedSearchSpec"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected JoinSpec() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

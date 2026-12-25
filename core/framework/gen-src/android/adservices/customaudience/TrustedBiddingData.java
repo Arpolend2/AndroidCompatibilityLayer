@@ -4,11 +4,11 @@ package android.adservices.customaudience;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TrustedBiddingData implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.customaudience.TrustedBiddingData.class);
     public int describeContents() { return 0; }
     public java.util.List getTrustedBiddingKeys() { return (meglerProps.get("TrustedBiddingKeys") != null ? (java.util.List) meglerProps.get("TrustedBiddingKeys") : new java.util.ArrayList()); }
     public android.net.Uri getTrustedBiddingUri() { return (android.net.Uri) meglerProps.get("TrustedBiddingUri"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TrustedBiddingData() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

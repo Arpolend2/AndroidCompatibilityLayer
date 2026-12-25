@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CellIdentityTdscdma extends android.telephony.CellIdentity {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.CellIdentityTdscdma.class);
     public CellIdentityTdscdma() { super((java.lang.String) null, (int) 0, (android.os.Parcel) null); }
     public CellIdentityTdscdma(java.lang.String p0, java.lang.String p1, int p2, int p3, int p4, int p5, java.lang.String p6, java.lang.String p7, java.util.Collection p8, android.telephony.ClosedSubscriberGroupInfo p9) { super((java.lang.String) null, (int) 0, (android.os.Parcel) null); }
     protected static android.telephony.CellIdentityTdscdma createFromParcelBody(android.os.Parcel p0) { return new CellIdentityTdscdma(); }
@@ -22,5 +22,5 @@ public final class CellIdentityTdscdma extends android.telephony.CellIdentity {
     public int getUarfcn() { return (meglerProps.get("Uarfcn") instanceof Integer ? (Integer) meglerProps.get("Uarfcn") : 0); }
     public android.telephony.CellIdentityTdscdma sanitizeLocationInfo() { return this; }
     protected void updateGlobalCellId() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

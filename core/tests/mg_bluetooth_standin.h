@@ -19,7 +19,7 @@
  * Its answers come a few milliseconds after it is asked, from a thread of its own, as a radio's do; advertisements every
  * 40 ms while it scans. A connection to any other device is never made: without `auto` it fails after 100 ms with Android's
  * 133. The radio can be turned off and on by the tests (mg_bluetooth_standin_radio); settings() turns it on, as a user would
- * in the phone's settings. The counts say what was asked of it.
+ * in the phone's settings, and power() as asked, as Windows' radio does. The counts say what was asked of it.
  */
 #ifndef MG_BLUETOOTH_STANDIN_H
 #define MG_BLUETOOTH_STANDIN_H
@@ -38,7 +38,7 @@ typedef struct mg_bluetooth_standin_counts {
     int written;                             /* bytes written to RX */
     int cccd;                                /* TX's subscription as written: 1 notify, 2 indicate, 0 none */
     int mtu_asked;
-    int bonds, unbonds, pairing_answers, asked_user, settings;
+    int bonds, unbonds, pairing_answers, asked_user, settings, powers;
     char pin[16];                            /* the PIN the last answer gave */
 } mg_bluetooth_standin_counts;
 
@@ -47,6 +47,8 @@ const megler_bluetooth_host *mg_bluetooth_standin(void);
 void mg_bluetooth_standin_reset(void);
 /* The radio turned on or off, as a user would; STATE is pushed. */
 void mg_bluetooth_standin_radio(bool on);
+/* What radio there is said `ms` after it is asked, as by a Windows whose Bluetooth is slow to answer; 0: at once (reset). */
+void mg_bluetooth_standin_slow(int ms);
 void mg_bluetooth_standin_get(mg_bluetooth_standin_counts *out);
 
 #endif

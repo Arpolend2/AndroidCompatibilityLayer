@@ -4,7 +4,7 @@ package android.view.textservice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SpellCheckerInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textservice.SpellCheckerInfo.class);
     public SpellCheckerInfo(android.content.Context p0, android.content.pm.ResolveInfo p1) {}
     public SpellCheckerInfo(android.os.Parcel p0) {}
     public int describeContents() { return 0; }
@@ -18,6 +18,6 @@ public final class SpellCheckerInfo implements android.os.Parcelable {
     public int getSubtypeCount() { return (meglerProps.get("SubtypeCount") instanceof Integer ? (Integer) meglerProps.get("SubtypeCount") : 0); }
     public android.graphics.drawable.Drawable loadIcon(android.content.pm.PackageManager p0) { return null; }
     public java.lang.CharSequence loadLabel(android.content.pm.PackageManager p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SpellCheckerInfo() { this((android.os.Parcel) null); }
 }

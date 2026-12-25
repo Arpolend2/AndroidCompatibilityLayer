@@ -11,7 +11,7 @@ public final class GnssMeasurement implements android.os.Parcelable {
     public static final int ADR_STATE_RESET = 2;
     public static final int ADR_STATE_UNKNOWN = 0;
     public static final int ADR_STATE_VALID = 1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssMeasurement.class);
     public static final int MULTIPATH_INDICATOR_DETECTED = 1;
     public static final int MULTIPATH_INDICATOR_NOT_DETECTED = 2;
     public static final int MULTIPATH_INDICATOR_UNKNOWN = 0;
@@ -119,5 +119,5 @@ public final class GnssMeasurement implements android.os.Parcelable {
     public void setState(int p0) { meglerProps.put("State", Integer.valueOf(p0)); }
     public void setSvid(int p0) { meglerProps.put("Svid", Integer.valueOf(p0)); }
     public void setTimeOffsetNanos(double p0) { meglerProps.put("TimeOffsetNanos", Double.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

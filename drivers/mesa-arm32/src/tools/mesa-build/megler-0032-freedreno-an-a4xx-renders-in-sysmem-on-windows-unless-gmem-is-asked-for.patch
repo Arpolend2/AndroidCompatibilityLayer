@@ -1,0 +1,53 @@
+From a253af196afc2ef3fa6b9bbe176768e3a8221fdd Mon Sep 17 00:00:00 2001
+From: Ilya Vysotsky <il.mohoff2016@yandex.ru>
+Date: Mon, 30 Nov 2026 06:17:00 +0400
+Subject: [PATCH] freedreno: an a4xx renders in sysmem on Windows unless GMEM
+ is asked for
+
+Megler's patch on top of OpenGLES-For-Windows-Phone's 63 and Megler's
+megler-0025 to 0031. LV's 0036 made GMEM the default on Windows for every
+GPU, for the a5xx, which it has use hardware binning in every GMEM pass on
+the Qualcomm KMD (0036, 0057): a GMEM pass without binning hung the GPU at
+random there (dEQP's color_clear, 7 runs of 16). Mesa's a4xx bins only
+when a pass has more than two bins (fd4_gmem.c, use_hw_binning), so its
+small passes are GMEM without binning; and the one Adreno 430 that ran
+Mesa, a user's Lumia 950 XL (Megler 0.1.0.826, Royal Revolt 2), hung the
+GPU on the game's first submit, 138 dwords. GMEM on an a4xx was never
+tried under the Qualcomm KMD.
+
+So an a4xx (gen < 5) renders every batch in sysmem, as every GPU did with
+0017, unless FD_D3DKMT_GMEM=1 asks for GMEM (Megler's flag mesa-gmem).
+Set once the GPU is known, before ir3_screen_init (fd4_screen_init), as
+__debug_init sets FD_DBG_SYSMEM for FD_D3DKMT_GMEM=0. Not tried on an
+Adreno 430 yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/freedreno_screen.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 6f99e79..b361d58 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -1186,6 +1186,20 @@ fd_screen_create_dev(struct fd_device *dev,
+    screen->chip_id = val;
+    screen->gen = fd_dev_gen(screen->dev_id);
+ 
++#ifdef _WIN32
++   /* Megler: an a4xx (or older) renders in sysmem on Windows unless
++    * FD_D3DKMT_GMEM=1 asks for GMEM. GMEM became the default with 0036 for
++    * the a5xx, whose every GMEM pass on the Qualcomm KMD has hardware binning
++    * (0036, 0057): a GMEM pass without it hung the GPU at random there. An
++    * a4xx bins only with more than two bins (fd4_gmem.c, use_hw_binning), so
++    * its small passes are GMEM without binning -- and a Lumia 950 XL's Adreno
++    * 430 hung on the first submit of a game (Megler 0.1.0.826, Royal Revolt
++    * 2). Read once the GPU is known, before ir3_screen_init, as __debug_init's.
++    */
++   if (screen->gen < 5 && !debug_get_bool_option("FD_D3DKMT_GMEM", false))
++      fd_mesa_debug |= FD_DBG_SYSMEM;
++#endif
++
+    if (fd_pipe_get_param(screen->pipe, FD_NR_PRIORITIES, &val)) {
+       DBG("could not get # of rings");
+       screen->priority_mask = 0;

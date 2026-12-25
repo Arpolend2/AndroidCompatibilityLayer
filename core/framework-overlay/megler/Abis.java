@@ -2,10 +2,8 @@ package megler;
 
 /**
  * The processor's ABIs as this layer runs an app's native code: 32-bit ARM's on the phone (armeabi-v7a, and the older
- * armeabi, which every ARMv7 runs), and on desktop Windows its own alone -- x86_64, arm64-v8a or x86 -- for no other
- * processor's code is translated (docs/DESKTOP.md). Build, SystemProperties, Process and the APKs' library folders name
- * them from here. They are read from os.arch, which libcore makes of the C library's uname(): the core's, which says the
- * processor it is built for (armv7l, aarch64, x86_64, i686).
+ * armeabi, which every ARMv7 runs), or the core's own on desktop Windows. An x86_64 package with the translation
+ * runtime also advertises arm64-v8a for APK selection. The primary ABI comes from libcore's os.arch.
  */
 public final class Abis {
     /** The one an app's libraries are loaded for (Build.CPU_ABI). */
@@ -25,7 +23,10 @@ public final class Abis {
         else PRIMARY = "armeabi-v7a";
         boolean arm = PRIMARY.equals("armeabi-v7a");
         SECOND = arm ? "armeabi" : "";
-        ALL = arm ? new String[] { "armeabi-v7a", "armeabi" } : new String[] { PRIMARY };
+        if (arm) ALL = new String[] { "armeabi-v7a", "armeabi" };
+        else if (PRIMARY.equals("x86_64") && Boolean.getBoolean("megler.arm64Translation"))
+            ALL = new String[] { PRIMARY, "arm64-v8a" };
+        else ALL = new String[] { PRIMARY };
         IS_64 = PRIMARY.equals("x86_64") || PRIMARY.equals("arm64-v8a");
         ALL_64 = IS_64 ? ALL : new String[0];
         ALL_32 = IS_64 ? new String[0] : ALL;

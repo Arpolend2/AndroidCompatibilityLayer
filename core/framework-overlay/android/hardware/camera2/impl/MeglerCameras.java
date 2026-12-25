@@ -21,17 +21,13 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * A camera's id is its index, as text ("0" the first). Its characteristics are what the camera says of itself: which way it
- * faces and how it is turned (megler.CameraNative.info), and, from opening it once, its sizes, frame rates, focus and torch
- * (caps). They are those of a LEGACY camera, which is what this is to an app: one stream at a time, given to every surface
- * of a request, automatic exposure and white balance, the focus the camera has, no manual control. Each camera is opened
- * once for that, the first time it is asked of, and closed again.
+ * A camera's id is its index, as text ("0" the first). Basic LEGACY characteristics are available without opening it.
+ * The stream sizes, frame rates, focus and torch are queried only if requested and not already known from an open camera.
  */
 public final class MeglerCameras {
     private MeglerCameras() {}
 
     static final String TAG = "MeglerCamera2";
-    private static final Map<Integer, CameraCharacteristics> sCharacteristics = new HashMap<>();
     private static final Map<Integer, int[]> sCaps = new HashMap<>();
 
     public static String[] ids() {
@@ -75,8 +71,12 @@ public final class MeglerCameras {
         } finally {
             megler.CameraNative.close(h);
         }
-        if (caps != null && caps.length >= 4 && caps[3] > 0) sCaps.put(index, caps);
+        rememberCaps(index, caps);
         return caps;
+    }
+
+    static synchronized void rememberCaps(int index, int[] caps) {
+        if (caps != null && caps.length >= 4 && caps[3] > 0) sCaps.put(index, caps);
     }
 
     /** A camera's sizes, the largest first; 640 x 480 when it says none. */
@@ -88,6 +88,12 @@ public final class MeglerCameras {
             if (s.getWidth() > 0 && s.getHeight() > 0 && !sizes.contains(s)) sizes.add(s);
         }
         return sizes.isEmpty() ? new Size[] { new Size(640, 480) } : sizes.toArray(new Size[0]);
+    }
+
+    /** A camera's sizes, the largest first, from opening it once (android.media.CamcorderProfile's); null when it cannot be opened. */
+    public static Size[] streamSizes(int index) {
+        int[] caps = caps(index);
+        return caps == null || caps.length < 4 || caps[3] <= 0 ? null : sizes(caps);
     }
 
     /** The frame rates a camera says it streams at: its sizes' lowest and highest, and the highest alone. */
@@ -112,29 +118,13 @@ public final class MeglerCameras {
     static boolean focuses(int[] info, int[] caps) { return caps != null && caps.length > 0 ? caps[0] != 0 : info[2] != 0; }
     static boolean hasTorch(int[] info, int[] caps) { return caps != null && caps.length > 2 ? caps[2] != 0 : info[3] > 0; }
 
-    public static synchronized CameraCharacteristics characteristics(int index) {
-        CameraCharacteristics c = sCharacteristics.get(index);
-        if (c != null) return c;
-        int[] info = info(index), caps = caps(index);
-        Size[] sizes = sizes(caps);
-        Size largest = sizes[0];
-        for (Size s : sizes) if ((long) s.getWidth() * s.getHeight() > (long) largest.getWidth() * largest.getHeight()) largest = s;
-        Range<Integer>[] fps = fpsRanges(caps);
-        boolean front = info[0] == 1, focus = focuses(info, caps), torch = hasTorch(info, caps);
-        c = new CameraCharacteristics((CameraMetadataNative) null);
-        c.meglerSet(CameraCharacteristics.LENS_FACING, front ? CameraMetadata.LENS_FACING_FRONT : CameraMetadata.LENS_FACING_BACK);
+    public static CameraCharacteristics characteristics(int index) {
+        int[] info = info(index);
+        CameraCharacteristics c = new CameraCharacteristics((CameraMetadataNative) null);
+        c.meglerSet(CameraCharacteristics.LENS_FACING, info[0] == 1 ? CameraMetadata.LENS_FACING_FRONT : CameraMetadata.LENS_FACING_BACK);
         c.meglerSet(CameraCharacteristics.SENSOR_ORIENTATION, ((info[1] % 360) + 360) % 360);
         c.meglerSet(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL, CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY);
         c.meglerSet(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES, new int[] { CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE });
-        c.meglerSet(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP, StreamConfigurationMap.meglerOf(sizes, fps[fps.length - 1].getUpper()));
-        c.meglerSet(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps);
-        c.meglerSet(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, focus
-                ? new int[] { CameraMetadata.CONTROL_AF_MODE_OFF, CameraMetadata.CONTROL_AF_MODE_AUTO, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
-                              CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE }
-                : new int[] { CameraMetadata.CONTROL_AF_MODE_OFF });
-        c.meglerSet(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES, torch
-                ? new int[] { CameraMetadata.CONTROL_AE_MODE_ON, CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH }
-                : new int[] { CameraMetadata.CONTROL_AE_MODE_ON });
         c.meglerSet(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES, new int[] { CameraMetadata.CONTROL_AWB_MODE_AUTO });
         c.meglerSet(CameraCharacteristics.CONTROL_AVAILABLE_MODES, new int[] { CameraMetadata.CONTROL_MODE_AUTO });
         c.meglerSet(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES, new int[] { CameraMetadata.CONTROL_SCENE_MODE_DISABLED });
@@ -147,17 +137,12 @@ public final class MeglerCameras {
         c.meglerSet(CameraCharacteristics.CONTROL_MAX_REGIONS_AE, 0);
         c.meglerSet(CameraCharacteristics.CONTROL_MAX_REGIONS_AF, 0);
         c.meglerSet(CameraCharacteristics.CONTROL_MAX_REGIONS_AWB, 0);
-        c.meglerSet(CameraCharacteristics.FLASH_INFO_AVAILABLE, torch);
-        c.meglerSet(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE, focus ? 10.0f : 0.0f);
         c.meglerSet(CameraCharacteristics.LENS_INFO_HYPERFOCAL_DISTANCE, 0.0f);
         c.meglerSet(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION, CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED);
         c.meglerSet(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS, new float[] { 4.0f });
         c.meglerSet(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES, new float[] { 2.0f });
         c.meglerSet(CameraCharacteristics.LENS_INFO_AVAILABLE_FILTER_DENSITIES, new float[] { 0.0f });
         c.meglerSet(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, new int[] { CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF });
-        c.meglerSet(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, new Rect(0, 0, largest.getWidth(), largest.getHeight()));
-        c.meglerSet(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, new Rect(0, 0, largest.getWidth(), largest.getHeight()));
-        c.meglerSet(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE, new Size(largest.getWidth(), largest.getHeight()));
         c.meglerSet(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE, new SizeF(4.8f, 3.6f));
         c.meglerSet(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE, CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN);
         c.meglerSet(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, 1.0f);
@@ -184,10 +169,39 @@ public final class MeglerCameras {
                 Arrays.asList(CaptureResult.CONTROL_MODE, CaptureResult.CONTROL_AF_MODE, CaptureResult.CONTROL_AF_STATE, CaptureResult.CONTROL_AE_MODE,
                               CaptureResult.CONTROL_AE_STATE, CaptureResult.CONTROL_AWB_MODE, CaptureResult.CONTROL_AWB_STATE, CaptureResult.FLASH_MODE,
                               CaptureResult.FLASH_STATE, CaptureResult.LENS_STATE, CaptureResult.SENSOR_TIMESTAMP, CaptureResult.SCALER_CROP_REGION));
-        Log.i(TAG, "camera " + index + ": " + (front ? "front" : "back") + ", turned " + info[1] + ", " + sizes.length + " sizes, the largest "
+        c.meglerDeferDetails(() -> loadDetails(c, index, info),
+                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP, CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                CameraCharacteristics.FLASH_INFO_AVAILABLE, CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE,
+                CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
+                CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        Log.i(TAG, "camera metadata without opening the device: " + index);
+        return c;
+    }
+
+    private static void loadDetails(CameraCharacteristics c, int index, int[] info) {
+        int[] caps = caps(index);
+        Size[] sizes = sizes(caps);
+        Size largest = sizes[0];
+        for (Size s : sizes) if ((long) s.getWidth() * s.getHeight() > (long) largest.getWidth() * largest.getHeight()) largest = s;
+        Range<Integer>[] fps = fpsRanges(caps);
+        boolean focus = focuses(info, caps), torch = hasTorch(info, caps);
+        c.meglerSet(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP, StreamConfigurationMap.meglerOf(sizes, fps[fps.length - 1].getUpper()));
+        c.meglerSet(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps);
+        c.meglerSet(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, focus
+                ? new int[] { CameraMetadata.CONTROL_AF_MODE_OFF, CameraMetadata.CONTROL_AF_MODE_AUTO, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                              CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE }
+                : new int[] { CameraMetadata.CONTROL_AF_MODE_OFF });
+        c.meglerSet(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES, torch
+                ? new int[] { CameraMetadata.CONTROL_AE_MODE_ON, CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH, CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH }
+                : new int[] { CameraMetadata.CONTROL_AE_MODE_ON });
+        c.meglerSet(CameraCharacteristics.FLASH_INFO_AVAILABLE, torch);
+        c.meglerSet(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE, focus ? 10.0f : 0.0f);
+        c.meglerSet(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE, new Rect(0, 0, largest.getWidth(), largest.getHeight()));
+        c.meglerSet(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, new Rect(0, 0, largest.getWidth(), largest.getHeight()));
+        c.meglerSet(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE, new Size(largest.getWidth(), largest.getHeight()));
+        Log.i(TAG, "camera " + index + ": " + (info[0] == 1 ? "front" : "back") + ", turned " + info[1] + ", " + sizes.length + " sizes, the largest "
                    + largest + ", " + fps[0] + " fps" + (focus ? ", focuses" : ", fixed focus") + (torch ? ", a torch" : "")
                    + (caps == null ? " (it could not be opened: these are guesses)" : ""));
-        if (caps != null) sCharacteristics.put(index, c);
-        return c;
     }
 }

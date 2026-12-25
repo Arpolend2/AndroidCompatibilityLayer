@@ -4,11 +4,11 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BatchUpdates implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.BatchUpdates.class);
     public int describeContents() { return 0; }
     public java.util.ArrayList getTransformations() { return (meglerProps.get("Transformations") != null ? (java.util.ArrayList) meglerProps.get("Transformations") : new java.util.ArrayList()); }
     public android.widget.RemoteViews getUpdates() { return (android.widget.RemoteViews) meglerProps.get("Updates"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected BatchUpdates() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

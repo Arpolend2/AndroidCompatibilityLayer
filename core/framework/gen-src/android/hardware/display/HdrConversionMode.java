@@ -4,7 +4,7 @@ package android.hardware.display;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class HdrConversionMode implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.display.HdrConversionMode.class);
     public static final int HDR_CONVERSION_FORCE = 3;
     public static final int HDR_CONVERSION_PASSTHROUGH = 1;
     public static final int HDR_CONVERSION_SYSTEM = 2;
@@ -14,6 +14,6 @@ public final class HdrConversionMode implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public int getConversionMode() { return (meglerProps.get("ConversionMode") instanceof Integer ? (Integer) meglerProps.get("ConversionMode") : 0); }
     public int getPreferredHdrOutputType() { return (meglerProps.get("PreferredHdrOutputType") instanceof Integer ? (Integer) meglerProps.get("PreferredHdrOutputType") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     HdrConversionMode() { this((int) 0); }
 }

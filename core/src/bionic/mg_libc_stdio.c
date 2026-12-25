@@ -287,8 +287,6 @@ static bool parse_mode(const char *mode, int *flags, bool *r, bool *w)
     return true;
 }
 
-typedef int (*open_fn)(const char *, int, int);
-
 static void *g_fopen(const char *path, const char *mode)
 {
     int flags = 0, fd;
@@ -298,7 +296,8 @@ static void *g_fopen(const char *path, const char *mode)
         mg_set_errno(GE_INVAL);
         return NULL;
     }
-    fd = ((open_fn)mg_bionic_find("open"))(path, flags, 0666);
+    /* (Through libc.so's open, as bionic's fopen opens: an app's hook on __openat sees it. mg_guest_open.) */
+    fd = mg_guest_open(path, flags, 0666);
     if (fd < 0) return NULL;
     return file_new(fd, r, w);
 }
@@ -332,7 +331,7 @@ static int g_fclose(void *fp)
     if (f->has_cookie) {
         if (f->fn_close) MG_GFN(int (*)(void *), f->fn_close)(f->cookie);
     } else if (!f->is_memstream) {
-        mg_fd_close(f->fd);
+        mg_guest_close(f->fd);
     }
     free(f->rbuf);
     free(f->wbuf);
@@ -347,9 +346,9 @@ static void *g_freopen(const char *path, const char *mode, void *fp)
     bool r = false, w = false;
     if (!path || !parse_mode(mode, &flags, &r, &w)) return NULL;
     if (f->wlen) flush_write(fp, f);
-    fd = ((open_fn)mg_bionic_find("open"))(path, flags, 0666);
+    fd = mg_guest_open(path, flags, 0666);
     if (fd < 0) return NULL;
-    if (f->fd > 2) mg_fd_close(f->fd);
+    if (f->fd > 2) mg_guest_close(f->fd);
     f->fd = fd;
     f->readable = r;
     f->writable = w;
@@ -987,7 +986,7 @@ const mg_sym mg_tab_stdio[] = {
     ST("fgetc", g_fgetc), ST("getc", g_fgetc), ST("getc_unlocked", g_fgetc), ST("getchar", g_getchar), ST("ungetc", g_ungetc),
     ST("fputc", g_fputc), ST("putc", g_fputc), ST("putc_unlocked", g_fputc), ST("putchar", g_putchar),
     ST("fputwc", g_fputwc), ST("putwc", g_fputwc), ST("fgetwc", g_fgetwc), ST("getwc", g_fgetwc), ST("ungetwc", g_ungetwc),
-    ST("fgets", g_fgets), ST("__fgets_chk", g_fgets_chk), ST("fputs", g_fputs), ST("puts", g_puts),
+    ST("fgets", g_fgets), ST("fgets_unlocked", g_fgets), ST("__fgets_chk", g_fgets_chk), ST("fputs", g_fputs), ST("puts", g_puts),
     ST("getline", g_getline), ST("getdelim", g_getdelim), ST("__srget", g_srget), ST("__swbuf", g_swbuf),
     ST("fseek", g_fseek), ST("fseeko", g_fseek), ST("fseeko64", g_fseeko64), ST("ftell", g_ftell), ST("ftello", g_ftell),
     ST("ftello64", g_ftello64), ST("rewind", g_rewind), ST("fgetpos", g_fgetpos), ST("fsetpos", g_fsetpos),

@@ -66,10 +66,17 @@ public final class InputMethods {
                 break;
             }
             case 'e': {
-                int action = sInfo != null ? sInfo.imeOptions & EditorInfo.IME_MASK_ACTION : EditorInfo.IME_ACTION_DONE;
-                boolean multi = sInfo != null && (sInfo.inputType & android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0 && (sInfo.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0;
-                if (multi) sConn.commitText("\n", 1);
-                else sConn.performEditorAction(action == EditorInfo.IME_ACTION_UNSPECIFIED ? EditorInfo.IME_ACTION_DONE : action);
+                /* What Enter does, as Android's own keyboard decides it (LatinIME): a new line where the field says Enter is
+                   no action there (IME_FLAG_NO_ENTER_ACTION) or that it has none (IME_ACTION_NONE); else the field's own
+                   label's id, or its action, Done when it names none. Not whether the field has lines: Google Play's search
+                   box has lines and Search. (The overlay's enterAction says it at length.) */
+                int action = sInfo == null ? EditorInfo.IME_ACTION_DONE
+                             : (sInfo.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0 ? EditorInfo.IME_ACTION_NONE
+                             : sInfo.actionLabel != null && sInfo.actionId != EditorInfo.IME_ACTION_NONE ? sInfo.actionId
+                             : sInfo.imeOptions & EditorInfo.IME_MASK_ACTION;
+                if (action == EditorInfo.IME_ACTION_UNSPECIFIED) action = EditorInfo.IME_ACTION_DONE;
+                if (action == EditorInfo.IME_ACTION_NONE) sConn.commitText("\n", 1);
+                else sConn.performEditorAction(action);
                 break;
             }
             }

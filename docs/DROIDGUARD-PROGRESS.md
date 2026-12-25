@@ -38,56 +38,19 @@ the resulting device signals or issues a device key.
 All three mechanisms below remain opt-in. No keybox, private signing key,
 automatic keybox downloader or fixed device profile is shipped with them.
 
-**PlayIntegrityFork-style profiles.** A client's data directory can hold
-`custom.pif.prop`, `custom.pif.json`, `pif.prop` or `pif.json`. The implementation
-supports Build fields, explicit native/Java property names, and DroidGuard-specific
-certificate-chain blocking. It validates unsupported options and profile values.
-Signature spoofing and Play Store-specific spoof modes are not implemented;
-wildcard properties must be expanded into explicit names. Because hosted GMS
-shares the client's process, the configured Build/property changes affect that
-whole process. Without a profile, they are inactive.
-
 **Play Integrity Break-style error handling.** The `play-integrity-break` flag
 enables synthetic error callbacks for applications that can take an alternate
 path after an Integrity API failure. It does not manufacture a Google integrity
 token. In the HP Claude comparison, the visible error changed from a Play update
 requirement to an app-verification failure; successful sign-in was not obtained.
 
-**External-keybox attestation.** The keystore can issue EC/RSA attestation leaves
-using an explicitly supplied issuer in the client's `attestation` directory.
-The feature requires `attestation/enabled` and external configuration/key material.
-It validates signer/key agreement, certificate signatures and validity, CA
-constraints and bounded input, and rejects XML entities. Leaves bind the generated
-public key, requested challenge and application identity, and their chains persist
-with the key. Invalid input preserves an existing alias.
-
-Keys remain software-held. Software is the default attestation security level;
-explicit experimental TEE claims do not provide actual hardware isolation or
-verified boot. Unsupported StrongBox, authentication, unique-ID and device-ID
-authorizations are rejected. The separate StrongBox fix preserves a caller's
-requested setting so that it can be handled correctly instead of silently lost.
-
-When combining a profile with external-keybox testing, set `spoofProvider=0`:
-otherwise the profile's DroidGuard-specific chain blocking prevents DroidGuard
-from consuming that attestation chain.
-
 ## How the supplied Android modules relate to Megler
 
 The Magisk/Zygisk/LSPosed packages cannot simply be installed into Megler:
 their boot, process-injection and Android-keystore services differ from this
-runtime. The integration implements the relevant profile, callback and keystore
-behaviour directly. It does not add Magisk, Zygisk, LSPosed or an Android kernel.
+runtime. The integration implements relevant callback behaviour directly. It
+does not add Magisk, Zygisk, LSPosed or an Android kernel.
 SUSFS-style kernel hiding is not implemented by this work.
-
-TrickyStore supplies the reference for external-keybox chain handling, but a
-well-formed chain is only one input to Google's checks. The audited official
-PlayIntegrityFork v19 archive contains no keybox. Falcon and AlwaysStrong-style
-refreshers distribute or replace external key material; they cannot generate
-Google trust or guarantee that a downloaded key remains accepted. Their updater
-scripts are not incorporated into Megler. The inspected TAKR 41 entry is a
-catalogue identifier, not an engine version, with an observed certificate expiry
-on 25 November 2026. These are dated audit findings, not a current endorsement
-of a public keybox or download service.
 
 ## What the controls established
 
@@ -145,10 +108,8 @@ The combined framework and Java test fixtures were rebuilt before testing.
 33 result groups each, every group reporting 0 failed. They run sequentially under
 the shared `build/heavy.lock`, with `MEGLER_JOBS=4` and JVM processor/memory limits.
 
-The ARM data-app runs explicitly cover profile loading and rollback, synthetic
-Integrity callbacks, the StrongBox specification and external-keybox attestation.
-Both data-app runs pass (470 and 485 checks, 0 failed), including persisted chains.
-These are local compatibility checks, not successful Google server attestations.
+Earlier ARM data-app runs included synthetic Integrity callbacks and the
+StrongBox specification. Those historical results do not validate this merge.
 
 No successful fresh Google device-key issuance, positive Google Play Integrity
 verdict, Claude sign-in, or Google Wi-Fi positioning fix attributable to a newly

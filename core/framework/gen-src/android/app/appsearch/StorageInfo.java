@@ -4,13 +4,13 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class StorageInfo extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.StorageInfo.class);
     public int getAliveDocumentsCount() { return (meglerProps.get("AliveDocumentsCount") instanceof Integer ? (Integer) meglerProps.get("AliveDocumentsCount") : 0); }
     public int getAliveNamespacesCount() { return (meglerProps.get("AliveNamespacesCount") instanceof Integer ? (Integer) meglerProps.get("AliveNamespacesCount") : 0); }
     public int getBlobsCount() { return (meglerProps.get("BlobsCount") instanceof Integer ? (Integer) meglerProps.get("BlobsCount") : 0); }
     public long getBlobsSizeBytes() { return (meglerProps.get("BlobsSizeBytes") instanceof Long ? (Long) meglerProps.get("BlobsSizeBytes") : 0L); }
     public long getSizeBytes() { return (meglerProps.get("SizeBytes") instanceof Long ? (Long) meglerProps.get("SizeBytes") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected StorageInfo() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

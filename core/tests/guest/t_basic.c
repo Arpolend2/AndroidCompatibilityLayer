@@ -55,6 +55,10 @@ int pthread_cond_broadcast(pthread_cond_t *);
 int pthread_key_create(pthread_key_t *, void (*)(void *));
 void *pthread_getspecific(pthread_key_t);
 int pthread_setspecific(pthread_key_t, const void *);
+int pthread_key_delete(pthread_key_t);
+char *initstate(unsigned, char *, size_t);
+char *setstate(char *);
+long random(void);
 int pthread_once(pthread_once_t *, void (*)(void));
 int gettid(void);
 int open(const char *, int, ...);
@@ -90,6 +94,34 @@ int *t_counter_ptr(void) { return &g_counter; }
 const char *t_name(int i) { return g_names[i]; }
 int t_ctor_ran(void) { return g_ctor_ran; }
 const char *t_hello(void) { return "hello from guest"; }
+
+/*
+ * r9 across calls into the system: AAPCS has a function keep it for its caller, and Android code keeps values there. On
+ * iOS every function may change it, so the layer saves it around each call into the host (docs/IOS-ABI.md): a
+ * value is put in r9, malloc and free are called through the PLT, and r9 must hold the value after. 1 when it does.
+ * 32-bit ARM's alone (r9 is no such register on the other ABIs this library is built for: core/tests/mg_tests.c asks it
+ * there only).
+ */
+#if defined(__arm__)
+__attribute__((naked)) int t_r9_kept(void)
+{
+    __asm__ volatile(
+        "push {r4, r5, r9, lr}\n"
+        "movw r9, #0x5a5a\n"
+        "movt r9, #0xa5c3\n"
+        "movs r0, #64\n"
+        "bl malloc\n"
+        "mov r4, r0\n"
+        "bl free\n"
+        "movw r1, #0x5a5a\n"
+        "movt r1, #0xa5c3\n"
+        "movs r0, #0\n"
+        "cmp r9, r1\n"
+        "it eq\n"
+        "moveq r0, #1\n"
+        "pop {r4, r5, r9, pc}\n");
+}
+#endif
 
 /* --------------------------------------------------------- floating point */
 
@@ -276,6 +308,87 @@ int t_threads(int threads, int n)
     }
     if (bad || g_once_runs != 1) return -100 - bad;
     return g_shared;
+}
+
+/*
+ * initstate and setstate (XMEye's libFunSDK.so imports them): an array seeded gives random()'s sequence from that seed,
+ * each call answers the array in use before, and an array taken up again goes on where it was left. 0 when so; otherwise
+ * which step found it otherwise.
+ */
+int t_initstate(void)
+{
+    static char a[64], b[64];
+    long x1, x2;
+    char *was;
+    if (initstate(5, a, 4) != 0) return 1;
+    if (!initstate(5, a, sizeof(a))) return 2;
+    x1 = random();
+    x2 = random();
+    initstate(5, a, sizeof(a));
+    if (random() != x1) return 3;
+    was = initstate(5, b, sizeof(b));
+    if (was != a || random() != x1) return 4;
+    if (setstate(a) != b || random() != x2) return 5;
+    return 0;
+}
+
+/*
+ * fdsan as Android 10's libc.so has it, found by dlsym as QQ Music's libfd_scan_setter.so finds it: the error level set and
+ * told back, a descriptor's owner tag taken only from the tag expected, the tag's parts, and a close with the tag. 0 when
+ * so; otherwise which step found it otherwise.
+ */
+int t_fdsan(void)
+{
+    void *libc = dlopen("libc.so", 0);
+    int (*set_level)(int), (*get_level)(void), (*close_tagged)(int, unsigned long long);
+    unsigned long long (*make)(unsigned, unsigned long long), (*owner)(int), (*value)(unsigned long long);
+    void (*exchange)(int, unsigned long long, unsigned long long);
+    const char *(*type)(unsigned long long);
+    unsigned long long tag;
+    int was, p[2];
+    if (!libc) return 1;
+    set_level = (int (*)(int))dlsym(libc, "android_fdsan_set_error_level");
+    get_level = (int (*)(void))dlsym(libc, "android_fdsan_get_error_level");
+    close_tagged = (int (*)(int, unsigned long long))dlsym(libc, "android_fdsan_close_with_tag");
+    make = (unsigned long long (*)(unsigned, unsigned long long))dlsym(libc, "android_fdsan_create_owner_tag");
+    owner = (unsigned long long (*)(int))dlsym(libc, "android_fdsan_get_owner_tag");
+    value = (unsigned long long (*)(unsigned long long))dlsym(libc, "android_fdsan_get_tag_value");
+    exchange = (void (*)(int, unsigned long long, unsigned long long))dlsym(libc, "android_fdsan_exchange_owner_tag");
+    type = (const char *(*)(unsigned long long))dlsym(libc, "android_fdsan_get_tag_type");
+    if (!set_level || !get_level || !close_tagged || !make || !owner || !value || !exchange || !type) return 2;
+    was = set_level(0);
+    if (get_level() != 0 || set_level(was) != 0 || get_level() != was) return 3;
+    tag = make(3, 0x1234);
+    if (tag != ((3ull << 56) | 0x1234) || value(tag) != 0x1234 || type(tag)[0] != 'u') return 4;
+    if (pipe(p) != 0) return 5;
+    if (owner(p[0]) != 0) return 6;
+    exchange(p[0], 0, tag);
+    exchange(p[0], 99, 7);
+    if (owner(p[0]) != tag) return 7;
+    if (close_tagged(p[0], tag) != 0 || owner(p[0]) != 0) return 8;
+    close(p[1]);
+    return 0;
+}
+
+/*
+ * A key as bionic makes it: its top bit set, and a value without it -- 0, the index alone -- no key, which
+ * pthread_setspecific and pthread_key_delete refuse with EINVAL (22) and pthread_getspecific answers NULL to, the made
+ * key's value untouched. 0 when so; otherwise which step found it otherwise.
+ */
+int t_key_flag(void)
+{
+    pthread_key_t k;
+    int bare, v = 7, w = 9;
+    if (pthread_key_create(&k, 0) != 0) return 1;
+    if (!((unsigned)k & 0x80000000u)) return 2;
+    bare = (int)((unsigned)k & 0x7FFFFFFFu);
+    if (pthread_setspecific(k, &v) != 0) return 3;
+    if (pthread_setspecific(bare, &w) != 22 || pthread_setspecific(0, &w) != 22) return 4;
+    if (pthread_getspecific(bare) != 0 || pthread_getspecific(0) != 0) return 5;
+    if (pthread_getspecific(k) != &v) return 6;
+    if (pthread_key_delete(bare) != 22) return 7;
+    if (pthread_key_delete(k) != 0) return 8;
+    return 0;
 }
 
 /*
@@ -563,6 +676,124 @@ int t_pause(void)
     return g_pause_handled == 1 ? 0 : 6;
 }
 
+/*
+ * tkill and tgkill by a thread's id, as Mono stops a thread for its collector (Unity's libmono.so: tkill(tid, SIGPWR)): the
+ * handler runs on that thread, not on the caller's. 0, or: 1 nothing was set up, 2 the thread did not start, 3 tkill's
+ * handler ran on the wrong thread or not at all, 4 tgkill's, 5 tkill by its system call's number, 6 an id no thread has
+ * was not ESRCH.
+ */
+int tkill(int, int);
+int tgkill(int, int, int);
+int getpid(void);
+long syscall(long, ...);
+static volatile int g_tk_tid, g_tk_quit, g_tk_handled_on, g_tk_count;
+static void on_tk(int sig, void *info, void *context)
+{
+    (void)sig; (void)info; (void)context;
+    g_tk_handled_on = gettid();
+    g_tk_count++;
+}
+static void *tk_thread(void *arg)
+{
+    g_tk_tid = gettid();
+    while (!g_tk_quit) usleep(1000);
+    return arg;
+}
+static int tk_wait(int count)
+{
+    long until = now_ms() + 3000;
+    while (g_tk_count < count && now_ms() < until) usleep(1000);
+    return g_tk_count == count && g_tk_handled_on == g_tk_tid;
+}
+int t_tkill(void)
+{
+#if defined(__arm__) || defined(__i386__)
+    enum { NR_tkill = 238 };
+#elif defined(__x86_64__)
+    enum { NR_tkill = 200 };
+#else
+    enum { NR_tkill = 130 };
+#endif
+    t_sigaction on = T_SIGACTION(on_tk, 0, 4 | 0x10000000), was;
+    pthread_t t;
+    long until;
+    int r = 0;
+    g_tk_tid = g_tk_quit = g_tk_handled_on = g_tk_count = 0;
+    if (sigaction(SIG_GO, &on, &was) || pthread_create(&t, 0, tk_thread, 0)) return 1;
+    for (until = now_ms() + 3000; !g_tk_tid && now_ms() < until;) usleep(1000);
+    if (!g_tk_tid) return 2;
+    if (tkill(g_tk_tid, SIG_GO) || !tk_wait(1)) r = 3;
+    else if (tgkill(getpid(), g_tk_tid, SIG_GO) || !tk_wait(2)) r = 4;
+    else if (syscall(NR_tkill, g_tk_tid, SIG_GO) || !tk_wait(3)) r = 5;
+    g_tk_quit = 1;
+    pthread_join(t, 0);
+    sigaction(SIG_GO, &was, 0);
+    if (!r && (tkill(g_tk_tid == 32700 ? 32701 : 32700, 0) != -1 || *__errno() != 3)) r = 6;
+    return r;
+}
+
+/*
+ * A wait on a condition ends when the condition is signalled or broadcast, as bionic's does, not before: two threads wait
+ * on one condition once each, with no predicate around the wait (as TikTok Lite's libavmdlv2.so waits for its download
+ * task's run to end before it releases what the task uses), and the second is sent a signal whose handler runs on it.
+ * Neither wait ends for that -- Megler woke every waiter of the condition's word for the signal, and the signalled one's
+ * wait ended after its handler (0.1.0.942) -- and both end at the broadcast. 0, or: 1 nothing was set up, 2 the two did
+ * not reach their waits, 3 the handler did not run on the signalled thread, 10 + the waits that ended before the broadcast
+ * (bit 0 the other one's, bit 1 the signalled one's), 4 a wait that did not end at the broadcast (the threads are left).
+ */
+static pthread_mutex_t g_cw_lock;
+static pthread_cond_t g_cw_cond;
+static volatile int g_cw_waiting, g_cw_ended[2], g_cw_tid[2], g_cw_handled, g_cw_handled_on;
+static void on_cw(int sig, void *info, void *context)
+{
+    (void)sig; (void)info; (void)context;
+    g_cw_handled_on = gettid();
+    g_cw_handled++;
+}
+static void *cw_waiter(void *arg)
+{
+    int i = (int)(long)arg;
+    g_cw_tid[i] = gettid();
+    pthread_mutex_lock(&g_cw_lock);
+    g_cw_waiting++;
+    pthread_cond_wait(&g_cw_cond, &g_cw_lock);
+    g_cw_ended[i] = 1;
+    pthread_mutex_unlock(&g_cw_lock);
+    return arg;
+}
+int t_cond_waits_kept(void)
+{
+    t_sigaction on = T_SIGACTION(on_cw, 0, 4 | 0x10000000), was;
+    pthread_t t[2];
+    long until;
+    int r = 0, early;
+    g_cw_waiting = g_cw_handled = g_cw_handled_on = 0;
+    g_cw_ended[0] = g_cw_ended[1] = g_cw_tid[0] = g_cw_tid[1] = 0;
+    if (sigaction(SIG_GO, &on, &was)) return 1;
+    if (pthread_create(&t[0], 0, cw_waiter, (void *)0) || pthread_create(&t[1], 0, cw_waiter, (void *)1)) return 1;
+    for (until = now_ms() + 3000; g_cw_waiting < 2 && now_ms() < until;) usleep(1000);
+    if (g_cw_waiting < 2) return 2;
+    /* (Each let the lock go only in its wait: taken here, both are in it, or a moment from it.) */
+    pthread_mutex_lock(&g_cw_lock);
+    pthread_mutex_unlock(&g_cw_lock);
+    usleep(20000);
+    if (pthread_kill(t[1], SIG_GO)) return 1;
+    for (until = now_ms() + 2000; !g_cw_handled && now_ms() < until;) usleep(1000);
+    if (g_cw_handled != 1 || g_cw_handled_on != g_cw_tid[1]) r = 3;
+    usleep(100000);
+    early = (g_cw_ended[0] ? 1 : 0) | (g_cw_ended[1] ? 2 : 0);
+    if (!r && early) r = 10 + early;
+    pthread_mutex_lock(&g_cw_lock);
+    pthread_cond_broadcast(&g_cw_cond);
+    pthread_mutex_unlock(&g_cw_lock);
+    for (until = now_ms() + 3000; !(g_cw_ended[0] && g_cw_ended[1]) && now_ms() < until;) usleep(1000);
+    if (!(g_cw_ended[0] && g_cw_ended[1])) return r ? r : 4;
+    pthread_join(t[0], 0);
+    pthread_join(t[1], 0);
+    sigaction(SIG_GO, &was, 0);
+    return r;
+}
+
 int t_files(const char *dir)
 {
     char path[256], line[64];
@@ -591,6 +822,40 @@ int t_files(const char *dir)
     close(fds[0]);
     close(fds[1]);
     return ok;
+}
+
+/*
+ * mmap(MAP_FIXED) over this library's own image, as Linux takes one over any mapping (NetEase's libnesec.so maps its own
+ * file over its code so): a page of its .bss mapped anonymous comes back zero and writable, and mapped from a file, with
+ * the file's bytes. 2, or the negated step that failed.
+ */
+void *mmap(void *, size_t, int, int, int, long);
+int memcmp(const void *, const void *, size_t);
+static unsigned char t_image_pages[3 * 4096];
+
+int t_mmap_over_image(const char *dir)
+{
+    unsigned char *page = (unsigned char *)(((unsigned long)t_image_pages + 4095) & ~4095ul), bytes[4096];
+    char path[256];
+    int fd, i;
+    page[0] = 0x55;
+    page[4095] = 0x66;
+    if (mmap(page, 4096, 3, 0x32, -1, 0) != page) return -1;                 /* MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS */
+    if (page[0] || page[4095]) return -2;
+    page[1] = 7;
+    for (i = 0; i < 4096; i++) bytes[i] = (unsigned char)(i * 7 + 3);
+    snprintf(path, sizeof(path), "%s/t_image.bin", dir);
+    fd = open(path, 0x241, 0600);                                              /* O_WRONLY | O_CREAT | O_TRUNC */
+    if (fd < 0 || write(fd, bytes, sizeof(bytes)) != (long)sizeof(bytes)) return -3;
+    close(fd);
+    fd = open(path, 0);
+    if (fd < 0) return -4;
+    if (mmap(page, 4096, 3, 0x12, fd, 0) != page) return -5;                  /* MAP_PRIVATE | MAP_FIXED, the file */
+    close(fd);
+    unlink(path);
+    if (memcmp(page, bytes, sizeof(bytes))) return -6;
+    page[2] = 9;                                                               /* a private copy: writable */
+    return page[2] == 9 ? 2 : -7;
 }
 
 /* /proc/cpuinfo says what the processor has that the ABI's code looks for: NEON on ARM, ASIMD on ARM64, SSE4.2 and SSSE3
@@ -801,7 +1066,7 @@ int t_proc_status(void)
 }
 
 /* /proc/self/statm, the process's sizes in pages, as 2GIS's updater reads it: seven numbers on one line, the resident
-   size not above the size. 1 when so. */
+   size not above the size (0 on a host that does not say its memory, as status's are). 1 when so. */
 int t_proc_statm(void)
 {
     char text[160];
@@ -819,22 +1084,6 @@ int t_proc_statm(void)
         if (text[i] == ' ') i++;
     }
     return n == 7 && text[i] == '\n' && v[1] <= v[0];
-}
-
-/* liblog's event log writers, looked up in liblog.so as T-Bank's and Mir Pay's unpacked protection code does: each answers
-   the bytes of its entry. 0, or the step that failed. */
-int t_event_log(void)
-{
-    void *log = dlopen("liblog.so", 0);
-    int (*bwrite)(int, const void *, size_t) = log ? (int (*)(int, const void *, size_t))dlsym(log, "__android_log_bwrite") : 0;
-    int (*btwrite)(int, char, const void *, size_t) = log ? (int (*)(int, char, const void *, size_t))dlsym(log, "__android_log_btwrite") : 0;
-    int (*bswrite)(int, const char *) = log ? (int (*)(int, const char *))dlsym(log, "__android_log_bswrite") : 0;
-    static const char payload[] = "12,34";
-    if (!bwrite || !btwrite || !bswrite) return 1;
-    if (bwrite(30014, payload, 5) != 9) return 2;
-    if (btwrite(30014, 2, payload, 5) != 10) return 3;
-    if (bswrite(30014, payload) != 14) return 4;
-    return 0;
 }
 
 /* /proc/<its own pid>/status and /proc/thread-self/status, which are /proc/self's on Linux (Tuya's security library reads
@@ -1369,6 +1618,247 @@ int t_mmap_hint(void)
 }
 
 /*
+ * A caller refusing the places it is given, as PartitionAlloc's pool for its pointers' reference counts refuses a super page
+ * it has banned and asks again (ReserveMemoryFromPool): 2 MB, at an address that is taken, each answer given back untouched.
+ * Each answer is a place it has not refused yet while there is one -- not the same place every time, on which PartitionAlloc
+ * ended in an out-of-memory crash with room elsewhere (Subway Surfers' ad WebView, 0.1.0.887). 5, or the negated step that failed.
+ */
+int t_mmap_refused(void)
+{
+    unsigned char *big = mmap(0, 6 << 20, 0, 0x22, -1, 0), *taken, *got[5];
+    int i, j;
+    if (big == (unsigned char *)-1) return -1;
+    taken = (unsigned char *)(((unsigned long)big + (2 << 20) - 1) & ~((2ul << 20) - 1));
+    for (i = 0; i < 5; i++) {
+        got[i] = mmap(taken, 2 << 20, 0, 0x22, -1, 0);
+        if (got[i] == (unsigned char *)-1 || got[i] == taken) return -(i + 2);
+        for (j = 0; j < i; j++)
+            if (got[j] == got[i]) return -(10 + i);
+        munmap(got[i], 2 << 20);
+    }
+    munmap(big, 6 << 20);
+    return 5;
+}
+
+/*
+ * Mappings reserved as Chromium's PartitionAlloc reserves them on a 32-bit processor (AllocPagesWithAlignOffset), at
+ * addresses it picks at random between 512 MB and 1.5 GB lined up on the mapping's alignment: the address asked for
+ * first; where the answer is not lined up, it is given back and the lined-up address after it asked for; and failing
+ * that, the size and the alignment more asked for anywhere and its ends cut off. 48 of 256 KB lined up on 256 KB (V8's
+ * heap pages, as the WebView's gin reserves them) and 16 of 2 MB on 2 MB (super pages, and blocks of a megabyte and more).
+ * out[0]: the megabytes from the lowest to the end of the highest; out[1]: how many were cut from a larger mapping;
+ * out[2]: how many came back not lined up. 64, or the negated mapping that could not be had.
+ */
+int mprotect(void *, size_t, int);
+
+static unsigned long scatter_seed = 12345;
+
+static unsigned long scatter_random(void)
+{
+    scatter_seed = scatter_seed * 1103515245ul + 12345ul;
+    return 0x20000000ul + ((scatter_seed >> 2) & 0x3FFFF000ul);
+}
+
+static unsigned char *scatter_alloc(unsigned long len, unsigned long align, unsigned long *cut)
+{
+    unsigned long mask = align - 1, address = scatter_random() & ~mask, ret, try_len, pre, post;
+    int i;
+    for (i = 0; i < 2; i++) {
+        ret = (unsigned long)mmap((void *)address, len, 0, 0x22, -1, 0);
+        if (ret == (unsigned long)-1) ret = 0;
+        if (ret && !(ret & mask)) return (unsigned char *)ret;
+        if (ret) munmap((void *)ret, len);
+        address = (ret + mask) & ~mask;
+    }
+    try_len = len + align - 4096;
+    ret = (unsigned long)mmap((void *)scatter_random(), try_len, 0, 0x22, -1, 0);
+    if (ret == (unsigned long)-1) return 0;
+    pre = ((ret + mask) & ~mask) - ret;
+    post = try_len - pre - len;
+    if (pre) munmap((void *)ret, pre);
+    if (post) munmap((void *)(ret + pre + len), post);
+    ++*cut;
+    return (unsigned char *)(ret + pre);
+}
+
+int t_mmap_scatter(unsigned long *out)
+{
+    unsigned char *got[64];
+    unsigned long lo = ~0ul, hi = 0, len;
+    int i, n = 0;
+    out[0] = out[1] = out[2] = 0;
+    for (i = 0; i < 64; i++) {
+        unsigned long align = i % 4 == 3 ? 2ul << 20 : 256ul << 10;
+        len = align;
+        got[i] = scatter_alloc(len, align, &out[1]);
+        if (!got[i]) break;
+        n++;
+        if ((unsigned long)got[i] & (align - 1)) out[2]++;
+        if ((unsigned long)got[i] < lo) lo = (unsigned long)got[i];
+        if ((unsigned long)got[i] + len > hi) hi = (unsigned long)got[i] + len;
+        /* (Used, as an allocator uses what it reserved: made readable and writable, and written.) */
+        if (mprotect(got[i], 4096, 3) != 0) return -(i + 1);
+        got[i][0] = (unsigned char)i;
+    }
+    out[0] = n ? (hi - lo) >> 20 : 0;
+    for (i = 0; i < n; i++) munmap(got[i], i % 4 == 3 ? 2ul << 20 : 256ul << 10);
+    return n == 64 ? n : -(n + 1);
+}
+
+/*
+ * A WebView's mappings as X's made them on a 32-bit phone (0.1.0.758, its log's last 500 calls), scaled down, mapped and
+ * unmapped as Chromium does, and left mapped for the caller to measure (t_chromium_maps_free unmaps them): PartitionAlloc's
+ * 2 MB super pages and its blocks of a megabyte and more (1344 KB reserved with no access, lined up on 2 MB, the block
+ * then given access), V8's 256 KB pages and its large pages -- an array grown half again at a time, each larger one made
+ * before the last goes, and pages of 1308 KB, half of them cut down to their first 328 KB as V8 shrinks a page to its
+ * object -- Oilpan's 128 KB pages, and Mojo's shared memory: regions of 1 KB, of 64 KB mapped twice (writer and reader in
+ * one process), of 2 MB; then half of the V8 pages and blocks given back and as many made again. Every address picked at
+ * random between 512 MB and 1.5 GB, lined up, as Chromium picks them (scatter_alloc's way, with the access asked for).
+ * out[0]: the bytes the app holds mapped; out[1]: the megabytes from the lowest mapping to the end of the highest;
+ * out[2]: how many were cut from a larger mapping; out[3]: how many came back not lined up. The mappings made, or the
+ * negated step that failed.
+ */
+enum { CH_SUPER = 16, CH_BLOCKS = 24, CH_V8 = 64, CH_LARGE = 16, CH_OILPAN = 24, CH_SHM_SMALL = 32, CH_SHM_PIPES = 8, CH_SHM_BIG = 4 };
+static struct { unsigned char *p; unsigned long len; } ch_maps[CH_SUPER + 2 * CH_BLOCKS + 2 * CH_V8 + CH_LARGE + CH_OILPAN + CH_SHM_SMALL +
+                                                         2 * CH_SHM_PIPES + CH_SHM_BIG];
+static int ch_n, ch_fds[CH_SHM_SMALL + CH_SHM_PIPES + CH_SHM_BIG], ch_nfds;
+
+static unsigned char *chrome_alloc(unsigned long len, unsigned long align, int prot, unsigned long *cut)
+{
+    unsigned long mask = align - 1, address = scatter_random() & ~mask, ret, try_len, pre, post;
+    int i;
+    for (i = 0; i < 2; i++) {
+        ret = (unsigned long)mmap((void *)address, len, prot, 0x22, -1, 0);
+        if (ret == (unsigned long)-1) ret = 0;
+        if (ret && !(ret & mask)) return (unsigned char *)ret;
+        if (ret) munmap((void *)ret, len);
+        address = (ret + mask) & ~mask;
+    }
+    try_len = len + align - 4096;
+    ret = (unsigned long)mmap((void *)scatter_random(), try_len, prot, 0x22, -1, 0);
+    if (ret == (unsigned long)-1) return 0;
+    pre = ((ret + mask) & ~mask) - ret;
+    post = try_len - pre - len;
+    if (pre) munmap((void *)ret, pre);
+    if (post) munmap((void *)(ret + pre + len), post);
+    ++*cut;
+    return (unsigned char *)(ret + pre);
+}
+
+static int ch_keep(unsigned char *p, unsigned long len, unsigned long align, unsigned long *out)
+{
+    if (!p || p == (unsigned char *)-1) return 0;
+    if (align && ((unsigned long)p & (align - 1))) out[3]++;
+    ch_maps[ch_n].p = p;
+    ch_maps[ch_n].len = len;
+    ch_n++;
+    return 1;
+}
+
+int t_chromium_maps(unsigned long *out)
+{
+    enum { KB = 1024, MB = 1024 * 1024, BLOCK = 1376256, BLOCK_SLOT = 1339392, LARGE = 1339392, LARGE_KEPT = 335872 };
+    unsigned long lo = ~0ul, hi = 0, len, held = 0, grown_len = 0;
+    unsigned char *p, *grown = 0;
+    int i, k;
+    ch_n = ch_nfds = 0;
+    out[0] = out[1] = out[2] = out[3] = 0;
+    scatter_seed = 54321;
+    /* PartitionAlloc's super pages: reserved, their first partition pages given access. */
+    for (i = 0; i < CH_SUPER; i++) {
+        p = chrome_alloc(2 * MB, 2 * MB, 0, &out[2]);
+        if (!ch_keep(p, 2 * MB, 2 * MB, out) || mprotect(p + 16 * KB, 64 * KB, 3) != 0) return -1;
+        p[16 * KB] = 1;
+    }
+    /* Its blocks of a megabyte and more, each a reservation of its own lined up on 2 MB (PartitionDirectMap). */
+    for (i = 0; i < CH_BLOCKS; i++) {
+        p = chrome_alloc(BLOCK, 2 * MB, 0, &out[2]);
+        if (!ch_keep(p, BLOCK, 2 * MB, out) || mprotect(p + 16 * KB, BLOCK_SLOT, 3) != 0) return -2;
+        p[16 * KB + BLOCK_SLOT - 1] = 2;
+    }
+    /* V8's pages, readable and writable from the start. */
+    for (i = 0; i < CH_V8; i++) {
+        p = chrome_alloc(256 * KB, 256 * KB, 3, &out[2]);
+        if (!ch_keep(p, 256 * KB, 256 * KB, out)) return -3;
+        p[0] = 3;
+    }
+    /* An array grown half again at a time in V8's large object space: the larger made, then the last given back. */
+    for (len = 139264; len < 1100 * KB; len = (len + len / 2 + 4095) & ~4095ul) {
+        p = chrome_alloc(len, 256 * KB, 3, &out[2]);
+        if (!p) return -4;
+        p[len - 1] = 4;
+        if (grown) munmap(grown, grown_len);
+        grown = p;
+        grown_len = len;
+    }
+    if (grown) munmap(grown, grown_len);
+    /* V8's large pages, every other one cut down to its object as V8 shrinks a page (MemoryAllocator::PartialFreeMemory). */
+    for (i = 0; i < CH_LARGE; i++) {
+        p = chrome_alloc(LARGE, 256 * KB, 3, &out[2]);
+        if (!p) return -5;
+        p[0] = 5;
+        if (i & 1) {
+            if (munmap(p + LARGE_KEPT, LARGE - LARGE_KEPT) != 0) return -5;
+            ch_keep(p, LARGE_KEPT, 256 * KB, out);
+        } else {
+            ch_keep(p, LARGE, 256 * KB, out);
+        }
+    }
+    /* Oilpan's pages. */
+    for (i = 0; i < CH_OILPAN; i++) {
+        p = chrome_alloc(128 * KB, 128 * KB, 0, &out[2]);
+        if (!ch_keep(p, 128 * KB, 128 * KB, out) || mprotect(p, 128 * KB, 3) != 0) return -6;
+        p[0] = 6;
+    }
+    /* Mojo's shared memory: small regions, data pipes mapped by both their ends, big buffers. */
+    for (i = 0; i < CH_SHM_SMALL + CH_SHM_PIPES + CH_SHM_BIG; i++) {
+        const unsigned long size = i < CH_SHM_SMALL ? KB : i < CH_SHM_SMALL + CH_SHM_PIPES ? 64 * KB : 2 * MB;
+        int fd = ASharedMemory_create("t_chromium_maps", size);
+        if (fd < 0) return -7;
+        ch_fds[ch_nfds++] = fd;
+        for (k = 0; k < (i >= CH_SHM_SMALL && i < CH_SHM_SMALL + CH_SHM_PIPES ? 2 : 1); k++) {
+            p = mmap(0, size, 3, 1, fd, 0);
+            if (!ch_keep(p, (size + 4095) & ~4095ul, 0, out)) return -7;
+            p[size - 1] = 7;
+        }
+    }
+    /* Half of the V8 pages and blocks given back, and as many made again. */
+    for (i = 0, k = ch_n; i < k; i++) {
+        if (!ch_maps[i].p || (ch_maps[i].len != 256 * KB && ch_maps[i].len != BLOCK) || (i & 1)) continue;
+        munmap(ch_maps[i].p, ch_maps[i].len);
+        if (ch_maps[i].len == 256 * KB) {
+            p = chrome_alloc(256 * KB, 256 * KB, 3, &out[2]);
+            if (!p) return -8;
+            p[0] = 8;
+            ch_maps[i].p = p;
+        } else {
+            p = chrome_alloc(BLOCK, 2 * MB, 0, &out[2]);
+            if (!p || mprotect(p + 16 * KB, BLOCK_SLOT, 3) != 0) return -8;
+            ch_maps[i].p = p;
+        }
+        if ((unsigned long)ch_maps[i].p & (ch_maps[i].len == BLOCK ? 2 * MB - 1 : 256 * KB - 1)) out[3]++;
+    }
+    for (i = 0; i < ch_n; i++) {
+        held += ch_maps[i].len;
+        if ((unsigned long)ch_maps[i].p < lo) lo = (unsigned long)ch_maps[i].p;
+        if ((unsigned long)ch_maps[i].p + ch_maps[i].len > hi) hi = (unsigned long)ch_maps[i].p + ch_maps[i].len;
+    }
+    out[0] = held;
+    out[1] = ch_n ? (hi - lo) >> 20 : 0;
+    return ch_n;
+}
+
+int t_chromium_maps_free(void)
+{
+    int i, n = 0;
+    for (i = 0; i < ch_n; i++)
+        if (ch_maps[i].p && munmap(ch_maps[i].p, ch_maps[i].len) == 0) n++;
+    for (i = 0; i < ch_nfds; i++) close(ch_fds[i]);
+    ch_n = ch_nfds = 0;
+    return n;
+}
+
+/*
  * Clocks of processor time, as Gecko's profiler and Chromium's tracing read them: pthread_getcpuclockid's clock for this
  * thread, which advances while the thread computes; CLOCK_THREAD_CPUTIME_ID; the process's through clock_getcpuclockid;
  * clock_getres for each; and the clock of a thread id nobody has, which is refused. 6, or the negated step that failed.
@@ -1428,28 +1918,30 @@ enum { NR_sigaction = 67, NR_rt_sigaction = 174, NR_munmap = 91, NR_timerfd_crea
        NR_accept4 = 366, NR_sendto = 290, NR_recvfrom = 292, NR_send = 289, NR_recv = 291, NR_getpeername = 287, NR_getsockopt = 295,
        NR_shutdown = 293, NR_socketpair = 288, NR_sendmsg = 296, NR_recvmsg = 297, NR_splice = 340, NR_flock = 143, NR_ftruncate = 194,
        NR_pwrite64 = 181, NR_pread64 = 180, NR_fdatasync = 148, NR_getdents64 = 217, NR_prlimit64 = 369, NR_uname = 122, NR_getuid = 199,
-       NR_getppid = 64, NR_futex = 240 };
+       NR_getppid = 64, NR_futex = 240, NR_signalfd4 = 355, NR_process_vm_readv = 376 };
 #elif defined(__i386__)
 enum { NR_sigaction = 67, NR_rt_sigaction = 174, NR_munmap = 91, NR_timerfd_create = 322, NR_timerfd_settime = 325, NR_timerfd_gettime = 326,
        NR_nanosleep = 162, NR_rt_sigprocmask = 175, NR_madvise = 219, NR_mincore = 218, NR_epoll_pwait = 319, NR_fcntl = 55, NR_fallocate = 324,
        NR_socket = 359, NR_setsockopt = 366, NR_bind = 361, NR_listen = 363, NR_getsockname = 367, NR_connect = 362, NR_poll = 168,
        NR_accept4 = 364, NR_sendto = 369, NR_recvfrom = 371, NR_getpeername = 368, NR_getsockopt = 365, NR_shutdown = 373, NR_socketpair = 360,
        NR_sendmsg = 370, NR_recvmsg = 372, NR_splice = 313, NR_flock = 143, NR_ftruncate = 194, NR_pwrite64 = 181, NR_pread64 = 180,
-       NR_fdatasync = 148, NR_getdents64 = 220, NR_prlimit64 = 340, NR_uname = 122, NR_getuid = 199, NR_getppid = 64, NR_futex = 240 };
+       NR_fdatasync = 148, NR_getdents64 = 220, NR_prlimit64 = 340, NR_uname = 122, NR_getuid = 199, NR_getppid = 64, NR_futex = 240, NR_signalfd4 = 327,
+       NR_process_vm_readv = 347 };
 #elif defined(__x86_64__)
 enum { NR_rt_sigaction = 13, NR_munmap = 11, NR_timerfd_create = 283, NR_timerfd_settime = 286, NR_timerfd_gettime = 287, NR_nanosleep = 35,
        NR_rt_sigprocmask = 14, NR_madvise = 28, NR_mincore = 27, NR_epoll_pwait = 281, NR_fcntl = 72, NR_fallocate = 285, NR_socket = 41,
        NR_setsockopt = 54, NR_bind = 49, NR_listen = 50, NR_getsockname = 51, NR_connect = 42, NR_poll = 7, NR_accept4 = 288, NR_sendto = 44,
        NR_recvfrom = 45, NR_getpeername = 52, NR_getsockopt = 55, NR_shutdown = 48, NR_socketpair = 53, NR_sendmsg = 46, NR_recvmsg = 47,
        NR_splice = 275, NR_flock = 73, NR_ftruncate = 77, NR_pwrite64 = 18, NR_pread64 = 17, NR_fdatasync = 75, NR_getdents64 = 217,
-       NR_prlimit64 = 302, NR_uname = 63, NR_getuid = 102, NR_getppid = 110, NR_futex = 202 };
+       NR_prlimit64 = 302, NR_uname = 63, NR_getuid = 102, NR_getppid = 110, NR_futex = 202, NR_signalfd4 = 289, NR_process_vm_readv = 310 };
 #else
 enum { NR_rt_sigaction = 134, NR_munmap = 215, NR_timerfd_create = 85, NR_timerfd_settime = 86, NR_timerfd_gettime = 87, NR_nanosleep = 101,
        NR_rt_sigprocmask = 135, NR_madvise = 233, NR_mincore = 232, NR_epoll_pwait = 22, NR_fcntl = 25, NR_fallocate = 47, NR_socket = 198,
        NR_setsockopt = 208, NR_bind = 200, NR_listen = 201, NR_getsockname = 204, NR_connect = 203, NR_ppoll = 73, NR_accept4 = 242,
        NR_sendto = 206, NR_recvfrom = 207, NR_getpeername = 205, NR_getsockopt = 209, NR_shutdown = 210, NR_socketpair = 199, NR_sendmsg = 211,
        NR_recvmsg = 212, NR_splice = 76, NR_flock = 32, NR_ftruncate = 46, NR_pwrite64 = 68, NR_pread64 = 67, NR_fdatasync = 83,
-       NR_getdents64 = 61, NR_prlimit64 = 261, NR_uname = 160, NR_getuid = 174, NR_getppid = 173, NR_futex = 98 };
+       NR_getdents64 = 61, NR_prlimit64 = 261, NR_uname = 160, NR_getuid = 174, NR_getppid = 173, NR_futex = 98, NR_signalfd4 = 74,
+       NR_process_vm_readv = 270 };
 #endif
 
 static void ff_handler(int sig) { (void)sig; }
@@ -1513,6 +2005,15 @@ int t_ffcalls(const char *dir)
     close(fd);
     unlink(path);
     if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 7 || strcmp(dst, "copied") != 0) return -7;
+    /* And by number, as AppGuard (Ark ReCode's) reads its own process's memory: two pieces into one; another process ESRCH.
+       (Each argument a long, as the kernel takes it: the seventh goes on x86_64's stack, where an int leaves half the word.) */
+    {
+        struct { void *base; size_t len; } pieces[2] = { { src + 3, 4 }, { src, 3 } };
+        memset(dst, 0, sizeof(dst));
+        local.len = 7;
+        if (syscall(NR_process_vm_readv, (long)getpid(), &local, 1L, pieces, 2L, 0L) != 7 || memcmp(dst, "ied\0cop", 7) != 0) return -7;
+        if (syscall(NR_process_vm_readv, (long)getpid() + 1, &local, 1L, pieces, 2L, 0L) != -1 || *__errno() != 3) return -7;
+    }
     /* munmap by number (91 on ARM), as Gecko's allocator calls it */
     {
         void *p = mmap(0, 4096, 3, 0x22, -1, 0);
@@ -1555,11 +2056,16 @@ int t_fonts(void)
 
 /*
  * The command line a Chromium-based app reads at its start: /data/local/chrome-command-line exists (stat gives its size,
- * as File.exists and File.length ask), and it says single-process with the GPU in-process. 3, or the negated step.
+ * as File.exists and File.length ask), and it says single-process with the GPU in-process -- on a 64-bit ABI the renderer
+ * in a process of its own, one at most, the GPU in-process (mg_libc_io.c, chromium_processes). 3, or the negated step.
  */
 int t_chrome_cmdline(void)
 {
+#if defined(__LP64__)
+    static const char want[] = "chrome --in-process-gpu --renderer-process-limit=1 --disable-site-isolation-trials\n";
+#else
     static const char want[] = "chrome --single-process --in-process-gpu\n";
+#endif
     unsigned st[ST_WORDS];
     char text[128];
     int fd, n;
@@ -1729,6 +2235,129 @@ int t_timerfd_syscall(void)
     if (syscall(NR_timerfd_gettime, fd, &cur) != 0 || cur.value_sec || cur.value_nsec) { close(fd); return -4; }
     close(fd);
     return 4;
+}
+
+/*
+ * signalfd, as Apple's libdispatch reads its signal sources' signals (Apple Music's libdispatch.so imports it): a signal the
+ * thread blocks waits for it, and the signalfd of a mask that has it reads it as a struct signalfd_siginfo -- its number,
+ * SI_TKILL for raise's and SI_USER for kill's -- and is readable for poll and epoll while it waits. Nothing waits: EAGAIN.
+ * Changed by a second call, the mask reads the other signal and leaves the first waiting (sigpending says it). A thread
+ * blocked in a read is woken by a pthread_kill of the signal. The handler of one that waited runs when the thread unblocks
+ * it. Refused: a buffer shorter than a record, a flag of no signalfd's, a descriptor that is no signalfd. And signalfd4 by
+ * number. 12, or the negated step that failed.
+ */
+int signalfd(int, const t_word *, int);
+int raise(int);
+int kill(int, int);
+int sigpending(t_word *);
+pthread_t pthread_self(void);
+enum { SIG_USR1 = 10, SIG_USR2 = 12, SFD_NONBLOCK = 0x800, SFD_CLOEXEC = 0x80000 };
+typedef struct { unsigned signo; int err, code; unsigned pid, uid; int fd; unsigned tid, band, overrun, trapno; int status, value;
+                 unsigned long long ptr, utime, stime, addr; unsigned short addr_lsb; unsigned char pad[46]; } t_signalfd_siginfo;
+static volatile int g_sfd_reader_at, g_sfd_reader_signo, g_sfd_handled;
+static void *sfd_reader(void *arg)
+{
+    t_word usr1 = (t_word)1 << (SIG_USR1 - 1);
+    t_signalfd_siginfo si;
+    int fd;
+    (void)arg;
+    sigprocmask(0 /* SIG_BLOCK */, &usr1, 0);
+    fd = signalfd(-1, &usr1, 0);                     /* a blocking one */
+    g_sfd_reader_at = fd >= 0 ? 1 : -1;
+    if (fd < 0) return 0;
+    if (read(fd, &si, sizeof(si)) == (ssize_t)sizeof(si)) g_sfd_reader_signo = (int)si.signo;
+    close(fd);
+    g_sfd_reader_at = 2;
+    return 0;
+}
+static void on_sfd_usr2(int sig, void *info, void *context)
+{
+    (void)info;
+    (void)context;
+    g_sfd_handled += sig == SIG_USR2 ? 1 : 100;
+}
+
+int t_signalfd(void)
+{
+    t_word usr1 = (t_word)1 << (SIG_USR1 - 1), usr2 = (t_word)1 << (SIG_USR2 - 1), both = usr1 | usr2, old = 0, waiting = 0;
+    unsigned long long kset = usr1;
+    t_signalfd_siginfo si[2];
+    t_pollfd p;
+    t_epoll_event ev;
+    t_sigaction on = T_SIGACTION(on_sfd_usr2, 0, 4), was;      /* SA_SIGINFO */
+    pthread_t reader;
+    long until;
+    int fd, sfd, ep, r = 12;
+    g_sfd_reader_at = g_sfd_reader_signo = g_sfd_handled = 0;
+    if (sigprocmask(0 /* SIG_BLOCK */, &both, &old)) return -1;
+    fd = signalfd(-1, &usr1, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (read(fd, si, sizeof(si[0])) != -1 || *__errno() != 11) { r = -2; goto out; }                  /* EAGAIN */
+    p.fd = fd; p.events = 1; p.revents = 0;
+    if (poll(&p, 1, 0) != 0) { r = -3; goto out; }
+    raise(SIG_USR1);
+    if (poll(&p, 1, 0) != 1 || !(p.revents & 1)) { r = -3; goto out; }
+    memset(si, 0, sizeof(si));
+    if (read(fd, si, 100) != -1 || *__errno() != 22) { r = -4; goto out; }                          /* EINVAL: no record fits */
+    if (read(fd, si, sizeof(si)) != (ssize_t)sizeof(si[0]) || si[0].signo != SIG_USR1 || si[0].code != -6 || si[0].pid != (unsigned)getpid()) {
+        r = -5;
+        goto out;
+    }
+    if (read(fd, si, sizeof(si[0])) != -1 || *__errno() != 11) { r = -5; goto out; }
+    /* The process's: kill of the app's own pid, which the thread blocks, read through the signalfd as SI_USER; and by epoll. */
+    ep = epoll_create1(0);
+    memset(&ev, 0, sizeof(ev));
+    ev.events = 1;
+    ev.data = 55;
+    if (ep < 0 || epoll_ctl(ep, 1, fd, &ev) != 0) { r = -6; goto out; }
+    if (epoll_wait(ep, &ev, 1, 0) != 0) { close(ep); r = -6; goto out; }
+    kill(getpid(), SIG_USR1);
+    if (epoll_wait(ep, &ev, 1, 1000) != 1 || ev.data != 55 || read(fd, si, sizeof(si[0])) != (ssize_t)sizeof(si[0]) || si[0].signo != SIG_USR1
+        || si[0].code != 0) {
+        close(ep);
+        r = -6;
+        goto out;
+    }
+    close(ep);
+    /* The mask changed: USR2 read, USR1 left waiting. */
+    if (signalfd(fd, &usr2, 0) != fd) { r = -7; goto out; }
+    raise(SIG_USR1);
+    if (poll(&p, 1, 0) != 0) { r = -7; goto out; }
+    if (sigpending(&waiting) != 0 || !(waiting & usr1)) { r = -8; goto out; }
+    raise(SIG_USR2);
+    if (read(fd, si, sizeof(si[0])) != (ssize_t)sizeof(si[0]) || si[0].signo != SIG_USR2) { r = -8; goto out; }
+    /* Refused: a flag that is no signalfd's, a descriptor that is no signalfd. */
+    if (signalfd(-1, &usr1, 1) != -1 || *__errno() != 22) { r = -9; goto out; }
+    if (signalfd(1, &usr1, 0) != -1 || *__errno() != 22) { r = -9; goto out; }
+    /* A thread waiting in a read of one, woken by a signal sent to it. */
+    if (pthread_create(&reader, 0, sfd_reader, 0)) { r = -10; goto out; }
+    for (until = now_ms() + 3000; g_sfd_reader_at == 0 && now_ms() < until;) usleep(1000);
+    usleep(30000);                                   /* (in its read) */
+    if (g_sfd_reader_at != 1 || pthread_kill(reader, SIG_USR1)) { r = -10; goto out; }
+    for (until = now_ms() + 3000; g_sfd_reader_at != 2 && now_ms() < until;) usleep(1000);
+    if (g_sfd_reader_at != 2 || g_sfd_reader_signo != SIG_USR1) { r = -10; goto out; }
+    pthread_join(reader, 0);
+    /* signalfd4 by number, with the kernel's set of 64 signals. */
+    sfd = (int)syscall(NR_signalfd4, -1, &kset, 8, SFD_NONBLOCK);
+    if (sfd < 0 || read(sfd, si, sizeof(si[0])) != (ssize_t)sizeof(si[0]) || si[0].signo != SIG_USR1) {   /* the one left waiting */
+        r = -11;
+        if (sfd >= 0) close(sfd);
+        goto out;
+    }
+    if (syscall(NR_signalfd4, -1, &kset, 4, 0) != -1 || *__errno() != 22) r = -11;
+    close(sfd);
+    if (r < 0) goto out;
+    /* A blocked one whose thread unblocks it: its handler runs then, once. */
+    if (sigaction(SIG_USR2, &on, &was)) { r = -12; goto out; }
+    raise(SIG_USR2);
+    if (g_sfd_handled != 0) r = -12;
+    sigprocmask(1 /* SIG_UNBLOCK */, &usr2, 0);
+    if (g_sfd_handled != 1) r = -12;
+    sigaction(SIG_USR2, &was, 0);
+out:
+    close(fd);
+    sigprocmask(2 /* SIG_SETMASK */, &old, 0);
+    return r;
 }
 
 /*
@@ -2067,6 +2696,57 @@ int t_trap_hook(void)
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
+/*
+ * And as Facebook's Lyra hooks __cxa_init_primary_exception on x86_64 (issue #39): the function's first byte made sti,
+ * which user code may not run -- Linux's answer a SIGSEGV with si_code SI_KERNEL and no address -- and then ud2, a SIGILL
+ * with ILL_ILLOPN at the instruction; the handler moves the ucontext's instruction pointer to the hook (bionic's gregs at
+ * 40 on x86_64, REG_RIP the 16th; at 20 on x86, REG_EIP the 14th; si_addr at 16 and 12).
+ */
+static int trap_calls;
+static void trap_handler(int sig, void *info, void *context)
+{
+    int *si = info;
+#if defined(__x86_64__)
+    long *ip = (long *)((char *)context + 40) + 16;
+    void *addr = *(void **)((char *)info + 16);
+#else
+    long *ip = (long *)((char *)context + 20) + 14;
+    void *addr = *(void **)((char *)info + 12);
+#endif
+    if (si[0] != sig || *ip != (long)(size_t)own_hooked) return;
+    if (sig == 11 ? (si[2] != 0x80 || addr) : (si[2] != 2 || addr != (void *)own_hooked)) return;
+    *ip = (long)(size_t)own_hook;
+    trap_calls++;
+}
+int t_trap_hook(void)
+{
+    int (*volatile fn)(int) = own_hooked;
+    unsigned char *code = (unsigned char *)(size_t)fn, saved[2];
+    void *page = (void *)((size_t)code & ~(size_t)4095);
+    t_sigaction act = T_SIGACTION(trap_handler, 0, 4), old_segv, old_ill; /* SA_SIGINFO */
+    int result = 0;
+    if (sigaction(11, &act, &old_segv) || sigaction(4, &act, &old_ill)) return -1;
+    memcpy(saved, code, 2);
+    if (mprotect(page, 4096, 7)) return -2;
+    code[0] = 0xfb;                                  /* sti */
+    if (mprotect(page, 4096, 5)) return -3;
+    trap_calls = 0;
+    if (fn(1) != 101 || trap_calls != 1) result = -4;
+    if (fn(2) != 102 || trap_calls != 2) result = -5;
+    if (mprotect(page, 4096, 7)) return -6;
+    code[0] = 0x0f;                                  /* ud2 */
+    code[1] = 0x0b;
+    if (mprotect(page, 4096, 5)) return -7;
+    if (fn(3) != 103 || trap_calls != 3) result = -8;
+    if (mprotect(page, 4096, 7)) return -9;
+    memcpy(code, saved, 2);
+    if (mprotect(page, 4096, 5)) return -10;
+    if (fn(1) != 2 || trap_calls != 3) result = -11;
+    sigaction(11, &old_segv, 0);
+    sigaction(4, &old_ill, 0);
+    return result;
+}
+
 /*
  * Code that writes the page it runs from, as Titanium Backup's libtitanium.so decrypts its code: a function on a page of
  * its own, asked to be writable and executable at once, xors a byte of that page twice and returns. Flipped writable for
@@ -2565,6 +3245,152 @@ int t_go_net_files(const char *dir)
 }
 
 /*
+ * /proc/self/map_files as Google Play's PairIP (libpairipcore.so) looks at it after it has mapped its own APK and read
+ * maps: a file of three pages mapped read-only and shared from its second page is in maps with its offset and path, and in
+ * map_files as a link named by its start and end in hex; readlink of the link, by path and from a descriptor of the
+ * directory, is the file's path; lstat says a link, stat and open of it are refused (EPERM: an app may not follow one);
+ * its first page unmapped, the rest is a mapping of its own, from the file's third page, and the old name is gone. And
+ * status says no tracer and the system call filter, as Android's. 0, or the step that failed.
+ */
+typedef struct t_dirent {
+    unsigned long long ino;
+    long long off;
+    unsigned short reclen;
+    unsigned char type;
+    char name[256];
+} t_dirent;
+void *opendir(const char *);
+t_dirent *readdir(void *);
+int closedir(void *);
+long readlink(const char *, char *, size_t);
+long readlinkat(int, const char *, char *, size_t);
+int lstat(const char *, void *);
+int fstatat(int, const char *, void *, int);
+
+/* Whether /proc/self/maps has a line that begins with `start` and ends with " <path>". */
+static int maps_has(const char *start, const char *path)
+{
+    char line[512];
+    void *f = fopen("/proc/self/maps", "r");
+    int found = 0;
+    size_t s = strlen(start), p = strlen(path);
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        if (n && line[n - 1] == '\n') line[--n] = 0;
+        found = n > s + p && !memcmp(line, start, s) && line[n - p - 1] == ' ' && !strcmp(line + n - p, path);
+    }
+    fclose(f);
+    return found;
+}
+
+/*
+ * The JNI function table in /proc/self/maps, as Discord Phoenix's runtime looks for it before it patches the table: the
+ * page *env points into lies in a line of libart.so's, read-only (r--p), as ART's RELRO is; and the JavaVM's table too.
+ * 0, or the step that failed.
+ */
+static int maps_line_of(t_word at, char *out, size_t size)
+{
+    char line[512];
+    void *f = fopen("/proc/self/maps", "r");
+    int found = 0;
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof(line), f)) {
+        unsigned long lo = 0, hi = 0;
+        if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && lo <= (unsigned long)at && (unsigned long)at < hi) {
+            snprintf(out, size, "%s", line);
+            found = 1;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+int t_jni_table_in_maps(void *const *env, void *const *vm)
+{
+    char line[512];
+    size_t n;
+    if (!env || !*env || !vm || !*vm) return 1;
+    if (!maps_line_of((t_word)(size_t)*env, line, sizeof(line))) return 2;
+    n = strlen(line);
+    if (n && line[n - 1] == '\n') line[--n] = 0;
+    if (n < 10 || strcmp(line + n - 10, "/libart.so") || !strstr(line, " r--p ")) return 3;
+    if (!maps_line_of((t_word)(size_t)*env + 239 * sizeof(void *), line, sizeof(line))) return 4;
+    if (!maps_line_of((t_word)(size_t)*vm, line, sizeof(line)) || !strstr(line, "/libart.so")) return 5;
+    /* A function's code (GetVersion's stub, jni/mg_jni.c) in libart.so's code, r-xp. */
+    if (!maps_line_of((t_word)(size_t)((void *const *)*env)[4] & ~(t_word)1, line, sizeof(line)) || !strstr(line, " r-xp ") ||
+        !strstr(line, "/libart.so"))
+        return 6;
+    return 0;
+}
+
+int t_map_files(const char *dir)
+{
+    static char page[4096];
+    char path[256], name[64], link_path[128], link[300], start[64], line[256];
+    unsigned st[ST_WORDS];
+    unsigned char *map;
+    void *d, *f;
+    t_dirent *e;
+    int fd, i, found = 0;
+    long n;
+    snprintf(path, sizeof(path), "%s/t_map_files.bin", dir);
+    fd = open(path, 01102, 0600);                       /* O_RDWR | O_CREAT | O_TRUNC */
+    if (fd < 0) return 1;
+    for (i = 0; i < 3; i++) {
+        memset(page, 'a' + i, sizeof(page));
+        if (write(fd, page, sizeof(page)) != (ssize_t)sizeof(page)) return 1;
+    }
+    close(fd);
+    fd = open(path, 0);
+    if (fd < 0) return 2;
+    map = mmap(0, 2 * 4096, 1, 1, fd, 4096);           /* PROT_READ, MAP_SHARED, from the second page */
+    close(fd);
+    if (map == (unsigned char *)-1 || map[0] != 'b' || map[4096] != 'c') return 2;
+    snprintf(start, sizeof(start), "%08lx-%08lx r--s 00001000 ", (unsigned long)map, (unsigned long)(map + 2 * 4096));
+    if (!maps_has(start, path)) return 3;
+    snprintf(name, sizeof(name), "%lx-%lx", (unsigned long)map, (unsigned long)(map + 2 * 4096));
+    d = opendir("/proc/self/map_files/");
+    if (!d) return 4;
+    while ((e = readdir(d)) != 0)
+        if (!strcmp(e->name, name)) found = e->type == 10 ? 1 : -1;     /* DT_LNK */
+    closedir(d);
+    if (found != 1) return 5;
+    snprintf(link_path, sizeof(link_path), "/proc/self/map_files/%s", name);
+    n = readlink(link_path, link, sizeof(link) - 1);
+    if (n != (long)strlen(path) || memcmp(link, path, (size_t)n)) return 6;
+    if (lstat(link_path, st) != 0 || (st[ST_MODE] & 0170000) != 0120000) return 7;
+    *__errno() = 0;
+    if (stat(link_path, st) != -1 || *__errno() != 1) return 8;          /* EPERM */
+    *__errno() = 0;
+    if (open(link_path, 0) != -1 || *__errno() != 1) return 9;
+    fd = open("/proc/self/map_files", O_DIRECTORY_ | 02000000);
+    if (fd < 0) return 10;
+    n = readlinkat(fd, name, link, sizeof(link) - 1);
+    if (n != (long)strlen(path) || memcmp(link, path, (size_t)n)) return 11;
+    if (fstatat(fd, name, st, 0x100 /* AT_SYMLINK_NOFOLLOW */) != 0 || (st[ST_MODE] & 0170000) != 0120000) return 12;
+    close(fd);
+    if (munmap(map, 4096) != 0) return 13;
+    *__errno() = 0;
+    if (lstat(link_path, st) != -1 || *__errno() != 2) return 14;         /* ENOENT */
+    snprintf(link_path, sizeof(link_path), "/proc/self/map_files/%lx-%lx", (unsigned long)(map + 4096), (unsigned long)(map + 2 * 4096));
+    n = readlink(link_path, link, sizeof(link) - 1);
+    if (n != (long)strlen(path) || memcmp(link, path, (size_t)n)) return 15;
+    snprintf(start, sizeof(start), "%08lx-%08lx r--s 00002000 ", (unsigned long)(map + 4096), (unsigned long)(map + 2 * 4096));
+    if (!maps_has(start, path)) return 16;
+    munmap(map + 4096, 4096);
+    if (readlink(link_path, link, sizeof(link) - 1) != -1) return 17;
+    unlink(path);
+    f = fopen("/proc/self/status", "r");
+    if (!f) return 18;
+    found = 0;
+    while (fgets(line, sizeof(line), f))
+        if (!strcmp(line, "TracerPid:\t0\n") || !strcmp(line, "Seccomp:\t2\n")) found++;
+    fclose(f);
+    return found == 2 ? 0 : 19;
+}
+
+/*
  * The vDSO in the auxiliary vector (AT_SYSINFO_EHDR), read as Go's runtime reads it on Android: from /proc/self/auxv,
  * which has the same vector as the init functions' block, the page size and AT_RANDOM in it too; then the image as
  * runtime/vdso_linux.go reads one: the load offset from the first PT_LOAD, the dynamic table, the version LINUX_2.6
@@ -2680,6 +3506,375 @@ int t_vdso(void)
         return 0;
     }
     return 6;
+}
+
+/*
+ * The linker's list of libraries, found as Mir Pay's protection library (libgp.so) finds it, importing nothing for it:
+ * /proc/self/stat's 28th field, startstack, the process's first stack -- argc, argv and its NULL, envp and its NULL, then
+ * the auxiliary vector -- and there the executable's program headers (AT_PHDR, AT_PHNUM), its PT_DYNAMIC by the load bias
+ * PT_PHDR gives, DT_DEBUG's r_debug, and in its link_map list libc.so by its file name, whose hash table and symbols lead
+ * to getpid, which is called; and this library itself, listed at the place dladdr says it is. 0, or the step that failed.
+ */
+typedef struct t_link_map {
+    t_word addr;
+    const char *name;
+    const void *ld;
+    struct t_link_map *next, *prev;
+} t_link_map;
+typedef struct t_dl_info {
+    const char *fname;
+    void *fbase;
+    const char *sname;
+    void *saddr;
+} t_dl_info;
+int dladdr(const void *addr, t_dl_info *info);
+int getpid(void);
+char *strchr(const char *, int);
+char *strrchr(const char *, int);
+
+int t_link_map_walk(void)
+{
+#if defined(__LP64__)
+    typedef struct { unsigned type, flags; unsigned long offset, vaddr, paddr, filesz, memsz, align; } t_phdr;
+    typedef struct { long tag; unsigned long val; } t_dyn;
+    typedef struct { unsigned name; unsigned char info, other; unsigned short shndx; unsigned long value, size; } t_sym;
+#else
+    typedef struct { unsigned type, offset, vaddr, paddr, filesz, memsz, flags, align; } t_phdr;
+    typedef struct { int tag; unsigned val; } t_dyn;
+    typedef struct { unsigned name, value, size; unsigned char info, other; unsigned short shndx; } t_sym;
+#endif
+    struct { int version; t_link_map *map; t_word brk; int state; t_word ldbase; } *debug = 0;
+    char text[1024];
+    const char *p;
+    const t_word *stack, *v;
+    const t_phdr *ph = 0, *pt_phdr = 0, *pt_dyn = 0;
+    const t_dyn *d;
+    const t_link_map *m, *libc = 0, *self = 0;
+    t_word phnum = 0, start = 0, bias;
+    t_dl_info info;
+    int fd = open("/proc/self/stat", 0), got, field = 2, i;
+    if (fd < 0) return 1;
+    got = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (got <= 0) return 2;
+    text[got] = 0;
+    /* The fields after the name's ')': the 28th is startstack, in decimal. */
+    for (p = strchr(text, ')'); p && *p && field < 28; p++)
+        if (*p == ' ') field++;
+    if (!p || field != 28) return 3;
+    for (; *p >= '0' && *p <= '9'; p++) start = start * 10 + (t_word)(*p - '0');
+    if (!start) return 4;
+    stack = (const t_word *)(size_t)start;
+    if (stack[0] != 1 || !stack[1] || stack[2]) return 5;          /* argc 1, argv[0], argv's NULL */
+    v = stack + 3;
+    while (*v) v++;                                                 /* envp */
+    for (v++; v[0]; v += 2) {
+        if (v[0] == 3) ph = (const t_phdr *)(size_t)v[1];
+        if (v[0] == 5) phnum = v[1];
+    }
+    if (!ph || !phnum) return 6;
+    for (i = 0; i < (int)phnum; i++) {
+        if (ph[i].type == 6) pt_phdr = &ph[i];
+        if (ph[i].type == 2) pt_dyn = &ph[i];
+    }
+    if (!pt_phdr || !pt_dyn) return 7;
+    bias = (t_word)(size_t)ph - pt_phdr->vaddr;
+    for (d = (const t_dyn *)(size_t)(bias + pt_dyn->vaddr); d->tag; d++)
+        if (d->tag == 21 && d->val) debug = (void *)(size_t)d->val;
+    if (!debug || debug->version != 1 || !debug->map || !debug->brk) return 8;
+    if (!dladdr((const void *)t_link_map_walk, &info) || !info.fbase) return 9;
+    for (m = debug->map; m; m = m->next) {
+        const char *base = m->name ? strrchr(m->name, '/') : 0;
+        base = base ? base + 1 : m->name;
+        if (base && !strcmp(base, "libc.so") && !libc) libc = m;
+        if (m->addr == (t_word)(size_t)info.fbase && m->ld && base && !strncmp(base, "libt_basic", 10)) self = m;
+    }
+    if (!libc || !self) return 10;
+    {
+        const unsigned *hash = 0;
+        const t_sym *syms = 0;
+        const char *strs = 0;
+        unsigned h = 0, g, chain;
+        int (*fn)(void) = 0;
+        for (d = (const t_dyn *)libc->ld; d->tag; d++) {
+            if (d->tag == 4) hash = (const unsigned *)(size_t)(libc->addr + d->val);
+            if (d->tag == 5) strs = (const char *)(size_t)(libc->addr + d->val);
+            if (d->tag == 6) syms = (const t_sym *)(size_t)(libc->addr + d->val);
+        }
+        if (!hash || !syms || !strs) return 11;
+        for (p = "getpid"; *p; p++) {
+            h = (h << 4) + (unsigned char)*p;
+            g = h & 0xf0000000u;
+            if (g) h ^= g >> 24;
+            h &= ~g;
+        }
+        for (chain = hash[2 + h % hash[0]]; chain; chain = hash[2 + hash[0] + chain])
+            if (!strcmp(strs + syms[chain].name, "getpid") && syms[chain].shndx) fn = (int (*)(void))(size_t)(libc->addr + syms[chain].value);
+        if (!fn) return 12;
+        if (fn() != getpid()) return 13;
+        /* dladdr names the function's library and the function, as Android's does for libc's. */
+        if (!dladdr((const void *)fn, &info) || !info.fname || !strrchr(info.fname, '/') || strcmp(strrchr(info.fname, '/'), "/libc.so") ||
+            !info.sname || strcmp(info.sname, "getpid") || info.saddr != (void *)fn || (t_word)(size_t)info.fbase != libc->addr)
+            return 14;
+    }
+    return 0;
+}
+
+/*
+ * libc.so found as ByteDance's xDL finds it (shadowhook's init: Discord Phoenix's), importing nothing for it but
+ * dl_iterate_phdr: the walk begins with the executable, app_process; libc.so is the entry whose name ends in "/libc.so"
+ * and whose load bias is not 0; its PT_DYNAMIC by that bias, its hash table, symbols and names lead to
+ * pthread_getspecific, pthread_setspecific, pthread_mutex_lock, pthread_mutex_unlock and abort (shadowhook's sh_safe_init
+ * asks for those five), which are libc.so's own (dlsym says the same addresses); and this
+ * library is listed after them. 0, or the step that failed.
+ */
+typedef struct t_phdr_info {
+    t_word addr;
+    const char *name;
+    const void *phdr;
+    unsigned short phnum;
+} t_phdr_info;
+int dl_iterate_phdr(int (*cb)(t_phdr_info *, size_t, void *), void *data);
+
+typedef struct t_iterate_seen {
+    int n, libc_at, self_at;
+    const char *first, *self_name;
+    t_phdr_info libc;
+    t_word self_base;
+} t_iterate_seen;
+
+static int iterate_seen(t_phdr_info *info, size_t size, void *data)
+{
+    t_iterate_seen *s = (t_iterate_seen *)data;
+    const char *slash = info->name ? strrchr(info->name, '/') : 0;
+    (void)size;
+    if (!s->n++) s->first = info->name;
+    if (info->addr && slash && !strcmp(slash, "/libc.so") && !s->libc_at) {
+        s->libc = *info;
+        s->libc_at = s->n;
+    }
+    if (info->addr == s->self_base && info->name && strstr(info->name, "libt_basic")) {
+        s->self_at = s->n;
+        s->self_name = info->name;
+    }
+    return 0;
+}
+
+int t_iterate_phdr_libc(void)
+{
+#if defined(__LP64__)
+    typedef struct { unsigned type, flags; unsigned long offset, vaddr, paddr, filesz, memsz, align; } t_phdr;
+    typedef struct { long tag; unsigned long val; } t_dyn;
+    typedef struct { unsigned name; unsigned char info, other; unsigned short shndx; unsigned long value, size; } t_sym;
+#else
+    typedef struct { unsigned type, offset, vaddr, paddr, filesz, memsz, flags, align; } t_phdr;
+    typedef struct { int tag; unsigned val; } t_dyn;
+    typedef struct { unsigned name, value, size; unsigned char info, other; unsigned short shndx; } t_sym;
+#endif
+    static const char *const names[] = { "pthread_getspecific", "pthread_setspecific", "pthread_mutex_lock", "pthread_mutex_unlock", "abort" };
+    t_iterate_seen seen;
+    t_dl_info info;
+    const t_phdr *ph;
+    const t_dyn *d = 0;
+    const unsigned *hash = 0;
+    const t_sym *syms = 0;
+    const char *strs = 0;
+    void *libc = dlopen("libc.so", 0);
+    int i;
+    memset(&seen, 0, sizeof(seen));
+    if (!dladdr((const void *)t_iterate_phdr_libc, &info) || !info.fbase) return 1;
+    seen.self_base = (t_word)(size_t)info.fbase;
+    dl_iterate_phdr(iterate_seen, &seen);
+    if (!seen.first || !strstr(seen.first, "/system/bin/app_process")) return 2;
+    if (!seen.libc_at) return 3;
+    if (!seen.self_at || seen.self_at < seen.libc_at) return 4;
+    /* This library is named by its path in both, the same path, as Android's linker names it (its realpath): Facebook's
+       libdexload.so takes the folder of its own file from dladdr, and the bare name it was given had none (0.1.0.826). */
+    if (!info.fname || info.fname[0] != '/' || !strrchr(info.fname, '/') || strncmp(strrchr(info.fname, '/'), "/libt_basic", 11) ||
+        !seen.self_name || strcmp(seen.self_name, info.fname))
+        return 30;
+    ph = (const t_phdr *)seen.libc.phdr;
+    for (i = 0; i < seen.libc.phnum; i++)
+        if (ph[i].type == 2) d = (const t_dyn *)(size_t)(seen.libc.addr + ph[i].vaddr);
+    if (!d) return 5;
+    for (; d->tag; d++) {
+        if (d->tag == 4) hash = (const unsigned *)(size_t)(seen.libc.addr + d->val);
+        if (d->tag == 5) strs = (const char *)(size_t)(seen.libc.addr + d->val);
+        if (d->tag == 6) syms = (const t_sym *)(size_t)(seen.libc.addr + d->val);
+    }
+    if (!hash || !syms || !strs) return 6;
+    for (i = 0; i < 5; i++) {
+        const char *p;
+        unsigned h = 0, g, chain;
+        void *fn = 0;
+        for (p = names[i]; *p; p++) {
+            h = (h << 4) + (unsigned char)*p;
+            g = h & 0xf0000000u;
+            if (g) h ^= g >> 24;
+            h &= ~g;
+        }
+        for (chain = hash[2 + h % hash[0]]; chain; chain = hash[2 + hash[0] + chain])
+            if (syms[chain].shndx && !strcmp(strs + syms[chain].name, names[i])) fn = (void *)(size_t)(seen.libc.addr + syms[chain].value);
+        if (!fn) return 10 + i;
+        if (!libc || fn != dlsym(libc, names[i])) return 20 + i;
+    }
+    return 0;
+}
+
+/*
+ * liblog's event log writers, which Android's liblog.so exports and the code T-Bank's and Mir Pay's protection unpacks
+ * looks up in the linker's list (__android_log_btwrite): each answers the bytes of its entry (4 of the tag, 1 of the type
+ * where there is one, the payload; a string's type and 4 bytes of its length too). 0, or the step that failed.
+ */
+int t_event_log(void)
+{
+    void *log = dlopen("liblog.so", 0);
+    int (*bwrite)(int, const void *, size_t) = log ? (int (*)(int, const void *, size_t))dlsym(log, "__android_log_bwrite") : 0;
+    int (*btwrite)(int, char, const void *, size_t) = log ? (int (*)(int, char, const void *, size_t))dlsym(log, "__android_log_btwrite") : 0;
+    int (*bswrite)(int, const char *) = log ? (int (*)(int, const char *))dlsym(log, "__android_log_bswrite") : 0;
+    static const char payload[] = "12,34";
+    if (!bwrite || !btwrite || !bswrite) return 1;
+    if (bwrite(30014, payload, 5) != 9) return 2;
+    if (btwrite(30014, 2, payload, 5) != 10) return 3;
+    if (bswrite(30014, payload) != 14) return 4;
+    return 0;
+}
+
+/*
+ * The linker's list found from the executable's file, as the code T-Bank's and Mir Pay's protection unpacks finds it:
+ * readlink of /proc/self/exe, that file opened and its ELF header and program headers read, PT_DYNAMIC's distance from the
+ * first PT_LOAD added to the start of the file's first line in /proc/self/maps, and there DT_DEBUG's r_debug, whose list
+ * begins with the executable under the same path. 0, or the step that failed.
+ */
+long lseek(int, long, int);
+
+int t_exe_file_walk(void)
+{
+#if defined(__LP64__)
+    typedef struct { unsigned type, flags; unsigned long offset, vaddr, paddr, filesz, memsz, align; } t_phdr;
+    typedef struct { long tag; unsigned long val; } t_dyn;
+    enum { PHOFF = 0x20, PHENT = 0x36, PHNUM = 0x38, EHDR = 64 };
+#else
+    typedef struct { unsigned type, offset, vaddr, paddr, filesz, memsz, flags, align; } t_phdr;
+    typedef struct { int tag; unsigned val; } t_dyn;
+    enum { PHOFF = 0x1c, PHENT = 0x2a, PHNUM = 0x2c, EHDR = 52 };
+#endif
+    struct { int version; t_link_map *map; t_word brk; int state; t_word ldbase; } *debug = 0;
+    static char maps[65536];
+    char exe[256], *line;
+    unsigned char eh[64];
+    t_phdr ph;
+    t_word phoff = 0, load = 0, dyn = 0, start = 0;
+    const t_dyn *d;
+    int fd, got = 0, n, i, phnum, loads = 0, dyns = 0;
+    long len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len <= 0) return 1;
+    exe[len] = 0;
+    if ((fd = open(exe, 0)) < 0) return 2;
+    if (read(fd, eh, EHDR) != EHDR || memcmp(eh, "\177ELF", 4)) return 3;
+    memcpy(&phoff, eh + PHOFF, sizeof(phoff));
+    if (eh[PHENT] != sizeof(t_phdr) || !(phnum = eh[PHNUM] | eh[PHNUM + 1] << 8) || lseek(fd, (long)phoff, 0) != (long)phoff) return 4;
+    for (i = 0; i < phnum; i++) {
+        if (read(fd, &ph, sizeof(ph)) != (long)sizeof(ph)) return 5;
+        if (ph.type == 1 && !loads++) load = ph.vaddr;
+        if (ph.type == 2 && !dyns++) dyn = ph.vaddr;
+    }
+    close(fd);
+    if (!loads || !dyns) return 6;
+    if ((fd = open("/proc/self/maps", 0)) < 0) return 7;
+    while (got < (int)sizeof(maps) - 1 && (n = (int)read(fd, maps + got, sizeof(maps) - 1 - got)) > 0) got += n;
+    close(fd);
+    maps[got] = 0;
+    /* Its first line: "start-end perms offset dev inode path". */
+    for (line = maps; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : 0) {
+        const char *path = strchr(line, '/'), *eol = strchr(line, '\n');
+        size_t plen = eol ? (size_t)(eol - path) : strlen(path ? path : "");
+        if (!path || (eol && path > eol) || plen != (size_t)len || strncmp(path, exe, plen)) continue;
+        for (; (*line >= '0' && *line <= '9') || (*line >= 'a' && *line <= 'f'); line++)
+            start = start * 16 + (t_word)(*line <= '9' ? *line - '0' : *line - 'a' + 10);
+        break;
+    }
+    if (!start) return 8;
+    for (d = (const t_dyn *)(size_t)(start + dyn - load); d->tag; d++)
+        if (d->tag == 21 && d->val) debug = (void *)(size_t)d->val;
+    if (!debug || debug->version != 1 || !debug->map || !debug->map->name || strcmp(debug->map->name, exe)) return 9;
+    return 0;
+}
+
+/*
+ * Code with system calls of its own, written into anonymous memory and made executable, as T-Bank's and Mir Pay's
+ * protection unpacks its code into memory it maps (arm/mg_patch.c, mg_patch_code_written): getpid by number in Thumb
+ * (movs r7, #20; svc 0) and in ARM (mov r7, #20; svc 0) answers the layer's pid (4242), not the host's, which an svc left
+ * as it is gives under qemu; an svc right after a return, which nothing falls through to, and an ARM word 0xEF000000
+ * after one (a literal) are left as they were written. 32-bit ARM's alone (0 elsewhere); 0, or the negated step that failed.
+ */
+int t_anon_code_svc(void)
+{
+#if defined(__arm__)
+    static const unsigned short thumb[] = { 0xb580, 0x2714, 0xdf00, 0xbd80, 0x4770, 0xdf00 };  /* push {r7, lr}; movs r7, #20; svc 0; pop {r7, pc}; bx lr; svc 0 */
+    static const unsigned arm[] = { 0xe92d4080u, 0xe3a07014u, 0xef000000u, 0xe8bd8080u, 0xe12fff1eu, 0xef000000u };  /* push {r7, lr}; mov r7, #20; svc 0; pop {r7, pc}; bx lr; .word */
+    unsigned char *p = (unsigned char *)mmap(0, 8192, 0, 0x22, -1, 0);   /* no access, as the protection maps it */
+    long (*call)(void);
+    unsigned short h;
+    unsigned w;
+    int result = 0;
+    if (p == (unsigned char *)-1) return -1;
+    if (mprotect(p, 8192, 3)) return -2;
+    memcpy(p, thumb, sizeof(thumb));
+    memcpy(p + 4096 + 64, arm, sizeof(arm));
+    if (mprotect(p, 8192, 5)) return -3;
+    call = (long (*)(void))((size_t)p | 1);
+    if (call() != getpid()) result = -4;
+    call = (long (*)(void))(size_t)(p + 4096 + 64);
+    if (!result && call() != getpid()) result = -5;
+    memcpy(&h, p + 10, 2);
+    memcpy(&w, p + 4096 + 64 + 20, 4);
+    if (!result && (h != 0xdf00 || w != 0xef000000u)) result = -6;
+    munmap(p, 8192);
+    return result;
+#else
+    return 0;
+#endif
+}
+
+/*
+ * A Thumb getpid by number written into anonymous memory, made executable and called, in one of three shapes: 0 a stub's,
+ * r7 set just before the svc and again just after it (push {r7, lr}; movs r7, #20; svc 0; pop {r7, pc}); 1 a nop between
+ * the movs and the svc; 2 a nop between the svc and the pop. 1 when the layer answered it (its pid, 4242: the svc was made
+ * a trap), 0 when the host did (under qemu, Linux: left as written), or the negated step that failed. With no flag the core
+ * makes only the first shape a trap, with written-svc all three (arm/mg_patch.c). The code is data here, not a constant: a
+ * small constant array is copied from a literal pool among the library's code, where the loader takes the svc after the
+ * movs for one of the library's own and makes it its trap. 32-bit ARM's alone (-100 elsewhere).
+ */
+static volatile unsigned short t_svc_shapes[3][6] = {
+    { 0xb580, 0x2714, 0xdf00, 0xbd80, 0xbf00, 0xbf00 },
+    { 0xb580, 0x2714, 0xbf00, 0xdf00, 0xbd80, 0xbf00 },
+    { 0xb580, 0x2714, 0xdf00, 0xbf00, 0xbd80, 0xbf00 },
+};
+
+int t_anon_code_svc_shape(int shape)
+{
+#if defined(__arm__)
+    unsigned short code[6];
+    unsigned char *p;
+    long (*call)(void);
+    long pid;
+    int i;
+    if (shape < 0 || shape > 2) return -1;
+    p = (unsigned char *)mmap(0, 4096, 0, 0x22, -1, 0);
+    if (p == (unsigned char *)-1) return -2;
+    if (mprotect(p, 4096, 3)) return -3;
+    for (i = 0; i < 6; i++) code[i] = t_svc_shapes[shape][i];
+    memcpy(p, code, sizeof(code));
+    if (mprotect(p, 4096, 5)) return -4;
+    call = (long (*)(void))((size_t)p | 1);
+    pid = call();
+    munmap(p, 4096);
+    return pid == getpid() ? 1 : 0;
+#else
+    (void)shape;
+    return -100;
+#endif
 }
 
 #if defined(__x86_64__)
@@ -3991,4 +5186,730 @@ __asm__(".text\n"
         "  bx lr\n"
         ".size t_swp_never, .-t_swp_never\n");
 #endif
+
+/*
+ * OpenSSL's probe of what the processor has (OPENSSL_cpuid_setup; bionic/mg_libc_misc.c, mg_signal_illegal): a SIGILL
+ * handler of the plain kind that longjmps back, and an undefined instruction run under setjmp -- twice at the same place,
+ * as two probes of one library are. Each time the handler is given signal 4 and the setjmp returns its value; the code
+ * after the instruction is never reached. 2 for both.
+ */
+int t_refused(void);
+static jmp_buf probe_env;
+static volatile int probe_sig;
+static void probe_handler(int sig, void *info, void *context)
+{
+    (void)info;
+    (void)context;
+    probe_sig = sig;
+    longjmp(probe_env, 7);
+}
+int t_sigill_probe(void)
+{
+    t_sigaction act = T_SIGACTION(probe_handler, 0, 0), old;
+    volatile int got = 0, past = 0, k;
+    if (sigaction(4, &act, &old)) return -1;
+    for (k = 0; k < 2; k++) {
+        probe_sig = 0;
+        if (setjmp(probe_env) == 0) {
+            t_refused();
+            past++;
+        } else if (probe_sig == 4) {
+            got++;
+        }
+    }
+    sigaction(4, &old, 0);
+    return past ? -2 : got;
+}
 #endif
+
+/* The CPUs' folders as /sys/devices/system/cpu lists them, made up as their files are: a cpu<N> folder for every
+   processor and the lists beside them; a processor's folder has its cpufreq and topology folders and its cpu_capacity,
+   cpufreq its frequency files. With more than one processor the last one's highest frequency is above the first's: the
+   two clusters of a big.LITTLE phone, as a game that sorts its cores by them needs (Asphalt 9 takes the first of each
+   group). 1 when so. */
+int t_cpu_folders(void)
+{
+    char all[128], path[96];
+    int i, last = 0, cpus = 0, online = 0, freq = 0, topo = 0, cap = 0, leaves = 0;
+    void *d;
+    t_dirent *e;
+    first_line("/sys/devices/system/cpu/possible", all, sizeof(all));
+    for (i = 0; all[i] && all[i] != '-'; i++) {}
+    if (all[i] == '-') {
+        for (i++; all[i] >= '0' && all[i] <= '9'; i++) last = last * 10 + (all[i] - '0');
+    }
+    d = opendir("/sys/devices/system/cpu");
+    if (!d) return -1;
+    while ((e = readdir(d)) != 0) {
+        if (!strncmp(e->name, "cpu", 3) && e->name[3] >= '0' && e->name[3] <= '9' && e->type == 4) cpus++;     /* DT_DIR */
+        if (!strcmp(e->name, "online")) online = 1;
+    }
+    closedir(d);
+    if (cpus != last + 1 || !online) return -2;
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", last);
+    d = opendir(path);
+    if (!d) return -3;
+    while ((e = readdir(d)) != 0) {
+        if (!strcmp(e->name, "cpufreq")) freq = 1;
+        if (!strcmp(e->name, "topology")) topo = 1;
+        if (!strcmp(e->name, "cpu_capacity")) cap = 1;
+    }
+    closedir(d);
+    if (!freq || !topo || !cap) return -4;
+    d = opendir("/sys/devices/system/cpu/cpu0/cpufreq");
+    if (!d) return -5;
+    while ((e = readdir(d)) != 0)
+        if (!strcmp(e->name, "cpuinfo_max_freq") || !strcmp(e->name, "scaling_governor")) leaves++;
+    closedir(d);
+    if (leaves != 2) return -6;
+    d = opendir("/sys/devices/system/cpu/cpu0/topology");
+    if (!d) return -7;
+    leaves = 0;
+    while ((e = readdir(d)) != 0)
+        if (!strcmp(e->name, "core_siblings_list") || !strcmp(e->name, "core_id")) leaves++;
+    closedir(d);
+    if (leaves != 2) return -8;
+    if (last > 0) {
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", last);
+        if (first_number(path) <= first_number("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")) return -9;
+    }
+    return 1;
+}
+
+/*
+ * Named pipes, as Realm uses them (librealm-jni.so: its interprocess condition variables' <file>.<name>.cv and its notifier's
+ * <file>.note): mknod(S_IFIFO) beside the database, EEXIST the second time, opened O_RDWR and made non-blocking, a byte
+ * written to wake and read back, poll, and an edge-triggered epoll set. Then what Linux says of them besides: every
+ * descriptor of a name shares its pipe; stat, lstat, fstat and readdir say a FIFO of no size; a read-only open waits for a
+ * writer and a write-only one for a reader, but without blocking a write-only open with no reader is ENXIO; EOF once the
+ * writers are gone, and a hang-up only after a writer came; the bytes go with the last end; rename and unlink take the
+ * name along or away while an open end keeps its pipe; mkfifoat and mknodat by a directory's descriptor; no device made
+ * (EPERM); truncate EINVAL; a write-only end not read (EBADF); mknodat by number. 31, or the negated step that failed.
+ */
+int mknod(const char *, unsigned, unsigned long);
+int mknodat(int, const char *, unsigned, unsigned long);
+int mkfifo(const char *, unsigned);
+int mkfifoat(int, const char *, unsigned);
+int rename(const char *, const char *);
+int truncate(const char *, long);
+/* (struct stat's inode number as a word, where t_ashmem's ST_* find the rest: the 32-bit ABIs' __st_ino, the 64-bit ones' st_ino.) */
+enum { ST_INO = sizeof(long) == 8 ? 2 : 3, FIFO_S_IFMT = 0170000, FIFO_S_IFIFO = 0010000, FIFO_S_IFREG = 0100000 };
+#if defined(__arm__)
+enum { FIFO_NR_mknodat = 324 };
+#elif defined(__aarch64__)
+enum { FIFO_NR_mknodat = 33 };
+#elif defined(__x86_64__)
+enum { FIFO_NR_mknodat = 259 };
+#else
+enum { FIFO_NR_mknodat = 297 };
+#endif
+
+static char g_fifo_path[256];
+static volatile int g_fifo_opened;
+
+/* A read-only open that waits for a writer, then everything until EOF: 1 when that was "hi". */
+static void *fifo_reader(void *arg)
+{
+    char buf[8];
+    int fd, n, total = 0;
+    (void)arg;
+    fd = open(g_fifo_path, 0);
+    if (fd < 0) return (void *)-1L;
+    g_fifo_opened = 1;
+    while (total < (int)sizeof(buf) && (n = (int)read(fd, buf + total, sizeof(buf) - total)) > 0) total += n;
+    close(fd);
+    return (void *)(long)(total == 2 && buf[0] == 'h' && buf[1] == 'i' ? 1 : -2);
+}
+
+/* A write-only open that waits for a reader, then "w". */
+static void *fifo_writer(void *arg)
+{
+    int fd;
+    (void)arg;
+    fd = open(g_fifo_path, 1);
+    if (fd < 0) return (void *)-1L;
+    g_fifo_opened = 1;
+    if (write(fd, "w", 1) != 1) return (void *)-2L;
+    close(fd);
+    return (void *)1L;
+}
+
+static int fifo_mode(const char *path, int follow)
+{
+    unsigned st[40];
+    memset(st, 0, sizeof(st));
+    if ((follow ? stat(path, st) : lstat(path, st)) != 0) return -1;
+    return st[ST_SIZE] || st[ST_SIZE + 1] ? -2 : (int)(st[ST_MODE] & FIFO_S_IFMT);
+}
+
+int t_fifo(const char *dir)
+{
+    char path[256], moved[256], c = 0, buf[4];
+    unsigned st[40], fst[40];
+    int fd, fd2, w, r, ep, dfd, n = 0, found = 0;
+    t_pollfd p;
+    t_epoll_event ev[2];
+    void *d, *res = 0;
+    t_dirent *e;
+    pthread_t t;
+    snprintf(path, sizeof(path), "%s/default.realm.cv", dir);
+    snprintf(moved, sizeof(moved), "%s/moved.cv", dir);
+    unlink(path);
+    unlink(moved);
+    /* As Realm makes it, mkfifo being mknod in the NDK's headers before Android 5. */
+    if (mknod(path, FIFO_S_IFIFO | 0600, 0) != 0) return -1;
+    if (mknod(path, FIFO_S_IFIFO | 0600, 0) != -1 || *__errno() != 17 || mkfifo(path, 0600) != -1 || *__errno() != 17) return -2;   /* EEXIST */
+    if (fifo_mode(path, 1) != FIFO_S_IFIFO || fifo_mode(path, 0) != FIFO_S_IFIFO) return -3;
+    fd = open(path, 2);                                           /* O_RDWR: never waits */
+    if (fd < 0 || fcntl(fd, 4, 04000) != 0 || (fcntl(fd, 3) & 04003) != 04002) return -4;   /* F_SETFL O_NONBLOCK; F_GETFL */
+    memset(st, 0, sizeof(st));
+    memset(fst, 0, sizeof(fst));
+    if (stat(path, st) != 0 || fstat(fd, fst) != 0 || (fst[ST_MODE] & FIFO_S_IFMT) != FIFO_S_IFIFO || fst[ST_INO] != st[ST_INO]) return -5;
+    if (read(fd, &c, 1) != -1 || *__errno() != 11) return -6;   /* empty, a writer there (itself): EAGAIN */
+    /* A second descriptor of the name: the same pipe. */
+    fd2 = open(path, 2 | 04000);
+    if (fd2 < 0 || write(fd2, "x", 1) != 1) return -7;
+    p.fd = fd;
+    p.events = 1;
+    p.revents = 0;
+    if (poll(&p, 1, 0) != 1 || p.revents != 1 || ioctl(fd, 0x541B, &n) != 0 || n != 1) return -8;   /* POLLIN; FIONREAD */
+    if (read(fd, &c, 1) != 1 || c != 'x' || poll(&p, 1, 0) != 0) return -9;
+    /* Realm's notifier: EPOLLIN | EPOLLET, a report for each write. */
+    ep = epoll_create1(0);
+    memset(ev, 0, sizeof(ev));
+    ev[0].events = 0x80000001u;
+    ev[0].data = 5;
+    if (ep < 0 || epoll_ctl(ep, 1, fd, ev) != 0 || epoll_wait(ep, ev, 2, 0) != 0) return -10;
+    if (write(fd2, "y", 1) != 1 || epoll_wait(ep, ev, 2, 1000) != 1 || ev[0].data != 5 || epoll_wait(ep, ev, 2, 0) != 0) return -11;
+    if (write(fd, "z", 1) != 1 || epoll_wait(ep, ev, 2, 1000) != 1) return -12;
+    if (read(fd2, buf, sizeof(buf)) != 2 || buf[0] != 'y' || buf[1] != 'z') return -13;
+    close(ep);
+    /* Opens without blocking: for writing, a reader is there; for reading, always. */
+    w = open(path, 1 | 04000);
+    r = open(path, 0 | 04000);
+    if (w < 0 || r < 0 || read(w, &c, 1) != -1 || *__errno() != 9) return -14;   /* a write-only end: EBADF */
+    close(w);
+    close(r);
+    /* The bytes go with the last end. */
+    if (write(fd, "q", 1) != 1) return -15;
+    close(fd);
+    close(fd2);
+    fd = open(path, 2 | 04000);
+    if (fd < 0 || read(fd, &c, 1) != -1 || *__errno() != 11) return -16;
+    close(fd);
+    if (open(path, 1 | 04000) != -1 || *__errno() != 6) return -17;            /* nobody reads: ENXIO */
+    /* A hang-up only once a writer has come; then EOF. */
+    r = open(path, 0 | 04000);
+    p.fd = r;
+    p.events = 1;
+    p.revents = 0;
+    if (r < 0 || poll(&p, 1, 0) != 0 || read(r, &c, 1) != 0) return -18;
+    w = open(path, 1 | 04000);
+    if (w < 0) return -19;
+    close(w);
+    if (poll(&p, 1, 0) != 1 || !(p.revents & 0x10) || read(r, &c, 1) != 0) return -20;   /* POLLHUP, EOF */
+    close(r);
+    /* Blocking opens wait for the other side. */
+    snprintf(g_fifo_path, sizeof(g_fifo_path), "%s", path);
+    g_fifo_opened = 0;
+    if (pthread_create(&t, 0, fifo_reader, 0) != 0) return -21;
+    usleep(50000);
+    if (g_fifo_opened) return -21;
+    w = open(path, 1);
+    if (w < 0 || write(w, "hi", 2) != 2) return -21;
+    close(w);
+    if (pthread_join(t, &res) != 0 || (long)res != 1) return -21;
+    g_fifo_opened = 0;
+    if (pthread_create(&t, 0, fifo_writer, 0) != 0) return -22;
+    usleep(50000);
+    if (g_fifo_opened) return -22;
+    r = open(path, 0 | 04000);
+    if (r < 0 || pthread_join(t, &res) != 0 || (long)res != 1 || read(r, &c, 1) != 1 || c != 'w') return -22;
+    close(r);
+    /* readdir: DT_FIFO. */
+    d = opendir(dir);
+    if (!d) return -23;
+    while ((e = readdir(d)) != 0)
+        if (!strcmp(e->name, "default.realm.cv")) found = e->type;
+    closedir(d);
+    if (found != 1) return -23;
+    /* rename takes the name along, an open end keeps its pipe; unlink takes it away, and a node made anew there has another. */
+    fd = open(path, 2 | 04000);
+    if (fd < 0 || write(fd, "a", 1) != 1 || rename(path, moved) != 0 || fifo_mode(moved, 1) != FIFO_S_IFIFO || fifo_mode(path, 1) != -1) return -24;
+    fd2 = open(moved, 2 | 04000);
+    if (fd2 < 0 || read(fd2, &c, 1) != 1 || c != 'a' || write(fd, "b", 1) != 1) return -24;
+    close(fd2);
+    if (unlink(moved) != 0 || fifo_mode(moved, 1) != -1 || mkfifo(moved, 0600) != 0) return -25;
+    fd2 = open(moved, 2 | 04000);
+    if (fd2 < 0 || read(fd2, &c, 1) != -1 || read(fd, &c, 1) != 1 || c != 'b') return -25;
+    close(fd2);
+    close(fd);
+    /* By a directory's descriptor, and by AT_FDCWD; a FIFO is no file to cut; no device; a plain file by mknod. */
+    unlink(moved);
+    dfd = open(dir, 0);
+    if (dfd < 0 || mkfifoat(dfd, "moved.cv", 0600) != 0 || fifo_mode(moved, 1) != FIFO_S_IFIFO || unlink(moved) != 0) return -26;
+    close(dfd);
+    if (mknodat(-100, moved, FIFO_S_IFIFO | 0600, 0) != 0 || fifo_mode(moved, 0) != FIFO_S_IFIFO) return -27;
+    if (truncate(moved, 0) != -1 || *__errno() != 22 || fifo_mode(moved, 1) != FIFO_S_IFIFO || unlink(moved) != 0) return -28;   /* EINVAL */
+    if (mknod(moved, 0020000 | 0600, 0x0103) != -1 || *__errno() != 1) return -29;                     /* S_IFCHR: EPERM */
+    if (mknod(moved, FIFO_S_IFREG | 0600, 0) != 0 || fifo_mode(moved, 1) != FIFO_S_IFREG || unlink(moved) != 0) return -30;
+    /* And by number, as syscall(__NR_mknodat) makes one. */
+    if (syscall(FIFO_NR_mknodat, -100, moved, FIFO_S_IFIFO | 0600, 0) != 0 || fifo_mode(moved, 1) != FIFO_S_IFIFO || unlink(moved) != 0) return -31;
+    return 31;
+}
+
+/*
+ * Realm's reader view of a database (realm-core's SlabAlloc::update_reader_view): 64 MB reserved with no access, the file's
+ * first page mapped shared and read-only over its start (MAP_FIXED), the next page mapped on after it as the file grows;
+ * its commits are written through another shared mapping of the file, writable, and msync. The view sees each commit, and
+ * what pwrite writes, as a kernel's page cache shows every mapping of a file the same bytes; and a page mapped anonymous over
+ * the view's start is that alone, no longer the file's. 7, or the negated step that failed.
+ */
+int msync(void *, size_t, int);
+int t_realm_view(const char *dir)
+{
+    char path[256];
+    unsigned char page[4096];
+    unsigned char *view, *window, *anon;
+    int fd;
+    snprintf(path, sizeof(path), "%s/view.realm", dir);
+    unlink(path);
+    fd = open(path, 0102, 0600);                                  /* O_RDWR | O_CREAT */
+    memset(page, 0, sizeof(page));
+    memcpy(page, "T-DB", 4);
+    if (fd < 0 || write(fd, page, sizeof(page)) != (long)sizeof(page)) return -1;
+    view = (unsigned char *)mmap(0, 64 << 20, 0, 0x22, -1, 0);    /* PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS */
+    if (view == (unsigned char *)-1) return -2;
+    if (mmap(view, 4096, 1, 0x11, fd, 0) != view || view[0] != 'T' || view[2408] != 0) return -3;   /* PROT_READ, MAP_SHARED | MAP_FIXED */
+    /* A commit through a window of its own: the top array at 2408, synced. */
+    window = (unsigned char *)mmap(0, 4096, 3, 0x01, fd, 0);       /* PROT_READ | PROT_WRITE, MAP_SHARED */
+    if (window == (unsigned char *)-1) return -4;
+    window[2408] = 0x41;
+    window[2409] = 0x42;
+    if (msync(window, 4096, 4) != 0 || view[2408] != 0x41 || view[2409] != 0x42) return -4;          /* MS_SYNC */
+    /* Written through the descriptor. */
+    if (pwrite(fd, "Z", 1, 100) != 1 || view[100] != 'Z') return -5;
+    /* The file grown a page, mapped on after the first; a commit there. */
+    memset(page, 0, sizeof(page));
+    if (pwrite(fd, page, sizeof(page), 4096) != (long)sizeof(page)) return -6;
+    if (mmap(view + 4096, 4096, 1, 0x11, fd, 4096) != view + 4096) return -6;
+    munmap(window, 4096);
+    window = (unsigned char *)mmap(0, 8192, 3, 0x01, fd, 0);
+    if (window == (unsigned char *)-1) return -6;
+    window[4096 + 8] = 0x77;
+    if (msync(window, 8192, 4) != 0 || view[4096 + 8] != 0x77 || view[2408] != 0x41) return -6;
+    /* Anonymous memory mapped over the view's start: its own, zero, and what the file is written after does not reach it. */
+    anon = (unsigned char *)mmap(view, 8192, 3, 0x32, -1, 0);     /* MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS */
+    if (anon != view || view[0] != 0) return -7;
+    if (pwrite(fd, "Y", 1, 0) != 1 || view[0] != 0 || view[4096 + 8] != 0) return -7;
+    munmap(window, 8192);
+    munmap(view, 64 << 20);
+    close(fd);
+    unlink(path);
+    return 7;
+}
+
+/*
+ * An inline hook on a JNIEnv function, as an app puts one on ART's in libart.so (AppGuard's on FatalError, Ark ReCode's
+ * protection): GetVersion's first instructions -- 8 bytes on 32-bit ARM, 16 on ARM64, 14 on x86_64, 5 on x86, what a hook
+ * writes there -- copied into a trampoline that runs them and jumps back past them, as a hook that does not look at them
+ * copies them; the 16 KB from the 16 KB boundary below made writable by mprotect, as AppGuard asks for FatalError's, and
+ * the jump to the hook written over them; the hook calls the original
+ * through the trampoline and adds 0x100000. Then GetVersion through the table (the hook's answer, counted), the original
+ * through the trampoline, the code put back and GetVersion again. 0 when all went as on Android, a negative step else.
+ */
+static int (*jni_original)(void **env);
+static int jni_hook_calls;
+static int jni_hook(void **env)
+{
+    jni_hook_calls++;
+    return jni_original(env) + 0x100000;
+}
+
+static void jni_flush(unsigned char *start, unsigned char *end)
+{
+#if defined(__arm__)
+    void *libc = dlopen("libc.so", 0);
+    int (*flush)(long, long, long) = libc ? dlsym(libc, "cacheflush") : 0;
+    if (flush) flush((long)start, (long)end, 0);
+#elif defined(__aarch64__)
+    unsigned char *p;
+    for (p = (unsigned char *)((size_t)start & ~(size_t)63); p < end; p += 64) __asm__ volatile("dc cvau, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb ish" : : : "memory");
+    for (p = (unsigned char *)((size_t)start & ~(size_t)63); p < end; p += 64) __asm__ volatile("ic ivau, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb ish\n isb" : : : "memory");
+#else
+    (void)start;
+    (void)end;
+#endif
+}
+
+/* The jump to `to` a hook writes at `at` (`thumb`: in Thumb state, with `to` a Thumb address); its length. */
+static size_t jni_jump(unsigned char *at, size_t to, int thumb)
+{
+#if defined(__arm__)
+    unsigned op = 0xe51ff004u;                                      /* ldr pc, [pc, #-4] */
+    unsigned short op16[2] = { 0xf8df, 0xf000 };                    /* ldr.w pc, [pc, #0] */
+    unsigned addr = (unsigned)to;
+    if (thumb) memcpy(at, op16, 4);
+    else memcpy(at, &op, 4);
+    memcpy(at + 4, &addr, 4);
+    return 8;
+#elif defined(__aarch64__)
+    static const unsigned op[2] = { 0x58000051u, 0xd61f0220u };     /* ldr x17, #8; br x17; the address after them */
+    (void)thumb;
+    memcpy(at, op, 8);
+    memcpy(at + 8, &to, 8);
+    return 16;
+#elif defined(__x86_64__)
+    (void)thumb;
+    at[0] = 0xff;                                                   /* jmp *0(%rip), the address after it */
+    at[1] = 0x25;
+    memset(at + 2, 0, 4);
+    memcpy(at + 6, &to, 8);
+    return 14;
+#else
+    int rel = (int)(to - ((size_t)at + 5));                         /* jmp rel32 */
+    (void)thumb;
+    at[0] = 0xe9;
+    memcpy(at + 1, &rel, 4);
+    return 5;
+#endif
+}
+
+int t_jni_hook(void **env)
+{
+    int (*volatile get_version)(void **) = (int (*)(void **))((void **)*env)[4];
+    size_t at = (size_t)get_version, n;
+    int thumb = 0, result = 0, want;
+    unsigned char *code, *tramp, saved[16], jump[16];
+    void *page;
+#if defined(__arm__)
+    thumb = (int)(at & 1);
+#endif
+    code = (unsigned char *)(at & ~(size_t)1);
+    page = (void *)((size_t)code & ~(size_t)16383);
+    want = get_version(env);
+    if (want != 0x10006) return -1;
+    /* The trampoline: the instructions the jump will cover, then a jump back past them. */
+    n = jni_jump(jump, (size_t)jni_hook, thumb);
+    if (((size_t)code & 4095) + n > 4096 || (thumb && ((size_t)code & 3))) return -2;
+    tramp = mmap(0, 4096, 3, 0x22, -1, 0);
+    if (tramp == (void *)-1) return -3;
+    memcpy(saved, code, n);
+    memcpy(tramp, saved, n);
+    jni_jump(tramp + n, ((size_t)(code + n)) | (size_t)thumb, thumb);
+    jni_flush(tramp, tramp + 32);
+    if (mprotect(tramp, 4096, 5)) result = -4;
+    jni_original = (int (*)(void **))((size_t)tramp | (size_t)thumb);
+    if (!result && jni_original(env) != want) result = -5;
+    /* The hook: the page writable, the jump written, made executable again. */
+    if (!result && mprotect(page, 16384, 7)) result = -6;
+    if (!result) {
+        memcpy(code, jump, n);
+        jni_flush(code, code + n);
+        if (mprotect(page, 16384, 5)) result = -7;
+    }
+    jni_hook_calls = 0;
+    if (!result && get_version(env) != want + 0x100000) result = -8;
+    if (!result && ((int (*)(void **))((void **)*env)[4])(env) != want + 0x100000) result = -9;
+    if (!result && (jni_hook_calls != 2 || jni_original(env) != want)) result = -10;
+    /* Put back as the file had it, and called as before. */
+    if (!result) {
+        if (mprotect(page, 16384, 7)) return -11;
+        memcpy(code, saved, n);
+        jni_flush(code, code + n);
+        if (mprotect(page, 16384, 5)) return -12;
+        if (get_version(env) != want || jni_hook_calls != 2) result = -13;
+    }
+    munmap(tramp, 4096);
+    return result;
+}
+
+/* GetVersion through the table `times` times, for its cost: how many answered JNI 1.6. */
+int t_jni_calls(void **env, int times)
+{
+    int (*get_version)(void **) = (int (*)(void **))((void **)*env)[4], sum = 0, i;
+    for (i = 0; i < times; i++) sum += get_version(env) == 0x10006;
+    return sum;
+}
+
+/*
+ * dirfd, as Rust's std reads a directory's entries (fs::read_dir, then DirEntry::metadata: fstatat(dirfd(dir), name,
+ * AT_SYMLINK_NOFOLLOW)): a file of five bytes written in `dir`, found by readdir, and stat'ed by name through the
+ * listing's descriptor, which stays the same at a second call; fdopendir's descriptor is its dirfd. AnkiDroid's media sync
+ * failed with EOPNOTSUPP there (compatibility report #128). 3, or the negated step that failed.
+ */
+int dirfd(void *);
+void *fdopendir(int);
+int t_dirfd(const char *dir)
+{
+    char path[256];
+    unsigned st[40];
+    void *d;
+    t_dirent *e;
+    int fd, found = 0, r = 3;
+    snprintf(path, sizeof(path), "%s/t_dirfd.txt", dir);
+    fd = open(path, 0101 | 01000, 0600);                /* O_WRONLY | O_CREAT | O_TRUNC */
+    if (fd < 0) return -1;
+    if (write(fd, "hello", 5) != 5) r = -2;
+    close(fd);
+    d = opendir(dir);
+    if (!d) r = -3;
+    while (r > 0 && (e = readdir(d)) != 0)
+        if (!strcmp(e->name, "t_dirfd.txt")) found = 1;
+    if (r > 0 && !found) r = -4;
+    if (r > 0 && ((fd = dirfd(d)) < 0 || dirfd(d) != fd)) r = -5;
+    memset(st, 0, sizeof(st));
+    if (r > 0 && (fstatat(fd, "t_dirfd.txt", st, 0x100) != 0 || st[ST_SIZE] != 5 || (st[ST_MODE] & 0170000) != 0100000)) r = -6;
+    if (d) closedir(d);
+    if (r > 0) {
+        fd = open(dir, 0);                              /* O_RDONLY: a directory opens so on Linux */
+        d = fd >= 0 ? fdopendir(fd) : 0;
+        if (!d) r = -7;
+        else {
+            if (dirfd(d) != fd) r = -8;
+            closedir(d);
+        }
+    }
+    unlink(path);
+    return r;
+}
+
+/* /proc as a folder, listed: the process's own by getpid's number, and self. 1 when both are there. */
+int t_proc_dir(void)
+{
+    char own[16];
+    void *d = opendir("/proc");
+    t_dirent *e;
+    int pid = 0, self = 0;
+    if (!d) return -1;
+    snprintf(own, sizeof(own), "%d", getpid());
+    while ((e = readdir(d)) != 0) {
+        if (!strcmp(e->name, own)) pid = 1;
+        if (!strcmp(e->name, "self")) self = 1;
+    }
+    closedir(d);
+    return pid && self;
+}
+
+/*
+ * Threads' stacks as each thread finds its own (bionic/mg_pthread.c: on 32-bit ARM a stack of the threads' stacks' region,
+ * region_main): `n` threads of `want` bytes of stack (0: the default), each reading its stack with pthread_getattr_np, as
+ * ART and a collector read it, and finding its own locals in it and at least `expect` bytes (what it asked for, or the
+ * cap on a native thread's stack, mg_pthread.c); `seen` (the host's, may be 0)
+ * told the bounds and a local's address on the thread, for its own look; and, `deep_kb` not 0, that many frames of a
+ * kilobyte each written on the way down. The stacks' bases and sizes into los and sizes (may be 0). How many threads did
+ * not find all of it so; a negative number where one could not be started. Each thread waits for all of them to have
+ * looked before it ends, so that all their stacks are there at once.
+ */
+int pthread_getattr_np(pthread_t, pthread_attr_t *);
+int pthread_attr_getstack(const pthread_attr_t *, void **, size_t *);
+int pthread_attr_init(pthread_attr_t *);
+int pthread_attr_destroy(pthread_attr_t *);
+int pthread_attr_setstacksize(pthread_attr_t *, size_t);
+int pthread_attr_setdetachstate(pthread_attr_t *, int);
+void pthread_exit(void *) __attribute__((noreturn));
+typedef int (*t_stack_seen_fn)(void *lo, size_t size, void *sp);
+
+typedef struct t_stack_job {
+    size_t want, expect;
+    int deep_kb, ok, depth, n;
+    t_stack_seen_fn seen;
+    void *lo;
+    size_t size;
+} t_stack_job;
+
+/* How many of t_stack_threads's threads have looked: each waits for all of them (two seconds at most), all alive at once. */
+static volatile int g_stack_looked;
+
+__attribute__((noinline)) static int stack_down(int kb)
+{
+    volatile unsigned char frame[1024];
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    frame[0] = (unsigned char)kb;
+    frame[sizeof(frame) - 1] = (unsigned char)kb;
+    return kb > 1 ? stack_down(kb - 1) + (frame[0] == frame[sizeof(frame) - 1]) : 1;
+}
+
+static void *stack_job_run(void *p)
+{
+    t_stack_job *j = (t_stack_job *)p;
+    pthread_attr_t a;
+    void *lo = 0;
+    size_t size = 0;
+    volatile char here = 0;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+    }
+    j->lo = lo;
+    j->size = size;
+    j->ok = lo && (char *)&here > (char *)lo && (char *)&here < (char *)lo + size && size >= j->expect && (!j->seen || j->seen(lo, size, (void *)&here));
+    if (j->deep_kb) j->depth = stack_down(j->deep_kb);
+    __sync_fetch_and_add(&g_stack_looked, 1);
+    {
+        long until;
+        for (until = now_ms() + 2000; g_stack_looked < j->n && now_ms() < until;) usleep(1000);
+    }
+    return 0;
+}
+
+int t_stack_threads(int n, size_t want, size_t expect, int deep_kb, t_stack_seen_fn seen, void **los, size_t *sizes)
+{
+    pthread_t t[64];
+    t_stack_job *j;
+    pthread_attr_t a;
+    int i, bad = 0;
+    if (n > 64) n = 64;
+    j = (t_stack_job *)calloc((size_t)n, sizeof(*j));
+    if (!j) return -100;
+    g_stack_looked = 0;
+    for (i = 0; i < n; i++) {
+        j[i].n = n;
+        j[i].want = want;
+        j[i].expect = expect;
+        j[i].deep_kb = deep_kb;
+        j[i].seen = seen;
+        pthread_attr_init(&a);
+        if (want) pthread_attr_setstacksize(&a, want);
+        if (pthread_create(&t[i], &a, stack_job_run, &j[i]) != 0) {
+            pthread_attr_destroy(&a);
+            while (i-- > 0) pthread_join(t[i], 0);
+            free(j);
+            return -1;
+        }
+        pthread_attr_destroy(&a);
+    }
+    for (i = 0; i < n; i++) {
+        pthread_join(t[i], 0);
+        if (!j[i].ok || (deep_kb && j[i].depth != deep_kb)) bad++;
+        if (los) los[i] = j[i].lo;
+        if (sizes) sizes[i] = j[i].size;
+    }
+    free(j);
+    return bad;
+}
+
+/* pthread_exit from 200 frames down: the thread's value is what it gave pthread_exit (42), its frames left as they were. */
+__attribute__((noinline)) static int exit_down(int n)
+{
+    volatile unsigned char frame[512];
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    frame[0] = 1;
+    if (!n) pthread_exit((void *)42L);
+    return exit_down(n - 1) + frame[0];
+}
+
+static void *exit_down_run(void *p) { (void)p; return (void *)(long)exit_down(200); }
+
+int t_stack_exit(void)
+{
+    pthread_t t;
+    void *r = 0;
+    if (pthread_create(&t, 0, exit_down_run, 0) != 0) return -1;
+    pthread_join(t, &r);
+    return (int)(long)r;
+}
+
+/*
+ * `rounds` rounds of 16 threads started and joined, their stacks of 640 KB to 1 MB by turns, and `detached` threads that
+ * nobody joins, each ending as it starts: how many of all of them ran (rounds * 16 + detached when all did; the detached
+ * waited for up to five seconds).
+ */
+static volatile int g_stack_ran;
+
+static void *stack_ran(void *p)
+{
+    volatile unsigned char frame[256];
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    frame[0] = (unsigned char)(long)p;
+    __sync_fetch_and_add(&g_stack_ran, 1);
+    return 0;
+}
+
+int t_stack_churn(int rounds, int detached)
+{
+    pthread_t t[16];
+    pthread_attr_t a;
+    int r, i, started = 0;
+    long until;
+    g_stack_ran = 0;
+    for (r = 0; r < rounds; r++) {
+        int n = 0;
+        for (i = 0; i < 16; i++) {
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, (size_t)(640 + 64 * ((r + i) % 7)) * 1024);
+            if (pthread_create(&t[n], &a, stack_ran, (void *)(long)i) == 0) n++;
+            pthread_attr_destroy(&a);
+        }
+        for (i = 0; i < n; i++) pthread_join(t[i], 0);
+        started += n;
+    }
+    for (i = 0; i < detached; i++) {
+        pthread_t d;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, 1);
+        if (pthread_create(&d, &a, stack_ran, (void *)(long)i) == 0) started++;
+        pthread_attr_destroy(&a);
+    }
+    for (until = now_ms() + 5000; g_stack_ran < started && now_ms() < until;) usleep(1000);
+    return g_stack_ran;
+}
+
+/*
+ * A stack that a thread has used, as the next thread of its size finds it: the first writes 300 KB of its stack with a mark
+ * and ends; the second, of the same size, looks at its stack from its lowest 16 KB up to 8 KB below its own frame. The words
+ * there that are not 0, and the two stacks' bases into lo (two). (A thread's stack of the threads' stacks' region is the
+ * same stack again, decommitted in between: none. A C library's cache of stacks may give one back as it was.)
+ */
+static void *stack_dirty(void *p)
+{
+    volatile unsigned char frame[300 * 1024];
+    pthread_attr_t a;
+    void *lo = 0;
+    size_t size = 0, i;
+    __asm__ volatile("" : : "r"((const void *)frame) : "memory");
+    for (i = 0; i < sizeof(frame); i++) frame[i] = 0xA5;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+    }
+    *(void **)p = lo;
+    return 0;
+}
+
+static void *stack_clean(void *p)
+{
+    pthread_attr_t a;
+    void *lo = 0;
+    size_t size = 0;
+    volatile char here = 0;
+    long dirty = 0;
+    const unsigned *w, *end;
+    if (!pthread_getattr_np(pthread_self(), &a)) {
+        pthread_attr_getstack(&a, &lo, &size);
+        pthread_attr_destroy(&a);
+    }
+    ((void **)p)[0] = lo;
+    if (!lo) return (void *)-1L;
+    end = (const unsigned *)(((unsigned long)&here - 8192) & ~3ul);
+    for (w = (const unsigned *)((char *)lo + 16384); w < end; w++) dirty += *w != 0;
+    return (void *)dirty;
+}
+
+long t_stack_reused(size_t want, void **lo)
+{
+    pthread_attr_t a;
+    pthread_t t;
+    void *r = 0;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, want);
+    if (pthread_create(&t, &a, stack_dirty, &lo[0]) != 0) return -1;
+    pthread_join(t, 0);
+    usleep(200000);                                   /* (the first's stack given back after its join returned) */
+    if (pthread_create(&t, &a, stack_clean, &lo[1]) != 0) return -2;
+    pthread_join(t, &r);
+    pthread_attr_destroy(&a);
+    return (long)r;
+}

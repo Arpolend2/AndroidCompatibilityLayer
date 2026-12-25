@@ -4,7 +4,7 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CursorAnchorInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.CursorAnchorInfo.class);
     public static final int FLAG_HAS_INVISIBLE_REGION = 2;
     public static final int FLAG_HAS_VISIBLE_REGION = 1;
     public static final int FLAG_IS_RTL = 4;
@@ -26,7 +26,7 @@ public final class CursorAnchorInfo implements android.os.Parcelable {
     public int getSelectionStart() { return (meglerProps.get("SelectionStart") instanceof Integer ? (Integer) meglerProps.get("SelectionStart") : 0); }
     public android.view.inputmethod.TextAppearanceInfo getTextAppearanceInfo() { return (android.view.inputmethod.TextAppearanceInfo) meglerProps.get("TextAppearanceInfo"); }
     public java.util.List getVisibleLineBounds() { return (meglerProps.get("VisibleLineBounds") != null ? (java.util.List) meglerProps.get("VisibleLineBounds") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CursorAnchorInfo() { this((android.os.Parcel) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

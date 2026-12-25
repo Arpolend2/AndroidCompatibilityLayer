@@ -4,13 +4,13 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class LauncherUserInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.LauncherUserInfo.class);
     public static final java.lang.String PRIVATE_SPACE_ENTRYPOINT_HIDDEN = "private_space_entrypoint_hidden";
     public int describeContents() { return 0; }
     public android.os.Bundle getUserConfig() { return (android.os.Bundle) meglerProps.get("UserConfig"); }
     public int getUserSerialNumber() { return (meglerProps.get("UserSerialNumber") instanceof Integer ? (Integer) meglerProps.get("UserSerialNumber") : 0); }
     public java.lang.String getUserType() { return (java.lang.String) meglerProps.get("UserType"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected LauncherUserInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

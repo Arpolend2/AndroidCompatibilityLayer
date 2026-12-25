@@ -4,7 +4,7 @@ package android.adservices.measurement;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WebSourceRegistrationRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.measurement.WebSourceRegistrationRequest.class);
     public int describeContents() { return 0; }
     public android.net.Uri getAppDestination() { return (android.net.Uri) meglerProps.get("AppDestination"); }
     public android.view.InputEvent getInputEvent() { return (android.view.InputEvent) meglerProps.get("InputEvent"); }
@@ -12,7 +12,7 @@ public final class WebSourceRegistrationRequest implements android.os.Parcelable
     public android.net.Uri getTopOriginUri() { return (android.net.Uri) meglerProps.get("TopOriginUri"); }
     public android.net.Uri getVerifiedDestination() { return (android.net.Uri) meglerProps.get("VerifiedDestination"); }
     public android.net.Uri getWebDestination() { return (android.net.Uri) meglerProps.get("WebDestination"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected WebSourceRegistrationRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

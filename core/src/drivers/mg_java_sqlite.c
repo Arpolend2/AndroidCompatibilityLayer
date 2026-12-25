@@ -37,7 +37,7 @@
 
 /* Why the last open failed: asked for with a database of 0, which is what a failed open hands back. */
 static char g_open_error[512];
-static mg_lock g_open_lock = MG_LOCK_INIT;
+static mg_lock g_open_lock = MG_LOCK_NAMED("SQLite's opening lock");
 
 static int collate_nocase(void *user, int na, const void *a, int nb, const void *b)
 {
@@ -53,6 +53,19 @@ static int collate_binary(void *user, int na, const void *a, int nb, const void 
     return r ? r : na - nb;
 }
 
+/* Whether the file is a database in the write-ahead log's format: bytes 18 and 19 of its header 2. */
+static bool wal_format(const char *host)
+{
+    unsigned char head[20];
+    int err = 0;
+    bool wal;
+    mg_file *f = mg_file_open(host, MG_O_READ, &err);
+    if (!f) return false;
+    wal = mg_file_pread(f, head, sizeof(head), 0, NULL) == (i64)sizeof(head) && head[18] == 2 && head[19] == 2;
+    mg_file_close(f);
+    return wal;
+}
+
 /*
  * A database file in the write-ahead log's format -- bytes 18 and 19 of its header 2 -- made one of the rollback journal's.
  * The core's SQLite has no shared memory (sqlite/mg_sqlite.c), so it cannot open such a file at all: the first statement
@@ -64,14 +77,9 @@ static int collate_binary(void *user, int na, const void *a, int nb, const void 
  */
 static void unwal(const char *host, const char *path)
 {
-    unsigned char head[20];
     sqlite3 *db = NULL;
-    int err = 0, rc;
-    mg_file *f = mg_file_open(host, MG_O_READ, &err);
-    if (!f) return;
-    rc = mg_file_pread(f, head, sizeof(head), 0, NULL) == (i64)sizeof(head) && head[18] == 2 && head[19] == 2;
-    mg_file_close(f);
-    if (!rc) return;
+    int rc;
+    if (!wal_format(host)) return;
     rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, "megler-guest");
     if (rc == SQLITE_OK) {
         sqlite3_busy_timeout(db, 5000);
@@ -82,13 +90,22 @@ static void unwal(const char *host, const char *path)
     if (db) sqlite3_close(db);
 }
 
-/* open(path, flags): Android's OPEN_READONLY (1) and CREATE_IF_NECESSARY (0x10000000). The handle, or 0. */
+/*
+ * open(path, flags): Android's OPEN_READONLY (1) and CREATE_IF_NECESSARY (0x10000000). The handle, or 0.
+ *
+ * A file in the write-ahead log's format opened only to be read is read as it is (mg_sqlite_read_wal): the log's index
+ * in the connection's own memory, the file left in its format. Apple Music 4.0.0 moves its stores out of the databases its
+ * native SQLite keeps so (mpl_db/accounts.sqlitedb and the like, opened OPEN_READONLY); each open failed at its first
+ * statement, "unable to open database file", the app took that for a failed migration and kept its old stores for good,
+ * whose account has no status: it ended at its main screen on AccountStatusNative.supportsITunesMatch() (0.1.0.826).
+ */
 N(Sqlite_open)
 {
     const char *path = mg_dvm_string_utf8(c->args[0].l);
     int asked = c->args[1].i, flags = (asked & 1) ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE, rc;
     char *host = NULL;
     sqlite3 *db = NULL;
+    bool read_wal = false;
     c->ret.j = 0;
     if (asked & 0x10000000) flags |= SQLITE_OPEN_CREATE;
     flags |= SQLITE_OPEN_FULLMUTEX;
@@ -103,6 +120,8 @@ N(Sqlite_open)
         mg_lock_acquire(&g_open_lock);
         unwal(host, path);
         mg_lock_release(&g_open_lock);
+    } else if (host) {
+        read_wal = wal_format(host);
     }
     rc = sqlite3_open_v2(path && path[0] ? path : ":memory:", &db, flags, "megler-guest");
     if (rc != SQLITE_OK) {
@@ -115,6 +134,17 @@ N(Sqlite_open)
         return;
     }
     free(host);
+    if (read_wal) {
+        if (!mg_sqlite_read_wal(db)) {
+            mg_lock_acquire(&g_open_lock);
+            snprintf(g_open_error, sizeof(g_open_error), "could not prepare read-only WAL database (code %d)", SQLITE_CANTOPEN);
+            mg_lock_release(&g_open_lock);
+            mg_warn("sqlite: %s could not be prepared for read-only WAL access", path);
+            sqlite3_close(db);
+            return;
+        }
+        mg_info("sqlite: %s is in the write-ahead log's format and opened only to be read: read as it is, its log's index in the connection's own memory", path);
+    }
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, 2500);
     sqlite3_create_collation(db, "LOCALIZED", SQLITE_UTF8, NULL, collate_nocase);

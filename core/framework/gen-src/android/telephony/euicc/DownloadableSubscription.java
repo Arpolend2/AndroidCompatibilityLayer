@@ -4,7 +4,7 @@ package android.telephony.euicc;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DownloadableSubscription implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.euicc.DownloadableSubscription.class);
     public java.lang.String encodedActivationCode;
     public static android.telephony.euicc.DownloadableSubscription forActivationCode(java.lang.String p0) { return new DownloadableSubscription(); }
     public int describeContents() { return 0; }
@@ -16,7 +16,7 @@ public final class DownloadableSubscription implements android.os.Parcelable {
     public void setAccessRules(android.telephony.UiccAccessRule[] p0) { meglerProps.put("AccessRules", p0); }
     public void setCarrierName(java.lang.String p0) { meglerProps.put("CarrierName", p0); }
     public void setConfirmationCode(java.lang.String p0) { meglerProps.put("ConfirmationCode", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected DownloadableSubscription() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

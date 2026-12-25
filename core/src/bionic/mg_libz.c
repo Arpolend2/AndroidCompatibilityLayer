@@ -176,7 +176,6 @@ static g_gz *g_gzdopen(int fd, const char *mode) { return gz_on(fd, mode); }
 
 static g_gz *g_gzopen(const char *path, const char *mode)
 {
-    typedef int (*open_fn)(const char *, int, unsigned);
     int flags = 0, fd;
     g_gz *g;
     const char *m;
@@ -188,10 +187,11 @@ static g_gz *g_gzopen(const char *path, const char *mode)
         else if (*m == 'x') x = true;
     }
     if (w || a) flags = 01 /* O_WRONLY */ | 0100 /* O_CREAT */ | (a ? 02000 /* O_APPEND */ : 01000 /* O_TRUNC */) | (x ? 0200 /* O_EXCL */ : 0);
-    fd = ((open_fn)mg_bionic_find("open"))(path, flags | 02000000 /* O_CLOEXEC */, 0666);
+    /* (zlib's gzopen opens through the C library's open, and gzclose closes through its close: mg_guest_open.) */
+    fd = mg_guest_open(path, flags | 02000000 /* O_CLOEXEC */, 0666);
     if (fd < 0) return NULL;
     g = gz_on(fd, mode);
-    if (!g) mg_fd_close(fd);
+    if (!g) mg_guest_close(fd);
     return g;
 }
 
@@ -299,7 +299,7 @@ static int g_gzclose(g_gz *g)
     } else if (g->inflating) {
         inflateEnd(&g->z);
     }
-    if (mg_fd_close(g->fd) != 0 && r == Z_OK) r = Z_ERRNO;
+    if (mg_guest_close(g->fd) != 0 && r == Z_OK) r = Z_ERRNO;
     free(g);
     return r;
 }

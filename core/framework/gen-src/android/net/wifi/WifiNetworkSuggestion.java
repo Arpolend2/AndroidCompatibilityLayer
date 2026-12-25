@@ -4,7 +4,7 @@ package android.net.wifi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiNetworkSuggestion implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.WifiNetworkSuggestion.class);
     public static final int RANDOMIZATION_NON_PERSISTENT = 1;
     public static int RANDOMIZATION_PERSISTENT;
     public boolean isAppInteractionRequired;
@@ -43,7 +43,7 @@ public final class WifiNetworkSuggestion implements android.os.Parcelable {
     public boolean isUntrusted() { return (meglerProps.get("Untrusted") instanceof Boolean ? (Boolean) meglerProps.get("Untrusted") : false); }
     public boolean isUserInteractionRequired() { return (meglerProps.get("UserInteractionRequired") instanceof Boolean ? (Boolean) meglerProps.get("UserInteractionRequired") : false); }
     public boolean isWifi7Enabled() { return (meglerProps.get("Wifi7Enabled") instanceof Boolean ? (Boolean) meglerProps.get("Wifi7Enabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

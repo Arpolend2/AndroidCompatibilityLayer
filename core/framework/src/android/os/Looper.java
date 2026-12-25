@@ -35,13 +35,20 @@ public final class Looper {
         for (;;) {
             Message m = me.mQueue.next(main);
             if (m == null) return;
+            // A message of one of the app's isolated processes that has ended is not run: on Android it was in that process's own
+            // queue and went with it (megler.Processes.endedProcessOf).
+            if (main && megler.Processes.droppedForEnded(m.callback != null ? m.callback : m.target)) continue;
             try {
                 m.target.dispatchMessage(m);
             } catch (megler.Processes.Exited e) {
                 // One of the app's other processes called exit: the main thread goes on, another Looper's thread ends.
+                android.util.Log.i("Looper", Thread.currentThread().getName() + ": " + e.getMessage());
                 if (main) continue;
                 return;
             } catch (Throwable t) {
+                // (Code of the app's own that called into an ended process's native code, which the call refused: the work of
+                // that process, dropped as above; mg_dvm_interp.c, invoke_native.)
+                if (main && megler.Processes.endedCodeRefused(t)) continue;
                 android.util.Log.e("Looper", "uncaught exception on " + Thread.currentThread().getName(), t);
                 if (main) throw t;
             }

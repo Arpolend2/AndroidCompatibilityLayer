@@ -23,7 +23,10 @@ mg_jobj *mg_jni_android_app_info(void);
 void mg_jni_android_fill_metrics(mg_jobj *metrics);
 /* Where the app's native libraries are, as Android would have unpacked them for this ABI. */
 const char *mg_jni_android_lib_dir(void);
-/* System.loadLibrary semantics for native-only JNI, with an exception on failure. */
+/*
+ * System.loadLibrary(name) as Android does it for a class of the app's: the library of the app's library folder or the
+ * system's loaded, its JNI_OnLoad run once; false, with an UnsatisfiedLinkError pending, where Android throws one.
+ */
 bool mg_jni_android_load_library(const char *name);
 
 #ifdef __cplusplus

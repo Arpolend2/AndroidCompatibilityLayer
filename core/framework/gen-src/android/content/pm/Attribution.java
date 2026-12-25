@@ -4,11 +4,11 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Attribution implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.Attribution.class);
     public Attribution(java.lang.String p0, int p1) {}
     public int describeContents() { return 0; }
     public int getLabel() { return (meglerProps.get("Label") instanceof Integer ? (Integer) meglerProps.get("Label") : 0); }
     public java.lang.String getTag() { return (java.lang.String) meglerProps.get("Tag"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Attribution() { this((java.lang.String) null, (int) 0); }
 }

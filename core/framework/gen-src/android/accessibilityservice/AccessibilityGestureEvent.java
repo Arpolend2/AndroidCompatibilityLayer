@@ -4,7 +4,7 @@ package android.accessibilityservice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AccessibilityGestureEvent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.accessibilityservice.AccessibilityGestureEvent.class);
     public AccessibilityGestureEvent(int p0, int p1) {}
     public AccessibilityGestureEvent(int p0, int p1, java.util.List p2) {}
     public static java.lang.String gestureIdToString(int p0) { return null; }
@@ -14,6 +14,6 @@ public final class AccessibilityGestureEvent implements android.os.Parcelable {
     public int getGestureId() { return (meglerProps.get("GestureId") instanceof Integer ? (Integer) meglerProps.get("GestureId") : 0); }
     public java.util.List getMotionEvents() { return (meglerProps.get("MotionEvents") != null ? (java.util.List) meglerProps.get("MotionEvents") : new java.util.ArrayList()); }
     public void recycle() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AccessibilityGestureEvent() { this((int) 0, (int) 0); }
 }

@@ -1,0 +1,130 @@
+From ac9f2cb0bf59eef12a0522bc9bd9fcfbb45f1c53 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 16:52:37 +0700
+Subject: [PATCH] freedreno/a5xx: upload constbuf0 in the frontend when tc is
+ enabled
+
+u_threaded_context does not handle a user-pointer constbuf0: it expects
+the frontend to upload it (prefer_real_buffer_in_constbuf0) and with
+NDEBUG the set_constant_buffer call simply gets dropped.  freedreno only
+set the cap for a6xx, so with the optional a5xx tc every draw ran with
+stale/garbage uniforms (dEQP draw tests rendered nothing, only fast
+clears survived).
+
+Move the a5xx tc decision to fd5_tc_enabled() (cached) and set
+prefer_real_buffer_in_constbuf0 when it is on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/a5xx/fd5_context.c      | 23 +++-------------
+ .../drivers/freedreno/a5xx/fd5_screen.c       | 27 +++++++++++++++++++
+ .../drivers/freedreno/a5xx/fd5_screen.h       |  1 +
+ .../drivers/freedreno/freedreno_screen.c      |  6 ++++-
+ 4 files changed, 37 insertions(+), 20 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index a85ee11..ea4993f 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -107,25 +107,10 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   /* u_threaded_context nhu a6xx (glthread khong bat duoc tren freedreno:
+-    * thieu cap map_unsynchronized_thread_safe). MAC DINH TAT: dEQP-GLES2
+-    * color_clear treo o test thu 2 (alloc_batch_locked quay vong, batch cache
+-    * day) va A9 co o den. Bat de thu: FD5_TC=1 hoac file %TEMP%\fd_tc_on.on.
++   /* u_threaded_context nhu a6xx; quyet dinh o fd5_tc_enabled() (cung dung
++    * cho cap prefer_real_buffer_in_constbuf0 cua screen).
+     */
+-   {
+-      bool tc = debug_get_bool_option("FD5_TC", false);
+-#ifdef _WIN32
+-      if (!tc && !getenv("FD5_TC")) {
+-         char p[MAX_PATH];
+-         DWORD n = GetTempPathA(MAX_PATH, p);
+-         if (n && n + 16 < MAX_PATH) {
+-            strcat(p, "fd_tc_on.on");
+-            tc = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+-         }
+-      }
+-#endif
+-      if (!tc)
+-         return pctx;
+-   }
++   if (!fd5_tc_enabled())
++      return pctx;
+    return fd_context_init_tc(pctx, flags);
+ }
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index ac0d6d3..8831ef4 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -126,6 +126,33 @@ static const enum pc_di_primtype primtypes[] = {
+ };
+ /* clang-format on */
+ 
++
++/* u_threaded_context cho a5xx. MAC DINH TAT (Asphalt 9 nhanh hon ~15-20% khi
++ * bat nhung chua kiem tra du). Bat: FD5_TC=1 hoac file %TEMP%\fd_tc_on.on.
++ * Ket qua duoc nho (screen cap va moi context phai thong nhat).
++ */
++bool
++fd5_tc_enabled(void)
++{
++   static int tc = -1;
++   if (tc >= 0)
++      return tc;
++
++   bool on = debug_get_bool_option("FD5_TC", false);
++#ifdef _WIN32
++   if (!on && !getenv("FD5_TC")) {
++      char p[MAX_PATH];
++      DWORD n = GetTempPathA(MAX_PATH, p);
++      if (n && n + 16 < MAX_PATH) {
++         strcat(p, "fd_tc_on.on");
++         on = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++      }
++   }
++#endif
++   tc = on;
++   return on;
++}
++
+ void
+ fd5_screen_init(struct pipe_screen *pscreen)
+ {
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.h b/src/gallium/drivers/freedreno/a5xx/fd5_screen.h
+index e7be9b3..f0dfc47 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.h
+@@ -16,6 +16,7 @@
+ #include "fd5_hw.h"
+ 
+ void fd5_screen_init(struct pipe_screen *pscreen);
++bool fd5_tc_enabled(void);
+ 
+ static inline void
+ emit_marker5(struct fd_ringbuffer *ring, int scratch_idx)
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 0b38671..9eaee9b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -517,9 +517,13 @@ fd_init_screen_caps(struct fd_screen *screen)
+    /* this is probably not totally correct.. but it's a start: */
+ 
+    /* Supported features (boolean caps). */
+-   if (is_a6xx(screen)) {
++   if (is_a6xx(screen) || (is_a5xx(screen) && fd5_tc_enabled())) {
+       /* Direct upload is slightly faster without TC, and indirect causes
+        * regression on at least a3xx.
++       *
++       * u_threaded_context does not accept user constbuf0 (it drops the
++       * call), so with tc the frontend must upload it.  a5xx only enables
++       * tc optionally (fd5_tc_enabled()).
+        */
+       caps->prefer_real_buffer_in_constbuf0 = true;
+    }
+-- 
+2.35.1.windows.2
+

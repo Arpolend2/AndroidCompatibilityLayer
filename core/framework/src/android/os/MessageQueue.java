@@ -103,6 +103,7 @@ public final class MessageQueue {
                     if (interrupted) Thread.currentThread().interrupt();
                     return m;
                 }
+                // (A queue that has quit ends once what quit(safe) left is handled.)
                 if (quitting) { if (interrupted) Thread.currentThread().interrupt(); return null; }
                 if (pendingIdle < 0) pendingIdle = mIdleHandlers.size();
                 if (pendingIdle > 0) idlers = mIdleHandlers.toArray(new IdleHandler[0]);

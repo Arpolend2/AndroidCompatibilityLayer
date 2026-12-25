@@ -6,7 +6,7 @@ package android.hardware.camera2.params;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SessionConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.camera2.params.SessionConfiguration.class);
     public static final int SESSION_HIGH_SPEED = 1;
     public static final int SESSION_REGULAR = 0;
     public static final int SESSION_SHARED = 2;
@@ -26,6 +26,6 @@ public final class SessionConfiguration implements android.os.Parcelable {
     public void setInputConfiguration(android.hardware.camera2.params.InputConfiguration p0) { meglerProps.put("InputConfiguration", p0); }
     public void setSessionParameters(android.hardware.camera2.CaptureRequest p0) { meglerProps.put("SessionParameters", p0); }
     public void setStateCallback(java.util.concurrent.Executor p0, android.hardware.camera2.CameraCaptureSession.StateCallback p1) { meglerProps.put("Executor", p0); meglerProps.put("StateCallback", p1); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SessionConfiguration() { this((int) 0, (java.util.List) null); }
 }

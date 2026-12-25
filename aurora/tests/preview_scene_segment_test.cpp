@@ -51,9 +51,11 @@ public:
     QVariant command() const { return m_command; }
     QColor color() const { return m_color; }
     bool controlReady() const { return m_controlReady; }
+    int commandUpdates() const { return m_commandUpdates; }
 
     void setCommand(const QVariant &command)
     {
+        ++m_commandUpdates;
         m_command = command;
         const QVariantMap data = command.toMap();
         const QVariantList rect = data.value(QStringLiteral("rect")).toList();
@@ -104,6 +106,7 @@ private:
     CompositionTestControl *m_visual = nullptr;
     QColor m_color = Qt::transparent;
     bool m_controlReady = true;
+    int m_commandUpdates = 0;
 };
 
 static void registerCompositionTestTypes()
@@ -826,6 +829,29 @@ int main(int argc, char **argv)
     const QList<QQuickItem *> initialItems = composition->childItems();
     if (initialItems.size() != 3) {
         std::fprintf(stderr, "Composition did not create two segments and one control\n");
+        return 1;
+    }
+    CompositionTestControl *stableControl = nullptr;
+    for (QQuickItem *item : initialItems) {
+        CompositionTestControl *candidate = dynamic_cast<CompositionTestControl *>(item);
+        if (candidate) stableControl = candidate;
+    }
+    if (!stableControl || stableControl->commandUpdates() != 1) return 1;
+    composition->setFrame(commands);
+    if (stableControl->commandUpdates() != 1) {
+        std::fprintf(stderr, "Unchanged control data was applied again\n");
+        return 1;
+    }
+    QPainterPath controlClip;
+    controlClip.addRect(native.clip);
+    QPainterPath controlHole;
+    controlHole.addRect(QRectF(15, 15, 2, 2));
+    native.clipPath = controlClip.subtracted(controlHole);
+    commands[1] = native;
+    composition->setFrame(commands);
+    composition->setFrame(commands);
+    if (stableControl->commandUpdates() != 2) {
+        std::fprintf(stderr, "Control clip changes were not applied exactly once\n");
         return 1;
     }
     PreviewSceneSegment *firstSegment = nullptr;

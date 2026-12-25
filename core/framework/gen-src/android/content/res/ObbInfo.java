@@ -4,7 +4,7 @@ package android.content.res;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class ObbInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.res.ObbInfo.class);
     public static final int OBB_OVERLAY = 1;
     public java.lang.String filename;
     public int flags;
@@ -12,6 +12,6 @@ public class ObbInfo implements android.os.Parcelable {
     public byte[] salt;
     public int version;
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ObbInfo() {}
 }

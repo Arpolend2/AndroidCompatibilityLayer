@@ -33,10 +33,11 @@ machine code is a few cycles.
   at a loop's head is on-stack replacement for free: the frame is the state.
 - **Exits.** An exit stores the pc to go on at and returns. The interpreter reloads `pc` and continues its loop.
 - **The calling convention.** `int code(mg_dvm_jit_ctx *ctx, const void *entry)`: the context holds the frame's
-  registers, the address of `g_dvm.slow`, the pc to go on at, the thread, the frame, and the last call's result; a
-  callee-saved register holds the frame's registers throughout (r4 on Thumb-2, x19 on A64, rbx and ebx on x86-64 and
-  x86), another the context (r5, x20, r12, esi). Returns 0 (go on at `ctx->pc`), 1 (an exception pending, thrown at
-  `ctx->pc`) or 2 (returned, the value in `ctx->result`).
+  registers, the address of `g_dvm.slow`, the pc to go on at, the thread, the frame, the code's table (below, "Kept
+  between runs") and the last call's result; a callee-saved register holds the frame's registers throughout (r4 on
+  Thumb-2, x19 on A64, rbx and ebx on x86-64 and x86), another the context (r5, x20, r12, esi), another the table (r6,
+  x22, r14; x86 has none left and reads it from the context). Returns 0 (go on at `ctx->pc`), 1 (an exception pending,
+  thrown at `ctx->pc`) or 2 (returned, the value in `ctx->result`).
 - **Watching.** While `g_dvm.slow` is set (a trace, a step limit, the profile) nothing compiled runs: the watched loop
   never enters code, and compiled code checks the flag at each jump back and exits there.
 - **Memory.** Code goes in executable pages of its own (the package has rescap:codeGeneration; the patcher writes code
@@ -193,7 +194,8 @@ It is never freed, as a thread may be inside it, and goes on there until it hand
 under the code that does it: built without the look or without the forgetting, six of its checks fail (a loop of 2000
 calls saw its hook once, at its turn in the interpreter).
 
-A method is compiled when the jumps back it takes and the calls of it made by then reach 1000. Its code is entered at the
+A method is compiled when the jumps back it takes and four times the calls of it made by then reach 1000 (a method without
+loops after 250 calls, since 2026-11-29: below, "Better code"). Its code is entered at the
 head of a loop compiled whole -- a loop that hands back at every turn costs more than it saves -- and at its start, for
 its calls, when the code there does some work before it hands anything back (four instructions in a row, or a return):
 the interpreter's call (do_invoke) and the compiled one (`mg_dvm_jit_invoke`) go in there, and a compiled return ends the
@@ -267,4 +269,188 @@ static method 51 to 53, within the runs' spread (621 to 698 interpreted against 
 synchronized static method's, Math.sin and System.arraycopy slower compiled too (27 to 30, 43 to 54, 83 to 97, 22 to 26
 ns): alternating runs do not.
 
-Next: what the phone's logs say is handed back most.
+## Kept between runs
+
+Every start began interpreted, the framework's code too, in every app: a method was compiled once its jumps back and calls
+passed the threshold, and the next start did it all again. Since 2026-11-29 what a run compiles is kept in files, and the
+next run takes a method's code from them at its first call or jump back (`core/src/dvm/mg_dvm_jit_cache.c`).
+
+**The code holds no address of the process.** What compiled code reaches beyond the frame -- the runtime's functions it
+calls, a method, a class, a string, a static field's slot, a field's slot number -- it loads from a table of its own,
+whose entries are records of what they name (`mg_dvm_jit_ref`): a runtime function by its number; a string, a type or a
+field by its index in the method's DEX file; a call by its pc, whose method, kind and in-place plan are worked out again
+from the bytecode. The JIT fills the table as it compiles; a later run fills it again from the records (`bind_ref`), as
+its runtime has them. So the same bytes run in any process, wherever they are mapped, and nothing of the code is patched:
+the runtime's entry points, its method and class structures and its strings are all the table's, the code's branches are
+relative to it, Thumb's bit is the entry's address's, and x18 is never named. The table costs nothing on Thumb-2, whose `movw`
+and `movt` of a pointer became one load, and A64's four instructions of a pointer one load.
+
+**What cannot be had yet, the code steps around.** A string not made yet, a static field's class not initialised, a call's
+method not resolved, a field not resolved, an in-place call whose method has not been called yet (its shape not known):
+the entry holds 0 (or ~0 for a slot), and the code hands the frame back there (`const-string`, `sget`, `iget`: the slot
+check fails), or goes the general way (`mg_dvm_jit_invoke`: a quick call's method 0, an in-place call's method, slot or
+static address). The interpreter then does what it does, resolving and initialising as Android would; the table's
+missing entries are looked for again after 2, 4, 8... entries into the code (`mg_dvm_jit_rebind`), and given up after
+some million. What a later run has otherwise -- a field of another slot, a call of another kind, an in-place call whose
+plan's hash differs (another shape, a hook since, a class no longer final) -- stays so for good, and the code goes the
+interpreter's or the general way there. The code is thus never wrong for the run it is in, only slower where the run
+differs: the interpreter's own answers stand behind every entry.
+
+**The framework's file and the app's.** The code of the boot class path's and Megler's framework's methods (the DEX files
+added before `mg_dvm_app_follows`) is the same in every app. It is kept in `<storage_dir>/jit-cache/framework-<isa>-<build>.jit`:
+the shared storage's folder, which on a phone is the publisher's folder every app's package of Megler shares, so that
+one app's runs fill it for all and every app maps the same file -- a view of it, read and run (`mg_file_map_code`), is
+the file's pages, shared by every process that maps it and charged to none. Without such a folder (the main package,
+the tests) it is the app's data folder. The build's key in the name keeps two builds side by side apart; another build's
+file is removed once nothing has written it for three days. The app's own code (its DEX files, and those it loads
+itself) is kept in `<data_dir>/apps/<package>/jit-cache/app-<isa>.jit`, beside its private folder and out of its sight;
+Clear Cache empties it. Where Windows refuses a file's view that runs, code taken from the file is copied to the JIT's
+pages as compiled code is.
+
+**Nothing stale or foreign is trusted.** A file's header names the format, the instruction set, the processor's features
+and the flags that change the code (SDIV on 32-bit ARM, `no-fast-calls`), and the build that wrote it: the core's own
+image's identity (a phone's `Megler.exe` header's time stamp, size and checksum; an ELF's GNU build ID), with the layout of
+the runtime's structures the code reads; another build's file is refused whole. A CRC-32 covers the header and both
+tables, and each method has its own over its record, its entries, its table's records and its code, checked as it is
+taken, with its DEX file's identity (SHA-1, checksum, size: another version of the file is another file) and a CRC-32 of
+its bytecode. Anything that differs: refused, said in the log, and the method is interpreted and compiled as before.
+A method's code must also be as the back end compiles it (`mg_dvm_jit_code_looks_compiled`): its way in first, and no 64
+bytes of zeros anywhere, which no back end emits. 0.1.0.850's phones had files whose methods' code was zeros under a sum made
+over the zeros, so whole to every check: run, it began without the way in -- none of the code's registers set -- and slid
+through the zeros to the end of the file's view or into another method's code, the same fault at every start (Settings,
+the Play Store, WhatsApp, LocalSend, ByeByeDPI, MAX; compatibility reports #69-#112). Such a record is refused as it is
+taken ("its code is not as compiled code is"), left out when the file is written again, and code of this run that is not so
+is not written: the log says which method, where its code was and whence (compiled, or taken from which cache), to find
+what left zeros there.
+
+What left them: the file's view itself. A rename over a file that is mapped but open nowhere succeeds on Windows
+(MoveFileEx's REPLACE_EXISTING), and the file replaced is deleted under the view; its pages, once Windows has taken them
+out of memory, are read again as zeros or as whatever the freed clusters hold since. Every write of a cache is such a
+rename, by the process that maps the file and, for the framework's, by every other app. An app in the background past its
+memory limit (the Play Store, #86) or suspended for 39 minutes (ARQ, #98) then ran its taken code into those bytes -- every
+thread back in its loop faulted at the end of the view -- and a write after had them under sums made over them, which every
+start after ran (cause A). So `mg_file_map_code` keeps a handle of the file open as long as the view (the rename over it
+is refused, and `mg_path_rename` puts the file aside, where it stays whole); and a write checks taken code that runs in a
+view against its record there before it writes it (`view_code_wrong`): code that is not what was taken is left out, said
+("is not what was taken"), and the code of every method forgotten, to be taken again where its record is still whole or
+compiled. The tests change a file under its view in place and look for both.
+
+**Written** half a minute after the start, then every two minutes while methods are compiled, as the app goes to the
+background, as it is suspended (`megler_settle_files`) and as it ends: each time what this run compiled or took, and what
+else the file had that runs since have not been without for eight writes, up to 8 MB for the framework's and 6 MB for an
+app's, this run's and the youngest first. A file is written whole beside the old one, made durable and renamed over it,
+so that a run ended meanwhile leaves the old file or none, never half of one. And a file that three starts in a row did not
+run far with (twenty seconds, a write, or a clean end) is not taken again -- its code could be what ended them -- but
+removed and made anew (`<file>.starts` counts them).
+
+**The flag `no-jit-cache`** neither reads nor writes the files, to compare. `trace-jit` says each method taken. The log says:
+
+- at the start, each file read: `jit: the framework's cache <path>: N methods' Thumb-2 code (K KB) for D DEX files, written
+  S s ago, run where its view of the file has it` -- or why it is not taken;
+- at the app's first frame: `jit: the app's first frame came T ms after its start; by then N methods' code was taken from
+  the JIT's caches (F of the framework's, A of the app's; X ms taking them) and C methods were compiled (Y ms compiling)`;
+- in the JIT's ten-second line: how many methods of the run were compiled and how many taken, and the time each took;
+- each write: `jit: its caches written (why) in X ms: the framework's N methods (K KB) to <path>; the app's ...`.
+
+**Tests.** `test_jit_cache` (mg_dvm_tests.c; arm, arm64, x64 and linux64, on the built-in java.lang and on libcore):
+`t.Jit`'s loops compiled, written, all code forgotten and the file read again -- the next run -- and the same thirteen
+methods' answers from code taken from it, nothing compiled anew, run in the file's view and copied to the JIT's pages; the
+file written again from code taken from it and taken again; then refused whole as another build's, with its tables
+damaged, and after three starts that did not get far (and removed); method by method with its code damaged; and nothing
+of it taken where its DEX files are another version. Across processes, under qemu-arm: the Java test app `hello` runs a
+second time on the data folder its first run left (`again`, tools/build-tests.sh), takes what the first compiled from the
+caches, and passes the same checks with it.
+
+**Measured** under qemu-arm (2026-11-30, two rounds each, a start on a data folder another start left, against one with
+the flag `no-jit-cache`): `hello` took 177 methods' code from the framework's cache in 2.2 ms and compiled none before its
+first frame, where without the cache it compiled 144 in 12.8 ms; its first frame came at 976-981 ms against 989-1008. `demos`
+took 308 in 3.0 ms and compiled none, against 130 compiled in 11.5 ms; 919-920 ms against 941-962. Compiling is a few
+percent of a start under qemu, so the first frame moves by about as much; what the cache gives besides is the methods
+compiled from their first call, where a start without it interprets each until its threshold. A phone's log says the same
+in its first-frame line.
+
+## Better code
+
+Chosen by what perf-1129 measured on the users' 0.1.0.758 logs and the test apps under qemu (2026-11-29).
+
+**Loops kept whole where something is not had yet.** A compiled method was entered only at the heads of loops compiled
+whole, and a const-string of a string not made when the loop was compiled, an iget or iput of a field not resolved then,
+an sget or sput of a field not resolved or of a class not initialised then, were each a hand-back: the loop stayed
+interpreted for good (perf found such loops in `Trie2_16.get` and `StringFactory.newStringFromBytes`, among others). With
+the table they are compiled: the string's, the static field's and the call's entries are 0 until had, and the code hands
+the frame back there, or goes the general way; an iget or iput of a field not resolved reads the field's slot from the
+table as well (`JIT_SLOT_ANY`: ~0 until had, so that the slot check hands back), and its offset is worked out from it in
+the code. A call of a method not resolved, or of a static method of a class not initialised, is compiled the quick way
+for the kind its opcode says (`late_kind`), going the general way -- which resolves and initialises -- until the entry is
+had. The interpreter does the instruction once; the next entries into the code have it (`mg_dvm_jit_rebind`). `t.Jit.lateNames`
+meets a string, a class, its constructor, fields of three widths and an object's, static fields, a static and a virtual
+method only after it is compiled, and is entered compiled at its loop's head.
+
+**Cold hand-backs inside loops.** A `throw`, or a handler's `move-exception`, is reached only with an exception, and a
+turn that reaches one goes on in the interpreter: such a hand-back no longer keeps its loop from being entered compiled
+(`whole_loops`; `handback` 2). perf found `Choreographer.doFrame`, `MessageQueue.enqueue`, `ManifestDigester.<init>`
+and `Hashtable.put` interpreted for good for one of those on a path no turn took. `t.Jit.coldThrow`.
+
+**A frame's compiled start from C.** A method called from C -- `mg_dvm_invoke` (JNI's Call*Method, reflection, the
+runtime's own calls), and compiled code's general call of a method with handlers, which runs it in an interpreter loop
+of its own so that its handlers are the interpreter's -- began interpreted at pc 0 and went into its code only at its
+first jump back: without a loop, never; and such a call counted for nothing toward compiling it, so that a method called
+only from C (StringFactory's, for every `new String` on libcore) was never compiled. The plain loop now tries a fresh
+entry frame's compiled start first, and counts the call, as a call made in the loop does (`JIT_BACK(0)`); what the code
+hands back with an exception pending is the loop's to catch. (`mg_dvm_jit_invoke` goes into a callee's code itself only
+where it has some, so that each call is counted once.) perf
+found `Choreographer.doFrame` (every frame of every app, 6.8 to 10.5% of Temple Run's bytecode while it played),
+`ConcurrentHashMap.get`, `HashMap.hash`, `DirectByteBuffer.get` so. `t.Jit.minusOne` called from C runs no instruction
+interpreted; `t.Jit.callsHandled`'s two hundred calls of a method with a handler from a compiled loop interpret fewer
+than two hundred.
+
+**new String in compiled code.** `mg_dvm_jit_invoke` left `new String(...)` to the interpreter (its result replaces
+the object new-instance made, in every register that holds it), and the method went on interpreted from there:
+`ResTable$StringPool.get`, 5% of TikTok Lite's bytecode. It now does that itself, and the code goes on, reading the
+registers again; and libcore's constructors' `StringFactory` methods are kept by signature (`mg_dvm_string_init`), not
+looked up by a name made anew each time. `t.Jit.newStrings`' hundred turns of `new String(char[])` run compiled.
+
+**Calls count four.** perf found most of what a start interprets to be methods without loops on their way to the
+threshold by calls (`BufferedInputStream.read` at 491 of 1000, `View.drawFromParent` at 493, `Choreographer.doFrame` at
+930). A call now counts four jumps back (`DVM_JIT_CALL_WEIGHT`): such a method is compiled after 250 calls, a loop as
+before. Never at its very first call, though, however low the threshold (`MEGLER_JIT_THRESHOLD=1`, the tests): compiled
+before it had run once, none of its calls was resolved, so none was done in place and every one went the general way
+until the table had it (`t.Jit.inlined`, called from C, lost its nine in-place calls so); it is compiled at its first
+jump back or its next call.
+
+**Natives and intrinsics the direct way.** A quarter of the calls compiled code made on the users' phones went the
+general way (perf-1129), and among them every call of a native method or of an intrinsic the quick way does not take:
+`String.equals` and `hashCode`, `System.arraycopy`, `Math.floor`, each decoding its invoke, looking its method up and
+weighing its kind again at every call. A call site that names such a method itself -- static (its class initialised),
+private, or one nothing overrides (final, or of a final class such as String) -- now calls `mg_dvm_jit_direct`, which
+takes the arguments from the registers the call site packed and does the intrinsic or calls the native at once
+(`invoke_native`, as the general way does). Its table entry is the method (`JIT_REF_FAST` with `JIT_FAST_NATIVE`), so
+that a later run takes it again only where the call is still of such a method. A virtual or interface call the quick way
+whose object's class has a native method or an intrinsic for it (`Throwable.fillInStackTrace` on the built-in java.lang)
+goes the same way once it is looked up. A hooked method or a stub, an intrinsic
+that leaves the call to the method, a null object, instructions watched, too little of the stack: the general way, as
+before. Counted with the quick way's calls (`calls_fast`). `t.Jit.directCalls`' 300 turns call all four that way.
+
+**Methods with handlers the quick way.** A DEX file has no synchronized bytecode method as such: a `synchronized` method
+or block is a monitor-enter, a monitor-exit and a catch-all handler that gives the monitor back, so every one has
+handlers -- `Hashtable.put`, `BufferedInputStream.read`, `MessageQueue.enqueue`, `Choreographer.doFrame` (perf-1129).
+Compiled code called them the general way only, which ran them in an interpreter loop of their own. Their code's start is
+now the quick way's too (`fast`), and where their code throws (a call that threw, a runtime operation's exception) it
+hands the frame to the interpreter's loop with the exception pending at that pc (`t->throw_at`), which catches it there
+by the method's handlers or passes it on out of the frame, as where code the loop entered threw. `t.Jit.callsThrowing`
+calls `throwsHandled` the quick way: an ArithmeticException it catches itself, a NullPointerException its caller's
+handler catches. (x86's measure of calls, `dear_call`, still counts a call of such a method as dear, as it was measured
+the general way.)
+
+**Why a call went the general way.** The JIT's line in the log (`java: the JIT: ...`, every ten seconds) splits the calls
+the quick way left to the general way by why (`g_dvm_calls_declined_why`): a null object, a callee not compiled at its
+start (not hot yet, refused, no entry there), its look-up by the object's class (an interface's method not in the class's
+cache of sixteen, a vtable's range), other. A phone's log says so which of the rest of perf's seventh item -- inline caches,
+or the callees' warming up -- would pay.
+
+Next: what the phone's logs say is handed back most. The processor's profile (docs/PERFORMANCE.md) says it: every 20 s
+the share of bytecode's time interpreted and compiled, the methods sampled most each way, and for those interpreted most
+why (`mg_dvm_jit_explain`: not hot yet, refused, compiled but entered at none of the loops it runs, and the instructions it
+hands back by opcode, from a walk of its bytecode as the JIT would compile it now); the JIT counts its compiles and their
+time in its census (`compiles`, `compile_ns`, `compile_longest_ns`; and `take_ns`, the caches'), and a thread compiling
+or taking code from the caches says so (DVM_DOING_JIT).

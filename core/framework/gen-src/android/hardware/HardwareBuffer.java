@@ -7,7 +7,7 @@ public final class HardwareBuffer implements android.os.Parcelable, java.lang.Au
     public static final int BGRA_1010102 = 67;
     public static final int BGRX_1010102 = 68;
     public static final int BLOB = 33;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.HardwareBuffer.class);
     public static final int DS_24UI8 = 50;
     public static final int DS_FP32UI8 = 52;
     public static final int D_16 = 48;
@@ -60,6 +60,6 @@ public final class HardwareBuffer implements android.os.Parcelable, java.lang.Au
     public long getUsage() { return (meglerProps.get("Usage") instanceof Long ? (Long) meglerProps.get("Usage") : 0L); }
     public int getWidth() { return (meglerProps.get("Width") instanceof Integer ? (Integer) meglerProps.get("Width") : 0); }
     public boolean isClosed() { return (meglerProps.get("Closed") instanceof Boolean ? (Boolean) meglerProps.get("Closed") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected HardwareBuffer() {}
 }

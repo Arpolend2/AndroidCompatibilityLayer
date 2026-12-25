@@ -50,6 +50,7 @@
 #include "error_log.h"
 #include "external_apk_receiver.h"
 #include "manager_lifecycle.h"
+#include "google_services_provider.h"
 #include "microg_watchdog_schedule.h"
 #include "single_instance_lock.h"
 #include "library_app_index.h"
@@ -194,7 +195,7 @@ static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
 {
     if (error) error->clear();
     const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    const QString androidRoot = Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile();
+    const QString androidRoot = SharedRuntime::root();
     if (appData.isEmpty() || androidRoot.isEmpty() || !QFileInfo(androidRoot).isDir()) {
         if (error) *error = QStringLiteral("The shared Android runtime or manager storage is unavailable.");
         return false;
@@ -660,7 +661,7 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
     if (comma >= 0) icon.loadFromData(QByteArray::fromBase64(iconData.mid(comma + 1).toLatin1()));
     if (icon.isNull()) icon.load(QStringLiteral("/usr/share/icons/hicolor/172x172/apps/ru.androidcompatibilitylayer.appmanager.png"));
     const QString label = selected.value(QStringLiteral("label")).toString();
-    const QString runtimeRoot = Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile();
+    const QString runtimeRoot = SharedRuntime::root();
     const QString qmlRoot = Aurora::Application::pathTo(QStringLiteral("qml")).toLocalFile();
     const QString executable = ApplicationExecutables::standalonePayload(QFileInfo(qmlRoot).absolutePath());
     const QString webViewExecutable = ApplicationExecutables::manager();
@@ -842,6 +843,20 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         if (!ErrorLog::initialize(label, &errorLogError))
             qWarning().noquote() << "Error log unavailable:" << errorLogError;
     }
+    QTimer nativeRuntimeDiagnostic;
+    nativeRuntimeDiagnostic.setInterval(500);
+    const QSharedPointer<bool> nativeRuntimeRecorded = QSharedPointer<bool>::create(false);
+    QObject::connect(&nativeRuntimeDiagnostic, &QTimer::timeout, app.data(),
+                     [nativeRuntimeRecorded]() {
+        if (!ErrorLog::detailedCaptureEnabled()) {
+            *nativeRuntimeRecorded = false;
+        } else if (!*nativeRuntimeRecorded) {
+            ErrorLog::record(QStringLiteral("Runtime"),
+                QStringLiteral("ACL native runtime: marker verified and dlopen succeeded"), false);
+            *nativeRuntimeRecorded = true;
+        }
+    });
+    nativeRuntimeDiagnostic.start();
     StandalonePaths standalonePathsValue;
     QString standaloneFilePath;
     if (standalone) {
@@ -852,7 +867,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 QFileInfo(Aurora::Application::pathTo(QStringLiteral("standalone.json")).toLocalFile()).absolutePath(),
                 QStandardPaths::writableLocation(QStandardPaths::AppDataLocation),
                 &standalonePathsValue, &pathError,
-                Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile(),
+                SharedRuntime::root(),
                 &runtimeError)) {
             qWarning("Standalone app setup failed: %s", qPrintable(pathError));
             if (runtimeError != StandaloneRuntimeError::None) {
@@ -965,7 +980,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 return 1;
             }
         } else {
-            const QString expectedRoot = Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile();
+            const QString expectedRoot = SharedRuntime::root();
             const ApkStore store(QDir(base).filePath(QStringLiteral("apps")));
             const QString package = QStringLiteral("com.aurora.store");
             storePreview = !base.isEmpty() &&
@@ -1097,6 +1112,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             qmlRegisterType<PreviewSceneImageItem>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneBitmap");
             qmlRegisterType<PreviewScenePathItem>("AndroidCompatibilityLayer.Preview", 1, 0, "ScenePath");
             qmlRegisterType<PreviewSceneComposition>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneComposition");
+            qmlRegisterType<PreviewSceneClipMask>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneClipMask");
             EmbeddedPreview remote;
             QScopedPointer<QQuickView> view(Aurora::Application::createView());
             view->setTitle(QStringLiteral("Aurora Store"));
@@ -1166,6 +1182,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             preview.setCpuPresentationOnly(true);
             AuroraPickerHost *picker = new AuroraPickerHost;
             preview.setPicker(picker);
+            StandaloneApkExport *storeExporter = nullptr;
             if (storePreview) {
                 StandaloneApkExport *exporter = new StandaloneApkExport(data, sharedLogRoot, picker->host(), nullptr,
                     QDir(data).filePath(QStringLiteral(".manager-library-cache")), StandaloneApkExport::QueueLaunch);
@@ -1174,6 +1191,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                     return 1;
                 }
                 preview.setSystemHost(exporter->host(), exporter->appsDir());
+                storeExporter = exporter;
             } else {
                 InstallRequestHost *install = new InstallRequestHost(QString::fromLocal8Bit(argv[5]),
                                                                      QString::fromLocal8Bit(argv[6]), picker->host());
@@ -1184,10 +1202,11 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 preview.setInstallHost(install);
             }
             EmbeddedPreviewChild *bridge = new EmbeddedPreviewChild(&preview, picker);
-            if (storePreview && !bridge->enableBackFrameHistory())
-                qWarning("Store preview: previous-frame history is unavailable.");
-            if (storePreview && !bridge->enableBackgroundNotification())
-                qWarning("Store preview: background notifications are unavailable.");
+            if (storeExporter) bridge->setStoreExporter(storeExporter);
+            if (!bridge->enableBackFrameHistory())
+                qWarning("Embedded preview: previous-frame history is unavailable.");
+            if (!bridge->enableBackgroundNotification())
+                qWarning("Embedded preview: background notifications are unavailable.");
             preview.setRemoteKeyboard(bridge->keyboardHost());
             QString channelError;
             if (!bridge->connectTo(QString::fromLocal8Bit(argv[8]), &channelError)) {
@@ -1261,6 +1280,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         qmlRegisterType<PreviewSceneImageItem>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneBitmap");
         qmlRegisterType<PreviewScenePathItem>("AndroidCompatibilityLayer.Preview", 1, 0, "ScenePath");
         qmlRegisterType<PreviewSceneComposition>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneComposition");
+        qmlRegisterType<PreviewSceneClipMask>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneClipMask");
         QScopedPointer<QQuickView> view(Aurora::Application::createView());
         if (standalone)
             view->engine()->addImageProvider(QStringLiteral("apk-splash"),
@@ -1452,6 +1472,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     qmlRegisterType<PreviewSceneImageItem>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneBitmap");
     qmlRegisterType<PreviewScenePathItem>("AndroidCompatibilityLayer.Preview", 1, 0, "ScenePath");
     qmlRegisterType<PreviewSceneComposition>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneComposition");
+    qmlRegisterType<PreviewSceneClipMask>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneClipMask");
     qmlRegisterType<SharedMicrogAuthSurface>("AndroidCompatibilityLayer.MicroG", 1, 0,
                                              "SharedMicrogAuthSurface");
     app->setQuitOnLastWindowClosed(false);
@@ -1469,7 +1490,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     std::function<void()> configureSharedMicrog;
     const auto ensureProbe = [&]() {
         if (probe) return;
-        probe.reset(new Probe(Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile(),
+        probe.reset(new Probe(SharedRuntime::root(),
                               nullptr, &diagnosticLog));
         probe->setSharedMicrogModuleRoot(sharedLogRoot);
         probe->setSharedMicrogVaultPreviewHandlers(
@@ -1484,7 +1505,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 if (activeLifecycle) activeLifecycle->resumeSharedMicrogAfterVaultPreview();
             });
         probe->setReportWebViewAvailable(reportWebViewAvailable);
-        QObject::connect(probe.data(), &Probe::runtimeSettingsChanged, probe.data(), [&]() {
+        QObject::connect(probe.data(), &Probe::googleServicesConfigurationChanged, probe.data(), [&]() {
             if (activeLifecycle) {
                 activeLifecycle->refreshSharedMicrogProvider();
                 if (configureSharedMicrog) configureSharedMicrog();
@@ -1506,10 +1527,12 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             return true;
         }
         QString snapshotError;
-        if (!ErrorLog::setStandaloneSnapshotRoot(sharedLogRoot, &snapshotError))
+        if (!ErrorLog::setStandaloneSnapshotRoot(sharedLogRoot, &snapshotError, true))
             qWarning().noquote() << "Standalone log snapshots unavailable:" << snapshotError;
         ensureProbe();
         embeddedPreview.reset(new EmbeddedPreview);
+        embeddedPreview->setBackGestureEdgeDp(16);
+        embeddedPreview->setBackLeaveToManager(true);
         if (!embeddedStore) {
             embeddedStore.reset(new EmbeddedPreview);
             embeddedStore->setBackGestureEdgeDp(16);
@@ -1565,6 +1588,8 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         return true;
     };
     ManagerLifecycle lifecycle(showManager);
+    lifecycle.setSharedMicrogAndroidRoot(
+        SharedRuntime::root());
     activeLifecycle = &lifecycle;
     lifecycle.setKeepAlive(true);
     QString configuredWorkerProgram;
@@ -1593,13 +1618,14 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         });
     configureSharedMicrog = [&]() {
         QSettings settings;
-        const QString provider = settings.value(QStringLiteral("googleServices/provider"),
-                                                QStringLiteral("none")).toString();
-        if (settings.status() != QSettings::NoError) {
-            qWarning("Cannot read the Google services provider setting.");
-            return;
-        }
-        const bool useMicrog = provider == QLatin1String("microg");
+        QString providerError;
+        QString provider;
+        const bool validProvider = GoogleServicesProvider::read(
+            settings, &provider, &providerError,
+            SharedRuntime::root());
+        const bool useMicrog = validProvider && provider == QLatin1String("microg");
+        if (!validProvider)
+            qWarning("Cannot configure microG: %s", qPrintable(providerError));
         if (!backgroundManager || (view && view->isVisible()))
             watchdogSchedule.setEnabled(useMicrog);
         if (!useMicrog) {

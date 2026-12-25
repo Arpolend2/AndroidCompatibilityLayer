@@ -7,7 +7,7 @@ public final class MediaRoute2Info implements android.os.Parcelable {
     public static final int CONNECTION_STATE_CONNECTED = 2;
     public static final int CONNECTION_STATE_CONNECTING = 1;
     public static final int CONNECTION_STATE_DISCONNECTED = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.MediaRoute2Info.class);
     public static final java.lang.String FEATURE_LIVE_AUDIO = "android.media.route.feature.LIVE_AUDIO";
     public static final java.lang.String FEATURE_LIVE_VIDEO = "android.media.route.feature.LIVE_VIDEO";
     public static final java.lang.String FEATURE_LOCAL_PLAYBACK = "android.media.route.feature.LOCAL_PLAYBACK";
@@ -87,7 +87,7 @@ public final class MediaRoute2Info implements android.os.Parcelable {
     public boolean isVisibleTo(java.lang.String p0, boolean p1) { return false; }
     public boolean supportsRemoteRouting() { return false; }
     public boolean supportsSystemMediaRouting() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected MediaRoute2Info() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

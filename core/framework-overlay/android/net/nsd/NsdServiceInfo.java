@@ -129,6 +129,13 @@ public final class NsdServiceInfo implements Parcelable {
         }
     }
 
+    @Override public String toString() {
+        StringBuilder b = new StringBuilder("name: ").append(name).append(", type: ").append(type)
+                .append(", hostAddresses: ").append(addresses).append(", hostname: ").append(hostname).append(", port: ").append(port);
+        if (!attributes.isEmpty()) b.append(", txtRecord: ").append(new String(getTxtRecord(), StandardCharsets.UTF_8));
+        return b.toString();
+    }
+
     @Override public int describeContents() { return 0; }
     @Override public void writeToParcel(Parcel p, int flags) {
         p.writeString(name); p.writeString(type); p.writeString(hostname);

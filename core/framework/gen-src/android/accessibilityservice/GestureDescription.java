@@ -19,14 +19,14 @@ public final class GestureDescription {
     }
     public static class GestureStep implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.accessibilityservice.GestureDescription.GestureStep.class);
         public int numTouchPoints;
         public long timeSinceGestureStart;
         public android.accessibilityservice.GestureDescription.TouchPoint[] touchPoints;
         public GestureStep(long p0, int p1, android.accessibilityservice.GestureDescription.TouchPoint[] p2) {}
         public GestureStep(android.os.Parcel p0) {}
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         GestureStep() { this((android.os.Parcel) null); }
     }
     public static class MotionEventGenerator {
@@ -49,7 +49,7 @@ public final class GestureDescription {
     }
     public static class TouchPoint implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.accessibilityservice.GestureDescription.TouchPoint.class);
         public int mContinuedStrokeId;
         public boolean mIsEndOfPath;
         public boolean mIsStartOfPath;
@@ -61,6 +61,6 @@ public final class GestureDescription {
         public TouchPoint(android.os.Parcel p0) {}
         public void copyFrom(android.accessibilityservice.GestureDescription.TouchPoint p0) {}
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
 }

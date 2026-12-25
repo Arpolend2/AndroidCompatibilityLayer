@@ -4,6 +4,7 @@
 #include "../core/include/megler.h"
 #include "../core/src/apk/mg_apk.h"
 #include "shared_microg_module.h"
+#include "google_services_provider.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -18,7 +19,7 @@ public:
         : m_androidRoot(androidRoot), m_sharedRoot(sharedRoot) {}
 
     // Call after megler_init(); the returned paths remain alive for this object's lifetime.
-    bool apply(megler_run_config &run, QString *error = nullptr)
+    bool apply(megler_run_config &run, QString *error = nullptr, bool *notInstalled = nullptr)
     {
         run.gms_apk_path = nullptr;
         run.vending_apk_path = nullptr;
@@ -29,21 +30,14 @@ public:
         m_vendingApk.clear();
         m_gmsPackage.clear();
         if (error) error->clear();
+        if (notInstalled) *notInstalled = false;
 
         QSettings settings;
-        const QString provider = settings.value(QStringLiteral("googleServices/provider"),
-                                                QStringLiteral("none")).toString();
-        if (provider == QStringLiteral("none")) return true;
-        if (provider != QStringLiteral("microg")) {
-            return fail(error, QStringLiteral("Unknown Google services provider setting."));
-        }
-
-        QString gmsPath = settings.value(QStringLiteral("googleServices/gmsApkPath")).toString();
-        if (gmsPath.isEmpty()) {
-            gmsPath = QDir(m_androidRoot).filePath(QStringLiteral("services/GmsCore.apk"));
-            const QFileInfo bundled(gmsPath);
-            if (!bundled.isFile() || !bundled.isReadable())
-                return fail(error, QStringLiteral("Bundled microG is not available; select a trusted microG APK."));
+        QString provider, gmsPath;
+        if (!GoogleServicesProvider::read(settings, &provider, error, m_androidRoot, &gmsPath)) return false;
+        if (provider == QLatin1String("none")) {
+            if (notInstalled) *notInstalled = true;
+            return fail(error, QStringLiteral("microG is not installed; select a trusted microG APK."));
         }
         QString gmsPackage;
         bool isMicroG = false;
@@ -136,6 +130,25 @@ private:
     }
 
 public:
+    enum class SelectedApk { Invalid, Microg, Companion };
+
+    static SelectedApk selectedApk(const QString &path, QString *error)
+    {
+        if (error) error->clear();
+        if (companionPackage(path, nullptr))
+            return SelectedApk::Companion;
+        QString package;
+        bool isMicroG = false;
+        QString detail;
+        if (servicePackage(path, &package, &isMicroG, &detail) && isMicroG &&
+            package == QLatin1String("com.google.android.gms"))
+            return SelectedApk::Microg;
+        if (error) *error = detail.isEmpty()
+            ? QStringLiteral("The selected APK is not a supported microG or Companion package.")
+            : detail;
+        return SelectedApk::Invalid;
+    }
+
     static bool companionPackage(const QString &path, QString *error)
     {
         const QFileInfo file(path);

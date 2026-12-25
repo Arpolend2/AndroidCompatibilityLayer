@@ -2,20 +2,30 @@ package android.view.inputmethod;
 
 import android.os.Bundle;
 import android.text.Editable;
-import android.text.NoCopySpan;
 import android.text.Selection;
 import android.text.Spannable;
 import android.text.Spanned;
 import android.view.KeyEvent;
 import android.view.View;
 
-/** An input connection over an Editable: text committed at the cursor, deletes around it, keys sent to the view. */
+/**
+ * An input connection over an Editable: text committed at the cursor, deletes around it, keys sent to the view.
+ *
+ * The text being composed is marked as Android marks it, by a span of its own on the Editable (COMPOSING, exclusive at both
+ * ends, flagged SPAN_COMPOSING), which moves with the edits the field's own watchers make. It was two numbers kept here:
+ * a watcher that changed the text before them left them where the composing text no longer was, and the next
+ * setComposingText replaced the wrong characters. And deleteSurroundingText deletes as Android's does: around the selection
+ * and the composing text both, what is before first and then what is after, the composing text kept. It deleted around the
+ * selection alone, what is after first, and forgot the composing text.
+ */
 public class BaseInputConnection implements InputConnection {
+    /* What marks the composing text: no copy of the text takes it along. */
+    private static final class ComposingText implements android.text.NoCopySpan {}
+    private static final Object COMPOSING = new ComposingText();
     protected final InputMethodManager mIMM;
     final View mTargetView;
     final boolean mFallbackMode;
     private Editable mDefaultEditable;
-    private static final Object COMPOSING = new NoCopySpan.Concrete();
     private int mBatch;
     public BaseInputConnection(View targetView, boolean fullEditor) {
         mIMM = (InputMethodManager) targetView.getContext().getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
@@ -41,6 +51,7 @@ public class BaseInputConnection implements InputConnection {
     public boolean commitCompletion(CompletionInfo t) { return false; }
     public boolean commitCorrection(CorrectionInfo i) { return false; }
     public boolean commitText(CharSequence text, int pos) { replace(text, pos, false); return true; }
+    /* As Android's: before the selection and the composing text, then after them, the composing text left alone. */
     public boolean deleteSurroundingText(int before, int after) {
         Editable c = getEditable(); if (c == null) return false;
         int a = Selection.getSelectionStart(c), b = Selection.getSelectionEnd(c);
@@ -94,25 +105,29 @@ public class BaseInputConnection implements InputConnection {
     public boolean finishComposingText() { Editable c = getEditable(); if (c != null) removeComposingSpans(c); return true; }
     public int getCursorCapsMode(int req) { Editable c = getEditable(); if (c == null) return 0; int a = Selection.getSelectionStart(c); return android.text.TextUtils.getCapsMode(c, Math.max(0, a), req); }
     public ExtractedText getExtractedText(ExtractedTextRequest r, int f) { return null; }
+    /* These three as Android's: with the text's spans where GET_TEXT_WITH_STYLES asks for them. */
     public CharSequence getTextBeforeCursor(int n, int flags) {
         Editable c = getEditable(); if (c == null) return null;
         int a = Math.min(Selection.getSelectionStart(c), Selection.getSelectionEnd(c));
         if (a <= 0) return "";
         if (n > a) n = a;
-        return c.subSequence(a - n, a).toString();
+        return text(c, a - n, a, flags);
     }
     public CharSequence getSelectedText(int flags) {
         Editable c = getEditable(); if (c == null) return null;
         int a = Selection.getSelectionStart(c), b = Selection.getSelectionEnd(c);
         if (a == b || a < 0) return null;
-        return c.subSequence(Math.min(a, b), Math.max(a, b)).toString();
+        return text(c, Math.min(a, b), Math.max(a, b), flags);
     }
     public CharSequence getTextAfterCursor(int n, int flags) {
         Editable c = getEditable(); if (c == null) return null;
         int b = Math.max(Selection.getSelectionStart(c), Selection.getSelectionEnd(c));
         if (b < 0) b = 0;
         if (b + n > c.length()) n = c.length() - b;
-        return c.subSequence(b, b + n).toString();
+        return text(c, b, b + n, flags);
+    }
+    private static CharSequence text(Editable c, int start, int end, int flags) {
+        return (flags & GET_TEXT_WITH_STYLES) != 0 ? c.subSequence(start, end) : c.subSequence(start, end).toString();
     }
     public boolean performEditorAction(int action) {
         long t = android.os.SystemClock.uptimeMillis();
@@ -152,6 +167,10 @@ public class BaseInputConnection implements InputConnection {
         else { a = Selection.getSelectionStart(c); b = Selection.getSelectionEnd(c); if (a < 0) a = 0; if (b < 0) b = 0; if (b < a) { int t = a; a = b; b = t; } }
         a = Math.min(a, c.length()); b = Math.min(b, c.length());
         removeComposingSpans(c);
+        if (composing) {
+            if (!(text instanceof Spannable)) text = new android.text.SpannableStringBuilder(text);
+            setComposingSpans((Spannable) text);
+        }
         int cursor = newCursor > 0 ? b + newCursor - 1 : a + newCursor;
         if (cursor < 0) cursor = 0; if (cursor > c.length()) cursor = c.length();
         Selection.setSelection(c, cursor);

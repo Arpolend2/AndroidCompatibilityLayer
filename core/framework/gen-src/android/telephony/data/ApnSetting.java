@@ -9,7 +9,7 @@ public class ApnSetting implements android.os.Parcelable {
     public static final int AUTH_TYPE_PAP = 1;
     public static final int AUTH_TYPE_PAP_OR_CHAP = 3;
     public static final int AUTH_TYPE_UNKNOWN = -1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.data.ApnSetting.class);
     public static final int INFRASTRUCTURE_CELLULAR = 1;
     public static final int INFRASTRUCTURE_SATELLITE = 2;
     public static final int MVNO_TYPE_GID = 2;
@@ -126,7 +126,7 @@ public class ApnSetting implements android.os.Parcelable {
     public void setPermanentFailed(boolean p0) { meglerProps.put("PermanentFailed", Boolean.valueOf(p0)); }
     public boolean similar(android.telephony.data.ApnSetting p0) { return false; }
     public android.content.ContentValues toContentValues() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ApnSetting() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

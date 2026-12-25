@@ -4,7 +4,7 @@ package android.service.notification;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ZenDeviceEffects implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.notification.ZenDeviceEffects.class);
     public static final int FIELD_BRIGHTNESS_CAP = 4096;
     public static final int FIELD_DIM_WALLPAPER = 4;
     public static final int FIELD_DISABLE_AUTO_BRIGHTNESS = 16;
@@ -35,7 +35,7 @@ public final class ZenDeviceEffects implements android.os.Parcelable {
     public boolean shouldUseNightLight() { return false; }
     public boolean shouldUseNightMode() { return false; }
     public void validate() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ZenDeviceEffects() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

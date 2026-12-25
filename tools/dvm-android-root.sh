@@ -23,17 +23,19 @@
 #                           tools/build-shared-libraries.sh): an app that asks
 #                           for it, or targets Android 10 or before, has it on
 #                           its class path (drivers/mg_java.c)
-#   framework/platform-framework.dex, -classes2.dex, -classes3.dex
+#   framework/platform-framework.dex, -classes2.dex, -classes3.dex, platform-telephony-common.dex, platform-ims-common.dex
 #                           Android 9's own framework, the platform's original
 #                           bytecode: an app of the platform's own (its
 #                           manifest's sharedUserId android.uid.system, as
 #                           Settings) has it on its class path after Megler's
 #                           framework, for the hidden classes Megler's does not
 #                           have (drivers/mg_java.c)
-#   framework/core-oj.jar, core-libart.jar
+#   framework/core-oj.jar, core-libart.jar, apache-xml.jar
 #                           the jars as the device has them: no bytecode in
 #                           them, but what else libcore opens them for (ICU4J
-#                           reads its configuration out of core-libart.jar)
+#                           reads its configuration out of core-libart.jar,
+#                           Xalan's serializer its output properties out of
+#                           apache-xml.jar)
 #   lib/*.so                libcore's native libraries, 32-bit ARM, where they
 #                           have been built (build/android9/lib); without them
 #                           the runtime still starts, and libcore is its
@@ -76,15 +78,6 @@
 #                           reads (Chromium's Skia, in the WebView)
 #   usr/icu/icudt60l.dat    ICU's data
 #   usr/share/zoneinfo/*    the time zones
-#   app/webview/webview.apk Android's System WebView at the Android image's
-#                           path (/system/app/webview): android.webkit.WebView
-#                           loads it into the app (WebViewFactory). Absent by
-#                           default; the outdated AOSP Chromium 128 build can
-#                           be staged only for an explicitly enabled test.
-#   lib/libwebviewchromium_plat_support.so
-#                           the name of the platform's WebView support, which
-#                           the WebView loads by name: a file that says so, as
-#                           its natives are the core's (mg_java_webview.c)
 #   lib/libc.so, libz.so ...
 #                           the names of the system's libraries the core
 #                           answers itself (mg_bionic_is_system_lib), each a
@@ -101,9 +94,6 @@
 #                            480 dpi; a resource for another is scaled)
 #   MEGLER_ANDROID_SDK    an Android SDK with build-tools 29.0.3, for aapt2
 #                            (the user's Documents folder)
-#   MEGLER_WEBVIEW_TEST_PROVIDER=chromium-128-aosp
-#                           explicitly stages the old, hash-pinned AOSP provider
-#                           for the WebView smoke test only; disabled by default
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 A9="$ROOT/build/android9"
@@ -125,7 +115,7 @@ for name in core-oj core-libart conscrypt okhttp bouncycastle apache-xml; do put
 # Android's legacy Apache HTTP client, for the apps that get it on their class path (drivers/mg_java.c, add_shared_libraries).
 put "$A9/boot/org.apache.http.legacy.dex" "$OUT/framework"
 # Android 9's own framework, for the platform's own apps (drivers/mg_java.c, add_platform_framework).
-for name in framework framework-classes2 framework-classes3; do
+for name in framework framework-classes2 framework-classes3 telephony-common ims-common; do
   if [ -f "$A9/boot/$name.dex" ]; then cp -u "$A9/boot/$name.dex" "$OUT/framework/platform-$name.dex"; else echo "  (not there: build/android9/boot/$name.dex)"; fi
 done
 bash "$ROOT/tools/build-libcore-overlay.sh"
@@ -133,7 +123,7 @@ put "$ROOT/build/libcore-overlay/megler-libcore.dex" "$OUT/framework"
 # The shared libraries that are Megler's own (android.test.base), for the apps that get them likewise.
 bash "$ROOT/tools/build-shared-libraries.sh"
 for f in "$ROOT/build/shared-libraries/"*.dex; do put "$f" "$OUT/framework"; done
-for name in core-oj core-libart; do put "$A9/system/framework/$name.jar" "$OUT/framework"; done
+for name in core-oj core-libart apache-xml; do put "$A9/system/framework/$name.jar" "$OUT/framework"; done
 RES_SRC="$A9/system/framework/framework-res.apk"
 RES_SAID="no platform resources"
 if [ "$RES" = cut ]; then
@@ -168,12 +158,10 @@ elif [ "$RES" = none ]; then
 fi
 put "$A9/system/usr/icu/icudt60l.dat" "$OUT/usr/icu"
 for f in "$A9/system/usr/share/zoneinfo/"*; do put "$f" "$OUT/usr/share/zoneinfo"; done
+# (Each kind of file copied by one cp: a process a file was most of this script's time on Windows.)
 LIBS=0
-for f in "$NATIVES/"*.so; do
-  [ -f "$f" ] || continue
-  cp -u "$f" "$OUT/lib/"
-  LIBS=$((LIBS + 1))
-done
+FILES=("$NATIVES/"*.so)
+if [ -f "${FILES[0]}" ]; then cp -u "${FILES[@]}" "$OUT/lib/"; LIBS=${#FILES[@]}; fi
 [ "$LIBS" -gt 0 ] || echo "  (no native libraries in ${NATIVES#$ROOT/}: libcore will be its bytecode alone)"
 # The certificate authorities: core/cacerts (Mozilla's root store as Android lays it out, tools/make-cacerts.py), the
 # folder emptied first, so that a root dropped since (Android 9's of 2018, a distrusted one) does not stay in a root made
@@ -182,19 +170,14 @@ done
 CERTS=0
 rm -rf "$OUT/etc/security/cacerts"
 mkdir -p "$OUT/etc/security/cacerts"
-for f in "$ROOT/core/cacerts/"*.[0-9]; do
-  [ -f "$f" ] || continue
-  cp "$f" "$OUT/etc/security/cacerts/"
-  CERTS=$((CERTS + 1))
-done
+# (Their times kept, so that a copy of the root made from this one -- tools/build-tests.sh's in WSL -- copies them again only
+# when they changed.)
+FILES=("$ROOT/core/cacerts/"*.[0-9])
+if [ -f "${FILES[0]}" ]; then cp -p "${FILES[@]}" "$OUT/etc/security/cacerts/"; CERTS=${#FILES[@]}; fi
 [ "$CERTS" -gt 0 ] || echo "  (no certificates in core/cacerts: tools/make-cacerts.py makes them)"
 FONTS=0
-for f in "$A9/system/fonts/"*.ttf; do
-  [ -f "$f" ] || continue
-  mkdir -p "$OUT/fonts"
-  cp -u "$f" "$OUT/fonts/"
-  FONTS=$((FONTS + 1))
-done
+FILES=("$A9/system/fonts/"*.ttf)
+if [ -f "${FILES[0]}" ]; then mkdir -p "$OUT/fonts"; cp -u "${FILES[@]}" "$OUT/fonts/"; FONTS=${#FILES[@]}; fi
 [ "$FONTS" -gt 0 ] || echo "  (no fonts in build/android9/system/fonts: tools/android9-unpack.sh fonts takes them out of the image)"
 # The list of the families and their files, which native code reads as Android's own is read: Chromium's Skia (the WebView)
 # has no fonts at all without it, and ends on its first text.
@@ -203,33 +186,54 @@ if [ -f "$A9/system/etc/fonts.xml" ]; then
   cp -u "$A9/system/etc/fonts.xml" "$OUT/etc/"
 fi
 size() { du -sk "$1" | cut -f1; }
-# Android's System WebView. Chromium 128 is staged only for an explicitly selected test provider.
-WEBVIEW="no WebView"
-WEBVIEW_APK=""
-if [ "${MEGLER_WEBVIEW_TEST_PROVIDER:-}" = chromium-128-aosp ]; then
-  [ "$ABI" = arm64-v8a ] || { echo "Chromium 128 smoke provider is enabled only for arm64-v8a" >&2; exit 2; }
-  WEBVIEW_APK="$ROOT/build/webview/arm64-v8a/webview.apk"
-  [ -f "$WEBVIEW_APK" ] || { echo "no AOSP Chromium 128 test provider at $WEBVIEW_APK; run tools/webview-fetch.sh --aosp-chromium-128-test-only arm64-v8a" >&2; exit 1; }
-  [ "$(git -C "$ROOT" hash-object "$WEBVIEW_APK")" = 258dc814a9dc02ce953889440255d6787fca7b57 ] \
-    || { echo "AOSP Chromium 128 test provider failed its pinned Git blob check" >&2; exit 1; }
-elif [ -n "${MEGLER_WEBVIEW_TEST_PROVIDER:-}" ]; then
-  echo "unknown MEGLER_WEBVIEW_TEST_PROVIDER: $MEGLER_WEBVIEW_TEST_PROVIDER" >&2
-  exit 2
-fi
-if [ -n "$WEBVIEW_APK" ]; then
-  mkdir -p "$OUT/app/webview"
-  cmp -s "$WEBVIEW_APK" "$OUT/app/webview/webview.apk" || cp "$WEBVIEW_APK" "$OUT/app/webview/webview.apk"
-  echo "The platform support of the WebView: its natives are answered by the core (core/src/drivers/mg_java_webview.c)." > "$OUT/lib/libwebviewchromium_plat_support.so"
-  WEBVIEW="the WebView $(size "$OUT/app/webview") KB"
+# Android's own Chromium WebView is not part of the root: apps use the native Aurora WebView. A root staged before
+# keeps no copy of it.
+rm -rf "$OUT/app/webview" "$OUT/lib/libwebviewchromium_plat_support.so"
+# The system's libc.so, a library of its own: Android 9's exports, each a stub to the core's function through the
+# library's GOT (tools/libc-so.py, tools/build-libc.sh). The loader maps it from this file and binds the app's imports
+# of the C library to it (ld/mg_ld.c, "the system's libc.so"); without the NDK it is a file that names it, as the others.
+if LIBC=$(bash "$ROOT/tools/build-libc.sh" "$ABI" 2>/dev/null); then
+  cmp -s "$LIBC" "$OUT/lib/libc.so" || cp "$LIBC" "$OUT/lib/libc.so"
+  # And the linker beside it, which the loader maps as /system/bin/linker (linker64) when it maps libc.so.
+  LINKER="$(dirname "$LIBC")/linker"
+  [ -f "$LINKER" ] && { cmp -s "$LINKER" "$OUT/lib/linker" || cp "$LINKER" "$OUT/lib/linker"; }
+  # And libart.so, the runtime's library, which the loader maps as /system/lib/libart.so (lib64) with them: the JNI
+  # functions' tables and stubs, ART's entry points (art::DexFileLoader::OpenCommon...), Runtime::instance_.
+  ART="$(dirname "$LIBC")/libart.so"
+  [ -f "$ART" ] && { cmp -s "$ART" "$OUT/lib/libart.so" || cp "$ART" "$OUT/lib/libart.so"; }
 else
-  echo "  (WebView disabled; explicitly set MEGLER_WEBVIEW_TEST_PROVIDER=chromium-128-aosp for the ARM64 smoke test)"
-  rm -rf "$OUT/app/webview" "$OUT/lib/libwebviewchromium_plat_support.so"
+  echo "  (no libc.so of the system's own: tools/build-libc.sh $ABI could not build it -- is the NDK there?)"
+fi
+# Android 9's own ART, for the apps that run on it (an app's data folder's flag `art`, core/src/artvm/mg_artvm.c;
+# docs/ART-PLAN.md), where tools/android9-art.sh and tools/android9-art-run.sh made it: its libraries in lib-art (the
+# root's lib keeps Megler's stand-in libart.so), libcore's jars ART runs and Megler's boot additions in framework/art.
+if [ "$ABI" = armeabi-v7a ] && [ -f "$A9/lib-art/libart.so" ] && [ -f "$A9/root-art/framework/core-oj.jar" ]; then
+  mkdir -p "$OUT/lib-art" "$OUT/framework/art"
+  for f in "$A9/lib-art/"*.so; do cmp -s "$f" "$OUT/lib-art/$(basename "$f")" || cp "$f" "$OUT/lib-art/"; done
+  for f in "$A9/root-art/framework/"*.jar; do cmp -s "$f" "$OUT/framework/art/$(basename "$f")" || cp "$f" "$OUT/framework/art/"; done
+  # Its boot image, where tools/android9-art-image.sh made one: framework/arm/boot.{art,oat,vdex}.
+  if [ -f "$A9/image/arm/boot.oat" ]; then
+    mkdir -p "$OUT/framework/arm"
+    for f in "$A9/image/arm/"boot.*; do cmp -s "$f" "$OUT/framework/arm/$(basename "$f")" || cp "$f" "$OUT/framework/arm/"; done
+  fi
+  # And Megler's framework compiled against it, beside its DEX files: framework/oat/arm/<name>.{odex,vdex}, which ART takes
+  # with each (mg_artvm_add_path). One made for another build of the framework ART does not take: the vdex holds the
+  # checksums of the DEX files it was made from, and ART runs a DEX file whose checksum differs without it.
+  rm -rf "$OUT/framework/oat"
+  if ls "$A9/image/oat/arm/"*.odex > /dev/null 2>&1; then
+    mkdir -p "$OUT/framework/oat/arm"
+    cp "$A9/image/oat/arm/"* "$OUT/framework/oat/arm/"
+  fi
+  # And the WebView's and Apache's legacy HTTP client's odex beside them (tools/android9-art-image.sh, image/extra).
+  rm -rf "$OUT/app/webview/oat"
+  for d in app framework; do [ -d "$A9/image/extra/$d" ] && mkdir -p "$OUT/$d" && cp -r "$A9/image/extra/$d/." "$OUT/$d/"; done
+  echo "  ART: lib-art ($(ls "$OUT/lib-art" | wc -l) libraries), framework/art ($(ls "$OUT/framework/art" | wc -l) jars)$([ -f "$OUT/framework/arm/boot.oat" ] && echo ", its boot image")$(ls "$OUT/framework/oat/arm/"*.odex 2>/dev/null | wc -l | sed 's/^0$//; s/^[1-9].*/, & framework odex/')"
 fi
 # The system's libraries whose functions the core answers itself, each named in lib by a file that says so, as Android has
 # them as files in /system/lib: Facebook's SoLoader looks for an app library's system dependencies there before it loads
 # it, and Instagram stopped at "couldn't find DSO to load: libz.so". The names are the core's own list (mg_bionic.c,
 # mg_bionic_is_system_lib); a library of that name is loaded by its name, whatever its file holds. A file already there
-# (libcore's, the WebView's support above) is left as it is.
+# (libcore's, the WebView's support above, libc.so) is left as it is.
 SYSLIBS=0
 for name in $(sed -n '/^bool mg_bionic_is_system_lib/,/^}/p' "$ROOT/core/src/bionic/mg_bionic.c" | grep -o '"lib[^"]*\.so"' | tr -d '"'); do
   [ "$name" = libwebviewchromium_plat_support.so ] && continue
@@ -253,4 +257,4 @@ if [ -f "$ROOT/build/framework/megler-framework.dex" ]; then
   [ ! -f "$ROOT/build/framework/megler-stubs.txt" ] || cp -u "$ROOT/build/framework/megler-stubs.txt" "$OUT/framework/"
   FW="the Java framework"
 fi
-echo "${OUT#$ROOT/}: $(size "$OUT") KB in all: framework $(size "$OUT/framework") KB ($FW, $RES_SAID), lib $(size "$OUT/lib") KB ($LIBS libraries and $SYSLIBS of the system's named), $CERTS certificates, $FONTS fonts, usr $(size "$OUT/usr") KB, $WEBVIEW"
+echo "${OUT#$ROOT/}: $(size "$OUT") KB in all: framework $(size "$OUT/framework") KB ($FW, $RES_SAID), lib $(size "$OUT/lib") KB ($LIBS libraries and $SYSLIBS of the system's named), $CERTS certificates, $FONTS fonts, usr $(size "$OUT/usr") KB"

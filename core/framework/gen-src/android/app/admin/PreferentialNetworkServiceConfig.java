@@ -4,7 +4,7 @@ package android.app.admin;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PreferentialNetworkServiceConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.admin.PreferentialNetworkServiceConfig.class);
     public static android.app.admin.PreferentialNetworkServiceConfig DEFAULT;
     public static final int PREFERENTIAL_NETWORK_ID_1 = 1;
     public static final int PREFERENTIAL_NETWORK_ID_2 = 2;
@@ -19,7 +19,7 @@ public final class PreferentialNetworkServiceConfig implements android.os.Parcel
     public boolean isEnabled() { return (meglerProps.get("Enabled") instanceof Boolean ? (Boolean) meglerProps.get("Enabled") : false); }
     public boolean isFallbackToDefaultConnectionAllowed() { return (meglerProps.get("FallbackToDefaultConnectionAllowed") instanceof Boolean ? (Boolean) meglerProps.get("FallbackToDefaultConnectionAllowed") : false); }
     public boolean shouldBlockNonMatchingNetworks() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PreferentialNetworkServiceConfig() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

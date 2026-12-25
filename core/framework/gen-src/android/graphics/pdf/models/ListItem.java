@@ -4,11 +4,11 @@ package android.graphics.pdf.models;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ListItem implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.pdf.models.ListItem.class);
     public ListItem(java.lang.String p0, boolean p1) {}
     public int describeContents() { return 0; }
     public java.lang.String getLabel() { return (java.lang.String) meglerProps.get("Label"); }
     public boolean isSelected() { return (meglerProps.get("Selected") instanceof Boolean ? (Boolean) meglerProps.get("Selected") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ListItem() { this((java.lang.String) null, (boolean) false); }
 }

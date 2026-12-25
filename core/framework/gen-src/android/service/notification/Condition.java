@@ -4,7 +4,7 @@ package android.service.notification;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Condition implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.notification.Condition.class);
     public static final int FLAG_RELEVANT_ALWAYS = 2;
     public static final int FLAG_RELEVANT_NOW = 1;
     public static final int MAX_STRING_LENGTH = 1000;
@@ -39,6 +39,6 @@ public final class Condition implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public void dumpDebug(android.util.proto.ProtoOutputStream p0, long p1) {}
     public void validate() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Condition() { this((android.os.Parcel) null); }
 }

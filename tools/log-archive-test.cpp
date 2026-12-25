@@ -12,11 +12,13 @@
 #include "megler.h"
 #include "shell/AppPackage.h"
 #include "shell/Files.h"
+#include "shell/Graphics.h"
 #include "shell/LogArchive.h"
 #include "shell/LogMirror.h"
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 
 #include <cstdio>
 
@@ -37,7 +39,13 @@ const SingleApp& single() {
     return none;
 }
 std::wstring meglerFamilyName() { return L"Megler_7p434m16tbgc6"; }
+// (The summary's Graphics line: an Xbox's, which has no Mesa.)
+bool mesaChoosable() { return false; }
+std::string glesFor(const std::string&) { return "angle"; }
 } // namespace megler::app::appPackage
+namespace megler::app::graphics {
+bool hasMesaFiles(const std::wstring&, std::string*) { return false; }
+} // namespace megler::app::graphics
 namespace megler::app::platform {
 const std::wstring& localStateDirectory() {
     static const std::wstring path = gRoot + L"\\LocalState";
@@ -74,6 +82,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     gRoot = argv[1];
+    i18n::setLanguage("en"); // (what it prints in English, whatever this PC's language)
     files::removeTree(gRoot);
     const std::wstring local = gRoot + L"\\LocalState", shared = gRoot + L"\\shared";
     files::makeDirectories(local + L"\\flags");

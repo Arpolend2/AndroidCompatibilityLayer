@@ -175,6 +175,7 @@ int main(int argc, char **argv)
                                        MEGLER_NOTIFICATION_IMPORTANCE_HIGH, false);
     };
     if (!require(detailed(10, 8, 100, 25, false), "progress post")) return 1;
+    if (!require(host.hasActiveTransfers(), "progress counts as an active transfer")) return 1;
     QJsonObject progress = record(service);
     if (!require(progress.value("replaces").toInt(-1) == 0 && progress.value("hasProgress").toBool() &&
                  progress.value("progress").toDouble() == 0.25 && progress.value("timeout").toInt() == 0 &&
@@ -190,6 +191,7 @@ int main(int argc, char **argv)
     if (!require(progress.value("replaces").toInt() == 42 && progress.value("progress").toDouble() == -1,
                  "indeterminate progress fields")) return 1;
     if (!require(detailed(10, 0, 0, 0, false), "normal update")) return 1;
+    if (!require(!host.hasActiveTransfers(), "normal update ends the transfer")) return 1;
     progress = record(service);
     if (!require(progress.value("replaces").toInt() == 42 && !progress.value("hasProgress").toBool() &&
                  !progress.value("previewSpecified").toBool() && !progress.value("suppressSound").toBool(),
@@ -322,6 +324,32 @@ int main(int argc, char **argv)
         return reply.type() == QDBusMessage::ReplyMessage && reply.arguments().size() == 1
             ? reply.arguments().first().toInt() : -1;
     };
+    NotificationHost hiddenTransfers;
+    const megler_notification_host hidden = hiddenTransfers.host();
+    const int beforeHidden = serviceCount(QStringLiteral("NotifyCount"));
+    if (!require(!hiddenTransfers.hasRecentTransfer(), "no grace without an earlier transfer")) return 1;
+    if (!require(hidden.send_visible(hidden.user, pkg, "hidden", 99, "Example", "Downloading", 0,
+                                     100, 25, false, -1, true, MEGLER_NOTIFICATION_TRACK_ONLY_VISIBILITY),
+                 "track filtered transfer")) return 1;
+    if (!require(hidden.send_visible(hidden.user, pkg, "hidden", 100, "Other", "Downloading", 0,
+                                     100, 25, false, -1, true, MEGLER_NOTIFICATION_TRACK_ONLY_VISIBILITY),
+                 "track second filtered transfer")) return 1;
+    const QVariantList hiddenList = hiddenTransfers.activeTransfers();
+    if (!require(hiddenTransfers.hasActiveTransfers() && hiddenList.size() == 2 &&
+                 hiddenList.first().toMap().value("title").toString() == "Example" &&
+                 hiddenList.first().toMap().value("progress").toInt() == 25 &&
+                 serviceCount(QStringLiteral("NotifyCount")) == beforeHidden,
+                 "filtered transfer is available without system notification")) return 1;
+    if (!require(hidden.send_visible(hidden.user, pkg, "hidden", 99, "Example", "", 0,
+                                     0, 0, false, -1, true, MEGLER_NOTIFICATION_TRACK_ONLY_VISIBILITY) &&
+                 hiddenTransfers.hasActiveTransfers() && !hiddenTransfers.hasRecentTransfer(),
+                 "grace does not begin until the last transfer finishes")) return 1;
+    if (!require(hidden.send_visible(hidden.user, pkg, "hidden", 100, "Other", "", 0,
+                                     0, 0, false, -1, true, MEGLER_NOTIFICATION_TRACK_ONLY_VISIBILITY) &&
+                 !hiddenTransfers.hasActiveTransfers() && hiddenTransfers.hasRecentTransfer(),
+                 "last completed transfer starts import grace")) return 1;
+    QThread::msleep(2050);
+    if (!require(!hiddenTransfers.hasRecentTransfer(), "transfer grace expires after two seconds")) return 1;
     if (!require(visible(failures, 60, 1, "Public to hide"), "failure test public post")) return 1;
     record(service);
     if (!require(visible(failures, 60, 1, "Public to hide"), "failure test public update")) return 1;
@@ -335,6 +363,14 @@ int main(int argc, char **argv)
     QCoreApplication::processEvents();
     int previousChanges = coverChanges;
     if (!require(setFailures(true, false), "enable notify failure")) return 1;
+    NotificationHost transferFailures;
+    const megler_notification_host transferCallbacks = transferFailures.host();
+    if (!require(!transferCallbacks.send_detailed(transferCallbacks.user, pkg, nullptr, 63, "Download", "",
+                                                2, 100, 1, false,
+                                                MEGLER_NOTIFICATION_IMPORTANCE_HIGH, false) &&
+                 transferFailures.hasActiveTransfers(), "failed system notification still counts as a transfer")) return 1;
+    transferCallbacks.send(transferCallbacks.user, MEGLER_NOTIFICATION_CANCEL, pkg, nullptr, 63, nullptr, nullptr);
+    if (!require(!transferFailures.hasActiveTransfers(), "cancel clears the failed system notification")) return 1;
     if (!require(!visible(failures, 60, 0, "Private"), "private update reports notify failure")) return 1;
     QCoreApplication::processEvents();
     cover = failures.coverNotifications();

@@ -4,13 +4,13 @@ package android.adservices.customaudience;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PartialCustomAudience implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.customaudience.PartialCustomAudience.class);
     public int describeContents() { return 0; }
     public java.time.Instant getActivationTime() { return (java.time.Instant) meglerProps.get("ActivationTime"); }
     public java.time.Instant getExpirationTime() { return (java.time.Instant) meglerProps.get("ExpirationTime"); }
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public android.adservices.common.AdSelectionSignals getUserBiddingSignals() { return (android.adservices.common.AdSelectionSignals) meglerProps.get("UserBiddingSignals"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PartialCustomAudience() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

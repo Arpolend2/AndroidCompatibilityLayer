@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class BroadcastInfoResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.BroadcastInfoResponse.class);
     public static final int RESPONSE_RESULT_CANCEL = 3;
     public static final int RESPONSE_RESULT_ERROR = 1;
     public static final int RESPONSE_RESULT_OK = 2;
@@ -13,6 +13,6 @@ public abstract class BroadcastInfoResponse implements android.os.Parcelable {
     public int getResponseResult() { return (meglerProps.get("ResponseResult") instanceof Integer ? (Integer) meglerProps.get("ResponseResult") : 0); }
     public int getSequence() { return (meglerProps.get("Sequence") instanceof Integer ? (Integer) meglerProps.get("Sequence") : 0); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected BroadcastInfoResponse() {}
 }

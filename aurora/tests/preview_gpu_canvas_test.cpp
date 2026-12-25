@@ -5,6 +5,7 @@
 #include "../preview_gpu_pixels.h"
 #include "../preview_gpu_snapshot.h"
 #include "../preview_frame.h"
+#include "../preview_scene_segment.h"
 #include "../../core/src/mg_core.h"
 #include "../../core/src/drivers/mg_java_gfx.h"
 #include "../../core/src/drivers/mg_java.h"
@@ -22,6 +23,7 @@
 #include <QOpenGLFunctions>
 #include <QPainter>
 #include <QRegion>
+#include <QQuickWindow>
 #include <QThread>
 #include <QVariantMap>
 #include <EGL/egl.h>
@@ -235,7 +237,107 @@ bool texturePixel(QOpenGLFunctions *gl, GLuint texture, uchar r, uchar g, uchar 
            pixel[0] == r && pixel[1] == g && pixel[2] == b && pixel[3] == a;
 }
 
-bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone = false)
+bool sceneSnapshotComposition(QOpenGLContext *context, QSurface *surface,
+                              const PreviewSceneFrame &red, const PreviewSceneFrame &green,
+                              const PreviewSceneFrame &decoded)
+{
+    context->doneCurrent();
+    bool ok = true;
+    {
+        QQuickWindow window;
+        window.setColor(Qt::black);
+        window.resize(32, 32);
+        PreviewSceneSegment *segment = new PreviewSceneSegment(window.contentItem());
+        window.show();
+        const auto checkFrame = [&](const PreviewSceneFrame &commands, const QColor &expected,
+                                    const QColor &topLeft, const QColor &bottomLeft,
+                                    const QColor &bottomRight) {
+            PreviewSceneFrame scaled = commands;
+            QElapsedTimer timer;
+            timer.start();
+            QColor actual, top, bottom, right, origin;
+            QSize frameSize;
+            QSize drawnSize;
+            const auto closeColor = [](const QColor &a, const QColor &b) {
+                // RGB565 windows quantize an 8-bit color channel by up to 8.
+                return qAbs(a.red() - b.red()) <= 8 &&
+                       qAbs(a.green() - b.green()) <= 8 &&
+                       qAbs(a.blue() - b.blue()) <= 8;
+            };
+            while (timer.elapsed() < 5000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+                const QSize size = window.size();
+                if (!size.isEmpty() && size != drawnSize) {
+                    drawnSize = size;
+                    segment->setSize(QSizeF(size));
+                    scaled[0].rect = QRectF(QPointF(0, 0), QSizeF(size));
+                    scaled[0].clip = scaled[0].rect;
+                    segment->setCommands(scaled);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+                }
+                const QImage frame = window.grabWindow();
+                if (!frame.isNull()) {
+                    frameSize = frame.size();
+                    actual = frame.pixelColor(frame.width() / 2, frame.height() / 2);
+                    top = frame.pixelColor(frame.width() / 8, frame.height() / 8);
+                    bottom = frame.pixelColor(frame.width() / 8, frame.height() * 7 / 8);
+                    right = frame.pixelColor(frame.width() * 7 / 8, frame.height() * 7 / 8);
+                    origin = frame.pixelColor(1, 1);
+                    if (closeColor(actual, expected) && closeColor(top, topLeft) &&
+                        closeColor(bottom, bottomLeft) && closeColor(right, bottomRight))
+                        return true;
+                }
+                QThread::msleep(10);
+            }
+            std::fprintf(stderr, "Snapshot window=%dx%d frame=%dx%d exposed=%d origin=%d,%d,%d "
+                         "composition center=%d,%d,%d top=%d,%d,%d bottom=%d,%d,%d right=%d,%d,%d; "
+                         "expected center=%d,%d,%d top=%d,%d,%d bottom=%d,%d,%d right=%d,%d,%d\n",
+                         window.width(), window.height(), frameSize.width(), frameSize.height(), window.isExposed(),
+                         origin.red(), origin.green(), origin.blue(),
+                         actual.red(), actual.green(), actual.blue(),
+                         top.red(), top.green(), top.blue(), bottom.red(), bottom.green(), bottom.blue(),
+                         right.red(), right.green(), right.blue(),
+                         expected.red(), expected.green(), expected.blue(),
+                         topLeft.red(), topLeft.green(), topLeft.blue(),
+                         bottomLeft.red(), bottomLeft.green(), bottomLeft.blue(),
+                         bottomRight.red(), bottomRight.green(), bottomRight.blue());
+            return false;
+        };
+        ok = expect(red.size() == 1 && green.size() == 1 && decoded.size() == 1,
+                    "GPU snapshot scene commands are available");
+        if (ok) {
+            ok = expect(checkFrame(red, Qt::red, Qt::blue, Qt::yellow, Qt::red),
+                        "QSG renders original GPU snapshot with correct orientation") && ok;
+            PreviewSceneFrame tinted = red;
+            tinted[0].style = PreviewSceneCommand::EglSrcIn;
+            tinted[0].color = QColor(17, 85, 204);
+            ok = expect(checkFrame(tinted, tinted[0].color, tinted[0].color, tinted[0].color, tinted[0].color),
+                        "QSG applies SRC_IN to a real GPU bitmap snapshot") && ok;
+            tinted[0].style = PreviewSceneCommand::EglSrcAtop;
+            tinted[0].color = QColor(0, 0, 255, 128);
+            ok = expect(checkFrame(tinted, QColor(127, 0, 128), Qt::blue, QColor(127, 127, 128),
+                                   QColor(127, 0, 128)),
+                        "QSG applies SRC_ATOP to a real GPU bitmap snapshot") && ok;
+            ok = expect(checkFrame(green, Qt::green, Qt::green, Qt::green, Qt::green),
+                        "QSG renders updated GPU snapshot") && ok;
+            ok = expect(checkFrame(decoded, Qt::cyan, Qt::magenta, Qt::white, QColor(100, 20, 45)),
+                        "QSG renders decoded bitmap drawn into a GPU snapshot") && ok;
+            PreviewSceneFrame cropped = decoded;
+            cropped[0].sourceRect = QRectF(0, 0, 1, 1);
+            ok = expect(checkFrame(cropped, Qt::magenta, Qt::magenta, Qt::magenta, Qt::magenta),
+                        "QSG samples the top of a cropped GPU bitmap") && ok;
+            cropped[0].sourceRect = QRectF(0, 3, 1, 1);
+            ok = expect(checkFrame(cropped, Qt::white, Qt::white, Qt::white, Qt::white),
+                        "QSG samples the bottom of a cropped GPU bitmap") && ok;
+            ok = expect(checkFrame(red, Qt::red, Qt::blue, Qt::yellow, Qt::red),
+                        "QSG renders retained immutable GPU snapshot") && ok;
+        }
+    }
+    return expect(context->makeCurrent(surface), "restore GPU test context") && ok;
+}
+
+bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone = false,
+                      bool checkSceneComposition = false)
 {
     QSurface *consumerSurface = shareContext->surface();
     PresentedPixels output;
@@ -252,8 +354,8 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
     if (!nativeReady) {
         megler_gfx_host disabled = *mg_gfx_standin();
         gpu.install(&disabled);
-        if (qgetenv("ACL_TEST_EXPECT_WEBVIEW_GPU") == QByteArrayLiteral("1"))
-            return expect(false, "WebView GPU capture is ready without an extra remote startup opt-in");
+        if (checkSceneComposition || qgetenv("ACL_TEST_EXPECT_WEBVIEW_GPU") == QByteArrayLiteral("1"))
+            return expect(false, "native EGL texture capture is required for this test");
         std::fprintf(stderr, "SKIP: native EGL texture integration is unavailable on this display\n");
         return expect(!disabled.texture_egl_frame,
                       "unsupported native EGL display does not advertise texture capture");
@@ -286,6 +388,13 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
     };
     if (sceneBitmapCanvas) {
         host.draw_color(host.user, sceneBitmapCanvas, 0xffff0000u, MEGLER_GFX_BLEND_SRC);
+        megler_gfx_paint corner = {};
+        corner.blend = MEGLER_GFX_BLEND_SRC;
+        corner.filter_mode = -1;
+        corner.color = 0xff0000ffu;
+        host.draw_rect(host.user, sceneBitmapCanvas, 0, 0, 1, 1, &corner, nullptr);
+        corner.color = 0xffffff00u;
+        host.draw_rect(host.user, sceneBitmapCanvas, 0, 3, 1, 4, &corner, nullptr);
         host.flush(host.user, sceneBitmapCanvas);
         sceneSnapshot = releasedSnapshot();
         sceneSnapshotOk = expect(sceneSnapshot != nullptr,
@@ -308,6 +417,7 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
         }
     }
     PreviewSceneFrame snapshotCommands;
+    PreviewSceneFrame originalSnapshotCommands;
     gpu.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int, int) {
         snapshotCommands = frame;
         return true;
@@ -332,6 +442,31 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
                                  snapshotCommands[0].eglFrame.get() != nullptr,
                                  "scene reuses the immutable GPU image without CPU pixels") &&
             sceneSnapshotOk;
+        originalSnapshotCommands = snapshotCommands;
+        for (int mode : {MEGLER_GFX_BLEND_SRC_IN, MEGLER_GFX_BLEND_SRC_ATOP}) {
+            host.begin_scene_frame(host.user, sceneCanvas, 8, 8);
+            host.scene_operation_identity(host.user, sceneCanvas, identity, 3);
+            paint.filter_mode = mode;
+            paint.filter_color = 0x804080c0u;
+            sceneSnapshotOk = expect(host.draw_bitmap_scene_snapshot(host.user, sceneCanvas, sceneSnapshot,
+                                          4, 4, src, dst, &paint) &&
+                                     host.present_scene_frame(host.user, sceneCanvas, 8, 8) &&
+                                     snapshotCommands.size() == 1 &&
+                                     snapshotCommands[0].style == (mode == MEGLER_GFX_BLEND_SRC_IN
+                                         ? PreviewSceneCommand::EglSrcIn : PreviewSceneCommand::EglSrcAtop) &&
+                                     snapshotCommands[0].color == QColor::fromRgba(paint.filter_color) &&
+                                     snapshotCommands[0].image.isNull(),
+                                     "filtered GPU snapshot remains an EGL scene command") &&
+                sceneSnapshotOk;
+        }
+        host.begin_scene_frame(host.user, sceneCanvas, 8, 8);
+        host.scene_operation_identity(host.user, sceneCanvas, identity, 3);
+        paint.filter_mode = MEGLER_GFX_BLEND_XOR;
+        sceneSnapshotOk = expect(host.draw_bitmap_scene_snapshot(host.user, sceneCanvas, sceneSnapshot,
+                                      4, 4, src, dst, &paint) &&
+                                 host.present_scene_frame(host.user, sceneCanvas, 8, 8),
+                                 "unsupported GPU bitmap operation is explicitly consumed without CPU fallback") &&
+            sceneSnapshotOk;
     } else {
         sceneSnapshotOk = expect(false, "create scene canvas for GPU bitmap snapshot") && sceneSnapshotOk;
     }
@@ -351,6 +486,37 @@ bool nativeEglTexture(QOpenGLContext *shareContext, bool remote, bool standalone
                                  isBgra(oldPixels, 4, 1, 1, 0, 0, 255, 255),
                                  "redrawn GPU bitmap gets a new snapshot and the old one stays immutable") &&
             sceneSnapshotOk;
+        if (checkSceneComposition && redrawnSnapshot && originalSnapshotCommands.size() == 1) {
+            PreviewSceneFrame updated = originalSnapshotCommands;
+            updated[0].eglFrame = *static_cast<PreviewSceneEglFramePtr *>(redrawnSnapshot);
+            QImage source(4, 4, QImage::Format_ARGB32_Premultiplied);
+            source.fill(Qt::cyan);
+            source.setPixelColor(0, 0, Qt::magenta);
+            source.setPixelColor(0, 3, Qt::white);
+            source.setPixelColor(3, 3, QColor(200, 40, 90, 128));
+            const uint32_t sourceId = 0x7f000004u;
+            megler_gfx_image image = {source.constBits(), 4, 4, source.bytesPerLine(), sourceId, 1};
+            const float full[] = {0, 0, 4, 4};
+            megler_gfx_paint paint = {};
+            paint.color = 0xffffffffu;
+            paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+            paint.filter_mode = -1;
+            host.draw_color(host.user, sceneBitmapCanvas, 0, MEGLER_GFX_BLEND_CLEAR);
+            host.draw_bitmap(host.user, sceneBitmapCanvas, &image, full, full, &paint);
+            host.flush(host.user, sceneBitmapCanvas);
+            void *decodedSnapshot = releasedSnapshot();
+            sceneSnapshotOk = expect(decodedSnapshot != nullptr,
+                                     "snapshot GPU bitmap containing decoded image") && sceneSnapshotOk;
+            if (decodedSnapshot) {
+                PreviewSceneFrame decoded = originalSnapshotCommands;
+                decoded[0].eglFrame = *static_cast<PreviewSceneEglFramePtr *>(decodedSnapshot);
+                sceneSnapshotOk = sceneSnapshotComposition(shareContext, consumerSurface,
+                                                           originalSnapshotCommands, updated, decoded) &&
+                    sceneSnapshotOk;
+                host.bitmap_scene_snapshot_free(host.user, decodedSnapshot);
+            }
+            host.bitmap_gone(host.user, sourceId);
+        }
         if (redrawnSnapshot)
             host.bitmap_scene_snapshot_free(host.user, redrawnSnapshot);
     }
@@ -567,8 +733,8 @@ int nativeSceneUnsupportedOnly()
     paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
     paint.filter_mode = -1;
     const uint32_t shaderColors[] = {0xffff0000u, 0xff0000ffu};
-    void *shader = host.shader_linear(host.user, 0, 0, 10, 0, shaderColors, nullptr, 2,
-                                      MEGLER_GFX_TILE_REPEAT);
+    void *shader = host.shader_radial(host.user, 0, 0, 10, shaderColors, nullptr, 2,
+                                     MEGLER_GFX_TILE_CLAMP);
     if (!expect(shader != nullptr, "unsupported shader setup"))
         return 1;
     unsupportedDiagnostics.clear();
@@ -582,15 +748,141 @@ int nativeSceneUnsupportedOnly()
     host.draw_rect(host.user, canvas, 0, 0, 4, 4, &paint, shader);
     host.present_scene_frame(host.user, canvas, 20, 20);
     qInstallMessageHandler(previous);
-    ok = expect(unsupportedDiagnostics.size() == 2 &&
-                unsupportedDiagnostics[0] == QLatin1String("Native scene omits unsupported operation: shader") &&
-                unsupportedDiagnostics[1] ==
-                QLatin1String("Native scene signals: frames=2 affected=2 top=shader:2 more=0"),
-                "deduplicated warning still contributes to every affected submitted frame") && ok;
-    ok = expect(NativeSceneUnsupported::occurrenceReport().contains(QStringLiteral("shader=3\n")),
+    ok = expect(unsupportedDiagnostics.size() == 3 &&
+                unsupportedDiagnostics[0] == QLatin1String("Native scene omits unsupported operation: shader radial") &&
+                unsupportedDiagnostics[1] == QLatin1String("Native scene omits unsupported operation: shader") &&
+                unsupportedDiagnostics[2] ==
+                QLatin1String("Native scene signals: frames=2 affected=2 top=shader:2,shader_radial:2 more=0"),
+                "deduplicated shader warnings identify the type in every affected frame") && ok;
+    ok = expect(NativeSceneUnsupported::occurrenceReport().contains(QStringLiteral("shader=3\n")) &&
+                NativeSceneUnsupported::occurrenceReport().contains(QStringLiteral("shader_radial=3\n")),
                 "count all unsupported occurrences independently of warning deduplication") && ok;
     host.canvas_free(host.user, canvas);
     host.shader_free(host.user, shader);
+    return ok ? 0 : 1;
+}
+
+int nativeSceneBitmapShaderOnly(bool requestStencil)
+{
+    PreviewGpuCanvasHost gpu;
+    megler_gfx_host host = *mg_gfx_standin();
+    gpu.install(&host);
+    PreviewSceneFrame submitted;
+    gpu.setNativeTypedSceneFrameCallback([&](const PreviewSceneFrame &frame, int, int) {
+        submitted = frame;
+        return true;
+    });
+    void *canvas = host.canvas_new_scene(host.user, 32, 32);
+    QImage image(8, 8, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::red);
+    megler_gfx_image source = {image.constBits(), 8, 8, image.bytesPerLine(), 123, 1};
+    void *shader = host.shader_bitmap(host.user, &source, MEGLER_GFX_TILE_CLAMP);
+    if (!expect(canvas && shader, "bitmap shader scene setup"))
+        return 1;
+    megler_gfx_paint paint = {};
+    paint.color = 0x80ffffffu;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    paint.filter_mode = -1;
+    paint.style = MEGLER_GFX_FILL;
+    const float matrix[] = {2, 0, 4, 0, 2, 6};
+    host.shader_matrix(host.user, shader, matrix);
+    host.begin_scene_frame(host.user, canvas, 32, 32);
+    host.clip_rect(host.user, canvas, 5, 7, 16, 18, MEGLER_GFX_CLIP_INTERSECT);
+    host.draw_rect(host.user, canvas, 6, 8, 14, 16, &paint, shader);
+    bool ok = expect(host.present_scene_frame(host.user, canvas, 32, 32) &&
+                     submitted.size() == 1 &&
+                     submitted[0].type == PreviewSceneCommand::Bitmap &&
+                     submitted[0].sourceRect == QRectF(1, 1, 4, 4) &&
+                     submitted[0].clip == QRectF(5, 7, 11, 11) &&
+                     qAbs(submitted[0].opacity - 128.0 / 255.0) < 0.00001,
+                     "bitmap shader preserves source transform, clip and opacity");
+
+    host.begin_scene_frame(host.user, canvas, 32, 32);
+    unsupportedDiagnostics.clear();
+    const QtMessageHandler previous = qInstallMessageHandler(captureUnsupportedDiagnostic);
+    host.draw_rect(host.user, canvas, 0, 0, 30, 30, &paint, shader);
+    host.present_scene_frame(host.user, canvas, 32, 32);
+    qInstallMessageHandler(previous);
+    ok = expect(submitted.isEmpty() && unsupportedDiagnostics.contains(
+                    QStringLiteral("Native scene omits unsupported operation: shader")),
+                "bitmap shader outside its image remains explicitly unsupported") && ok;
+
+    host.canvas_free(host.user, canvas);
+    canvas = host.canvas_new_scene(host.user, 32, 32);
+    if (!expect(canvas != nullptr, "create unclipped bitmap shader scene")) {
+        host.shader_free(host.user, shader);
+        return 1;
+    }
+    const float identity[] = {1, 0, 0, 0, 1, 0};
+    host.shader_matrix(host.user, shader, identity);
+    host.begin_scene_frame(host.user, canvas, 32, 32);
+    host.draw_oval(host.user, canvas, 0, 0, 8, 8, &paint, shader);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 32) &&
+                submitted.size() == 1 && submitted[0].type == PreviewSceneCommand::Bitmap &&
+                submitted[0].clipPath.contains(QPointF(4, 4)) &&
+                !submitted[0].clipPath.contains(QPointF(0, 0)),
+                "bitmap shader uses an elliptical GPU clip") && ok;
+    host.shader_free(host.user, shader);
+    host.canvas_free(host.user, canvas);
+    image.fill(Qt::blue);
+
+    if (submitted.size() == 1) {
+        QQuickWindow window;
+        QSurfaceFormat format;
+        format.setRenderableType(QSurfaceFormat::OpenGLES);
+        format.setVersion(2, 0);
+        if (requestStencil)
+            format.setStencilBufferSize(8);
+        window.setFormat(format);
+        window.setColor(Qt::black);
+        window.resize(32, 32);
+        std::atomic<int> stencilBits{-1};
+        QObject::connect(&window, &QQuickWindow::beforeRendering, &window, [&]() {
+            GLint bits = -1;
+            glGetIntegerv(GL_STENCIL_BITS, &bits);
+            stencilBits.store(bits);
+        }, Qt::DirectConnection);
+        PreviewSceneSegment *segment = new PreviewSceneSegment(window.contentItem());
+        window.show();
+        QElapsedTimer timer;
+        timer.start();
+        bool rendered = false;
+        QSize drawnSize;
+        QColor center, corner;
+        while (timer.elapsed() < 5000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            const QSize size = window.size();
+            if (!size.isEmpty() && size != drawnSize) {
+                drawnSize = size;
+                segment->setSize(QSizeF(size));
+                PreviewSceneFrame scaled = submitted;
+                scaled[0].matrix = QTransform::fromScale(size.width() / 8.0, size.height() / 8.0);
+                segment->setCommands(scaled);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            }
+            const QImage frame = window.grabWindow();
+            if (!frame.isNull()) {
+                center = frame.pixelColor(frame.width() / 2, frame.height() / 2);
+                corner = frame.pixelColor(frame.width() / 32, frame.height() / 32);
+                if (qAbs(center.red() - 128) <= 8 && center.green() <= 8 &&
+                    center.blue() <= 8 && corner.red() <= 8 && corner.green() <= 8 &&
+                    corner.blue() <= 8 && window.openglContext() &&
+                    window.openglContext()->isOpenGLES()) {
+                    rendered = true;
+                    break;
+                }
+            }
+            QThread::msleep(10);
+        }
+        if (!rendered)
+            std::fprintf(stderr, "bitmap shader stencil=%d format=%d size=%dx%d "
+                         "center=%d,%d,%d corner=%d,%d,%d\n",
+                         stencilBits.load(), window.format().stencilBufferSize(),
+                         window.width(), window.height(),
+                         center.red(), center.green(), center.blue(),
+                         corner.red(), corner.green(), corner.blue());
+        ok = expect(rendered, "QSG renders retained bitmap shader with elliptical clip") && ok;
+    }
     return ok ? 0 : 1;
 }
 
@@ -640,17 +932,16 @@ int nativeSceneLinearGradientOnly()
                     "snapshot shader transform, stops, alpha and clip after shader free") && ok;
     }
 
-    shader = host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 2, MEGLER_GFX_TILE_REPEAT);
-    host.begin_scene_frame(host.user, canvas, 32, 24);
-    unsupportedDiagnostics.clear();
-    const QtMessageHandler previous = qInstallMessageHandler(captureUnsupportedDiagnostic);
-    host.draw_rect(host.user, canvas, 0, 0, 10, 10, &paint, shader);
-    host.present_scene_frame(host.user, canvas, 32, 24);
-    qInstallMessageHandler(previous);
-    ok = expect(submitted.isEmpty() && unsupportedDiagnostics.contains(
-                    QStringLiteral("Native scene omits unsupported operation: shader")),
-                "repeating gradients remain visibly unsupported") && ok;
-    host.shader_free(host.user, shader);
+    for (int tile : {MEGLER_GFX_TILE_REPEAT, MEGLER_GFX_TILE_MIRROR}) {
+        shader = host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 2, tile);
+        host.begin_scene_frame(host.user, canvas, 32, 24);
+        host.draw_rect(host.user, canvas, 0, 0, 30, 10, &paint, shader);
+        host.present_scene_frame(host.user, canvas, 32, 24);
+        ok = expect(submitted.size() == 1 && submitted[0].linearGradient.enabled &&
+                    submitted[0].linearGradient.tile == tile,
+                    "tiled linear gradient preserves tile mode in scene command") && ok;
+        host.shader_free(host.user, shader);
+    }
     host.canvas_free(host.user, canvas);
 
     auto rejectShader = [&](void *candidate, const megler_gfx_paint &candidatePaint,
@@ -682,6 +973,10 @@ int nativeSceneLinearGradientOnly()
     ok = rejectShader(host.shader_radial(host.user, 0, 0, 10, colors, nullptr, 2,
                                          MEGLER_GFX_TILE_CLAMP),
                       paint, 10, "radial gradients remain unsupported") && ok;
+    const float insetStops[] = {0.25f, 0.75f};
+    ok = rejectShader(host.shader_linear(host.user, 0, 0, 10, 0, colors, insetStops, 2,
+                                         MEGLER_GFX_TILE_REPEAT),
+                      paint, 10, "tiled gradients with inset stops remain unsupported") && ok;
     shader = host.shader_linear(host.user, 0, 0, 10, 0, colors, nullptr, 2, MEGLER_GFX_TILE_CLAMP);
     const float singular[] = {0, 0, 0, 0, 0, 0};
     host.shader_matrix(host.user, shader, singular);
@@ -1266,6 +1561,20 @@ int nativeTypedSceneCommandOnly()
                 submitted.last().type == PreviewSceneCommand::FallbackEnd,
                 "scene fallback replaces the control whatever the app drew inside it") && ok;
     host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.draw_rect(host.user, canvas, 0, 0, 20, 10, &paint, nullptr);
+    ok = expect(host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_CHECKBOX,
+                                                   2, 2, 10, 6, 0, 0,
+                                                   MEGLER_GFX_CONTROL_ENABLED | MEGLER_GFX_CONTROL_FALLBACK_SCENE, 0),
+                "scene fallback with CLEAR begins") && ok;
+    megler_gfx_paint clearPaint = paint;
+    clearPaint.blend = MEGLER_GFX_BLEND_CLEAR;
+    host.draw_rect(host.user, canvas, 3, 3, 5, 5, &clearPaint, nullptr);
+    host.end_native_control_fallback(host.user, canvas);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 2 &&
+                submitted[0].type == PreviewSceneCommand::Rectangle &&
+                submitted[1].type == PreviewSceneCommand::Clear,
+                "CLEAR retains its original unconditional scene semantics") && ok;
+    host.begin_scene_frame(host.user, canvas, 32, 24);
     ok = expect(!host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
                                                     1, 2, 20, 20, 1.1f, 0, MEGLER_GFX_CONTROL_ENABLED, 0) &&
                 !host.begin_native_control_fallback(host.user, canvas, MEGLER_GFX_CONTROL_WIDGET_PROGRESS_CIRCLE,
@@ -1474,11 +1783,35 @@ int nativeTypedSceneCommandOnly()
         host.draw_rect(host.user, canvas, 0, 0, 20, 20, &paint, nullptr);
         host.clip_rect(host.user, canvas, 4, 4, 8, 8, MEGLER_GFX_CLIP_DIFFERENCE);
         host.draw_color(host.user, canvas, 0xffffffffu, blend);
-        ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) &&
-                    submitted.size() == 1 && submitted[0].color == QColor::fromRgba(paint.color),
-                    "unsupported partial clear or SRC preserves earlier commands") && ok;
+        const bool presented = host.present_scene_frame(host.user, canvas, 32, 24);
+        const bool valid = presented && submitted.size() == (blend == MEGLER_GFX_BLEND_CLEAR ? 2 : 1) &&
+            submitted[0].color == QColor::fromRgba(paint.color) &&
+            (blend != MEGLER_GFX_BLEND_CLEAR ||
+             (submitted[1].type == PreviewSceneCommand::Clear &&
+              !submitted[1].clipPath.contains(QPointF(6, 6)) &&
+              submitted[1].clipPath.contains(QPointF(2, 2))));
+        ok = expect(valid, "partial CLEAR records its clip while unsupported SRC preserves earlier commands") && ok;
         host.canvas_free(host.user, canvas);
     }
+    canvas = host.canvas_new_scene(host.user, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.clip_rect(host.user, canvas, 3, 4, 12, 14, MEGLER_GFX_CLIP_INTERSECT);
+    host.set_matrix(host.user, canvas, singular);
+    host.draw_color(host.user, canvas, 0, MEGLER_GFX_BLEND_CLEAR);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.size() == 1 &&
+                submitted[0].type == PreviewSceneCommand::Clear && submitted[0].matrix.isIdentity() &&
+                submitted[0].clipPath.contains(QPointF(5, 5)) &&
+                !submitted[0].clipPath.contains(QPointF(15, 15)),
+                "draw-color CLEAR uses the device clip even with a singular matrix") && ok;
+    host.canvas_free(host.user, canvas);
+    canvas = host.canvas_new_scene(host.user, 32, 24);
+    host.begin_scene_frame(host.user, canvas, 32, 24);
+    host.clip_rect(host.user, canvas, 0, 0, 10, 10, MEGLER_GFX_CLIP_INTERSECT);
+    host.clip_rect(host.user, canvas, 0, 0, 10, 10, MEGLER_GFX_CLIP_DIFFERENCE);
+    host.draw_color(host.user, canvas, 0, MEGLER_GFX_BLEND_CLEAR);
+    ok = expect(host.present_scene_frame(host.user, canvas, 32, 24) && submitted.isEmpty(),
+                "draw-color CLEAR with an empty clip does not erase the scene") && ok;
+    host.canvas_free(host.user, canvas);
     return ok ? 0 : 1;
 }
 
@@ -1500,8 +1833,31 @@ int main(int argc, char **argv)
         return nativeSceneBitmapFilterOnly(true) || nativeSceneBitmapFilterOnly(false);
     if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-unsupported"))
         return nativeSceneUnsupportedOnly();
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-bitmap-shader"))
+        return nativeSceneBitmapShaderOnly(false);
+    if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-bitmap-shader-stencil"))
+        return nativeSceneBitmapShaderOnly(true);
     if (argc == 2 && QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-linear-gradient"))
         return nativeSceneLinearGradientOnly();
+    if (argc == 2 && (QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-gpu-snapshot") ||
+                      QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-gpu-snapshot-qsg"))) {
+        const bool checkSceneComposition =
+            QByteArray(argv[1]) == QByteArrayLiteral("--native-scene-gpu-snapshot-qsg");
+        QSurfaceFormat format;
+        format.setRenderableType(QSurfaceFormat::OpenGLES);
+        format.setVersion(2, 0);
+        QOffscreenSurface surface;
+        surface.setFormat(format);
+        surface.create();
+        QOpenGLContext context;
+        context.setFormat(format);
+        if (!surface.isValid() || !context.create() || !context.isOpenGLES() ||
+            !context.makeCurrent(&surface)) {
+            std::fprintf(stderr, "SKIP: offscreen OpenGL ES context unavailable\n");
+            return 77;
+        }
+        return nativeEglTexture(&context, false, false, checkSceneComposition) ? 0 : 1;
+    }
     {
         mg_java_media_video_draw_begin();
         bool workerMarked = true;

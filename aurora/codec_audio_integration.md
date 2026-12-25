@@ -7,9 +7,11 @@ The source is from `https://gitflic.ru/project/timosh/ffmpeg_aurora.git`, commit
 `84b49366a7a2a59857cb3fd46e01dfea31743fd2d61129e8f15a4ec649afb268`.
 The helper verifies the hash, builds without network access or external codec
 dependencies, and uses private `-acl` SONAMEs. The installed shared libraries,
-corresponding complete source archive, and LGPL 2.1 license are placed in the
-manager's shared organization data. The build enables LGPL 2.1 or later, not GPL.
-The distributed `droidmedia-copy.patch` fixes bounds checks, chroma layout,
+LGPL 2.1 license and source location notice are placed in the manager's shared
+organization data. The corresponding source archive, patch and build script
+are available at the revision linked in `third_party/ffmpeg/SOURCE-INFO.txt`.
+The build enables LGPL 2.1 or later, not GPL.
+The `droidmedia-copy.patch` fixes bounds checks, chroma layout,
 copy-back callback shutdown and asynchronous EOS handling in the fork. System FFmpeg
 libraries are not replaced.
 
@@ -17,9 +19,9 @@ The RPM excludes only the private `libav*-acl.so` capabilities from generated
 dependency metadata: these libraries are packaged together and loaded by path.
 System-library dependencies are still generated normally.
 
-The bridge loads the private libraries from
-`Aurora::Application::organizationPathTo("appmanager/ffmpeg8")` and checks
-versions and required symbols. If unavailable, it tries FFmpeg 7 **when its
+The bridge selects the certificate-scoped shared manager directory using the
+running package's installed `aurora.pkg` metadata, loads its `ffmpeg8` libraries,
+and checks versions and required symbols. If unavailable, it tries FFmpeg 7 **when its
 headers were supplied at build time**; otherwise AAC and software video
 decoding are unavailable.
 MP3 remains on the bundled minimp3 host. H.264 and HEVC first try Rockchip MPP

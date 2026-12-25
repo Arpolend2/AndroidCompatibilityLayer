@@ -5,7 +5,7 @@ package android.adservices.common;
 public final class AdFilters implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String APP_INSTALL_FIELD_NAME = "app_install";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.common.AdFilters.class);
     public static final java.lang.String FREQUENCY_CAP_FIELD_NAME = "frequency_cap";
     public static android.adservices.common.AdFilters fromJson(org.json.JSONObject p0) { return new AdFilters(); }
     public int describeContents() { return 0; }
@@ -13,7 +13,7 @@ public final class AdFilters implements android.os.Parcelable {
     public android.adservices.common.FrequencyCapFilters getFrequencyCapFilters() { return (android.adservices.common.FrequencyCapFilters) meglerProps.get("FrequencyCapFilters"); }
     public int getSizeInBytes() { return (meglerProps.get("SizeInBytes") instanceof Integer ? (Integer) meglerProps.get("SizeInBytes") : 0); }
     public org.json.JSONObject toJson() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdFilters() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

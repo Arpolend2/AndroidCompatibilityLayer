@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RouteInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.RouteInfo.class);
     public static final int RTN_THROW = 9;
     public static final int RTN_UNICAST = 1;
     public static final int RTN_UNREACHABLE = 7;
@@ -37,7 +37,7 @@ public final class RouteInfo implements android.os.Parcelable {
     public boolean isIPv6Default() { return (meglerProps.get("IPv6Default") instanceof Boolean ? (Boolean) meglerProps.get("IPv6Default") : false); }
     public boolean isIPv6UnreachableDefault() { return (meglerProps.get("IPv6UnreachableDefault") instanceof Boolean ? (Boolean) meglerProps.get("IPv6UnreachableDefault") : false); }
     public boolean matches(java.net.InetAddress p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     RouteInfo() { this((android.net.IpPrefix) null); }
     public static class RouteKey {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

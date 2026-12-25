@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TimelineResponse extends android.media.tv.BroadcastInfoResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.TimelineResponse.class);
     public TimelineResponse(int p0, int p1, int p2, java.lang.String p3, int p4, int p5, long p6, long p7) { super(); }
     public int describeContents() { return 0; }
     public android.net.Uri getSelector() { return (android.net.Uri) meglerProps.get("Selector"); }
@@ -12,6 +12,6 @@ public final class TimelineResponse extends android.media.tv.BroadcastInfoRespon
     public int getUnitsPerSecond() { return (meglerProps.get("UnitsPerSecond") instanceof Integer ? (Integer) meglerProps.get("UnitsPerSecond") : 0); }
     public int getUnitsPerTick() { return (meglerProps.get("UnitsPerTick") instanceof Integer ? (Integer) meglerProps.get("UnitsPerTick") : 0); }
     public long getWallClock() { return (meglerProps.get("WallClock") instanceof Long ? (Long) meglerProps.get("WallClock") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TimelineResponse() { this((int) 0, (int) 0, (int) 0, (java.lang.String) null, (int) 0, (int) 0, (long) 0L, (long) 0L); }
 }

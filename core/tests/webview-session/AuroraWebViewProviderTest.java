@@ -136,25 +136,19 @@ public final class AuroraWebViewProviderTest {
         reset.invoke(null);
     }
 
-    // "Android elements only": the factory must take the retained Chromium loader (here the host has no
-    // /system/app/webview/webview.apk, so it stops at the package check) and never the Aurora provider.
-    private static void androidElementsOnlyRoutesToChromium() throws Exception {
+    // "Android elements only" keeps Android's controls, but still uses Aurora's WebView.
+    private static void androidElementsOnlyUsesAurora() throws Exception {
         Native.nativeUi = false;
         resetNativeUi();
         try {
-            boolean apk = new java.io.File(WebViewFactory.WEBVIEW_APK).isFile();
-            check(WebViewFactory.isWebViewSupported() == apk, "Android WebView support must follow the provider APK");
-            check(WebViewFactory.getCurrentWebViewPackage() == null, "Aurora package reported in Android WebView mode");
-            if (!apk) {
-                try {
-                    WebViewFactory.getProvider();
-                    throw new AssertionError("Android WebView mode selected a provider without webview.apk");
-                } catch (UnsupportedOperationException expected) {
-                    check(String.valueOf(expected.getMessage()).contains("no WebView package"),
-                            "Android WebView mode did not take the Chromium loader: " + expected.getMessage());
-                }
-                check(Native.uiId == 0, "Android WebView mode opened an Aurora browser");
-            }
+            check(WebViewFactory.isWebViewSupported(), "Android elements only lost the native WebView");
+            android.content.pm.PackageInfo pi = WebViewFactory.getCurrentWebViewPackage();
+            check(pi != null && "ru.auroraos.webview".equals(pi.packageName), "Android elements only reports another WebView package");
+            check(WebViewFactory.meglerDefaultUserAgent(null).equals(AuroraWebSettings.defaultUserAgent()),
+                    "Android elements only chose another user agent");
+            check(WebViewFactory.getProvider() instanceof AuroraWebViewFactoryProvider,
+                    "Android elements only did not select the Aurora provider");
+            check(Native.uiId == 0, "selecting the provider opened an Aurora browser");
         } finally {
             Native.nativeUi = true;
             resetNativeUi();
@@ -164,8 +158,10 @@ public final class AuroraWebViewProviderTest {
     public static void main(String[] args) throws Exception {
         Native.acceptUiRequest = true;
         Looper.prepareMainLooper();
-        androidElementsOnlyRoutesToChromium();
-        check(WebViewFactory.getProvider() instanceof AuroraWebViewFactoryProvider, "production factory still selects Chromium");
+        androidElementsOnlyUsesAurora();
+        check(WebViewFactory.meglerDefaultUserAgent(null).equals(AuroraWebSettings.defaultUserAgent()),
+                "Aurora user agent not selected");
+        check(WebViewFactory.getProvider() instanceof AuroraWebViewFactoryProvider, "production factory did not select the Aurora provider");
         CookieManager cookies = CookieManager.getInstance();
         check(cookies == CookieManager.getInstance() && Native.uiId == 0, "cookie singleton created a hidden browser");
         cookies.setCookie("https://example.test/", "sid=before-view; HttpOnly; Secure");
@@ -183,6 +179,19 @@ public final class AuroraWebViewProviderTest {
             public Object getSystemService(String name) { return null; }
         };
         context.getResources().getDisplayMetrics().density = 2;
+        Native.nativeUi = false;
+        resetNativeUi();
+        try {
+            TestView androidOnlyView = new TestView(context);
+            int androidOnlyId = ((AuroraWebViewSession.Owner) androidOnlyView.getWebViewProvider())
+                    .auroraWebViewSession().id();
+            check(androidOnlyId > 0 && Native.webViewOpenId == androidOnlyId,
+                    "Android elements only did not open an Aurora WebView session");
+            androidOnlyView.destroy();
+        } finally {
+            Native.nativeUi = true;
+            resetNativeUi();
+        }
         AuroraWebViewFactoryProvider factory = new AuroraWebViewFactoryProvider();
         check(factory.getGeolocationPermissions() != null && factory.getWebStorage() != null
                 && factory.getWebViewDatabase(context) != null && factory.getWebIconDatabase() != null

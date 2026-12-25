@@ -48,6 +48,9 @@ struct mg_jobj {
     u8 kind;
     bool permanent;                    /* a class, a singleton: never freed */
     bool dvm;                          /* made by the Dalvik runtime (dvm/): its class, monitor and contents follow this struct */
+    /* The collector's flags of a runtime object (MG_JOBJ_*, dvm/mg_dvm_internal.h), in what was padding: set by atomic
+       operations on the word they share with the three before, which do not change once the object is made. */
+    volatile u8 gc;
     mg_jclass *cls;
     union {
         struct { char *utf8; u16 *u16; i32 len16; } str;
@@ -84,6 +87,13 @@ mg_jclass *mg_jni_class(const char *name, const char *super);
 const char *mg_jni_class_name(const mg_jobj *o);
 
 void *mg_jni_vm(void);                 /* JavaVM * */
+/*
+ * The JNIEnv and JavaVM functions' stubs, which an app may hook as ART's functions (mg_jni.c): where they are, false where
+ * the tables hold the core's own functions. For the tests: mg_jni_stubs_for_tests(false) puts the core's functions in the
+ * tables, (true) the stubs again.
+ */
+bool mg_jni_stubs(const void **lo, size_t *size);
+void mg_jni_stubs_for_tests(bool on);
 void *mg_jni_env(void);                /* JNIEnv * */
 
 mg_jobj *mg_jni_new_object(const char *cls);
@@ -101,6 +111,9 @@ mg_jobj *mg_jni_new_object_array(const char *element_class, u32 len);
 mg_jobj *mg_jni_new_direct_buffer(void *address, i64 capacity);
 mg_jobj *mg_jni_class_object(const char *name);    /* the jclass */
 mg_jobj *mg_jni_ref(mg_jobj *o);
+/* An object of the runtime's given to native code as an answer (a local reference): what a JNI call that answers an object does
+   with it, for a function of the system's libraries that answers one (AHardwareBuffer_toHardwareBuffer). */
+mg_jobj *mg_jni_local(mg_jobj *o);
 void mg_jni_unref(mg_jobj *o);
 
 void mg_jni_set_static(const char *cls, const char *name, char kind, mg_jvalue v);
@@ -145,6 +158,13 @@ mg_jvalue mg_jni_call_native(void *fn, mg_jobj *self_or_class, const char *sig, 
 /* The same under a guard: a fault in the native code beyond the layer's repair ends the call (*faulted true, the value 0)
    instead of the app (mg_jni.c). */
 mg_jvalue mg_jni_call_native_guarded(void *fn, mg_jobj *self_or_class, const char *sig, const mg_jvalue *args, bool *faulted);
+/*
+ * exit, _exit or exit_group made under such a guard ends that call as a fault does, not the app (mg_jni.c): the buffer
+ * to go back to, the thread marked; NULL where there is none. And whether the calling thread's last guarded call was
+ * ended so, with its status (the mark cleared).
+ */
+mg_addr *mg_jni_exit_guard(int status, const char *how);
+bool mg_jni_guard_exited(int *status);
 
 #ifdef __cplusplus
 }

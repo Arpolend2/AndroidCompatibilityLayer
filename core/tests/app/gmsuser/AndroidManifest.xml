@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A client of Google Play services in a process of their own (the flag gms-process; tools/gms-process-apps.sh): their
+  stand-in (gmsstand, package com.google.android.gms) runs in its own process, and this app reaches it as an app reaches
+  theirs. Its result is the line "GmsUser: PASS" or "GmsUser: FAIL ...".
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.gmsuser" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <application android:label="@string/app_name">
+        <meta-data android:name="com.google.android.gms.version" android:value="12451000" />
+        <activity android:name=".Main" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

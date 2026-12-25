@@ -4,7 +4,7 @@ package android.credentials;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CredentialOption implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.credentials.CredentialOption.class);
     public static final java.lang.String SUPPORTED_ELEMENT_KEYS = "android.credentials.GetCredentialOption.SUPPORTED_ELEMENT_KEYS";
     public CredentialOption(java.lang.String p0, android.os.Bundle p1, android.os.Bundle p2, boolean p3) {}
     public int describeContents() { return 0; }
@@ -13,7 +13,7 @@ public final class CredentialOption implements android.os.Parcelable {
     public android.os.Bundle getCredentialRetrievalData() { return (android.os.Bundle) meglerProps.get("CredentialRetrievalData"); }
     public java.lang.String getType() { return (java.lang.String) meglerProps.get("Type"); }
     public boolean isSystemProviderRequired() { return (meglerProps.get("SystemProviderRequired") instanceof Boolean ? (Boolean) meglerProps.get("SystemProviderRequired") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CredentialOption() { this((java.lang.String) null, (android.os.Bundle) null, (android.os.Bundle) null, (boolean) false); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

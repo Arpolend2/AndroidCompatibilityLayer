@@ -4,12 +4,12 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SelectRangeGesture extends android.view.inputmethod.PreviewableHandwritingGesture implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.SelectRangeGesture.class);
     public int describeContents() { return 0; }
     public int getGranularity() { return (meglerProps.get("Granularity") instanceof Integer ? (Integer) meglerProps.get("Granularity") : 0); }
     public android.graphics.RectF getSelectionEndArea() { return (android.graphics.RectF) meglerProps.get("SelectionEndArea"); }
     public android.graphics.RectF getSelectionStartArea() { return (android.graphics.RectF) meglerProps.get("SelectionStartArea"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SelectRangeGesture() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

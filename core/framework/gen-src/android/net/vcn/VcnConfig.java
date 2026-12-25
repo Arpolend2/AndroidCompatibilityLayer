@@ -4,7 +4,7 @@ package android.net.vcn;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VcnConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.vcn.VcnConfig.class);
     public VcnConfig(android.os.PersistableBundle p0) {}
     public int describeContents() { return 0; }
     public java.util.Set getGatewayConnectionConfigs() { return (meglerProps.get("GatewayConnectionConfigs") != null ? (java.util.Set) meglerProps.get("GatewayConnectionConfigs") : new java.util.HashSet()); }
@@ -12,7 +12,7 @@ public final class VcnConfig implements android.os.Parcelable {
     public java.util.Set getRestrictedUnderlyingNetworkTransports() { return (meglerProps.get("RestrictedUnderlyingNetworkTransports") != null ? (java.util.Set) meglerProps.get("RestrictedUnderlyingNetworkTransports") : new java.util.HashSet()); }
     public boolean isTestModeProfile() { return (meglerProps.get("TestModeProfile") instanceof Boolean ? (Boolean) meglerProps.get("TestModeProfile") : false); }
     public android.os.PersistableBundle toPersistableBundle() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     VcnConfig() { this((android.os.PersistableBundle) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

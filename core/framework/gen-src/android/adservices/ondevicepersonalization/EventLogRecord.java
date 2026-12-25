@@ -4,7 +4,7 @@ package android.adservices.ondevicepersonalization;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class EventLogRecord implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.ondevicepersonalization.EventLogRecord.class);
     public int describeContents() { return 0; }
     public android.content.ContentValues getData() { return (android.content.ContentValues) meglerProps.get("Data"); }
     public android.adservices.ondevicepersonalization.RequestLogRecord getRequestLogRecord() { return (android.adservices.ondevicepersonalization.RequestLogRecord) meglerProps.get("RequestLogRecord"); }
@@ -12,7 +12,7 @@ public final class EventLogRecord implements android.os.Parcelable {
     public java.time.Instant getTime() { return (java.time.Instant) meglerProps.get("Time"); }
     public long getTimeMillis() { return (meglerProps.get("TimeMillis") instanceof Long ? (Long) meglerProps.get("TimeMillis") : 0L); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected EventLogRecord() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

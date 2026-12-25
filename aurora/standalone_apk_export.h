@@ -25,6 +25,7 @@ public:
     megler_system_host host();
     QString appsDir() const;
     QString error() const { return m_error; }
+    bool hasPendingRequests();
     static QString takeNext(const QString &sharedRoot, QString *error);
     static bool removeClaimed(const QString &sharedRoot, const QString &path, QString *error);
 
@@ -43,8 +44,8 @@ private:
     static bool MEGLER_CB openImage(void *, unsigned, const char *, const char *);
     void processRequest(const QString &path, const QString &name);
     void processLaunch(const QString &package, const QString &activity, const StandaloneLaunchResultPtr &state);
-    void reportFailure(const QString &name, const QString &message);
-    void reportResult(const QString &name, bool success, const QString &message);
+    bool reportResult(const QString &name, bool success, const QString &message);
+    void finishRequest(const QString &name, bool success, const QString &message);
     void refreshLibrary();
 
     QString m_dataRoot;
@@ -58,6 +59,7 @@ private:
     QMutex m_mutex;
     bool m_busy = false;
     QSet<QString> m_pendingRequests;
+    QSet<QString> m_waitingForAcknowledgement;
     bool m_libraryPending = false;
     bool m_libraryWarned = false;
 };

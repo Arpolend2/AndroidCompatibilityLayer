@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CellSignalStrengthCdma extends android.telephony.CellSignalStrength implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.CellSignalStrengthCdma.class);
     public CellSignalStrengthCdma() { super(); }
     public CellSignalStrengthCdma(int p0, int p1, int p2, int p3, int p4) { super(); }
     public CellSignalStrengthCdma(android.telephony.CellSignalStrengthCdma p0) { super(); }
@@ -30,7 +30,7 @@ public final class CellSignalStrengthCdma extends android.telephony.CellSignalSt
     public void setEvdoEcio(int p0) { meglerProps.put("EvdoEcio", Integer.valueOf(p0)); }
     public void setEvdoSnr(int p0) { meglerProps.put("EvdoSnr", Integer.valueOf(p0)); }
     public void updateLevel(android.os.PersistableBundle p0, android.telephony.ServiceState p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public boolean equals(java.lang.Object p0) { return false; }
     public int hashCode() { return 0; }
 }

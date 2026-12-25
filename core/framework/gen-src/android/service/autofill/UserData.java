@@ -4,7 +4,7 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UserData implements android.service.autofill.FieldClassificationUserData, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.UserData.class);
     public static void dumpConstraints(java.lang.String p0, java.io.PrintWriter p1) {}
     public static int getMaxCategoryCount() { return 0; }
     public static int getMaxFieldClassificationIdsSize() { return 0; }
@@ -21,7 +21,7 @@ public final class UserData implements android.service.autofill.FieldClassificat
     public android.util.ArrayMap getFieldClassificationArgs() { return (android.util.ArrayMap) meglerProps.get("FieldClassificationArgs"); }
     public java.lang.String getId() { return (java.lang.String) meglerProps.get("Id"); }
     public java.lang.String[] getValues() { return (java.lang.String[]) meglerProps.get("Values"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected UserData() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

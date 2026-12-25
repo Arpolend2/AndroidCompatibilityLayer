@@ -6,7 +6,7 @@ public final class PrintAttributes implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final int COLOR_MODE_COLOR = 2;
     public static final int COLOR_MODE_MONOCHROME = 1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.print.PrintAttributes.class);
     public static final int DUPLEX_MODE_LONG_EDGE = 2;
     public static final int DUPLEX_MODE_NONE = 1;
     public static final int DUPLEX_MODE_SHORT_EDGE = 4;
@@ -26,7 +26,7 @@ public final class PrintAttributes implements android.os.Parcelable {
     public void setMediaSize(android.print.PrintAttributes.MediaSize p0) { meglerProps.put("MediaSize", p0); }
     public void setMinMargins(android.print.PrintAttributes.Margins p0) { meglerProps.put("MinMargins", p0); }
     public void setResolution(android.print.PrintAttributes.Resolution p0) { meglerProps.put("Resolution", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PrintAttributes() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -749,6 +749,66 @@ public class Lib {
         return sb.toString();
     }
 
+    /* Two primes of 1024 bits, made once from a phrase (SHA-512 of it, then the next prime whose p-1 is no multiple of 65537). */
+    private static final String RSA_P = "c90fa2dbe4703c5d554a635d7f116cf5c5b05fb3d02d9494d925068dfeaf6c7f245ff92bd18b099484c3690f2aae0c089031d20d1e82259ed0d1177e8cb26de5"
+            + "1dd74492d9db2557bde9ec4347043c481e6a0173bd234fe9820a58770edf71d8100e36752a5a685a8bbc45335df6bf41b0c7002e5b8e0d8501f57b081bbb2efb";
+    private static final String RSA_Q = "d59b32678820e6fc7c6778a0b7403b873142765cc7a66b49d732e1ae73900fdbd4d0c92f89616af4d1033f5dc525780ae4501b686a28d951163c3923f362ddc1"
+            + "072fafb2cbc5d1cd334cc2948c44c0fb7d1ade5b17a39f96c6d2f27bd977c5865c0c7bb6d8f6f2c7939ba6efa5ff925f29668d8849ce706b5f048e97140f6bef";
+
+    /**
+     * RSA as apps sign their requests and wrap their keys with it (Android's key store's pairs are these keys: GitHub issue #56).
+     * On Android it is conscrypt's over BoringSSL, whose big numbers are assembly of each processor's own, so the same key must
+     * give the same answers on every one: a key of 2048 bits made from two fixed primes (BigInteger's multiply, modInverse,
+     * modPow, isProbablePrime), whose PKCS#1 v1.5 signature has no randomness in it and is the same bytes everywhere, verified
+     * and a changed message refused; a number through the key and back by modPow; and a pair made here, which signs and
+     * verifies, and encrypts and decrypts with PKCS#1 and OAEP padding.
+     */
+    public static String lib_rsa() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        BigInteger p = new BigInteger(RSA_P, 16), q = new BigInteger(RSA_Q, 16), e = BigInteger.valueOf(65537);
+        BigInteger n = p.multiply(q), phi = p.subtract(BigInteger.ONE).multiply(q.subtract(BigInteger.ONE)), d = e.modInverse(phi);
+        sb.append(n.bitLength()).append(p.isProbablePrime(64)).append(q.isProbablePrime(64)).append(n.isProbablePrime(16));
+        java.security.KeyFactory factory = java.security.KeyFactory.getInstance("RSA");
+        java.security.PrivateKey key = factory.generatePrivate(new java.security.spec.RSAPrivateCrtKeySpec(n, e, d, p, q,
+                d.mod(p.subtract(BigInteger.ONE)), d.mod(q.subtract(BigInteger.ONE)), q.modInverse(p)));
+        java.security.PublicKey pub = factory.generatePublic(new java.security.spec.RSAPublicKeySpec(n, e));
+        byte[] message = "attack at dawn, or a little later".getBytes(StandardCharsets.US_ASCII);
+        java.security.Signature sign = java.security.Signature.getInstance("SHA256withRSA");
+        sign.initSign(key);
+        sign.update(message);
+        byte[] signature = sign.sign();
+        java.security.Signature verify = java.security.Signature.getInstance("SHA256withRSA");
+        verify.initVerify(pub);
+        verify.update(message);
+        boolean verified = verify.verify(signature);
+        verify.initVerify(pub);
+        message[0] ^= 1;
+        verify.update(message);
+        sb.append(' ').append(signature.length).append(hex(signature).substring(0, 32)).append(hex(signature).substring(480)).append(verified).append(verify.verify(signature));
+        BigInteger m = new BigInteger("123456789abcdef0123456789abcdef", 16), c = m.modPow(e, n);
+        sb.append(' ').append(c.toString(16).substring(0, 24)).append(c.modPow(d, n).equals(m));
+
+        java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        java.security.KeyPair pair = generator.generateKeyPair();
+        sign.initSign(pair.getPrivate());
+        sign.update(message);
+        signature = sign.sign();
+        verify.initVerify(pair.getPublic());
+        verify.update(message);
+        sb.append(' ').append(((java.security.interfaces.RSAPublicKey) pair.getPublic()).getModulus().bitLength()).append(verify.verify(signature));
+        byte[] secret = "sixteen byte key".getBytes(StandardCharsets.US_ASCII);
+        for (String transformation : new String[] { "RSA/ECB/PKCS1Padding", "RSA/ECB/OAEPWithSHA-1AndMGF1Padding", "RSA/ECB/OAEPWithSHA-256AndMGF1Padding" }) {
+            javax.crypto.Cipher seal = javax.crypto.Cipher.getInstance(transformation);
+            seal.init(javax.crypto.Cipher.ENCRYPT_MODE, pair.getPublic());
+            byte[] sealed = seal.doFinal(secret);
+            javax.crypto.Cipher open = javax.crypto.Cipher.getInstance(transformation);
+            open.init(javax.crypto.Cipher.DECRYPT_MODE, pair.getPrivate());
+            sb.append(' ').append(sealed.length).append(java.util.Arrays.equals(secret, open.doFinal(sealed)));
+        }
+        return sb.toString();
+    }
+
     private static byte[] unhex(String text) {
         byte[] out = new byte[text.length() / 2];
         for (int i = 0; i < out.length; i++) out[i] = (byte) Integer.parseInt(text.substring(2 * i, 2 * i + 2), 16);
@@ -1240,6 +1300,7 @@ public class Lib {
         System.out.println("lib_nio=" + lib_nio());
         System.out.println("lib_security=" + lib_security());
         System.out.println("lib_crypto=" + lib_crypto());
+        System.out.println("lib_rsa=" + lib_rsa());
         System.out.println("lib_tls=" + lib_tls());
         System.out.println("lib_threads=" + lib_threads());
         System.out.println("lib_exceptions=" + lib_exceptions());

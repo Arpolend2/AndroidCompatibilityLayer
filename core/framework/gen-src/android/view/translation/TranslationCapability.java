@@ -4,7 +4,7 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TranslationCapability implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.TranslationCapability.class);
     public static final int STATE_AVAILABLE_TO_DOWNLOAD = 1;
     public static final int STATE_DOWNLOADING = 2;
     public static final int STATE_NOT_AVAILABLE = 4;
@@ -18,6 +18,6 @@ public final class TranslationCapability implements android.os.Parcelable {
     public int getSupportedTranslationFlags() { return (meglerProps.get("SupportedTranslationFlags") instanceof Integer ? (Integer) meglerProps.get("SupportedTranslationFlags") : 0); }
     public android.view.translation.TranslationSpec getTargetSpec() { return (android.view.translation.TranslationSpec) meglerProps.get("TargetSpec"); }
     public boolean isUiTranslationEnabled() { return (meglerProps.get("UiTranslationEnabled") instanceof Boolean ? (Boolean) meglerProps.get("UiTranslationEnabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TranslationCapability() { this((int) 0, (android.view.translation.TranslationSpec) null, (android.view.translation.TranslationSpec) null, (boolean) false, (int) 0); }
 }

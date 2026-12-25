@@ -4,13 +4,13 @@ package android.net.nsd;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DiscoveryRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.nsd.DiscoveryRequest.class);
     public int describeContents() { return 0; }
     public android.net.Network getNetwork() { return (android.net.Network) meglerProps.get("Network"); }
     public int getProtocolType() { return (meglerProps.get("ProtocolType") instanceof Integer ? (Integer) meglerProps.get("ProtocolType") : 0); }
     public java.lang.String getServiceType() { return (java.lang.String) meglerProps.get("ServiceType"); }
     public java.lang.String getSubtype() { return (java.lang.String) meglerProps.get("Subtype"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected DiscoveryRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,10 +4,10 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DsmccRequest extends android.media.tv.BroadcastInfoRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.DsmccRequest.class);
     public DsmccRequest(int p0, int p1, android.net.Uri p2) { super(); }
     public int describeContents() { return 0; }
     public android.net.Uri getUri() { return (android.net.Uri) meglerProps.get("Uri"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DsmccRequest() { this((int) 0, (int) 0, (android.net.Uri) null); }
 }

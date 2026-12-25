@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ApplicationStartInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.ApplicationStartInfo.class);
     public static final int LAUNCH_MODE_SINGLE_INSTANCE = 2;
     public static final int LAUNCH_MODE_SINGLE_INSTANCE_PER_TASK = 4;
     public static final int LAUNCH_MODE_SINGLE_TASK = 3;
@@ -78,6 +78,6 @@ public final class ApplicationStartInfo implements android.os.Parcelable {
     public void setStartType(int p0) { meglerProps.put("StartType", Integer.valueOf(p0)); }
     public void setStartupState(int p0) { meglerProps.put("StartupState", Integer.valueOf(p0)); }
     public boolean wasForceStopped() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ApplicationStartInfo() { this((long) 0L); }
 }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Main's step "drawable-class": a <drawable class="..."> in a layer of a <layer-list>, the app's own drawable
+     (Main.XmlDot) inflated by its own inflate with the element's colour, and a layer after it that must still be read. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@+id/class_dot">
+        <drawable
+            class="megler.test.data.Main$XmlDot"
+            android:color="#FF0080FF" />
+    </item>
+    <item android:drawable="@drawable/spinner_strip" />
+</layer-list>

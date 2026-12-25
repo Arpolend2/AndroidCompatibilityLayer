@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VpnProfileState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.VpnProfileState.class);
     public static final int STATE_CONNECTED = 2;
     public static final int STATE_CONNECTING = 1;
     public static final int STATE_DISCONNECTED = 0;
@@ -15,6 +15,6 @@ public final class VpnProfileState implements android.os.Parcelable {
     public int getState() { return (meglerProps.get("State") instanceof Integer ? (Integer) meglerProps.get("State") : 0); }
     public boolean isAlwaysOn() { return (meglerProps.get("AlwaysOn") instanceof Boolean ? (Boolean) meglerProps.get("AlwaysOn") : false); }
     public boolean isLockdownEnabled() { return (meglerProps.get("LockdownEnabled") instanceof Boolean ? (Boolean) meglerProps.get("LockdownEnabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     VpnProfileState() { this((int) 0, (java.lang.String) null, (boolean) false, (boolean) false); }
 }

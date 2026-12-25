@@ -4,7 +4,7 @@ package android.net.wifi.hotspot2.pps;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class HomeSp implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.hotspot2.pps.HomeSp.class);
     public HomeSp() {}
     public HomeSp(android.net.wifi.hotspot2.pps.HomeSp p0) {}
     public int describeContents() { return 0; }
@@ -28,5 +28,5 @@ public final class HomeSp implements android.os.Parcelable {
     public void setOtherHomePartnersList(java.util.Collection p0) { meglerProps.put("OtherHomePartnersList", p0); }
     public void setRoamingConsortiumOis(long[] p0) { meglerProps.put("RoamingConsortiumOis", p0); }
     public boolean validate() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

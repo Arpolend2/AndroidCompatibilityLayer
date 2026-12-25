@@ -1,0 +1,309 @@
+From f4bae9f44368d9174b2cc51e88f0aaecc9b4332c Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Fri, 27 Nov 2026 20:19:00 +0700
+Subject: [PATCH] wgl: optional private heap for Mesa allocations
+
+FD_MESA_HEAP=1 or %TEMP%\fd_mesa_heap.on puts malloc/calloc/realloc/free
+of libgallium_wgl.dll on a HeapCreate'd LFH heap so Mesa threads stop
+contending with the application on the process heap. Blocks carry an
+8-byte tagged header; untagged pointers (UCRT allocations) still go to
+the UCRT heap. Off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/targets/wgl/wgl_heap_count.c | 221 +++++++++++++++++------
+ 1 file changed, 166 insertions(+), 55 deletions(-)
+
+diff --git a/src/gallium/targets/wgl/wgl_heap_count.c b/src/gallium/targets/wgl/wgl_heap_count.c
+index d7379d7..dcf9c49 100644
+--- a/src/gallium/targets/wgl/wgl_heap_count.c
++++ b/src/gallium/targets/wgl/wgl_heap_count.c
+@@ -2,16 +2,26 @@
+  * Copyright © 2026
+  * SPDX-License-Identifier: MIT
+  *
+- * Dem byte do chinh libgallium_wgl.dll cap phat (thong ke bo nho d3dkmt).
++ * malloc/calloc/realloc/free/_strdup cua libgallium_wgl.dll.
+  *
+  * CRT tinh (/MT) nen khong dung _CrtSetAllocHook duoc; thay vao do file nay
+- * dinh nghia malloc/calloc/realloc/free/_strdup. Day la object truc tiep cua
+- * DLL nen linker lay ban nay truoc khi xet libucrt.lib (moi ham UCRT nam o
+- * object rieng). Cap phat that van qua _*_base cua UCRT (cung heap process),
+- * nen con tro di qua lai giua module khac khong bi hong; chi so dem co the
+- * lech nhe khi module khac giai phong khoi cua ta hoac nguoc lai.
+- * Khong dem: _aligned_malloc (UCRT goi thang _malloc_base), operator new cua
+- * C++ trong DLL nay neu khong di qua malloc.
++ * dinh nghia cac ham tren. Day la object truc tiep cua DLL nen linker lay ban
++ * nay truoc khi xet libucrt.lib (moi ham UCRT nam o object rieng).
++ *
++ * Hai chuc nang, quyet dinh mot lan o lan cap phat dau tien (chi dung API
++ * kernel32, khong goi malloc cua CRT):
++ *
++ * 1. Heap rieng (FD_MESA_HEAP=1 hoac file %TEMP%\fd_mesa_heap.on; mac dinh
++ *    tat): Mesa cap phat tu HeapCreate rieng thay vi heap process cua UCRT,
++ *    nen khong tranh khoa heap voi cac thread cua game. Moi khoi co header
++ *    8 byte (magic ^ dia chi) de free/realloc nhan ra khoi cua ta; khoi
++ *    khong co magic (do UCRT cap: _dupenv_s, ...) di qua _free_base /
++ *    _realloc_base nhu cu. UCRT khong tu free con tro cua nguoi dung (Mesa
++ *    khong dung _msize/_recalloc/_expand). _aligned_malloc van o heap UCRT
++ *    (UCRT goi thang _malloc_base, cap/giai phong khep kin).
++ *
++ * 2. Dem byte (FD_MESA_MALLOC_STATS=1; mac dinh tat vi ton HeapSize + atomic
++ *    moi lan cap phat).
+  */
+ 
+ #include <windows.h>
+@@ -30,33 +40,103 @@ static volatile LONG64 heap_bytes;
+ static volatile LONG heap_blocks;
+ static volatile LONG64 heap_peak;
+ 
+-/* Dem ton them HeapSize + atomic moi lan cap phat (~vai % CPU luong GL):
+- * mac dinh tat, FD_MESA_MALLOC_STATS=1 de bat. Quyet dinh mot lan o lan cap
+- * phat dau tien (GetEnvironmentVariableA khong goi malloc cua CRT).
+- */
+-static volatile LONG stats_state;   /* 0 chua biet, 1 tat, 2 bat */
++enum { M_STATS = 1, M_PRIVATE = 2, M_KNOWN = 4 };
++static volatile LONG mode;
++static HANDLE priv_heap;
+ 
+-static inline bool
+-stats_on(void)
++#define HDR 8u
++#define MAGIC 0x4d65534bu   /* "MeSK" */
++
++static bool
++env_on(const char *name, int *out)
+ {
+-   LONG st = stats_state;
+-   if (st == 0) {
+-      char v[4] = { 0 };
+-      DWORD n = GetEnvironmentVariableA("FD_MESA_MALLOC_STATS", v, sizeof(v));
+-      st = (n > 0 && n < sizeof(v) && v[0] != '0') ? 2 : 1;
+-      InterlockedCompareExchange(&stats_state, st, 0);
+-      st = stats_state;
++   char v[4] = { 0 };
++   DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
++   if (n == 0 || n >= sizeof(v))
++      return false;
++   *out = v[0] != '0';
++   return true;
++}
++
++static LONG
++mode_get(void)
++{
++   LONG m = mode;
++   if (m & M_KNOWN)
++      return m;
++
++   int on = 0;
++   LONG nm = M_KNOWN;
++   if (env_on("FD_MESA_MALLOC_STATS", &on) && on)
++      nm |= M_STATS;
++
++   bool priv = false;
++   if (env_on("FD_MESA_HEAP", &on)) {
++      priv = on;
++   } else {
++      char p[MAX_PATH];
++      DWORD n = GetTempPathA(MAX_PATH, p);
++      if (n && n < MAX_PATH - 20) {
++         memcpy(p + n, "fd_mesa_heap.on", 16);
++         priv = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++      }
++   }
++   if (priv) {
++      HANDLE h = HeapCreate(0, 0, 0);
++      if (h) {
++         ULONG lfh = 2;
++         HeapSetInformation(h, HeapCompatibilityInformation, &lfh, sizeof(lfh));
++         if (InterlockedCompareExchangePointer((PVOID volatile *)&priv_heap,
++                                               h, NULL) != NULL)
++            HeapDestroy(h);   /* thread khac da tao */
++         nm |= M_PRIVATE;
++      }
+    }
+-   return st == 2;
++   InterlockedCompareExchange(&mode, nm, 0);
++   m = mode;
++   if (m == nm && (m & M_PRIVATE))
++      OutputDebugStringA("mesa: private heap on\n");
++   return m;
++}
++
++/* ---- heap rieng ---- */
++
++static inline uint32_t
++tag_of(void *user)
++{
++   return MAGIC ^ (uint32_t)(uintptr_t)user;
++}
++
++static inline void *
++priv_wrap(void *base)
++{
++   if (!base)
++      return NULL;
++   char *u = (char *)base + HDR;
++   ((uint32_t *)base)[0] = tag_of(u);
++   ((uint32_t *)base)[1] = 0;
++   return u;
++}
++
++static inline bool
++priv_owns(void *user)
++{
++   return user && ((uint32_t *)user)[-2] == tag_of(user);
++}
++
++static inline size_t
++blk_size(void *user, bool priv)
++{
++   return priv ? HeapSize(priv_heap, 0, (char *)user - HDR) - HDR
++               : _msize_base(user);
+ }
+ 
++/* ---- dem ---- */
++
+ static inline void
+-heap_add(void *p)
++heap_add(size_t n)
+ {
+-   if (!p)
+-      return;
+-   LONG64 n = (LONG64)_msize_base(p);
+-   LONG64 b = InterlockedExchangeAdd64(&heap_bytes, n) + n;
++   LONG64 b = InterlockedExchangeAdd64(&heap_bytes, (LONG64)n) + (LONG64)n;
+    InterlockedIncrement(&heap_blocks);
+    LONG64 pk = heap_peak;
+    while (b > pk) {
+@@ -68,60 +148,91 @@ heap_add(void *p)
+ }
+ 
+ static inline void
+-heap_sub(void *p)
++heap_sub(size_t n)
+ {
+-   if (!p)
+-      return;
+-   InterlockedExchangeAdd64(&heap_bytes, -(LONG64)_msize_base(p));
++   InterlockedExchangeAdd64(&heap_bytes, -(LONG64)n);
+    InterlockedDecrement(&heap_blocks);
+ }
+ 
++/* ---- API ---- */
++
+ void *__cdecl
+ malloc(size_t size)
+ {
+-   void *p = _malloc_base(size);
+-   if (stats_on())
+-      heap_add(p);
++   LONG m = mode_get();
++   void *p;
++   if (m & M_PRIVATE) {
++      if (size > SIZE_MAX - HDR)
++         return NULL;
++      p = priv_wrap(HeapAlloc(priv_heap, 0, size + HDR));
++   } else {
++      p = _malloc_base(size);
++   }
++   if (p && (m & M_STATS))
++      heap_add(blk_size(p, m & M_PRIVATE));
+    return p;
+ }
+ 
+ void *__cdecl
+ calloc(size_t count, size_t size)
+ {
+-   void *p = _calloc_base(count, size);
+-   if (stats_on())
+-      heap_add(p);
++   LONG m = mode_get();
++   void *p;
++   if (m & M_PRIVATE) {
++      if (size && count > (SIZE_MAX - HDR) / size)
++         return NULL;
++      p = priv_wrap(HeapAlloc(priv_heap, HEAP_ZERO_MEMORY, count * size + HDR));
++   } else {
++      p = _calloc_base(count, size);
++   }
++   if (p && (m & M_STATS))
++      heap_add(blk_size(p, m & M_PRIVATE));
+    return p;
+ }
+ 
++void __cdecl
++free(void *block)
++{
++   if (!block)
++      return;
++   LONG m = mode_get();
++   bool priv = (m & M_PRIVATE) && priv_owns(block);
++   if (m & M_STATS)
++      heap_sub(blk_size(block, priv));
++   if (priv) {
++      ((uint32_t *)block)[-2] = 0;   /* free hai lan khong bi nhan nham */
++      HeapFree(priv_heap, 0, (char *)block - HDR);
++   } else {
++      _free_base(block);
++   }
++}
++
+ void *__cdecl
+ realloc(void *block, size_t size)
+ {
+    if (!block)
+       return malloc(size);
+-   if (!stats_on())
+-      return _realloc_base(block, size);
+    if (size == 0) {
+-      heap_sub(block);
+-      _free_base(block);
++      free(block);
+       return NULL;
+    }
+-   size_t old = _msize_base(block);
+-   void *p = _realloc_base(block, size);
+-   if (p)
++   LONG m = mode_get();
++   bool priv = (m & M_PRIVATE) && priv_owns(block);
++   size_t old = (m & M_STATS) ? blk_size(block, priv) : 0;
++   void *p;
++   if (priv) {
++      if (size > SIZE_MAX - HDR)
++         return NULL;
++      p = priv_wrap(HeapReAlloc(priv_heap, 0, (char *)block - HDR, size + HDR));
++   } else {
++      p = _realloc_base(block, size);
++   }
++   if (p && (m & M_STATS))
+       InterlockedExchangeAdd64(&heap_bytes,
+-                               (LONG64)_msize_base(p) - (LONG64)old);
++                               (LONG64)blk_size(p, priv) - (LONG64)old);
+    return p;
+ }
+ 
+-void __cdecl
+-free(void *block)
+-{
+-   if (stats_on())
+-      heap_sub(block);
+-   _free_base(block);
+-}
+-
+ char *__cdecl
+ _strdup(const char *s)
+ {
+@@ -138,7 +249,7 @@ _strdup(const char *s)
+ void
+ wgl_heap_count_get(int64_t *bytes, int64_t *peak, int32_t *blocks)
+ {
+-   if (!stats_on()) {
++   if (!(mode_get() & M_STATS)) {
+       *bytes = *peak = -1;
+       *blocks = -1;
+       return;
+-- 
+2.35.1.windows.2
+

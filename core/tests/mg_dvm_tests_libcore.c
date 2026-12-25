@@ -263,6 +263,131 @@ static void test_in_memory_dex(const char *fixtures)
     CHECK_INT(call("t/FromMemory", "answer", "()I").i, 42);
 }
 
+#if MG_GUEST_CODE
+/* The class `name` of `loader`, its static answer() called: what it answered, -1 where it was not found. */
+static i32 answer_of(mg_jobj *loader, const char *name, const char *internal)
+{
+    mg_jobj *cls;
+    memset(A, 0, sizeof(A));
+    A[0].l = mg_dvm_new_string(name);
+    cls = loader ? vcall(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;").l : NULL;
+    if (!cls || strcmp(thrown(), "")) return -1;
+    memset(A, 0, sizeof(A));
+    return call(internal, "answer", "()I").i;
+}
+
+/*
+ * DEX files the app opens, through libart.so's art::DexFileLoader::OpenCommon with a protector's hook on it, as AppGuard
+ * (Ark ReCode's) puts one there (core/tests/guest/t_art.cpp): ART 9's entry points found as AppGuard finds them, in the
+ * file maps names; OpenCommon hooked inline. Then s.dex handed over in memory enciphered (each byte XORed with the hook's
+ * key): the hook sees it -- "Anonymous-DexFile@<begin>-<end>", location checksum 0, as ART 9 names one -- deciphers it into
+ * a buffer of its own and opens that through the original, and the class loads from the art::DexFile it handed back,
+ * whose bytes are the hook's. f.dex by its path (a DexClassLoader): the hook sees the path and the header's checksum, and
+ * the class loads. ArtDexFileLoader::Open called as an app's code calls it: through OpenCommon, the hook sees it. And what
+ * a DEX file's open through libart.so costs against the core's own.
+ */
+static void test_dex_opens_hooked(const char *fixtures, const char *guest_dir, const char *scratch)
+{
+    enum { KEY = 0x5a, OPENS = 500 };
+    char *path;
+    u8 *sealed, *plain;
+    size_t sealed_size = 0, plain_size = 0, i, n = 0;
+    mg_lib *lib;
+    mg_jobj *array, *buffer, *parent, *loader;
+    const void *art;
+    say("DEX files the app opens, through libart.so's OpenCommon with a protector's hook on it (as AppGuard's)");
+    if (!mg_ld_find_runtime_lib("libart.so")) {
+        say("  (no libart.so of the system's: tools/build-guest.sh copies it beside libc.so)");
+        return;
+    }
+    mg_ld_add_search_dir(guest_dir);
+    lib = mg_ld_load("libt_art.so");
+    CHECK(lib && mg_ld_init(lib));
+    if (!lib) return;
+#define ART_FN(type, name) MG_GFN(type, mg_ld_sym(lib, name))
+    CHECK_INT(ART_FN(int (*)(void), "t_art_symbols")(), 0);
+    CHECK_INT(ART_FN(int (*)(int), "t_art_hook")(KEY), 0);
+    parent = call("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;").l;
+
+    /* In memory, enciphered. */
+    path = mg_sprintf("%s/s.dex", fixtures);
+    sealed = (u8 *)mg_file_read_all(path, &sealed_size);
+    free(path);
+    CHECK(sealed != NULL && !mg_dvm_class_exists("t/Sealed"));
+    if (sealed) {
+        array = mg_dvm_new_array("[B", (i32)sealed_size);
+        for (i = 0; array && i < sealed_size; i++) ((u8 *)array->u.arr.data)[i] = (u8)(sealed[i] ^ KEY);
+        memset(A, 0, sizeof(A));
+        A[0].l = array;
+        buffer = call("java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;").l;
+        memset(A, 0, sizeof(A));
+        A[0].l = buffer;
+        A[1].l = parent;
+        loader = buffer ? mg_dvm_new("dalvik/system/InMemoryDexClassLoader", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V", A) : NULL;
+        CHECK_STR(thrown(), "");
+        CHECK_INT(ART_FN(int (*)(void), "t_art_calls")(), 1);
+        CHECK(!strncmp(ART_FN(const char *(*)(void), "t_art_location")(), "Anonymous-DexFile@", 18));
+        CHECK_INT(ART_FN(size_t (*)(void), "t_art_size")(), sealed_size);
+        CHECK_INT(ART_FN(unsigned (*)(void), "t_art_checksum")(), 0);
+        CHECK_INT(ART_FN(int (*)(void), "t_art_deciphered")(), 1);
+        art = ART_FN(const void *(*)(void), "t_art_returned")();
+        CHECK(art && mg_dvm_art_dexfile_bytes(art, &n) == ART_FN(const void *(*)(void), "t_art_plain")() && n == sealed_size);
+        CHECK_INT(answer_of(loader, "t.Sealed", "t/Sealed"), 44);
+        free(sealed);
+    }
+
+    /* By its path. */
+    path = mg_sprintf("%s/f.dex", fixtures);
+    plain = (u8 *)mg_file_read_all(path, &plain_size);
+    free(path);
+    path = mg_sprintf("%s/f.dex", scratch);
+    mg_path_mkdirs(scratch);
+    CHECK(plain && mg_file_write_all(path, plain, plain_size));
+    free(path);
+    mg_fs_mount("/scratch-java", scratch);
+    if (plain) {
+        memset(A, 0, sizeof(A));
+        A[0].l = mg_dvm_new_string("/scratch-java/f.dex");
+        A[3].l = parent;
+        loader = mg_dvm_new("dalvik/system/DexClassLoader", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V", A);
+        CHECK_STR(thrown(), "");
+        CHECK_INT(ART_FN(int (*)(void), "t_art_calls")(), 2);
+        CHECK_STR(ART_FN(const char *(*)(void), "t_art_location")(), "/scratch-java/f.dex");
+        CHECK_INT(ART_FN(size_t (*)(void), "t_art_size")(), plain_size);
+        CHECK_INT(ART_FN(unsigned (*)(void), "t_art_checksum")(), mg_dvm_rd32(plain + 8));
+        CHECK_INT(ART_FN(int (*)(void), "t_art_deciphered")(), 1);
+        CHECK_INT(answer_of(loader, "t.FromFile", "t/FromFile"), 43);
+
+        /* ArtDexFileLoader::Open from an app's code. */
+        art = ART_FN(const void *(*)(const void *, size_t, const char *), "t_art_loader_open")(plain, plain_size, "t_art");
+        CHECK(art && mg_dvm_art_dexfile_bytes(art, &n) == plain && n == plain_size);
+        CHECK_INT(ART_FN(int (*)(void), "t_art_calls")(), 3);
+        CHECK_STR(ART_FN(const char *(*)(void), "t_art_location")(), "t_art");
+    }
+    CHECK_INT(ART_FN(int (*)(void), "t_art_unhook")(), 0);
+
+    /* What an open costs: through libart.so's OpenCommon (unhooked), against the core's own making of the art::DexFile. */
+    if (plain) {
+        void *(*own)(const u8 *, size_t, const char *, size_t, u32) =
+            (void *(*)(const u8 *, size_t, const char *, size_t, u32))mg_dvm_art_private("art_open_common");
+        u64 t0, t1, t2;
+        int ok_art = 0, ok_own = 0, k;
+        t0 = mg_time_monotonic_ns();
+        for (k = 0; k < OPENS; k++) ok_art += mg_dvm_art_open(plain, plain_size, "/scratch-java/f.dex", 0) != NULL;
+        t1 = mg_time_monotonic_ns();
+        for (k = 0; own && k < OPENS; k++) ok_own += own(plain, plain_size, "/scratch-java/f.dex", 19, 0) != NULL;
+        t2 = mg_time_monotonic_ns();
+        CHECK(ok_art == OPENS && ok_own == OPENS);
+        CHECK_INT(ART_FN(int (*)(void), "t_art_calls")(), 3);
+        /* (The art::DexFile objects of those opens are kept, as ART keeps a DEX file it opened: 1000 of some 100 bytes.) */
+        say("  a DEX file's open through libart.so's OpenCommon %.2f us, the core's own art::DexFile %.2f us (%d of each; %u bytes)",
+            (double)(t1 - t0) / OPENS / 1000.0, (double)(t2 - t1) / OPENS / 1000.0, (int)OPENS, (unsigned)plain_size);
+    }
+#undef ART_FN
+    free(plain);
+}
+#endif
+
 /*
  * What the interpreter does in place of a call (its intrinsics, the trivial methods) is what the call does, at the edges
  * too: bench.Edges.run() reports each case, first as the interpreter runs it and then with every instruction watched (a
@@ -314,10 +439,27 @@ void test_libcore(const mg_dvm_test_config *config, u64 started_ns, const mg_dvm
         CHECK_INT(registered, 569);
         CHECK_INT(unknown, 0);
     }
-    /* The two programs' own classes, after the boot class path. */
+    /*
+     * The two programs' own classes, after the boot class path. The second's (lib.dex) from an APK that stores it, as an app's
+     * are, viewed once its first class is linked and then without its code wherever the host can leave a stretch of it out
+     * (mg_dvm_dex.c, "The code left out of a DEX file's view"): every method of that program is run, compiled, and throws and
+     * catches from a copy of its code item.
+     */
     for (ran = 0; ran < 2; ran++) {
         char *dex = mg_sprintf("%s/%s", fixtures, ran ? "lib.dex" : "d8t.dex");
-        CHECK(mg_dvm_add_dex_file(dex));
+        size_t size = 0, at = 0;
+        u8 *bytes = ran && scratch ? mg_file_read_all(dex, &size) : NULL;
+        char *apk = bytes ? mg_sprintf("%s/lib-code-out.apk", scratch) : NULL;
+        if (apk) {
+            mg_path_mkdirs(scratch);
+            CHECK(write_stored_apk(apk, "classes.dex", bytes, size, &at));
+            mg_dvm_dex_set_code_out(1);
+            CHECK_INT(mg_dvm_add_apk(apk), 1);
+        } else {
+            CHECK(mg_dvm_add_dex_file(dex));
+        }
+        free(apk);
+        free(bytes);
         free(dex);
     }
 
@@ -405,8 +547,29 @@ void test_libcore(const mg_dvm_test_config *config, u64 started_ns, const mg_dvm
     }
     t0 = mg_time_monotonic_ns();
     run_expected(fixtures, "lib-expected.txt", "lib-android.txt", "d8t/Lib", natives ? NULL : "lib_", &ran, &skipped);
-    CHECK_INT(ran + skipped, 19);
-    if (skipped) say("  (%d of its 19 tests left out: they need libcore's native libraries)", skipped);
+    CHECK_INT(ran + skipped, 20);
+    if (skipped) say("  (%d of its 20 tests left out: they need libcore's native libraries)", skipped);
+    if (scratch) {
+        /*
+         * Its file was viewed without its code where the host's granularity leaves a stretch of its 25 KB of code out (a page
+         * here; Windows' 64 KB is more than it has): the methods' code items copied, their line numbers read through the copy.
+         */
+        u64 left_out = 0, copied = 0;
+        u32 files = 0;
+        mg_dvm_class *lib = mg_dvm_find_class("d8t/Lib");
+        mg_dvm_method *m = lib ? mg_dvm_find_method(lib, "pure_lists", "()Ljava/lang/String;", true) : NULL;
+        mg_dvm_dex_code_out(&left_out, &copied, &files);
+        say("  lib.dex from its APK: %u file(s) viewed without their code, %u KB of it left out, %u KB copied for the methods linked",
+            (unsigned)files, (unsigned)(left_out >> 10), (unsigned)(copied >> 10));
+        CHECK(m && mg_dvm_code_item(m) && m->insns);
+        if (MG_VIEW_GRANULE < 16384) {
+            CHECK(files >= 1 && left_out >= MG_VIEW_GRANULE && copied > 0);
+            CHECK(m && m->cls->dex->hole_hi > m->cls->dex->hole_lo && (mg_dvm_code_item(m) < m->cls->dex->b || mg_dvm_code_item(m) >= m->cls->dex->b + m->cls->dex->size));
+            CHECK(m && mg_dvm_dex_line(m, 0) > 0);
+            CHECK(m && mg_dvm_code_end(m) > mg_dvm_code_item(m) && mg_dvm_code_end(m) <= mg_dvm_code_item(m) + 16 + 2 * (size_t)m->ninsns + 8 * (size_t)m->ntries + 4096);
+        }
+        mg_dvm_dex_set_code_out(-1);
+    }
     if (natives) {
         /* java.nio.file's native half is in no table: libopenjdk exports it as Java_sun_nio_fs_... and it is found by those names. */
         mg_jni_native_counts(&registered, &unknown, &by_name);
@@ -451,6 +614,10 @@ void test_libcore(const mg_dvm_test_config *config, u64 started_ns, const mg_dvm
     test_locale();
     /* (InMemoryDexClassLoader goes through java.io, whose native half is libcore's.) */
     if (natives) test_in_memory_dex(fixtures);
+#if MG_GUEST_CODE
+    /* (And through libart.so's OpenCommon with a protector's hook on it, from guest code.) */
+    if (natives && config->guest_dir && scratch) test_dex_opens_hooked(fixtures, config->guest_dir, scratch);
+#endif
     test_in_place(fixtures);
     /* The interpreter's speed on this machine, said and not checked: so the phone's Self-test brings the phone's own numbers. */
     say("the interpreter's benchmark (printed, not checked)");

@@ -4,13 +4,13 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SignalStrengthUpdateRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.SignalStrengthUpdateRequest.class);
     public int describeContents() { return 0; }
     public android.os.IBinder getLiveToken() { return (android.os.IBinder) meglerProps.get("LiveToken"); }
     public java.util.Collection getSignalThresholdInfos() { return (meglerProps.get("SignalThresholdInfos") != null ? (java.util.Collection) meglerProps.get("SignalThresholdInfos") : new java.util.ArrayList()); }
     public boolean isReportingRequestedWhileIdle() { return (meglerProps.get("ReportingRequestedWhileIdle") instanceof Boolean ? (Boolean) meglerProps.get("ReportingRequestedWhileIdle") : false); }
     public boolean isSystemThresholdReportingRequestedWhileIdle() { return (meglerProps.get("SystemThresholdReportingRequestedWhileIdle") instanceof Boolean ? (Boolean) meglerProps.get("SystemThresholdReportingRequestedWhileIdle") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SignalStrengthUpdateRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

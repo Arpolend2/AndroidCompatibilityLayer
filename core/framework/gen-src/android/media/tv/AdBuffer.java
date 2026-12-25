@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdBuffer implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.AdBuffer.class);
     public AdBuffer(int p0, java.lang.String p1, android.os.SharedMemory p2, int p3, int p4, long p5, int p6) {}
     public static android.media.tv.AdBuffer dupAdBuffer(android.media.tv.AdBuffer p0) { return new AdBuffer(); }
     public int describeContents() { return 0; }
@@ -15,6 +15,6 @@ public final class AdBuffer implements android.os.Parcelable {
     public int getOffset() { return (meglerProps.get("Offset") instanceof Integer ? (Integer) meglerProps.get("Offset") : 0); }
     public long getPresentationTimeUs() { return (meglerProps.get("PresentationTimeUs") instanceof Long ? (Long) meglerProps.get("PresentationTimeUs") : 0L); }
     public android.os.SharedMemory getSharedMemory() { return (android.os.SharedMemory) meglerProps.get("SharedMemory"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AdBuffer() { this((int) 0, (java.lang.String) null, (android.os.SharedMemory) null, (int) 0, (int) 0, (long) 0L, (int) 0); }
 }

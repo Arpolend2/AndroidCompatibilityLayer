@@ -79,12 +79,12 @@ public final class CloudMediaProviderContract {
     }
     public static final class Capabilities implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.provider.CloudMediaProviderContract.Capabilities.class);
         public int describeContents() { return 0; }
         public boolean isAlbumsAsCategoryEnabled() { return (meglerProps.get("AlbumsAsCategoryEnabled") instanceof Boolean ? (Boolean) meglerProps.get("AlbumsAsCategoryEnabled") : false); }
         public boolean isMediaCategoriesEnabled() { return (meglerProps.get("MediaCategoriesEnabled") instanceof Boolean ? (Boolean) meglerProps.get("MediaCategoriesEnabled") : false); }
         public boolean isSearchEnabled() { return (meglerProps.get("SearchEnabled") instanceof Boolean ? (Boolean) meglerProps.get("SearchEnabled") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Capabilities() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

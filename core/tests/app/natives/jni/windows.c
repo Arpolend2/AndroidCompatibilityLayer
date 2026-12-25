@@ -21,6 +21,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +39,9 @@ static int g_windows;                  /* windows handed over */
 static int g_stop, g_started;
 static volatile int g_phase;
 static pthread_t g_thread;
+/* The renderer's window surface while it has one, for surfaceChanged to ask its size (under g_lock). */
+static EGLDisplay g_egl_display;
+static EGLSurface g_egl_surface = EGL_NO_SURFACE;
 
 /* ------------------------------------------------------------- the renderer */
 
@@ -119,6 +123,12 @@ static void *render_main(void *arg)
         /* A window an EGL surface is on cannot be locked as well. */
         refused = ANativeWindow_lock(win, &buffer, NULL);
         SAY("render: window %d surface %dx%d made=%d current=%d format=%d lock=%d", number, w, h, made, current, format, refused);
+        if (made) {
+            pthread_mutex_lock(&g_lock);
+            g_egl_display = d;
+            g_egl_surface = surf;
+            pthread_mutex_unlock(&g_lock);
+        }
         if (!made) {
             if (surf != EGL_NO_SURFACE) eglDestroySurface(d, surf);
             ANativeWindow_release(win);
@@ -169,6 +179,9 @@ static void *render_main(void *arg)
             pthread_mutex_unlock(&g_lock);
             if (stop) break;
         }
+        pthread_mutex_lock(&g_lock);
+        g_egl_surface = EGL_NO_SURFACE;
+        pthread_mutex_unlock(&g_lock);
         eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         eglDestroySurface(d, surf);
         ANativeWindow_release(win);
@@ -186,10 +199,19 @@ JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_surfaceChanged(JNIEnv
 {
     ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
     int same, number, width = win ? ANativeWindow_getWidth(win) : -1, height = win ? ANativeWindow_getHeight(win) : -1, format = win ? ANativeWindow_getFormat(win) : -1;
-    char text[120];
+    EGLint ew = -1, eh = -1;
+    char text[160];
     (void)cls;
     pthread_mutex_lock(&g_lock);
     same = win && win == g_java_window;
+    /*
+     * The renderer's surface on this window, asked here on the main thread as surfaceChanged tells of a new size: the new size
+     * at once, as Android's EGL asks the window (SDL sizes its viewport by it as it hears of the change).
+     */
+    if (same && g_egl_surface != EGL_NO_SURFACE) {
+        eglQuerySurface(g_egl_display, g_egl_surface, EGL_WIDTH, &ew);
+        eglQuerySurface(g_egl_display, g_egl_surface, EGL_HEIGHT, &eh);
+    }
     if (same) {
         ANativeWindow_release(win);
     } else if (win) {
@@ -208,7 +230,8 @@ JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_surfaceChanged(JNIEnv
         pthread_create(&g_thread, NULL, render_main, NULL);
     }
     pthread_mutex_unlock(&g_lock);
-    snprintf(text, sizeof(text), "window=%d same=%d %dx%d format=%d for %dx%d", win ? number : 0, same, width, height, format, w, h);
+    if (ew >= 0) snprintf(text, sizeof(text), "window=%d same=%d %dx%d format=%d for %dx%d egl=%dx%d", win ? number : 0, same, width, height, format, w, h, ew, eh);
+    else snprintf(text, sizeof(text), "window=%d same=%d %dx%d format=%d for %dx%d egl=none", win ? number : 0, same, width, height, format, w, h);
     return (*env)->NewStringUTF(env, text);
 }
 
@@ -349,8 +372,9 @@ JNIEXPORT void JNICALL Java_megler_test_natives_Windows_stackStop(JNIEnv *env, j
 static int quarter_of(int x, int y, int width, int height) { return (y < height / 2 ? 0 : 2) + (x < width / 2 ? 0 : 1); }
 
 /*
- * A TextureView's surface (a Surface made on its SurfaceTexture) drawn in software: RGBX_8888 at the texture's size, in the
- * four quarters' colours, R, G, B and a byte the window ignores.
+ * A TextureView's surface (a Surface made on its SurfaceTexture) drawn in software: RGBX_8888 at half the texture's size each
+ * way, as a decoder asks for its pictures' size (Facebook's, 536x670 for a 1440x1800 view), in the four quarters' colours, R,
+ * G, B and a byte the window ignores. The view shows it scaled to itself.
  */
 JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_textureLock(JNIEnv *env, jclass cls, jobject surface)
 {
@@ -361,7 +385,7 @@ JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_textureLock(JNIEnv *e
     int geometry, rc, post = -99, x, y;
     (void)cls;
     if (!win) return (*env)->NewStringUTF(env, "no window");
-    geometry = ANativeWindow_setBuffersGeometry(win, 0, 0, WINDOW_FORMAT_RGBX_8888);
+    geometry = ANativeWindow_setBuffersGeometry(win, ANativeWindow_getWidth(win) / 2, ANativeWindow_getHeight(win) / 2, WINDOW_FORMAT_RGBX_8888);
     memset(&buffer, 0, sizeof(buffer));
     rc = ANativeWindow_lock(win, &buffer, NULL);
     if (rc == 0) {
@@ -375,6 +399,39 @@ JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_textureLock(JNIEnv *e
         post = ANativeWindow_unlockAndPost(win);
     }
     snprintf(text, sizeof(text), "%dx%d stride=%d format=%d geometry=%d rc=%d post=%d", buffer.width, buffer.height, buffer.stride, buffer.format, geometry, rc, post);
+    ANativeWindow_release(win);
+    return (*env)->NewStringUTF(env, text);
+}
+
+/* `frames` more frames on that surface, drawn and posted as textureLock draws and posts its one: what each lock and post gave. */
+JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_texturePost(JNIEnv *env, jclass cls, jobject surface, jint frames)
+{
+    static const uint8_t colours[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 } };
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    ANativeWindow_Buffer buffer;
+    char text[200];
+    size_t at = 0;
+    int i, x, y;
+    (void)cls;
+    if (!win) return (*env)->NewStringUTF(env, "no window");
+    ANativeWindow_setBuffersGeometry(win, ANativeWindow_getWidth(win) / 2, ANativeWindow_getHeight(win) / 2, WINDOW_FORMAT_RGBX_8888);
+    text[0] = 0;
+    for (i = 0; i < frames && at + 32 < sizeof(text); i++) {
+        int rc, post = -99;
+        memset(&buffer, 0, sizeof(buffer));
+        rc = ANativeWindow_lock(win, &buffer, NULL);
+        if (rc == 0) {
+            for (y = 0; y < buffer.height; y++) {
+                uint8_t *row = (uint8_t *)buffer.bits + (size_t)y * (size_t)buffer.stride * 4;
+                for (x = 0; x < buffer.width; x++) {
+                    memcpy(row + x * 4, colours[quarter_of(x, y, buffer.width, buffer.height)], 3);
+                    row[x * 4 + 3] = 0;
+                }
+            }
+            post = ANativeWindow_unlockAndPost(win);
+        }
+        at += (size_t)snprintf(text + at, sizeof(text) - at, "%src=%d post=%d", i ? " " : "", rc, post);
+    }
     ANativeWindow_release(win);
     return (*env)->NewStringUTF(env, text);
 }
@@ -513,6 +570,39 @@ JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_textureEgl(JNIEnv *en
  * The lock view's surface, drawn in software: RGB 565 at 32 x 16 whatever the view's size, in the quarters' colours, written
  * row by row at the buffer's stride, then posted.
  */
+JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_windowSize(JNIEnv *env, jclass cls, jobject surface)
+{
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    char text[60];
+    (void)cls;
+    if (!win) return (*env)->NewStringUTF(env, "no window");
+    snprintf(text, sizeof(text), "%dx%d", ANativeWindow_getWidth(win), ANativeWindow_getHeight(win));
+    ANativeWindow_release(win);
+    return (*env)->NewStringUTF(env, text);
+}
+
+/*
+ * A window's dataspace set and read back through the functions Android 9 added (ANativeWindow_setBuffersDataSpace,
+ * getBuffersDataSpace), looked up as Facebook's AV1 decoder looks them up: BT.709, which Facebook's asks for.
+ */
+JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_dataSpace(JNIEnv *env, jclass cls, jobject surface)
+{
+    typedef int32_t (*set_fn)(ANativeWindow *, int32_t);
+    typedef int32_t (*get_fn)(ANativeWindow *);
+    void *lib = dlopen("libandroid.so", RTLD_NOW);
+    set_fn set = lib ? (set_fn)dlsym(lib, "ANativeWindow_setBuffersDataSpace") : NULL;
+    get_fn get = lib ? (get_fn)dlsym(lib, "ANativeWindow_getBuffersDataSpace") : NULL;
+    ANativeWindow *win;
+    char text[80];
+    (void)cls;
+    if (!set || !get) return (*env)->NewStringUTF(env, "not found");
+    win = ANativeWindow_fromSurface(env, surface);
+    if (!win) return (*env)->NewStringUTF(env, "no window");
+    snprintf(text, sizeof(text), "set=%d got=0x%x", (int)set(win, 0x10C10000), (unsigned)get(win));
+    ANativeWindow_release(win);
+    return (*env)->NewStringUTF(env, text);
+}
+
 JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_lockPaint(JNIEnv *env, jclass cls, jobject surface)
 {
     ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
@@ -534,5 +624,81 @@ JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_lockPaint(JNIEnv *env
     }
     snprintf(text, sizeof(text), "%dx%d stride=%d format=%d geometry=%d rc=%d post=%d", buffer.width, buffer.height, buffer.stride, buffer.format, geometry, rc, post);
     ANativeWindow_release(win);
+    return (*env)->NewStringUTF(env, text);
+}
+
+/*
+ * EGL14's handles in native code, as Rive's renderer has them (Spotify's app.rive.core.RenderContextGL and its
+ * librive-android.so): the Java side makes the display and an OpenGL ES 2 context through android.opengl.EGL14 and hands
+ * their getNativeHandle() here. Native code finds the context's configuration (EGL_CONFIG_ID), makes a 1x1 pbuffer of its
+ * own with it and makes the context current on it; says whether its current context and display are the Java side's; and
+ * leaves the context current on no surface, for the Java side to see through EGL14.eglGetCurrentContext.
+ */
+JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_egl14Native(JNIEnv *env, jclass cls, jlong display, jlong context)
+{
+    static const EGLint one[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    EGLDisplay d = (EGLDisplay)(intptr_t)display;
+    EGLContext ctx = (EGLContext)(intptr_t)context;
+    EGLint id = 0, n = 0, attribs[] = { EGL_CONFIG_ID, 0, EGL_NONE };
+    EGLConfig config = NULL;
+    EGLSurface pbuffer = EGL_NO_SURFACE;
+    int queried, made = 0, same = 0, released = 0;
+    char text[160];
+    (void)cls;
+    queried = eglQueryContext(d, ctx, EGL_CONFIG_ID, &id);
+    attribs[1] = id;
+    if (queried && eglChooseConfig(d, attribs, &config, 1, &n) && n == 1) pbuffer = eglCreatePbufferSurface(d, config, one);
+    if (pbuffer != EGL_NO_SURFACE) made = eglMakeCurrent(d, pbuffer, pbuffer, ctx);
+    if (made) {
+        same = eglGetCurrentContext() == ctx && eglGetCurrentDisplay() == d;
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        released = eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) && eglGetCurrentContext() == EGL_NO_CONTEXT;
+    }
+    if (pbuffer != EGL_NO_SURFACE) eglDestroySurface(d, pbuffer);
+    snprintf(text, sizeof(text), "queried=%d config=%d pbuffer=%d made=%d same=%d released=%d error=0x%x", queried, n, pbuffer != EGL_NO_SURFACE, made, same,
+             released, eglGetError());
+    return (*env)->NewStringUTF(env, text);
+}
+
+/* Native code's current context, as a handle EGL14 gives Java (EGLContext.getNativeHandle()): 0 for none. */
+JNIEXPORT jlong JNICALL Java_megler_test_natives_Windows_currentContext(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return (jlong)(intptr_t)eglGetCurrentContext();
+}
+
+/* The Java side's context made current by native code on no surface (Java then asks EGL14 which context is current). */
+JNIEXPORT jboolean JNICALL Java_megler_test_natives_Windows_makeCurrent(JNIEnv *env, jclass cls, jlong display, jlong context)
+{
+    (void)env;
+    (void)cls;
+    return eglMakeCurrent((EGLDisplay)(intptr_t)display, EGL_NO_SURFACE, EGL_NO_SURFACE, (EGLContext)(intptr_t)context);
+}
+
+/*
+ * A window surface EGL14 made on the TextureView's Surface, drawn and swapped by native code (Rive draws its cards so): the
+ * Java side's context made current on it, the frame cleared to blue, one swap. What each step gave.
+ */
+JNIEXPORT jstring JNICALL Java_megler_test_natives_Windows_egl14Swap(JNIEnv *env, jclass cls, jlong display, jlong surface, jlong context)
+{
+    EGLDisplay d = (EGLDisplay)(intptr_t)display;
+    EGLSurface s = (EGLSurface)(intptr_t)surface;
+    EGLint w = 0, h = 0;
+    int made, swapped = 0;
+    char text[120];
+    (void)cls;
+    made = eglMakeCurrent(d, s, s, (EGLContext)(intptr_t)context);
+    if (made) {
+        eglQuerySurface(d, s, EGL_WIDTH, &w);
+        eglQuerySurface(d, s, EGL_HEIGHT, &h);
+        glViewport(0, 0, w, h);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        swapped = eglSwapBuffers(d, s);
+    }
+    snprintf(text, sizeof(text), "surface %dx%d made=%d swapped=%d error=0x%x", w, h, made, swapped, eglGetError());
+    eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     return (*env)->NewStringUTF(env, text);
 }

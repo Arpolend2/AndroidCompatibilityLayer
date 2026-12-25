@@ -21,12 +21,15 @@ int *t_unres_data(void) { return &mg_absent_data; }
 void *const *t_unres_pointers(void) { return t_unres_table; }
 
 /*
- * A weak import nobody provides is 0 and named in a line of its own as the library loads; a thread_local's initializer
- * (_ZTH...), 0 by design, is not named.
+ * Weak imports, as an app imports a newer Android's functions to call once the platform says it has them: one the system
+ * has (Android 11's AThermal_acquireManager, which 2GIS calls so), bound; one nobody provides, 0 and named in a line of
+ * its own as the library loads; and a thread_local's initializer (_ZTH...), 0 by design, not named.
  */
+extern void *AThermal_acquireManager(void) __attribute__((weak));
 extern int mg_absent_weak(int x) __attribute__((weak));
 extern void _ZTHN2mg6absentE(void) __attribute__((weak));
 
+void *t_unres_thermal(void) { return AThermal_acquireManager ? AThermal_acquireManager() : (void *)0; }
 int t_unres_weak(int x) { return mg_absent_weak ? mg_absent_weak(x) : -1; }
 int t_unres_tls_init(void) { return _ZTHN2mg6absentE != 0; }
 #else

@@ -3,6 +3,7 @@
 
 #include "egl_frame_transport.h"
 #include "embedded_gpu_transport.h"
+#include "preview_scene_egl_texture.h"
 
 #include <QDateTime>
 #include <QMutex>
@@ -14,6 +15,7 @@
 #include <QRect>
 #include <QSize>
 #include <QString>
+#include <QVector>
 #include <QWaitCondition>
 
 #include <functional>
@@ -32,6 +34,17 @@ class PreviewGpuState
 {
 public:
     enum BackCaptureStatus { BackCaptureReady, BackCaptureNoCanvas, BackCapturePending, BackCaptureLayers };
+    struct SceneLayer {
+        QRect rect;
+        int flags = 0;
+        PreviewSceneEglFramePtr frame;
+        PreviewSceneEglFramePtr opaqueFrame;
+    };
+    QVector<SceneLayer> sceneLayers() const;
+    // submitScene returns 1 when published, SceneFrameDropped when a racing placement made the
+    // frame stale (composition continues), 0 on failure and -1 when the context is lost.
+    enum { SceneFrameDropped = 2 };
+    int submitScene(EGLDisplay display, EGLSurface surface, int width, int height, int layer);
     int submit(EGLDisplay display, EGLSurface surface, int width, int height, QObject *notifier, int layer = -1);
     bool submitDmaBuf(AuroraDmaBufFrame &&frame, QObject *notifier,
                       const std::function<void(quint64, bool)> &completion);
@@ -50,6 +63,7 @@ public:
     void cancelFramePairCapture(quint64 sequence, const QString &reason);
     void clear();
     void invalidate();
+    void invalidateSceneConsumer();
     QString lastFailure() const;
     bool canCaptureSingleCanvas() const;
     bool canCaptureRemoteCanvas() const;
@@ -75,6 +89,8 @@ private:
         QRect rect;
         int flags = 0;
         quint64 generation = 0;
+        PreviewSceneEglFramePtr sceneFrame;
+        PreviewSceneEglFramePtr sceneOpaqueFrame;
     } layers[8];
     QImage views;
     quint64 viewsRevision = 0;

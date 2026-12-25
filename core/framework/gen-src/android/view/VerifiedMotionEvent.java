@@ -4,7 +4,7 @@ package android.view;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VerifiedMotionEvent extends android.view.VerifiedInputEvent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.VerifiedMotionEvent.class);
     public VerifiedMotionEvent(int p0, long p1, int p2, int p3, float p4, float p5, int p6, long p7, int p8, int p9, int p10) { super((android.os.Parcel) null, (int) 0); }
     public int describeContents() { return 0; }
     public int getActionMasked() { return (meglerProps.get("ActionMasked") instanceof Integer ? (Integer) meglerProps.get("ActionMasked") : 0); }
@@ -15,6 +15,6 @@ public final class VerifiedMotionEvent extends android.view.VerifiedInputEvent i
     public int getMetaState() { return (meglerProps.get("MetaState") instanceof Integer ? (Integer) meglerProps.get("MetaState") : 0); }
     public float getRawX() { return (meglerProps.get("RawX") instanceof Float ? (Float) meglerProps.get("RawX") : 0f); }
     public float getRawY() { return (meglerProps.get("RawY") instanceof Float ? (Float) meglerProps.get("RawY") : 0f); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     VerifiedMotionEvent() { this((int) 0, (long) 0L, (int) 0, (int) 0, (float) 0f, (float) 0f, (int) 0, (long) 0L, (int) 0, (int) 0, (int) 0); }
 }

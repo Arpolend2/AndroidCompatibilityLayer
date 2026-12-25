@@ -4,13 +4,13 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AudioMixerAttributes implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.AudioMixerAttributes.class);
     public static final int MIXER_BEHAVIOR_BIT_PERFECT = 1;
     public static int MIXER_BEHAVIOR_DEFAULT;
     public int describeContents() { return 0; }
     public android.media.AudioFormat getFormat() { return (android.media.AudioFormat) meglerProps.get("Format"); }
     public int getMixerBehavior() { return (meglerProps.get("MixerBehavior") instanceof Integer ? (Integer) meglerProps.get("MixerBehavior") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AudioMixerAttributes() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

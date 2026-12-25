@@ -16,3 +16,10 @@
     public static native void forget(Object view);
     /** The newest OpenGL ES a context can be made of here, as ConfigurationInfo.reqGlEsVersion says it: 0x30000 is 3.0. */
     public static native int glesVersion();
+    /** A window surface made again at its SurfaceView's new size (its buffers follow the view on Android), current with ctx again. */
+    public static native boolean resizeSurface(long surf, long ctx, int width, int height);
+    /**
+     * The EGL error of the calling thread's last refused call of these, 0 for none, and then 0: EGL_CONTEXT_LOST for a context
+     * lost with the device under it (Mesa's, core/src/ndk/mg_egl.c), EGL_BAD_ALLOC for a context that could not be made.
+     */
+    public static native int error();

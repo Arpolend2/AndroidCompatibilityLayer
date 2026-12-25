@@ -5,6 +5,13 @@
 // (ApplicationPackageManager.loadItemIcon): an activity's is its application's, and the last is the platform's default
 // icon (PackageManager.getDefaultActivityIcon). The original answered null, and Nova Launcher 8.9.4 ended at its start: it
 // draws the icon of an activity of its own that has none (AdaptiveIconSettingsActivity) and read the size of null.
+// And what an item loads by a resource number -- its label, icon, logo, banner and XML meta-data -- is its package's, as
+// Android loads it through the PackageManager (getText, getDrawable, getXml of packageName): the app's own for its own
+// items, another package's for another's. loadXmlMetaData read the number in the app's own resources, whoever's item it
+// was: Android's Settings reads Google Play services' injected location settings so (SettingsInjector.parseServiceInfo),
+// and Settings > Location ended on "Resources$NotFoundException: Resource ID #0x7f1900c6" (758). loadLabel and loadIcon
+// did the same for an item of Google's; loadLogo and loadBanner answered null. An item with none of a thing has its
+// default (loadDefaultIcon, loadDefaultLogo, loadDefaultBanner: a component's are its application's, ComponentInfo).
 // The rest is the original's, unchanged.
 package android.content.pm;
 public class PackageItemInfo {
@@ -13,10 +20,19 @@ public class PackageItemInfo {
     public CharSequence nonLocalizedLabel;
     public android.os.Bundle metaData;
     public PackageItemInfo() {}
-    public PackageItemInfo(PackageItemInfo o) { name = o.name; packageName = o.packageName; labelRes = o.labelRes; icon = o.icon; metaData = o.metaData; nonLocalizedLabel = o.nonLocalizedLabel; }
-    public CharSequence loadLabel(PackageManager pm) {
+    public PackageItemInfo(PackageItemInfo o) {
+        name = o.name; packageName = o.packageName; labelRes = o.labelRes; icon = o.icon; logo = o.logo; banner = o.banner;
+        metaData = o.metaData; nonLocalizedLabel = o.nonLocalizedLabel;
+    }
+    /* The package manager to load through: the one given, else the app's. */
+    static PackageManager pm(PackageManager pm) { return pm != null ? pm : megler.ContextImpl.app().getPackageManager(); }
+    public CharSequence loadLabel(PackageManager pm) { return loadUnsafeLabel(pm); }
+    public CharSequence loadUnsafeLabel(PackageManager pm) {
         if (nonLocalizedLabel != null) return nonLocalizedLabel;
-        if (labelRes != 0) { try { return megler.ContextImpl.app().getResources().getText(labelRes); } catch (Exception e) {} }
+        if (labelRes != 0) {
+            CharSequence label = pm(pm).getText(packageName, labelRes, getApplicationInfo());
+            if (label != null) return label.toString().trim();
+        }
         return name != null ? name : packageName;
     }
     public android.graphics.drawable.Drawable loadIcon(PackageManager pm) {
@@ -25,21 +41,27 @@ public class PackageItemInfo {
             android.graphics.drawable.Drawable d = megler.PhoneApps.icon(packageName, icon);
             if (d != null) return d;
         }
-        android.graphics.drawable.Drawable d = null;
-        try { if (icon != 0) d = megler.ContextImpl.app().getResources().getDrawable(icon); } catch (Exception e) {}
-        if (d == null && this instanceof ComponentInfo) {
-            ApplicationInfo a = ((ComponentInfo) this).applicationInfo;
-            if (a != null) d = a.loadIcon(pm);
-        }
-        if (d == null) d = pm != null ? pm.getDefaultActivityIcon() : megler.ContextImpl.app().getPackageManager().getDefaultActivityIcon();
+        android.graphics.drawable.Drawable d = icon != 0 ? pm(pm).getDrawable(packageName, icon, getApplicationInfo()) : null;
+        if (d == null) d = loadDefaultIcon(pm(pm));
+        if (d == null) d = pm(pm).getDefaultActivityIcon();
         return d;
     }
     public android.graphics.drawable.Drawable loadUnbadgedIcon(PackageManager pm) { return loadIcon(pm); }
-    public android.graphics.drawable.Drawable loadLogo(PackageManager pm) { return null; }
+    public android.graphics.drawable.Drawable loadLogo(PackageManager pm) {
+        android.graphics.drawable.Drawable d = logo != 0 ? pm(pm).getDrawable(packageName, logo, getApplicationInfo()) : null;
+        return d != null ? d : loadDefaultLogo(pm(pm));
+    }
+    public android.graphics.drawable.Drawable loadBanner(PackageManager pm) {
+        android.graphics.drawable.Drawable d = banner != 0 ? pm(pm).getDrawable(packageName, banner, getApplicationInfo()) : null;
+        return d != null ? d : loadDefaultBanner(pm(pm));
+    }
+    public android.graphics.drawable.Drawable loadDefaultIcon(PackageManager pm) { return pm(pm).getDefaultActivityIcon(); }
+    protected android.graphics.drawable.Drawable loadDefaultLogo(PackageManager pm) { return null; }
+    protected android.graphics.drawable.Drawable loadDefaultBanner(PackageManager pm) { return null; }
     public android.content.res.XmlResourceParser loadXmlMetaData(PackageManager pm, String name) {
         if (metaData == null) return null;
         int id = metaData.getInt(name);
-        return id == 0 ? null : megler.ContextImpl.app().getResources().getXml(id);
+        return id == 0 ? null : pm(pm).getXml(packageName, id, getApplicationInfo());
     }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static final float DEFAULT_MAX_LABEL_SIZE_PX = 1000.0f;
@@ -58,13 +80,8 @@ public class PackageItemInfo {
     public void dumpDebug(android.util.proto.ProtoOutputStream p0, long p1, int p2) {}
     protected void dumpFront(android.util.Printer p0, java.lang.String p1) {}
     public android.content.pm.ApplicationInfo getApplicationInfo() { return null; }
-    public android.graphics.drawable.Drawable loadBanner(android.content.pm.PackageManager p0) { return null; }
-    protected android.graphics.drawable.Drawable loadDefaultBanner(android.content.pm.PackageManager p0) { return null; }
-    public android.graphics.drawable.Drawable loadDefaultIcon(android.content.pm.PackageManager p0) { return null; }
-    protected android.graphics.drawable.Drawable loadDefaultLogo(android.content.pm.PackageManager p0) { return null; }
     public java.lang.CharSequence loadSafeLabel(android.content.pm.PackageManager p0) { return null; }
     public java.lang.CharSequence loadSafeLabel(android.content.pm.PackageManager p0, float p1, int p2) { return null; }
-    public java.lang.CharSequence loadUnsafeLabel(android.content.pm.PackageManager p0) { return null; }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public static class DisplayNameComparator implements java.util.Comparator {

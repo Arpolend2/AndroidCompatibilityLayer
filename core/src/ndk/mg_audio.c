@@ -19,22 +19,59 @@ struct mg_voice {
     u32 frame_bytes;
     queued queue[MAX_QUEUE];
     u32 head, count;
-    u32 max_queue;
+    u32 max_queue;                     /* buffers that may wait at once (mg_voice_set_queue_max), at most MAX_QUEUE */
     u32 pos;                           /* frame within the buffer being played */
     u32 frac;                          /* 16.16 fraction between that frame and the next */
     u32 step;                          /* source frames per output frame, 16.16 */
     bool carried;
     float carry_l, carry_r;             /* last sample copied before its buffer was returned */
     float gain, gain_l, gain_r;
+    int stream;                        /* Android's stream (STREAM_*), whose gain the mix applies too */
     u32 played;
     u64 position;
     mg_voice_done_fn done;
     void *done_user;
+    u32 dry;                           /* frames of silence since it ran dry while playing (0: it has not) */
+    bool edge;                         /* it played to the end of the last chunk and had no more then */
     struct mg_voice *next;
 };
 
+/*
+ * A voice that ran dry while playing and was given more within two seconds: a gap in its sound, its feeding thread late
+ * (as Android's "underrun" of a track). Said every ten seconds there was one: the mixer's own writes never run short,
+ * the output's count of underruns does not see these.
+ */
+static u32 g_gaps, g_gap_frames, g_gap_longest;
+static u64 g_gaps_said;
+
+static void gaps_note(mg_voice *v)
+{
+    /* Under g_lock, before a chunk's mixing: the voice has something again. */
+    if (v->dry && v->dry < 2 * MG_AUDIO_RATE) {
+        g_gaps++;
+        g_gap_frames += v->dry;
+        if (v->dry > g_gap_longest) g_gap_longest = v->dry;
+    }
+    v->dry = 0;
+    v->edge = false;
+}
+
+static void gaps_said(void)
+{
+    u64 now = mg_time_monotonic_ns();
+    if (!g_gaps_said) g_gaps_said = now;
+    if (now - g_gaps_said < 10000000000ull) return;
+    if (g_gaps)
+        mg_info("audio: 10 s: %u gaps in the app's sound, %.0f ms in all, the longest %.0f ms: a track ran dry, the thread that feeds it late",
+                g_gaps, g_gap_frames * 1000.0 / MG_AUDIO_RATE, g_gap_longest * 1000.0 / MG_AUDIO_RATE);
+    g_gaps = g_gap_frames = g_gap_longest = 0;
+    g_gaps_said = now;
+}
+
 static mg_lock g_lock = MG_LOCK_INIT;
 static mg_voice *g_voices;
+/* Each Android stream's volume as a gain (mg_audio_stream_gain): 1 until Android's Settings lowers one. */
+static float g_stream_gain[16] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 static mg_thread *g_mixer;
 static bool g_host_open;
 /* -1 until the first audible chunk; otherwise the number of silent chunks since it. */
@@ -50,6 +87,44 @@ static float sample_at(const mg_voice *v, const u8 *frame, int channel)
     if (v->bits == 8) return ((float)*p - 128.0f) / 128.0f;
     if (v->is_float) return mg_f(mg_rd32(p));
     return (float)(i32)mg_rd32(p) / 2147483648.0f;
+}
+
+/*
+ * The mix to 16 bits (mg_audio.h): a limiter, not a hard clip, where voices summed go past full scale -- cut flat at 32767
+ * they crackled (Kingdom Rush Vengeance's effects, many at once: peak 32766). A mix within full scale passes as it is.
+ *
+ * The gain moves across the chunk, from where the last chunk left it to what this one's peak allows: down by the chunk's
+ * end, up over about a quarter of a second; what goes past full scale meanwhile is bent softly towards it. Before, the gain
+ * came down at the chunk's first frame to keep its peak under 0.95, came back up a step at each chunk's start, and
+ * everything over 0.9 was bent: harmless while an app's sound stayed low, but a song mastered near full scale set the gain
+ * stepping a hundred times a second -- Spotify's music on 0.1.0.952, no longer 9.6 dB under it once Android's media volume
+ * became Windows' own, sounded "as if too loud" at any volume, a buzz in it.
+ */
+void mg_audio_limit(const float *mix, i16 *out, int frames, float *gain)
+{
+    const int n = frames * 2;
+    const float from = *gain;
+    float peak = 0.0f, want, to;
+    int i;
+    for (i = 0; i < n; i++) {
+        const float a = mix[i] < 0 ? -mix[i] : mix[i];
+        if (a > peak) peak = a;
+    }
+    want = peak > 1.0f ? 1.0f / peak : 1.0f;
+    to = want < from ? want : from + (want - from) * 0.04f;
+    for (i = 0; i < n; i++) {
+        const float g = from + (to - from) * (float)(i / 2 + 1) / (float)frames;
+        float x = mix[i] * g, a = x < 0 ? -x : x, s;
+        if (a > 0.98f) {
+            /* (0.98 to 1 and beyond into 0.98 to 1: a + k / (1 + k) with k the excess over 0.98, scaled.) */
+            const float k = (a - 0.98f) * 50.0f;
+            a = 0.98f + 0.02f * k / (1.0f + k);
+            x = x < 0 ? -a : a;
+        }
+        s = x * 32767.0f;
+        out[i] = (i16)(s > 32767.0f ? 32767 : s < -32768.0f ? -32768 : (i32)s);
+    }
+    *gain = to;
 }
 
 /* Only the mixer frees voices. A callback can clear, stop or destroy this one while the lock is dropped. */
@@ -76,7 +151,7 @@ static void finish_consumed(mg_voice *v)
 }
 
 /* Adds a voice to the mix with the lock held, returning each buffer before sampling its successor. */
-static void mix_voice(mg_voice *v, float *mix, int frames)
+static int mix_voice(mg_voice *v, float *mix, int frames)
 {
     int i = 0;
     finish_consumed(v);
@@ -103,7 +178,8 @@ static void mix_voice(mg_voice *v, float *mix, int frames)
                 continue;
             }
             if (v->carried) {
-                if (v->count) next = v->queue[v->head].data;
+                if (!v->count) break;
+                next = v->queue[v->head].data;
             } else if (v->pos + 1 < v->queue[v->head].frames) {
                 next = frame + v->frame_bytes;
             }
@@ -113,8 +189,8 @@ static void mix_voice(mg_voice *v, float *mix, int frames)
                 r += ((v->channels > 1 ? sample_at(v, next, 1) : sample_at(v, next, 0)) - r) * fraction;
             }
         }
-        mix[i * 2] += l * v->gain * v->gain_l;
-        mix[i * 2 + 1] += r * v->gain * v->gain_r;
+        mix[i * 2] += l * v->gain * v->gain_l * g_stream_gain[v->stream];
+        mix[i * 2 + 1] += r * v->gain * v->gain_r * g_stream_gain[v->stream];
         i++;
         v->frac += v->step;
         step = v->frac >> 16;
@@ -128,6 +204,7 @@ static void mix_voice(mg_voice *v, float *mix, int frames)
         finish_consumed(v);
         if (!v->count && !v->carried) v->pos = v->frac = 0;
     }
+    return i;
 }
 
 /*
@@ -205,6 +282,7 @@ static void remember_mix(const float *mix)
         float sample = mix[i] * 32767.0f;
         if (sample >= 1.0f || sample <= -1.0f) {
             mg_atomic_xchg(&g_silent_chunks, 0);
+            if (mg_run_paused()) mg_run_timer_check();
             return;
         }
     }
@@ -225,7 +303,6 @@ static MG_HOSTCB void mixer_thread(void *arg)
     (void)arg;
     for (;;) {
         const megler_run_config *run = mg_run_config();
-        int i;
         mg_voice *v, **link;
         memset(mix, 0, sizeof(mix));
         mg_lock_acquire(&g_lock);
@@ -238,16 +315,25 @@ static MG_HOSTCB void mixer_thread(void *arg)
             link = &v->next;
         }
         /* Enqueues during callbacks may add voices at the head; those start with the next chunk. */
-        for (v = g_voices; v; v = v->next)
-            mix_voice(v, mix, MG_AUDIO_CHUNK);
+        for (v = g_voices; v; v = v->next) {
+            int mixed;
+            if ((v->dry || v->edge) && (v->count || v->carried || !v->playing)) gaps_note(v);
+            mixed = mix_voice(v, mix, MG_AUDIO_CHUNK);
+            if (!v->dead && v->playing && !v->count && !v->carried) {
+                if (v->dry) v->dry += MG_AUDIO_CHUNK;
+                else if (mixed > 0 && mixed < MG_AUDIO_CHUNK) v->dry = MG_AUDIO_CHUNK - mixed;
+                else if (mixed == MG_AUDIO_CHUNK) v->edge = true;
+                else if (v->edge) { v->dry = MG_AUDIO_CHUNK; v->edge = false; }
+                if (v->dry > 4 * MG_AUDIO_RATE) v->dry = 4 * MG_AUDIO_RATE;
+            }
+        }
         if (g_mix_tap) g_mix_tap(g_mix_tap_user, mix, MG_AUDIO_CHUNK);
         mg_lock_release(&g_lock);
+        gaps_said();
         remember_mix(mix);
         if (g_host_open && run->audio.write && !mg_run_over()) {
-            for (i = 0; i < MG_AUDIO_CHUNK * 2; i++) {
-                float s = mix[i] * 32767.0f;
-                out[i] = (i16)(s > 32767.0f ? 32767 : s < -32768.0f ? -32768 : (i32)s);
-            }
+            static float limit_gain = 1.0f;
+            mg_audio_limit(mix, out, MG_AUDIO_CHUNK, &limit_gain);
             record(out, MG_AUDIO_CHUNK);
             /* Silence is written too: the output paces the mixer, and write returns when there is room for more. */
             run->audio.write(run->audio.user, out, MG_AUDIO_CHUNK);
@@ -303,6 +389,7 @@ mg_voice *mg_voice_create(int rate, int channels, int bits, bool is_float)
     v->frame_bytes = (u32)(channels * bits / 8);
     v->step = (u32)(((u64)rate << 16) / MG_AUDIO_RATE);
     v->gain = v->gain_l = v->gain_r = 1.0f;
+    v->stream = 3;
     v->max_queue = MAX_QUEUE;
     ensure_mixer();
     mg_lock_acquire(&g_lock);
@@ -360,12 +447,37 @@ void mg_voice_set_playing(mg_voice *v, bool playing)
     mg_lock_release(&g_lock);
 }
 
-void mg_voice_set_gain(mg_voice *v, float gain) { v->gain = gain < 0 ? 0 : gain; }
+void mg_voice_set_gain(mg_voice *v, float gain)
+{
+    mg_lock_acquire(&g_lock);
+    v->gain = gain < 0 ? 0 : gain;
+    mg_lock_release(&g_lock);
+}
 
 void mg_voice_set_gains(mg_voice *v, float left, float right)
 {
+    mg_lock_acquire(&g_lock);
     v->gain_l = left < 0 ? 0 : left;
     v->gain_r = right < 0 ? 0 : right;
+    mg_lock_release(&g_lock);
+}
+
+void mg_voice_set_stream(mg_voice *v, int stream)
+{
+    mg_lock_acquire(&g_lock);
+    v->stream = stream >= 0 && stream < 16 ? stream : 3;
+    mg_lock_release(&g_lock);
+}
+
+int mg_voice_stream(const mg_voice *v) { return v ? v->stream : 3; }
+float mg_audio_stream_gain_of(int stream) { return stream >= 0 && stream < 16 ? g_stream_gain[stream] : 1.0f; }
+
+void mg_audio_stream_gain(int stream, float gain)
+{
+    if (stream < 0 || stream >= 16) return;
+    mg_lock_acquire(&g_lock);
+    g_stream_gain[stream] = gain < 0 ? 0 : gain > 1 ? 1 : gain;
+    mg_lock_release(&g_lock);
 }
 
 void mg_voice_set_rate(mg_voice *v, int rate)
@@ -385,9 +497,32 @@ void mg_voice_set_done(mg_voice *v, mg_voice_done_fn fn, void *user)
     mg_lock_release(&g_lock);
 }
 
-u32 mg_voice_queued(mg_voice *v) { return v->count; }
-u32 mg_voice_played(mg_voice *v) { return v->played; }
-u64 mg_voice_position(mg_voice *v) { return v->position; }
+u32 mg_voice_queued(mg_voice *v)
+{
+    u32 count;
+    mg_lock_acquire(&g_lock);
+    count = v->count;
+    mg_lock_release(&g_lock);
+    return count;
+}
+
+u32 mg_voice_played(mg_voice *v)
+{
+    u32 played;
+    mg_lock_acquire(&g_lock);
+    played = v->played;
+    mg_lock_release(&g_lock);
+    return played;
+}
+
+u64 mg_voice_position(mg_voice *v)
+{
+    u64 position;
+    mg_lock_acquire(&g_lock);
+    position = v->position;
+    mg_lock_release(&g_lock);
+    return position;
+}
 
 void mg_audio_mix_tap(void (*tap)(void *user, const float *mix, int frames), void *user)
 {
@@ -395,4 +530,9 @@ void mg_audio_mix_tap(void (*tap)(void *user, const float *mix, int frames), voi
     g_mix_tap = tap;
     g_mix_tap_user = user;
     mg_lock_release(&g_lock);
+}
+
+void mg_audio_tap(void (*fn)(void *user, const float *mix, int frames), void *user)
+{
+    mg_audio_mix_tap(fn, user);
 }

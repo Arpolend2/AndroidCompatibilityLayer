@@ -1,7 +1,9 @@
 // The generated stub (core/framework/gen-src, tools/compat/genstubs.py) but for NO_OP, which is Android's: a classifier that
 // does nothing, never null. Chromium's WebView logs a text selection to the session TextClassificationManager makes, and
 // with NO_OP null (and the manager's session with it) a selection in a WebView -- a long press, a double click, a paste into
-// Google's sign-in page -- ended the app on a NullPointerException in TextClassifier.onSelectionEvent.
+// Google's sign-in page -- ended the app on a NullPointerException in TextClassifier.onSelectionEvent. EntityConfig is
+// Android's, with its Builder; and the default methods answer as Android's do (no links, the selection as asked, an empty
+// classification and language, no conversation actions) where they answered null.
 package android.view.textclassifier;
 
 import android.os.Parcel;

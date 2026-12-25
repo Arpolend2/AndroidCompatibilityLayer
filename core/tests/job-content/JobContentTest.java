@@ -220,8 +220,10 @@ public final class JobContentTest {
 
     private static void networkJobs() {
         runs.clear();
-        int offline = 1, cellular = 2 | 8 | 32 | 512, wifi = 2 | 4 | 32 | 64 | 128 | 256 | 1024 | 4096 | 8192;
-        megler.NetworkNative.snapshot = offline;
+        int[] offline = { megler.Connectivity.NONE, megler.Connectivity.WIFI, 0, 0, 100 };
+        int[] cellular = { megler.Connectivity.LOCAL, megler.Connectivity.CELLULAR, 1, 1, 100 };
+        int[] wifi = { megler.Connectivity.INTERNET, megler.Connectivity.WIFI, 0, 0, 101 };
+        network(offline);
         scheduler.schedule(ordinaryJob(8).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build());
         scheduler.schedule(ordinaryJob(9).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setOverrideDeadline(800).build());
         NetworkRequest request = new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED).build();
@@ -238,13 +240,13 @@ public final class JobContentTest {
         check(runs.size() == 1 && runs.get(0).getJobId() == 9 && runs.get(0).getNetwork() == null
             && runs.get(0).isOverrideDeadlineExpired(), "override runs offline without a network");
         scheduler.cancel(9);
-        megler.NetworkNative.snapshot = cellular;
+        network(cellular);
         Handler.advance(500);
         check(runs.size() == 2 && runs.get(1).getJobId() == 8 && runs.get(1).getNetwork() != null,
-            "Internet works without a host validation verdict; unknown roaming does not satisfy NOT_ROAMING");
+            "connected cellular works without validation; roaming does not satisfy NOT_ROAMING");
         scheduler.cancel(8);
         scheduler.cancel(11);
-        megler.NetworkNative.snapshot = wifi;
+        network(wifi);
         Handler.advance(500);
         check(runs.size() == 4, "unmetered jobs start on suitable Wi-Fi without reviving the cancelled job");
         boolean explicitRan = false, contentRan = false;
@@ -254,8 +256,14 @@ public final class JobContentTest {
         }
         check(explicitRan && contentRan, "network gating preserves trigger payload and selected network");
         scheduler.cancelAll();
-        megler.NetworkNative.snapshot = offline;
+        network(offline);
         Handler.advance(1000);
         check(runs.size() == 4, "cancel stops pending network dispatches");
+    }
+
+    private static void network(int[] state) {
+        int[] before = megler.Native.network();
+        megler.Native.snapshot = state.clone();
+        megler.Connectivity.changed(before);
     }
 }

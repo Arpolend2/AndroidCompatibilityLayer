@@ -4,13 +4,13 @@ package android.speech;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RecognitionSupport implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.speech.RecognitionSupport.class);
     public int describeContents() { return 0; }
     public java.util.List getInstalledOnDeviceLanguages() { return (meglerProps.get("InstalledOnDeviceLanguages") != null ? (java.util.List) meglerProps.get("InstalledOnDeviceLanguages") : new java.util.ArrayList()); }
     public java.util.List getOnlineLanguages() { return (meglerProps.get("OnlineLanguages") != null ? (java.util.List) meglerProps.get("OnlineLanguages") : new java.util.ArrayList()); }
     public java.util.List getPendingOnDeviceLanguages() { return (meglerProps.get("PendingOnDeviceLanguages") != null ? (java.util.List) meglerProps.get("PendingOnDeviceLanguages") : new java.util.ArrayList()); }
     public java.util.List getSupportedOnDeviceLanguages() { return (meglerProps.get("SupportedOnDeviceLanguages") != null ? (java.util.List) meglerProps.get("SupportedOnDeviceLanguages") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RecognitionSupport() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

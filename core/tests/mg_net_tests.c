@@ -70,8 +70,8 @@ static void say(const char *fmt, ...)
 /* Linux's numbers, as an app has them. */
 enum {
     AF_UNIX_ = 1, AF_INET_ = 2, AF_INET6_ = 10, SOCK_STREAM_ = 1, SOCK_DGRAM_ = 2, SOCK_SEQPACKET_ = 5, SOCK_NONBLOCK_ = 04000, SOCK_CLOEXEC_ = 02000000,
-    AF_NETLINK_ = 16, SOCK_RAW_ = 3, RTM_GETLINK_ = 18, RTM_GETADDR_ = 22,
-    SOL_SOCKET_ = 1, SO_REUSEADDR_ = 2, SO_TYPE_ = 3, SO_ERROR_ = 4, SO_SNDBUF_ = 7, SO_RCVBUF_ = 8, SO_KEEPALIVE_ = 9, SO_PRIORITY_ = 12, SO_LINGER_ = 13,
+    AF_NETLINK_ = 16, SOCK_RAW_ = 3, RTM_GETLINK_ = 18, RTM_GETADDR_ = 22, RTM_GETROUTE_ = 26,
+    SOL_SOCKET_ = 1, SO_REUSEADDR_ = 2, SO_TYPE_ = 3, SO_ERROR_ = 4, SO_SNDBUF_ = 7, SO_RCVBUF_ = 8, SO_KEEPALIVE_ = 9, SO_PRIORITY_ = 12, SO_LINGER_ = 13, SO_REUSEPORT_ = 15,
     SO_RCVTIMEO_ = 20, SO_SNDTIMEO_ = 21, SO_ACCEPTCONN_ = 30, SO_DOMAIN_ = 39, IPPROTO_TCP_ = 6, IPPROTO_UDP_ = 17, IPPROTO_IPV6_ = 41,
     TCP_NODELAY_ = 1, TCP_KEEPIDLE_ = 4,
     IPV6_V6ONLY_ = 26, MSG_PEEK_ = 2, MSG_TRUNC_ = 0x20, MSG_DONTWAIT_ = 0x40, MSG_WAITALL_ = 0x100, SHUT_RD_ = 0, SHUT_WR_ = 1, SHUT_RDWR_ = 2,
@@ -555,6 +555,27 @@ static void test_shutdown(void)
     p.events = POLLIN_ | POLLRDHUP_;
     CHECK(N.poll(&p, 1, 2000) == 1 && (p.revents & POLLIN_) && (p.revents & POLLRDHUP_));
     CHECK(N.recv(b, buf, sizeof(buf), 0) == 0 && N.read(b, buf, sizeof(buf)) == 0);
+    /*
+     * And so the moment the end is in, again and again: on Windows select calls the socket readable before the wait that
+     * takes its FD_CLOSE has run, and poll said POLLIN without POLLRDHUP then (one run in a few of the x64 tests).
+     */
+    {
+        int i, c, d, alone = 0;
+        for (i = 0; i < 100; i++) {
+            if (!tcp_pair(&c, &d)) {
+                alone = -1;
+                break;
+            }
+            N.shutdown(c, SHUT_WR_);
+            p.fd = d;
+            p.events = POLLIN_ | POLLRDHUP_;
+            p.revents = 0;
+            if (N.poll(&p, 1, 2000) != 1 || !(p.revents & POLLRDHUP_)) alone++;
+            N.close(c);
+            N.close(d);
+        }
+        CHECK_INT(alone, 0);
+    }
     /* Writing the other way still works. */
     CHECK(N.send(b, "back", 4, 0) == 4 && N.recv(a, buf, 4, MSG_WAITALL_) == 4 && !memcmp(buf, "back", 4));
     /* What was shut down for writing refuses to write (EPIPE). */
@@ -676,6 +697,46 @@ static void test_udp(void)
         if (exclusive >= 0) N.close(exclusive);
     }
 #endif
+    /*
+     * SO_REUSEPORT alone shares a datagram port too, and reads back as set (.NET asks for it with every SO_REUSEADDR, Dart
+     * for reusePort: issue #90). And a socket that asked for no sharing holds its port alone, as on Linux: a later one that
+     * asks for SO_REUSEADDR or SO_REUSEPORT finds the port taken -- EADDRINUSE, never EACCES ("Permission denied", which is
+     * what Windows' WSAEACCES of a port held for itself became).
+     */
+    {
+        u8 sa_r[16], sa_s[16];
+        int r1 = N.socket(AF_INET_, SOCK_DGRAM_, 0), r2 = N.socket(AF_INET_, SOCK_DGRAM_, 0), one = 1, v = 0, a1, a2, a3, e;
+        u16 port;
+        CHECK(r1 >= 0 && r2 >= 0);
+        CHECK(N.setsockopt(r1, SOL_SOCKET_, SO_REUSEPORT_, &one, 4) == 0 && N.setsockopt(r2, SOL_SOCKET_, SO_REUSEPORT_, &one, 4) == 0);
+        CHECK(N.bind(r1, sa_r, sa4(sa_r, k_lo4, 0)) == 0);
+        len = sizeof(sa_r);
+        CHECK(N.getsockname(r1, sa_r, &len) == 0 && port_of(sa_r) > 0);
+        port = port_of(sa_r);
+        e = N.bind(r2, sa_r, 16);
+        say("  two datagram sockets with SO_REUSEPORT on one port: the second's bind %d (errno %d)", e, e ? err() : 0);
+        CHECK(e == 0);
+        len = sizeof(sa_s);
+        CHECK(N.getsockname(r2, sa_s, &len) == 0 && port_of(sa_s) == port);
+        len = 4;
+        CHECK(N.getsockopt(r2, SOL_SOCKET_, SO_REUSEPORT_, &v, &len) == 0 && v == 1);
+        N.close(r1);
+        N.close(r2);
+        a1 = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+        a2 = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+        a3 = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+        CHECK(a1 >= 0 && a2 >= 0 && a3 >= 0);
+        CHECK(N.setsockopt(a2, SOL_SOCKET_, SO_REUSEADDR_, &one, 4) == 0 && N.setsockopt(a3, SOL_SOCKET_, SO_REUSEPORT_, &one, 4) == 0);
+        /* (the port the two above had, free again: a port asked for by number, as a server's is) */
+        CHECK(N.bind(a1, sa_r, sa4(sa_r, k_lo4, port)) == 0);
+        e = N.bind(a2, sa_r, 16) == -1 ? err() : 0;
+        say("  a datagram port held alone, bound again with SO_REUSEADDR: errno %d", e);
+        CHECK_INT(e, GE_ADDRINUSE);
+        CHECK(N.bind(a3, sa_r, 16) == -1 && err() == GE_ADDRINUSE);
+        N.close(a1);
+        N.close(a2);
+        N.close(a3);
+    }
     /*
      * A socket with a peer of its own whose port nobody listens on hears of the refusal: its next receive fails with
      * ECONNREFUSED, as Linux's does -- a QUIC client then goes over to TCP at once instead of waiting out its handshake.
@@ -1093,6 +1154,138 @@ static void test_unix(void)
     N.close(s);
 }
 
+/*
+ * Descriptors passed over a pair (SCM_RIGHTS), as Mojo's channels pass shared memory and other channels between Chrome's
+ * processes: each arrives with the first byte of the bytes it was sent with, as a descriptor of the reader's own of the
+ * same open file; what the control buffer has no room for, or a plain read, closes and says MSG_CTRUNC; a socket closed
+ * with descriptors unread closes them.
+ */
+typedef struct t_cmsghdr {
+    size_t len;
+    int level, type;
+} t_cmsghdr;
+#define T_CMSG_HDR ((sizeof(t_cmsghdr) + sizeof(glong) - 1) & ~(sizeof(glong) - 1))
+
+static i32 send_fds(int s, const char *bytes, u32 n, const int *fds, int nfds)
+{
+    u8 ctl[64];
+    t_iovec iov;
+    t_msghdr m;
+    t_cmsghdr *c = (t_cmsghdr *)(void *)ctl;
+    memset(ctl, 0, sizeof(ctl));
+    memset(&m, 0, sizeof(m));
+    iov.base = (void *)bytes;
+    iov.len = n;
+    m.iov = &iov;
+    m.iovlen = 1;
+    if (nfds) {
+        c->len = T_CMSG_HDR + (size_t)nfds * sizeof(int);
+        c->level = SOL_SOCKET_;
+        c->type = 1; /* SCM_RIGHTS */
+        memcpy(ctl + T_CMSG_HDR, fds, (size_t)nfds * sizeof(int));
+        m.control = ctl;
+        m.controllen = (c->len + sizeof(glong) - 1) & ~(sizeof(glong) - 1);
+    }
+    return N.sendmsg(s, &m, 0);
+}
+
+/* recvmsg into buf; the descriptors received in fds (at most `room` of them, the control buffer's room); *flags the message's. */
+static i32 recv_fds(int s, char *buf, u32 n, int *fds, int room, int *nfds, int *flags)
+{
+    u8 ctl[64];
+    t_iovec iov;
+    t_msghdr m;
+    const t_cmsghdr *c = (const t_cmsghdr *)(const void *)ctl;
+    i32 r;
+    memset(ctl, 0xEE, sizeof(ctl));
+    memset(&m, 0, sizeof(m));
+    iov.base = buf;
+    iov.len = n;
+    m.iov = &iov;
+    m.iovlen = 1;
+    m.control = room ? ctl : NULL;
+    m.controllen = room ? T_CMSG_HDR + (size_t)room * sizeof(int) : 0;
+    r = N.recvmsg(s, &m, 0);
+    *nfds = 0;
+    *flags = m.flags;
+    if (r >= 0 && m.controllen >= T_CMSG_HDR && c->level == SOL_SOCKET_ && c->type == 1) {
+        *nfds = (int)((c->len - T_CMSG_HDR) / sizeof(int));
+        memcpy(fds, ctl + T_CMSG_HDR, (size_t)*nfds * sizeof(int));
+    }
+    return r;
+}
+
+static void test_unix_rights(void)
+{
+    char buf[16];
+    int sv[2], p[2], q[2], got[4], n = 0, flags = 0, two[2];
+    say("network: descriptors passed over the app's own sockets (SCM_RIGHTS)");
+    CHECK(N.socketpair(AF_UNIX_, SOCK_STREAM_, 0, sv) == 0 && N.pipe2(p, 0) == 0);
+    /* A pipe's writing end, sent and closed here: the one received writes into the same pipe. */
+    CHECK(N.send(sv[0], "ab", 2, 0) == 2);
+    CHECK(send_fds(sv[0], "cd", 2, &p[1], 1) == 2);
+    CHECK(N.close(p[1]) == 0);
+    CHECK(N.send(sv[0], "ef", 2, 0) == 2);
+    /* The bytes before them come alone; then the descriptor with the first byte it was sent with. */
+    CHECK(recv_fds(sv[1], buf, sizeof(buf), got, 4, &n, &flags) == 2 && !memcmp(buf, "ab", 2) && n == 0 && !(flags & 0x8));
+    CHECK(recv_fds(sv[1], buf, sizeof(buf), got, 4, &n, &flags) == 4 && !memcmp(buf, "cdef", 4) && n == 1 && !(flags & 0x8));
+    CHECK(n == 1 && got[0] != sv[0] && got[0] != sv[1] && got[0] != p[0]);
+    if (n == 1) {
+        CHECK(N.write(got[0], "via", 3) == 3 && N.read(p[0], buf, sizeof(buf)) == 3 && !memcmp(buf, "via", 3));
+        CHECK(N.close(got[0]) == 0);
+    }
+    /* Every writing end closed now: the pipe reads its end. */
+    CHECK(N.read(p[0], buf, sizeof(buf)) == 0);
+    N.close(p[0]);
+
+    /* Two sent, room for one: one given, the other closed, MSG_CTRUNC said. */
+    CHECK(N.pipe2(p, 0) == 0 && N.pipe2(q, 0) == 0);
+    two[0] = p[1];
+    two[1] = q[1];
+    CHECK(send_fds(sv[0], "g", 1, two, 2) == 1);
+    CHECK(N.close(p[1]) == 0 && N.close(q[1]) == 0);
+    CHECK(recv_fds(sv[1], buf, sizeof(buf), got, 1, &n, &flags) == 1 && buf[0] == 'g' && n == 1 && (flags & 0x8));
+    if (n == 1) {
+        CHECK(N.write(got[0], "1", 1) == 1 && N.read(p[0], buf, 1) == 1 && buf[0] == '1');
+        N.close(got[0]);
+    }
+    CHECK(N.read(q[0], buf, 1) == 0);
+    N.close(p[0]);
+    N.close(q[0]);
+
+    /* A plain read takes the bytes and closes what came with them. */
+    CHECK(N.pipe2(p, 0) == 0);
+    CHECK(send_fds(sv[0], "h", 1, &p[1], 1) == 1 && N.close(p[1]) == 0);
+    CHECK(N.read(sv[1], buf, sizeof(buf)) == 1 && buf[0] == 'h');
+    CHECK(N.read(p[0], buf, 1) == 0);
+    N.close(p[0]);
+
+    /* One that is not open is refused, and nothing is sent. */
+    two[0] = 999;
+    CHECK(send_fds(sv[0], "i", 1, two, 1) == -1 && err() == GE_BADF);
+
+    /* A socket closed with descriptors unread closes them. */
+    CHECK(N.pipe2(p, 0) == 0);
+    CHECK(send_fds(sv[0], "j", 1, &p[1], 1) == 1 && N.close(p[1]) == 0);
+    CHECK(N.close(sv[1]) == 0);
+    CHECK(N.read(p[0], buf, 1) == 0);
+    N.close(p[0]);
+    N.close(sv[0]);
+
+    /* A message socket: the descriptor is its message's. */
+    CHECK(N.socketpair(AF_UNIX_, SOCK_SEQPACKET_, 0, sv) == 0 && N.pipe2(p, 0) == 0);
+    CHECK(N.send(sv[0], "k", 1, 0) == 1 && send_fds(sv[0], "lm", 2, &p[1], 1) == 2 && N.close(p[1]) == 0);
+    CHECK(recv_fds(sv[1], buf, sizeof(buf), got, 4, &n, &flags) == 1 && buf[0] == 'k' && n == 0);
+    CHECK(recv_fds(sv[1], buf, sizeof(buf), got, 4, &n, &flags) == 2 && !memcmp(buf, "lm", 2) && n == 1);
+    if (n == 1) {
+        CHECK(N.write(got[0], "z", 1) == 1 && N.read(p[0], buf, 1) == 1 && buf[0] == 'z');
+        N.close(got[0]);
+    }
+    N.close(p[0]);
+    N.close(sv[0]);
+    N.close(sv[1]);
+}
+
 /* --------------------------------------------------------------- names */
 
 #if defined(__linux__) && !defined(MG_CORE_ELF)
@@ -1322,6 +1515,210 @@ static void test_names(void)
     CHECK(h && h->h_addrtype == AF_INET_ && h->h_length == 4 && h->h_addr_list[0] && !memcmp(h->h_addr_list[0], k_lo4, 4) && !h->h_addr_list[1] && !strcmp(h->h_name, "localhost"));
 }
 
+/* ---------------------------------------------- Android's DnsResolver (libandroid) */
+
+#define NET_HANDLE_ 0x00000064cafed00dull       /* Android's handle of netId 100, Megler's one network */
+enum { ENONET_ = 64, EMSGSIZE_ = 90, EINVAL_ = 22, EBADF_ = 9, EAI_SYSTEM_ = 11, NS_A_ = 1, NS_AAAA_ = 28, NS_HTTPS_ = 65, NS_IN_ = 1 };
+
+static struct {
+    int (*nquery)(u64, const char *, int, int, u32);
+    int (*nsend)(u64, const u8 *, size_t, u32);
+    int (*nresult)(int, int *, u8 *, size_t);
+    void (*cancel)(int);
+    int (*getaddrinfofornetwork)(u64, const char *, const char *, const t_addrinfo *, t_addrinfo **);
+    int (*setsocknetwork)(u64, int);
+    int (*setprocnetwork)(u64);
+    int (*getprocnetwork)(u64 *);
+} R;
+
+/* An answer read as Chrome's parser reads it: its header, and whether its question is `name` (labels on the wire) of `type`. */
+typedef struct t_dns {
+    u32 id, flags, qd, an, ns, ar, qtype, qclass, at;   /* `at`: where the answers begin */
+    bool question_ok;
+} t_dns;
+
+static u32 be16(const u8 *p) { return ((u32)p[0] << 8) | p[1]; }
+
+static t_dns dns_read(const u8 *m, int n, const u8 *name, u32 name_len)
+{
+    t_dns d;
+    memset(&d, 0, sizeof(d));
+    if (n < 12) return d;
+    d.id = be16(m);
+    d.flags = be16(m + 2);
+    d.qd = be16(m + 4);
+    d.an = be16(m + 6);
+    d.ns = be16(m + 8);
+    d.ar = be16(m + 10);
+    if ((u32)n >= 12 + name_len + 4) {
+        d.question_ok = !memcmp(m + 12, name, name_len);
+        d.qtype = be16(m + 12 + name_len);
+        d.qclass = be16(m + 14 + name_len);
+        d.at = 12 + name_len + 4;
+    }
+    return d;
+}
+
+/* Waits for the query's descriptor as an app's event loop does (poll), up to 20 seconds: whether it became readable. */
+static bool dns_ready(int fd)
+{
+    mg_pollfd p;
+    p.fd = fd;
+    p.events = POLLIN_;
+    p.revents = 0;
+    return N.poll(&p, 1, 20000) == 1 && (p.revents & POLLIN_);
+}
+
+static const u8 k_localhost_wire[] = { 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0 };
+
+static void test_dns_resolver(void)
+{
+    static const char *const names[] = { "android_res_nquery", "android_res_nsend", "android_res_nresult", "android_res_cancel",
+                                         "android_getaddrinfofornetwork", "android_setsocknetwork", "android_setprocnetwork", "android_getprocnetwork" };
+    void **slot = (void **)&R;
+    u8 ans[1024], *made = NULL;
+    t_dns d;
+    t_addrinfo *res = NULL;
+    u64 handle = 1;
+    size_t i;
+    int fd, rcode, n, k, ep, s;
+    bool found = false;
+    say("network: Android's DnsResolver (android_res_nquery, nsend, nresult, cancel) and the multinetwork calls");
+    for (i = 0; i < MG_COUNT(names); i++) {
+        slot[i] = mg_bionic_find(names[i]);
+        CHECK(slot[i] != NULL);
+        if (!slot[i]) return;
+    }
+    /* An A query of "localhost", as Chrome makes it: a descriptor at once, readable once Windows (or Linux) has answered,
+       then the answer as a DNS server writes it -- recursion desired and available, the question echoed, 127.0.0.1 among
+       its A records, each with its TTL. The descriptor is closed by nresult. */
+    fd = R.nquery(0, "localhost", NS_IN_, NS_A_, 0);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(dns_ready(fd));
+        rcode = -1;
+        n = R.nresult(fd, &rcode, ans, sizeof(ans));
+        CHECK(n > 12);
+        CHECK_INT(rcode, 0);
+        d = dns_read(ans, n, k_localhost_wire, sizeof(k_localhost_wire));
+        CHECK_INT(d.flags, 0x8180);
+        CHECK(d.qd == 1 && d.question_ok && d.qtype == NS_A_ && d.qclass == NS_IN_ && d.an >= 1 && !d.ns && !d.ar);
+        for (k = 0, i = d.at; k < (int)d.an && i + 12 <= (size_t)n; k++) {
+            u32 len = be16(ans + i + 10);
+            CHECK(be16(ans + i) == 0xC00C && be16(ans + i + 2) == NS_A_ && be16(ans + i + 4) == NS_IN_ && be16(ans + i + 8) == 60 && len == 4);
+            if (len == 4 && !memcmp(ans + i + 12, k_lo4, 4)) found = true;
+            i += 12 + len;
+        }
+        CHECK(found && i == (size_t)n);
+        CHECK(N.fcntl(fd, F_GETFD_, 0) == -1 && err() == EBADF_);
+    }
+    /* HTTPS (type 65), which Windows' resolver cannot be asked: NOERROR and no records, the name being there. Waited for
+       with epoll, edge-triggered, as Chrome's message pump waits; Android's handle of the network named. */
+    fd = R.nquery(NET_HANDLE_, "localhost.", NS_IN_, NS_HTTPS_, 0);
+    ep = N.epoll_create1(0);
+    CHECK(fd >= 0 && ep >= 0);
+    if (fd >= 0 && ep >= 0) {
+        t_epoll_event ev, got[2];
+        ev.events = EPOLLIN_ | (u32)EPOLLET_;
+        ev.data = 77;
+        CHECK(N.epoll_ctl(ep, EPOLL_CTL_ADD_, fd, &ev) == 0);
+        CHECK(N.epoll_wait(ep, got, 2, 20000) == 1 && got[0].data == 77 && (got[0].events & EPOLLIN_));
+        rcode = -1;
+        n = R.nresult(fd, &rcode, ans, sizeof(ans));
+        d = dns_read(ans, n, k_localhost_wire, sizeof(k_localhost_wire));
+        CHECK(n == 12 + (int)sizeof(k_localhost_wire) + 4 && rcode == 0 && d.question_ok && d.qtype == NS_HTTPS_ && d.an == 0 && (d.flags & 0xF) == 0);
+    }
+    if (ep >= 0) N.close(ep);
+    /* nresult straight after nquery: it waits for the answer. */
+    fd = R.nquery(0, "localhost", NS_IN_, NS_A_, 0);
+    rcode = -1;
+    CHECK(fd >= 0 && R.nresult(fd, &rcode, ans, sizeof(ans)) > 12 && rcode == 0);
+    /* A query made by hand (nsend): its id, its flags (no recursion asked) and its name's letters come back as they went. */
+    {
+        static const u8 q[] = { 0x12, 0x34, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 9, 'L', 'o', 'c', 'a', 'l', 'H', 'o', 's', 't', 0, 0, NS_A_, 0, NS_IN_ };
+        fd = R.nsend(0, q, sizeof(q), 0);
+        CHECK(fd >= 0 && dns_ready(fd));
+        rcode = -1;
+        n = fd >= 0 ? R.nresult(fd, &rcode, ans, sizeof(ans)) : -1;
+        d = dns_read(ans, n, q + 12, 11);
+        CHECK(n > 12 && rcode == 0 && d.id == 0x1234 && d.flags == 0x8080 && d.question_ok && d.an >= 1);
+    }
+    /* What is no query is answered -EINVAL through the descriptor, as DnsResolver answers it; a buffer too small, -EMSGSIZE. */
+    fd = R.nsend(0, (const u8 *)"\x01\x02\x03", 3, 0);
+    CHECK(fd >= 0 && dns_ready(fd) && R.nresult(fd, &rcode, ans, sizeof(ans)) == -EINVAL_);
+    fd = R.nquery(0, "localhost", NS_IN_, NS_A_, 0);
+    CHECK(fd >= 0 && R.nresult(fd, &rcode, ans, 20) == -EMSGSIZE_);
+    /* What libandroid refuses before anything is asked: a handle that is none, a name with no form on the wire. */
+    CHECK_INT(R.nquery(100, "localhost", NS_IN_, NS_A_, 0), -ENONET_);
+    CHECK_INT(R.nquery(0, "a.0123456789012345678901234567890123456789012345678901234567890123.b", NS_IN_, NS_A_, 0), -EMSGSIZE_);
+    CHECK_INT(R.nquery(0, "a..b", NS_IN_, NS_A_, 0), -EMSGSIZE_);
+    /* Cancelled at once, many times over: the descriptor goes, and the lookups end on their own with nobody to read them. */
+    for (k = 0; k < 24; k++) {
+        fd = R.nquery(0, "localhost", NS_IN_, k & 1 ? NS_AAAA_ : NS_A_, 0);
+        CHECK(fd >= 0);
+        if (fd < 0) break;
+        R.cancel(fd);
+        CHECK(N.fcntl(fd, F_GETFD_, 0) == -1 && err() == EBADF_);
+    }
+    /* A name no resolver knows (.invalid, RFC 6761): NXDOMAIN, where this machine's resolver says so (without a network,
+       Linux's says it cannot tell: SERVFAIL, said and not counted). */
+    fd = R.nquery(0, "megler-no-such-name.invalid", NS_IN_, NS_A_, 0);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        rcode = -1;
+        n = R.nresult(fd, &rcode, ans, sizeof(ans));
+        if (n > 12 && rcode == 2) say("network: (this machine's resolver could not tell whether megler-no-such-name.invalid exists: SERVFAIL, not counted)");
+        else CHECK(n > 12 && rcode == 3 && be16(ans + 6) == 0 && (be16(ans + 2) & 0xF) == 3);
+    }
+    /* The answers to outcomes a resolver gives only now and then, made as the descriptor's are. */
+    {
+        static const u8 q4[] = { 0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, NS_A_, 0, NS_IN_ };
+        static const u8 q6[] = { 0xAB, 0xCE, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, NS_AAAA_, 0, NS_IN_ };
+        static const u8 qch[] = { 0xAB, 0xCF, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 0, 0, NS_A_, 0, 3 };
+        mg_sockaddr two[2];
+        memset(two, 0, sizeof(two));
+        two[0].family = MG_AF_INET6;
+        two[0].addr[0] = 0x20;
+        two[0].addr[15] = 7;
+        two[1].family = MG_AF_INET;
+        memcpy(two[1].addr, "\x0a\x00\x00\x05", 4);
+        n = mg_net_dns_answer(q4, sizeof(q4), MG_EAI_NONAME, NULL, 0, &made, &rcode);
+        CHECK(n == 19 && rcode == 3 && made && be16(made) == 0xABCD && be16(made + 2) == 0x8183 && be16(made + 6) == 0);
+        free(made);
+        n = mg_net_dns_answer(q4, sizeof(q4), MG_EAI_NODATA, NULL, 0, &made, &rcode);
+        CHECK(n == 19 && rcode == 0 && made && be16(made + 6) == 0);
+        free(made);
+        n = mg_net_dns_answer(q4, sizeof(q4), MG_EAI_AGAIN, NULL, 0, &made, &rcode);
+        CHECK(n == 19 && rcode == 2 && made && be16(made + 2) == 0x8182);
+        free(made);
+        /* Of Windows' addresses, an A query gets the IPv4 ones and an AAAA query the IPv6 ones. */
+        n = mg_net_dns_answer(q4, sizeof(q4), MG_EAI_OK, two, 2, &made, &rcode);
+        CHECK(n == 19 + 16 && rcode == 0 && made && be16(made + 6) == 1 && be16(made + 19 + 2) == NS_A_ && !memcmp(made + 19 + 12, "\x0a\x00\x00\x05", 4));
+        free(made);
+        n = mg_net_dns_answer(q6, sizeof(q6), MG_EAI_OK, two, 2, &made, &rcode);
+        CHECK(n == 19 + 28 && rcode == 0 && made && be16(made + 6) == 1 && be16(made + 19 + 2) == NS_AAAA_ && be16(made + 19 + 10) == 16 && made[19 + 12] == 0x20);
+        free(made);
+        /* A class other than IN is not answered: NOTIMP. */
+        n = mg_net_dns_answer(qch, sizeof(qch), MG_EAI_OK, two, 2, &made, &rcode);
+        CHECK(n == 19 && rcode == 4 && made && be16(made + 6) == 0);
+        free(made);
+        CHECK(mg_net_dns_answer(q4, 11, MG_EAI_OK, NULL, 0, &made, &rcode) == -1 && !made);
+    }
+    /* The multinetwork calls: Android's handle of the network and 0 are taken, anything else is EINVAL. */
+    res = NULL;
+    CHECK(R.getaddrinfofornetwork(NET_HANDLE_, "localhost", NULL, NULL, &res) == 0 && res);
+    if (res) N.freeaddrinfo(res);
+    res = NULL;
+    CHECK(R.getaddrinfofornetwork(5, "localhost", NULL, NULL, &res) == EAI_SYSTEM_ && err() == EINVAL_ && !res);
+    CHECK(R.getprocnetwork(&handle) == 0 && handle == 0);
+    CHECK(R.setprocnetwork(NET_HANDLE_) == 0 && R.getprocnetwork(&handle) == 0 && handle == NET_HANDLE_);
+    CHECK(R.setprocnetwork(7) == -1 && err() == EINVAL_ && R.setprocnetwork(0) == 0);
+    s = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+    CHECK(s >= 0 && R.setsocknetwork(NET_HANDLE_, s) == 0 && R.setsocknetwork(3, s) == -1 && err() == EINVAL_);
+    if (s >= 0) N.close(s);
+    CHECK(R.setsocknetwork(0, s) == -1 && err() == EBADF_);
+}
+
 /* ------------------------------------------------------------- interfaces */
 
 static void test_interfaces(void)
@@ -1426,6 +1823,11 @@ static nl_list netlink_list(int s, u16 type, u8 family, u32 seq, u32 pid, u32 lo
                 done = true;
             } else if (t != type - 2) {              /* RTM_NEWLINK, RTM_NEWADDR */
                 r.whole = false;
+            } else if (type == RTM_GETROUTE_) {
+                /* A struct rtmsg: the family, the destination's prefix length...; RTA_OIF, attribute 4, the interface it goes by. */
+                r.count++;
+                v = nl_attr_of(h, 28, 4, &vlen);
+                if (!v || vlen != 4 || (h[16] != AF_INET_ && h[16] != AF_INET6_) || (family && h[16] != family)) r.whole = false;
             } else if (type == RTM_GETLINK_) {
                 /* A struct ifinfomsg: the hardware's type at 2, the index at 4, the flags at 8; IFLA_IFNAME is attribute 3. */
                 r.count++;
@@ -1447,19 +1849,74 @@ static nl_list netlink_list(int s, u16 type, u8 family, u32 seq, u32 pid, u32 lo
 }
 
 /*
+ * The route to one IPv4 address (RTM_GETROUTE without NLM_F_DUMP: a struct rtmsg and RTA_DST, as Gecko's NetlinkService
+ * asks for 8.8.8.8 to know whether the link is up), with NLM_F_ACK or not: the RTM_NEWROUTE, its type and RTA_OIF and
+ * RTA_PREFSRC (its interface's index and source address: *oif, *src), then the acknowledgement asked for. Or the
+ * NLMSG_ERROR: its errno, negative, in *error. Whether the answer was whole.
+ */
+static bool netlink_route(int s, const u8 *dst, bool ack, u32 seq, u32 pid, int *error, u8 *type, u32 *oif, u8 *src)
+{
+    u8 rq[36], buf[256];
+    const u8 *v;
+    u32 vlen = 0;
+    i32 n;
+    *error = 0;
+    *type = 0;
+    *oif = 0;
+    memset(src, 0, 4);
+    memset(rq, 0, sizeof(rq));
+    mg_wr32(rq, 36);
+    mg_wr16(rq + 4, RTM_GETROUTE_);
+    mg_wr16(rq + 6, ack ? 5 : 1);
+    mg_wr32(rq + 8, seq);
+    rq[16] = AF_INET_;
+    rq[17] = 32;
+    mg_wr16(rq + 28, 8);
+    mg_wr16(rq + 30, 1);                                     /* RTA_DST */
+    memcpy(rq + 32, dst, 4);
+    if (N.send(s, rq, sizeof(rq), 0) != (i32)sizeof(rq)) return false;
+    n = N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_);
+    if (n < 20 || mg_rd32(buf) != (u32)n || mg_rd32(buf + 8) != seq || mg_rd32(buf + 12) != pid) return false;
+    if (mg_rd16(buf + 4) == 2) {                             /* NLMSG_ERROR */
+        *error = (i32)mg_rd32(buf + 16);
+        return n == 56 && !memcmp(buf + 20, rq, sizeof(rq)) && N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN;
+    }
+    if (mg_rd16(buf + 4) != 24 || n < 28 || buf[16] != AF_INET_ || buf[17] != 32 || (mg_rd16(buf + 6) & 2)) return false;   /* RTM_NEWROUTE, alone */
+    *type = buf[23];
+    v = nl_attr_of(buf, 28, 1, &vlen);                       /* RTA_DST: the address asked for */
+    if (!v || vlen != 4 || memcmp(v, dst, 4)) return false;
+    v = nl_attr_of(buf, 28, 4, &vlen);                       /* RTA_OIF */
+    if (!v || vlen != 4) return false;
+    *oif = mg_rd32(v);
+    v = nl_attr_of(buf, 28, 7, &vlen);                       /* RTA_PREFSRC */
+    if (!v || vlen != 4) return false;
+    memcpy(src, v, 4);
+    if (ack) {
+        n = N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_);
+        if (n != 36 || mg_rd16(buf + 4) != 2 || mg_rd32(buf + 16) != 0 || mg_rd32(buf + 8) != seq) return false;
+    }
+    return N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN;
+}
+
+/*
  * A socket of AF_NETLINK, NETLINK_ROUTE: the lists of links and of addresses that a program asks Linux's kernel for
  * itself where it has no getifaddrs -- Dart's dart:io (NetworkInterface.list of a Flutter app: LocalSend failed "listing
- * interfaces" and never learnt its address), Go's net.Interfaces. They are getifaddrs' lists.
+ * interfaces" and never learnt its address), Go's net.Interfaces. They are getifaddrs' lists. And the routes, as far as
+ * the interfaces tell them: Firefox's Gecko takes the link to be down unless the route to 8.8.8.8 (or Google's IPv6 name
+ * server) is answered, and opened no site (report #155).
  */
 static void test_netlink(void)
 {
     int (*getpid_)(void) = (int (*)(void))mg_bionic_find("getpid");
+    static const u8 k_google4[4] = { 8, 8, 8, 8 };
     t_ifaddrs *list = NULL, *f;
-    u8 sa[16], rq[32], buf[256];
+    u8 sa[16], rq[32], buf[256], src[4], rtype;
     mg_pollfd p;
-    nl_list links, addrs, v4;
-    int s, s2, n_links = 0, n_addrs = 0, n_v4 = 0, v = 0;
-    u32 len, pid, pid2, lo = N.if_nametoindex("lo");
+    nl_list links, addrs, v4, routes;
+    int s, s2, n_links = 0, n_addrs = 0, n_v4 = 0, n_v4_nets = 0, v = 0, error;
+    u32 len, pid, pid2, lo = N.if_nametoindex("lo"), oif, out_if[16];
+    int n_out = 0, i;
+    bool out_src = false;
     i32 n;
     say("network: a socket of AF_NETLINK, NETLINK_ROUTE: the kernel's lists of links and of addresses, which Dart and Go ask for themselves");
     CHECK(N.getifaddrs(&list) == 0);
@@ -1468,6 +1925,13 @@ static void test_netlink(void)
         if (family == 17) n_links++;
         if (family == AF_INET_ || family == AF_INET6_) n_addrs++;
         if (family == AF_INET_) n_v4++;
+        /* An IPv4 address of an interface that is up and running, not the loopback's: its network has a route, and one that reaches beyond its link (not
+           127/8, not 169.254/16) makes its interface one that a route to anywhere may go by. */
+        if (family == AF_INET_ && (f->ifa_flags & (IFF_UP_ | 0x40 /* IFF_RUNNING */)) == (IFF_UP_ | 0x40) && !(f->ifa_flags & IFF_LOOPBACK_)) {
+            const u8 *a = f->ifa_addr + 4;
+            n_v4_nets++;
+            if (a[0] != 127 && a[0] != 0 && !(a[0] == 169 && a[1] == 254) && n_out < 16) out_if[n_out++] = N.if_nametoindex(f->ifa_name);
+        }
     }
     N.freeifaddrs(list);
     /* NETLINK_ROUTE alone is an app's (Android's policy refuses it the others), and a netlink socket is never a stream. */
@@ -1517,12 +1981,40 @@ static void test_netlink(void)
     CHECK_INT(v4.count, n_v4);
     CHECK(N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN);
     /*
+     * The routes. One to the machine's own address goes by the loopback (RTN_LOCAL), from that address; one to 8.8.8.8 by an
+     * interface whose address reaches beyond its link, from its address there -- else, with no such interface, ENETUNREACH,
+     * as Linux answers with no default route. Asked with NLM_F_ACK, the route then the acknowledgement. The list of IPv4's
+     * routes: a route for each interface's network, and the default one where there is a default interface.
+     */
+    CHECK(netlink_route(s, k_lo4, false, 20, pid, &error, &rtype, &oif, src));
+    CHECK(error == 0 && rtype == 2 && oif == lo && !memcmp(src, k_lo4, 4));
+    CHECK(netlink_route(s, k_google4, true, 21, pid, &error, &rtype, &oif, src));
+    if (n_out) {
+        CHECK(error == 0 && rtype == 1);
+        for (i = 0; i < n_out; i++)
+            if (out_if[i] == oif) out_src = true;
+        CHECK(out_src);
+        /* The source is an address of that interface. */
+        out_src = false;
+        CHECK(N.getifaddrs(&list) == 0);
+        for (f = list; f; f = f->ifa_next)
+            if (f->ifa_addr && mg_rd16(f->ifa_addr) == AF_INET_ && N.if_nametoindex(f->ifa_name) == oif && !memcmp(f->ifa_addr + 4, src, 4)) out_src = true;
+        N.freeifaddrs(list);
+        CHECK(out_src);
+    } else {
+        CHECK_INT(error, -GE_NETUNREACH);
+    }
+    routes = netlink_list(s, RTM_GETROUTE_, AF_INET_, 22, pid, lo);
+    CHECK(routes.whole);
+    CHECK(routes.count >= (n_v4_nets ? 1 : 0) + (n_out ? 1 : 0));
+    CHECK(N.recv(s, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_AGAIN);
+    /*
      * What is not answered is refused as the kernel refuses, with NLMSG_ERROR: the errno, negative, and the request. The
-     * list of routes (RTM_GETROUTE, a struct rtmsg of 12 bytes) is EOPNOTSUPP here; making a link (RTM_NEWLINK) is EPERM.
+     * list of neighbours (RTM_GETNEIGH, a struct ndmsg of 12 bytes) is EOPNOTSUPP here; making a link (RTM_NEWLINK) is EPERM.
      */
     memset(rq, 0, sizeof(rq));
     mg_wr32(rq, 28);
-    mg_wr16(rq + 4, 26);
+    mg_wr16(rq + 4, 30);
     mg_wr16(rq + 6, 0x301);
     mg_wr32(rq + 8, 10);
     CHECK_INT(N.send(s, rq, 28, 0), 28);
@@ -1558,8 +2050,9 @@ static void test_netlink(void)
     CHECK(s >= 0 && N.getsockname(s, sa, &len) == 0 && mg_rd32(sa + 4) == pid);
     N.close(s);
     N.close(s2);
-    say("  %d links in %d datagrams, %d addresses in %d, %d of them IPv4's in %d; the first socket's port is the process's id, %u", links.count, links.datagrams,
-        addrs.count, addrs.datagrams, v4.count, v4.datagrams, (unsigned)pid);
+    say("  %d links in %d datagrams, %d addresses in %d, %d of them IPv4's in %d, %d IPv4 routes; the route to 8.8.8.8 %s; the first socket's port is the process's id, %u",
+        links.count, links.datagrams, addrs.count, addrs.datagrams, v4.count, v4.datagrams, routes.count, n_out ? "by an interface" : "none (no interface reaches beyond its link)",
+        (unsigned)pid);
 }
 
 /* ------------------------------------------------- EINTR, and closing under a wait */
@@ -2267,9 +2760,11 @@ int mg_net_tests_run(mg_test_sink sink, void *user, int *checks)
             if (!phone) CHECK(s >= 0);
             if (probe >= 0) N.close(probe);
             test_names();
+            test_dns_resolver();
             test_interfaces();
             test_netlink();
             test_unix();
+            test_unix_rights();
             goto out;
         }
         N.close(s);
@@ -2288,10 +2783,12 @@ int mg_net_tests_run(mg_test_sink sink, void *user, int *checks)
     test_descriptor();
     test_waiting();
     test_unix();
+    test_unix_rights();
     test_names();
 #if defined(__linux__) && !defined(MG_CORE_ELF)
     test_dns_descriptors();
 #endif
+    test_dns_resolver();
     test_interfaces();
     test_netlink();
 #if MG_HOST_ARM32

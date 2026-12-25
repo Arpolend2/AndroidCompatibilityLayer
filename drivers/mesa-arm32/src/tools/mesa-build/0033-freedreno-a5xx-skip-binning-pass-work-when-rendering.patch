@@ -1,0 +1,149 @@
+From 0d50928e8dfee1a877788e674db1b9db4bcbf4cd Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 22:48:27 +0700
+Subject: [PATCH] freedreno/a5xx: skip binning pass work when rendering is
+ forced to sysmem
+
+With FD_MESA_DEBUG=sysmem (default on d3dkmt) the batch's binning ring is
+never executed, yet every draw emitted program/texture/const state and the
+draw packet into it, doubling CPU draw cost (fd5_program_emit,
+emit_textures, const upload, check_append_bo topped the profile of
+Asphalt 9's main thread).  fd5_draw_vbo() now only builds the draw ring.
+
+Also add ir3_compiler_options::no_binning_variants, set for a5xx when
+sysmem is forced, so VS variants no longer compile and upload a second
+binning-pass binary.  The d3dkmt sysmem default moves into
+__debug_init() so it is known before ir3_screen_init().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_compiler.h                |  5 +++++
+ src/freedreno/ir3/ir3_shader.c                  |  3 ++-
+ src/gallium/drivers/freedreno/a5xx/fd5_draw.c   | 17 +++++++++++------
+ .../drivers/freedreno/freedreno_screen.c        |  9 +++++++++
+ src/gallium/drivers/freedreno/ir3/ir3_cache.c   |  3 ++-
+ src/gallium/drivers/freedreno/ir3/ir3_gallium.c |  9 ++++++++-
+ 6 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 1a32712..1403fdd 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -36,6 +36,11 @@ struct ir3_compiler_options {
+     */
+    bool disable_cache;
+ 
++   /* Driver never runs a binning pass (a5xx forced sysmem, d3dkmt): don't
++    * compile binning-pass VS variants.
++    */
++   bool no_binning_variants;
++
+    /* If >= 0, this specifies the bindless descriptor set + descriptor to use
+     * for txf_ms_fb
+     */
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index 5d48b8a..cd8c47b 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -573,7 +573,8 @@ alloc_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+ static bool
+ needs_binning_variant(struct ir3_shader_variant *v)
+ {
+-   if ((v->type == MESA_SHADER_VERTEX) && ir3_has_binning_vs(&v->key))
++   if ((v->type == MESA_SHADER_VERTEX) && ir3_has_binning_vs(&v->key) &&
++       !v->compiler->options.no_binning_variants)
+       return true;
+    return false;
+ }
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index c60cb2c..bd73157 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -112,12 +112,17 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+ 
+    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
+ 
+-   /* and now binning pass: */
+-   emit.binning_pass = true;
+-   emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+-   emit.vs = NULL; /* we changed key so need to refetch vp */
+-   emit.fs = NULL;
+-   draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   /* and now binning pass.  With forced sysmem rendering (default on
++    * d3dkmt) the binning ring is never executed (only emit_binning_pass()
++    * in the GMEM path IBs it), so don't spend CPU building it.
++    */
++   if (!FD_DBG(SYSMEM)) {
++      emit.binning_pass = true;
++      emit.dirty = dirty & ~(FD_DIRTY_BLEND);
++      emit.vs = NULL; /* we changed key so need to refetch vp */
++      emit.fs = NULL;
++      draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   }
+ 
+    if (emit.streamout_mask) {
+       struct fd_ringbuffer *ring = ctx->batch->draw;
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index d49f02c..d53f593 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -993,6 +993,15 @@ __debug_init(void)
+ {
+    fd_mesa_debug = debug_get_option_fd_mesa_debug();
+ 
++#ifdef _WIN32
++   /* d3dkmt: GMEM (tiled) tren KMD Qualcomm/Windows lam GPU treo ngau nhien;
++    * mac dinh sysmem, FD_D3DKMT_GMEM=1 de bat lai. Dat o day (truoc
++    * ir3_screen_init) de compiler biet khong can bien the binning.
++    */
++   if (!debug_get_bool_option("FD_D3DKMT_GMEM", false))
++      fd_mesa_debug |= FD_DBG_SYSMEM;
++#endif
++
+    if (FD_DBG(NOBIN))
+       fd_binning_enabled = false;
+ }
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_cache.c b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+index 8278663..692f9cf 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_cache.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+@@ -133,7 +133,8 @@ ir3_cache_lookup(struct ir3_cache *cache, const struct ir3_cache_key *key,
+ 
+    const struct ir3_shader_variant *bs;
+ 
+-   if (ir3_has_binning_vs(&key->key)) {
++   if (ir3_has_binning_vs(&key->key) &&
++       !compiler->options.no_binning_variants) {
+       /* starting with a6xx, the same const state is used for binning and draw
+        * passes, so the binning pass VS variant needs to match the main VS
+        */
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+index 1d5602c..147a342 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -188,7 +188,8 @@ create_initial_variants(struct ir3_shader_state *hwcso,
+    }
+ 
+    /* For vertex shaders, also compile initial binning pass shader: */
+-   if (nir->info.stage == MESA_SHADER_VERTEX) {
++   if (nir->info.stage == MESA_SHADER_VERTEX &&
++       !compiler->options.no_binning_variants) {
+       key.safe_constlen = false;
+       v = ir3_shader_variant(shader, key, true, debug);
+       if (!v)
+@@ -532,6 +533,12 @@ ir3_screen_init(struct pipe_screen *pscreen)
+       options.lower_base_vertex = true;
+    }
+ 
++   /* a5xx chi dung ring binning khi render GMEM; FD_MESA_DEBUG=sysmem (mac
++    * dinh tren d3dkmt) thi khong bao gio chay pass binning.
++    */
++   if (screen->gen < 6 && FD_DBG(SYSMEM))
++      options.no_binning_variants = true;
++
+    if (screen->gen >= 7) {
+       options.push_ubo_with_preamble = true;
+    }
+-- 
+2.35.1.windows.2
+

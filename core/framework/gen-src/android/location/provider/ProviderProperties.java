@@ -6,7 +6,7 @@ public final class ProviderProperties implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final int ACCURACY_COARSE = 2;
     public static final int ACCURACY_FINE = 1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.provider.ProviderProperties.class);
     public static final int POWER_USAGE_HIGH = 3;
     public static final int POWER_USAGE_LOW = 1;
     public static final int POWER_USAGE_MEDIUM = 2;
@@ -20,7 +20,7 @@ public final class ProviderProperties implements android.os.Parcelable {
     public boolean hasNetworkRequirement() { return false; }
     public boolean hasSatelliteRequirement() { return false; }
     public boolean hasSpeedSupport() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ProviderProperties() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -8,7 +8,7 @@ public final class AdvertisingSetParameters implements android.os.Parcelable {
     public static final int ADDRESS_TYPE_PUBLIC = 0;
     public static final int ADDRESS_TYPE_RANDOM = 1;
     public static final int ADDRESS_TYPE_RANDOM_NON_RESOLVABLE = 2;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.le.AdvertisingSetParameters.class);
     public static final int INTERVAL_HIGH = 1600;
     public static final int INTERVAL_LOW = 160;
     public static final int INTERVAL_MAX = 16777215;
@@ -36,7 +36,7 @@ public final class AdvertisingSetParameters implements android.os.Parcelable {
     public boolean isHighDutyCycle() { return (meglerProps.get("HighDutyCycle") instanceof Boolean ? (Boolean) meglerProps.get("HighDutyCycle") : false); }
     public boolean isLegacy() { return (meglerProps.get("Legacy") instanceof Boolean ? (Boolean) meglerProps.get("Legacy") : false); }
     public boolean isScannable() { return (meglerProps.get("Scannable") instanceof Boolean ? (Boolean) meglerProps.get("Scannable") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdvertisingSetParameters() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

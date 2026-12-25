@@ -18,6 +18,9 @@
  *   buffer; ADTS headers (which some apps leave on, saying "is-adts") are taken off, and the first one gives the
  *   configuration when nothing else did; with neither, one is made from the format's rate and channels. MP3's rate
  *   and channels are its first frame's when the format said none or said them wrong.
+ * - AAC that Windows' decoder does not decode (xHE-AAC, AAC-LD, AAC-ELD: any audio object type but LC and HE-AAC v1
+ *   and v2) is decoded here, by libxaac (xaac/mg_xaac.h), as is any AAC where the shell has no AAC decoder: its frames
+ *   wait here, each with its packet's time, until Java takes them. The format's DRC keys go to it (setDrc).
  *
  * A frame handed to Java (nextFrame) is the shell's picture, kept until freeFrame; renderFrame turns it into the
  * Bitmap that MediaCodec then draws into the app's Surface. Sound is 16-bit, one or two channels.
@@ -36,6 +39,7 @@
 
 #include "../dvm/mg_dvm.h"
 #include "../host/mg_host.h"
+#include "../xaac/mg_xaac.h"
 #include "mg_java_gfx.h"
 
 #define N(name) static void name(mg_jcall *c)
@@ -147,7 +151,19 @@ struct mg_mcodec {
     blob unit;                         /* the unit being put together for the decoder */
     int nal_length_size;               /* MP4 length prefix, from avcC/hvcC; 4 without a record */
     i64 pushed, pictures, blocks, failed;
+    /* AAC through libxaac instead of the shell's decoder: its decoder, the format's DRC settings, and its frames in order. */
+    mg_xaac *xaac;
+    mg_xaac_drc drc;
+    struct mg_mpcm *pcm, **pcm_tail;
 };
+
+/* A frame of sound decoded in the core (libxaac's), until Java takes it. */
+typedef struct mg_mpcm {
+    struct mg_mpcm *next;
+    i64 time_us;
+    i32 rate, channels, frames;
+    i16 samples[1];
+} mg_mpcm;
 
 /* ------------------------------------------------------------- pictures */
 
@@ -413,8 +429,14 @@ static bool video_open(mg_mcodec *c)
     return c->dec != NULL;
 }
 
+static void xaac_push(mg_mcodec *c, const u8 *d, size_t n, i64 time_us);
+
 static void push(mg_mcodec *c, const u8 *d, size_t n, i64 time_us)
 {
+    if (c->xaac) {
+        xaac_push(c, d, n, time_us);
+        return;
+    }
     if (!c->dec || !g_host.push) {
         c->decode_failed = true;
         mg_warn("media codec: no %s decoder is available for a sample", kind_name(c->kind));
@@ -539,13 +561,76 @@ static bool mp3_header(const u8 *d, size_t n, i32 *rate, i32 *channels)
     return true;
 }
 
+/* ------------------------------------------------------ AAC by libxaac */
+
+static void drop_pcm(mg_mcodec *c)
+{
+    mg_mpcm *p, *next;
+    for (p = c->pcm; p; p = next) {
+        next = p->next;
+        free(p);
+    }
+    c->pcm = NULL;
+    c->pcm_tail = &c->pcm;
+}
+
+static void xaac_close(mg_mcodec *c)
+{
+    drop_pcm(c);
+    mg_xaac_close(c->xaac);
+    c->xaac = NULL;
+}
+
+static bool xaac_open(mg_mcodec *c)
+{
+    c->xaac = mg_xaac_open(c->asc.d, c->asc.n, &c->drc);
+    if (!c->xaac) return false;
+    c->rate = mg_xaac_rate(c->xaac);
+    c->channels = mg_xaac_channels(c->xaac);
+    mg_info("media codec: an AAC decoder of libxaac's (audio object type %u), %d Hz, %d channels", mg_xaac_object_type(c->asc.d, c->asc.n), c->rate,
+            c->channels);
+    return true;
+}
+
+/* A packet through libxaac: its frame waits for Java, with the packet's time. */
+static void xaac_push(mg_mcodec *c, const u8 *d, size_t n, i64 time_us)
+{
+    i32 frames = 0, channels;
+    const i16 *s = mg_xaac_decode(c->xaac, d, n, &frames);
+    mg_mpcm *p;
+    c->pushed++;
+    channels = mg_xaac_channels(c->xaac);
+    if (!s || frames <= 0 || channels <= 0) {
+        c->failed++;
+        return;
+    }
+    p = (mg_mpcm *)mg_try_alloc(sizeof(*p) + (size_t)frames * (size_t)channels * sizeof(i16));
+    if (!p) {
+        c->decode_failed = true;
+        c->failed++;
+        mg_warn("media codec: cannot allocate AAC output for %d frames and %d channels", frames, channels);
+        return;
+    }
+    p->time_us = time_us;
+    p->rate = mg_xaac_rate(c->xaac);
+    p->channels = channels;
+    p->frames = frames;
+    memcpy(p->samples, s, (size_t)frames * (size_t)channels * sizeof(i16));
+    *c->pcm_tail = p;
+    c->pcm_tail = &p->next;
+}
+
+/* Whether the shell's AAC decoder is the one for this audio object type: Windows' decodes AAC LC and HE-AAC v1 and v2. */
+static bool shell_takes(u32 aot) { return aot == 2 || aot == 5 || aot == 29 || !mg_xaac_takes(aot); }
+
 /* A decoder for this rate and channels (and AAC's configuration), the old one closed. */
 static bool audio_open(mg_mcodec *c, i32 rate, i32 channels)
 {
     megler_codec_format f;
+    u32 aot = 0;
     if (c->dec && g_host.close) g_host.close(g_host.user, c->dec);
     c->dec = NULL;
-    if (!g_host.open) return false;
+    xaac_close(c);
     if (rate <= 0) rate = 44100;
     if (channels <= 0) channels = 2;
     if (c->kind == MEGLER_CODEC_AAC) {
@@ -555,7 +640,19 @@ static bool audio_open(mg_mcodec *c, i32 rate, i32 channels)
             rate = r;
             if (ch > 0) channels = ch;
         }
+        aot = mg_xaac_object_type(c->asc.d, c->asc.n);
+        /*
+         * xHE-AAC (USAC): Android's AAC decoder has decoded it since Android 9, and apps that see a newer Android send it --
+         * Facebook's every video (0.1.0.872). Windows' AAC decoder (Media Foundation's) takes AAC LC and HE-AAC v1 and v2
+         * alone: the rest is libxaac's, as on Android.
+         */
+        if (!shell_takes(aot)) {
+            if (xaac_open(c)) return true;
+            if (aot == 42) mg_warn("media codec: the stream is xHE-AAC (USAC, audio object type 42), and libxaac did not take its configuration");
+            return false;
+        }
     }
+    if (!g_host.open) return c->kind == MEGLER_CODEC_AAC && mg_xaac_takes(aot) && xaac_open(c);
     memset(&f, 0, sizeof(f));
     f.sample_rate = rate;
     f.channels = channels;
@@ -567,7 +664,10 @@ static bool audio_open(mg_mcodec *c, i32 rate, i32 channels)
     c->rate = rate;
     c->channels = channels;
     if (c->dec) mg_info("media codec: an %s decoder of the shell's, %d Hz, %d channels", kind_name(c->kind), rate, channels);
-    else mg_warn("media codec: the shell would not make an %s decoder for %d Hz, %d channels", kind_name(c->kind), rate, channels);
+    else mg_warn("media codec: the shell would not make an %s decoder for %d Hz, %d channels%s", kind_name(c->kind), rate, channels,
+                 c->kind == MEGLER_CODEC_AAC && mg_xaac_takes(aot) ? ": libxaac's instead" : "");
+    /* (A Windows without an AAC decoder -- an N edition without its media pack -- has libxaac's for AAC LC and HE-AAC too.) */
+    if (!c->dec && c->kind == MEGLER_CODEC_AAC && mg_xaac_takes(aot)) return xaac_open(c);
     return c->dec != NULL;
 }
 
@@ -577,7 +677,7 @@ static void audio_decode(mg_mcodec *c, const u8 *d, size_t n, i64 time_us, i32 f
         size_t header, frame;
         if (flags & FLAG_CONFIG) {
             /* An AudioSpecificConfig of the app's: a decoder for it, unless it is the one there is. */
-            if (n >= 2 && (!c->dec || !c->asc_given || c->asc.n != n || memcmp(c->asc.d, d, n))) {
+            if (n >= 2 && ((!c->dec && !c->xaac) || !c->asc_given || c->asc.n != n || memcmp(c->asc.d, d, n))) {
                 blob_set(&c->asc, d, n);
                 c->asc_given = true;
                 if (!audio_open(c, c->asked_rate, c->asked_channels)) c->decode_failed = true;
@@ -589,7 +689,7 @@ static void audio_decode(mg_mcodec *c, const u8 *d, size_t n, i64 time_us, i32 f
                 int profile = d[2] >> 6, sfi = (d[2] >> 2) & 0xF, chan = (d[2] & 1) << 2 | d[3] >> 6;
                 asc[0] = (u8)((profile + 1) << 3 | sfi >> 1);
                 asc[1] = (u8)((sfi & 1) << 7 | chan << 3);
-                if (!c->dec || c->asc.n != 2 || memcmp(c->asc.d, asc, 2)) {
+                if ((!c->dec && !c->xaac) || c->asc.n != 2 || memcmp(c->asc.d, asc, 2)) {
                     blob_set(&c->asc, asc, 2);
                     if (!audio_open(c, 0, 0)) c->decode_failed = true;
                 }
@@ -601,7 +701,7 @@ static void audio_decode(mg_mcodec *c, const u8 *d, size_t n, i64 time_us, i32 f
                 n -= frame;
             }
         } else if (n) {
-            if (!c->dec) audio_open(c, c->asked_rate, c->asked_channels);
+            if (!c->dec && !c->xaac) audio_open(c, c->asked_rate, c->asked_channels);
             push(c, d, n, time_us);
         }
     } else if (n && !(flags & FLAG_CONFIG)) {
@@ -621,18 +721,63 @@ static void audio_decode(mg_mcodec *c, const u8 *d, size_t n, i64 time_us, i32 f
 bool mg_mcodec_supported(const char *mime)
 {
     int kind = kind_of(mime);
-    return kind && g_host.supports && g_host.open && g_host.push && g_host.supports(g_host.user, kind);
+    /* (AAC always: what the shell does not decode, libxaac does.) */
+    return kind && (kind == MEGLER_CODEC_AAC || (g_host.open && g_host.supports && g_host.push && g_host.supports(g_host.user, kind)));
+}
+
+void mg_mcodec_limits(const char *mime, megler_codec_limits *out)
+{
+    int kind = kind_of(mime);
+    megler_codec_limits l;
+    memset(&l, 0, sizeof(l));
+    if ((kind == MEGLER_CODEC_H264 || kind == MEGLER_CODEC_H265) && g_host.limits && g_host.limits(g_host.user, kind, &l) && l.max_width >= 16 &&
+        l.max_height >= 16 && l.max_rate >= 1) {
+        if (l.max_width < l.max_height) {
+            int t = l.max_width;
+            l.max_width = l.max_height;
+            l.max_height = t;
+        }
+        if (l.max_width > 16384) l.max_width = 16384;
+        if (l.max_height > 16384) l.max_height = 16384;
+        if (l.max_rate > 960) l.max_rate = 960;
+    } else {
+        /* The shell cannot say: what every phone Megler runs on decodes (a Lumia 650's Snapdragon 212 included). */
+        l.max_width = 1920;
+        l.max_height = 1088;
+        l.max_rate = 30;
+        l.hardware = false;
+    }
+    *out = l;
+}
+
+int mg_mcodec_gpu_decodes(int kind)
+{
+    static volatile i32 said[3];
+    megler_codec_limits l;
+    int answer;
+    if (kind != MEGLER_CODEC_H264 && kind != MEGLER_CODEC_H265) return -1;
+    memset(&l, 0, sizeof(l));
+    /* (The shell's answer, asked once for each kind and kept there: on a phone, whether its graphics processor has DXVA's
+       decoder profile for it, app/Megler/player/CodecHost.cpp, probeDecoder.) */
+    answer = !g_host.limits || !g_host.limits(g_host.user, kind, &l) ? -1 : l.hardware ? 1 : 0;
+    if (!mg_atomic_xchg(&said[kind], 1))
+        mg_info("media: the phone decodes %s on its graphics processor: %s", kind_name(kind),
+                answer > 0 ? "yes" : answer == 0 ? "no (the shell's decoder of it is software alone: no DXVA decoder of it, or the shell's flag codec-no-gpu)"
+                                                 : "the shell cannot say");
+    return answer;
 }
 
 mg_mcodec *mg_mcodec_create(const char *mime)
 {
     int kind = kind_of(mime);
     mg_mcodec *c;
-    if (!kind || !g_host.open) return NULL;
+    if (!kind || (kind != MEGLER_CODEC_AAC && !g_host.open)) return NULL;
     c = (mg_mcodec *)mg_alloc(sizeof(*c));
     c->kind = kind;
     mg_lock_init(&c->lock);
     c->ready_tail = &c->ready;
+    c->pcm_tail = &c->pcm;
+    mg_xaac_drc_default(&c->drc);
     return c;
 }
 
@@ -663,6 +808,20 @@ bool mg_mcodec_configure(mg_mcodec *c, i32 width, i32 height, i32 rate, i32 chan
     }
     mg_lock_release(&c->lock);
     return ok;
+}
+
+/* The format's DRC keys for AAC (mg_xaac_drc's order); INT32_MIN for a key the format does not have: Android's default. */
+void mg_mcodec_set_drc(mg_mcodec *c, const i32 v[6])
+{
+    if (!c) return;
+    mg_lock_acquire(&c->lock);
+    if (v[0] != INT32_MIN) c->drc.target_ref_level = v[0];
+    if (v[1] != INT32_MIN) c->drc.encoded_target_level = v[1];
+    if (v[2] != INT32_MIN) c->drc.cut = v[2];
+    if (v[3] != INT32_MIN) c->drc.boost = v[3];
+    if (v[4] != INT32_MIN) c->drc.heavy = v[4];
+    if (v[5] != INT32_MIN) c->drc.effect = v[5];
+    mg_lock_release(&c->lock);
 }
 
 bool mg_mcodec_decode(mg_mcodec *c, const u8 *data, size_t size, i64 time_us, i32 flags)
@@ -707,9 +866,20 @@ static void *next_pcm(mg_mcodec *c, i64 info[3], void *(*place)(size_t bytes, vo
 {
     megler_codec_sound s;
     void *out = NULL;
+    mg_mpcm *p;
     mg_lock_acquire(&c->lock);
     memset(&s, 0, sizeof(s));
-    if (c->dec && g_host.pull_sound && g_host.pull_sound(g_host.user, c->dec, &s) && s.samples && s.frames > 0 && s.channels > 0) {
+    if ((p = c->pcm) != NULL) {
+        /* libxaac's frame, as the shell's sound would have come. */
+        c->pcm = p->next;
+        if (!c->pcm) c->pcm_tail = &c->pcm;
+        s.samples = p->samples;
+        s.frames = p->frames;
+        s.channels = p->channels;
+        s.sample_rate = p->rate;
+        s.time_us = p->time_us;
+    }
+    if (p || (c->dec && g_host.pull_sound && g_host.pull_sound(g_host.user, c->dec, &s) && s.samples && s.frames > 0 && s.channels > 0)) {
         size_t bytes = (size_t)s.frames * (size_t)s.channels * 2;
         out = place(bytes, arg);
         if (out) memcpy(out, s.samples, bytes);
@@ -721,6 +891,7 @@ static void *next_pcm(mg_mcodec *c, i64 info[3], void *(*place)(size_t bytes, vo
             info[2] = s.channels;
         }
     }
+    free(p);
     mg_lock_release(&c->lock);
     return out;
 }
@@ -735,7 +906,7 @@ u8 *mg_mcodec_next_pcm(mg_mcodec *c, i64 info[3], size_t *bytes)
 {
     size_t n = 0;
     u8 *out = c ? (u8 *)next_pcm(c, info, place_malloc, &n) : NULL;
-    if (bytes) *bytes = out ? n : 0;
+    if (bytes) *bytes = n;
     return out;
 }
 
@@ -771,11 +942,23 @@ int mg_mcodec_frame_show(mg_mframe *f, i32 texture_id)
 
 void mg_mcodec_free_frame(mg_mframe *f) { frame_free(f); }
 
+bool mg_mcodec_failed(mg_mcodec *c)
+{
+    bool failed;
+    if (!c) return false;
+    mg_lock_acquire(&c->lock);
+    failed = mg_xaac_dead(c->xaac);
+    mg_lock_release(&c->lock);
+    return failed;
+}
+
 void mg_mcodec_flush(mg_mcodec *c)
 {
     if (!c) return;
     mg_lock_acquire(&c->lock);
     if (c->dec && g_host.flush) g_host.flush(g_host.user, c->dec);
+    mg_xaac_flush(c->xaac);
+    drop_pcm(c);
     drop_frames(c);
     c->fresh = true;
     c->any_gone = false;
@@ -790,6 +973,7 @@ void mg_mcodec_destroy(mg_mcodec *c)
     drop_frames(c);
     if (c->dec && g_host.close) g_host.close(g_host.user, c->dec);
     c->dec = NULL;
+    xaac_close(c);
     mg_lock_release(&c->lock);
     mg_info("media codec: an %s decoder closed after %lld samples, %lld pictures, %lld blocks of sound, %lld failures", kind_name(c->kind), (long long)c->pushed,
             (long long)c->pictures, (long long)c->blocks, (long long)c->failed);
@@ -827,6 +1011,69 @@ static inline void put_bgra(u8 *d, const u8 *clip, i32 l, i32 r, i32 g, i32 b)
     memcpy(d, &px, 4);
 }
 
+/*
+ * Sixteen pixels of a row at a time with NEON, the same pixels as the tables give: each channel is
+ * (ky (Y - y0) + 128 + the chroma's term) >> 8 brought into 0..255, in 32 bits -- what lt + rt and clip[] are; vqshrun's
+ * shift takes a negative sum to 0 and the narrowing a sum past 255 to 255. 576 x 1024, TikTok Lite's videos: 15 ms on
+ * the Leap with the tables, 4 with this. MSVC's 32-bit ARM compiler has the intrinsics without defining __ARM_NEON__
+ * (Megler.exe on Windows 10 Mobile is built by it), as mg_java_gfx.c and mg_java_camera.c take them; the test
+ * test_codec_nv12_exact holds this to the tables' pixels.
+ */
+#if (MG_ARCH_ARM32 && defined(_MSC_VER)) || (defined(__GNUC__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#define MG_MEDIA_NEON 1
+#include <arm_neon.h>
+#else
+#define MG_MEDIA_NEON 0
+#endif
+
+#if MG_MEDIA_NEON
+static inline uint8x8_t nv12_channel(int32x4_t l0, int32x4_t l1, int32x4_t c0, int32x4_t c1)
+{
+    return vqmovn_u16(vcombine_u16(vqshrun_n_s32(vaddq_s32(l0, c0), 8), vqshrun_n_s32(vaddq_s32(l1, c1), 8)));
+}
+
+/* Eight pixels: luma (s16, Y - y0), the pairs' chroma terms (s32, one each for two pixels) widened to the pixels. */
+static inline void nv12_eight(u8 *d, int16x8_t yy, i32 ky, int32x4_t rlo, int32x4_t rhi, int32x4_t glo, int32x4_t ghi, int32x4_t blo, int32x4_t bhi)
+{
+    const int32x4_t half = vdupq_n_s32(128);
+    int32x4_t l0 = vaddq_s32(vmull_n_s16(vget_low_s16(yy), (int16_t)ky), half), l1 = vaddq_s32(vmull_n_s16(vget_high_s16(yy), (int16_t)ky), half);
+    uint8x8x4_t o;
+    o.val[0] = nv12_channel(l0, l1, blo, bhi);
+    o.val[1] = nv12_channel(l0, l1, glo, ghi);
+    o.val[2] = nv12_channel(l0, l1, rlo, rhi);
+    o.val[3] = vdup_n_u8(255);
+    vst4_u8(d, o);
+}
+
+static i32 nv12_row_neon(const u8 *row0, const u8 *row1, const u8 *uv, u8 *d0, u8 *d1, i32 w, i32 ky, i32 y0, i32 rv, i32 gu, i32 gv, i32 bu)
+{
+    i32 x = 0;
+    for (; x + 16 <= w; x += 16) {
+        uint8x8x2_t c = vld2_u8(uv + x);       /* 8 pairs: U, V */
+        int16x8_t u = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(c.val[0])), vdupq_n_s16(128));
+        int16x8_t v = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(c.val[1])), vdupq_n_s16(128));
+        int32x4_t r[2], g[2], b[2];
+        int k;
+        r[0] = vmull_n_s16(vget_low_s16(v), (int16_t)rv), r[1] = vmull_n_s16(vget_high_s16(v), (int16_t)rv);
+        g[0] = vnegq_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(u), (int16_t)gu), vget_low_s16(v), (int16_t)gv));
+        g[1] = vnegq_s32(vmlal_n_s16(vmull_n_s16(vget_high_s16(u), (int16_t)gu), vget_high_s16(v), (int16_t)gv));
+        b[0] = vmull_n_s16(vget_low_s16(u), (int16_t)bu), b[1] = vmull_n_s16(vget_high_s16(u), (int16_t)bu);
+        for (k = 0; k < 2; k++) {
+            /* (Pairs 4k..4k+3: each term twice, for the pair's two pixels.) */
+            int32x4x2_t rr = vzipq_s32(r[k], r[k]), gg = vzipq_s32(g[k], g[k]), bb = vzipq_s32(b[k], b[k]);
+            int16x8_t y;
+            y = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row0 + x + 8 * k))), vdupq_n_s16((int16_t)y0));
+            nv12_eight(d0 + 4 * (size_t)(x + 8 * k), y, ky, rr.val[0], rr.val[1], gg.val[0], gg.val[1], bb.val[0], bb.val[1]);
+            if (row1) {
+                y = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row1 + x + 8 * k))), vdupq_n_s16((int16_t)y0));
+                nv12_eight(d1 + 4 * (size_t)(x + 8 * k), y, ky, rr.val[0], rr.val[1], gg.val[0], gg.val[1], bb.val[0], bb.val[1]);
+            }
+        }
+    }
+    return x;
+}
+#endif
+
 static void nv12_to_bgra(const megler_codec_picture *p, u8 *dst, i32 w, i32 h, i32 stride)
 {
     bool b709 = p->matrix == MEGLER_CODEC_BT709 || (p->matrix != MEGLER_CODEC_BT601 && p->height >= 720);
@@ -853,7 +1100,11 @@ static void nv12_to_bgra(const megler_codec_picture *p, u8 *dst, i32 w, i32 h, i
         const u8 *uv = p->chroma + (size_t)(y / 2) * (size_t)p->chroma_stride;
         u8 *d0 = dst + (size_t)y * (size_t)stride, *d1 = d0 + stride;
         bool second = y + 1 < h;
-        for (x = 0; x < w; x += 2) {
+        x = 0;
+#if MG_MEDIA_NEON
+        x = nv12_row_neon(row0, second ? row1 : NULL, uv, d0, d1, w, ky, y0, rv, gu, gv, bu);
+#endif
+        for (; x < w; x += 2) {
             i32 r = rt[uv[x + 1]], g = -gut[uv[x]] - gvt[uv[x + 1]], b = bt[uv[x]];
             bool two = x + 1 < w;
             put_bgra(d0 + 4 * x, clip, lt[row0[x]], r, g, b);
@@ -930,6 +1181,21 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 
 
 N(Media_supported) { c->ret.j = mg_mcodec_supported(mg_dvm_string_utf8(c->args[0].l)) ? 1 : 0; }
 
+/* limits(String mime, int[] out): out = { longer side, shorter side, frames a second at that size, 1 on the graphics processor } */
+N(Media_limits)
+{
+    mg_jobj *a = c->args[1].l;
+    megler_codec_limits l;
+    mg_mcodec_limits(mg_dvm_string_utf8(c->args[0].l), &l);
+    if (a && a->u.arr.len >= 4) {
+        i32 *o = (i32 *)a->u.arr.data;
+        o[0] = l.max_width;
+        o[1] = l.max_height;
+        o[2] = l.max_rate;
+        o[3] = l.hardware ? 1 : 0;
+    }
+}
+
 N(Media_create) { c->ret.j = (i64)(mg_addr)mg_mcodec_create(mg_dvm_string_utf8(c->args[0].l)); }
 
 static const u8 *array_bytes(mg_jobj *a, size_t *n)
@@ -949,12 +1215,23 @@ N(Media_configure)
 }
 
 /* decode(long h, byte[] data, int len, long ptsUs, int flags): one access unit or packet, or codec-specific data */
+/* setDrc(long h, int targetRefLevel, int encodedTargetLevel, int cut, int boost, int heavy, int effect): AAC's DRC keys,
+   before configure; Integer.MIN_VALUE for one the format has not */
+N(Media_setDrc)
+{
+    i32 v[6];
+    int i;
+    for (i = 0; i < 6; i++) v[i] = c->args[1 + i].i;
+    mg_mcodec_set_drc(CODEC, v);
+}
+
 N(Media_decode)
 {
     size_t n = 0;
     const u8 *d = array_bytes(c->args[1].l, &n);
     if (c->args[2].i >= 0 && (size_t)c->args[2].i < n) n = (size_t)c->args[2].i;
-    c->ret.i = mg_mcodec_decode(CODEC, d, d ? n : 0, c->args[3].j, c->args[4].i) ? 0 : -1;
+    bool ok = mg_mcodec_decode(CODEC, d, d ? n : 0, c->args[3].j, c->args[4].i);
+    c->ret.i = ok && !mg_mcodec_failed(CODEC) ? 0 : -1;
 }
 
 static i64 *long_array(mg_jobj *a) { return a && a->u.arr.len >= 3 ? (i64 *)a->u.arr.data : NULL; }
@@ -986,6 +1263,29 @@ static i64 bitmap_of(mg_jobj *bitmap)
     return v.j;
 }
 
+/* A decoder's frames put on the screen (renderFrame, showFrame) over 10 s, said while they come: a Java app's video frame rate. */
+static mg_lock g_shown_lock = MG_LOCK_INIT;
+static i32 g_shown_frames;
+static u64 g_shown_since_ns;
+
+static void shown_count(void)
+{
+    u64 now, elapsed = 0;
+    i32 n = 0;
+    mg_lock_acquire(&g_shown_lock);
+    now = mg_time_monotonic_ns();
+    ++g_shown_frames;
+    if (!g_shown_since_ns) g_shown_since_ns = now;
+    if (now - g_shown_since_ns >= 10000000000ull) {
+        n = g_shown_frames;
+        g_shown_frames = 0;
+        elapsed = now - g_shown_since_ns;
+        g_shown_since_ns = now;
+    }
+    mg_lock_release(&g_shown_lock);
+    if (elapsed) mg_info("media codec: 10 s: %d frames put on the screen, %.1f a second", n, n * 1e9 / (double)elapsed);
+}
+
 /* renderFrame(long frame, Bitmap dst): the frame's picture into a Bitmap of its size */
 static MG_THREAD_LOCAL unsigned t_video_draw_depth;
 void mg_java_media_video_draw_begin(void) { ++t_video_draw_depth; }
@@ -1003,12 +1303,17 @@ N(Media_renderFrame)
     if (!mg_mcodec_render(mg_mcodec_frame_picture((mg_mframe *)(mg_addr)c->args[0].j), b.pixels, b.width, b.height, b.stride)) return;
     mg_java_gfx_bitmap_changed(bm);
     c->ret.j = 1;
+    shown_count();
 }
 
 /* showFrame(long frame, int texture): a picture on the graphics processor made the newest frame of a TextureView's texture
    (SurfaceTexture.meglerGpuId), drawn from there: 1, for the view to draw; 2, shown already under the views, the view not to
    be drawn again; 0 where it is not on it or cannot be shown so (renderFrame then). */
-N(Media_showFrame) { c->ret.i = mg_mcodec_frame_show((mg_mframe *)(mg_addr)c->args[0].j, c->args[1].i); }
+N(Media_showFrame)
+{
+    c->ret.i = mg_mcodec_frame_show((mg_mframe *)(mg_addr)c->args[0].j, c->args[1].i);
+    if (c->ret.i) shown_count();
+}
 
 N(Media_freeFrame) { mg_mcodec_free_frame((mg_mframe *)(mg_addr)c->args[0].j); }
 N(Media_flush) { mg_mcodec_flush(CODEC); }
@@ -1017,8 +1322,10 @@ N(Media_size) { c->ret.i = mg_mcodec_size(CODEC); }
 
 static const mg_jhle k_media[] = {
     { "megler/MediaCodecNative", "supported", NULL, Media_supported },
+    { "megler/MediaCodecNative", "limits", NULL, Media_limits },
     { "megler/MediaCodecNative", "create", NULL, Media_create },
     { "megler/MediaCodecNative", "configure", NULL, Media_configure },
+    { "megler/MediaCodecNative", "setDrc", NULL, Media_setDrc },
     { "megler/MediaCodecNative", "decode", NULL, Media_decode },
     { "megler/MediaCodecNative", "nextFrame", NULL, Media_nextFrame },
     { "megler/MediaCodecNative", "nextPcm", NULL, Media_nextPcm },

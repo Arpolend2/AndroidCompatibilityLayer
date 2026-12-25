@@ -4,11 +4,11 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class ReportUsageRequest extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.ReportUsageRequest.class);
     public java.lang.String getDocumentId() { return (java.lang.String) meglerProps.get("DocumentId"); }
     public java.lang.String getNamespace() { return (java.lang.String) meglerProps.get("Namespace"); }
     public long getUsageTimestampMillis() { return (meglerProps.get("UsageTimestampMillis") instanceof Long ? (Long) meglerProps.get("UsageTimestampMillis") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ReportUsageRequest() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

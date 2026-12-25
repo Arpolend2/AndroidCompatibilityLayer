@@ -1,14 +1,24 @@
 // Overlay of core/framework/src/android/app/job/JobInfo.java (tools/build-framework.sh).
 // It differs in what a job's info keeps: everything its Builder is told that Megler's job scheduler goes by or an app asks
 // back -- its service, its transient extras, its network type, its minimum latency and deadline, whether and how often it
-// repeats, its backoff, whether it is persisted, its other constraints and its priority -- where the original kept its id and
-// extras alone, and getService() was null.
+// repeats, its backoff, whether it is persisted, its other constraints and its priority, and the content URIs whose change
+// it waits for with their two delays -- where the original kept its id and extras alone, and getService() was null.
 //
 // Why. Jobs were kept and never run, and a job's info kept its id and extras only: Play Store's download service has its
 // downloads done by jobs of its DownloadJobService (needing a network), and asks the pending job's service by its class
 // (getPendingJob(...).getService(), which was null). Megler runs a job as Android's job scheduler does once its constraints
 // hold, network ones taken to hold while the phone has a network: its service made as the app's others are (megler.Services:
 // in its process's scope, megler.Processes), on the main thread, after its minimum latency.
+//
+// And the content triggers were dropped (getTriggerContentUris() null), so the scheduler ran such a job at once: Files by
+// Google's WorkManager work that waits for a change of the media ran, ended, was enqueued again and ran, for ever, every two
+// seconds (job ids from 30 to 1246 in an hour). They are kept as Android keeps them, the delays -1 when not set.
+//
+// And the network a job needs is kept as Android 9 keeps it, a NetworkRequest (getRequiredNetwork): the one the app gave
+// (setRequiredNetwork; WorkManager gives its own), or one made from the network type -- the Internet, and not metered,
+// not roaming or cellular for those types --, and getNetworkType says the type of a request as
+// Android's does. setRequiredNetwork's request was dropped for NETWORK_TYPE_ANY: an unmetered network asked for that way was
+// any network. The scheduler runs a job once the phone's network satisfies it (JobScheduler, megler.Connectivity).
 //
 // Everything else is the original's, unchanged.
 package android.app.job;
@@ -132,6 +142,8 @@ public class JobInfo implements android.os.Parcelable {
         public TriggerContentUri(android.net.Uri uri, int flags) { mUri = java.util.Objects.requireNonNull(uri); mFlags = flags; }
         public android.net.Uri getUri() { return mUri; }
         public int getFlags() { return mFlags; }
+        @Override public boolean equals(Object o) { return o instanceof TriggerContentUri && java.util.Objects.equals(((TriggerContentUri) o).mUri, mUri) && ((TriggerContentUri) o).mFlags == mFlags; }
+        @Override public int hashCode() { return (mUri == null ? 0 : mUri.hashCode()) ^ mFlags; }
         public int describeContents() { return 0; }
         public void writeToParcel(android.os.Parcel p, int f) { p.writeParcelable(mUri, f); p.writeInt(mFlags); }
         public static final Creator<TriggerContentUri> CREATOR = new Creator<TriggerContentUri>() { public TriggerContentUri createFromParcel(android.os.Parcel p) { return new TriggerContentUri(p.readParcelable(null), p.readInt()); } public TriggerContentUri[] newArray(int n) { return new TriggerContentUri[n]; } };

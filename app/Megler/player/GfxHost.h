@@ -119,11 +119,25 @@
 // (CoIncrementMTAUsage), and a thread that never initialised COM is then in
 // it.
 //
-// A device that is lost (DXGI_ERROR_DEVICE_REMOVED, D2DERR_RECREATE_TARGET)
-// is said once in the log, and from then on everything is drawn in memory:
-// a canvas goes over to it at its next call, keeping what its last flush
-// put into the memory (what was drawn since is lost, as Android loses a
-// window's drawing with its surface).
+// A lost device. A device that is lost (DXGI_ERROR_DEVICE_REMOVED,
+// DXGI_ERROR_DEVICE_HUNG, D2DERR_RECREATE_TARGET) is said once in the log,
+// and everything is drawn in memory until a new one is made: a canvas goes
+// over to memory at its next call, keeping what its last flush put into the
+// memory (what was drawn since is lost, as Android loses a window's drawing
+// with its surface). The next call of any canvas after that makes a new
+// device -- at once after the first loss, the others drawing in memory
+// meanwhile -- and every canvas comes back to it at its next call with no
+// layer open, the memory going up before its next drawing; what was kept on
+// the lost device (bitmaps, shadows, a shader's brushes, the window's
+// composition, the pictures kept for views) is made again on the new one as
+// it is next drawn. The window host and the decoders see the device change
+// by deviceGeneration and move to it themselves. A device lost again soon
+// after it was made is made again after a wait that grows (1, 4, 16 s), and
+// after the fourth such loss in a row, or a loss after eight devices made
+// again in a run, everything is drawn in memory for good, said in the log:
+// a device that hangs the graphics processor again and again is not made
+// without end. A lost device is kept, what this file kept of it let go of,
+// for whatever still holds an object of it.
 //
 // d2d1.dll and dwrite.dll are delay-loaded (tools/build-appx.sh) and first
 // called under a guard, so a device without one gets a sentence in the log
@@ -137,6 +151,8 @@
 //
 // One GfxHost serves the process: shared().
 #pragma once
+
+#include "megler_graphics_config.h"
 
 #include "megler.h"
 
@@ -178,11 +194,43 @@ public:
     void setCopying(bool copying);
 
     /// For a test: the graphics processor's device is taken as lost from
-    /// now on, as if Direct3D had said DXGI_ERROR_DEVICE_REMOVED.
+    /// now on, as if Direct3D had said DXGI_ERROR_DEVICE_REMOVED; a new one
+    /// is made as for a real loss ("A lost device" above).
     void loseDevice();
+    /// For a test: the waits between tries at a new device after losses in
+    /// a row are in units of this many milliseconds (1000 by default), and
+    /// the losses in a row are counted from none again.
+    void setRecoveryDelays(unsigned unitMs);
+    /// Which device canvases are drawn with: 1 for the first, one more for
+    /// each made after a loss; 0 before the first and where there is none.
+    /// While the device is lost it is the lost one's (device() is null).
+    /// What made something on device() makes it again once this changes.
+    unsigned deviceGeneration();
+    /// Something of the window host's or the decoders' on device() failed
+    /// with `hr` (`what`, for the log): the device is taken as lost where it
+    /// says it is gone (GetDeviceRemovedReason) or the result is one of a
+    /// device gone, as Direct2D's own failures are. Nothing for another
+    /// device than device().
+    void deviceFailed(const char* what, long hr, ID3D11Device* on);
+#if !MG_MOBILE_GRAPHICS
+    void reportDeviceLoss(HRESULT reason);
+#endif
     /// The flag gfx-profile: every call timed, the drawing flushed after each one, and the calls by their time in the log
     /// every five seconds (GfxHost.cpp, "The calls profiled"). The drawing is slower meanwhile.
     void setProfiling(bool on);
+    /// The flag trace-text: the first drawing of each short run of text at each size said in the log as drawText found
+    /// it -- laid out or not, its glyph runs, its ink and the clip's box in the canvas's pixels, whether a layer clips it.
+    void setTraceText(bool on);
+    /// The flag trace-text-gpu: each short run of text 60 px or larger drawn on the graphics processor said, with how many
+    /// pixels of its box are light there before and after, at an upload of the memory over it and at the next presents.
+    void setTraceTextGpu(bool on);
+    /// Which glyphs on the graphics processor are filled as their outlines rather than drawn as glyph runs: 0 those of
+    /// 64 px or more (Direct2D on an Adreno 530 left big glyph runs out), 1 all (the flag gfx-text-outline), 2 none
+    /// (gfx-text-glyph-runs).
+    void setTextOutlines(int which);
+    /// Whether what the graphics processor keeps for use again is cut while a 32-bit process's addresses run short
+    /// (GfxHost.cpp, "addresses short"): on, unless the flag no-gpu-trim.
+    void setAddressTrim(bool on);
 
     /// Where the window's picture goes when the core has it shown from a
     /// canvas without the memory (megler_gfx_host.present): the window
@@ -196,9 +244,16 @@ public:
         /// target; it keeps the last picture, of which only the changed part
         /// is drawn again. Null: there is none, and the picture goes through
         /// the memory.
+#if MG_MOBILE_GRAPHICS
         ID3D11Texture2D* (*target)(void* user, int width, int height) = nullptr;
         /// What was drawn into it is to be shown now.
         void (*show)(void* user) = nullptr;
+#else
+        /// A non-null result carries one reference for the caller.
+        ID3D11Texture2D* (*target)(void* user, int width, int height) = nullptr;
+        /// Show the completed drawing only while its texture is still the active target.
+        void (*show)(void* user, ID3D11Texture2D* texture) = nullptr;
+#endif
         /// The swap chain's back buffer itself, width x height and the same
         /// way up as the target, for the picture to be drawn straight into
         /// with no copy of the whole of it at every frame. Null: not now (the
@@ -217,9 +272,11 @@ public:
     void releaseWindowBack();
 
     /// The Direct3D device canvases are drawn on: null while they are drawn
-    /// in memory, before the first drawing, and once the device is lost. A
+    /// in memory, before the first drawing, and while the device is lost. A
     /// window host makes its swap chain on it, to be handed pictures there.
-    /// It lives as long as the process.
+    /// Another one once a lost one is replaced (deviceGeneration); a device
+    /// is never freed, so a pointer to it stays good, but whoever keeps it
+    /// takes a reference of its own.
     ID3D11Device* device();
     /// Direct2D's lock on that device (ID2D1Multithread), which whoever
     /// else uses the device's immediate context holds meanwhile. It nests.
@@ -236,15 +293,25 @@ public:
     /// graphics processor, so the caller may reuse its texture at once.
     /// 0 where it cannot be (the caller then has it read back); 1 kept, for
     /// the view to draw; 2 shown already: the id's video is under the views
-    /// (draw_texture put it there, setVideoUnder) and the window has been
-    /// composed of the new picture and the views as they were last shown,
-    /// so the view need not be drawn again.
+    /// (draw_texture put it there and present showed the views with its
+    /// hole, setVideoUnder) and the window has been composed of the new
+    /// picture and the views as they were last shown, the video where they
+    /// have its hole, so the view need not be drawn again.
     int showVideoFrame(int id, ID3D11Texture2D* picture, int width, int height);
     /// Whether a TextureView's video drawn onto the window's own canvas,
     /// upright, opaque and whole, goes under the views as a layer of the
     /// window's composition, the views drawing a hole for it (the default),
     /// or is drawn among them as a bitmap. Before the first drawing.
     void setVideoUnder(bool under);
+    /// Whether every OpenGL ES frame is copied out of its texture and the copy waited for (the flag gl-copy-frames), where a
+    /// texture of Mesa's ring that comes again is otherwise drawn from as it is. Before the first frame.
+    void setCopyFrames(bool copy);
+#if MG_MOBILE_GRAPHICS
+    void setXboxSharedFrames(bool) {}
+#else
+    /// Require a confirmed handoff for shared GL textures when running on Xbox. Before the first frame.
+    void setXboxSharedFrames(bool xbox);
+#endif
 
     /// A folder with Android's own fonts in it (Roboto-Regular.ttf and the
     /// rest of Android 9's /system/fonts that its named families are made
@@ -288,7 +355,9 @@ public:
         bool copying = false;      // canvases are copied in and out
         // On the graphics processor:
         bool gpu = false;          // canvases are made there
-        bool gpuLost = false;      // ... and the device has been lost since
+        bool gpuLost = false;      // ... and the device is lost now (a new one not yet made)
+        bool gaveUp = false;       // ... lost too often: drawn in memory for good
+        unsigned generation = 0;   // which device (deviceGeneration)
         uint64_t uploads = 0;      // times memory was uploaded to a canvas's picture
         uint64_t readBacks = 0;    // ... and read back from it
         uint64_t windowReadBacks = 0; // ... of them, from a canvas whose pictures are shown without the memory
@@ -297,6 +366,9 @@ public:
         uint64_t throughMemory = 0; // ... and by this file's arithmetic, read back and uploaded again
         uint64_t keptMade = 0;     // bitmaps of the core's uploaded to be kept
         uint64_t keptReused = 0;   // ... and drawn again from there
+        uint64_t glTurnWaited = 0; // OpenGL ES frames in turn from a surface's textures (Mesa's ring), the copy of the frame before waited for
+        int64_t bitmapsLive = 0;   // the canvases' and layers' bitmaps there now, those kept for use again among them ...
+        int64_t bitmapBytesLive = 0; // ... and their bytes (the gfx line's "canvases' bitmaps there now")
         char device[128] = {};     // the graphics processor's name, and Direct3D's feature level
     };
     Counts counts();

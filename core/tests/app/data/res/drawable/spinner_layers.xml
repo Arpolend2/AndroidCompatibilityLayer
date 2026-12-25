@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Main's step "animated-rotate": an <animated-rotate> in a layer of a <layer-list>, found by the layer's id and started
+     as an Animatable, as Apple Music's download icon is (res/drawable/ic_active_download.xml). Its pivot is the middle,
+     given as fractions; what it turns is a red strip along the top of its bounds (res/drawable/spinner_strip.xml). -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@+id/spinner">
+        <animated-rotate
+            android:drawable="@drawable/spinner_strip"
+            android:pivotX="50%"
+            android:pivotY="50%" />
+    </item>
+</layer-list>

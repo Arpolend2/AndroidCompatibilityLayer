@@ -155,6 +155,22 @@ public class MainActivity extends Activity {
         Log.i("HelloTest", "onStop");
     }
 
+    /*
+     * Told once the shell's window is hidden whole, after onStop, as Android tells a process whose UI no one sees; and the
+     * RUNNING levels as memory runs short, with onLowMemory at the critical one.
+     */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        Log.i("HelloTest", "onTrimMemory " + level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        Log.i("HelloTest", "onLowMemory");
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();

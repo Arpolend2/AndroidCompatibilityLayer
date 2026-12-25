@@ -74,7 +74,7 @@ fi
 
 for f in $(names /system/framework); do
   case "$f" in
-    boot*.vdex|framework-res.apk|core-oj.jar|core-libart.jar|ext.jar|org.apache.http.legacy.boot.jar) take "/system/framework/$f" "$OUT/framework/$f" ;;
+    boot*.vdex|framework-res.apk|core-oj.jar|core-libart.jar|apache-xml.jar|ext.jar|org.apache.http.legacy.boot.jar) take "/system/framework/$f" "$OUT/framework/$f" ;;
   esac
 done
 # Android's legacy Apache HTTP client, which an app gets on its class path when it asks for it (drivers/mg_java.c): not on

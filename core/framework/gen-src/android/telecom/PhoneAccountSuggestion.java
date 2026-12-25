@@ -4,7 +4,7 @@ package android.telecom;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PhoneAccountSuggestion implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.PhoneAccountSuggestion.class);
     public static final int REASON_FREQUENT = 2;
     public static final int REASON_INTRA_CARRIER = 1;
     public static final int REASON_NONE = 0;
@@ -15,6 +15,6 @@ public final class PhoneAccountSuggestion implements android.os.Parcelable {
     public android.telecom.PhoneAccountHandle getPhoneAccountHandle() { return (android.telecom.PhoneAccountHandle) meglerProps.get("PhoneAccountHandle"); }
     public int getReason() { return (meglerProps.get("Reason") instanceof Integer ? (Integer) meglerProps.get("Reason") : 0); }
     public boolean shouldAutoSelect() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PhoneAccountSuggestion() { this((android.telecom.PhoneAccountHandle) null, (int) 0, (boolean) false); }
 }

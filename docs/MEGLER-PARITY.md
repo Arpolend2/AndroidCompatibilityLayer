@@ -29,6 +29,78 @@ Count statuses by grouping the CSV's `status` column. The feature map below
 contains additional work whose individual commit statuses may not yet have
 been audited.
 
+The merged `megler_run_config` is not binary-compatible with either side:
+on the x86-64 host its size is 1720 bytes, versus 1568 locally and 1472
+upstream, and existing field offsets differ. ARM layouts have not been
+measured. The Aurora shell and core sources are linked into the same runtime
+targets and must be built together; mixing independently compiled versions
+of this API is unsafe. This does not establish compatibility of other
+interfaces or validate a product build.
+
+The host JNI/Unity loader fixture now covers a first load through an absolute
+Unity library path, a library filename, repeated loads, and failure cleanup.
+The normalized runner exits successfully. The run disables embedded SQLite
+and does not validate the product or device. The CMake libxaac include
+path was checked separately with an isolated object target, not a decoder
+or product build.
+
+A repeated WSL run of `aurora/tests/jni_load_test.c` against the resolved
+merge reached `JNI_unity_test_passed` for absolute Unity library paths,
+library filenames, repeated loads, missing libraries, `JNI_OnLoad` failure,
+and exception cleanup. It uses Linux host stubs and does not validate ARM
+device behavior or an embedded SQLite build.
+
+The upstream merge's remaining local conflict files were resolved as combined
+working copies and staged in the isolated checkout. WSL host GCC passed syntax
+checks for `megler.h`, `mg_java.c`, `mg_java_gfx.c`, `mg_java_gl.c`,
+`mg_java_ndk.c`, `mg_jni.c`, and `mg_egl.c`. The API/NFC host harness passed
+network, memory, fault, suspend, input, and NFC registration checks. No
+unmerged files remain in the isolated merge. `Main.java` still cannot receive a
+fresh canonical javac result in this host because no Android SDK jar is present
+in the worktree or known SDK locations.
+
+ARM ABI layouts were measured with ELF symbol arrays from the three public
+headers:
+
+| Header | ARM32 `megler_run_config` | ARM64 `megler_run_config` | ARM32 `gfx` offset | ARM64 `gfx` offset |
+|---|---:|---:|---:|---:|
+| Stage 2 local | 792 bytes | 1568 bytes | 1092 bytes | 2168 bytes |
+| Stage 3 upstream | 744 bytes | 1472 bytes | 1380 bytes | 2728 bytes |
+| Resolved merge | 868 bytes | 1720 bytes | 1584 bytes | 3136 bytes |
+
+The stage 2 header has no `nfc` run-config field. Stage 3 and the resolved
+merge place it at 972/1928 bytes on ARM32/ARM64 respectively; the resolved
+merge measured NFC offsets as 1176 bytes on ARM32 and 2336 bytes on ARM64.
+These layouts confirm that shell and core must be built from the same resolved
+header and linked together. The measurements do not prove field-by-field
+runtime ABI compatibility or validate a device build.
+
+Android SDK 35 and build-tools 35 were installed in the host WSL environment
+for validation. `aapt2` generated test-app `R.java` from the data test
+resources, and JDK 21 `javac --release 8 -proc:none` compiled 938 test-app,
+module and stub classes with `android.jar` API35 plus the framework classpath.
+This is a fresh canonical Java syntax/type check, not execution of the data
+app or a product APK build.
+
+The event protocol gap at value 9 is retained intentionally: framework
+`AppRunner.deliver` handles it as `Web.deliver`, while the C enum keeps
+`EV_PHONE` at 10 and later event values stable. No duplicate or reordered
+input event number was found in the resolved Java/C merge.
+
+NFC run initialization now consumes a host registered for the next run when
+`config.nfc` is empty; a nonempty per-run host takes precedence. Initialization
+also retains the manifest permission instead of resetting it while installing
+the host. A host fixture checks these transitions, cancellation and reset; it
+does not launch an APK or verify an Aurora NFC controller.
+
+Two additional audit boundaries remain. `TextUtils.writeToParcel` currently
+stores a `CharSequence` through the local parcel object table, so the
+`text-charsequence-creator` data-app test reads the original span objects; it
+does not validate Android's serialized-span behavior. The native JNI guard's
+indirect ARM32 setjmp uses a function-pointer `returns_twice` attribute that
+the Aurora cross compiler warns it ignores. Optimized ARM32 fault recovery has
+not been demonstrated and should not be assumed correct from syntax checks.
+
 ## Verified and implemented items
 
 These are selected applicable gaps addressed in the working tree; this list

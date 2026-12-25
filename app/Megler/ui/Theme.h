@@ -105,6 +105,9 @@ winrt::Windows::UI::Xaml::Controls::TextBlock monospace(std::string_view content
                                                         std::optional<Color> color = std::nullopt);
 winrt::Windows::UI::Xaml::Controls::StackPanel vstack(double spacing);
 winrt::Windows::UI::Xaml::Controls::StackPanel hstack(double spacing);
+/// A row of buttons that goes on to a next line where they do not fit: a longer language's words (shell/Text.h) on a phone's
+/// narrow screen, where a StackPanel cut the last ones off. `spacing` between them.
+winrt::Windows::UI::Xaml::Controls::Panel flow(double spacing);
 /// Material's filled card: the high surface container, corners of 12.
 winrt::Windows::UI::Xaml::Controls::Border card(winrt::Windows::UI::Xaml::UIElement const& content,
                                                 double cornerRadius = 12, double padding = 16);
@@ -171,6 +174,8 @@ winrt::Windows::UI::Xaml::Controls::ScrollViewer scrollingPage(winrt::Windows::U
 /// Appends to a vstack/hstack, putting the stack's spacing before every child but the first (StackPanel.Spacing needs
 /// 1803).
 void add(winrt::Windows::UI::Xaml::Controls::StackPanel const& stack, winrt::Windows::UI::Xaml::UIElement const& child);
+/// Appends to a flow.
+void add(winrt::Windows::UI::Xaml::Controls::Panel const& panel, winrt::Windows::UI::Xaml::UIElement const& child);
 
 void setVisible(winrt::Windows::UI::Xaml::UIElement const& element, bool visible);
 

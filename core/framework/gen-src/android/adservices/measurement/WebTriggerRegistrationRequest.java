@@ -4,11 +4,11 @@ package android.adservices.measurement;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WebTriggerRegistrationRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.measurement.WebTriggerRegistrationRequest.class);
     public int describeContents() { return 0; }
     public android.net.Uri getDestination() { return (android.net.Uri) meglerProps.get("Destination"); }
     public java.util.List getTriggerParams() { return (meglerProps.get("TriggerParams") != null ? (java.util.List) meglerProps.get("TriggerParams") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected WebTriggerRegistrationRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

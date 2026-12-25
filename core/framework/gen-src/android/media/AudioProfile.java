@@ -7,7 +7,7 @@ public class AudioProfile implements android.os.Parcelable {
     public static final int AUDIO_ENCAPSULATION_TYPE_IEC61937 = 1;
     public static final int AUDIO_ENCAPSULATION_TYPE_NONE = 0;
     public static final int AUDIO_ENCAPSULATION_TYPE_PCM = 2;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.AudioProfile.class);
     public AudioProfile(int p0, int[] p1, int[] p2, int[] p3, int p4) {}
     public int describeContents() { return 0; }
     public int[] getChannelIndexMasks() { return (int[]) meglerProps.get("ChannelIndexMasks"); }
@@ -15,6 +15,6 @@ public class AudioProfile implements android.os.Parcelable {
     public int getEncapsulationType() { return (meglerProps.get("EncapsulationType") instanceof Integer ? (Integer) meglerProps.get("EncapsulationType") : 0); }
     public int getFormat() { return (meglerProps.get("Format") instanceof Integer ? (Integer) meglerProps.get("Format") : 0); }
     public int[] getSampleRates() { return (int[]) meglerProps.get("SampleRates"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AudioProfile() { this((int) 0, (int[]) null, (int[]) null, (int[]) null, (int) 0); }
 }

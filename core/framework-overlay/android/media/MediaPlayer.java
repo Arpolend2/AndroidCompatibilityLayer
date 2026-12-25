@@ -39,6 +39,7 @@ public class MediaPlayer implements AudioRouting {
     private long mClockNs;
     private boolean mClockAudio;
     private byte[] mBytes; private int mFd = -1; private long mFdOff, mFdLen;
+    private FileDescriptor mOwnFd;   /* our dup of the app's descriptor, as Android's own setDataSource keeps one: closed at reset */
     private long mDec; private int mRate, mChannels, mDuration;
     private int mTrack = -1;
     private Thread mThread;
@@ -97,12 +98,18 @@ public class MediaPlayer implements AudioRouting {
     public void setDataSource(FileDescriptor fd) throws java.io.IOException { setDataSource(fd, 0, -1); }
     public void setDataSource(FileDescriptor fd, long offset, long length) throws java.io.IOException {
         checkIdle();
-        int n = megler.Audio.fdOf(fd);
-        if (n < 0) throw new java.io.IOException("not a file descriptor Megler can read");
+        /* Android's setDataSource dups the descriptor: cocos2d-x's Cocos2dxMusic closes its FileInputStream right after
+           (Metal Slug 3's background music), and prepare() read from a closed one -- "unsupported or damaged media source". */
+        FileDescriptor own = null;
+        try { own = (FileDescriptor) Class.forName("android.system.Os").getMethod("dup", FileDescriptor.class).invoke(null, fd); } catch (Throwable t) { own = null; }
+        int n = megler.Audio.fdOf(own != null ? own : fd);
+        if (n < 0) { closeOwnFd(own); throw new java.io.IOException("not a file descriptor Megler can read"); }
+        closeOwnFd(mOwnFd);
+        mOwnFd = own;
         mFd = n; mFdOff = offset; mFdLen = length; mState = INITIALIZED;
     }
     public void setDataSource(AssetFileDescriptor afd) throws java.io.IOException {
-        if (afd.getFileDescriptor() != null && megler.Audio.fdOf(afd.getFileDescriptor()) >= 0) setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getDeclaredLength());
+        if (afd.getFileDescriptor() != null && megler.Audio.fdOf(afd.getFileDescriptor()) >= 0) setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getDeclaredLength());   /* the declared length, as Android's: none (-1) is the whole file */
         else if (afd.meglerAssetName() != null) { checkIdle(); mBytes = megler.Native.readAsset(afd.meglerAssetName()); if (mBytes == null) throw new java.io.IOException("no asset " + afd.meglerAssetName()); mState = INITIALIZED; }
         else throw new java.io.IOException("unreadable AssetFileDescriptor");
     }
@@ -164,7 +171,13 @@ public class MediaPlayer implements AudioRouting {
         synchronized (mLock) {
             if (mState == COMPLETED) { megler.Audio.decSeek(mDec, 0); resetPosition(0); }
             if (mState != PREPARED && mState != PAUSED && mState != COMPLETED && mState != STARTED) throw new IllegalStateException("start called in state " + mState);
-            if (mTrack < 0 && mRate > 0 && mChannels > 0) { mTrack = megler.Audio.trackOpen(mRate, mChannels); megler.Audio.trackVolume(mTrack, mL, mR); resetPosition(mPosBaseMs); }
+            if (mTrack < 0 && mRate > 0 && mChannels > 0) {
+                mTrack = megler.Audio.trackOpen(mRate, mChannels);
+                megler.Audio.trackVolume(mTrack, mL, mR);
+                // (in its stream, at that stream's volume, the phone's: AudioManager)
+                if (mTrack >= 0) { megler.Audio.trackStream(mTrack, mStream); AudioManager.meglerSounding(); }
+                resetPosition(mPosBaseMs);
+            }
             if (mRate > 0 && mChannels > 0 && mTrack < 0) { fail(MEDIA_ERROR_UNKNOWN, MEDIA_ERROR_IO); return; }
             if (mState != STARTED) mClockNs = System.nanoTime();
             if (mTrack >= 0) megler.Audio.trackPlay(mTrack, true);
@@ -290,7 +303,10 @@ public class MediaPlayer implements AudioRouting {
         }
     }
     public void reset() {
-        synchronized (mLock) { stop(); mBytes = null; mUrl = null; mHeaders = null; mFd = -1; mWidth = mHeight = 0; mState = IDLE; mSeekTo = -1; }
+        synchronized (mLock) { stop(); mBytes = null; mUrl = null; mHeaders = null; mFd = -1; closeOwnFd(mOwnFd); mOwnFd = null; mWidth = mHeight = 0; mState = IDLE; mSeekTo = -1; }
+    }
+    private static void closeOwnFd(FileDescriptor fd) {
+        if (fd != null) try { Class.forName("android.system.Os").getMethod("close", FileDescriptor.class).invoke(null, fd); } catch (Throwable ignored) {}
     }
     public void release() { synchronized (mLock) { reset(); mState = END; mSurface = null; mOnCompletion = null; mOnPrepared = null; mOnError = null; mOnSeek = null; mOnInfo = null; mOnVideoSize = null; } }
     public boolean isPlaying() { return mState == STARTED; }
@@ -328,8 +344,10 @@ public class MediaPlayer implements AudioRouting {
     public void setVideoScalingMode(int m) { if (m != 1 && m != 2) throw new IllegalArgumentException("scaling mode"); synchronized (mLock) { mScaling = m; } }
     public void setScreenOnWhilePlaying(boolean b) {}
     public void setWakeMode(Context c, int mode) {}
-    @Deprecated public void setAudioStreamType(int t) {}
-    public void setAudioAttributes(AudioAttributes a) {}
+    /* Android's stream it plays in (setAudioStreamType, setAudioAttributes' usage), music unless said: the volume it plays at. */
+    private volatile int mStream = AudioManager.STREAM_MUSIC;
+    @Deprecated public void setAudioStreamType(int t) { mStream = t; if (mTrack >= 0) megler.Audio.trackStream(mTrack, t); }
+    public void setAudioAttributes(AudioAttributes a) { setAudioStreamType(AudioManager.meglerStreamOf(a)); }
     public void setAudioSessionId(int id) { mSession = id; }
     public int getAudioSessionId() { return mSession; }
     public void setAuxEffectSendLevel(float l) {}
@@ -348,7 +366,7 @@ public class MediaPlayer implements AudioRouting {
     public void setOnBufferingUpdateListener(OnBufferingUpdateListener l) {}
     public void setOnVideoSizeChangedListener(OnVideoSizeChangedListener l) { mOnVideoSize = l; }
     public void setOnTimedTextListener(OnTimedTextListener l) {}
-    public AudioDeviceInfo getRoutedDevice() { return AudioDeviceInfo.meglerSpeaker(); }
+    public AudioDeviceInfo getRoutedDevice() { return megler.AudioOutput.current(); }
     public boolean setPreferredDevice(AudioDeviceInfo d) { return true; }
     public AudioDeviceInfo getPreferredDevice() { return null; }
     public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener l, android.os.Handler h) {}

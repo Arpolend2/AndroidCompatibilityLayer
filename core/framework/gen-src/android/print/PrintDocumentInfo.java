@@ -7,7 +7,7 @@ public final class PrintDocumentInfo implements android.os.Parcelable {
     public static final int CONTENT_TYPE_DOCUMENT = 0;
     public static final int CONTENT_TYPE_PHOTO = 1;
     public static final int CONTENT_TYPE_UNKNOWN = -1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.print.PrintDocumentInfo.class);
     public static final int PAGE_COUNT_UNKNOWN = -1;
     public int describeContents() { return 0; }
     public int getContentType() { return (meglerProps.get("ContentType") instanceof Integer ? (Integer) meglerProps.get("ContentType") : 0); }
@@ -15,7 +15,7 @@ public final class PrintDocumentInfo implements android.os.Parcelable {
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public int getPageCount() { return (meglerProps.get("PageCount") instanceof Integer ? (Integer) meglerProps.get("PageCount") : 0); }
     public void setDataSize(long p0) { meglerProps.put("DataSize", Long.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PrintDocumentInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

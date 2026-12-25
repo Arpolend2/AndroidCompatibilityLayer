@@ -17,7 +17,7 @@ public final class ConversationStatus implements android.os.Parcelable {
     public static final int AVAILABILITY_BUSY = 1;
     public static final int AVAILABILITY_OFFLINE = 2;
     public static final int AVAILABILITY_UNKNOWN = -1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.people.ConversationStatus.class);
     public int describeContents() { return 0; }
     public int getActivity() { return (meglerProps.get("Activity") instanceof Integer ? (Integer) meglerProps.get("Activity") : 0); }
     public int getAvailability() { return (meglerProps.get("Availability") instanceof Integer ? (Integer) meglerProps.get("Availability") : 0); }
@@ -26,7 +26,7 @@ public final class ConversationStatus implements android.os.Parcelable {
     public android.graphics.drawable.Icon getIcon() { return (android.graphics.drawable.Icon) meglerProps.get("Icon"); }
     public java.lang.String getId() { return (java.lang.String) meglerProps.get("Id"); }
     public long getStartTimeMillis() { return (meglerProps.get("StartTimeMillis") instanceof Long ? (Long) meglerProps.get("StartTimeMillis") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ConversationStatus() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -7,11 +7,13 @@
 #include "player/Session.h"
 #include "shell/Checks.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
 #include "ui/Components.h"
 
 namespace megler::app::ui {
 
+using i18n::t;
 using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
@@ -22,7 +24,7 @@ class ChecksScreen final : public Page {
 public:
     using Page::Page;
 
-    std::string title() override { return "Device"; }
+    std::string title() override { return t("tab.device"); }
 
     UIElement view() override {
         if (view_) return view_;
@@ -43,18 +45,15 @@ public:
             c.Width(GridLengthHelper::FromValueAndType(1, GridUnitType::Star));
             buttons.ColumnDefinitions().Append(c);
         }
-        probeButton_ = primaryButton("Probe", glyphs::device, [this] { run(checks::Kind::probe); });
+        probeButton_ = primaryButton(t("checks.probe"), glyphs::device, [this] { run(checks::Kind::probe); });
         probeButton_.Margin(ThicknessHelper::FromLengths(0, 0, 5, 0));
-        selfTestButton_ = primaryButton("Self-test", glyphs::wrench, [this] { askSelfTest(); });
+        selfTestButton_ = primaryButton(t("checks.selfTest"), glyphs::wrench, [this] { askSelfTest(); });
         selfTestButton_.Margin(ThicknessHelper::FromLengths(5, 0, 0, 0));
         Grid::SetColumn(selfTestButton_, 1);
         buttons.Children().Append(probeButton_);
         buttons.Children().Append(selfTestButton_);
         add(top, buttons);
-        status_ = text("Probe: how Android code can run on this phone, measured; it ends with a tone that should be heard. "
-                       "Self-test: the core's own tests, with real "
-                       "Android libraries loaded and called and a small app started -- the one app a start of Megler can run, "
-                       "so nothing can be played after it until Megler is opened again.",
+        status_ = text(t("checks.about"),
                        font::footnote, weightNormal(), p.secondaryLabel);
         status_.Margin(ThicknessHelper::FromLengths(2, 10, 2, 0));
         add(top, status_);
@@ -92,18 +91,15 @@ public:
         selfTestButton_.IsEnabled(!running && !selfTestSpent);
         std::string status;
         if (running)
-            status = std::string("Running the ") + (checks::current() == checks::Kind::probe ? "probe" : "self-test") +
-                     "… It takes a few seconds; the screen stays on.";
+            status = t(checks::current() == checks::Kind::probe ? "checks.running.probe" : "checks.running.selfTest");
         else if (appRunning)
-            status = "An app is running: the checks wait until it has ended.";
+            status = t("checks.appRunning");
         else {
-            if (run_ > 0) status = "Saved as LocalState\\" + narrow(checks::logName(shown_)) + ". ";
+            if (run_ > 0) status = t("checks.saved", {{"file", "LocalState\\" + narrow(checks::logName(shown_))}}) + " ";
             if (checks::selfTestStarted())
-                status += "The self-test has had its one run: it can run again, and apps can be played, once Megler has been "
-                          "closed and opened.";
+                status += t("checks.selfTestSpent");
             else if (selfTestSpent)
-                status += "An app has run since Megler was opened: the self-test, which starts a small app of its own, can run "
-                          "once Megler has been closed and opened again.";
+                status += t("checks.appSpent");
         }
         if (!status.empty() && status != statusShown_) {
             statusShown_ = status;
@@ -127,10 +123,7 @@ private:
 
     void askSelfTest() {
         std::weak_ptr<Page> weak = weak_from_this();
-        shell_.confirm("Run the Self-test?",
-                       "It starts a small app of its own, and one app is all a start of Megler can run: afterwards Megler has to "
-                       "be closed and opened again before anything can be played.",
-                       "Run", false, [this, weak] {
+        shell_.confirm(t("checks.selfTest.title"), t("checks.selfTest.message"), t("checks.run"), false, [this, weak] {
                            if (weak.lock()) run(checks::Kind::selftest);
                        });
     }

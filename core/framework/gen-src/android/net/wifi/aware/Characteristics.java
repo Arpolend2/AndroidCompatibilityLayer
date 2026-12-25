@@ -4,7 +4,7 @@ package android.net.wifi.aware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Characteristics implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.aware.Characteristics.class);
     public static final java.lang.String KEY_IS_INSTANT_COMMUNICATION_MODE_SUPPORTED = "key_is_instant_communication_mode_supported";
     public static final java.lang.String KEY_MAX_MATCH_FILTER_LENGTH = "key_max_match_filter_length";
     public static final java.lang.String KEY_MAX_NDI_NUMBER = "key_max_ndi_number";
@@ -49,6 +49,6 @@ public final class Characteristics implements android.os.Parcelable {
     public boolean isInstantCommunicationModeSupported() { return (meglerProps.get("InstantCommunicationModeSupported") instanceof Boolean ? (Boolean) meglerProps.get("InstantCommunicationModeSupported") : false); }
     public boolean isPeriodicRangingSupported() { return (meglerProps.get("PeriodicRangingSupported") instanceof Boolean ? (Boolean) meglerProps.get("PeriodicRangingSupported") : false); }
     public boolean isSuspensionSupported() { return (meglerProps.get("SuspensionSupported") instanceof Boolean ? (Boolean) meglerProps.get("SuspensionSupported") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Characteristics() { this((android.os.Bundle) null); }
 }

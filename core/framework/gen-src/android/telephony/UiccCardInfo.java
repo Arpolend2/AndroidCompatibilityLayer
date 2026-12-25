@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UiccCardInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.UiccCardInfo.class);
     public UiccCardInfo(boolean p0, int p1, java.lang.String p2, int p3, boolean p4, boolean p5, java.util.List p6) {}
     public android.telephony.UiccCardInfo createSensitiveInfoSanitizedCopy(boolean p0) { return this; }
     public int describeContents() { return 0; }
@@ -18,6 +18,6 @@ public final class UiccCardInfo implements android.os.Parcelable {
     public boolean isMultipleEnabledProfilesSupported() { return (meglerProps.get("MultipleEnabledProfilesSupported") instanceof Boolean ? (Boolean) meglerProps.get("MultipleEnabledProfilesSupported") : false); }
     public boolean isRemovable() { return (meglerProps.get("Removable") instanceof Boolean ? (Boolean) meglerProps.get("Removable") : false); }
     public void setIccIdAccessRestricted(boolean p0) { meglerProps.put("IccIdAccessRestricted", Boolean.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     UiccCardInfo() { this((boolean) false, (int) 0, (java.lang.String) null, (int) 0, (boolean) false, (boolean) false, (java.util.List) null); }
 }

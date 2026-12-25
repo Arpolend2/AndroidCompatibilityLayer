@@ -20,7 +20,7 @@ ApplicationWindow {
                 stack: pageStack
                 rootPage: launcherPage
                 section: launcherPage.section
-                sectionCount: 4
+                sectionCount: 3
                 immediateAction: PageStackAction.Immediate
                 onSectionRequested: launcherPage.section = section
             }

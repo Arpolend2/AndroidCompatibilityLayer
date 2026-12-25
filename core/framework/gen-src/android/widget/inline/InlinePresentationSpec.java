@@ -4,13 +4,13 @@ package android.widget.inline;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class InlinePresentationSpec implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.widget.inline.InlinePresentationSpec.class);
     public int describeContents() { return 0; }
     public void filterContentTypes() {}
     public android.util.Size getMaxSize() { return (android.util.Size) meglerProps.get("MaxSize"); }
     public android.util.Size getMinSize() { return (android.util.Size) meglerProps.get("MinSize"); }
     public android.os.Bundle getStyle() { return (android.os.Bundle) meglerProps.get("Style"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected InlinePresentationSpec() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

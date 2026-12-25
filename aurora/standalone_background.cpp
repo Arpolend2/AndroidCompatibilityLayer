@@ -30,6 +30,11 @@
 #include <memory>
 
 namespace {
+bool MEGLER_CB diagnosticCaptureEnabled()
+{
+    return ErrorLog::detailedCaptureEnabled();
+}
+
 struct Delivery {
     Delivery(QGuiApplication *application, const QStringList &permissions)
         : app(application), denied(permissions), completion([this](int status) {
@@ -104,7 +109,7 @@ int runStandaloneBackground(int argc, char **argv)
     if (!standalonePaths(id, QFileInfo(app.applicationFilePath()).fileName(),
             QFileInfo(Aurora::Application::pathTo(QStringLiteral("standalone.json")).toLocalFile()).absolutePath(),
             QStandardPaths::writableLocation(QStandardPaths::AppDataLocation), &paths, &error,
-            Aurora::Application::organizationPathTo(SharedRuntime::location()).toLocalFile())) {
+            SharedRuntime::root())) {
         qWarning("ACL background: standalone setup failed: %s", qPrintable(error));
         return 1;
     }
@@ -139,6 +144,7 @@ int runStandaloneBackground(int argc, char **argv)
     config.package_dir = root.constData();
     config.log = Delivery::log;
     if (!megler_init(&config)) { qWarning("ACL background: runtime initialization failed"); return 1; }
+    megler_set_diagnostic_capture_query(&diagnosticCaptureEnabled);
     previewInstallThemeIcons();
     megler_set_locale(locale.constData());
     megler_set_native_ui(!paths.androidUiOnly);

@@ -4,6 +4,8 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -81,6 +83,20 @@ public final class PreferencesWriteTest {
         }
     }
 
+    private static void serializedValues(Path root) {
+        File file = root.resolve("serialized").toFile();
+        MeglerSharedPreferences prefs = new MeglerSharedPreferences(file);
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 5000; i++) text.append("x\\\n");
+        HashSet<String> set = new HashSet<>(Arrays.asList("a\\b", "c\nd"));
+        require(prefs.edit().putString("key \\ with space", text.toString())
+                .putString(null, "null key").putStringSet("set", set).commit(), "serialization commit failed");
+        MeglerSharedPreferences loaded = new MeglerSharedPreferences(file);
+        require(text.toString().equals(loaded.getString("key \\ with space", "")), "escaped long value changed");
+        require("null key".equals(loaded.getString(null, "")), "null key changed");
+        require(set.equals(loaded.getStringSet("set", null)), "escaped set changed");
+    }
+
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
         Path root = Paths.get(args[0]);
@@ -132,6 +148,7 @@ public final class PreferencesWriteTest {
         require(sharedRetry.edit().commit(), "unwritten shared edits were not retried");
         MeglerSharedPreferences sharedFresh = new MeglerSharedPreferences(new BlockingFile(blockedShared, false, true));
         require("retry".equals(sharedFresh.getString("name", "")), "shared retry lost edits");
+        serializedValues(root);
         System.out.println("SharedPreferences: nonblocking getter, stale apply, in-flight edit and durable retry");
     }
 }

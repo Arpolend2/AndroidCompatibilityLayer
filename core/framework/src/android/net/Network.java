@@ -1,4 +1,10 @@
 package android.net;
+// Megler has one network at a time, the one the phone uses (megler.Connectivity), with Android's netId: 100 for the first (the
+// first a phone's ConnectivityService gives), one more for each that comes after none or over another transport, as Android
+// gives a network that connects a netId of its own (the core's mg_network). Its handle is Android's: the netId shifted up 32
+// bits over the magic 0xcafed00d, which libandroid's multinetwork calls check (android_res_nquery,
+// android_getaddrinfofornetwork: core/src/bionic/mg_netdb.c) -- the 100 it was before is no handle there, and Chrome 158 names
+// the network it asks its DNS queries on by it. Networks are equal by their netId, as Android's.
 public class Network implements android.os.Parcelable {
     private static final int DEFAULT_NET_ID = 100;
     private static final long HANDLE_MAGIC = 0xcafed00dL;

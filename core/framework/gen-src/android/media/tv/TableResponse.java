@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TableResponse extends android.media.tv.BroadcastInfoResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.TableResponse.class);
     public TableResponse(int p0, int p1, int p2, android.net.Uri p3, int p4, int p5) { super(); }
     public int describeContents() { return 0; }
     public int getSize() { return (meglerProps.get("Size") instanceof Integer ? (Integer) meglerProps.get("Size") : 0); }
@@ -12,7 +12,7 @@ public final class TableResponse extends android.media.tv.BroadcastInfoResponse 
     public android.os.SharedMemory getTableSharedMemory() { return (android.os.SharedMemory) meglerProps.get("TableSharedMemory"); }
     public android.net.Uri getTableUri() { return (android.net.Uri) meglerProps.get("TableUri"); }
     public int getVersion() { return (meglerProps.get("Version") instanceof Integer ? (Integer) meglerProps.get("Version") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TableResponse() { this((int) 0, (int) 0, (int) 0, (android.net.Uri) null, (int) 0, (int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -5,6 +5,11 @@
 // with (CreateCredentialException TYPE_NO_CREATE_OPTIONS), and a cleared state. AndroidX's Credential Manager, which takes
 // this one on Android 14 and later, turns the first into NoCredentialException, and apps show their own sign-in form then.
 // Avito's sign-in screen called getCredential and waited for the answer for ever (package 670, a Lumia 650).
+//
+// Requests of passkeys (public-key credentials) go first to the credential providers of Google Play services hosted here, as
+// Android's service would ask them (megler.Credentials): Google's sign-in page in Play Store asks for the account's passkey
+// through the WebView, which asks this manager, and "no credential" left CONTINUE dead (0.1.0.953). What megler.Credentials
+// does not take -- passwords alone, no Play services, the flag no-credential-providers -- is answered as above.
 package android.credentials;
 
 import android.content.ComponentName;
@@ -33,6 +38,11 @@ public final class CredentialManager {
     public static boolean isServiceEnabled(Context context) { return false; }
 
     public void getCredential(Context context, GetCredentialRequest request, CancellationSignal cancel, Executor executor, OutcomeReceiver callback) {
+        try {
+            if (megler.Credentials.get(context, request, cancel, executor, callback)) return;
+        } catch (Throwable t) {
+            android.util.Log.w(TAG, "a request not given to the credential providers", t);
+        }
         noCredential(cancel, executor, callback);
     }
 
@@ -51,6 +61,11 @@ public final class CredentialManager {
     }
 
     public void createCredential(Context context, CreateCredentialRequest request, CancellationSignal cancel, Executor executor, OutcomeReceiver callback) {
+        try {
+            if (megler.Credentials.create(context, request, cancel, executor, callback)) return;
+        } catch (Throwable t) {
+            android.util.Log.w(TAG, "a request to make a credential not given to the credential providers", t);
+        }
         answer(cancel, executor, () -> callback.onError(new CreateCredentialException(CreateCredentialException.TYPE_NO_CREATE_OPTIONS,
                 "No create options available: there is no credential provider")));
     }

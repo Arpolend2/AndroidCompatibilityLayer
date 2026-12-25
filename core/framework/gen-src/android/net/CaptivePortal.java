@@ -8,7 +8,7 @@ public class CaptivePortal implements android.os.Parcelable {
     public static final int APP_RETURN_DISMISSED = 0;
     public static final int APP_RETURN_UNWANTED = 1;
     public static final int APP_RETURN_WANTED_AS_IS = 2;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.CaptivePortal.class);
     public CaptivePortal(android.os.IBinder p0) {}
     public int describeContents() { return 0; }
     public void ignoreNetwork() {}
@@ -17,6 +17,6 @@ public class CaptivePortal implements android.os.Parcelable {
     public void reportCaptivePortalDismissed() {}
     public void setDelegateUid(int p0, java.util.concurrent.Executor p1, android.os.OutcomeReceiver p2) {}
     public void useNetwork() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CaptivePortal() { this((android.os.IBinder) null); }
 }

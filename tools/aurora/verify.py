@@ -5,11 +5,17 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import struct
 import subprocess
 import sys
 import zipfile
+
+if __package__:
+    from .install_system_fonts import FONT_LINKS
+else:
+    from install_system_fonts import FONT_LINKS
 
 
 APP_ID = "ru.androidcompatibilitylayer.appmanager"
@@ -140,17 +146,31 @@ def check_sdk(root, arch, host_tools, cross_prefix):
     subprocess.run([str(Path(host_tools) / "moc"), "-v"], check=True)
 
 
-def check_stage(prefix, arch, abi_file, readelf):
+def native_runtime_abi(spec):
+    matches = re.findall(r"^%global acl_native_runtime_abi ([1-9][0-9]*)$",
+                         Path(spec).read_text(), re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("The RPM spec must declare exactly one native runtime ABI")
+    return matches[0]
+
+
+def check_stage(prefix, arch, abi_file, readelf, native_abi):
     prefix = Path(prefix)
     manager = prefix / "bin" / APP_ID
     payload = prefix / "share" / APP_ID / (APP_ID + ".runtime")
-    check_elf(manager, arch)
-    check_elf(payload, arch)
+    native_dir = "/usr/share/common/ru.androidcompatibilitylayer/appmanager/native"
+    library = prefix / native_dir[len("/usr/"):] / ("libacl-runtime-abi" + native_abi + ".so")
+    marker = library.parent / ".native-abi"
+    if not marker.is_file() or marker.read_text(encoding="ascii") != native_abi + "\n":
+        raise ValueError("Staged native runtime ABI marker does not match the manager")
+    for path in (manager, payload, library):
+        check_elf(path, arch)
     if not (manager.stat().st_mode & 0o111) or (payload.stat().st_mode & 0o777) != 0o644:
         raise ValueError("Expected executable manager and read-only standalone payload (0644)")
     if (prefix / "bin" / (APP_ID + ".runtime")).exists():
         raise ValueError("Do not install a sibling runtime executable in private-bin")
     check_manager_symbols(manager, readelf)
+    check_manager_symbols(library, readelf)
     for path, with_cef in ((manager, True), (payload, False)):
         dynamic = subprocess.check_output([readelf, "-d", str(path)], universal_newlines=True)
         needed = [line for line in dynamic.splitlines() if "(NEEDED)" in line]
@@ -158,12 +178,39 @@ def check_stage(prefix, arch, abi_file, readelf):
         has_webview = any("libaurorawebview.so" in line for line in needed)
         if has_cef != with_cef or has_webview != with_cef:
             raise ValueError("CEF dependency separation is incorrect: {}".format(path))
+        if any("[{}]".format(library.name) in line for line in needed):
+            raise ValueError("Executable directly depends on the shared ACL runtime: {}".format(path))
+    library_dynamic = subprocess.check_output([readelf, "-d", str(library)], universal_newlines=True)
+    if any("(NEEDED)" in line and ("libcef.so" in line or "libaurorawebview.so" in line)
+           for line in library_dynamic.splitlines()):
+        raise ValueError("Shared ACL runtime must not depend on CEF")
+    symbols = subprocess.check_output(
+        [readelf, "--dyn-syms", "--wide", str(library)], universal_newlines=True)
+    entry = "acl_runtime_entry_abi" + native_abi
+    if not any(len(fields) >= 8 and fields[6] != "UND" and fields[7] == entry
+               for fields in (line.split() for line in symbols.splitlines())):
+        raise ValueError("Shared ACL runtime is missing its ABI-specific entry point")
     shared = prefix / "share/common/ru.androidcompatibilitylayer/appmanager/android-runtime"
     if (shared / ".standalone-abi").read_text().strip() != Path(abi_file).read_text().strip():
         raise ValueError("Staged shared runtime ABI marker does not match the manager")
     check_runtime(shared, arch)
-    if not (shared / "app/webview/webview.apk").is_file():
-        raise ValueError("The required {} Android WebView APK was not staged".format(arch))
+    if (shared / "app/webview/webview.apk").exists():
+        raise ValueError("The removed Android Chromium WebView APK must not be staged")
+    check_stage_resources(shared)
+
+
+def check_stage_resources(shared):
+    fonts = Path(shared) / "fonts"
+    marker = fonts / ".acl-system-font-links"
+    if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii").splitlines() != [
+            name + "\t" + FONT_LINKS[name] for name in sorted(FONT_LINKS)]:
+        raise ValueError("System font manifest does not match the packaged mapping")
+    if any(path != marker for path in fonts.iterdir()):
+        raise ValueError("Android fonts must not be packaged")
+    with zipfile.ZipFile(str(Path(shared) / "framework/framework-res.apk")) as apk:
+        if any(name.startswith("res/drawable-") and name.endswith("/default_wallpaper.png")
+               for name in apk.namelist()):
+            raise ValueError("Android default wallpaper must not be staged")
 
 
 def check_manager_symbols(manager, readelf):
@@ -183,6 +230,8 @@ def main():
     parser.add_argument("--host-tools")
     parser.add_argument("--cross-prefix")
     parser.add_argument("--abi-file")
+    parser.add_argument("--native-spec", default=str(
+        Path(__file__).resolve().parents[2] / "rpm" / "ru.androidcompatibilitylayer.appmanager.spec"))
     parser.add_argument("--readelf", default="readelf")
     args = parser.parse_args()
     try:
@@ -195,7 +244,8 @@ def main():
         else:
             if not args.abi_file:
                 parser.error("stage requires --abi-file")
-            check_stage(args.root, args.arch, args.abi_file, args.readelf)
+            check_stage(args.root, args.arch, args.abi_file, args.readelf,
+                        native_runtime_abi(args.native_spec))
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print("Aurora {} {} check failed: {}".format(args.arch, args.mode, error), file=sys.stderr)
         return 1

@@ -86,6 +86,28 @@ public final class LocationService {
 
     private LocationService() {}
 
+    /**
+     * Android's own location switch, every app's as Android's is (Settings.Secure.LOCATION_MODE): set by Android's Settings
+     * (Location's "Use location": LocationManager.setLocationEnabledForUser), kept in the apps folder's defaults.ini
+     * (megler.Defaults, location=off; on unless said), and read by every app as it asks. Off, no app of Megler's has the
+     * location -- its providers off, no fix delivered -- whatever Windows' own switch says; on, the location is Windows'.
+     */
+    public static boolean switchedOn() { return !"off".equals(Defaults.get("location")); }
+
+    /** The switch turned by an app of the platform's own (Android's Settings); MODE_CHANGED_ACTION and PROVIDERS_CHANGED_ACTION follow. */
+    public static boolean setSwitchedOn(boolean on) {
+        if (!Native.platformApp()) {
+            android.util.Log.w("Megler", "LocationManager.setLocationEnabledForUser(" + on + ") by an app: the location switch is the system's, and stays as it is");
+            return false;
+        }
+        boolean ok = Defaults.set("location", on ? null : "off");
+        android.util.Log.i("Megler", "Android's location switch, every app's: " + (on ? "on" : "off"));
+        android.content.Context app = AppRunner.application();
+        Broadcasts.send(app, new android.content.Intent(LocationManager.MODE_CHANGED_ACTION));
+        Broadcasts.send(app, new android.content.Intent(LocationManager.PROVIDERS_CHANGED_ACTION));
+        return ok;
+    }
+
     public static final String[] PROVIDERS = { LocationManager.PASSIVE_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER,
             LocationManager.FUSED_PROVIDER };
 
@@ -101,8 +123,10 @@ public final class LocationService {
      * top); off where the phone's location is switched off or nothing finds the phone. Nothing is asked here. It was, in the
      * background: Google Play services in an app asks this of every provider, and Windows asked the user for the location for
      * apps that never wanted it.
+     * And off where Android's own location switch is (switchedOn: Android's Settings' Location, every app's).
      */
     public static boolean enabled() {
+        if (!switchedOn()) return false;
         int a = LocationNative.access(false);
         return a == LocationNative.ON || a == LocationNative.UNKNOWN || a == LocationNative.DENIED;
     }

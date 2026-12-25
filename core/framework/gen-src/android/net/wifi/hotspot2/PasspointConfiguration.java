@@ -4,7 +4,7 @@ package android.net.wifi.hotspot2;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PasspointConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.hotspot2.PasspointConfiguration.class);
     public static final long MAX_HESSID_VALUE = 281474976710655L;
     public static final int MAX_NUMBER_OF_ENTRIES = 16;
     public static final int MAX_NUMBER_OF_OI = 36;
@@ -73,5 +73,5 @@ public final class PasspointConfiguration implements android.os.Parcelable {
     public void setUsageLimitUsageTimePeriodInMinutes(long p0) { meglerProps.put("UsageLimitUsageTimePeriodInMinutes", Long.valueOf(p0)); }
     public boolean validate() { return false; }
     public boolean validateForR2() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

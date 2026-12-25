@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AutomaticZenRule implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AutomaticZenRule.class);
     public static final int FIELD_ICON = 4;
     public static final int FIELD_INTERRUPTION_FILTER = 2;
     public static final int FIELD_NAME = 1;
@@ -52,16 +52,16 @@ public final class AutomaticZenRule implements android.os.Parcelable {
     public void setType(int p0) { meglerProps.put("Type", Integer.valueOf(p0)); }
     public void setZenPolicy(android.service.notification.ZenPolicy p0) { meglerProps.put("ZenPolicy", p0); }
     public void validate() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AutomaticZenRule() { this((android.os.Parcel) null); }
     public static final class AzrWithId implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AutomaticZenRule.AzrWithId.class);
         public java.lang.String mId;
         public android.app.AutomaticZenRule mRule;
         public AzrWithId(java.lang.String p0, android.app.AutomaticZenRule p1) {}
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         AzrWithId() { this((java.lang.String) null, (android.app.AutomaticZenRule) null); }
     }
     public static final class Builder {

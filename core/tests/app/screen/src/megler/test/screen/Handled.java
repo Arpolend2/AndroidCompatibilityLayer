@@ -20,6 +20,13 @@ public class Handled extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Log.i(TAG, "Handled.onCreate " + App.describe(getResources().getConfiguration()) + " requested=" + getRequestedOrientation());
+        /* The app's own language, set in its resources as an in-app language picker sets it (Chợ Tốt's sign-in sheet): no change
+           of the system's configuration, so neither this activity nor Main is made again for it (the test reads Main's changes). */
+        android.content.res.Resources res = getApplicationContext().getResources();
+        Configuration own = new Configuration(res.getConfiguration());
+        own.setLocale(java.util.Locale.FRENCH);
+        res.updateConfiguration(own, res.getDisplayMetrics());
+        Log.i(TAG, "Handled.language " + res.getConfiguration().getLocales().get(0).getLanguage());
         LinearLayout halves = new LinearLayout(this);
         halves.setOrientation(LinearLayout.VERTICAL);
         halves.addView(new Main.Half(this, 0xFF00C000, null), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));

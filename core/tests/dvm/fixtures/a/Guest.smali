@@ -5,6 +5,8 @@
 
 .field public count:I
 .field public static total:I
+# What the JNI benchmark (bench) sets and reads as an object field.
+.field public ref:Ljava/lang/Object;
 
 .method public constructor <init>(I)V
     .registers 2
@@ -48,6 +50,48 @@
 .end method
 
 .method public native locked()I
+.end method
+
+# The JNI benchmark (core/tests/guest/t_jni.c, g_bench): `n` JNI calls of a kind made by native code.
+.method public static native bench(II)J
+.end method
+
+# What the benchmark's CallVoidMethod calls: a method that does nothing.
+.method public touch()V
+    .registers 1
+    return-void
+.end method
+
+# A call of a native method from bytecode, n times: add(i, 1) summed; and the same of a static method in bytecode, twice(i).
+.method public static nativeLoop(I)I
+    .registers 5
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x1
+    :loop
+    if-ge v1, p0, :done
+    invoke-static {v1, v2}, Lt/Guest;->add(II)I
+    move-result v3
+    add-int/2addr v0, v3
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+.method public static javaLoop(I)I
+    .registers 4
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    :loop
+    if-ge v1, p0, :done
+    invoke-static {v1}, Lt/Guest;->twice(I)I
+    move-result v2
+    add-int/2addr v0, v2
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
 .end method
 
 .method public static twice(I)I

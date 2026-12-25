@@ -72,7 +72,8 @@ public interface WindowManager extends ViewManager {
         public static final int BLUR_BEHIND_RADIUS_CHANGED = 536870912;
         public static final int BUTTON_BRIGHTNESS_CHANGED = 8192;
         public static final int COLOR_MODE_CHANGED = 67108864;
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.WindowManager.LayoutParams.class);
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         public static final int DIM_AMOUNT_CHANGED = 32;
         public static final int DISPLAY_FLAGS_CHANGED = 4194304;
         public static final int DISPLAY_FLAG_DISABLE_HDR_CONVERSION = 1;

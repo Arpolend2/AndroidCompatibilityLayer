@@ -4,7 +4,7 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ApkChecksum implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.ApkChecksum.class);
     public ApkChecksum(java.lang.String p0, int p1, byte[] p2) {}
     public ApkChecksum(java.lang.String p0, int p1, byte[] p2, java.lang.String p3, java.security.cert.Certificate p4) {}
     public ApkChecksum(java.lang.String p0, android.content.pm.Checksum p1, java.lang.String p2, byte[] p3) {}
@@ -15,6 +15,6 @@ public final class ApkChecksum implements android.os.Parcelable {
     public java.lang.String getSplitName() { return (java.lang.String) meglerProps.get("SplitName"); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public byte[] getValue() { return (byte[]) meglerProps.get("Value"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ApkChecksum() { this((java.lang.String) null, (int) 0, (byte[]) null); }
 }

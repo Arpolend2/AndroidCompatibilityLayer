@@ -65,10 +65,13 @@ bool append(const std::wstring&, std::string_view) { return false; }
 } // namespace files
 
 namespace platform {
+bool isXbox() { return false; }
 const std::wstring& localStateDirectory() {
     static const std::wstring none;
     return none;
 }
+/// The Megler a decoder's mark of a call that did not return is of (CodecHost.cpp, hungBuild).
+std::string packageVersion() { return "0.0.0.0"; }
 } // namespace platform
 
 } // namespace megler::app
@@ -97,6 +100,32 @@ const megler_storage_host* mg_storage_windows_host(const char* const* names, con
         printf("  Windows.Storage would not open the tests' folders: 0x%08X\n", unsigned(e.code()));
         return nullptr;
     }
+}
+
+/// The links a folder an app picks is looked for among, and the name one in none of them is added under (issue #108):
+/// those the layer was given are the ones it has (linksGiven), and a picked folder's name is its own unless a link or a
+/// folder of the layer's own /sdcard has it. After mg_storage_windows_host. Returns how many checks failed.
+int mg_storage_windows_link_checks(int* checks) {
+    using megler::app::StorageHost;
+    int failed = 0;
+    const auto check = [&](bool ok, const std::string& what) {
+        (*checks)++;
+        if (!ok) failed++;
+        printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    };
+    StorageHost& host = StorageHost::shared();
+    std::string given, all;
+    for (const StorageHost::Link& l : host.linksGiven()) given += l.name + " ";
+    for (const StorageHost::Link& l : host.links())
+        if (l.answers) all += l.name + " ";
+    check(!given.empty() && given == all, "the links given to the layer are those that answered at its start (" + given + ")");
+    const std::string first = host.links().empty() ? std::string("Music") : host.links().front().name;
+    check(host.nameForPicked("ppsspp") == "ppsspp", "a picked folder keeps its own name (" + host.nameForPicked("ppsspp") + ")");
+    check(host.nameForPicked("Documents") == "Documents 2" && host.nameForPicked("download") == "download 2",
+          "a picked Documents or Download is not named as the layer's own folders (" + host.nameForPicked("Documents") + ", " + host.nameForPicked("download") + ")");
+    check(host.nameForPicked(first) == first + " 2", "nor as a link (" + first + " -> " + host.nameForPicked(first) + ")");
+    check(host.nameForPicked("a:b/") == "a_b_", "and is one a link can have (" + host.nameForPicked("a:b/") + ")");
+    return failed;
 }
 
 /// What the host was asked and which way Windows answered, in a line.

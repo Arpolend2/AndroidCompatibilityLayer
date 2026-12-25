@@ -4,7 +4,7 @@ package android.net.wifi.hotspot2.pps;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Credential implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.hotspot2.pps.Credential.class);
     public Credential() {}
     public Credential(android.net.wifi.hotspot2.pps.Credential p0) {}
     public static boolean isX509CertificateEquals(java.security.cert.X509Certificate p0, java.security.cert.X509Certificate p1) { return false; }
@@ -35,11 +35,11 @@ public final class Credential implements android.os.Parcelable {
     public void setSimCredential(android.net.wifi.hotspot2.pps.Credential.SimCredential p0) { meglerProps.put("SimCredential", p0); }
     public void setUserCredential(android.net.wifi.hotspot2.pps.Credential.UserCredential p0) { meglerProps.put("UserCredential", p0); }
     public boolean validate() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class CertificateCredential implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public static final java.lang.String CERT_TYPE_X509V3 = "x509v3";
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.hotspot2.pps.Credential.CertificateCredential.class);
         public CertificateCredential() {}
         public CertificateCredential(android.net.wifi.hotspot2.pps.Credential.CertificateCredential p0) {}
         public int describeContents() { return 0; }
@@ -48,11 +48,11 @@ public final class Credential implements android.os.Parcelable {
         public void setCertSha256Fingerprint(byte[] p0) { meglerProps.put("CertSha256Fingerprint", p0); }
         public void setCertType(java.lang.String p0) { meglerProps.put("CertType", p0); }
         public boolean validate() { return false; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
     public static final class SimCredential implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.hotspot2.pps.Credential.SimCredential.class);
         public SimCredential() {}
         public SimCredential(android.net.wifi.hotspot2.pps.Credential.SimCredential p0) {}
         public int describeContents() { return 0; }
@@ -61,14 +61,14 @@ public final class Credential implements android.os.Parcelable {
         public void setEapType(int p0) { meglerProps.put("EapType", Integer.valueOf(p0)); }
         public void setImsi(java.lang.String p0) { meglerProps.put("Imsi", p0); }
         public boolean validate() { return false; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
     public static final class UserCredential implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public static final java.lang.String AUTH_METHOD_MSCHAP = "MS-CHAP";
         public static final java.lang.String AUTH_METHOD_MSCHAPV2 = "MS-CHAP-V2";
         public static final java.lang.String AUTH_METHOD_PAP = "PAP";
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.hotspot2.pps.Credential.UserCredential.class);
         public UserCredential() {}
         public UserCredential(android.net.wifi.hotspot2.pps.Credential.UserCredential p0) {}
         public int describeContents() { return 0; }
@@ -88,6 +88,6 @@ public final class Credential implements android.os.Parcelable {
         public void setSoftTokenApp(java.lang.String p0) { meglerProps.put("SoftTokenApp", p0); }
         public void setUsername(java.lang.String p0) { meglerProps.put("Username", p0); }
         public boolean validate() { return false; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
 }

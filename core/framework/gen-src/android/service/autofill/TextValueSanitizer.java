@@ -4,10 +4,10 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class TextValueSanitizer extends android.service.autofill.InternalSanitizer implements android.service.autofill.Sanitizer, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.TextValueSanitizer.class);
     public TextValueSanitizer(java.util.regex.Pattern p0, java.lang.String p1) { super(); }
     public int describeContents() { return 0; }
     public android.view.autofill.AutofillValue sanitize(android.view.autofill.AutofillValue p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TextValueSanitizer() { this((java.util.regex.Pattern) null, (java.lang.String) null); }
 }

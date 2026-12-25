@@ -15,7 +15,7 @@ public final class SelectionEvent implements android.os.Parcelable {
     public static final int ACTION_SELECT_ALL = 200;
     public static final int ACTION_SHARE = 104;
     public static final int ACTION_SMART_SHARE = 105;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.SelectionEvent.class);
     public static final int EVENT_AUTO_SELECTION = 5;
     public static final int EVENT_SELECTION_MODIFIED = 2;
     public static final int EVENT_SELECTION_STARTED = 1;
@@ -58,6 +58,6 @@ public final class SelectionEvent implements android.os.Parcelable {
     public android.view.textclassifier.SelectionEvent setSmartStart(int p0) { meglerProps.put("SmartStart", Integer.valueOf(p0)); return this; }
     public android.view.textclassifier.SelectionEvent setStart(int p0) { meglerProps.put("Start", Integer.valueOf(p0)); return this; }
     public void setTextClassificationSessionContext(android.view.textclassifier.TextClassificationContext p0) { meglerProps.put("TextClassificationSessionContext", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SelectionEvent() {}
 }

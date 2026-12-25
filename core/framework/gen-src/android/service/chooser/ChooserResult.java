@@ -8,13 +8,13 @@ public final class ChooserResult implements android.os.Parcelable {
     public static final int CHOOSER_RESULT_EDIT = 2;
     public static final int CHOOSER_RESULT_SELECTED_COMPONENT = 0;
     public static final int CHOOSER_RESULT_UNKNOWN = -1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.chooser.ChooserResult.class);
     public static final long SEND_CHOOSER_RESULT = 263474465L;
     public ChooserResult(int p0, android.content.ComponentName p1, boolean p2) {}
     public int describeContents() { return 0; }
     public android.content.ComponentName getSelectedComponent() { return (android.content.ComponentName) meglerProps.get("SelectedComponent"); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public boolean isShortcut() { return (meglerProps.get("Shortcut") instanceof Boolean ? (Boolean) meglerProps.get("Shortcut") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ChooserResult() { this((int) 0, (android.content.ComponentName) null, (boolean) false); }
 }

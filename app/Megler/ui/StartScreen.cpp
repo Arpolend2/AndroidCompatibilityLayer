@@ -11,6 +11,7 @@
 #include "shell/AppPackage.h"
 #include "ui/AppShell.h"
 #include "ui/Components.h"
+#include "shell/Text.h"
 #include "ui/Theme.h"
 
 namespace megler::app::ui {
@@ -25,7 +26,7 @@ class StartScreen final : public Page {
 public:
     using Page::Page;
 
-    std::string title() override { return problem_.empty() ? std::string() : "Can't Start"; }
+    std::string title() override { return problem_.empty() ? std::string() : i18n::t("start.cannotStart"); }
     // (The phone's bars and Megler's tabs come back with the problem: its Log tab saves the logs.)
     bool fullScreen() override { return problem_.empty(); }
     unsigned orientations() override { return 2; } // DisplayOrientations::Portrait
@@ -70,7 +71,7 @@ private:
         auto column = vstack(0);
         column.Padding(ThicknessHelper::FromLengths(16, 8, 16, 24));
         add(column, warningCard(problem_));
-        auto open = primaryButton("Open Megler", glyphs::openExternal, [] { systemHost::openMegler(L"library"); });
+        auto open = primaryButton(i18n::t("common.openMegler"), glyphs::openExternal, [] { systemHost::openMegler(L"library"); });
         open.HorizontalAlignment(HorizontalAlignment::Right);
         open.Margin(ThicknessHelper::FromLengths(0, 8, 0, 0));
         add(column, open);

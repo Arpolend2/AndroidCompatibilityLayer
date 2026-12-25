@@ -36,6 +36,8 @@ $sources = @(
     'core\framework\src\android\widget\PopupWindow.java',
     'core\framework-overlay\android\widget\ListPopupWindow.java',
     'core\framework-overlay\megler\DecorView.java',
+    'core\framework-overlay\megler\ViewRoot.java',
+    'core\framework\src\android\view\WindowManagerImpl.java',
     'core\framework-overlay\android\app\Activity.java',
     'core\tests\aurora-pulley\stubs\androidx\appcompat\widget\Toolbar.java',
     'core\tests\aurora-pulley\stubs\android\support\v7\widget\Toolbar.java',
@@ -47,7 +49,9 @@ $sources = @(
     'core\tests\aurora-pulley\MappedIconFixture.java',
     'core\tests\aurora-pulley\AuroraPulleyTest.java',
     'core\tests\aurora-pulley\AuroraPulleyUiTest.java',
-    'core\tests\aurora-pulley\ViewRootNativeSuppressionTest.java'
+    'core\tests\aurora-pulley\ViewRootNativeSuppressionTest.java',
+    'core\tests\aurora-pulley\ViewRootTraceViewsTest.java',
+    'core\tests\aurora-pulley\ViewRootRemovalTest.java'
 ) | ForEach-Object { Join-Path $root $_ }
 & $javac -source 8 -target 8 -encoding UTF-8 -cp $classpath -d $Output $sources
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -56,7 +60,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     (Join-Path $PSScriptRoot 'NativeCompatAppBarTest.java') `
     (Join-Path $PSScriptRoot 'NativeComposeAppBarTest.java')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-foreach ($test in @('android.widget.AuroraPulleyTest', 'android.widget.AuroraPulleyUiTest', 'megler.UiActionsAppBarTest', 'megler.NativeCompatAppBarTest', 'megler.NativeComposeAppBarTest', 'megler.ViewRootNativeSuppressionTest')) {
+foreach ($test in @('android.widget.AuroraPulleyTest', 'android.widget.AuroraPulleyUiTest', 'megler.UiActionsAppBarTest', 'megler.NativeCompatAppBarTest', 'megler.NativeComposeAppBarTest', 'megler.ViewRootNativeSuppressionTest', 'megler.ViewRootTraceViewsTest', 'megler.ViewRootRemovalTest')) {
     & $java -cp "$hostStubs;$classpath" $test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

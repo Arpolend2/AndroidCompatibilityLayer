@@ -7,7 +7,7 @@ package android.hardware.camera2.params;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class OutputConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.camera2.params.OutputConfiguration.class);
     public static final int MIRROR_MODE_AUTO = 0;
     public static final int MIRROR_MODE_H = 2;
     public static final int MIRROR_MODE_NONE = 1;
@@ -74,6 +74,6 @@ public final class OutputConfiguration implements android.os.Parcelable {
     public void setStreamUseCase(long p0) { meglerProps.put("StreamUseCase", Long.valueOf(p0)); }
     public void setTimestampBase(int p0) { meglerProps.put("TimestampBase", Integer.valueOf(p0)); }
     public void updateCachedSurfaceSize() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     OutputConfiguration() { this((android.hardware.camera2.params.OutputConfiguration) null); }
 }

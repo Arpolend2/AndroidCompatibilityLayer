@@ -7,6 +7,69 @@
 #include <QMutexLocker>
 #include <QSet>
 
+namespace {
+bool exportSceneWithGbm(const AuroraEglFrame &source, AuroraDmaBufFrame *frame, QString *error)
+{
+    if (source.display == EGL_NO_DISPLAY || source.image == EGL_NO_IMAGE_KHR ||
+        source.fence == EGL_NO_SYNC_KHR || source.width <= 0 || source.height <= 0 ||
+        eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        if (error) *error = QStringLiteral("Invalid native scene frame or encoder EGL context.");
+        return false;
+    }
+
+    const EGLenum previousApi = eglQueryAPI();
+    const EGLint configAttrs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE
+    };
+    const EGLint contextAttrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    const EGLint surfaceAttrs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    EGLConfig config = nullptr;
+    EGLint count = 0;
+    EGLContext context = EGL_NO_CONTEXT;
+    EGLSurface surface = EGL_NO_SURFACE;
+    GLuint texture = 0;
+    bool ok = false;
+    if (!eglBindAPI(EGL_OPENGL_ES_API) ||
+        !eglChooseConfig(source.display, configAttrs, &config, 1, &count) || count != 1) {
+        if (error) *error = QStringLiteral("Could not select an EGL configuration for scene export.");
+    } else if ((context = eglCreateContext(source.display, config, EGL_NO_CONTEXT, contextAttrs)) == EGL_NO_CONTEXT ||
+               (surface = eglCreatePbufferSurface(source.display, config, surfaceAttrs)) == EGL_NO_SURFACE ||
+               !eglMakeCurrent(source.display, surface, surface, context)) {
+        if (error) *error = QStringLiteral("Could not create an EGL context for scene export.");
+    } else if (!(texture = aurora_egl_frame_import(&source))) {
+        if (error) *error = QStringLiteral("Could not import the native scene EGL image for GPU export.");
+    } else {
+        ok = EmbeddedGpuTransport::copySceneTextureToGbm(texture, source.width, source.height, frame, error);
+    }
+    if (texture) glDeleteTextures(1, &texture);
+    bool cleanupOk = true;
+    if (eglGetCurrentContext() == context && context != EGL_NO_CONTEXT &&
+        !eglMakeCurrent(source.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+        qWarning("Could not release the native scene export EGL context.");
+        cleanupOk = false;
+    }
+    if (surface != EGL_NO_SURFACE && !eglDestroySurface(source.display, surface)) {
+        qWarning("Could not destroy the native scene export EGL surface.");
+        cleanupOk = false;
+    }
+    if (context != EGL_NO_CONTEXT && !eglDestroyContext(source.display, context)) {
+        qWarning("Could not destroy the native scene export EGL context.");
+        cleanupOk = false;
+    }
+    if (!eglBindAPI(previousApi)) {
+        qWarning("Could not restore the encoder thread's EGL API.");
+        cleanupOk = false;
+    }
+    if (!cleanupOk && ok) {
+        frame->close();
+        if (error) *error = QStringLiteral("Could not clean up the native scene export EGL context.");
+        return false;
+    }
+    return ok;
+}
+}
+
 EmbeddedSceneSender::EmbeddedSceneSender(EmbeddedGpuTransport *transport, QObject *parent)
     : QObject(parent), m_transport(transport), m_thread(&EmbeddedSceneSender::run, this)
 {
@@ -97,12 +160,20 @@ void EmbeddedSceneSender::run()
             AuroraDmaBufFrame resource;
             QString exportError;
             if (!EmbeddedGpuTransport::exportSceneFrame(source->frame, &resource, &exportError)) {
-                if (!m_exportFailureLogged) {
-                    qWarning().noquote() << "Embedded native scene texture omitted:" << exportError;
-                    m_exportFailureLogged = true;
+                QString gbmError;
+                if (!exportSceneWithGbm(source->frame, &resource, &gbmError)) {
+                    if (!m_exportFailureLogged) {
+                        qWarning().noquote() << "Embedded native scene texture omitted:"
+                                             << exportError << "GBM:" << gbmError;
+                        m_exportFailureLogged = true;
+                    }
+                    unavailable.insert(source.get());
+                    continue;
                 }
-                unavailable.insert(source.get());
-                continue;
+                if (!m_gbmExportLogged) {
+                    qInfo("Embedded native scene: GPU texture copied to a GBM resource");
+                    m_gbmExportLogged = true;
+                }
             }
             if (!m_transport || !m_transport->sendFrame(resource, &error)) {
                 if (error.isEmpty()) error = tr("The native scene GPU channel is unavailable.");

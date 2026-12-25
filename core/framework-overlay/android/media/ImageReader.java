@@ -9,7 +9,10 @@
 // What it is: Android's reader as an app sees it. Its surface is a Surface that names it (Surface.meglerImageReader, added by
 // this overlay's Surface.java.members). An image is the reader's size, its timestamp the camera's, and YUV_420_888's three
 // planes over the NV21 buffer as Android's devices give them: Y with a pixel stride of 1, U and V with 2, every row stride
-// the width, V's buffer one byte before U's. At most maxImages are acquired and not yet closed (acquireNextImage and
+// the width, V's buffer one byte before U's. The buffer is a direct one, as an Android image's planes are (memory the
+// camera's buffer queue shares): native code reads them by GetDirectBufferAddress, and an array's buffer has no address --
+// SberBank Online's QR scanner (SaluteVision's initSaluteVisionImageWithYuvPlanes) then fell back to converting each
+// picture through RenderScript. At most maxImages are acquired and not yet closed (acquireNextImage and
 // acquireLatestImage then throw IllegalStateException, as Android's do); a picture that comes while every buffer is taken
 // takes the oldest queued one's place, as a camera that keeps streaming does. Closed images' buffers are used again.
 //
@@ -36,7 +39,7 @@ public class ImageReader implements java.lang.AutoCloseable {
     private final Surface mSurface;
     private final Object mLock = new Object();
     private final ArrayDeque<MeglerImage> mQueued = new ArrayDeque<>();
-    private final ArrayList<byte[]> mFree = new ArrayList<>();
+    private final ArrayList<ByteBuffer> mFree = new ArrayList<>();
     private int mAcquired, mDequeued;
     private OnImageAvailableListener mListener;
     private Executor mListenerExecutor;
@@ -113,7 +116,7 @@ public class ImageReader implements java.lang.AutoCloseable {
     public android.media.Image acquireLatestImage() {
         synchronized (mLock) {
             while (mQueued.size() > 1) {
-                byte[] d = mQueued.poll().mData;
+                ByteBuffer d = mQueued.poll().mData;
                 if (mFormat != 256) mFree.add(d);
             }
         }
@@ -138,11 +141,11 @@ public class ImageReader implements java.lang.AutoCloseable {
     // ---- Megler: the camera's side (android.hardware.camera2.impl.MeglerCameraDevice).
 
     /**
-     * A buffer for one picture of this reader's size in NV21 (width x height x 3 / 2 bytes), or null when the reader is
+     * A direct buffer for one picture of this reader's size in NV21 (width x height x 3 / 2 bytes), or null when the reader is
      * closed or its format takes no YUV picture. When every buffer is taken (images acquired and queued) the oldest queued
      * picture is dropped and its buffer given, as a camera that keeps streaming overwrites what was not read.
      */
-    public byte[] meglerDequeue() {
+    public ByteBuffer meglerDequeue() {
         synchronized (mLock) {
             if (mClosed || (mFormat != 35 && mFormat != 17)) return null;
             if (mAcquired + mQueued.size() + mDequeued >= mMaxImages + 1) {
@@ -154,15 +157,15 @@ public class ImageReader implements java.lang.AutoCloseable {
             mDequeued++;
             int bytes = mWidth * mHeight * 3 / 2;
             for (int i = mFree.size() - 1; i >= 0; i--) {
-                byte[] b = mFree.remove(i);
-                if (b.length == bytes) return b;
+                ByteBuffer b = mFree.remove(i);
+                if (b.capacity() == bytes) return b;
             }
-            return new byte[bytes];
+            return ByteBuffer.allocateDirect(bytes);
         }
     }
 
     /** A buffer from meglerDequeue given back without a picture. */
-    public void meglerCancel(byte[] data) {
+    public void meglerCancel(ByteBuffer data) {
         synchronized (mLock) {
             mDequeued--;
             if (!mClosed) mFree.add(data);
@@ -170,7 +173,7 @@ public class ImageReader implements java.lang.AutoCloseable {
     }
 
     /** A buffer from meglerDequeue filled with a picture taken at `timestamp`: queued, and the listener told. */
-    public void meglerQueue(byte[] data, long timestamp) {
+    public void meglerQueue(ByteBuffer data, long timestamp) {
         OnImageAvailableListener l;
         Executor e;
         synchronized (mLock) {
@@ -192,7 +195,7 @@ public class ImageReader implements java.lang.AutoCloseable {
         Executor e;
         synchronized (mLock) {
             if (mClosed || mFormat != 256 || jpeg == null || mAcquired + mQueued.size() >= (long) mMaxImages + 1) return false;
-            mQueued.add(new MeglerImage(this, jpeg, timestamp));
+            mQueued.add(new MeglerImage(this, ByteBuffer.wrap(jpeg), timestamp));
             l = mListener;
             e = mListenerExecutor;
         }
@@ -210,12 +213,12 @@ public class ImageReader implements java.lang.AutoCloseable {
     /** One picture: YUV_420_888's planes over NV21's bytes. */
     private static final class MeglerImage extends Image {
         private final ImageReader mReader;
-        private final byte[] mData;
+        private final ByteBuffer mData;
         private final long mTimestamp;
         private Plane[] mPlanes;
         private boolean mClosedImage;
 
-        MeglerImage(ImageReader reader, byte[] data, long timestamp) {
+        MeglerImage(ImageReader reader, ByteBuffer data, long timestamp) {
             mReader = reader;
             mData = data;
             mTimestamp = timestamp;
@@ -236,16 +239,25 @@ public class ImageReader implements java.lang.AutoCloseable {
             valid();
             if (mPlanes == null && mReader.mFormat == 256) {
                 // A JPEG's one plane is the file, with no strides, as Android's.
-                mPlanes = new Plane[] { new MeglerPlane(ByteBuffer.wrap(mData).slice(), 0, 0) };
+                mPlanes = new Plane[] { new MeglerPlane(mData.duplicate().slice(), 0, 0) };
             } else if (mPlanes == null) {
                 int w = mReader.mWidth, h = mReader.mHeight, luma = w * h, chroma = luma / 2;
                 mPlanes = new Plane[] {
-                    new MeglerPlane(ByteBuffer.wrap(mData, 0, luma).slice(), w, 1),
-                    new MeglerPlane(ByteBuffer.wrap(mData, luma + 1, chroma - 1).slice(), w, 2),   // U: the second of each pair
-                    new MeglerPlane(ByteBuffer.wrap(mData, luma, chroma - 1).slice(), w, 2),       // V: the first
+                    new MeglerPlane(part(0, luma), w, 1),
+                    new MeglerPlane(part(luma + 1, chroma - 1), w, 2),   // U: the second of each pair
+                    new MeglerPlane(part(luma, chroma - 1), w, 2),       // V: the first
                 };
             }
             return mPlanes.clone();
+        }
+
+        /** `length` bytes of the picture's buffer from `offset`, a direct buffer of their own. */
+        private ByteBuffer part(int offset, int length) {
+            ByteBuffer b = mData.duplicate();
+            b.clear();
+            b.position(offset);
+            b.limit(offset + length);
+            return b.slice();
         }
 
         @Override public void close() {

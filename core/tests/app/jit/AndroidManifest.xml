@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The test app for ART's JIT (tools/build-test-app.sh; docs/ART-PLAN.md, milestone 6): methods made hot until they are
+     compiled, their answers checked against what the interpreter gave, and what compiled code must throw thrown. Each step is
+     a line of the log, "name ok" or "name FAILED" and why. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.jit" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <application android:label="@string/app_name">
+        <activity android:name=".Main" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -4,12 +4,12 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class AppSearchSchema extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.AppSearchSchema.class);
     public java.lang.String getDescription() { return (java.lang.String) meglerProps.get("Description"); }
     public java.util.List getParentTypes() { return (meglerProps.get("ParentTypes") != null ? (java.util.List) meglerProps.get("ParentTypes") : new java.util.ArrayList()); }
     public java.util.List getProperties() { return (meglerProps.get("Properties") != null ? (java.util.List) meglerProps.get("Properties") : new java.util.ArrayList()); }
     public java.lang.String getSchemaType() { return (java.lang.String) meglerProps.get("SchemaType"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AppSearchSchema() { super(); }
     public static final class BlobHandlePropertyConfig extends android.app.appsearch.AppSearchSchema.PropertyConfig {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

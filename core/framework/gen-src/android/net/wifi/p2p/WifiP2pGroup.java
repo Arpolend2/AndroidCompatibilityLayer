@@ -4,7 +4,7 @@ package android.net.wifi.p2p;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WifiP2pGroup implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.p2p.WifiP2pGroup.class);
     public static final int NETWORK_ID_PERSISTENT = -2;
     public static final int NETWORK_ID_TEMPORARY = -1;
     public static final int SECURITY_TYPE_UNKNOWN = -1;
@@ -46,7 +46,7 @@ public class WifiP2pGroup implements android.os.Parcelable {
     public void setPassphrase(java.lang.String p0) { meglerProps.put("Passphrase", p0); }
     public void setSecurityType(int p0) { meglerProps.put("SecurityType", Integer.valueOf(p0)); }
     public void setVendorData(java.util.List p0) { meglerProps.put("VendorData", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static class P2pGroupClientEapolIpAddressData {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public java.net.Inet4Address mIpAddressClient;

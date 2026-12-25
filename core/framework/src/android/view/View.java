@@ -1139,9 +1139,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean hasFocus() { return isFocused(); }
     public boolean gatherTransparentRegion(android.graphics.Region r) { return true; }
     public final void saveAttributeDataForStyleable(android.content.Context c, int[] styleable, android.util.AttributeSet attrs, android.content.res.TypedArray t, int defStyleAttr, int defStyleRes) {}
-    public final int[] getAttributeResolutionStack(int attribute) { return new int[0]; }
+    public int[] getAttributeResolutionStack(int attribute) { return new int[0]; }
     public java.util.Map<Integer, Integer> getAttributeSourceResourceMap() { return new java.util.HashMap<>(); }
-    public final int getExplicitStyle() { return 0; }
+    public int getExplicitStyle() { return 0; }
     public boolean hasExplicitFocusable() { return hasFocusable(); }
     public boolean hasFocusable() { return mVisibility == VISIBLE && mEnabled && mFocusable; }
     public View findFocus() { return isFocused() ? this : null; }

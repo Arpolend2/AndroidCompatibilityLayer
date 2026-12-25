@@ -261,15 +261,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
             throw new IllegalStateException("Window already has an action bar");
         ((megler.DecorView) getWindow().getDecorView()).meglerSetRegisteredActionBar(t != null);
         mActionBar = t != null ? new megler.SimpleActionBar(this, (megler.DecorView) getWindow().getDecorView(), t) : null;
-        if (t != null) t.setTitle(getTitle());
-        else ((megler.DecorView) getWindow().getDecorView()).meglerInitPulley();
+        if (t == null) ((megler.DecorView) getWindow().getDecorView()).meglerInitPulley();
     }
     public void setTitle(CharSequence t) { mTitle = t; onTitleChanged(t, mTitleColor); }
     public void setTitle(int id) { setTitle(getText(id)); }
     public void setTitleColor(int c) { mTitleColor = c; }
     public final CharSequence getTitle() { return mTitle; }
     public final int getTitleColor() { return mTitleColor; }
-    protected void onTitleChanged(CharSequence t, int color) { if (mWindow != null) mWindow.setTitle(t); }
+    protected void onTitleChanged(CharSequence t, int color) { if (mWindow != null) mWindow.setTitle(t); if (mActionBar != null) mActionBar.setWindowTitle(t); }
     protected void onChildTitleChanged(Activity child, CharSequence t) {}
     public void onContentChanged() {}
     public void onWindowFocusChanged(boolean f) {}

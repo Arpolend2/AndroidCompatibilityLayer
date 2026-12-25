@@ -11,6 +11,9 @@
  *   mg_tests --dvm-only <fixtures dir> <scratch dir> <android root | -> [trace] [guest library dir]
  *       only the Dalvik runtime's tests: on Android's own libcore from that root
  *       (tools/dvm-android-root.sh makes one), or with "-" on the built-in java.lang
+ *   mg_tests --gl-only <scratch dir> <android root | ->
+ *       only the tests of OpenGL ES from Java and of the WebView's draw functor (mg_gl_tests.c), which the first form runs
+ *       after the runtime's: the runtime started on that root's libcore, or with "-" on the built-in java.lang
  *   mg_tests --dvm-link <android root> <dex file>...
  *       what those DEX files need of Android's libcore and do not find: the
  *       runtime is started on the boot class path of that root, the files are
@@ -35,7 +38,10 @@
  *       start one of the Java test apps (core/tests/app) through megler_run on that Android root, with a stand-in
  *       for the shell's drawing; check what it logs and draws, touch it, press Back; write each picture as a BMP
  *   mg_tests --java app <apk> <data dir> <android root> <picture dir | -> <verbose> <WIDTHxHEIGHT@DPI> [tap:X,Y | drag:X,Y,X2,Y2 | wait:MS | back | key:CODE]...
- *       the same for any APK: started, its pictures written (app-1, and one more after each step of the script), nothing checked
+ *       the same for any APK: started, its pictures written (app-1, and one more after each step of the script), nothing checked;
+ *       with MG_GFX_RECORD=<record file> its drawing is recorded as --gfx-record's is, each of those pictures in it, for
+ *       --gfx-replay to draw again with the shell's Direct2D (its pictures <name>-N are the app-N of the run); with
+ *       MG_JAVA_BLUETOOTH=1 the phone has the tests' Bluetooth radio (mg_bluetooth_standin.c), devices in range
  *   mg_tests --gfx-windows <picture dir | -> [gpu | warp | memory | copy]
  *       the shell's drawing (app/Megler/player/GfxHost.cpp: Direct2D, DirectWrite, WIC) through megler_gfx_host: scenes drawn,
  *       written as PNG files, compared with the stand-in's and checked (mg_gfx_scenes.c). On this machine's graphics processor
@@ -83,30 +89,61 @@
  *       WifiManager: Windows' access, this PC's adapter and radio, one scan -- its networks counted, the first eight said with
  *       their numbers -- and the network the PC is connected to. A PC without Wi-Fi, or with it off, says so and has nothing to
  *       check. Only in the build tools/build-tests.sh win makes; any other says so and does nothing
+ *   mg_tests --speech-windows <scratch dir>
+ *       the shell's speech synthesis (app/Megler/player/SpeechHost.cpp: Windows.Media.SpeechSynthesis) through
+ *       megler_speech_host, as Megler's TextToSpeech engine uses it: this PC's voices, Windows' default one speaking SSML as the
+ *       engine makes it -- at the usual rate, at twice it, an octave up -- each time its sound, its format and its words'
+ *       marks checked, and one long utterance stopped as it is made; the first written to <scratch dir>/speech.wav. A PC
+ *       without voices says so and has nothing to check. Only in the build tools/build-tests.sh win makes; any other says so
+ *       and does nothing
  *   mg_tests --portal-windows <address> <user> <password> <scratch dir> <received dir> <mock's log>
  *       the Xbox build's client of the console's Device Portal (app/Megler/shell/DevicePortal.cpp) against a portal of the
  *       tests' own at that address (tools/device-portal-mock.py, which tools/build-tests.sh win starts): its handshake, user
  *       name and password, CSRF token, an install, a refused one, the list of the packages, an uninstall. Only in the build
  *       tools/build-tests.sh win makes; any other says so and does nothing
- *   mg_tests --angle-windows <ANGLE dir> <scratch dir> [9_3]
+ *   mg_tests --angle-windows <ANGLE dir> <scratch dir> [9_3] [mesa|mesa-missing|mesa-any-gpu|shader-cache|shader-cache-again|shader-cache-damaged]
  *       OpenGL ES 1 on ANGLE itself (mg_angle_windows.c): Megler's own ANGLE for this PC from that folder
  *       (tools/build-angle.py --arch x64), loaded and driven by the core's EGL as an app's Java drives it, at Direct3D
  *       feature level 9_3 (the flag egl-level-9_3, as a Lumia 650's graphics processor has) or at this PC's own; scenes drawn
  *       as Google Maps' legacy renderer draws them, read back and checked, each written as a BMP into the scratch folder.
+ *       With a Mesa mode, Mesa's freedreno is asked for first where it cannot be had (its DLLs missing, this PC's graphics
+ *       processor no Adreno, its DLLs not loaded): ANGLE instead, and why in one line of the log. With a shader-cache
+ *       mode, ANGLE's translated shaders kept in the scratch folder's angle-cache and loaded again alone (gl3_shader_cache):
+ *       in a new folder, then at a start after, then with every entry damaged -- three processes, one folder.
  *       Only in the build tools/build-tests.sh win makes; any other says so and does nothing
+ *   mg_tests --xaac <streams dir>
+ *       libxaac's decoder in the core on the streams there (core/tests/app/data/assets), on its own (mg_codec_tests.h,
+ *       mg_codec_xaac_run): xHE-AAC with MPEG-D DRC and AAC stereo, mono (its channels said three ways) and 5.1, each in
+ *       its channels and with its tone, the PCM the same to the bit with the DRC decoder's memory fitted to the stream
+ *       and as libxaac estimates it, and that memory
  *   mg_tests --bundles <test apps dir> <scratch dir> [real bundles dir]
  *       bundles of split APKs (.apks, .xapk, .apkm) unpacked as the shell unpacks them, and the APK report of what comes out
  *       (mg_bundle_tests.c): the test app `splits` in the folder of the test apps (build/guest/java), and the real bundles
  *       in the third folder where one is named
+ *   mg_tests --data-zip <zip> <data dir> <package>
+ *       a ZIP of an app's data installed as the app page's Install Data from ZIP installs it (megler_data_zip_install),
+ *       into the app's own storage under the data folder, where an app run with that data folder (--java app) finds it;
+ *       what it said (the log has the folder it left out, if any)
  *   mg_tests --icon <apk> <out file> [drawable]
  *       the APK's icon as megler_apk_icon gives it, written to the file: a picture of the APK's, or one drawn from its
  *       drawables (core/src/apk/mg_icon.c: an adaptive icon, a vector), to look at; with a drawable's path in the APK
  *       (res/mipmap-anydpi-v26/ic_launcher.xml), that one drawn as an icon instead
  *   mg_tests --run <apk> <data dir> [milliseconds]
  *       start the APK with a stand-in for OpenGL ES, touch it, press Back, and say what happened
+ *   mg_tests --unity <apk> <data dir> [portrait]
+ *       run the Unity driver test, in landscape by default
+ *   mg_tests --adbd <data dir> [port] [allow | refuse]
+ *       the adb daemon alone (docs/ADB.md), for the real adb to connect to: `adb connect 127.0.0.1:<port>` (5555), every
+ *       new key allowed (or refused), /sdcard and the app's own folders under the data folder; until the file `stop` is
+ *       in the data folder, or ten minutes
+ *   mg_tests --adbd-tests <scratch dir>
+ *       only the adb daemon's tests (mg_adbd_tests.c), which the first form runs with the rest
+ *   mg_tests --art <art libs> <natives> <android root> <data dir> <dex> <class> [argument...]
+ *       Android's own runtime, ART, loaded as guest code and run on one class's main (mg_art_mode.c, docs/ART-PLAN.md)
  *   mg_tests --load <dir> <library>...
  *       load real Android libraries from a folder, say what each needed and what was done to it,
- *       run their constructors, and try the few functions known by name (OpenSSL's)
+ *       run their constructors, and try the few functions known by name (OpenSSL's); with MG_TESTS_LOAD_LIBS=<apk>, from
+ *       that APK's lib/<abi>/ first, as an app's are (their code shared between copies, ld/mg_ld_text.c)
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -115,18 +152,24 @@
 
 #include "../include/megler.h"
 #include "../src/apk/mg_apk.h"
+#include "../src/bionic/mg_bionic.h"
+#include "../src/bionic/mg_fd.h"
 #include "../src/drivers/mg_java.h"
 #include "../src/dvm/mg_dvm_internal.h"
 #include "../src/host/mg_host.h"
 #include "../src/mg_core.h"
 #include "../src/jni/mg_jni.h"
 #include "../src/ld/mg_ld.h"
+#include "../src/ld/mg_ld_internal.h"
 #include "../src/ndk/mg_sensors.h"
 #include "../src/run/mg_bluetooth.h"
+#include "mg_adbd_tests.h"
+#include "mg_art_mode.h"
 #include "mg_codec_tests.h"
 #include "mg_gfx_record.h"
 #include "mg_gfx_scenes.h"
 #include "mg_gfx_standin.h"
+#include "mg_gfx_tests.h"
 #include "mg_storage_tests.h"
 #include "mg_tests.h"
 
@@ -193,13 +236,110 @@ static const mg_jhle binder_test_natives[] = {
 #endif
 
 #if MG_GUEST_CODE
+#if MG_ARCH_ARM32
+/*
+ * A library left as the file has it on a phone (arm/mg_patch.c, mg_patch_lib_pristine), loaded here as any other where the
+ * host has no breakpoints: what the phone's loader would do with its sites, from the file's own bytes -- each one, in the
+ * order the breakpoints are given, and which of six a phone has are past them.
+ */
+static void say_pristine_plan(mg_lib *lib, const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    u8 *file = NULL;
+    long size = 0;
+    int i;
+    if (f && !fseek(f, 0, SEEK_END) && (size = ftell(f)) > 0 && !fseek(f, 0, SEEK_SET)) {
+        file = (u8 *)malloc((size_t)size);
+        if (file && fread(file, 1, (size_t)size, f) != (size_t)size) {
+            free(file);
+            file = NULL;
+        }
+    }
+    if (f) fclose(f);
+    if (!file) {
+        printf("  (left as the file has it on a phone; %s could not be read for its sites)\n", path);
+        return;
+    }
+    for (i = 0; i < lib->phnum; i++) {
+        const ElfW(Phdr) *p = &lib->phdr[i];
+        mg_lib as_file = *lib;
+        mg_pristine_site *s;
+        u32 n, k, slots = 6, svc = 0, tp = 0, at_use = 0, past = 0;
+        if (p->p_type != PT_LOAD || !(p->p_flags & PF_X) || p->p_offset + p->p_filesz > (u64)size) continue;
+        /* (Its code sections by address from a base that puts the segment's file bytes at its address.) */
+        as_file.base = (u8 *)((mg_addr)file + p->p_offset - p->p_vaddr);
+        n = mg_patch_pristine_sites(&as_file, file + p->p_offset, p->p_filesz, NULL, 0);
+        s = (mg_pristine_site *)calloc(n ? n : 1, sizeof(*s));
+        if (!s) break;
+        mg_patch_pristine_sites(&as_file, file + p->p_offset, p->p_filesz, s, n);
+        for (k = 0; k < n; k++) {
+            bool bp = !s[k].at_use && slots > 0;
+            if (bp) slots--;
+            if (s[k].at_use) at_use++;
+            else if (!bp) past++;
+            else if (s[k].svc) svc++;
+            else tp++;
+            printf("  +0x%x %s %s%s\n", (unsigned)(p->p_vaddr + s[k].at), s[k].thumb ? "Thumb" : "ARM",
+                   s[k].svc ? "svc" : "thread-pointer read",
+                   s[k].at_use ? ", answered at its use" : bp ? ", a hardware breakpoint" : ", PAST the six breakpoints: patched");
+        }
+        printf("  left as the file has it on a phone: %u system calls and %u thread-pointer reads at hardware breakpoints, %u reads "
+               "answered at their use, %u past six breakpoints (patched)\n",
+               (unsigned)svc, (unsigned)tp, (unsigned)at_use, (unsigned)past);
+        free(s);
+    }
+    free(file);
+}
+#endif
+
 static int load_mode(int argc, char **argv)
 {
     int i, bad = 0;
     mg_lib *last = NULL;
-    if (!mg_core_init()) return 1;
+    /* MG_TESTS_LOAD_DATA=DIR: the data folder, whose flags/ the core reads (trace-live, trace-syscalls...). */
+    if (getenv("MG_TESTS_LOAD_DATA")) {
+        megler_config config;
+        memset(&config, 0, sizeof(config));
+        config.data_dir = getenv("MG_TESTS_LOAD_DATA");
+        config.package_dir = config.data_dir;
+        if (!megler_init(&config)) return 1;
+    } else if (!mg_core_init()) {
+        return 1;
+    }
+    /*
+     * MG_TESTS_LOAD_APK=FILE (with MG_TESTS_LOAD_DATA): the app's APK, /data/app/<package>-1/base.apk, as maps shows it --
+     * what a protection's loader reads of its own app (its signature, its code) as it unpacks the library; the package
+     * MG_TESTS_LOAD_PACKAGE's, its data folder and shared storage in the data folder's app/ and storage/.
+     */
+    if (getenv("MG_TESTS_LOAD_APK") && getenv("MG_TESTS_LOAD_DATA")) {
+        const char *package = getenv("MG_TESTS_LOAD_PACKAGE") ? getenv("MG_TESTS_LOAD_PACKAGE") : "com.example.app";
+        char *internal = mg_sprintf("%s/app", getenv("MG_TESTS_LOAD_DATA")), *external = mg_sprintf("%s/storage", getenv("MG_TESTS_LOAD_DATA"));
+        char *guest = mg_sprintf("/data/app/%s-1/base.apk", package);
+        mg_path_mkdirs(external);
+        mg_fs_configure(package, internal, external);
+        mg_fs_mount(guest, getenv("MG_TESTS_LOAD_APK"));
+        free(internal);
+        free(external);
+        free(guest);
+    }
+    /* MG_TESTS_LOAD_RUNTIME=DIR: a folder of the runtime's libraries, as the Android root's lib -- the system's libc.so there. */
+    if (getenv("MG_TESTS_LOAD_RUNTIME")) mg_ld_add_runtime_dir(getenv("MG_TESTS_LOAD_RUNTIME"));
+    /*
+     * MG_TESTS_LOAD_LIBS=FILE: an APK whose lib/<abi>/ the libraries are taken from before the folder, as an app's are: known
+     * by the APK's path and the entry's CRC-32, their code and read-only data a text its copies share (ld/mg_ld_text.c) --
+     * filled whole on x86_64 Windows, as the app has them there. A library from the folder alone has no text there.
+     */
+    if (getenv("MG_TESTS_LOAD_LIBS") && !mg_ld_add_apk(getenv("MG_TESTS_LOAD_LIBS")))
+        printf("%s: not an APK the libraries can be taken from\n", getenv("MG_TESTS_LOAD_LIBS"));
     mg_ld_set_verbosity(2);
+#if MG_ARCH_ARM64
+    /* MG_TESTS_LOAD_VIRTUAL_X18=1: x18 made virtual in the libraries that write it (arm64/mg_x18_arm64.c), as on Windows. */
+    if (getenv("MG_TESTS_LOAD_VIRTUAL_X18")) mg_patch_set_virtual_x18(1);
+#endif
     mg_ld_add_search_dir(argv[2]);
+    /* MG_TESTS_LOAD_JNI=1: a Dalvik runtime of the core's own classes alone started first, and each library's JNI_OnLoad run
+       after its constructors, as System.loadLibrary runs it, with that runtime's JavaVM (a protection unpacks its code there). */
+    if (getenv("MG_TESTS_LOAD_JNI") && !mg_dvm_start(NULL, 0)) printf("the Dalvik runtime did not start: JNI_OnLoad is not run\n");
     for (i = 3; i < argc; i++) {
         mg_lib *lib = mg_ld_load(argv[i]);
         mg_ld_stats st;
@@ -208,13 +348,98 @@ static int load_mode(int argc, char **argv)
             bad++;
             continue;
         }
+#if MG_ARCH_ARM32
+        /* (Before its constructors: such a library's checks may end the process here, where its code is patched.) */
+        if (mg_patch_lib_pristine(lib)) {
+            char *path = mg_sprintf("%s/%s", argv[2], argv[i]);
+            printf("%s, its sites on a phone:\n", argv[i]);
+            say_pristine_plan(lib, path);
+            free(path);
+            fflush(stdout);
+            if (getenv("MG_TESTS_LOAD_NO_INIT")) continue;
+        }
+#endif
+        /*
+         * MG_TESTS_LOAD_CODE_DUMP=PREFIX: the library as the loader left it, before its constructors -- its image from its base
+         * to the end of its last segment in PREFIX.image, each island it has (its patches' pieces: the virtual x18's among
+         * them) in PREFIX.island<k>, and their addresses in PREFIX.txt -- for tools/x18-verify.py, which checks every
+         * instruction the rewriting changed against the file's. With MG_TESTS_LOAD_NO_INIT its constructors are not run.
+         */
+        if (getenv("MG_TESTS_LOAD_CODE_DUMP")) {
+            const char *prefix = getenv("MG_TESTS_LOAD_CODE_DUMP");
+            char *name = mg_sprintf("%s.txt", prefix);
+            FILE *t = fopen(name, "w"), *f;
+            static u8 zeros[MG_PAGE], copy[MG_PAGE];
+            u8 *page, *base = (u8 *)mg_ld_lib_base(lib);
+            size_t size = mg_ld_lib_span(lib);
+            int k;
+            free(name);
+            name = mg_sprintf("%s.image", prefix);
+            f = fopen(name, "wb");
+            free(name);
+            for (page = base; f && page < base + size; page += MG_PAGE) {
+                bool committed = false, in_load = false;
+                int prot = -1;
+                /* (A page of a PT_LOAD not yet committed is a shared text's, filled as it is touched: read, it is filled.) */
+                for (k = 0; k < lib->phnum && !in_load; k++)
+                    in_load = lib->phdr[k].p_type == PT_LOAD && (mg_addr)(page - base) + MG_PAGE > lib->phdr[k].p_vaddr &&
+                              (mg_addr)(page - base) < lib->phdr[k].p_vaddr + lib->phdr[k].p_memsz;
+                /* (Copied first: the kernel's write() of a page not yet filled fails, where a read of it here fills it.) */
+                memcpy(copy, (mg_mem_page_state(page, &committed, &prot) && committed && prot != MG_PROT_NONE) || in_load ? page : zeros, MG_PAGE);
+                fwrite(copy, 1, MG_PAGE, f);
+            }
+            if (f) fclose(f);
+            if (t) {
+                u32 where = 1, offset = 0;
+                /* (Where the pieces find the guest's thread block: 1 TPIDR_EL0 itself, 0 a word at TPIDR_EL0 + offset.) */
+                if (!mg_guest_tp_native()) mg_guest_tp_where(&where, &offset);
+                fprintf(t, "base %llx %llx\ntp %u %u\n", (unsigned long long)(mg_addr)base, (unsigned long long)size, (unsigned)where,
+                        (unsigned)offset);
+            }
+            for (k = 0; k < 2; k++) {
+                if (!lib->island[k] || !lib->island_used[k]) continue;
+                name = mg_sprintf("%s.island%d", prefix, k);
+                f = fopen(name, "wb");
+                free(name);
+                if (f) {
+                    fwrite(lib->island[k], 1, lib->island_used[k], f);
+                    fclose(f);
+                }
+                if (t) fprintf(t, "island%d %llx %llx\n", k, (unsigned long long)(mg_addr)lib->island[k], (unsigned long long)lib->island_used[k]);
+            }
+            if (t) fclose(t);
+            printf("%s: its image and islands before its constructors written to %s.*\n", argv[i], prefix);
+            fflush(stdout);
+            if (getenv("MG_TESTS_LOAD_NO_INIT")) continue;
+        }
         mg_ld_init(lib);
         last = lib;
+        /* MG_TESTS_LOAD_DUMP=FILE: its image as its constructors left it -- what a library that unpacks its own code made of
+           it -- from its base to the end of its last segment, written to FILE (pages that cannot be read as zeros). */
+        if (getenv("MG_TESTS_LOAD_DUMP")) {
+            FILE *f = fopen(getenv("MG_TESTS_LOAD_DUMP"), "wb");
+            static u8 zeros[MG_PAGE];
+            u8 *page, *base = (u8 *)mg_ld_lib_base(lib);
+            size_t size = mg_ld_lib_span(lib);
+            for (page = base; f && page < base + size; page += MG_PAGE) {
+                bool committed = false;
+                int prot = -1;
+                fwrite(mg_mem_page_state(page, &committed, &prot) && committed && prot != MG_PROT_NONE ? page : zeros, 1, MG_PAGE, f);
+            }
+            if (f) fclose(f);
+            printf("%s: its image after its constructors written to %s, %u KB\n", argv[i], getenv("MG_TESTS_LOAD_DUMP"), (unsigned)(size >> 10));
+            fflush(stdout);
+        }
+        if (getenv("MG_TESTS_LOAD_JNI") && mg_dvm_running()) {
+            bool loaded = mg_dvm_load_library(argv[i]);
+            printf("%s: System.loadLibrary %s\n", argv[i], loaded ? "ran its JNI_OnLoad" : "failed (the log says why)");
+            fflush(stdout);
+        }
         mg_ld_get_stats(lib, &st);
-        printf("%s: %u Thumb, %u ARM functions; %u unresolved; %u thread-pointer reads (%u failed), %u accesses through a register "
-               "led out, %u PLT entries, %u direct system calls (%u led out), %u writes of x18, %u reads of CTR_EL0\n", argv[i], st.thumb_functions,
-               st.arm_functions, st.unresolved, st.tp_reads, st.tp_reads_failed, st.tp_led_out, st.plt_entries, st.svc_sites, st.svc_led_out,
-               st.x18_writes, st.ctr_reads);
+        printf("%s: %u Thumb, %u ARM functions; %u unresolved, %u weak imports nobody provides; %u thread-pointer reads (%u failed), %u "
+               "accesses through a register led out, %u PLT entries, %u direct system calls (%u led out), %u writes of x18, %u reads of "
+               "CTR_EL0\n", argv[i], st.thumb_functions, st.arm_functions, st.unresolved, st.weak_absent, st.tp_reads, st.tp_reads_failed,
+               st.tp_led_out, st.plt_entries, st.svc_sites, st.svc_led_out, st.x18_writes, st.ctr_reads);
         fn = mg_ld_sym(lib, "OpenSSL_version");
         if (fn) printf("  OpenSSL_version(0): %s\n", MG_GFN(const char *(*)(int), fn)(0));
         fn = mg_ld_sym(lib, "SHA256");
@@ -631,9 +856,14 @@ MG_HOSTAPI const megler_gfx_host *mg_gfx_windows_host(void (MEGLER_CB *line)(con
 MG_HOSTAPI void mg_gfx_windows_counts(char *out, size_t size);
 MG_HOSTAPI int mg_gfx_windows_on_gpu(void);
 MG_HOSTAPI void mg_gfx_windows_lose_device(void);
+MG_HOSTAPI void mg_gfx_windows_recovery_delays(unsigned unit_ms);
+MG_HOSTAPI unsigned mg_gfx_windows_generation(void);
+MG_HOSTAPI int mg_gfx_windows_gave_up(void);
+MG_HOSTAPI int mg_gfx_windows_check_recovery(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
 MG_HOSTAPI int mg_gfx_windows_check_present(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
 MG_HOSTAPI int mg_gfx_windows_check_gl(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
 MG_HOSTAPI int mg_gfx_windows_check_canvas(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
+MG_HOSTAPI int mg_gfx_windows_check_big_text(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
 MG_HOSTAPI int mg_gfx_windows_check_video(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
 MG_HOSTAPI int mg_gfx_windows_check_texture_9_3(const megler_gfx_host *h, void (MEGLER_CB *line)(const char *text, void *user), int *checks);
 MG_HOSTAPI int mg_gfx_windows_check_host_fonts(void (MEGLER_CB *line)(const char *text, void *user), int *checks);
@@ -648,21 +878,31 @@ static int gfx_loss_pixel(const u32 *px, int x, int y, u32 want, const char *wha
 
 /*
  * The graphics processor's device lost under canvases that are in use, which
- * a phone does when its driver resets: the memory keeps what the last flush
- * put there, a canvas draws on in memory, a layer that was open is put on at
- * its restore with what was drawn into it after the loss, and a shader and a
- * bitmap made before the loss still draw. Last in a run: the loss is for good.
+ * a phone does when its driver resets, and made again (GfxHost.h, "A lost
+ * device"): the memory keeps what the last flush put there, a canvas whose
+ * layer was open draws on in memory and the layer is put on at its restore
+ * with what was drawn into it after the loss, and from its next call with no
+ * layer open the canvas is drawn on the new device, made at once at the first
+ * call after the loss; a shader and a bitmap made before the loss still draw.
+ * Then losses in a row, each soon after the device was made: the next device
+ * is made only after a wait that grows (1, 4, 16 units), and the fifth loss in
+ * a row gives the graphics processor up -- drawn in memory for good, a canvas
+ * made after it too. Last in a run: the loss is for good then.
  */
 static int gfx_windows_loss(const megler_gfx_host *h, int *checks)
 {
     static const u32 two[2] = { 0xFF00FF00u, 0xFF00FF00u };
     static const float ends[2] = { 0, 1 };
-    static u32 px[32 * 32], picture[4 * 4], later[32 * 32];
+    static const unsigned waits[3] = { 1, 4, 16 };
+    static const char *const nth[3] = { "2nd", "3rd", "4th" };
+    enum { UNIT_MS = 40 };
+    static u32 px[32 * 32], picture[4 * 4], later[32 * 32], small[4 * 4];
     megler_gfx_paint p;
     megler_gfx_image image;
-    void *cv, *after, *shader;
+    void *cv, *after, *shader, *touch;
     float src[4] = { 0, 0, 4, 4 }, dst[4] = { 24, 24, 28, 28 }, corner[4] = { 28, 28, 32, 32 };
-    int failed = 0, i;
+    unsigned generation;
+    int failed = 0, i, waited_right = 1, made_right = 1;
     memset(&p, 0, sizeof(p));
     p.color = 0xFFFF0000u;
     p.miter_limit = 4;
@@ -677,7 +917,9 @@ static int gfx_windows_loss(const megler_gfx_host *h, int *checks)
     image.stride = 16;
     image.id = 0x7FFFFFF0u;
     image.version = 1;
-    printf("  the graphics processor's device lost under a canvas in use\n");
+    printf("  the graphics processor's device lost under a canvas in use, and made again\n");
+    /* (The waits in units of 40 ms, and the losses in a row counted from none: the check before this one lost the device too.) */
+    mg_gfx_windows_recovery_delays(UNIT_MS);
     cv = h->canvas_new(h->user, px, 32, 32, 128);
     if (!cv) {
         printf("  FAIL: no canvas\n");
@@ -691,6 +933,7 @@ static int gfx_windows_loss(const megler_gfx_host *h, int *checks)
     h->flush(h->user, cv);
     h->save_layer(h->user, cv, NULL, 255, MEGLER_GFX_BLEND_SRC_OVER);
     h->draw_rect(h->user, cv, 16, 16, 24, 24, &p, NULL);
+    generation = mg_gfx_windows_generation();
     mg_gfx_windows_lose_device();
     p.color = 0xFF0000FFu;
     h->draw_rect(h->user, cv, 16, 0, 32, 8, &p, NULL);
@@ -704,23 +947,55 @@ static int gfx_windows_loss(const megler_gfx_host *h, int *checks)
     failed += gfx_loss_pixel(px, 20, 4, 0xFF0000FFu, "what was drawn into the open layer after the loss");
     failed += gfx_loss_pixel(px, 20, 10, 0xFF00FF00u, "a shader made before the loss");
     failed += gfx_loss_pixel(px, 20, 30, 0xFFFFFFFFu, "the background");
+    if (mg_gfx_windows_generation() != generation + 1 || !mg_gfx_windows_on_gpu()) {
+        printf("  FAIL after the device was lost: no new device was made at the next call (devices %u, then %u)\n", generation, mg_gfx_windows_generation());
+        failed++;
+    }
     h->canvas_free(h->user, cv);
     h->shader_free(h->user, shader);
-    /* A canvas made after the loss draws in memory from the start. */
+    /* Losses in a row, each soon after its device was made: the next device only after its wait, which grows. */
+    touch = h->canvas_new(h->user, small, 4, 4, 16);
+    for (i = 0; touch && i < 3; i++) {
+        unsigned was = mg_gfx_windows_generation();
+        mg_gfx_windows_lose_device();
+        h->draw_color(h->user, touch, 0xFF000000u, MEGLER_GFX_BLEND_SRC);
+        if (mg_gfx_windows_generation() != was || mg_gfx_windows_on_gpu()) {
+            printf("  FAIL: the device lost the %s time in a row was made again before its wait of %u ms\n", nth[i], waits[i] * UNIT_MS);
+            waited_right = 0;
+        }
+        mg_sleep_ns((u64)(waits[i] * UNIT_MS + 60) * 1000000u);
+        h->draw_color(h->user, touch, 0xFF000000u, MEGLER_GFX_BLEND_SRC);
+        if (mg_gfx_windows_generation() != was + 1 || !mg_gfx_windows_on_gpu()) {
+            printf("  FAIL: the device lost the %s time in a row was not made again after its wait of %u ms\n", nth[i], waits[i] * UNIT_MS);
+            made_right = 0;
+        }
+    }
+    failed += !waited_right + !made_right + !touch;
+    /* The fifth in a row: given up, for good. */
+    generation = mg_gfx_windows_generation();
+    mg_gfx_windows_lose_device();
+    mg_sleep_ns((u64)(20 * UNIT_MS) * 1000000u);
+    if (touch) h->draw_color(h->user, touch, 0xFF000000u, MEGLER_GFX_BLEND_SRC);
+    if (!mg_gfx_windows_gave_up() || mg_gfx_windows_on_gpu() || mg_gfx_windows_generation() != generation) {
+        printf("  FAIL: the fifth loss in a row did not give the graphics processor up (devices %u, then %u)\n", generation, mg_gfx_windows_generation());
+        failed++;
+    }
+    if (touch) h->canvas_free(h->user, touch);
+    /* A canvas made after that draws in memory from the start. */
     after = h->canvas_new(h->user, later, 32, 32, 128);
     if (after) {
         h->draw_color(h->user, after, 0xFF102030u, MEGLER_GFX_BLEND_SRC);
         h->draw_rect(h->user, after, 8, 8, 16, 16, &p, NULL);
         h->flush(h->user, after);
-        failed += gfx_loss_pixel(later, 10, 10, 0xFF0000FFu, "a canvas made after the loss");
+        failed += gfx_loss_pixel(later, 10, 10, 0xFF0000FFu, "a canvas made after the graphics processor was given up");
         failed += gfx_loss_pixel(later, 2, 2, 0xFF102030u, "its background");
         h->canvas_free(h->user, after);
     } else {
-        printf("  FAIL: no canvas after the device was lost\n");
+        printf("  FAIL: no canvas after the graphics processor was given up\n");
         failed++;
     }
     h->bitmap_gone(h->user, image.id);
-    *checks += 9;
+    *checks += 13;
     return failed;
 }
 #endif
@@ -745,9 +1020,11 @@ static int gfx_windows_mode(int argc, char **argv)
     if ((way == 0 || way == 3) && mg_gfx_windows_on_gpu()) {
         failed += mg_gfx_windows_check_present(config.host, print_line, &checks);
         failed += mg_gfx_windows_check_canvas(config.host, print_line, &checks);
+        failed += mg_gfx_windows_check_big_text(config.host, print_line, &checks);
         failed += mg_gfx_windows_check_gl(config.host, print_line, &checks);
         failed += mg_gfx_windows_check_video(config.host, print_line, &checks);
         failed += mg_gfx_windows_check_texture_9_3(config.host, print_line, &checks);
+        failed += mg_gfx_windows_check_recovery(config.host, print_line, &checks);
         failed += gfx_windows_loss(config.host, &checks);
     } else if (config.host->present) {
         /* Drawn in memory there is no picture of the shell's own to show: the layer is told no, and flushes as before. */
@@ -806,6 +1083,7 @@ static int gfx_replay_mode(int argc, char **argv)
 /* mg_storage_windows.cpp: the shell's own megler_storage_host, with these folders as its links. */
 MG_HOSTAPI const megler_storage_host *mg_storage_windows_host(const char *const *names, const char *const *folders, int count);
 MG_HOSTAPI void mg_storage_windows_summary(char *out, size_t size);
+MG_HOSTAPI int mg_storage_windows_link_checks(int *checks);
 #endif
 
 static int storage_windows_mode(char **argv)
@@ -819,6 +1097,7 @@ static int storage_windows_mode(char **argv)
     config.package_dir = argv[2];
     megler_init(&config);
     failed = mg_storage_tests_run_shell(argv[2], mg_storage_windows_host, NULL, NULL, &checks);
+    failed += mg_storage_windows_link_checks(&checks);
     mg_storage_windows_summary(summary, sizeof(summary));
     printf("  %s\n%d checks, %d failed\n", summary, checks, failed);
     return failed ? 1 : 0;
@@ -837,6 +1116,9 @@ MG_HOSTAPI const megler_codec_host *mg_codec_windows_host(void);
 MG_HOSTAPI void mg_codec_windows_summary(char *out, size_t size);
 MG_HOSTAPI void mg_codec_windows_ten_bits(int prefer);
 MG_HOSTAPI int mg_codec_windows_call_limit(void);
+MG_HOSTAPI void mg_codec_windows_shown_size(int asked_width, int asked_height, int width, int height, int *shown_width, int *shown_height);
+MG_HOSTAPI int mg_codec_windows_limits_check(char *out, size_t size, int *checks);
+MG_HOSTAPI int mg_codec_windows_hung_check(char *out, size_t size, int *checks);
 MG_HOSTAPI const megler_media_host *mg_media_windows_host(void);
 
 /*
@@ -880,6 +1162,15 @@ static void media_sound_check(const char *dir, const char *file, int *checks, in
 }
 #endif
 
+#if defined(MG_CODEC_WINDOWS) && defined(MG_GFX_WINDOWS)
+/* The graphics processor's device taken as lost, each loss the first of a row, so that the next call makes a new one at once. */
+static void codec_lose_device(void)
+{
+    mg_gfx_windows_recovery_delays(1000);
+    mg_gfx_windows_lose_device();
+}
+#endif
+
 static int codec_windows_mode(int argc, char **argv)
 {
 #ifdef MG_CODEC_WINDOWS
@@ -913,6 +1204,8 @@ static int codec_windows_mode(int argc, char **argv)
         if (mg_gfx_windows_on_gpu()) failed += mg_codec_gpu_run(argv[2], mg_codec_windows_host(), gfx, NULL, NULL, &checks);
         else printf("  (no graphics processor to draw on here: pictures decoded on it are not tried)\n");
         if (argc >= 5 && mg_gfx_windows_on_gpu()) failed += mg_codec_speed_run(argv[4], mg_codec_windows_host(), NULL, NULL, &checks);
+        /* And its device lost and made again under the decoders (GfxHost.h, "A lost device"): last, as the losses change the device. */
+        if (mg_gfx_windows_on_gpu()) failed += mg_codec_gpu_lost_run(argv[2], mg_codec_windows_host(), gfx, codec_lose_device, NULL, NULL, &checks);
     }
 #endif
     /* A decoder that does not come back from a call (the phone's HEVCVideoExtension did not, from its first sample): the
@@ -926,6 +1219,43 @@ static int codec_windows_mode(int argc, char **argv)
     } else {
         failed++;
         printf("  FAIL: a call that does not return in time was not given up on as it should be\n");
+    }
+    {
+        /* How much of a picture is shown where its decoder said no size (the Elite x3's H.265 on the graphics processor): the
+           app's configured size where the texture is that padded to the decoder's blocks, else all of it. TikTok Lite configures
+           720x1280 for every clip, and a landscape one's 1024x576 was cut to 720x576. */
+        static const int cases[][6] = {
+            {720, 1280, 1024, 576, 1024, 576}, /* landscape clip, portrait format: all of it */
+            {720, 1280, 1280, 720, 1280, 720}, /* the same size turned */
+            {540, 960, 544, 960, 540, 960},    /* a texture padded to the blocks: the asked size */
+            {720, 1280, 576, 1024, 576, 1024}, /* a smaller clip than asked */
+            {0, 0, 576, 1024, 576, 1024},      /* no size asked */
+            {720, 1280, 720, 1280, 720, 1280},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            const int *c = cases[i];
+            int w = 0, h = 0;
+            mg_codec_windows_shown_size(c[0], c[1], c[2], c[3], &w, &h);
+            checks++;
+            if (w != c[4] || h != c[5]) {
+                failed++;
+                printf("  FAIL: pictures of %dx%d, %dx%d asked: %dx%d shown, not %dx%d\n", c[2], c[3], c[0], c[1], w, h, c[4], c[5]);
+            }
+        }
+        printf("  pictures of a size their decoder does not say are shown whole unless the app's size is theirs padded\n");
+    }
+    {
+        /* How large and how fast pictures may be: for classes of phone this PC is not, and this PC's own (CodecHost::decideLimits). */
+        static char said[4096];
+        failed += mg_codec_windows_limits_check(said, sizeof(said), &checks);
+        printf("%s", said);
+    }
+    {
+        /* Decoders that did not return from a call: marked, then passed over or tried again by the runs of this Megler and the
+           next (codec-hung.txt). The Elite x3's H.265 decoder, held by a hung graphics processor, was passed over for good. */
+        static char said[2048];
+        failed += mg_codec_windows_hung_check(said, sizeof(said), &checks);
+        printf("  %s", said);
     }
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
@@ -1654,7 +1984,8 @@ static int wifi_windows_mode(int argc, char **argv)
         }
     checks++;
     if (mg_jwifi_connection(&c))
-        printf("  connected to \"%.*s\" (%012llx, %d dBm, %d MHz)\n", c.ssid_size, (const char *)c.ssid, c.bssid, c.rssi_dbm, c.frequency_mhz);
+        printf("  connected to \"%.*s\" (%012llx, %d dBm, %d MHz, physical layer %d, %d/%d Mbit/s receive/transmit)\n", c.ssid_size, (const char *)c.ssid,
+               c.bssid, c.rssi_dbm, c.frequency_mhz, c.phy, c.rx_mbps, c.tx_mbps);
     else
         printf("  connected by no Wi-Fi\n");
     mg_java_wifi_set_host(NULL);
@@ -1664,6 +1995,263 @@ static int wifi_windows_mode(int argc, char **argv)
     (void)argc;
     (void)argv;
     printf("(the shell's Wi-Fi -- Windows.Devices.WiFi -- is not in this build of the tests: --wifi-windows does nothing here; tools/build-tests.sh win runs it)\n");
+    return 0;
+#endif
+}
+
+/* --------------------------------------------------------- --speech-windows */
+
+#ifdef MG_SPEECH_WINDOWS
+/* mg_speech_windows.cpp: the shell's own megler_speech_host. */
+MG_HOSTAPI const megler_speech_host *mg_speech_windows_host(void);
+MG_HOSTAPI void mg_speech_windows_summary(char *out, size_t size);
+
+/* What one speak handed over: its format (and how many times it was said), its samples, its marks as they came. */
+typedef struct speech_heard {
+    int rate, channels, formats, marks;
+    i16 *pcm;
+    size_t frames, cap;
+    int mark_name[64];
+    long long mark_frame[64];
+} speech_heard;
+
+static MEGLER_CB void heard_format(void *user, int rate, int channels)
+{
+    speech_heard *h = (speech_heard *)user;
+    h->rate = rate;
+    h->channels = channels;
+    h->formats++;
+}
+
+static MEGLER_CB void heard_audio(void *user, const int16_t *samples, int frames)
+{
+    speech_heard *h = (speech_heard *)user;
+    size_t n = (size_t)frames * (size_t)(h->channels > 0 ? h->channels : 1);
+    if (h->frames * (size_t)h->channels + n > h->cap) {
+        h->cap = (h->frames * (size_t)h->channels + n) * 2;
+        h->pcm = (i16 *)realloc(h->pcm, h->cap * sizeof(i16));
+    }
+    memcpy(h->pcm + h->frames * (size_t)h->channels, samples, n * sizeof(i16));
+    h->frames += (size_t)frames;
+}
+
+static MEGLER_CB void heard_mark(void *user, const char *name, long long frame)
+{
+    speech_heard *h = (speech_heard *)user;
+    if (h->marks < (int)MG_COUNT(h->mark_name)) {
+        h->mark_name[h->marks] = atoi(name);
+        h->mark_frame[h->marks] = frame;
+    }
+    h->marks++;
+}
+
+/* The words spoken, as Megler's engine makes its SSML of them (megler/Speech.java, ssml): a mark before each. */
+static const char *const k_speech_words[] = { "Hello,", "this", "is", "Megler", "speaking", "with", "the", "voices", "of", "Windows." };
+
+static void speech_ssml(char *out, size_t size, const char *language, const char *prosody, int repeats)
+{
+    size_t n = (size_t)snprintf(out, size, "<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"%s\">%s", language,
+                                prosody ? prosody : "");
+    int r, i, mark = 0;
+    for (r = 0; r < repeats; r++)
+        for (i = 0; i < (int)MG_COUNT(k_speech_words) && n < size; i++)
+            n += (size_t)snprintf(out + n, size - n, "<mark name=\"%d\"/>%s ", mark++, k_speech_words[i]);
+    if (n < size) snprintf(out + n, size - n, "%s</speak>", prosody ? "</prosody>" : "");
+}
+
+static int speak_heard(const megler_speech_host *h, const char *voice, const char *ssml, speech_heard *heard)
+{
+    megler_speech_sink sink;
+    memset(heard, 0, sizeof(*heard));
+    memset(&sink, 0, sizeof(sink));
+    sink.user = heard;
+    sink.format = heard_format;
+    sink.audio = heard_audio;
+    sink.mark = heard_mark;
+    return h->speak(h->user, voice, ssml, &sink);
+}
+
+/* A speak's sound and marks as the engine needs them: made, of a format, long enough, every word's mark once, in order, within it. */
+static bool speech_sane(const speech_heard *h, int words, double min_seconds)
+{
+    int i;
+    if (h->formats != 1 || h->rate < 8000 || h->rate > 48000 || h->channels < 1 || h->channels > 2) return false;
+    if ((double)h->frames < min_seconds * h->rate || h->marks != words) return false;
+    for (i = 0; i < words && i < (int)MG_COUNT(h->mark_name); i++)
+        if (h->mark_name[i] != i || h->mark_frame[i] < (i ? h->mark_frame[i - 1] : 0) || h->mark_frame[i] > (long long)h->frames) return false;
+    return true;
+}
+
+/*
+ * The voice's pitch: the median of the fundamental frequencies of the sound's voiced 40 ms frames (those loud enough), each the
+ * lag of 60 to 800 Hz at which the frame is most like itself (autocorrelation). Mono; 0 where nothing is voiced.
+ */
+static int speech_pitch_hz(const speech_heard *h)
+{
+    int n = h->rate * 40 / 1000, count = 0, frames = (int)h->frames, st, lag, i, k;
+    int *f0 = (int *)calloc((size_t)(frames / (n > 0 ? n : 1) + 1), sizeof(int));
+    for (st = 0; n > 0 && h->channels == 1 && st + n <= frames; st += n) {
+        const i16 *fr = h->pcm + st;
+        double e = 0, best = 0;
+        int best_lag = 0;
+        for (i = 0; i < n; i++) e += (double)fr[i] * fr[i];
+        if (e / n < 1e6) continue;
+        for (lag = h->rate / 800; lag < h->rate / 60 && lag < n; lag++) {
+            double c = 0;
+            for (i = 0; i + lag < n; i++) c += (double)fr[i] * fr[i + lag];
+            if (c > best) {
+                best = c;
+                best_lag = lag;
+            }
+        }
+        if (best_lag) f0[count++] = h->rate / best_lag;
+    }
+    /* (the median, by a sort of the few there are) */
+    for (i = 1; i < count; i++)
+        for (k = i; k > 0 && f0[k - 1] > f0[k]; k--) {
+            int t = f0[k];
+            f0[k] = f0[k - 1];
+            f0[k - 1] = t;
+        }
+    i = count ? f0[count / 2] : 0;
+    free(f0);
+    return i;
+}
+
+/* The long utterance of the stop's check, on a thread of its own: how it ended. */
+typedef struct speech_long {
+    const megler_speech_host *host;
+    const char *voice, *ssml;
+    speech_heard heard;
+    volatile i32 status, done;
+} speech_long;
+
+static MG_HOSTCB void speech_long_thread(void *arg)
+{
+    speech_long *l = (speech_long *)arg;
+    l->status = speak_heard(l->host, l->voice, l->ssml, &l->heard);
+    mg_atomic_xchg(&l->done, 1);
+}
+#endif
+
+/*
+ * This PC's voices through the shell's host, as Megler's TextToSpeech engine speaks with them: listed; Windows' default voice
+ * speaking the SSML the engine makes (megler/Speech.java) of ten words -- at the usual rate, at twice it (its sound shorter by
+ * a third at least), an octave up (the voice's pitch, by autocorrelation, higher by a seventh at least: Windows' voices go
+ * about half the semitones SSML asks, and no further than about five -- Microsoft Irina from 193 Hz to 225 at +6st, to 254 at
+ * +12st, +50% or +200Hz alike) -- each time made, of a format, at least a second long at the usual rate, with each word's
+ * mark once and in order within its sound; the first written to speech.wav in the scratch folder; and a long utterance
+ * stopped 50 ms after it began, which says STOPPED. A PC without voices says so and checks nothing.
+ */
+static int speech_windows_mode(int argc, char **argv)
+{
+#ifdef MG_SPEECH_WINDOWS
+    static char ssml[65536];
+    const megler_speech_host *h;
+    megler_speech_voice voices[64];
+    speech_heard plain, fast, high;
+    speech_long *l;
+    mg_thread *t;
+    char summary[2000], *path;
+    const megler_speech_voice *voice = NULL;
+    int checks = 0, failed = 0, n, i, status;
+    (void)argc;
+    mg_path_mkdirs(argv[2]);
+    h = mg_speech_windows_host();
+    mg_speech_windows_summary(summary, sizeof(summary));
+    printf("  Windows' voices: %s\n", summary);
+    n = h->voices(h->user, voices, (int)MG_COUNT(voices));
+    for (i = 0; i < n; i++)
+        if (voices[i].is_default || !voice) voice = &voices[i];
+    if (!voice) {
+        printf("(no voices on this PC: --speech-windows has nothing to speak, and nothing is checked)\n0 checks, 0 failed\n");
+        return 0;
+    }
+    printf("  speaking with %s (%s)\n", voice->name, voice->language);
+    speech_ssml(ssml, sizeof(ssml), voice->language, NULL, 1);
+    status = speak_heard(h, voice->id, ssml, &plain);
+    checks++;
+    if (status != MEGLER_SPEECH_DONE || !speech_sane(&plain, (int)MG_COUNT(k_speech_words), 1.0)) failed++;
+    printf("  %s the usual rate: status %d, %d Hz, %d channels, %.2f s, %d marks (the first at frame %lld, the last at %lld)\n",
+           status == MEGLER_SPEECH_DONE && speech_sane(&plain, (int)MG_COUNT(k_speech_words), 1.0) ? "ok" : "FAIL", status, plain.rate, plain.channels,
+           plain.rate ? (double)plain.frames / plain.rate : 0.0, plain.marks, plain.marks ? plain.mark_frame[0] : -1,
+           plain.marks ? plain.mark_frame[(plain.marks < 64 ? plain.marks : 64) - 1] : -1);
+    /* (what it said, as a WAV, for an ear to check) */
+    path = mg_sprintf("%s/speech.wav", argv[2]);
+    if (plain.frames && plain.channels) {
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            u32 bytes = (u32)(plain.frames * (size_t)plain.channels * 2), v32;
+            u16 v16;
+            fwrite("RIFF", 1, 4, f);
+            v32 = 36 + bytes;
+            fwrite(&v32, 4, 1, f);
+            fwrite("WAVEfmt ", 1, 8, f);
+            v32 = 16;
+            fwrite(&v32, 4, 1, f);
+            v16 = 1;
+            fwrite(&v16, 2, 1, f);
+            v16 = (u16)plain.channels;
+            fwrite(&v16, 2, 1, f);
+            v32 = (u32)plain.rate;
+            fwrite(&v32, 4, 1, f);
+            v32 = (u32)(plain.rate * plain.channels * 2);
+            fwrite(&v32, 4, 1, f);
+            v16 = (u16)(plain.channels * 2);
+            fwrite(&v16, 2, 1, f);
+            v16 = 16;
+            fwrite(&v16, 2, 1, f);
+            fwrite("data", 1, 4, f);
+            fwrite(&bytes, 4, 1, f);
+            fwrite(plain.pcm, 1, bytes, f);
+            fclose(f);
+            printf("  written to %s\n", path);
+        }
+    }
+    free(path);
+    /* Twice the rate, as the engine writes it (Speech.rateOf: 200 is "2.00"): a third shorter at least. */
+    speech_ssml(ssml, sizeof(ssml), voice->language, "<prosody rate=\"2.00\" pitch=\"+0.0st\">", 1);
+    status = speak_heard(h, voice->id, ssml, &fast);
+    checks++;
+    if (status != MEGLER_SPEECH_DONE || !speech_sane(&fast, (int)MG_COUNT(k_speech_words), 0.3) || fast.frames * 3 > plain.frames * 2) failed++;
+    printf("  %s twice the rate: status %d, %.2f s, %d marks\n", status == MEGLER_SPEECH_DONE && speech_sane(&fast, (int)MG_COUNT(k_speech_words), 0.3)
+           && fast.frames * 3 <= plain.frames * 2 ? "ok" : "FAIL", status, fast.rate ? (double)fast.frames / fast.rate : 0.0, fast.marks);
+    /* An octave up (Speech.pitchOf: 200 is "+12.0st"), at the usual rate: the voice's pitch higher by a seventh at least (as far
+       as Windows' voices go: about five semitones, a third higher). */
+    speech_ssml(ssml, sizeof(ssml), voice->language, "<prosody rate=\"1.00\" pitch=\"+12.0st\">", 1);
+    status = speak_heard(h, voice->id, ssml, &high);
+    {
+        int low_hz = speech_pitch_hz(&plain), high_hz = speech_pitch_hz(&high);
+        bool held = status == MEGLER_SPEECH_DONE && speech_sane(&high, (int)MG_COUNT(k_speech_words), 0.5) && low_hz > 0 && high_hz * 7 >= low_hz * 8;
+        checks++;
+        if (!held) failed++;
+        printf("  %s an octave up: status %d, %.2f s, %d marks, the voice at %d Hz where it was at %d\n", held ? "ok" : "FAIL", status,
+               high.rate ? (double)high.frames / high.rate : 0.0, high.marks, high_hz, low_hz);
+    }
+    /* A long utterance (the words forty times) stopped 50 ms after it began: STOPPED, sooner than it would have taken. */
+    l = (speech_long *)calloc(1, sizeof(*l));
+    l->host = h;
+    l->voice = voice->id;
+    speech_ssml(ssml, sizeof(ssml), voice->language, NULL, 40);
+    l->ssml = ssml;
+    t = mg_thread_start(speech_long_thread, l, 256 * 1024, "speech-long");
+    mg_sleep_ns(50000000ull);
+    h->stop(h->user);
+    mg_thread_join(t);
+    checks++;
+    if (l->status != MEGLER_SPEECH_STOPPED) failed++;
+    printf("  %s a long utterance stopped: status %d (%d stopped)\n", l->status == MEGLER_SPEECH_STOPPED ? "ok" : "FAIL", (int)l->status, MEGLER_SPEECH_STOPPED);
+    free(l->heard.pcm);
+    free(l);
+    free(plain.pcm);
+    free(fast.pcm);
+    free(high.pcm);
+    printf("%d checks, %d failed\n", checks, failed);
+    return failed ? 1 : 0;
+#else
+    (void)argc;
+    (void)argv;
+    printf("(the shell's speech synthesis -- Windows.Media.SpeechSynthesis -- is not in this build of the tests: --speech-windows does nothing here; tools/build-tests.sh win runs it)\n");
     return 0;
 #endif
 }
@@ -1714,7 +2302,7 @@ static int window_windows_mode(void)
 /* ------------------------------------------------------- --angle-windows */
 
 /* mg_angle_windows.c: OpenGL ES 1 on ANGLE itself, through the core's EGL, at feature level 9_3 or at this PC's own. */
-int mg_angle_windows_run(const char *dir, const char *scratch, bool level_9_3, mg_test_sink sink, void *user, int *checks,
+int mg_angle_windows_run(const char *dir, const char *scratch, bool level_9_3, const char *mesa, mg_test_sink sink, void *user, int *checks,
                          bool (*label)(void *user, const char *ascii, u32 ink, u32 halo, int w, int h, u8 *rgba), void *label_user);
 
 #ifdef MG_GFX_WINDOWS
@@ -1788,7 +2376,15 @@ static bool angle_label(void *user, const char *ascii, u32 ink, u32 halo, int w,
 static int angle_windows_mode(int argc, char **argv)
 {
     megler_config config;
-    int checks = 0, failed;
+    int checks = 0, failed, i;
+    bool level_9_3 = false;
+    const char *mesa = NULL;
+    /* [9_3] [mesa | mesa-missing | mesa-any-gpu | shader-cache | shader-cache-again | shader-cache-damaged], in either order
+       (a shader-cache mode handed over as the Mesa mode is: mg_angle_windows_run tells them apart). */
+    for (i = 4; i < argc; i++) {
+        if (!strcmp(argv[i], "9_3")) level_9_3 = true;
+        else if (!strncmp(argv[i], "mesa", 4) || !strncmp(argv[i], "shader-cache", 12)) mesa = argv[i];
+    }
     memset(&config, 0, sizeof(config));
     mg_path_mkdirs(argv[3]);
     config.data_dir = argv[3];
@@ -1797,10 +2393,10 @@ static int angle_windows_mode(int argc, char **argv)
     megler_init(&config);
 #ifdef MG_GFX_WINDOWS
     /* Google Maps' labels as Megler draws them, by the shell's drawing in memory. */
-    failed = mg_angle_windows_run(argv[2], argv[3], argc >= 5 && !strcmp(argv[4], "9_3"), print_line, NULL, &checks, angle_label,
+    failed = mg_angle_windows_run(argv[2], argv[3], level_9_3, mesa, print_line, NULL, &checks, angle_label,
                                   (void *)mg_gfx_windows_host(print_line, NULL, 2));
 #else
-    failed = mg_angle_windows_run(argv[2], argv[3], argc >= 5 && !strcmp(argv[4], "9_3"), print_line, NULL, &checks, NULL, NULL);
+    failed = mg_angle_windows_run(argv[2], argv[3], level_9_3, mesa, print_line, NULL, &checks, NULL, NULL);
 #endif
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
@@ -1813,6 +2409,25 @@ MEGLER_API int mg_tests_main(int argc, char **argv)
 int main(int argc, char **argv)
 #endif
 {
+#if defined(__QNXNTO__)
+    /* (Run over SSH into a file under a watchdog: a line at a time, so the log ends where the run stopped.) */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
+#if defined(__APPLE__) && defined(__arm__)
+    /* (Android's floating point on the main thread, as the shell's calls have it: no flushing of denormals, NaNs as they
+       are -- iOS starts a thread with FPSCR's FZ and DN set. mg_ios_asm.S, mg_call_aligned.) */
+    {
+        unsigned fpscr;
+        __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+        fpscr &= ~0x03000000u;
+        __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
+    }
+#endif
+    /* (x18 clobbered behind the code's back, as Windows' interrupts do, for any mode: ARM64 under qemu alone. Its function
+       is among the guest code's tests, which a build without guest code -- the Windows tests' -- does not have.) */
+#if MG_GUEST_CODE
+    if (getenv("MG_TESTS_X18_CLOBBER")) mg_tests_x18_clobber((unsigned)atoi(getenv("MG_TESTS_X18_CLOBBER")));
+#endif
     if (argc >= 3 && !strcmp(argv[1], "--gfx-windows")) return gfx_windows_mode(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "--storage-windows")) return storage_windows_mode(argv);
     if (argc >= 4 && !strcmp(argv[1], "--codec-windows")) return codec_windows_mode(argc, argv);
@@ -1820,6 +2435,7 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "--sensors-windows")) return sensors_windows_mode(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "--bluetooth-windows")) return bluetooth_windows_mode(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "--wifi-windows")) return wifi_windows_mode(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "--speech-windows")) return speech_windows_mode(argc, argv);
     if (argc >= 8 && !strcmp(argv[1], "--portal-windows")) return portal_windows_mode(argv);
     if (argc >= 2 && !strcmp(argv[1], "--window-windows")) return window_windows_mode();
     if (argc >= 4 && !strcmp(argv[1], "--angle-windows")) return angle_windows_mode(argc, argv);
@@ -1914,6 +2530,11 @@ int main(int argc, char **argv)
         megler_free(bytes);
         return 0;
     }
+    if (argc >= 3 && !strcmp(argv[1], "--xaac")) {
+        int checks = 0, failed = mg_codec_xaac_run(argv[2], NULL, NULL, &checks);
+        printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
     if (argc >= 4 && !strcmp(argv[1], "--bundles")) {
         /* The scratch folder is the data folder too: a bundle's expansion files go into the app's storage under it. */
         megler_config config;
@@ -1923,9 +2544,39 @@ int main(int argc, char **argv)
         megler_init(&config);
         return mg_bundle_tests_run(argv[2], argv[3], argc >= 5 ? argv[4] : NULL) ? 1 : 0;
     }
+    if (argc >= 5 && !strcmp(argv[1], "--data-zip")) {
+        megler_config config;
+        char *json;
+        bool ok;
+        memset(&config, 0, sizeof(config));
+        config.data_dir = argv[3];
+        config.package_dir = argv[3];
+        megler_init(&config);
+        json = megler_data_zip_install(argv[2], argv[3], argv[4], NULL, NULL);
+        ok = json && strstr(json, "\"ok\":true");
+        printf("%s\n", json ? json : "(nothing)");
+        megler_free(json);
+        return ok ? 0 : 1;
+    }
     if (argc >= 4 && !strcmp(argv[1], "--sqlite-hold")) return mg_tests_sqlite_hold(argv[2], argv[3]);
+    if (argc >= 3 && !strcmp(argv[1], "--ipc-serve")) return mg_tests_ipc_serve(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "--adbd"))
+        return mg_adbd_serve(argv[2], argc >= 4 ? atoi(argv[3]) : 5555, !(argc >= 5 && !strcmp(argv[4], "refuse")));
+    if (argc >= 3 && !strcmp(argv[1], "--adbd-tests")) {
+        int checks = 0, failed;
+        megler_config config;
+        memset(&config, 0, sizeof(config));
+        config.data_dir = argv[2];
+        config.package_dir = argv[2];
+        megler_init(&config);
+        failed = mg_adbd_tests_run(argv[2], NULL, NULL, &checks);
+        printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
 #if MG_GUEST_CODE
     if (argc >= 4 && !strcmp(argv[1], "--load")) return load_mode(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "--art")) return mg_art_mode(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "--dex2oat")) return mg_dex2oat_mode(argc, argv);
     if (argc >= 4 && !strcmp(argv[1], "--unity")) {
         megler_config config;
         memset(&config, 0, sizeof(config));
@@ -1940,7 +2591,20 @@ int main(int argc, char **argv)
         config.data_dir = argv[3];
         config.package_dir = argv[3];
         megler_init(&config);
-        return mg_tests_smoke_run(argv[2], argc >= 5 ? atoi(argv[4]) : 1500);
+        return mg_tests_smoke_run(argv[2], argc >= 5 ? atoi(argv[4]) : 1500, argc >= 6 ? argv[5] : NULL);
+    }
+    /* SQLite as guest code with its process ended while it writes: <guest library dir> <scratch> [times] [seed]. */
+    if (argc >= 4 && !strcmp(argv[1], "--guest-sqlite"))
+        return mg_tests_guest_sqlite(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 12, argc >= 6 ? (unsigned)strtoul(argv[5], NULL, 10) : 0) ? 1 : 0;
+    /* One step of it in this process: <guest library dir> <scratch> <setup | work | check | all> <1: a write-ahead log, 0: a journal> [seed];
+       or "two" for the step: two copies of the library on one database, which damages it as things are. */
+    if (argc >= 6 && !strcmp(argv[1], "--guest-sqlite-step")) {
+        megler_config config;
+        memset(&config, 0, sizeof(config));
+        config.data_dir = argv[3];
+        config.package_dir = argv[3];
+        megler_init(&config);
+        return mg_tests_guest_sqlite_step(argv[2], argv[3], argv[4], atoi(argv[5]), argc >= 7 ? (unsigned)strtoul(argv[6], NULL, 10) : 1, NULL, NULL) ? 1 : 0;
     }
 #endif
     if (argc >= 3 && !strcmp(argv[1], "--probe")) {
@@ -1984,6 +2648,22 @@ int main(int argc, char **argv)
         printf("%d checks, %d failed\n", checks, failed);
         return failed ? 1 : 0;
     }
+    if (argc >= 4 && !strcmp(argv[1], "--gl-only")) {
+        /* Only OpenGL ES's natives' tests, with the runtime they need started for them: <scratch> <android root | ->. */
+        megler_config config;
+        int checks = 0, failed;
+        memset(&config, 0, sizeof(config));
+        config.data_dir = argv[2];
+        config.package_dir = argv[2];
+        megler_init(&config);
+        if (!(argv[3][0] == '-' && !argv[3][1] ? mg_dvm_start(NULL, 0) : mg_dvm_start_android(argv[3]))) {
+            printf("the runtime did not start\n");
+            return 1;
+        }
+        failed = mg_gl_natives_tests_run(NULL, NULL, &checks);
+        printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
     if (argc >= 4 && !strcmp(argv[1], "--dvm-link")) return link_mode(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "--dvm-init")) return init_mode(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "--dvm-natives")) return natives_mode(argv);
@@ -1998,19 +2678,25 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <guest library dir | -> <scratch dir>\n       %s --load <dir> <library>...\n", argv[0], argv[0]);
+        fprintf(stderr, "usage: %s <guest library dir | -> <scratch dir>\n       %s --load <dir> <library>...\n"
+                        "       %s --guest-sqlite <guest library dir> <scratch dir> [times] [seed]\n", argv[0], argv[0], argv[0]);
         return 2;
     }
     {
         const char *fixtures = NULL, *apk = NULL;
-        int trace = 0, i;
+        int trace = 0, i, again = 0;
         for (i = 3; i + 1 < argc; i += 2) {
             if (!strcmp(argv[i], "--dvm")) fixtures = argv[i + 1];
             else if (!strcmp(argv[i], "--dvm-apk")) apk = argv[i + 1];
             else if (!strcmp(argv[i], "--dvm-trace")) trace = atoi(argv[i + 1]);
-            else if (!strcmp(argv[i], "--dvm-android")) mg_tests_set_dvm_android(argv[i + 1]);
+            else if (!strcmp(argv[i], "--dvm-android")) {
+                mg_tests_set_dvm_android(argv[i + 1]);
+                again = 1;
+            }
         }
         mg_tests_set_dvm(fixtures, apk, trace);
+        /* (The TPM's step once: not again in the run on Android's libcore, which is about the runtime.) */
+        mg_tests_set_tpm(!again);
     }
     {
         /* The app's data lives under the scratch directory, as it lives under LocalState on the phone. */

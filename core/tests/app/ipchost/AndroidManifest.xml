@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The serving side of the channel test (megler.Ipc, tools/ipc-apps.sh): an app whose service the test app ipcclient binds
+  from a process of its own, over a channel, as an app binds Google Play services' in a process of theirs. Run with the
+  flag ipc-host-scan (no shell starts it for a request here).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.ipchost" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <application android:label="@string/app_name">
+        <activity android:name=".Main" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".Echo" android:exported="true" />
+    </application>
+</manifest>

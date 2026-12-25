@@ -648,6 +648,7 @@ final class HttpEngineSteps {
      * Two streams at once to the HTTP/2 server's echo, each writing twice and ending, as gRPC does: both on one connection
      * (the server is connected to once), the response's headers before its body (the server sends them first), the echo
      * read whole, the trailers (grpc-status 0) before the end, both writes completed and the last said as the end; the
+     * response's headers with their :status, as Cronet's BidirectionalStream gives them (grpc-cronet reads it there); the
      * protocol h2. And a GET, which sends no body: its HEADERS end the request. The server saw the engine's settings (no
      * push, a window of a megabyte for each stream), the pseudo-headers, the app's headers in lower case and its user agent.
      */

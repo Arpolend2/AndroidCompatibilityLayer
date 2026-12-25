@@ -256,10 +256,14 @@ static void probe_arm_fault(void)
 static void probe_thread_pointer(void)
 {
     u32 (*ro)(void) = (u32 (*)(void))mg_stub(MG_STUB_READ_TPIDRURO), (*rw)(void) = (u32 (*)(void))mg_stub(MG_STUB_READ_TPIDRURW);
-    u32 opc2 = 0, offset = 0;
+    u32 opc2 = 0, offset = 0, chain[3];
+    mg_addr start = 0;
+    int count = 0;
     if (ro) line("tpidruro: 0x%08x (the register Android code reads)", ro());
     if (rw) line("tpidrurw: 0x%08x", rw());
-    if (mg_guest_tp_where(&opc2, &offset)) line("guest-thread-pointer: c13,c0,%u + 0x%x", opc2, offset);
+    if (mg_guest_tp_chain(&start, chain, &count))
+        line("guest-thread-pointer: loads from 0x%08x, then +0x%x, then +0x%x", (unsigned)start, count > 0 ? chain[0] : 0, count > 1 ? chain[1] : 0);
+    else if (mg_guest_tp_where(&opc2, &offset)) line("guest-thread-pointer: c13,c0,%u + 0x%x", opc2, offset);
     else line("guest-thread-pointer: NOT AVAILABLE -- thread-pointer reads cannot be redirected");
 }
 
@@ -285,6 +289,13 @@ static void probe_memory(void)
 
 #endif /* MG_HOST_ARM32 */
 
+/* A line of the TPM's probe (host/mg_tpm_probe.c), which says "tpm: ..." itself. */
+static MG_HOSTCB void probe_tpm_line(const char *text, void *user)
+{
+    (void)user;
+    line("%s", text);
+}
+
 void megler_probe(megler_line_fn out, void *user)
 {
     g_out = out;
@@ -303,6 +314,8 @@ void megler_probe(megler_line_fn out, void *user)
     }
 #endif
     mg_egl_probe(line);
+    /* Whether the TPM makes and attests a key for the app: a key made, attested and deleted, nobody asked. */
+    mg_host_tpm_probe(megler_data_dir()[0] ? megler_data_dir() : NULL, probe_tpm_line, NULL);
 #if MG_HOST_ARM32
     if (mg_core_can_run()) probe_arm_fault();
 #endif

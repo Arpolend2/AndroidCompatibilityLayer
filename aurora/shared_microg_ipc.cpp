@@ -1,4 +1,5 @@
 #include "shared_microg_ipc.h"
+#include "google_services_provider.h"
 
 #include <QDBusConnectionInterface>
 #include <QDBusError>
@@ -36,28 +37,18 @@ bool validProvider(const QString &provider)
     return provider == QLatin1String("none") || provider == QLatin1String("microg");
 }
 
-bool readProviderSetting(QString *provider, QString *error)
-{
-    QSettings settings;
-    settings.sync();
-    if (settings.status() != QSettings::NoError) {
-        *error = QStringLiteral("Cannot read the manager settings.");
-        return false;
-    }
-    *provider = settings.value(QStringLiteral("googleServices/provider"), QStringLiteral("none")).toString();
-    if (settings.status() != QSettings::NoError || !validProvider(*provider)) {
-        *error = QStringLiteral("Invalid Google services provider setting.");
-        return false;
-    }
-    return true;
-}
-
 void sendIdentificationReply(const QDBusConnection &connection, const QDBusMessage &reply)
 {
     if (!connection.send(reply))
         qWarning("Shared microG: could not send identification reply: %s",
                  qPrintable(connection.lastError().message()));
 }
+}
+
+bool SharedMicrogProviderObject::readProviderSetting(QString *provider, QString *error) const
+{
+    QSettings settings;
+    return GoogleServicesProvider::read(settings, provider, error, m_androidRoot);
 }
 
 SharedMicrogProviderObject::SharedMicrogProviderObject(const QDBusConnection &bus, QObject *parent,

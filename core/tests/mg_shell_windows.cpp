@@ -31,11 +31,48 @@
 //     first, the mean of its last five seconds, nothing coming, anew after a pause --, how long it has left, and the line
 //     that says how far it is; and of the file fetched with the browser instead, the names in Pictures\Megler that are
 //     Megler's packages for one Windows and processor, a whole package's end, the folder as its owner finds it, the text;
+//   - its download going on from where it stopped (shell/HttpRange.cpp, issue #105): Content-Range read, the Range asked, and
+//     downloads from a server of the tests' own on 127.0.0.1 -- cut off and asked again from there, going on from an earlier
+//     start's .part, a server that ignores Range, a .part longer than the file, Stop, a missing file;
+//   - Megler's own update downloaded in part (shell/OwnDelta.h): a newer package put together byte for byte from an older
+//     one and ranges of the new one, on packages made here as makeappx makes them -- entries the same, moved, removed,
+//     added, renamed, a block changed in a deflated file and in a stored one --, its SHA-256 as it was written; local headers
+//     that are not as the central directory says, a base with a bit flipped, a connection that breaks off, files that are
+//     no ZIP archives, a download given up once planned;
 //   - the phone's picker and camera for an app (player/PickerHost.cpp): Windows' picker's filter, start and view for the
 //     MIME types an app asks for, the flags that answer a request in place of the user (pick-cancel, pick-file-<name>), and
 //     files handed over copied into the request's folder -- a name already there made unique, one missing a failure -- with
 //     the core told (megler_pick_done, stood in for below), and the thunk answering from the flags with no window to show a
-//     picker over. The pickers themselves need a user and an app's window: not here.
+//     picker over. The pickers themselves need a user and an app's window: not here;
+//   - Graphics (shell/Graphics.cpp): which files of a package are Mesa's freedreno, an app's choice of ANGLE or Mesa from
+//     its own setting, Megler's and the package's default, what its process starts with where its package lacks Mesa, and
+//     the record of which packages were made with Mesa;
+//   - the screen saver (shell/ScreenSaver.h): its delay as Megler's Settings keep it, the time without input that shows it,
+//     and the path of Megler's mark -- within the screen, edge to edge at one speed, another colour at each bounce, over
+//     the whole screen in time. Its drawing needs a window: not here;
+//   - Megler kept running out of sight (shell/ExtendedExecution.h): which extended execution session is asked for, kept, let
+//     go of or changed for whom -- the unconstrained one for Megler's own work where it may be had, the ordinary one for an
+//     app's Keeps Running, a kind changed only while Megler is shown, none asked again after a refusal until it is --; the
+//     time a work took, out of sight and suspended, and the time Megler ran (what its waits count), and the line at its end.
+//     The session itself is Windows's to give: not here;
+//   - Update All by itself after Megler updated itself (shell/AfterUpdate.h): when it starts, once for each version and
+//     again after a start closed in the middle, what it waits for (the battery, an app running in Megler, the list, other
+//     installs) and what it says then;
+//   - the phone's network for an app's ConnectivityManager (player/NetworkState.cpp): Windows' profiles as the core is told of
+//     them -- the Internet, a captive portal, a Wi-Fi network without the Internet, none; Wi-Fi, cellular, Ethernet; metered by
+//     cost, roaming or a data limit --, the log's words, and this PC's own network told to the core (megler_set_network, stood
+//     in for below) once, and at no second watch.
+//   - an app's own package that ends to be started again where Windows restarts no package (shell/Relaunch.h): the file its
+//     process holds while it ends, unshared, and Megler's wait for its end -- not over while the file is held, over at once
+//     when it is let go of (as at the process's end), the file removed then -- and names that are no package's refused.
+//   - Windows' volume, which Android's media volume is (player/WindowsVolume.cpp): the phone's volumes read from the bytes
+//     of the state its audio policy service publishes (a Lumia 650's), and state that is not volumes refused; which volume
+//     is followed where -- a phone's Media + apps volume, never a phone's endpoint volume (the call's, which refuses every
+//     change), a PC's endpoint volume --; Android's 15 steps of a level; and this PC's own endpoint volume asked once
+//     through ActivateAudioInterfaceAsync, nothing set (a desktop process's answer, not an app container's);
+//   - the Probe's TPM step through the Windows Runtime (shell/TpmHello.cpp) without its flag: what it says of the system's
+//     id and of Windows Hello's keys, and that it makes no key and shows no dialog; and a device's own certificate names
+//     with their long runs of hex or base64 taken out.
 //
 // A Lumia 630's Megler 0.1.0.671 was ended at every start while it made those copies on its UI thread before its window
 // was shown (library/Library.cpp); what is tested here is the way they are made since.
@@ -45,22 +82,40 @@
 #include "pch.h"
 
 #include "library/Library.h"
+#include "player/NetworkState.h"
 #include "player/PermissionHost.h"
 #include "player/PickerHost.h"
+#include "player/WindowsVolume.h"
+#include "shell/AfterUpdate.h"
 #include "shell/AppPackage.h"
 #include "shell/BundledApks.h"
+#include "shell/ExtendedExecution.h"
 #include "shell/Files.h"
+#include "shell/Graphics.h"
+#include "shell/HttpRange.h"
+#include "shell/OwnDelta.h"
 #include "shell/OwnUpdate.h"
 #include "shell/PackageVersions.h"
 #include "shell/Placement.h"
 #include "shell/Platform.h"
+#include "shell/Relaunch.h"
+#include "shell/ScreenSaver.h"
 #include "shell/Settings.h"
 #include "shell/SharedApks.h"
 #include "shell/ShellLog.h"
 #include "shell/Startup.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
+#include "shell/TpmHello.h"
 
 #include "megler.h"
+
+#include <winsock2.h>
+#pragma comment(lib, "ws2_32.lib")
+// (The core's zlib, which shell/OwnDelta.cpp inflates with: the packages the partial download is tried on are made with it.)
+#include "../third_party/zlib/zlib.h"
+
+#include <bcrypt.h>
 
 #include <atomic>
 #include <cstdio>
@@ -86,6 +141,7 @@ namespace platform {
 const std::wstring& localStateDirectory() { return gLocal; }
 const std::wstring& installDirectory() { return gInstall; }
 std::string packageVersion() { return "0.1.0.0"; }
+bool isMobile() { return false; }
 } // namespace platform
 
 namespace appPackage {
@@ -118,6 +174,16 @@ extern "C" void megler_pick_done(unsigned id, int status, int count, const char*
     for (int i = 0; i < count; ++i) d.names.push_back(names[i]);
     std::lock_guard<std::mutex> lock(gPickMutex);
     gPicksDone.push_back(d);
+}
+
+// The core's side of the network (player/NetworkState.cpp tells it): each state it was told, from whatever thread.
+namespace {
+std::mutex gNetworkMutex;
+std::vector<megler_network> gNetworksTold;
+} // namespace
+extern "C" void megler_set_network(const megler_network* now) {
+    std::lock_guard<std::mutex> lock(gNetworkMutex);
+    gNetworksTold.push_back(now ? *now : megler_network{});
 }
 
 using namespace megler::app;
@@ -1084,6 +1150,11 @@ void testOwnUpdate() {
     check(ou::timeLeft(90) == "about 2 minutes" && ou::timeLeft(3540) == "about 59 minutes", "90 seconds: about 2 minutes; 59 minutes");
     check(ou::timeLeft(3599) == "about an hour" && ou::timeLeft(3660) == "about an hour 1 minute", "3599 seconds: about an hour; 61 minutes");
     check(ou::timeLeft(7500) == "about 2 hours 5 minutes", "125 minutes: about 2 hours 5 minutes");
+    i18n::setLanguage("ru");
+    check(ou::timeLeft(90) == "\xD0\xBE\xD0\xBA\xD0\xBE\xD0\xBB\xD0\xBE 2 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82" &&
+              ou::timeLeft(21 * 60) == "\xD0\xBE\xD0\xBA\xD0\xBE\xD0\xBB\xD0\xBE 21 \xD0\xBC\xD0\xB8\xD0\xBD\xD1\x83\xD1\x82\xD1\x8B",
+          "in Russian, the plural's forms: " + ou::timeLeft(90) + ", " + ou::timeLeft(21 * 60));
+    i18n::setLanguage("en");
     check(ou::timeLeft(86399) == "about 24 hours" && ou::timeLeft(86400) == "more than a day", "a day: more than a day");
     const uint64_t got = 12897485, total = uint64_t(371) << 20; // 12.3 MB of 371 MB
     const double fast = 1.25 * 1048576;
@@ -1109,6 +1180,19 @@ void testOwnUpdate() {
     check(ou::versionInName("Megler_0.1.0.700_RT_ARM.appx", "RT_ARM") == "0.1.0.700" && ou::versionInName("Megler_0.1.0.700_Xbox_x64.appx", "Xbox_x64") == "0.1.0.700" &&
               ou::versionInName("Megler_12.3.45.6789_x64.appx", "x64") == "12.3.45.6789",
           "each Windows and processor takes its own");
+    check(ou::versionInName("Megler_0.1.0.700_Xbox-Edge_x64.appx", "Xbox_x64").empty() && ou::versionInName("Megler_0.1.0.700_Xbox-Edge_x64.appx", "x64").empty() &&
+              ou::versionInName("Megler_0.1.0.700_Xbox_x64.appx", "Xbox-Edge_x64").empty() &&
+              ou::versionInName("Megler_0.1.0.700_Xbox-Edge_x64.appx", "Xbox-Edge_x64") == "0.1.0.700",
+          "a build with Edge's identity takes its own Xbox-Edge_x64 alone, and no other Megler takes it");
+    // Which a Megler takes (docs/RELEASES.md): an Xbox the Xbox's, whichever x64 Megler it runs, and never a computer's.
+    check(ou::packageSuffix("Windows.Xbox", "x64", false, false) == "Xbox_x64" && ou::packageSuffix("Windows.Desktop", "x64", false, false) == "x64" &&
+              ou::packageSuffix("Windows.Xbox", "x64", false, true) == "Xbox-Edge_x64" && ou::packageSuffix("Windows.Xbox", "x86", false, false).empty(),
+          "an Xbox takes Xbox_x64 (Xbox-Edge_x64 with Edge's identity), a computer x64, an Xbox nothing for another processor");
+    check(ou::packageSuffix("Windows.Mobile", "arm", false, false) == "ARM" && ou::packageSuffix("Windows.Desktop", "arm", false, false) == "RT_ARM" &&
+              ou::packageSuffix("Windows.Desktop", "arm", true, false) == "ARM64" && ou::packageSuffix("Windows.Mobile", "arm64", false, false) == "ARM64" &&
+              ou::packageSuffix("Windows.Desktop", "x86", false, false) == "x86" && ou::packageSuffix("Windows.Team", "arm", false, false).empty() &&
+              ou::packageSuffix("Windows.Desktop", "", false, false).empty(),
+          "the phone ARM, RT's tablets RT_ARM, ARM on an ARM64 computer and the 950 XL ARM64, x86 x86; nothing for what is not known");
     check(ou::versionInName("Megler_0.1.0.700_ARM.appx.part", "ARM").empty() && ou::versionInName("Megler_0.1.0.700_ARM.appx.crdownload", "ARM").empty() &&
               ou::versionInName("Megler_0.1.0.700_ARM.zip", "ARM").empty() && ou::versionInName("Megler_0.1.0.700_ARM", "ARM").empty(),
           "a download that is not over, a .zip, a name without its ending: not packages");
@@ -1155,6 +1239,720 @@ void testOwnUpdate() {
                   computer.find("over USB") == std::string::npos && computer.find("phone") == std::string::npos,
               "... on a computer: the folder's path, and nothing of a phone");
     }
+    // Not installed with the battery low and the phone not charging: a phone that ran flat around Megler's update was left with
+    // no Megler that started, and none that could be installed again (issue #29).
+    check(ou::waitsForPower(19, true) && ou::waitsForPower(0, true), "under 20% and discharging: the update waits for power");
+    check(!ou::waitsForPower(20, true) && !ou::waitsForPower(100, true), "... from 20% up: it goes");
+    check(!ou::waitsForPower(5, false), "... plugged in (charging, or idle on its charger): it goes");
+    check(!ou::waitsForPower(-1, true), "... where Windows says no percent: it goes, as it always did");
+    {
+        const std::string text = ou::powerWaitText("0.1.0.760", 14);
+        check(text.rfind("Megler 0.1.0.760 is not installed while the battery is at 14% and the phone is not charging", 0) == 0 &&
+                  text.find("charge it past 20%") != std::string::npos && text.find("open Megler again") != std::string::npos,
+              "what is said: " + text);
+    }
+}
+
+/// A small HTTP server on 127.0.0.1 for the ranged downloads (shell/HttpRange.h): one file, Range answered with 206 and a
+/// Content-Range as GitHub's CDN does (one range), and the faults a link has -- an answer cut off after so many bytes, a
+/// server that sends the whole file whatever Range says, a missing file (404). It counts the requests and keeps their Range.
+class RangeServer {
+public:
+    explicit RangeServer(std::string data) : data_(std::move(data)) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in at = {};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        at.sin_port = 0;
+        int length = sizeof at;
+        if (listener_ == INVALID_SOCKET || bind(listener_, reinterpret_cast<sockaddr*>(&at), sizeof at) != 0 || listen(listener_, 8) != 0 ||
+            getsockname(listener_, reinterpret_cast<sockaddr*>(&at), &length) != 0)
+            return;
+        port_ = ntohs(at.sin_port);
+        thread_ = std::thread([this] { serve(); });
+    }
+    ~RangeServer() {
+        closesocket(listener_);
+        if (thread_.joinable()) thread_.join();
+        WSACleanup();
+    }
+    std::string url(const char* path = "/Megler_0.1.0.999_x64.appx") const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
+    bool up() const { return port_ != 0; }
+    /// The next answer cut off after `bytes` bytes of its body (once).
+    void cutNextAfter(size_t bytes) { cut_ = int64_t(bytes); }
+    /// Whether Range is not looked at (the whole file, 200, every time).
+    void ignoreRange(bool on) { ignore_ = on; }
+    int requests() const { return requests_; }
+    std::string lastRange() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return lastRange_;
+    }
+    void resetCounts() {
+        requests_ = 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastRange_.clear();
+    }
+
+private:
+    void serve() {
+        for (;;) {
+            SOCKET s = accept(listener_, nullptr, nullptr);
+            if (s == INVALID_SOCKET) return;
+            answer(s);
+            shutdown(s, SD_SEND);
+            closesocket(s);
+        }
+    }
+    void answer(SOCKET s) {
+        std::string head;
+        char c[4096];
+        while (head.find("\r\n\r\n") == std::string::npos) {
+            const int n = recv(s, c, sizeof c, 0);
+            if (n <= 0) return;
+            head.append(c, size_t(n));
+        }
+        requests_++;
+        const size_t space = head.find(' '), space2 = head.find(' ', space + 1);
+        const std::string path = head.substr(space + 1, space2 - space - 1);
+        std::string range;
+        {
+            std::string lower = head;
+            for (auto& ch : lower) ch = char(tolower((unsigned char)ch));
+            const size_t r = lower.find("\r\nrange:");
+            if (r != std::string::npos) {
+                size_t v = r + 8;
+                while (v < head.size() && head[v] == ' ') v++;
+                range = head.substr(v, head.find("\r\n", v) - v);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            lastRange_ = range;
+        }
+        auto send_all = [&](const char* p, size_t n) {
+            while (n) {
+                const int sent = send(s, p, int(n < 65536 ? n : 65536), 0);
+                if (sent <= 0) return false;
+                p += sent;
+                n -= size_t(sent);
+            }
+            return true;
+        };
+        if (path != url().substr(url().find('/', 7))) {
+            const char* missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(missing, strlen(missing));
+            return;
+        }
+        size_t from = 0, last = data_.size() - 1;
+        bool partial = false;
+        if (!range.empty() && !ignore_ && range.compare(0, 6, "bytes=") == 0) {
+            from = size_t(_strtoui64(range.c_str() + 6, nullptr, 10));
+            const size_t dash = range.find('-');
+            if (dash != std::string::npos && dash + 1 < range.size()) last = size_t(_strtoui64(range.c_str() + dash + 1, nullptr, 10));
+            if (last >= data_.size()) last = data_.size() - 1;
+            if (from >= data_.size()) {
+                const std::string no = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + std::to_string(data_.size()) +
+                                       "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send_all(no.data(), no.size());
+                return;
+            }
+            partial = true;
+        }
+        const size_t n = last - from + 1;
+        std::string h = partial ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(from) + "-" + std::to_string(last) + "/" +
+                                      std::to_string(data_.size()) + "\r\n"
+                                : std::string("HTTP/1.1 200 OK\r\n");
+        h += "Accept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: " + std::to_string(n) + "\r\nConnection: close\r\n\r\n";
+        if (!send_all(h.data(), h.size())) return;
+        const int64_t cut = cut_.exchange(-1);
+        const size_t body = cut >= 0 && size_t(cut) < n ? size_t(cut) : n;
+        // (Cut off: the connection closed with the body short of its Content-Length, as a link that breaks leaves it. The
+        // body then goes in pieces with a pause between, as over a real link.)
+        if (body < n) {
+            for (size_t at = 0; at < body; at += 65536) {
+                if (!send_all(data_.data() + from + at, body - at < 65536 ? body - at : 65536)) return;
+                Sleep(15);
+            }
+            Sleep(200);
+        } else {
+            send_all(data_.data() + from, body);
+        }
+    }
+
+    std::string data_;
+    SOCKET listener_ = INVALID_SOCKET;
+    uint16_t port_ = 0;
+    std::thread thread_;
+    std::atomic<int64_t> cut_{-1};
+    std::atomic<bool> ignore_{false};
+    std::atomic<int> requests_{0};
+    std::mutex mutex_;
+    std::string lastRange_;
+};
+
+/// Megler's own update going on from where its download stopped (shell/HttpRange.h, issue #105): Content-Range read, the
+/// Range asked, and downloads from the server above -- one cut off and asked again from there, one going on from a .part
+/// left by an earlier start, a server that ignores Range, a .part longer than the file, a stop, a missing file.
+void testHttpRange(const std::wstring& root) {
+    printf("Megler's own update: ranged, resumed downloads (shell/HttpRange.h)\n");
+    namespace hr = httpRange;
+    {
+        auto r = hr::parseContentRange("bytes 100-199/1000");
+        check(r && r->first == 100 && r->last == 199 && r->total == 1000, "Content-Range \"bytes 100-199/1000\" read");
+        r = hr::parseContentRange("bytes 0-467495511/467495512");
+        check(r && r->last == 467495511 && r->total == 467495512, "... a package's whole size");
+        r = hr::parseContentRange("bytes 5-9/*");
+        check(r && r->first == 5 && r->last == 9 && r->total == 0, "... a size not said (\"/*\"): 0");
+        check(!hr::parseContentRange("bytes */1000"), "... a 416's \"bytes */1000\": not a range");
+        check(!hr::parseContentRange("bytes 9-5/100") && !hr::parseContentRange("bytes 0-100/100") && !hr::parseContentRange("items 0-5/9") &&
+                  !hr::parseContentRange("bytes 0-5/9x") && !hr::parseContentRange("bytes 99999999999999999999-1/2"),
+              "... a last byte before the first, one past the size, another unit, more after it, a number too long: none");
+        check(hr::rangeValue(0, hr::toEnd).empty() && hr::rangeValue(1024, hr::toEnd) == "bytes=1024-" && hr::rangeValue(0, 1023) == "bytes=0-1023",
+              "the Range asked: none for the whole file, \"bytes=1024-\", \"bytes=0-1023\"");
+        check(hr::resumeFrom(500, 1000) == 500 && hr::resumeFrom(1000, 1000) == 1000 && hr::resumeFrom(1500, 1000) == 0 && hr::resumeFrom(7, 0) == 7,
+              "a .part goes on from its end; one longer than the file starts over");
+        check(hr::retryDelayMs(1) == 2000 && hr::retryDelayMs(4) == 16000 && hr::retryDelayMs(5) == 30000 && hr::retryDelayMs(9) == 30000,
+              "attempts after a break wait 2, 4, 8, 16, then 30 seconds");
+    }
+    // A file of 3 MB of bytes that differ from place to place, so that a piece in the wrong place is seen.
+    std::string data(3u << 20, '\0');
+    uint32_t x = 2463534242u;
+    for (auto& ch : data) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        ch = char(x);
+    }
+    RangeServer server(data);
+    check(server.up(), "a server of the tests' own on 127.0.0.1");
+    if (!server.up()) return;
+    const std::wstring dir = root + L"\\range", file = dir + L"\\Megler_0.1.0.999_x64.appx.part", whole = dir + L"\\whole.bin";
+    files::makeDirectories(dir);
+    files::write(whole, data);
+    const std::string sum = hr::sha256OfFile(whole);
+    check(sum.size() == 64, "the file's SHA-256");
+    hr::Client client{"Megler-tests", nullptr};
+    auto holds = [&](const std::wstring& path) {
+        std::string got;
+        return files::read(path, got) && got == data;
+    };
+    {
+        std::string piece;
+        uint64_t total = 0;
+        int status = 0;
+        std::string error;
+        const hr::Got got = hr::get(client, server.url(), 1000, 1999,
+                                    [&](const uint8_t* p, uint32_t n) {
+                                        piece.append(reinterpret_cast<const char*>(p), n);
+                                        return true;
+                                    },
+                                    total, status, error);
+        check(got == hr::Got::ok && status == 206 && total == data.size() && piece == data.substr(1000, 1000) && server.lastRange() == "bytes=1000-1999",
+              "one range: bytes 1000-1999 asked, a 206 of those 1000 bytes and the file's size");
+    }
+    {
+        // A connection that breaks off after a megabyte: asked again from there, in the same download.
+        files::remove(file);
+        server.resetCounts();
+        server.cutNextAfter(1u << 20);
+        uint64_t seen = 0;
+        const hr::Download d = hr::download(client, server.url(), file, data.size(), 5, [&](uint64_t got) { seen = got; });
+        check(d.outcome == hr::Got::ok && d.got == data.size() && d.sha256 == sum && holds(file),
+              "a download cut off after 1 MB goes on and ends whole, of the right SHA-256");
+        // (The second asks from what the client had read of the first when it broke off: the 1 MB sent, or less where the
+        // last of it came with the break.)
+        const std::string second = server.lastRange();
+        const uint64_t at = second.compare(0, 6, "bytes=") == 0 ? _strtoui64(second.c_str() + 6, nullptr, 10) : 0;
+        check(d.requests == 2 && server.requests() == 2 && at > 0 && at <= (1u << 20) && second == hr::rangeValue(at, hr::toEnd) && d.resumedAt == 0 &&
+                  seen == data.size(),
+              "... in two requests, the second for the rest from what had come (\"" + second + "\"); progress told up to the end" +
+                  format(" (%d requests, the server %d, seen %llu)", d.requests, server.requests(), (unsigned long long)seen));
+    }
+    {
+        // A .part an earlier start left (the first 1,234,567 bytes): only the rest is fetched.
+        files::write(file, std::string_view(data.data(), 1234567));
+        server.resetCounts();
+        const hr::Download d = hr::download(client, server.url(), file, data.size(), 5, nullptr);
+        check(d.outcome == hr::Got::ok && d.resumedAt == 1234567 && d.requests == 1 && server.lastRange() == "bytes=1234567-" && d.sha256 == sum && holds(file),
+              "a .part left by an earlier start: the rest asked for with \"bytes=1234567-\", the whole file's SHA-256 counted");
+    }
+    {
+        // A whole .part: nothing to ask, the SHA-256 of what is there.
+        server.resetCounts();
+        const hr::Download d = hr::download(client, server.url(), file, data.size(), 5, nullptr);
+        check(d.outcome == hr::Got::ok && d.requests == 0 && server.requests() == 0 && d.sha256 == sum, "a .part that is whole already: no request");
+    }
+    {
+        // A server that sends the whole file whatever Range says: started over, once.
+        files::write(file, std::string_view(data.data(), 777777));
+        server.resetCounts();
+        server.ignoreRange(true);
+        const hr::Download d = hr::download(client, server.url(), file, data.size(), 5, nullptr);
+        server.ignoreRange(false);
+        check(d.outcome == hr::Got::ok && d.resumedAt == 0 && d.requests == 2 && d.sha256 == sum && holds(file),
+              "a server that answers a Range with the whole file (200): the file fetched again from its start");
+    }
+    {
+        // A .part longer than the file: started over.
+        std::string longer = data + "trailing";
+        files::write(file, longer);
+        server.resetCounts();
+        const hr::Download d = hr::download(client, server.url(), file, data.size(), 5, nullptr);
+        check(d.outcome == hr::Got::ok && d.resumedAt == 0 && server.lastRange().empty() && holds(file),
+              "a .part longer than the file: fetched from its start, the rest of the .part cut away");
+    }
+    {
+        // Stop said after half a megabyte: stopped, what came kept for the next time.
+        files::remove(file);
+        std::atomic<bool> stop{false};
+        hr::Client stopping{"Megler-tests", [&] { return stop.load(); }};
+        const hr::Download d = hr::download(stopping, server.url(), file, data.size(), 5, [&](uint64_t got) {
+            if (got >= (512u << 10)) stop = true;
+        });
+        check(d.outcome == hr::Got::stopped && d.error.empty() && d.got >= (512u << 10) && files::size(file) == d.got,
+              "Stop: the download stopped, with no error, what had come kept in the .part");
+        const hr::Download again = hr::download(client, server.url(), file, data.size(), 5, nullptr);
+        check(again.outcome == hr::Got::ok && again.resumedAt == d.got && again.sha256 == sum && holds(file), "... and the next one goes on from there");
+    }
+    {
+        // A file that is not there: failed at once, not asked again.
+        server.resetCounts();
+        const std::wstring missing = dir + L"\\missing.part";
+        const hr::Download d = hr::download(client, server.url("/gone.appx"), missing, 100, 5, nullptr);
+        check(d.outcome == hr::Got::failed && d.requests == 1 && d.error.find("404") != std::string::npos, "a missing file (404): failed at once, said so");
+        files::remove(missing);
+    }
+    files::removeTree(dir);
+}
+
+/// SHA-256 of `n` bytes, as hex (BCrypt).
+struct Sha256 {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    Sha256() {
+        BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+        BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0);
+    }
+    ~Sha256() {
+        if (hash) BCryptDestroyHash(hash);
+        if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    void add(const void* p, size_t n) { BCryptHashData(hash, static_cast<PUCHAR>(const_cast<void*>(p)), ULONG(n), 0); }
+    std::string hex() {
+        unsigned char d[32];
+        BCryptFinishHash(hash, d, 32, 0);
+        std::string out;
+        for (unsigned char c : d) out += format("%02x", c);
+        return out;
+    }
+};
+std::string sha256(const std::string& data) {
+    Sha256 h;
+    h.add(data.data(), data.size());
+    return h.hex();
+}
+std::string base64(const unsigned char* p, size_t n) {
+    static const char* const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < n; i += 3) {
+        const uint32_t v = uint32_t(p[i]) << 16 | (i + 1 < n ? uint32_t(p[i + 1]) << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        out += abc[v >> 18 & 63];
+        out += abc[v >> 12 & 63];
+        out += i + 1 < n ? abc[v >> 6 & 63] : '=';
+        out += i + 2 < n ? abc[v & 63] : '=';
+    }
+    return out;
+}
+
+/// A package made as makeappx makes one, for the partial download's tests: each file deflated (or stored) in blocks of 64 KB,
+/// each block ended by a full flush; a local header with the CRC-32 and sizes left 0 and a ZIP64 data descriptor after the
+/// data; AppxBlockMap.xml with each block's SHA-256 and compressed size; [Content_Types].xml and AppxSignature.p7x with their
+/// CRC-32 and sizes in their local headers and no descriptor; a central directory, ZIP64's end record and locator, and the
+/// end record. `stamp` is the time its entries are given (makeappx's: when it packed them); `extra` puts an extra field
+/// of 4 bytes into each file's local header, which no central directory says.
+struct PackedFile {
+    std::string name, data;
+    bool deflate = true;
+};
+std::string packAppx(const std::vector<PackedFile>& files, uint16_t stamp, bool extra = false) {
+    std::string out, central, blockmap = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<BlockMap HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">";
+    unsigned count = 0;
+    const auto put = [](std::string& s, uint64_t v, int bytes) {
+        for (int i = 0; i < bytes; i++) s += char(v >> (8 * i));
+    };
+    const auto entry = [&](const std::string& name, const std::string& data, bool deflated, bool descriptor, bool blocks) {
+        std::string packed, xml;
+        if (deflated) {
+            z_stream z = {};
+            deflateInit2(&z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            std::vector<unsigned char> buffer(70000);
+            for (size_t at = 0; at < data.size() || at == 0; at += 65536) {
+                const size_t n = std::min<size_t>(65536, data.size() - std::min(at, data.size()));
+                const bool last = at + 65536 >= data.size();
+                z.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data() + at));
+                z.avail_in = uInt(n);
+                std::string block;
+                const auto run = [&](int mode, std::string& into) {
+                    do {
+                        z.next_out = buffer.data();
+                        z.avail_out = uInt(buffer.size());
+                        deflate(&z, mode);
+                        into.append(reinterpret_cast<char*>(buffer.data()), buffer.size() - z.avail_out);
+                    } while (z.avail_out == 0);
+                };
+                run(Z_FULL_FLUSH, block);
+                // The stream's end (an empty last block) after the last block, outside its size, as makeappx has it.
+                std::string end;
+                if (last) run(Z_FINISH, end);
+                if (n) {
+                    Sha256 h;
+                    h.add(data.data() + at, n);
+                    unsigned char d[32];
+                    BCryptFinishHash(h.hash, d, 32, 0);
+                    xml += "<Block Hash=\"" + base64(d, 32) + "\" Size=\"" + std::to_string(block.size()) + "\"/>";
+                }
+                packed += block + end;
+                if (last) break;
+            }
+            deflateEnd(&z);
+        } else {
+            packed = data;
+            for (size_t at = 0; at < data.size(); at += 65536) {
+                Sha256 h;
+                h.add(data.data() + at, std::min<size_t>(65536, data.size() - at));
+                unsigned char d[32];
+                BCryptFinishHash(h.hash, d, 32, 0);
+                xml += "<Block Hash=\"" + base64(d, 32) + "\"/>";
+            }
+        }
+        const uint32_t crc = uint32_t(crc32(0, reinterpret_cast<const Bytef*>(data.data()), uInt(data.size())));
+        const uint64_t offset = out.size();
+        const bool withExtra = extra && blocks;
+        std::string head;
+        put(head, 0x04034b50, 4);
+        put(head, descriptor ? 45 : 20, 2);
+        put(head, descriptor ? 8 : 0, 2);
+        put(head, deflated ? 8 : 0, 2);
+        put(head, stamp, 2);
+        put(head, 0x5d8a, 2);
+        put(head, descriptor ? 0 : crc, 4);
+        put(head, descriptor ? 0 : packed.size(), 4);
+        put(head, descriptor ? 0 : data.size(), 4);
+        put(head, name.size(), 2);
+        put(head, withExtra ? 4 : 0, 2);
+        head += name;
+        if (withExtra) put(head, 0xCAFE, 4);
+        out += head + packed;
+        if (descriptor) {
+            put(out, 0x08074b50, 4);
+            put(out, crc, 4);
+            put(out, packed.size(), 8);
+            put(out, data.size(), 8);
+        }
+        if (blocks) {
+            std::string xmlName = name;
+            std::replace(xmlName.begin(), xmlName.end(), '/', '\\');
+            blockmap += "<File Name=\"" + xmlName + "\" Size=\"" + std::to_string(data.size()) + "\" LfhSize=\"" + std::to_string(head.size()) + "\"" +
+                        (xml.empty() ? "/>" : ">" + xml + "</File>");
+        }
+        put(central, 0x02014b50, 4);
+        put(central, 45, 2);
+        put(central, descriptor ? 45 : 20, 2);
+        put(central, descriptor ? 8 : 0, 2);
+        put(central, deflated ? 8 : 0, 2);
+        put(central, stamp, 2);
+        put(central, 0x5d8a, 2);
+        put(central, crc, 4);
+        put(central, packed.size(), 4);
+        put(central, data.size(), 4);
+        put(central, name.size(), 2);
+        put(central, 0, 2);
+        put(central, 0, 2);
+        put(central, 0, 2);
+        put(central, 0, 2);
+        put(central, 0, 4);
+        put(central, offset, 4);
+        central += name;
+        count++;
+    };
+    for (const PackedFile& f : files) entry(f.name, f.data, f.deflate, true, true);
+    blockmap += "</BlockMap>";
+    entry("AppxBlockMap.xml", blockmap, true, true, false);
+    entry("[Content_Types].xml", "<?xml version=\"1.0\"?><Types/>", true, false, false);
+    entry("AppxSignature.p7x", "PKCX signature of " + std::to_string(stamp), true, false, false);
+    const uint64_t at = out.size();
+    out += central;
+    const uint64_t end64 = out.size();
+    put(out, 0x06064b50, 4);
+    put(out, 44, 8);
+    put(out, 45, 2);
+    put(out, 45, 2);
+    put(out, 0, 4);
+    put(out, 0, 4);
+    put(out, count, 8);
+    put(out, count, 8);
+    put(out, central.size(), 8);
+    put(out, at, 8);
+    put(out, 0x07064b50, 4);
+    put(out, 0, 4);
+    put(out, end64, 8);
+    put(out, 1, 4);
+    put(out, 0x06054b50, 4);
+    put(out, 0, 2);
+    put(out, 0, 2);
+    put(out, 0xFFFF, 2);
+    put(out, 0xFFFF, 2);
+    put(out, 0xFFFFFFFF, 4);
+    put(out, 0xFFFFFFFF, 4);
+    put(out, 0, 2);
+    return out;
+}
+
+/// Text that deflates as code does: words of a seeded sequence.
+std::string words(size_t n, uint32_t seed) {
+    static const char* const list[] = {"megler ", "android ", "package ", "block ", "delta ", "range ", "update ", "phone ", "\n", "0x1f ", "{ ", "} "};
+    std::string out;
+    uint32_t x = seed * 2654435761u + 7;
+    while (out.size() < n) {
+        x = x * 1664525u + 1013904223u;
+        out += list[(x >> 20) % 12];
+        if (x & 1) out += format("%06x ", x >> 8);
+    }
+    out.resize(n);
+    return out;
+}
+
+/// The new package read as GitHub's asset is: one range a request, counted.
+struct FileRanges {
+    const std::string* file = nullptr;
+    unsigned requests = 0;
+    uint64_t sent = 0, failAfter = UINT64_MAX;
+    ownDelta::Fetch fetch() {
+        return [this](uint64_t from, uint64_t last, const ownDelta::Sink& sink, std::string& error) {
+            requests++;
+            if (last < from || last >= file->size()) {
+                error = "416";
+                return false;
+            }
+            for (uint64_t at = from; at <= last;) {
+                const uint32_t n = uint32_t(std::min<uint64_t>(4096, last + 1 - at));
+                if (sent + n > failAfter) {
+                    error = "the connection broke off";
+                    return false;
+                }
+                if (!sink(reinterpret_cast<const uint8_t*>(file->data() + at), n)) return false;
+                sent += n;
+                at += n;
+            }
+            return true;
+        };
+    }
+};
+
+/// Megler's own update downloaded in part (shell/OwnDelta.h): a newer package put together from the one Megler has and
+/// the ranges of the new one that differ, byte for byte.
+void testOwnDelta(const std::wstring& root) {
+    printf("Megler's own update downloaded in part (shell/OwnDelta.h)\n");
+    namespace od = ownDelta;
+    const std::string big = words(300000, 1), big2 = words(200000, 2), shortText = words(3000, 3), gone = words(90000, 4);
+    std::string stored = words(200000, 5), changedBig = big, grown = words(70000, 6);
+    // One block of the stored file changed, and one of the deflated one, in the middle.
+    stored.replace(100000, 5, "XXXXX");
+    changedBig.replace(140000, 8, "CHANGED!");
+    const std::vector<PackedFile> oldFiles = {{"Megler.exe", big},       {"Assets/Logo.png", words(200000, 5), false}, {"a/small.txt", shortText},
+                                              {"a/gone.dex", gone},      {"b/same.dex", big2},                        {"empty.txt", ""}};
+    // Moved (small.txt last), changed in a block (Megler.exe; the stored Logo.png), removed (gone.dex), added (new.so), the
+    // same content under another name (copy.dex), a file grown past a block.
+    const std::vector<PackedFile> newFiles = {{"Megler.exe", changedBig}, {"Assets/Logo.png", stored, false}, {"b/same.dex", big2}, {"new.so", grown},
+                                              {"c/copy.dex", gone},       {"empty.txt", ""},                {"a/small.txt", shortText}};
+    const std::string base = packAppx(oldFiles, 0x1111), next = packAppx(newFiles, 0x2222);
+    const std::wstring out = root + L"\\delta-out.appx";
+    const auto readOf = [](const std::string& file) {
+        return [&file](uint64_t offset, void* to, size_t n) {
+            if (offset > file.size() || n > file.size() - offset) return false;
+            memcpy(to, file.data() + offset, n);
+            return true;
+        };
+    };
+    const auto run = [&](const std::string& from, const std::string& to, FileRanges& server, od::Stats& stats, std::string& error,
+                         std::string& sum, const std::function<bool(const od::Stats&)>& planned = nullptr) {
+        server.file = &to;
+        Sha256 hash;
+        uint64_t lastCame = 0;
+        const bool ok = od::build(readOf(from), from.size(), server.fetch(), to.size(), out, planned,
+                                  [&](uint64_t n) { lastCame = n; }, [&](const uint8_t* p, size_t n) { hash.add(p, n); }, stats, error);
+        sum = hash.hex();
+        return ok && lastCame == stats.download;
+    };
+    {
+        FileRanges server;
+        od::Stats stats;
+        std::string error, sum, made;
+        const bool ok = run(base, next, server, stats, error, sum);
+        check(ok, "a newer package put together from the base: " + (ok ? stats.line() : error));
+        check(files::read(out, made) && made == next, "... byte for byte the new package (" + std::to_string(next.size()) + " bytes)");
+        check(sum == sha256(next), "... its SHA-256 the new package's, as it was written: " + sum.substr(0, 16));
+        check(stats.madeHeaders && stats.sameEntries == 5 && stats.blockEntries == 2 && stats.fetchedEntries == 3 && stats.entries == 10,
+              format("... local headers made; the same: 5 entries (b/same.dex, c/copy.dex as a/gone.dex, empty.txt, a/small.txt moved, "
+                     "[Content_Types].xml), in part: 2 (Megler.exe, the stored Logo.png), downloaded: 3 (new.so, the block map, the "
+                     "signature): %u, %u, %u of %u", stats.sameEntries, stats.blockEntries, stats.fetchedEntries, stats.entries));
+        check(server.requests == stats.requests && server.sent == stats.download && stats.download < next.size() / 2,
+              format("... %u requests, %llu bytes downloaded of %zu", server.requests, static_cast<unsigned long long>(server.sent), next.size()));
+        check(stats.reused + stats.made + stats.download >= next.size(), "... every byte copied, made or downloaded");
+    }
+    {
+        // The same package again: its end and block map are all that is downloaded.
+        FileRanges server;
+        od::Stats stats;
+        std::string error, sum, made;
+        const bool ok = run(next, next, server, stats, error, sum);
+        check(ok && files::read(out, made) && made == next && sum == sha256(next) && server.requests == 2,
+              format("the base the new package itself: %u requests (its end, its block map), %llu bytes", server.requests,
+                     static_cast<unsigned long long>(server.sent)));
+    }
+    {
+        // Local headers with an extra field the central directory does not have: not made, downloaded (their sizes from the
+        // block map); the data still copied, but of the entries the block map does not name, which are downloaded whole.
+        const std::string oddBase = packAppx(oldFiles, 0x1111, true), oddNext = packAppx(newFiles, 0x2222, true);
+        FileRanges server;
+        od::Stats stats;
+        std::string error, sum, made;
+        const bool ok = run(oddBase, oddNext, server, stats, error, sum);
+        check(ok && !stats.madeHeaders && files::read(out, made) && made == oddNext && sum == sha256(oddNext) && stats.sameEntries == 4,
+              "local headers that are not as the central directory says: downloaded, the package byte for byte the same: " +
+                  (ok ? stats.line() : error));
+    }
+    {
+        // A base with a byte gone wrong (a phone's memory, a disk): the package is put together, and its SHA-256 says so.
+        std::string bad = base;
+        const size_t at = bad.find("b/same.dex") + 10 + 40;
+        bad[at] = char(bad[at] ^ 8);
+        FileRanges server;
+        od::Stats stats;
+        std::string error, sum;
+        const bool ok = run(bad, next, server, stats, error, sum);
+        check(ok && sum != sha256(next), "a base with a bit flipped: the package's SHA-256 is not GitHub's, which the caller compares");
+    }
+    {
+        FileRanges server;
+        server.failAfter = 70000;
+        od::Stats stats;
+        std::string error, sum;
+        const bool ok = run(base, next, server, stats, error, sum);
+        check(!ok && error.find("broke off") != std::string::npos && !files::exists(out),
+              "a connection that breaks off: no package, the file removed (" + error + ")");
+    }
+    {
+        FileRanges server;
+        od::Stats stats;
+        std::string error, sum;
+        const std::string notZip(5000, 'x');
+        const bool ok = run(notZip, next, server, stats, error, sum);
+        check(!ok && error.find("the base") != std::string::npos, "a base that is no ZIP archive: refused (" + error + ")");
+        const bool ok2 = run(base, notZip, server, stats, error, sum);
+        check(!ok2 && error.find("the new package") != std::string::npos, "a new file that is no ZIP archive: refused (" + error + ")");
+    }
+    {
+        FileRanges server;
+        od::Stats stats;
+        std::string error, sum;
+        const bool ok = run(base, next, server, stats, error, sum, [](const od::Stats&) { return false; });
+        check(!ok && !files::exists(out) && server.requests == 2, "given up once planned (Stop, or not worth it): nothing more downloaded");
+    }
+    {
+        // The pieces of the format by themselves.
+        od::Entry e;
+        e.name = "a.txt";
+        e.version = 45;
+        e.flags = 8;
+        e.method = 8;
+        e.crc = 0x11223344;
+        e.compressed = 5;
+        e.size = 0x100000000ull;
+        check(od::localHeader(e).size() == 35 && od::dataDescriptor(e, 24).size() == 24 && od::dataDescriptor(e, 16).empty() &&
+                  od::dataDescriptor(e, 7).empty(),
+              "a local header of 35 bytes; ZIP64's data descriptor for a file of 4 GB, not ZIP's 16 bytes");
+        e.flags = 0;
+        check(od::localHeader(e).empty(), "... and no local header with the sizes in it for one");
+        const auto map = od::readBlockMap("<BlockMap><File Name=\"a\\b &amp; c.txt\" Size=\"70000\" LfhSize=\"41\"><Block Hash=\"x=\" Size=\"9\"/>"
+                                          "<Block Hash=\"y=\"/></File><File Name=\"e\" Size=\"0\" LfhSize=\"31\"/></BlockMap>");
+        const auto f = map.find("a/b & c.txt");
+        check(map.size() == 2 && f != map.end() && f->second.size == 70000 && f->second.headerSize == 41 && f->second.blocks.size() == 2 &&
+                  f->second.blocks[0].hash == "x=" && f->second.blocks[0].size == 9 && f->second.blocks[1].size == 0 && map.at("e").blocks.empty(),
+              "AppxBlockMap.xml read: names with '/', entities, blocks with and without their sizes, a file without blocks");
+    }
+    files::remove(out);
+}
+
+/// mg_shell_tests --delta <base.appx> <url> <size> <sha256> <out>: a real package put together from a real base and its URL
+/// (GitHub's asset, or a server on this PC), with the Windows Runtime's HttpClient and Range requests as ui/Ota.cpp makes
+/// them; says what it took and whether the SHA-256 is the one given. Exit 0 when it is.
+int deltaMain(int argc, wchar_t** argv) {
+    using namespace winrt;
+    using namespace winrt::Windows::Foundation;
+    using namespace winrt::Windows::Storage::Streams;
+    using namespace winrt::Windows::Web::Http;
+    if (argc < 7) {
+        printf("usage: mg_shell_tests --delta <base.appx> <url> <size> <sha256> <out>\n");
+        return 2;
+    }
+    winrt::init_apartment();
+    const std::wstring basePath = argv[2], out = argv[6];
+    const std::string url = narrow(argv[3]), want = narrow(argv[5]);
+    const uint64_t size = _wcstoui64(argv[4], nullptr, 10);
+    FILE* base = _wfopen(basePath.c_str(), L"rb");
+    if (!base) {
+        printf("%s could not be opened\n", narrow(basePath).c_str());
+        return 2;
+    }
+    _fseeki64(base, 0, SEEK_END);
+    const uint64_t baseSize = uint64_t(_ftelli64(base));
+    HttpClient client;
+    unsigned requests = 0;
+    const auto fetch = [&](uint64_t from, uint64_t last, const ownDelta::Sink& sink, std::string& error) {
+        try {
+            requests++;
+            HttpRequestMessage request(HttpMethod::Get(), Uri(widen(url)));
+            request.Headers().TryAppendWithoutValidation(L"Range", widen(format("bytes=%llu-%llu", static_cast<unsigned long long>(from),
+                                                                                 static_cast<unsigned long long>(last))));
+            HttpResponseMessage response = client.SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead).get();
+            if (int(response.StatusCode()) != 206) {
+                error = format("answered %d", int(response.StatusCode()));
+                return false;
+            }
+            IInputStream input = response.Content().ReadAsInputStreamAsync().get();
+            Buffer buffer(1u << 20);
+            for (;;) {
+                IBuffer chunk = input.ReadAsync(buffer, buffer.Capacity(), InputStreamOptions::Partial).get();
+                if (!chunk.Length()) break;
+                if (!sink(chunk.data(), chunk.Length())) return false;
+            }
+            return true;
+        } catch (hresult_error const& e) {
+            error = format("0x%08x %s", unsigned(e.code()), narrow(e.message()).c_str());
+            return false;
+        }
+    };
+    Sha256 hash;
+    ownDelta::Stats stats;
+    std::string error;
+    const uint64_t began = GetTickCount64();
+    const bool ok = ownDelta::build(
+        [&](uint64_t offset, void* to, size_t n) { return _fseeki64(base, int64_t(offset), SEEK_SET) == 0 && fread(to, 1, n, base) == n; }, baseSize,
+        fetch, size, out, [](const ownDelta::Stats& planned) {
+            printf("planned: %s\n", planned.line().c_str());
+            return true;
+        },
+        nullptr, [&](const uint8_t* p, size_t n) { hash.add(p, n); }, stats, error);
+    fclose(base);
+    if (!ok) {
+        printf("failed: %s\n", error.c_str());
+        return 1;
+    }
+    const std::string sum = hash.hex();
+    printf("made in %.1f s with %u requests: %s\nSHA-256 %s: %s\n", double(GetTickCount64() - began) / 1000.0, requests, stats.line().c_str(), sum.c_str(),
+           _stricmp(sum.c_str(), want.c_str()) == 0 ? "as given" : "NOT as given");
+    return _stricmp(sum.c_str(), want.c_str()) == 0 ? 0 : 1;
 }
 
 /// What a folder's files take, its folders' too (files::treeSize: an app's data and cache in its own package's Settings).
@@ -1397,7 +2195,628 @@ void testPicker(const std::wstring& root) {
     check(pickerHost::thunk(nullptr, &r) && pickAnswer(10, done) && done.status == MEGLER_PICK_CANCELED, "pick-cancel answers as the user backing out");
     r.id = 11;
     check(!pickerHost::thunk(nullptr, &r), "with no flag and no window to show a picker over, the thunk answers false at once");
+
+    // A folder (MEGLER_PICK_FOLDER, ACTION_OPEN_DOCUMENT_TREE): its path in Android's storage, found among the links -- a link's
+    // own folder, one within it, letters of either case, a link's path given with a backslash at its end -- and none for a
+    // folder beside a link whose name begins alike, or in no link. The flag pick-folder-<path> answers a folder's request in
+    // the user's place ('~' for '/'), and a file's flag does not.
+    const std::vector<pickerHost::LinkedFolder> links = {{"Music", L"C:\\Users\\Someone\\Music"}, {"Notes", L"D:\\Work\\notes\\"}};
+    check(pickerHost::pathInStorage(L"C:\\Users\\Someone\\Music", links) == "Music", "a link's own folder is the link's name");
+    check(pickerHost::pathInStorage(L"c:\\users\\someone\\music\\Live 2020\\Set", links) == "Music/Live 2020/Set", "a folder within a link: the link's name and the parts below it");
+    check(pickerHost::pathInStorage(L"D:\\Work\\notes\\a", links) == "Notes/a", "a link's path with a backslash at its end");
+    check(pickerHost::pathInStorage(L"C:\\Users\\Someone\\Musical", links).empty(), "a folder beside a link's, its name beginning alike, is in none");
+    check(pickerHost::pathInStorage(L"E:\\Other", links).empty(), "a folder in no link is in none");
+    files::write(flags + L"\\pick-folder-Documents~Picked", "");
+    r.id = 12;
+    r.kind = MEGLER_PICK_FOLDER;
+    r.types = "";
+    r.initial = "Documents";
+    check(pickerHost::thunk(nullptr, &r) && pickAnswer(12, done) && done.status == MEGLER_PICK_OK && done.names.size() == 1 && done.names[0] == "Documents/Picked" &&
+              !files::exists(flags + L"\\pick-folder-Documents~Picked"),
+          "pick-folder-Documents~Picked answers a folder's request with Documents/Picked, and goes");
+    files::write(flags + L"\\pick-file-doc.pdf", "");
+    r.id = 13;
+    check(!pickerHost::thunk(nullptr, &r) && files::exists(flags + L"\\pick-file-doc.pdf"), "a pick-file- flag answers no folder's request");
+    files::remove(flags + L"\\pick-file-doc.pdf");
     pickerHost::setFlagSource(L"");
+}
+
+/*
+ * Graphics (shell/Graphics.h): which of Mesa's DLLs a package has and which of its files are Mesa's (what an app's package
+ * leaves out while the app goes by ANGLE), the package's default, an app's choice from its own setting, Megler's and that
+ * default, what its process starts with -- ANGLE, and why, where its package lacks Mesa -- and the record of which packages
+ * were made with Mesa, which the Library tells a package to update by.
+ */
+void testGraphics() {
+    printf("Graphics: ANGLE or Mesa's freedreno, chosen per app, and Mesa's DLLs in an app's package only while it goes by Mesa (shell/Graphics.cpp)\n");
+    std::string missing;
+    // Mesa's files, by name, and none of ANGLE's.
+    check(graphics::isMesaFile(L"libgallium_wgl.dll") && graphics::isMesaFile(L"LIBEGL_MESA.DLL") && graphics::isMesaFile(L"libGLESv2_mesa.dll"),
+          "Mesa's three DLLs are Mesa's, whatever their case");
+    check(!graphics::isMesaFile(L"libEGL.dll") && !graphics::isMesaFile(L"libGLESv2.dll") && !graphics::isMesaFile(L"mozglue.dll") &&
+              !graphics::isMesaFile(L"gles-default.txt"),
+          "ANGLE's DLLs and the default's file are not");
+    // Their licences' folder, which an app's package carries with them alone (AppPackage.cpp, collect), and no other.
+    check(graphics::isMesaFolder(L"mesa-licenses") && graphics::isMesaFolder(L"Mesa-Licenses"), "mesa-licenses is Mesa's folder, whatever its case");
+    check(!graphics::isMesaFolder(L"android") && !graphics::isMesaFolder(L"licenses") && !graphics::isMesaFolder(L"mesa"),
+          "no other folder is");
+    // In a package: none, two of three, all.
+    for (const wchar_t* file : graphics::mesaFiles) files::remove(gInstall + L"\\" + file);
+    bool has = graphics::hasMesaFiles(gInstall, &missing);
+    check(!has && missing == "libgallium_wgl.dll, libGLESv2_mesa.dll, libEGL_mesa.dll", "a package without them: all three missing (" + missing + ")");
+    files::write(gInstall + L"\\libgallium_wgl.dll", "MZ");
+    files::write(gInstall + L"\\libEGL_mesa.dll", "MZ");
+    has = graphics::hasMesaFiles(gInstall, &missing);
+    check(!has && missing == "libGLESv2_mesa.dll", "two of three: the third missing (" + missing + ")");
+    files::write(gInstall + L"\\libGLESv2_mesa.dll", "MZ");
+    has = graphics::hasMesaFiles(gInstall, &missing);
+    check(has && missing.empty() && !graphics::hasMesaFiles(L"", nullptr), "all three: Mesa is there");
+    // The package's default.
+    files::remove(gInstall + L"\\gles-default.txt");
+    check(graphics::packageDefault(gInstall) == "angle", "no gles-default.txt: ANGLE");
+    files::write(gInstall + L"\\gles-default.txt", "mesa\r\n");
+    check(graphics::packageDefault(gInstall) == "mesa", "gles-default.txt of MEGLER_GLES=mesa: Mesa");
+    files::write(gInstall + L"\\gles-default.txt", "angle\r\n");
+    check(graphics::packageDefault(gInstall) == "angle", "gles-default.txt saying angle: ANGLE");
+    files::remove(gInstall + L"\\gles-default.txt");
+    // An app's choice: its own, else Megler's, else the default; Mesa only where it can be chosen.
+    using opt = std::optional<std::string>;
+    check(graphics::resolve(opt("mesa"), opt("angle"), "angle", true) == "mesa" && graphics::resolve(opt("angle"), opt("mesa"), "mesa", true) == "angle",
+          "the app's own over Megler's");
+    check(graphics::resolve(std::nullopt, opt("mesa"), "angle", true) == "mesa" && graphics::resolve(opt(""), opt("mesa"), "angle", true) == "mesa",
+          "none of its own (or an empty one): Megler's");
+    check(graphics::resolve(std::nullopt, std::nullopt, "mesa", true) == "mesa" && graphics::resolve(std::nullopt, opt(""), "angle", true) == "angle",
+          "none at all: the package's default");
+    check(graphics::resolve(opt("mesa"), opt("mesa"), "mesa", false) == "angle" && graphics::resolve(opt("vulkan"), std::nullopt, "angle", true) == "angle",
+          "Mesa where it cannot be chosen, or a word of neither: ANGLE");
+    // Through the settings' files, as an app's own package and Megler read them.
+    files::makeDirectories(gShared);
+    settings::load(gLocal, gShared, "");
+    const std::string app = "org.megler.test.graphics";
+    settings::setMegler(settings::gles, "angle");
+    settings::setApp(app, settings::gles, std::string("mesa"));
+    check(graphics::resolve(settings::app(app, settings::gles), settings::megler(settings::gles), "angle", true) == "mesa",
+          "set to Mesa in its App Settings, Megler's ANGLE: Mesa");
+    settings::setApp(app, settings::gles, std::nullopt);
+    settings::setMegler(settings::gles, "mesa");
+    check(graphics::resolve(settings::app(app, settings::gles), settings::megler(settings::gles), "angle", true) == "mesa",
+          "As in Megler, Megler's Mesa: Mesa");
+    settings::setMegler(settings::gles, "");
+    // What its process starts with.
+    graphics::Start start = graphics::atStart("mesa", true, "", true);
+    check(start.gles == "mesa" && start.why.empty(), "set to Mesa, its package has it: Mesa, nothing to say");
+    start = graphics::atStart("mesa", false, "libgallium_wgl.dll, libGLESv2_mesa.dll, libEGL_mesa.dll", true);
+    check(start.gles == "angle" && start.why.find("made again") != std::string::npos && start.why.find("libgallium_wgl.dll") != std::string::npos,
+          "set to Mesa, its own package made without it: ANGLE, and that its package is to be made again (" + start.why + ")");
+    start = graphics::atStart("mesa", false, "libgallium_wgl.dll", false);
+    check(start.gles == "angle" && !start.why.empty() && start.why.find("made again") == std::string::npos, "Megler's own package without it: ANGLE, said");
+    start = graphics::atStart("angle", true, "", true);
+    check(start.gles == "angle" && start.why.empty(), "ANGLE in a package with Mesa: ANGLE, nothing to say");
+    // The record of the packages made, by full name.
+    const std::string identity = "MeglerApp.org.megler.test.graphics.0123456789ab", a = identity + "_0.1.740.0_arm__7p434m16tbgc6",
+                      b = identity + "_0.1.740.1_arm__7p434m16tbgc6";
+    const std::wstring record = gShared + L"\\apks\\" + widen(identity) + L"\\graphics.txt";
+    files::remove(record);
+    check(!graphics::recordedMesa(gShared, identity, a), "no record: a package without Mesa (made before records, or by a Megler without it)");
+    check(graphics::record(gShared, identity, a, true) && graphics::recordedMesa(gShared, identity, a) && files::exists(record),
+          "made with Mesa, written down in apks\\<identity>\\graphics.txt");
+    check(graphics::record(gShared, identity, b, false) && graphics::recordedMesa(gShared, identity, a) && !graphics::recordedMesa(gShared, identity, b),
+          "the next package without it: each by its full name");
+    check(graphics::record(gShared, identity, a, false) && !graphics::recordedMesa(gShared, identity, a), "a package made again with that name: the last counts");
+    std::string text;
+    check(files::read(record, text) && count(text, a + " ") == 1 && count(text, b + " ") == 1, "one line each");
+    for (int i = 0; i < 20; i++) graphics::record(gShared, identity, identity + format("_0.1.741.%d_arm__7p434m16tbgc6", i), i % 2 == 0);
+    check(files::read(record, text) && count(text, "\r\n") == 16 && count(text, a + " ") == 0 && count(text, b + " ") == 0 &&
+              graphics::recordedMesa(gShared, identity, identity + "_0.1.741.18_arm__7p434m16tbgc6"),
+          "the last 16 kept");
+    check(!graphics::record(L"", identity, a, true) && !graphics::recordedMesa(L"", identity, a), "no shared folder: nothing written, nothing read");
+    for (const wchar_t* file : graphics::mesaFiles) files::remove(gInstall + L"\\" + file);
+}
+
+/// The screen saver (shell/ScreenSaver.h): its delay as Megler's Settings keep it, the clock of the time without input that
+/// shows it, and the mark's path -- within the room it has, from edge to edge at one speed, a new colour at each bounce,
+/// over the whole screen in time rather than along a few lines, and still where it has no room.
+void testScreenSaver() {
+    using namespace screenSaver;
+    printf("the screen saver (shell/ScreenSaver.h)\n");
+    check(minutesOf("") == 2 && minutesOf("off") == 0 && minutesOf("1") == 1 && minutesOf("5") == 5 && minutesOf("10") == 10,
+          "the delay: 2 minutes where nothing is set, off, 1, 5, 10");
+    check(minutesOf("3") == 2 && minutesOf("Off") == 2 && minutesOf("10 ") == 2 && minutesOf("0") == 2, "anything else Settings do not offer: the default");
+    bool roundTrip = true;
+    for (const int m : choices) roundTrip = roundTrip && minutesOf(valueOf(m)) == m;
+    check(roundTrip && valueOf(0) == "off", "each choice written and read back");
+    // Through Megler's settings' file, as Settings write it and the saver reads it at every poll.
+    files::makeDirectories(gShared);
+    settings::load(gLocal, gShared, "");
+    check(minutesOf(settings::get(settings::screenSaver, "")) == 2, "a Megler that never set it: 2 minutes");
+    settings::setMegler(settings::screenSaver, valueOf(5));
+    check(minutesOf(settings::get(settings::screenSaver, "")) == 5 && settings::meglerNow(settings::screenSaver).value_or("") == "5",
+          "set to 5 minutes: read so at once, and in the file");
+    settings::setMegler(settings::screenSaver, valueOf(0));
+    check(minutesOf(settings::get(settings::screenSaver, "")) == 0, "set to off");
+    // An app's own package goes by Megler's.
+    settings::load(gLocal, gShared, "org.megler.test.saver");
+    check(minutesOf(settings::get(settings::screenSaver, "")) == 0, "an app's own package: Megler's, off");
+    settings::load(gLocal, gShared, "");
+    settings::setMegler(settings::screenSaver, "");
+
+    // The clock: a poll every 250 ms.
+    {
+        IdleClock clock;
+        uint64_t ms = 1000000, shownAt = 0;
+        for (; ms < 1000000 + 5 * 60000; ms += 250)
+            if (clock.due(ms, true, 2)) {
+                shownAt = ms;
+                break;
+            }
+        check(shownAt == 1000000 + 2 * 60000, format("2 minutes without input: due at the poll 2 minutes after the first (%llu ms)",
+                                                       (unsigned long long)(shownAt - 1000000)));
+    }
+    {
+        // Polls every 250 ms from `from` until one is due (its time; 0: none by `to`).
+        IdleClock clock;
+        auto poll = [&clock](uint64_t from, uint64_t to, bool eligible, int minutes) -> uint64_t {
+            for (uint64_t ms = from; ms <= to; ms += 250)
+                if (clock.due(ms, eligible, minutes)) return ms;
+            return 0;
+        };
+        check(!clock.due(5000, true, 1) && clock.since() == 5000, "the first poll starts the time, whenever it comes");
+        check(poll(5250, 5000 + 60000, true, 1) == 5000 + 60000, "1 minute: due at the poll a minute after, not one before");
+        clock.input(70000);
+        check(poll(70000, 70000 + 120000, true, 1) == 70000 + 60000, "a touch starts it again");
+        check(poll(200000, 200000 + 30000, false, 1) == 0 && poll(230250, 400000, true, 1) == 230000 + 60000,
+              "a time not eligible (an app's window in front, the display not held, Megler not in front) counts as input");
+        check(poll(400000, 400000 + 3600000, true, 0) == 0, "off: never, in an hour");
+        check(!clock.due(399000, true, 1) && clock.since() == 399000, "a clock that went back: started again, not due");
+        check(poll(399250, 420000, true, 1) == 0 && !clock.due(420000 + 300000, true, 1) && clock.since() == 720000 &&
+                  poll(720250, 900000, true, 1) == 720000 + 60000,
+              "Megler suspended in between (no poll for five minutes): the time starts again when it polls again, not due at once");
+    }
+
+    // The path, in a phone's room held upright (its 411 x 731 view pixels less a mark of 160 x 44) and on a PC's window.
+    const double rooms[][2] = {{251, 687}, {640, 380}, {1, 500}};
+    for (const auto& room : rooms) {
+        Motion motion(0x5EED1234u + uint32_t(room[0]));
+        motion.place(room[0], room[1]);
+        bool inside = motion.x() >= 0 && motion.x() <= room[0] && motion.y() >= 0 && motion.y() <= room[1];
+        bool onEdge = true, steady = true, recoloured = true, away = true, angled = true, chained = true;
+        int corners = 0;
+        bool cells[4][4] = {};
+        double lastX = motion.x(), lastY = motion.y(), seconds = 0;
+        for (int i = 0; i < 2000; ++i) {
+            const int colourBefore = motion.colour();
+            const Segment s = motion.next();
+            chained = chained && s.fromX == lastX && s.fromY == lastY;
+            lastX = s.toX;
+            lastY = s.toY;
+            seconds += s.seconds;
+            inside = inside && s.toX >= 0 && s.toX <= room[0] && s.toY >= 0 && s.toY <= room[1];
+            onEdge = onEdge && (s.hitX || s.hitY) && (!s.hitX || s.toX == 0 || s.toX == room[0]) && (!s.hitY || s.toY == 0 || s.toY == room[1]);
+            const double distance = std::hypot(s.toX - s.fromX, s.toY - s.fromY);
+            // (A corner is met within a hundredth of a pixel, the other edge then taken as met exactly.)
+            steady = steady && s.seconds > 0 && std::fabs(distance - Motion::speed * s.seconds) < 0.02;
+            // (The first stretch keeps the colour it was shown in; each after an edge has the next.)
+            recoloured = recoloured && (i == 0) == (motion.colour() == colourBefore) && motion.colour() >= 0 && motion.colour() < colourCount;
+            // Away from the edge it hit; at an angle of 30 to 60 degrees where it has room both ways.
+            if (s.hitX) away = away && (s.toX == 0 ? motion.vx() > 0 : motion.vx() < 0);
+            if (s.hitY) away = away && (s.toY == 0 ? motion.vy() > 0 : motion.vy() < 0);
+            if (room[0] > 0 && room[1] > 0) {
+                const double degrees = std::atan2(std::fabs(motion.vy()), std::fabs(motion.vx())) * 180 / 3.14159265358979323846;
+                angled = angled && degrees >= Motion::minDegrees - 1e-9 && degrees <= Motion::maxDegrees + 1e-9;
+            }
+            if (s.hitX && s.hitY) corners++;
+            // Where the mark has been: the room in a grid of 4 x 4, each cell crossed or not (at ten points of each stretch).
+            for (int k = 0; k <= 10; ++k) {
+                double x, y;
+                Motion::at(s, s.seconds * k / 10, x, y);
+                cells[std::min(3, int(4 * x / (room[0] + 1e-9)))][std::min(3, int(4 * y / (room[1] + 1e-9)))] = true;
+            }
+        }
+        int crossed = 0;
+        for (auto& column : cells)
+            for (bool cell : column) crossed += cell;
+        const std::string where = format("a room of %.0f x %.0f", room[0], room[1]);
+        check(inside && chained, where + ": 2000 stretches, each from where the last ended, all within the room");
+        check(onEdge && away, where + ": each ends on an edge, and the next goes away from it");
+        check(steady && recoloured, where + format(": one speed, %.0f view pixels a second, and another colour at every bounce (%d bounces, %.0f minutes, %d corners)",
+                                                    Motion::speed, motion.bounces(), seconds / 60, corners));
+        check(angled, where + ": every new angle between 30 and 60 degrees");
+        check(crossed == 16, where + format(": over the whole room in time, %d of its 16 parts crossed", crossed));
+    }
+    {
+        Motion motion(7);
+        motion.place(0, 300);
+        const Segment s = motion.next();
+        check(s.fromX == 0 && s.toX == 0 && s.seconds > 0 && (s.toY == 0 || s.toY == 300), "no room across: up and down alone");
+        motion.place(0, 0);
+        const Segment none = motion.next();
+        check(none.seconds == 0 && none.toX == 0 && none.toY == 0, "no room at all (a window smaller than the mark): it stays, nothing to animate");
+        motion.place(400, 300);
+        motion.next();
+        motion.resize(200, 100, 350, 250);
+        check(motion.x() == 200 && motion.y() == 100 && motion.vx() < 0 && motion.vy() < 0, "the room made smaller: kept within it, going away from the edges it lies on");
+        const Segment after = motion.next();
+        check(after.fromX == 200 && after.fromY == 100 && after.seconds > 0 && after.toX >= 0 && after.toY >= 0, "and on from there");
+        double x, y;
+        Motion::at(after, after.seconds / 2, x, y);
+        check(std::fabs(x - (after.fromX + after.toX) / 2) < 1e-9 && std::fabs(y - (after.fromY + after.toY) / 2) < 1e-9, "half way along a stretch at half its time");
+    }
+}
+
+/// Update All by itself after Megler updated itself (shell/AfterUpdate.h): started at the first start of a new version that
+/// finds apps to update, once for it, again after a start that was closed in the middle; waiting for the battery and for an
+/// app that runs in Megler, saying so; never before the apps' packages are listed and the library read, nor while other
+/// installs go on, nor in an app's own package.
+void testAfterUpdate() {
+    using namespace afterUpdate;
+    printf("Update All by itself after an update (shell/AfterUpdate.h)\n");
+    const std::string v = "0.1.0.770";
+    check(read("", v) == Record::none && read("0.1.0.769 done\r\n", v) == Record::none && read("0.1.0.7700 done\r\n", v) == Record::none,
+          "no record, or another version's: none");
+    check(read(write(v, Record::begun), v) == Record::begun && read(write(v, Record::done), v) == Record::done, "begun and done, written and read back");
+    Facts f;
+    f.ready = true;
+    f.outdated = 62;
+    f.batteryPercent = 80;
+    f.discharging = true;
+    check(decide(f).step == Step::start, "the first start of a new version with 62 apps made by another Megler: Update All now");
+    Facts g = f;
+    g.record = Record::begun;
+    check(decide(g).step == Step::start, "begun by a start that was closed in the middle: on again");
+    g.record = Record::done;
+    check(decide(g).step == Step::none, "done for this version: never again, whatever is outdated (a Graphics changed since is the user's)");
+    g = f;
+    g.ready = false;
+    check(decide(g).step == Step::none, "before the list of the apps' packages and every APK read: nothing, which are outdated is not known");
+    check(known(true, true, false, true), "the list of the apps' packages in place, no problem, every APK read: which are outdated is known");
+    check(!known(true, false, false, true),
+          "the lister answered but its list not in place yet (0.1.0.890 on the HP: done 156 ms after the answer, no app updated): not known");
+    check(!known(false, false, false, true) && !known(true, true, true, true) && !known(true, true, false, false),
+          "no answer, a problem, or an APK not read: not known");
+    g = f;
+    g.outdated = 0;
+    check(decide(g).step == Step::done, "nothing to update with this version (or updated by hand already): done for it");
+    g.singleApp = true;
+    g.outdated = 5;
+    check(decide(g).step == Step::none, "an app's own package: nothing");
+    g = f;
+    g.working = true;
+    check(decide(g).step == Step::none && decide(g).why.empty(), "other installs going on (Google Play's, Android Settings'): it waits, nothing said");
+    g = f;
+    g.placePutOff = true;
+    check(decide(g).step == Step::none, "where the apps are kept put off: not asked again by it");
+    g = f;
+    g.batteryPercent = 15;
+    Decision d = decide(g);
+    check(d.step == Step::wait && d.why.find("15%") != std::string::npos && d.why.find("62 of the apps") != std::string::npos,
+          "the battery at 15% on battery: it waits, and says so (" + d.why + ")");
+    g.discharging = false;
+    check(decide(g).step == Step::start, "the same battery charging: Update All");
+    g.batteryPercent = -1;
+    g.discharging = true;
+    check(decide(g).step == Step::start, "no battery Windows tells of (a PC): Update All");
+    g = f;
+    g.appRunning = true;
+    d = decide(g);
+    check(d.step == Step::wait && d.why.find("closed") != std::string::npos, "an app running in Megler: it waits for it to be closed, and says so");
+    g.outdated = 1;
+    check(decide(g).why.rfind("An app on the phone is", 0) == 0, "one app: said so");
+    // Its own run.
+    g = f;
+    g.record = Record::begun;
+    g.started = true;
+    check(decide(g).step == Step::none, "started this run, its installs not seen yet: waits for them");
+    g.working = true;
+    g.seenWorking = true;
+    check(decide(g).step == Step::none, "its installs going on: nothing");
+    g.working = false;
+    g.outdated = 3;
+    check(decide(g).step == Step::done, "its installs ended, three refused: done all the same, not started again");
+
+    // Only the listed apps (2026-12-14): the switch, the testers' list, and which apps it comes to.
+    check(scopeOf("", false) == Scope::all, "not chosen and no list: all apps (a release's way)");
+    check(scopeOf("", true) == Scope::listed, "not chosen and the list on the phone: only the listed ones");
+    check(scopeOf("all", true) == Scope::all, "all chosen in Settings: all, the list there or not");
+    check(scopeOf("listed", false) == Scope::listed, "only the listed ones chosen: so, with no list too");
+    check(scopeOf("something", false) == Scope::all && scopeOf("something", true) == Scope::listed, "a value of no meaning: as not chosen");
+    const std::vector<std::string> list =
+        parseList("\xEF\xBB\xBF" "com.zhiliaoapp.musically.go\r\n  org.telegram.messenger  \r\n\r\n# a comment\r\n"
+                  "com.instagram.lite # the one we test\nnot a package\n1com.bad\ncom..bad\ncom.bad.\nsingle\n"
+                  "org.telegram.messenger\ncom.google.android.gms");
+    check(list == std::vector<std::string>({"com.google.android.gms", "com.instagram.lite", "com.zhiliaoapp.musically.go", "org.telegram.messenger"}),
+          "the list read: a package a line, BOM, CR LF, spaces, comments and lines that name no package passed over, each once, sorted");
+    check(parseList("").empty() && parseList("\r\n# nothing\r\n").empty(), "an empty list names nothing");
+    check(packageName("com.a_b.c2") && !packageName("com") && !packageName("com.2a") && !packageName("com.a-b"), "a package's name: dotted parts, each a letter first");
+    const std::vector<std::pair<std::string, std::string>> outdated = {
+        {"apk1", "com.instagram.lite"}, {"apk2", "com.spotify.music"}, {"apk3", "org.telegram.messenger"}, {"apk4", "com.whatsapp"}};
+    check(pick(outdated, Scope::all, list) == std::vector<std::string>({"apk1", "apk2", "apk3", "apk4"}), "all: every outdated app");
+    check(pick(outdated, Scope::listed, list) == std::vector<std::string>({"apk1", "apk3"}),
+          "listed: the outdated apps the list names (Instagram Lite, Telegram), not Spotify and WhatsApp; a listed app not outdated is not either");
+    check(pick(outdated, Scope::listed, {}).empty(), "listed with no list: none");
+    g = f;
+    g.scope = Scope::listed;
+    g.outdated = unsigned(pick(outdated, Scope::listed, list).size());
+    check(decide(g).step == Step::start, "listed, two of the outdated apps listed: they start now");
+    g.outdated = 0;
+    check(decide(g).step == Step::done, "listed, none of the outdated apps listed (or no list): done for this version, nothing updated by itself");
+    g.outdated = 2;
+    g.batteryPercent = 15;
+    d = decide(g);
+    check(d.step == Step::wait && d.why.find("2 of the listed apps") != std::string::npos && d.why.find("15%") != std::string::npos,
+          "listed, the battery at 15%: waits, saying the listed apps (" + d.why + ")");
+    g.batteryPercent = 80;
+    g.appRunning = true;
+    g.outdated = 1;
+    d = decide(g);
+    check(d.step == Step::wait && d.why.rfind("A listed app is", 0) == 0 && d.why.find("closed") != std::string::npos, "listed, an app running: one listed app waits for it");
+}
+
+/// The phone's network as the core is told of it (player/NetworkState.cpp), from Windows' profiles; then this PC's.
+/*
+ * An app's own package that ends to be started again where Windows restarts no package (shell/Relaunch.h): its process holds
+ * relaunch\<package> of the shared folder, shared with no one, until it ends, and Megler waits for that before it starts the
+ * app again. Viber restarted its process at every start (0.1.0.758), on a Windows 10 Mobile whose API has no
+ * RequestRestartAsync.
+ */
+/// The Probe's TPM step, its Windows Runtime half (shell/TpmHello.h), as the Probe runs it without the flag probe-tpm-hello:
+/// every line is a "tpm-winrt:" one, the system id's source is asked (the id never written), and no Windows Hello key is
+/// made -- the dialog is never shown, the step says it did not ask. And the names of a device's own certificates lose what
+/// could tell one device from another.
+/// Megler kept running out of sight (shell/ExtendedExecution.h): the session's choice, and the time a work took.
+void testExtendedExecution() {
+    namespace ee = extendedExecution;
+    printf("Megler kept running out of sight (shell/ExtendedExecution.h)\n");
+    ee::Facts f;
+    check(ee::plan(f).ask == ee::Kind::none && !ee::plan(f).letGo, "no one wants a session, none held: nothing");
+    f.work = true;
+    check(ee::plan(f).ask == ee::Kind::unconstrained && !ee::plan(f).letGo, "Update All begins, Megler shown: the unconstrained session asked for");
+    f.visible = false;
+    check(ee::plan(f).ask == ee::Kind::unconstrained, "... and begun with Megler out of sight: asked for all the same (Windows says whether)");
+    f.visible = true;
+    f.unconstrainedUsable = false;
+    check(ee::plan(f).ask == ee::Kind::ordinary, "the unconstrained one not to be had (not granted, denied, the flag): the ordinary one");
+    f = ee::Facts();
+    f.checks = true;
+    check(ee::plan(f).ask == ee::Kind::unconstrained, "an auto run's checks: the unconstrained one too");
+    f = ee::Facts();
+    f.app = true;
+    check(ee::plan(f).ask == ee::Kind::ordinary, "a Java app's Keeps Running alone: the ordinary one, as before");
+    f.held = ee::Kind::ordinary;
+    check(ee::plan(f).ask == ee::Kind::none && !ee::plan(f).letGo, "... held: nothing more");
+    f.work = true;
+    check(ee::plan(f).letGo && ee::plan(f).ask == ee::Kind::unconstrained, "Update All begins while the app's ordinary one is held, Megler shown: changed for the unconstrained one");
+    f.visible = false;
+    check(!ee::plan(f).letGo && ee::plan(f).ask == ee::Kind::none, "... Megler out of sight: the ordinary one kept (between the two a hidden Megler would be suspended)");
+    f = ee::Facts();
+    f.app = true;
+    f.held = ee::Kind::unconstrained;
+    f.visible = false;
+    check(!ee::plan(f).letGo && ee::plan(f).ask == ee::Kind::none, "the work over, the app still wanting one, out of sight: the unconstrained one kept");
+    f.visible = true;
+    check(ee::plan(f).letGo && ee::plan(f).ask == ee::Kind::ordinary, "... shown again: changed for the ordinary one");
+    f = ee::Facts();
+    f.held = ee::Kind::unconstrained;
+    check(ee::plan(f).letGo && ee::plan(f).ask == ee::Kind::none, "no one wants it any more: let go of");
+    f = ee::Facts();
+    f.work = true;
+    f.refused = true;
+    check(!ee::plan(f).letGo && ee::plan(f).ask == ee::Kind::none, "denied or taken back since Megler was last shown: not asked again until it is shown");
+    f.refused = false;
+    check(ee::plan(f).ask == ee::Kind::unconstrained, "... shown again: asked again");
+
+    // Minimized during Update All on 0.1.0.947: out of sight at 1 s, suspended at 2 s, resumed and shown at 12 min 45 s.
+    ee::Ledger l;
+    const ee::Span s = ee::Span::from(l, 1000);
+    check(!s.interrupted(l) && s.awakeMs(l, 1000) == 0, "a work begun: not interrupted, no time yet");
+    l.setHidden(true, 2000);
+    l.setSuspended(true, 3000);
+    check(s.interrupted(l), "suspended: interrupted");
+    check(s.awakeMs(l, 700000) == 2000, "while suspended, the time Megler ran stays where it was (Megler's threads let go before its Resuming is heard)");
+    l.setSuspended(false, 765000);
+    l.setHidden(false, 766000);
+    check(s.totalMs(767000) == 766000 && s.suspendedMs(l, 767000) == 762000 && s.awakeMs(l, 767000) == 4000 && s.hiddenMs(l, 767000) == 764000,
+          "resumed and shown: 766 s in all, 762 suspended, 4 s run, 764 out of sight");
+    check(s.suspensions(l) == 1 && s.revocations(l) == 0, "one suspension, no session taken back");
+    const std::string line = ee::spanLine("Update All, 12 jobs", s, l, 767000);
+    check(line == "background: Update All, 12 jobs is over after 12.8 min, 12.7 min of it with Megler out of sight (minimized or the screen off), "
+                  "12.7 min of that suspended (1 suspension)",
+          "the line at its end: " + line);
+    l.revocations++;
+    check(ee::spanLine("Update All, 12 jobs", s, l, 767000).find("; Windows took the extended execution session back once") != std::string::npos,
+          "a session taken back meanwhile is said");
+    const ee::Span later = ee::Span::from(l, 767000);
+    check(!later.interrupted(l) && ee::spanLine("the installs, 1 job", later, l, 770000) == "background: the installs, 1 job is over after 3.0 s: Megler was shown all along",
+          "a work while Megler was shown: \"shown all along\"");
+    l.setHidden(true, 771000);
+    const ee::Span hidden = ee::Span::from(l, 772000);
+    check(ee::spanLine("x", hidden, l, 782000) == "background: x is over after 10.0 s, 10.0 s of it with Megler out of sight (minimized or the screen off), never suspended",
+          "begun out of sight, never suspended: " + ee::spanLine("x", hidden, l, 782000));
+}
+
+void testTpmHello() {
+    printf("the Probe's TPM step through the Windows Runtime, without its flag\n");
+    std::vector<std::string> lines;
+    tpmHello::probe(
+        [&lines](const std::string& line) {
+            lines.push_back(line);
+            printf("    %s\n", line.c_str());
+        },
+        false);
+    bool prefixed = !lines.empty(), asked = false, made = false, notAsked = false, noKeys = false;
+    for (const std::string& line : lines) {
+        prefixed = prefixed && line.rfind("tpm-winrt: ", 0) == 0;
+        asked = asked || line.find("SystemIdentification.GetSystemIdForPublisher") != std::string::npos;
+        made = made || line.find("RequestCreateAsync (") != std::string::npos || line.find("the flag probe-tpm-hello:") != std::string::npos;
+        notAsked = notAsked || line.find("not asked; the flag probe-tpm-hello asks") != std::string::npos;
+        noKeys = noKeys || line.find("NO keys of Windows Hello's") != std::string::npos || line.find("tpm-winrt: KeyCredentialManager: 0x") == 0;
+    }
+    check(prefixed, "every line of the step is a tpm-winrt: line");
+    check(asked, "the system id's source is asked");
+    check(!made, "no Windows Hello key is made without the flag: no dialog");
+    check(notAsked || noKeys, "the step says it did not ask for a Windows Hello key (or that there are none to ask for)");
+    const std::string keyId = tpmHello::scrubbed("CN=EUS-NTC-KEYID-1A2B3C4D5E6F7A8B9C0D1E2F, serialNumber=Zm9vYmFyYmF6MTIzNDU2Nzg5MA==");
+    check(keyId == "CN=EUS-NTC-KEYID-<id left out>, serialNumber=<id left out>", "a long hex run and a base64 run left out: " + keyId);
+    check(tpmHello::scrubbed("CN=Nuvoton TPM Root CA 2010, O=Nuvoton Technology Corporation, C=TW") ==
+              "CN=Nuvoton TPM Root CA 2010, O=Nuvoton Technology Corporation, C=TW",
+          "a maker's name left as it is");
+}
+
+void testRelaunch(const std::wstring& root) {
+    const std::wstring shared = root + L"\\relaunch-shared";
+    files::makeDirectories(shared);
+    check(relaunch::holdFile(shared, "com.viber.voip") == shared + L"\\relaunch\\com.viber.voip", "relaunch: the file of a package is the shared folder's relaunch\\<package>");
+    check(relaunch::holdFile(shared, "..\\x").empty() && relaunch::holdFile(shared, "a/b").empty() && relaunch::holdFile(shared, "").empty() &&
+              relaunch::holdFile(L"", "com.viber.voip").empty(),
+          "relaunch: a name that is no package's, or no shared folder, has no file");
+    check(relaunch::waitForEnd(shared, "com.example.none", 100), "relaunch: a package that holds no file has ended");
+    void* held = relaunch::hold(shared, "com.viber.voip");
+    check(held != nullptr && files::exists(shared + L"\\relaunch\\com.viber.voip"), "relaunch: the ending process holds its file");
+    check(relaunch::hold(shared, "com.viber.voip") == nullptr, "relaunch: held, the file is shared with no one");
+    const ULONGLONG before = GetTickCount64();
+    check(!relaunch::waitForEnd(shared, "com.viber.voip", 300) && GetTickCount64() - before >= 280,
+          "relaunch: while the file is held, the wait is not over (at its end, 300 ms)");
+    // Let go of (as at the process's end) while Megler waits: the wait is over within its next look.
+    std::thread ending([held] {
+        Sleep(200);
+        relaunch::release(held);
+    });
+    const ULONGLONG waited = GetTickCount64();
+    const bool over = relaunch::waitForEnd(shared, "com.viber.voip", 5000);
+    const ULONGLONG took = GetTickCount64() - waited;
+    ending.join();
+    check(over && took >= 150 && took < 2000, format("relaunch: let go of, the wait is over (in %llu ms)", took));
+    check(!files::exists(shared + L"\\relaunch\\com.viber.voip"), "relaunch: the file is removed once the wait is over");
+    check(relaunch::hold(L"", "com.viber.voip") == nullptr && relaunch::hold(shared, "a\\b") == nullptr, "relaunch: no file is held for no shared folder or no package");
+}
+
+/*
+ * Windows' volume, which Android's media volume is (player/WindowsVolume.h). The phone's volumes come as its audio policy
+ * service publishes them, 32 bytes: three floats -- the ringer's and notifications', the call's, Media + apps' -- and a
+ * word; anything else is not taken for them. A phone follows its Media + apps volume, never its endpoint volume, which
+ * there is the call's and refuses every change; a PC its default output's endpoint volume. Then this PC's endpoint volume,
+ * asked once, nothing set.
+ */
+void testWindowsVolume() {
+    namespace wv = windowsVolume;
+    printf("Windows' volume, Android's media volume (player/WindowsVolume.h)\n");
+    uint8_t state[32] = {};
+    const float three[3] = {0.53f, 0.6f, 0.73f};
+    memcpy(state, three, sizeof(three));
+    state[16] = 1;
+    const wv::PhoneVolumes v = wv::decodePhone(state, sizeof(state));
+    check(v.valid && v.ringer == 0.53f && v.call == 0.6f && v.media == 0.73f && v.context == 1,
+          format("the phone's volumes read: ringer %.2f, call %.2f, Media + apps %.2f, word %u", double(v.ringer), double(v.call), double(v.media), unsigned(v.context)));
+    check(!wv::decodePhone(state, 31).valid && !wv::decodePhone(state, 64).valid && !wv::decodePhone(nullptr, 32).valid,
+          "state of another size, or none: not the phone's volumes");
+    const float odd[3] = {0.5f, std::nanf(""), 0.5f}, over[3] = {0.5f, 0.5f, 2.0f}, edge[3] = {1.0005f, -0.0005f, 0.25f};
+    memcpy(state, odd, sizeof(odd));
+    check(!wv::decodePhone(state, sizeof(state)).valid, "a volume that is no number: not the phone's volumes");
+    memcpy(state, over, sizeof(over));
+    check(!wv::decodePhone(state, sizeof(state)).valid, "a volume of 2: not the phone's volumes");
+    memcpy(state, edge, sizeof(edge));
+    const wv::PhoneVolumes n = wv::decodePhone(state, sizeof(state));
+    check(n.valid && n.ringer == 1 && n.call == 0 && n.media == 0.25f, "a hair over 1 or under 0 (the float's rounding): 1 and 0");
+
+    check(wv::choose(true, true, true) == wv::Source::phone && wv::choose(true, false, true) == wv::Source::phone,
+          "a phone whose volumes read: its Media + apps volume followed");
+    check(wv::choose(true, true, false) == wv::Source::none && wv::choose(true, false, false) == wv::Source::none,
+          "a phone whose volumes do not read: nothing followed, not its endpoint volume (the call's) even where it reads");
+    check(wv::choose(false, true, false) == wv::Source::endpoint && wv::choose(false, true, true) == wv::Source::endpoint,
+          "a PC: its default output's endpoint volume");
+    check(wv::choose(false, false, true) == wv::Source::none && wv::choose(false, false, false) == wv::Source::none,
+          "a PC whose endpoint volume is refused: nothing followed");
+
+    check(wv::step(0) == 0 && wv::step(-1) == 0 && wv::step(std::nanf("")) == 0 && wv::step(1) == 15 && wv::step(1.5f) == 15,
+          "Android's steps: silence and below 0; the highest and above");
+    check(wv::step(0.4f) == 6 && wv::step(0.6f) == 9 && wv::step(0.8f) == 12 && wv::step(0.5f) == 8 && wv::step(0.94f) == 14 && wv::step(0.03f) == 0 &&
+              wv::step(0.04f) == 1,
+          format("Android's steps between: 0.4 %d, 0.6 %d, 0.8 %d, 0.5 %d, 0.94 %d, 0.03 %d, 0.04 %d", wv::step(0.4f), wv::step(0.6f), wv::step(0.8f),
+                 wv::step(0.5f), wv::step(0.94f), wv::step(0.03f), wv::step(0.04f)));
+    wv::Reading a, b;
+    b.level = 0.5f;
+    b.muted = true;
+    check(a == b, "not followed is not followed, whatever else it says");
+    a.followed = b.followed = true;
+    check(a != b, "followed: the level and the mute count");
+    b.level = 0;
+    b.muted = false;
+    check(a == b, "... the same again is no news");
+
+    const ULONGLONG began = GetTickCount64();
+    const std::vector<std::string> lines = wv::probeEndpoint();
+    const ULONGLONG took = GetTickCount64() - began;
+    for (const std::string& line : lines) printf("    %s\n", line.c_str());
+    check(!lines.empty() && (lines[0].rfind("activation ", 0) == 0 || lines[0].rfind("no default output", 0) == 0) && took < 15000,
+          format("this PC's endpoint volume asked, nothing set, in %llu ms", took));
+}
+
+void testNetwork() {
+    using networkState::Profile;
+    auto profile = [](int level, bool wlan, bool wwan, int cost) {
+        Profile p;
+        p.present = true;
+        p.level = level;
+        p.wlan = wlan;
+        p.wwan = wwan;
+        p.cost = cost;
+        return p;
+    };
+    auto is = [](const megler_network& n, int access, int transport, bool metered, bool roaming) {
+        return n.access == access && n.transport == transport && n.metered == metered && n.roaming == roaming;
+    };
+    const Profile none;
+    check(is(networkState::describe(profile(3, true, false, 1), none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_WIFI, false, false),
+          "a Wi-Fi profile that reaches the Internet, unrestricted: the Internet over Wi-Fi, not metered");
+    check(is(networkState::describe(profile(2, true, false, 0), none), MEGLER_NETWORK_CONSTRAINED, MEGLER_NETWORK_WIFI, false, false),
+          "constrained Internet access (a captive portal), its cost unknown: behind a portal, a Wi-Fi network not metered");
+    check(is(networkState::describe(profile(3, false, true, 0), none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_CELLULAR, true, false),
+          "a cellular profile whose cost Windows does not say: metered, as Android takes one");
+    check(is(networkState::describe(profile(3, false, true, 1), none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_CELLULAR, false, false),
+          "a cellular profile Windows says is unrestricted: not metered");
+    check(is(networkState::describe(profile(3, true, false, 3), none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_WIFI, true, false) &&
+              is(networkState::describe(profile(3, true, false, 2), none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_WIFI, true, false),
+          "a Wi-Fi network of a variable or a fixed cost (a phone's hotspot): metered");
+    Profile roaming = profile(3, false, true, 1), over = profile(3, true, false, 1);
+    roaming.roaming = true;
+    over.overDataLimit = true;
+    check(is(networkState::describe(roaming, none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_CELLULAR, true, true) &&
+              is(networkState::describe(over, none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_WIFI, true, false),
+          "roaming, or over its data limit: metered");
+    check(is(networkState::describe(profile(3, false, false, 1), none), MEGLER_NETWORK_INTERNET, MEGLER_NETWORK_ETHERNET, false, false),
+          "neither WLAN nor WWAN (a PC's cable): Ethernet");
+    check(is(networkState::describe(none, profile(1, true, false, 1)), MEGLER_NETWORK_LOCAL, MEGLER_NETWORK_WIFI, false, false) &&
+              is(networkState::describe(profile(0, true, false, 1), profile(1, true, false, 1)), MEGLER_NETWORK_LOCAL, MEGLER_NETWORK_WIFI, false, false),
+          "no Internet profile (or one that reaches nothing) and a Wi-Fi network that reaches the local network: that one, the local network alone");
+    check(networkState::describe(none, none).access == MEGLER_NETWORK_NONE && networkState::describe(profile(0, true, false, 1), none).access == MEGLER_NETWORK_NONE,
+          "no profile that reaches anything: no network");
+    check(networkState::line(networkState::describe(profile(3, true, false, 1), none)) == "the Internet over Wi-Fi, not metered" &&
+              networkState::line(networkState::describe(roaming, none)) == "the Internet over the cellular network, metered, roaming" &&
+              networkState::line(networkState::describe(profile(2, true, false, 1), none)) == "the Internet behind a captive portal over Wi-Fi, not metered" &&
+              networkState::line(networkState::describe(none, none)) == "no network",
+          "the log's words");
+    // This PC's network, as Windows says it: told to the core once by the first watch, said in the log; a second watch tells nothing.
+    megler_network pc = {};
+    const bool known = networkState::now(pc);
+    check(known && pc.access >= MEGLER_NETWORK_NONE && pc.access <= MEGLER_NETWORK_INTERNET && pc.transport >= MEGLER_NETWORK_WIFI &&
+              pc.transport <= MEGLER_NETWORK_ETHERNET,
+          "Windows says this PC's network: " + (known ? networkState::line(pc) : std::string("nothing")));
+    networkState::watch();
+    networkState::watch();
+    size_t told;
+    megler_network first = {};
+    {
+        std::lock_guard<std::mutex> lock(gNetworkMutex);
+        told = gNetworksTold.size();
+        if (told) first = gNetworksTold[0];
+    }
+    check(told == 1 && networkState::line(first) == networkState::line(pc) && count(writtenLog(), "network: " + networkState::line(pc)) == 1,
+          format("watched: the core told once (%u times), and the log says it", unsigned(told)));
+    networkState::tell();
+    {
+        std::lock_guard<std::mutex> lock(gNetworkMutex);
+        told = gNetworksTold.size();
+    }
+    check(told == 1, "told again with nothing changed: the core hears nothing");
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -1405,6 +2824,7 @@ int wmain(int argc, wchar_t** argv) {
         printf("usage: mg_shell_tests <scratch folder>\n");
         return 2;
     }
+    if (std::wstring(argv[1]) == L"--delta") return deltaMain(argc, argv);
     const std::wstring root = argv[1];
     files::removeTree(root);
     gLocal = root + L"\\LocalState";
@@ -1415,6 +2835,8 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     shellLog::initialize(gLocal);
+    // (The texts these tests read are English's, whatever this PC's language: shell/Text.h.)
+    i18n::setLanguage("en");
     printf("the shell's start and copies (shell/Files.cpp, ShellLog.cpp, Startup.cpp, BundledApks.cpp, Placement.cpp, SharedApks.cpp)\n");
     testPaths(root);
     testPlacement(root);
@@ -1426,9 +2848,19 @@ int wmain(int argc, wchar_t** argv) {
     testSharedApks(root);
     testPackageVersions();
     testOwnUpdate();
+    testHttpRange(root);
+    testOwnDelta(root);
     testTreeSize(root);
     testPermissions();
     testPicker(root);
+    testGraphics();
+    testScreenSaver();
+    testAfterUpdate();
+    testExtendedExecution();
+    testWindowsVolume();
+    testNetwork();
+    testRelaunch(root);
+    testTpmHello();
     shellLog::flush();
     printf("shell: %d checks, %d failed\n", gChecks, gFailed);
     return gFailed ? 1 : 0;

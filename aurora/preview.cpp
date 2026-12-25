@@ -31,6 +31,7 @@
 #include <QPainter>
 #include <QQuickWindow>
 #include <QQuickItemGrabResult>
+#include <QSGNode>
 #include <QRegularExpression>
 #include <QQmlEngine>
 #include <QScreen>
@@ -54,6 +55,9 @@
 #include "preview_theme_icon.h"
 #include "preview_frame.h"
 #include "preview_frame_export.h"
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+#include "preview_scene_surfaces.h"
+#endif
 #include "preview_keyboard.h"
 #include "native_text_input.h"
 #include <QJsonDocument>
@@ -78,6 +82,12 @@
 #include "log_channel.h"
 #include "error_log.h"
 #include "../core/include/megler.h"
+
+static bool MEGLER_CB diagnosticCaptureEnabled()
+{
+    return ErrorLog::detailedCaptureEnabled();
+}
+
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
 #include "../core/src/ndk/mg_egl.h"
 #include "preview_gpu.h"
@@ -275,6 +285,21 @@ QVariantList PreviewPlayer::coverNotifications() const
 {
     return !m_closing && m_running && m_notificationHost
         ? m_notificationHost->coverNotifications() : QVariantList();
+}
+
+bool PreviewPlayer::hasActiveNotifications() const
+{
+    return m_notificationHost && m_notificationHost->hasActiveTransfers();
+}
+
+bool PreviewPlayer::hasRecentTransfer() const
+{
+    return m_notificationHost && m_notificationHost->hasRecentTransfer();
+}
+
+QVariantList PreviewPlayer::activeTransfers() const
+{
+    return m_notificationHost ? m_notificationHost->activeTransfers() : QVariantList();
 }
 
 QStringList PreviewPlayer::coverShortcuts() const
@@ -1357,6 +1382,7 @@ void PreviewPlayer::start()
         return;
     }
 
+    megler_set_diagnostic_capture_query(&diagnosticCaptureEnabled);
     megler_set_locale(m_localeUtf8.constData());
     megler_set_native_ui(m_auroraElements);
     const bool dark = m_theme == QLatin1String("dark") ||
@@ -1434,19 +1460,32 @@ void PreviewPlayer::start()
             qInfo("Shared microG client channel ready.");
             if (googleServices.applySharedModule(run, SharedMicrogModule::path(m_sharedMicrogRoot), &googleError))
                 qInfo("Shared microG module APK ready.");
-            else
+            else {
                 qWarning("Shared microG module APK unavailable: %s", qPrintable(googleError));
-        } else {
+                sharedMicrogReady = false;
+            }
+        }
+        if (!sharedMicrogReady) {
             m_sharedMicrog.reset();
-            qWarning("Shared microG client channel open failed.");
+            qWarning("Shared microG unavailable; effective provider is none.");
             ErrorLog::record(QStringLiteral("Android"),
                              tr("Google services are unavailable, starting without them: %1").arg(googleError),
                              true);
         }
-    } else if (!googleServices.apply(run, &googleError)) {
-        qWarning().noquote() << "Google services:" << googleError;
-        setStatus(tr("Google services: %1").arg(googleError));
-        return;
+    } else {
+        bool microgNotInstalled = false;
+        if (!googleServices.apply(run, &googleError, &microgNotInstalled)) {
+            qWarning().noquote() << "Google services:" << googleError;
+            if (microgNotInstalled) {
+                qInfo("Google services provider: none");
+                ErrorLog::record(QStringLiteral("Android"),
+                                 tr("Google services are unavailable, starting without them: %1").arg(googleError),
+                                 true);
+            } else {
+                setStatus(tr("Google services: %1").arg(googleError));
+                return;
+            }
+        } else qInfo("Google services provider: microg");
     }
     run.apk_path = m_apkUtf8.constData();
     run.android_root = m_rootUtf8.constData();
@@ -1612,6 +1651,8 @@ void PreviewPlayer::start()
             m_notificationHost = new NotificationHost;
             connect(m_notificationHost, &NotificationHost::coverNotificationsChanged,
                     this, &PreviewPlayer::coverNotificationsChanged);
+            connect(m_notificationHost, &NotificationHost::activeTransfersChanged,
+                    this, &PreviewPlayer::activeTransfersChanged);
         }
         run.notifications = m_notificationHost->host();
     }
@@ -1641,6 +1682,12 @@ void PreviewPlayer::start()
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     if (!m_cpuPresentationOnly) {
         run.present_egl_window = presentEglWindow;
+    }
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (!m_cpuPresentationOnly || usesNativeSceneRenderer()) {
+#else
+    if (!m_cpuPresentationOnly) {
+#endif
         run.present_egl_layer = presentEglLayer;
         run.present_egl_views = presentEglViews;
         run.place_egl_layer = placeEglLayer;
@@ -1658,12 +1705,15 @@ void PreviewPlayer::start()
             run.gms_apk_path = nullptr;
             run.vending_apk_path = nullptr;
             m_sharedMicrog.reset();
+            sharedMicrogReady = false;
             ErrorLog::record(QStringLiteral("Android"),
                              tr("Google services are unavailable, starting without them: %1").arg(
                                  error.isEmpty() ? QStringLiteral("Invalid client bootstrap.") : error),
                              true);
         }
     }
+    if (m_sharedMicrogEnabled)
+        qInfo("Google services provider: %s", sharedMicrogReady ? "microg" : "none");
     if (!m_closeOnBackGesture && !m_cpuPresentationOnly) {
         m_activityFrameRegistered = megler_set_activity_frame_observer(this, activityFrame);
         if (!m_activityFrameRegistered)
@@ -2328,7 +2378,11 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
         if (!m_remoteNativeSceneRequested && generation && generation != m_activityFrameGeneration)
             return;
     }
-    setNativeTypedSceneFrame(commands, width, height);
+    m_nativeBaseSceneCommands = commands;
+    m_nativeBaseSceneWidth = width;
+    m_nativeBaseSceneHeight = height;
+    m_nativeBaseSceneGeneration = generation;
+    rebuildSceneSurfaceLayers();
     {
         QMutexLocker lock(&m_frameMutex);
         ++m_nativeSceneRevision;
@@ -2348,6 +2402,72 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
     requestBlurredCurrentFrameCapture();
 #endif
     emit frameChanged();
+}
+
+void PreviewPlayer::publishSceneSurfaceLayers()
+{
+    m_surfaceSceneUpdateQueued.storeRelease(0);
+    quint64 revision;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        revision = m_externalFrameRevision;
+    }
+    if (!rebuildSceneSurfaceLayers()) return;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        ++m_nativeSceneRevision;
+        m_sceneBackSize = QSize(m_nativeBaseSceneWidth, m_nativeBaseSceneHeight);
+        m_presentedActivityGeneration = !m_externalFramesPending && m_externalFrameRevision == revision &&
+            (m_remoteNativeSceneRequested || m_nativeBaseSceneGeneration == m_activityFrameGeneration)
+            ? m_nativeBaseSceneGeneration : 0;
+        m_backPreviewSource = m_presentedActivityGeneration ? SceneBackPreviewSource : NoBackPreviewSource;
+        m_backPreviewIsCanvas = false;
+        if (m_awaitingGestureFrame && (!m_nativeBaseSceneGeneration ||
+                                       m_nativeBaseSceneGeneration == m_activityFrameGeneration))
+            m_gestureFrameChanged = true;
+    }
+    emit frameChanged();
+}
+
+bool PreviewPlayer::rebuildSceneSurfaceLayers()
+{
+    if (m_nativeBaseSceneWidth <= 0 || m_nativeBaseSceneHeight <= 0) return false;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (!m_remoteNativeSceneRequested && m_nativeBaseSceneGeneration &&
+            m_nativeBaseSceneGeneration != m_activityFrameGeneration)
+            return false;
+    }
+    {
+        QMutexLocker lock(&m_nativeSceneMutex);
+        if (m_nativeSceneHoldCount && m_nativeBaseSceneGeneration != m_nativeSceneHoldGeneration)
+            return false;
+    }
+    bool unsupported = false;
+    int ignoredClears = 0;
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    const PreviewSceneFrame composed = PreviewSceneSurfaces::compose(
+        m_nativeBaseSceneCommands, m_gpuState->sceneLayers(), m_nativeBaseSceneWidth,
+        m_nativeBaseSceneHeight, &unsupported, &ignoredClears);
+#else
+    const QPainterPath noSurface;
+    const PreviewSceneFrame composed = PreviewSceneSurfaces::applyClears(
+        m_nativeBaseSceneCommands, &unsupported, &noSurface, &ignoredClears);
+#endif
+    if (ignoredClears > 0) {
+        static QAtomicInt logged = Q_BASIC_ATOMIC_INITIALIZER(0);
+        if (logged.testAndSetOrdered(0, 1))
+            qInfo("Native scene SurfaceView: clear outside SurfaceView kept app drawing");
+    }
+    if (unsupported != m_surfaceClipUnsupported) {
+        m_surfaceClipUnsupported = unsupported;
+        if (unsupported)
+            qWarning("Native scene SurfaceView: unsupported partial control clipping");
+        else
+            qInfo("Native scene SurfaceView: control clipping supported again");
+    }
+    setNativeTypedSceneFrame(composed, m_nativeBaseSceneWidth, m_nativeBaseSceneHeight);
+    return true;
 }
 
 void PreviewPlayer::setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height)
@@ -2372,6 +2492,8 @@ void PreviewPlayer::setNativeTypedSceneFrame(const PreviewSceneFrame &commands, 
 
 void PreviewPlayer::clearNativeTypedSceneFrame()
 {
+    m_nativeBaseSceneCommands.clear();
+    m_nativeBaseSceneWidth = m_nativeBaseSceneHeight = m_nativeBaseSceneGeneration = 0;
     if (!m_nativeSceneAvailable && m_nativeTypedSceneCommands.isEmpty()) return;
     m_nativeTypedSceneCommands.clear();
     m_nativeSceneWidth = 0;
@@ -2621,8 +2743,42 @@ int MEGLER_CB PreviewPlayer::presentEglLayer(void *user, int layer, void *displa
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
     self->beginExternalFrame();
-    const int result = self->m_gpuState->submit(display, surface, width, height, self, layer);
+    int result;
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (self->usesNativeSceneRenderer()) {
+        if (self->m_gpuCanvas.nativeEglDisplay() != display) {
+            qWarning("Native scene SurfaceView: EGL displays do not match");
+            result = 0;
+        } else {
+            result = self->m_gpuState->submitScene(display, surface, width, height, layer);
+            static QAtomicInt logged = Q_BASIC_ATOMIC_INITIALIZER(0);
+            if (result == PreviewGpuState::SceneFrameDropped) {
+                static QAtomicInt dropped = Q_BASIC_ATOMIC_INITIALIZER(0);
+                if (dropped.testAndSetOrdered(0, 1))
+                    qInfo("Native scene SurfaceView: stale frame dropped; requesting another frame");
+                self->endExternalFrame();
+                self->queueFrameCaptureResult();
+                return MEGLER_EGL_LAYER_FRAME_RETRY;
+            }
+            if (result > 0 && logged.testAndSetOrdered(0, 1))
+                qInfo("Native scene SurfaceView: first GPU frame captured");
+        }
+    } else
+#endif
+        result = self->m_gpuState->submit(display, surface, width, height, self, layer);
     self->endExternalFrame();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (result > 0 && self->usesNativeSceneRenderer() &&
+        self->m_surfaceSceneUpdateQueued.testAndSetOrdered(0, 1) &&
+        !QMetaObject::invokeMethod(self, "publishSceneSurfaceLayers", Qt::QueuedConnection)) {
+        self->m_surfaceSceneUpdateQueued.storeRelease(0);
+        qWarning("Native scene SurfaceView: could not schedule frame publication");
+        result = 0;
+    }
+#endif
+    if (result <= 0)
+        qWarning().noquote() << "SurfaceView GPU frame rejected for layer" << layer
+                             << ":" << self->m_gpuState->lastFailure();
     self->queueFrameCaptureResult();
     return result;
 }
@@ -2680,6 +2836,12 @@ void PreviewPlayer::finishFrameCapture()
 bool MEGLER_CB PreviewPlayer::presentEglViews(void *user, const void *pixels, int width, int height, int stride)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (self->usesNativeSceneRenderer()) {
+        qWarning("Native scene SurfaceView: unexpected bitmap view frame rejected");
+        return false;
+    }
+#endif
     self->beginExternalFrame();
     const bool accepted = self->m_gpuState->setViews(pixels, width, height, stride, self);
     self->endExternalFrame();
@@ -2707,6 +2869,13 @@ void MEGLER_CB PreviewPlayer::placeEglLayer(void *user, int layer, int x, int y,
     self->beginExternalFrame();
     self->m_gpuState->place(layer, x, y, width, height, flags, self);
     self->endExternalFrame();
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+    if (self->usesNativeSceneRenderer() && self->m_surfaceSceneUpdateQueued.testAndSetOrdered(0, 1) &&
+        !QMetaObject::invokeMethod(self, "publishSceneSurfaceLayers", Qt::QueuedConnection)) {
+        self->m_surfaceSceneUpdateQueued.storeRelease(0);
+        qWarning("Native scene SurfaceView: could not schedule layer placement");
+    }
+#endif
 }
 
 void PreviewPlayer::requestGpuFrame()
@@ -3352,6 +3521,15 @@ void PreviewSurface::requestGpuFrame()
     if (m_gpuItem) m_gpuItem->update();
 }
 #endif
+
+QSGNode *PreviewSurface::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
+{
+    if (m_player && !m_backPreview && m_player->usesNativeSceneRenderer()) {
+        delete oldNode;
+        return nullptr;
+    }
+    return QQuickPaintedItem::updatePaintNode(oldNode, data);
+}
 
 void PreviewSurface::paint(QPainter *painter)
 {

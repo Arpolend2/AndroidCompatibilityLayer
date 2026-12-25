@@ -41,12 +41,14 @@ mg_stub_longjmp:
     bx      lr
 
 @ __aeabi_uldivmod: r0:r1 / r2:r3 -> quotient in r0:r1, remainder in r2:r3.
-@ Calls u64 mg_aeabi_uldivmod(u64 n, u64 d, u64 *rem).
+@ Calls u64 mg_aeabi_uldivmod(u64 n, u64 d, u64 *rem). r9 is kept across the
+@ call, as the caller expects: on iOS a host function may change it (r5 only
+@ keeps the stack aligned to 8).
     .align 2
     .global mg_stub_uldivmod
     .thumb_func
 mg_stub_uldivmod:
-    push    {r4, lr}
+    push    {r4, r5, r9, lr}
     sub     sp, sp, #16
     add     r4, sp, #8
     str     r4, [sp]
@@ -54,7 +56,7 @@ mg_stub_uldivmod:
     blx     r4
     ldrd    r2, r3, [sp, #8]
     add     sp, sp, #16
-    pop     {r4, pc}
+    pop     {r4, r5, r9, pc}
     .align 2
     .global mg_slot_uldivmod
 mg_slot_uldivmod:
@@ -65,7 +67,7 @@ mg_slot_uldivmod:
     .global mg_stub_ldivmod
     .thumb_func
 mg_stub_ldivmod:
-    push    {r4, lr}
+    push    {r4, r5, r9, lr}
     sub     sp, sp, #16
     add     r4, sp, #8
     str     r4, [sp]
@@ -73,7 +75,7 @@ mg_stub_ldivmod:
     blx     r4
     ldrd    r2, r3, [sp, #8]
     add     sp, sp, #16
-    pop     {r4, pc}
+    pop     {r4, r5, r9, pc}
     .align 2
     .global mg_slot_ldivmod
 mg_slot_ldivmod:
@@ -233,6 +235,9 @@ mg_stub_svc_entry:
 mg_stub_svc_tp:
     mrc     p15, 0, r1, c13, c0, 2          @ the host's thread register and the guest's thread pointer's offset from it:
     ldr.w   r1, [r1, #0]                    @ (both written in at the start as the host keeps them, mg_stubs.c)
+    nop.w                                   @ room for a chain of loads instead, where the host has one (QNX:
+    nop.w                                   @ movw/movt of an address and three loads, mg_guest_tp_chain)
+    nop.w
     cbz     r1, 9f
     ldr     r1, [r1, #60]                   @ its slot MG_TCB_SYSCALL: the block
     cbnz    r1, 8f
@@ -348,6 +353,30 @@ mg_slot_svc_call:
     .global mg_slot_svc_teb
 mg_slot_svc_teb:
     .word   0
+
+@ void signal_call(void (*handler)(int, void *, void *), int sig, void *info, void *uc)
+@ A guest signal's handler called with r0..r2 its arguments, and everything a function is to keep -- r4-r11, d8-d15,
+@ FPSCR -- kept here whatever the handler does, as the kernel's sigreturn puts back every register: a handler need not
+@ keep them. Go's runtime's cgoSigtramp does not: it puts runtime.sigtramp's address into r11 before it saves anything,
+@ and mg_signals_check, whose r11 held the process's waiting signals' word, wrote through it into libgojni.so's code
+@ (WhatsApp, HP Elite x3, 0.1.0.887). The handler may be ARM or Thumb code (bit 0); sp is the caller's, 8-aligned.
+    .align 2
+    .global mg_stub_signal_call
+    .thumb_func
+mg_stub_signal_call:
+    push    {r4-r12, lr}
+    vpush   {d8-d15}
+    vmrs    r4, fpscr
+    push    {r4, r5}
+    mov     r12, r0
+    mov     r0, r1
+    mov     r1, r2
+    mov     r2, r3
+    blx     r12
+    pop     {r4, r5}
+    vmsr    fpscr, r4
+    vpop    {d8-d15}
+    pop     {r4-r12, pc}
 
     .align 2
     .global mg_stub_end

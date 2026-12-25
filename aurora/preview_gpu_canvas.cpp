@@ -917,10 +917,14 @@ PreviewGpuCanvasHost::Bitmap::ScopedLocks::ScopedLocks(Bitmap *a, Bitmap *b)
 }
 
 struct PreviewGpuCanvasHost::Shader {
+    enum Kind { Linear, Radial, Sweep, Bitmap };
     QMutex mutex;
     QBrush brush;
     void *cpuShader = nullptr;
+    Kind kind = Linear;
+    int tile = MEGLER_GFX_TILE_CLAMP;
     bool sceneLinear = false;
+    bool sceneBitmap = false;
     QPointF start;
     QPointF end;
     QColor first;
@@ -2720,6 +2724,7 @@ bool PreviewGpuCanvasHost::snapshotSceneLinearGradient(void *handle, uint32_t co
     result->first = shader->first;
     result->last = shader->last;
     result->paintAlpha = qreal(qAlpha(color)) / 255.0;
+    result->tile = shader->tile;
     return true;
 }
 
@@ -2731,6 +2736,70 @@ void PreviewGpuCanvasHost::appendSceneShape(Canvas *canvas, const QString &kind,
     const Canvas::State &state = canvas->states.last();
     if (state.sceneSuppressed)
         return;
+    if (paint->blend == MEGLER_GFX_BLEND_CLEAR && kind == QLatin1String("rect") &&
+        canvas->typedSceneEnabled && paint->style == MEGLER_GFX_FILL &&
+        !shader && paint->filter_mode < 0 && paint->shadow_radius <= 0 && state.opacity == 1) {
+        PreviewSceneCommand command;
+        if (prepareTypedSceneCommand(canvas, &command)) {
+            command.type = PreviewSceneCommand::Clear;
+            command.rect = rect;
+            canvas->typedSceneCommands.append(command);
+        }
+        return;
+    }
+    if (shader && canvas->typedSceneEnabled && paint->style == MEGLER_GFX_FILL &&
+        paint->blend == MEGLER_GFX_BLEND_SRC_OVER && paint->filter_mode < 0 &&
+        paint->shadow_radius <= 0 && rect.isValid() && !rect.isEmpty()) {
+        Shader *bitmapShader = static_cast<Shader *>(shader);
+        QImage bitmap;
+        QRectF sourceRect;
+        {
+            QMutexLocker lock(&bitmapShader->mutex);
+            bool invertible = false;
+            const QTransform inverse = bitmapShader->brush.transform().inverted(&invertible);
+            if (bitmapShader->sceneBitmap && invertible &&
+                inverse.type() <= QTransform::TxScale &&
+                inverse.m11() > 0 && inverse.m22() > 0) {
+                bitmap = bitmapShader->brush.textureImage();
+                sourceRect = inverse.mapRect(rect);
+            }
+        }
+        const QRectF imageBounds(QPointF(0, 0), QSizeF(bitmap.size()));
+        if (!bitmap.isNull() && sourceRect.isValid() && imageBounds.contains(sourceRect)) {
+            PreviewSceneCommand command;
+            if (!prepareTypedSceneCommand(canvas, &command))
+                return;
+            if (kind != QLatin1String("rect")) {
+                QPainterPath shape;
+                if (kind == QLatin1String("roundRect"))
+                    shape.addRoundedRect(rect, rx, ry, Qt::AbsoluteSize);
+                else
+                    shape.addEllipse(rect);
+                QPainterPath clip = command.clipPath;
+                if (clip.isEmpty())
+                    clip.addRect(command.clip);
+                else {
+                    QPainterPath bounds;
+                    bounds.addRect(command.clip);
+                    clip = clip.intersected(bounds);
+                }
+                command.clipPath = clip.intersected(shape);
+                if (command.clipPath.isEmpty())
+                    return;
+                command.clip = command.clip.intersected(command.clipPath.boundingRect());
+                if (paint->flags & MEGLER_GFX_ANTI_ALIAS)
+                    warnSceneUnsupported(canvas, "bitmap edge antialiasing is ignored");
+            }
+            command.type = PreviewSceneCommand::Bitmap;
+            command.rect = rect;
+            command.sourceRect = sourceRect;
+            command.image = bitmap;
+            command.smooth = (paint->flags & MEGLER_GFX_FILTER_BITMAP) != 0;
+            command.opacity *= qAlpha(paint->color) / 255.0;
+            canvas->typedSceneCommands.append(command);
+            return;
+        }
+    }
     PreviewSceneLinearGradient gradient;
     bool supportedShader = shader && canvas->typedSceneEnabled && paint->style == MEGLER_GFX_FILL &&
                            snapshotSceneLinearGradient(shader, paint->color, &gradient);
@@ -2749,6 +2818,14 @@ void PreviewGpuCanvasHost::appendSceneShape(Canvas *canvas, const QString &kind,
     }
     if ((shader && !supportedShader) || paint->blend != MEGLER_GFX_BLEND_SRC_OVER || paint->filter_mode >= 0 ||
         paint->shadow_radius > 0) {
+        if (shader && !supportedShader) {
+            Shader *value = static_cast<Shader *>(shader);
+            QMutexLocker lock(&value->mutex);
+            const char *reason = value->kind == Shader::Linear ? "shader linear" :
+                                 value->kind == Shader::Radial ? "shader radial" :
+                                 value->kind == Shader::Sweep ? "shader sweep" : "shader bitmap";
+            warnSceneUnsupported(canvas, reason);
+        }
         warnSceneUnsupported(canvas, shader && !supportedShader ? "shader" : paint->filter_mode >= 0 ? "color filter" :
                              paint->shadow_radius > 0 ? "paint shadow" : "non-src-over blend");
         return;
@@ -3709,20 +3786,21 @@ bool MEGLER_CB PreviewGpuCanvasHost::drawBitmapSceneSnapshot(
     Canvas *canvas = self ? self->findCanvas(handle) : nullptr;
     if (!canvas || !canvas->nativeSceneMode)
         return false;
-    if (!snapshot || !src || !dst || !paint || canvas->states.isEmpty())
+    if (!snapshot || !src || !dst || !paint || canvas->states.isEmpty()) {
+        self->warnSceneUnsupported(canvas, "invalid GPU bitmap scene command");
         return true;
+    }
     const auto *frame = static_cast<const PreviewSceneEglFramePtr *>(snapshot);
     const Canvas::State &state = canvas->states.last();
     if (state.sceneSuppressed || qAlpha(paint->color) == 0)
         return true;
-    if (paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN ||
-        paint->filter_mode == MEGLER_GFX_BLEND_SRC_ATOP)
-        return false;
+    const bool filtered = paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN ||
+                          paint->filter_mode == MEGLER_GFX_BLEND_SRC_ATOP;
     if (paint->blend != MEGLER_GFX_BLEND_SRC_OVER ||
-        (paint->filter_mode >= 0 && paint->filter_mode != MEGLER_GFX_BLEND_DST) ||
+        (paint->filter_mode >= 0 && paint->filter_mode != MEGLER_GFX_BLEND_DST && !filtered) ||
         paint->shadow_radius > 0) {
         self->warnSceneUnsupported(canvas, paint->filter_mode >= 0 &&
-                                   paint->filter_mode != MEGLER_GFX_BLEND_DST
+                                   paint->filter_mode != MEGLER_GFX_BLEND_DST && !filtered
                                        ? unsupportedBitmapFilter(paint->filter_mode)
                                        : paint->shadow_radius > 0 ? "bitmap shadow" : "bitmap blend mode");
         return true;
@@ -3738,16 +3816,27 @@ bool MEGLER_CB PreviewGpuCanvasHost::drawBitmapSceneSnapshot(
 
     if (canvas->typedSceneEnabled) {
         PreviewSceneCommand command;
-        if (!self->prepareTypedSceneCommand(canvas, &command))
+        if (!self->prepareTypedSceneCommand(canvas, &command)) {
+            self->warnSceneUnsupported(canvas, "GPU bitmap scene command identity");
             return true;
+        }
         command.type = PreviewSceneCommand::EglTexture;
         command.rect = QRectF(dst[0], dst[1], dst[2] - dst[0], dst[3] - dst[1]);
         command.sourceRect = QRectF(src[0], src[1], src[2] - src[0], src[3] - src[1]);
         command.eglFrame = *frame;
         command.smooth = (paint->flags & MEGLER_GFX_FILTER_BITMAP) != 0;
+        if (filtered) {
+            command.style = paint->filter_mode == MEGLER_GFX_BLEND_SRC_IN
+                ? PreviewSceneCommand::EglSrcIn : PreviewSceneCommand::EglSrcAtop;
+            command.color = QColor::fromRgba(paint->filter_color);
+        }
         command.opacity *= qAlpha(paint->color) / 255.0;
         canvas->typedSceneCommands.append(command);
     } else {
+        if (filtered) {
+            self->warnSceneUnsupported(canvas, "GPU bitmap color filter in legacy scene");
+            return true;
+        }
         QVariantMap command;
         command.insert(QStringLiteral("type"), QStringLiteral("eglTexture"));
         command.insert(QStringLiteral("rect"), QVariantList() << dst[0] << dst[1]
@@ -4000,6 +4089,24 @@ void MEGLER_CB PreviewGpuCanvasHost::drawColor(void *user, void *handle, uint32_
         return;
     }
     if (canvas->nativeSceneMode) {
+        if (blend == MEGLER_GFX_BLEND_CLEAR && canvas->typedSceneEnabled) {
+            Canvas::State &state = canvas->states.last();
+            if (state.sceneSuppressed) return;
+            if (state.opacity != 1) {
+                self->warnSceneUnsupported(canvas, "draw-color CLEAR in translucent layer");
+                return;
+            }
+            state.flushDeferredSceneClip();
+            const QPainterPath clip = state.hasClip ? state.clip.simplified() : QPainterPath();
+            if (state.hasClip && clip.isEmpty()) return;
+            PreviewSceneCommand command;
+            command.type = PreviewSceneCommand::Clear;
+            command.rect = command.clip = QRectF(0, 0, canvas->sceneWidth, canvas->sceneHeight);
+            if (state.hasClip)
+                command.clipPath = clip;
+            canvas->typedSceneCommands.append(command);
+            return;
+        }
         if (blend == MEGLER_GFX_BLEND_CLEAR || blend == MEGLER_GFX_BLEND_SRC) {
             const Canvas::State &state = canvas->states.last();
             if (state.hasClip) {
@@ -4528,14 +4635,16 @@ void *MEGLER_CB PreviewGpuCanvasHost::shaderLinear(void *user, float x0, float y
     gradient.setSpread(gradientSpread(tile));
     addStops(&gradient, colors, positions, count);
     shader->brush = QBrush(gradient);
-    if (count == 2 && tile == MEGLER_GFX_TILE_CLAMP) {
+    if (count == 2 && tile >= MEGLER_GFX_TILE_CLAMP && tile <= MEGLER_GFX_TILE_MIRROR) {
         const qreal firstStop = positions ? positions[0] : 0;
         const qreal lastStop = positions ? positions[1] : 1;
         if (std::isfinite(double(x0)) && std::isfinite(double(y0)) &&
             std::isfinite(double(x1)) && std::isfinite(double(y1)) &&
             std::isfinite(double(firstStop)) && std::isfinite(double(lastStop)) &&
-            firstStop >= 0 && lastStop <= 1 && firstStop < lastStop) {
+            firstStop >= 0 && lastStop <= 1 && firstStop < lastStop &&
+            (tile == MEGLER_GFX_TILE_CLAMP || (firstStop == 0 && lastStop == 1))) {
             shader->sceneLinear = true;
+            shader->tile = tile;
             shader->start = QPointF(x0, y0);
             shader->end = QPointF(x1, y1);
             shader->first = QColor::fromRgba(colors[0]);
@@ -4556,6 +4665,7 @@ void *MEGLER_CB PreviewGpuCanvasHost::shaderRadial(void *user, float cx, float c
     if (!colors || count <= 0 || radius <= 0)
         return nullptr;
     Shader *shader = new Shader;
+    shader->kind = Shader::Radial;
     QRadialGradient gradient(cx, cy, radius);
     gradient.setSpread(gradientSpread(tile));
     addStops(&gradient, colors, positions, count);
@@ -4573,6 +4683,7 @@ void *MEGLER_CB PreviewGpuCanvasHost::shaderSweep(void *user, float cx, float cy
     if (!colors || count <= 0)
         return nullptr;
     Shader *shader = new Shader;
+    shader->kind = Shader::Sweep;
     QConicalGradient gradient(cx, cy, 0);
     addStops(&gradient, colors, positions, count);
     shader->brush = QBrush(gradient);
@@ -4590,7 +4701,9 @@ void *MEGLER_CB PreviewGpuCanvasHost::shaderBitmap(void *user, const megler_gfx_
     const QImage source(static_cast<const uchar *>(image->pixels), image->width, image->height, image->stride,
                         QImage::Format_ARGB32_Premultiplied);
     Shader *shader = new Shader;
+    shader->kind = Shader::Bitmap;
     shader->brush = QBrush(source.copy());
+    shader->sceneBitmap = true;
     PreviewGpuCanvasHost *self = static_cast<PreviewGpuCanvasHost *>(user);
     ScopedOffscreenCurrent scope(self);
     if (self && self->m_cpu->shader_bitmap)
@@ -4959,6 +5072,9 @@ void MEGLER_CB PreviewGpuCanvasHost::endNativeControlFallback(void *user, void *
     // drew there (text, icons, empty paths) -- or had not drawn yet -- so the Android one is never shown.
     bool supported = scene ||
         (!canvas->fallbackUnsupported && controlIndex + 1 < canvas->typedSceneCommands.size());
+    for (int i = controlIndex + 1; supported && i < canvas->typedSceneCommands.size(); ++i)
+        if (canvas->typedSceneCommands.at(i).type == PreviewSceneCommand::Clear)
+            supported = false;
     for (int i = controlIndex + 1; supported && !scene && i < canvas->typedSceneCommands.size(); ++i) {
         const PreviewSceneCommand::Type type = canvas->typedSceneCommands.at(i).type;
         supported = type == PreviewSceneCommand::Rectangle || type == PreviewSceneCommand::RoundRectangle ||

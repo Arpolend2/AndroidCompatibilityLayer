@@ -12,6 +12,10 @@ public class PropertyValuesHolder implements Cloneable {
     Object mAnimated;
     private Method mSetter, mGetter;
     private Class<?> mBoundClass;
+    /* A converter of the values before they are set (ofObject with a TypeConverter: a path's points to a property's type), and
+       the points of a path to follow, [fraction, x, y] each (Path.approximate), in place of mValues. */
+    TypeConverter mConverter;
+    private float[] mPath;
 
     private PropertyValuesHolder(String name) { mName = name; }
     private PropertyValuesHolder(Property p) { mProperty = p; if (p != null) mName = p.getName(); }
@@ -24,7 +28,7 @@ public class PropertyValuesHolder implements Cloneable {
     public static PropertyValuesHolder ofKeyframe(String name, Keyframe... k) {
         PropertyValuesHolder h = new PropertyValuesHolder(name);
         Object[] v = new Object[k.length]; for (int i = 0; i < k.length; i++) v[i] = k[i].getValue();
-        h.mValues = v; h.mType = k.length > 0 && k[0].getValue() instanceof Integer ? int.class : float.class;
+        h.mValues = v; h.mType = k.length > 0 ? k[0].getType() : float.class;
         return h;
     }
     public static PropertyValuesHolder ofKeyframe(Property p, Keyframe... k) { PropertyValuesHolder h = ofKeyframe(p.getName(), k); h.mProperty = p; return h; }
@@ -44,6 +48,20 @@ public class PropertyValuesHolder implements Cloneable {
     }
 
     void calculate(float f) {
+        if (mPath != null) { Object point = pathPoint(f); mAnimated = mConverter != null ? mConverter.convert(point) : point; return; }
+        calculateValue(f);
+        if (mConverter != null && mAnimated != null) mAnimated = mConverter.convert(mAnimated);
+    }
+    /* The point of the path at that fraction of its length, between the two points of Path.approximate around it. */
+    private android.graphics.PointF pathPoint(float f) {
+        int n = mPath.length / 3, i = 1;
+        if (f <= 0) return new android.graphics.PointF(mPath[1], mPath[2]);
+        if (f >= 1) return new android.graphics.PointF(mPath[3 * n - 2], mPath[3 * n - 1]);
+        while (i < n - 1 && mPath[3 * i] < f) i++;
+        float f0 = mPath[3 * (i - 1)], f1 = mPath[3 * i], t = f1 > f0 ? (f - f0) / (f1 - f0) : 0;
+        return new android.graphics.PointF(mPath[3 * i - 2] + t * (mPath[3 * i + 1] - mPath[3 * i - 2]), mPath[3 * i - 1] + t * (mPath[3 * i + 2] - mPath[3 * i - 1]));
+    }
+    private void calculateValue(float f) {
         if (mValues == null || mValues.length == 0) return;
         if (mValues.length == 1) { mAnimated = mValues[0]; return; }
         float scaled = f * (mValues.length - 1);
@@ -65,7 +83,8 @@ public class PropertyValuesHolder implements Cloneable {
     private void bind(Object target) {
         if (mBoundClass == target.getClass() || mProperty != null || mName == null) return;
         mBoundClass = target.getClass();
-        Class<?> t = mType == Float.class ? float.class : mType == Integer.class ? int.class : mType;
+        Class<?> t = mConverter != null && mConverter.getTargetType() != null ? mConverter.getTargetType() : mType;
+        t = t == Float.class ? float.class : t == Integer.class ? int.class : t;
         mSetter = find(mBoundClass, setterName("set", mName), t);
         if (mSetter == null && t == float.class) mSetter = find(mBoundClass, setterName("set", mName), Float.class);
         if (mSetter == null && t == int.class) mSetter = find(mBoundClass, setterName("set", mName), Integer.class);
@@ -74,7 +93,7 @@ public class PropertyValuesHolder implements Cloneable {
     }
     @SuppressWarnings("unchecked")
     void setupStart(Object target) {
-        if (target == null || mValues == null || mValues.length != 1) return;
+        if (target == null || mPath != null || mConverter != null || mValues == null || mValues.length != 1) return;
         Object start = null;
         try {
             if (mProperty != null) start = mProperty.get(target);
@@ -90,6 +109,23 @@ public class PropertyValuesHolder implements Cloneable {
             else { bind(target); if (mSetter != null) mSetter.invoke(target, mAnimated); }
         } catch (Exception e) { android.util.Log.w("PropertyValuesHolder", "cannot set " + mName + " on " + target.getClass().getName(), e); }
     }
+    /*
+     * A holder whose values are converted before they are set, and one that follows a path, as Android's: its points
+     * (PointF) converted to the property's type. AndroidX's transitions (ChangeBounds, ChangeTransform, ArcMotion) animate a
+     * view's position along a path so, and these answered null: 99 of 205 apps (stubaudit, 2026-11-23).
+     */
+    public static PropertyValuesHolder ofObject(Property p, TypeConverter c, TypeEvaluator e, Object... v) { PropertyValuesHolder h = ofObject(p, e, v); h.mConverter = c; return h; }
+    public static PropertyValuesHolder ofObject(Property p, TypeConverter c, android.graphics.Path path) { return onPath(new PropertyValuesHolder(p), c, path); }
+    public static PropertyValuesHolder ofObject(String name, TypeConverter c, android.graphics.Path path) { return onPath(new PropertyValuesHolder(name), c, path); }
+    static PropertyValuesHolder onPath(PropertyValuesHolder h, TypeConverter c, android.graphics.Path path) {
+        h.mPath = path.approximate(0.5f);
+        h.mType = android.graphics.PointF.class;
+        h.mConverter = c;
+        return h;
+    }
+    public void setConverter(TypeConverter c) { mConverter = c; }
+    /* The type of the values before they are converted. */
+    public Class getValueType() { return mType; }
     @Override public PropertyValuesHolder clone() { try { PropertyValuesHolder h = (PropertyValuesHolder) super.clone(); h.mValues = mValues == null ? null : mValues.clone(); return h; } catch (CloneNotSupportedException e) { throw new AssertionError(); } }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static android.animation.PropertyValuesHolder ofMultiFloat(java.lang.String p0, android.animation.TypeConverter p1, android.animation.TypeEvaluator p2, android.animation.Keyframe[] p3) { return null; }
@@ -99,12 +135,7 @@ public class PropertyValuesHolder implements Cloneable {
     public static android.animation.PropertyValuesHolder ofMultiInt(java.lang.String p0, android.animation.TypeConverter p1, android.animation.TypeEvaluator p2, java.lang.Object[] p3) { return null; }
     public static android.animation.PropertyValuesHolder ofMultiInt(java.lang.String p0, android.graphics.Path p1) { return null; }
     public static android.animation.PropertyValuesHolder ofMultiInt(java.lang.String p0, int[][] p1) { return null; }
-    public static android.animation.PropertyValuesHolder ofObject(android.util.Property p0, android.animation.TypeConverter p1, android.animation.TypeEvaluator p2, java.lang.Object[] p3) { return null; }
-    public static android.animation.PropertyValuesHolder ofObject(android.util.Property p0, android.animation.TypeConverter p1, android.graphics.Path p2) { return null; }
-    public static android.animation.PropertyValuesHolder ofObject(java.lang.String p0, android.animation.TypeConverter p1, android.graphics.Path p2) { return null; }
     public void getPropertyValues(android.animation.PropertyValuesHolder.PropertyValues p0) {}
-    public java.lang.Class getValueType() { return null; }
-    public void setConverter(android.animation.TypeConverter p0) {}
     public void setKeyframes(android.animation.Keyframe[] p0) {}
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write

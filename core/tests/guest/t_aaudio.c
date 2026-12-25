@@ -1,7 +1,9 @@
 /*
  * AAudio as an app that decodes its own sound uses it: libaaudio.so opened by
- * name and its functions looked up, as Spotify's native core does. Run by
- * core/tests/mg_tests.c, which reads the results t_aaudio_run fills in.
+ * name and its functions looked up, as Spotify's native core does; and the
+ * OpenSL ES way its Oboe takes where AAudio is not chosen. Run by
+ * core/tests/mg_tests.c, which reads the results t_aaudio_run and
+ * t_opensl_oboe_run fill in.
  */
 #include <stdint.h>
 
@@ -166,5 +168,182 @@ int t_aaudio_run(int *r)
         closeStream(s);
     }
     r[19] = !strcmp(resultToText(-885), "AAUDIO_ERROR_TIMEOUT");
+    return 1;
+}
+
+/*
+ * OpenSL ES as Oboe 1.9's AudioOutputStreamOpenSLES drives it on an Android of API 28 or later, which is Spotify's way where
+ * its native code is told 28 (under ART): libOpenSLES.so opened by name and slCreateEngine and the interface IDs looked up
+ * in it (EngineOpenSLES::linkOpenSLES); a stereo float player of 44.1 kHz on a queue of two buffers, its configuration asked
+ * for as required; the performance mode and the stream type set before Realize and the mode asked back after it
+ * (updateStreamParameters: from API 28 on, a failure there ends the stream's open); then one buffer given at the start and
+ * one from each callback (requestStart, processBufferCallback), the play state set, stopped and the queue cleared, and the
+ * player paused and destroyed (close).
+ */
+typedef const struct SLObjectItf_ *const *SLObjectItf;
+struct SLObjectItf_ {
+    uint32_t (*Realize)(SLObjectItf, uint32_t);
+    uint32_t (*Resume)(SLObjectItf, uint32_t);
+    uint32_t (*GetState)(SLObjectItf, uint32_t *);
+    uint32_t (*GetInterface)(SLObjectItf, const void *, void *);
+    void *RegisterCallback, *AbortAsyncOperation;
+    void (*Destroy)(SLObjectItf);
+};
+typedef const struct SLEngineItf_ *const *SLEngineItf;
+struct SLEngineItf_ {
+    void *CreateLEDDevice, *CreateVibraDevice;
+    uint32_t (*CreateAudioPlayer)(SLEngineItf, SLObjectItf *, void *, void *, uint32_t, const void *, const uint32_t *);
+    void *CreateAudioRecorder, *CreateMidiPlayer, *CreateListener, *Create3DGroup;
+    uint32_t (*CreateOutputMix)(SLEngineItf, SLObjectItf *, uint32_t, const void *, const uint32_t *);
+};
+typedef const struct SLPlayItf_ *const *SLPlayItf;
+struct SLPlayItf_ {
+    uint32_t (*SetPlayState)(SLPlayItf, uint32_t);
+    uint32_t (*GetPlayState)(SLPlayItf, uint32_t *);
+    uint32_t (*GetDuration)(SLPlayItf, uint32_t *);
+    uint32_t (*GetPosition)(SLPlayItf, uint32_t *);
+};
+typedef const struct SLQueueItf_ *const *SLQueueItf;
+typedef struct { uint32_t count, index; } sl_queue_state;
+struct SLQueueItf_ {
+    uint32_t (*Enqueue)(SLQueueItf, const void *, uint32_t);
+    uint32_t (*Clear)(SLQueueItf);
+    uint32_t (*GetState)(SLQueueItf, sl_queue_state *);
+    uint32_t (*RegisterCallback)(SLQueueItf, void (*)(SLQueueItf, void *), void *);
+};
+typedef const struct SLConfigItf_ *const *SLConfigItf;
+struct SLConfigItf_ {
+    uint32_t (*SetConfiguration)(SLConfigItf, const char *, const void *, uint32_t);
+    uint32_t (*GetConfiguration)(SLConfigItf, const char *, uint32_t *, void *);
+};
+
+enum { SL_FRAMES = 192 };
+static float g_sl_buf[2][SL_FRAMES * 2];
+static volatile int g_sl_calls, g_sl_index, g_sl_failed, g_sl_slow, g_sl_inside;
+
+/* Oboe's processBufferCallback: the app's callback fills the next of its buffers, which is queued. (g_sl_slow: it takes 30 ms.) */
+static void sl_fill(SLQueueItf queue, void *context)
+{
+    float *b = g_sl_buf[g_sl_index];
+    int i;
+    (void)context;
+    if (g_sl_slow) {
+        g_sl_inside = 1;
+        usleep(30000);
+    }
+    for (i = 0; i < SL_FRAMES * 2; i++) b[i] = 0.25f;
+    g_sl_index ^= 1;
+    if ((*queue)->Enqueue(queue, b, sizeof(g_sl_buf[0])) != 0) g_sl_failed++;
+    g_sl_calls++;
+    g_sl_inside = 0;
+}
+
+/*
+ * r[0]  libOpenSLES.so opened, slCreateEngine and the IDs found (1)     r[1]  the step of the stream's open that failed (0)
+ * r[2]  the performance mode's size, asked with no value (4)           r[3]  the stream type told back (3, media)
+ * r[4]  the mode asked with 2 bytes of room (7, buffer insufficient)   r[5]  a key a player does not have (2)
+ * r[6]  a performance mode that is none (2)                            r[7]  buffers queued at the start (0)
+ * r[8]  SetPlayState(PLAYING) (0)                                       r[9]  callbacks in 300 ms
+ * r[10] Enqueues refused (0)                                            r[11] the position moved on (1)
+ * r[12] callbacks after the stop, in 100 ms                             r[13] buffers queued after the stop and Clear (0)
+ * r[14] destroyed while playing, inside a callback of 30 ms: still inside it when Destroy returned (0, as Android's waits)
+ * r[15] callbacks begun after Destroy returned, in 100 ms (0)
+ */
+#define SL_STEP(n, ok) do { if (!r[1] && !(ok)) r[1] = (n); } while (0)
+int t_opensl_oboe_run(int *r)
+{
+    void *lib = dlopen("libOpenSLES.so", 2);
+    uint32_t (*create)(SLObjectItf *, uint32_t, const void *, uint32_t, const void *, const uint32_t *) = 0;
+    const void *const *iid_engine = 0, *const *iid_play = 0, *const *iid_queue = 0, *const *iid_simple = 0, *const *iid_config = 0;
+    SLObjectItf engine_object = 0, mix = 0, player = 0;
+    SLEngineItf engine = 0;
+    SLPlayItf play = 0;
+    SLQueueItf queue = 0;
+    SLConfigItf config = 0;
+    sl_queue_state st;
+    const void *ids[2];
+    uint32_t required[2] = { 1, 1 }, mode = 3, type = 3, told = 0, size = 0, ms = 0;
+    /* SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE of two; SL_ANDROID_DATAFORMAT_PCM_EX: stereo, 44.1 kHz in millihertz, 32 bits in
+       32, front left and right, little-endian, float; SL_DATALOCATOR_OUTPUTMIX and the mix, a pointer after a 32-bit type */
+    uint32_t locator[2] = { 0x800007BDu, 2 }, format[8] = { 4, 2, 44100000, 32, 32, 3, 2, 3 };
+    struct { uint32_t type; SLObjectItf mix; } out_locator = { 4, 0 };
+    void *source[2], *sink[2];
+    int i, before;
+    for (i = 0; i < 16; i++) r[i] = -1;
+    r[1] = 0;
+    if (!lib) return 0;
+    r[0] = LOOK(create, "slCreateEngine") && LOOK(iid_engine, "SL_IID_ENGINE") && LOOK(iid_play, "SL_IID_PLAY") &&
+           LOOK(iid_queue, "SL_IID_BUFFERQUEUE") && LOOK(iid_simple, "SL_IID_ANDROIDSIMPLEBUFFERQUEUE") &&
+           LOOK(iid_config, "SL_IID_ANDROIDCONFIGURATION");
+    if (!r[0]) return 0;
+    source[0] = locator;
+    source[1] = format;
+    sink[0] = &out_locator;
+    sink[1] = 0;
+    ids[0] = *iid_queue;
+    ids[1] = *iid_config;
+    SL_STEP(1, create(&engine_object, 0, 0, 0, 0, 0) == 0 && engine_object);
+    SL_STEP(2, (*engine_object)->Realize(engine_object, 0) == 0);
+    SL_STEP(3, (*engine_object)->GetInterface(engine_object, *iid_engine, &engine) == 0 && engine);
+    SL_STEP(4, (*engine)->CreateOutputMix(engine, &mix, 0, 0, 0) == 0 && mix);
+    SL_STEP(5, (*mix)->Realize(mix, 0) == 0);
+    out_locator.mix = mix;
+    SL_STEP(6, (*engine)->CreateAudioPlayer(engine, &player, source, sink, 2, ids, required) == 0 && player);
+    SL_STEP(7, (*player)->GetInterface(player, *iid_config, &config) == 0 && config);
+    SL_STEP(8, (*config)->SetConfiguration(config, "androidPerformanceMode", &mode, sizeof(mode)) == 0);
+    SL_STEP(9, (*config)->SetConfiguration(config, "androidPlaybackStreamType", &type, sizeof(type)) == 0);
+    SL_STEP(10, (*player)->Realize(player, 0) == 0);
+    SL_STEP(11, (*player)->GetInterface(player, *iid_play, &play) == 0 && play);
+    SL_STEP(12, (*player)->GetInterface(player, *iid_simple, &queue) == 0 && queue);
+    SL_STEP(13, (*queue)->RegisterCallback(queue, sl_fill, 0) == 0);
+    size = sizeof(told);
+    SL_STEP(14, (*config)->GetConfiguration(config, "androidPerformanceMode", &size, &told) == 0 && told == 3 && size == 4);
+    if (r[1]) return 1;
+    size = 0;
+    r[2] = (*config)->GetConfiguration(config, "androidPerformanceMode", &size, 0) == 0 ? (int)size : -2;
+    size = sizeof(told);
+    told = 99;
+    r[3] = (*config)->GetConfiguration(config, "androidPlaybackStreamType", &size, &told) == 0 ? (int)told : -2;
+    size = 2;
+    r[4] = (int)(*config)->GetConfiguration(config, "androidPerformanceMode", &size, &told);
+    size = sizeof(told);
+    r[5] = (int)(*config)->GetConfiguration(config, "androidRecordingPreset", &size, &told);
+    mode = 9;
+    r[6] = (int)(*config)->SetConfiguration(config, "androidPerformanceMode", &mode, sizeof(mode));
+
+    /* requestStart: the queue empty, one buffer given, then playing. */
+    st.count = 99;
+    (*queue)->GetState(queue, &st);
+    r[7] = (int)st.count;
+    sl_fill(queue, 0);
+    g_sl_calls = 0;
+    r[8] = (int)(*play)->SetPlayState(play, 3);
+    usleep(300000);
+    r[9] = g_sl_calls;
+    r[10] = g_sl_failed;
+    (*play)->GetPosition(play, &ms);
+    r[11] = ms > 0;
+    /* requestStop: stopped, then the queue cleared; close: paused, and the objects destroyed. */
+    (*play)->SetPlayState(play, 1);
+    (*queue)->Clear(queue);
+    before = g_sl_calls;
+    usleep(100000);
+    r[12] = g_sl_calls - before;
+    st.count = 99;
+    (*queue)->GetState(queue, &st);
+    r[13] = (int)st.count;
+    /* Played again, and destroyed while its callback runs (Oboe's close pauses first; Spotify's streams end so as it plays). */
+    sl_fill(queue, 0);
+    g_sl_slow = 1;
+    (*play)->SetPlayState(play, 3);
+    for (i = 0; i < 100 && !g_sl_inside; i++) usleep(10000);
+    (*player)->Destroy(player);
+    r[14] = g_sl_inside;
+    before = g_sl_calls;
+    usleep(100000);
+    r[15] = g_sl_calls - before - (r[14] ? 1 : 0);
+    g_sl_slow = 0;
+    (*mix)->Destroy(mix);
+    (*engine_object)->Destroy(engine_object);
     return 1;
 }

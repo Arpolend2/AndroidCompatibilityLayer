@@ -4,11 +4,11 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class EditorBoundsInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.EditorBoundsInfo.class);
     public int describeContents() { return 0; }
     public android.graphics.RectF getEditorBounds() { return (android.graphics.RectF) meglerProps.get("EditorBounds"); }
     public android.graphics.RectF getHandwritingBounds() { return (android.graphics.RectF) meglerProps.get("HandwritingBounds"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected EditorBoundsInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

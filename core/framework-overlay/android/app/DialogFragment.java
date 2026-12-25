@@ -9,10 +9,11 @@
 // This is Android's class (Android 9's), on the original's FragmentManager: show() adds the fragment with no container and
 // commits; the dialog is made by onCreateDialog, given the fragment's view if it made one, shown in onStart, hidden in
 // onStop, and dismissed with the fragment's view; dismiss() takes the fragment away again, by its back stack entry when
-// show(FragmentTransaction, String) put it on the back stack. Two things differ because the original's FragmentManager
-// differs from Android's: it does not ask a fragment for its layout inflater before onCreateView, so the dialog is made in
-// onActivityCreated where it was not made already (onGetLayoutInflater makes it too, as on Android, for whoever asks);
-// and it calls onDestroyView only for a fragment with a view, so onDestroy dismisses a dialog that is still there.
+// show(FragmentTransaction, String) put it on the back stack. The FragmentManager asks a fragment for its layout inflater
+// before onCreateView, as Android's does, so the dialog is made there (onGetLayoutInflater) and onCreateView finds it;
+// onActivityCreated still makes it where it was not made already. One thing differs because the original's
+// FragmentManager differs from Android's: it calls onDestroyView only for a fragment with a view, so onDestroy dismisses a
+// dialog that is still there.
 package android.app;
 
 import android.content.Context;

@@ -5,7 +5,7 @@ package android.content.om;
 public final class OverlayInfo implements android.content.om.CriticalOverlayInfo, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String CATEGORY_THEME = "android.theme";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.om.OverlayInfo.class);
     public static final int STATE_DISABLED = 2;
     public static final int STATE_ENABLED = 3;
     public static final int STATE_ENABLED_IMMUTABLE = 6;
@@ -45,6 +45,6 @@ public final class OverlayInfo implements android.content.om.CriticalOverlayInfo
     public int getUserId() { return (meglerProps.get("UserId") instanceof Integer ? (Integer) meglerProps.get("UserId") : 0); }
     public boolean isEnabled() { return (meglerProps.get("Enabled") instanceof Boolean ? (Boolean) meglerProps.get("Enabled") : false); }
     public boolean isFabricated() { return (meglerProps.get("Fabricated") instanceof Boolean ? (Boolean) meglerProps.get("Fabricated") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     OverlayInfo() { this((android.os.Parcel) null); }
 }

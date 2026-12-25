@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class LocaleConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.LocaleConfig.class);
     public static final int STATUS_NOT_SPECIFIED = 1;
     public static final int STATUS_PARSING_FAILED = 2;
     public static final int STATUS_SUCCESS = 0;
@@ -20,6 +20,6 @@ public class LocaleConfig implements android.os.Parcelable {
     public int getStatus() { return (meglerProps.get("Status") instanceof Integer ? (Integer) meglerProps.get("Status") : 0); }
     public android.os.LocaleList getSupportedLocales() { return (android.os.LocaleList) meglerProps.get("SupportedLocales"); }
     public boolean isSameLocaleConfig(android.app.LocaleConfig p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     LocaleConfig() { this((android.content.Context) null); }
 }

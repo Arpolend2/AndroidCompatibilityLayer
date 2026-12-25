@@ -2,6 +2,7 @@
 
 #include "player/PhoneState.h"
 
+#include "player/NetworkState.h"
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
@@ -228,6 +229,8 @@ void tell() {
     }
     tellBattery();
     tellCellular();
+    // The network itself, for an app's ConnectivityManager: whether there is one, how far it reaches, Wi-Fi or cellular, metered.
+    networkState::watch();
     try {
         winrt::Windows::Networking::Connectivity::NetworkInformation::NetworkStatusChanged([](auto&&) { tellCellular(); });
     } catch (const winrt::hresult_error& e) {

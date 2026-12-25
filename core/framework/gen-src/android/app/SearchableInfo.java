@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SearchableInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.SearchableInfo.class);
     public static android.app.SearchableInfo getActivityMetaData(android.content.Context p0, android.content.pm.ActivityInfo p1, int p2) { return new SearchableInfo(); }
     public boolean autoUrlDetect() { return false; }
     public int describeContents() { return 0; }
@@ -39,17 +39,17 @@ public final class SearchableInfo implements android.os.Parcelable {
     public boolean shouldRewriteQueryFromText() { return false; }
     public boolean useBadgeIcon() { return false; }
     public boolean useBadgeLabel() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SearchableInfo() {}
     public static class ActionKeyInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.SearchableInfo.ActionKeyInfo.class);
         public int describeContents() { return 0; }
         public int getKeyCode() { return (meglerProps.get("KeyCode") instanceof Integer ? (Integer) meglerProps.get("KeyCode") : 0); }
         public java.lang.String getQueryActionMsg() { return (java.lang.String) meglerProps.get("QueryActionMsg"); }
         public java.lang.String getSuggestActionMsg() { return (java.lang.String) meglerProps.get("SuggestActionMsg"); }
         public java.lang.String getSuggestActionMsgColumn() { return (java.lang.String) meglerProps.get("SuggestActionMsgColumn"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected ActionKeyInfo() {}
     }
 }

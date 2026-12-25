@@ -52,8 +52,8 @@ public class FrameLayout extends ViewGroup {
         return new LayoutParams(p);
     }
     @Override public CharSequence getAccessibilityClassName() { return FrameLayout.class.getName(); }
-    int getPaddingLeftWithForeground() { return getPaddingLeft(); }
-    int getPaddingRightWithForeground() { return getPaddingRight(); }
+    int getPaddingLeftWithForeground() { return mPaddingLeft; }
+    int getPaddingRightWithForeground() { return mPaddingRight; }
     @Override protected void onMeasure(int ws, int hs) {
         int count = getChildCount();
         boolean measureMatchParent = MeasureSpec.getMode(ws) != MeasureSpec.EXACTLY || MeasureSpec.getMode(hs) != MeasureSpec.EXACTLY;
@@ -70,8 +70,8 @@ public class FrameLayout extends ViewGroup {
                 if (measureMatchParent && (lp.width == LayoutParams.MATCH_PARENT || lp.height == LayoutParams.MATCH_PARENT)) mMatchParentChildren.add(c);
             }
         }
-        maxW += getPaddingLeft() + getPaddingRight();
-        maxH += getPaddingTop() + getPaddingBottom();
+        maxW += mPaddingLeft + mPaddingRight;
+        maxH += mPaddingTop + mPaddingBottom;
         maxH = Math.max(maxH, getSuggestedMinimumHeight());
         maxW = Math.max(maxW, getSuggestedMinimumWidth());
         if (getForeground() != null) { maxH = Math.max(maxH, getForeground().getMinimumHeight()); maxW = Math.max(maxW, getForeground().getMinimumWidth()); }
@@ -80,11 +80,11 @@ public class FrameLayout extends ViewGroup {
             for (View c : mMatchParentChildren) {
                 MarginLayoutParams lp = (MarginLayoutParams) c.getLayoutParams();
                 int cws = lp.width == LayoutParams.MATCH_PARENT
-                    ? MeasureSpec.makeMeasureSpec(Math.max(0, getMeasuredWidth() - getPaddingLeft() - getPaddingRight() - lp.leftMargin - lp.rightMargin), MeasureSpec.EXACTLY)
-                    : getChildMeasureSpec(ws, getPaddingLeft() + getPaddingRight() + lp.leftMargin + lp.rightMargin, lp.width);
+                    ? MeasureSpec.makeMeasureSpec(Math.max(0, getMeasuredWidth() - mPaddingLeft - mPaddingRight - lp.leftMargin - lp.rightMargin), MeasureSpec.EXACTLY)
+                    : getChildMeasureSpec(ws, mPaddingLeft + mPaddingRight + lp.leftMargin + lp.rightMargin, lp.width);
                 int chs = lp.height == LayoutParams.MATCH_PARENT
-                    ? MeasureSpec.makeMeasureSpec(Math.max(0, getMeasuredHeight() - getPaddingTop() - getPaddingBottom() - lp.topMargin - lp.bottomMargin), MeasureSpec.EXACTLY)
-                    : getChildMeasureSpec(hs, getPaddingTop() + getPaddingBottom() + lp.topMargin + lp.bottomMargin, lp.height);
+                    ? MeasureSpec.makeMeasureSpec(Math.max(0, getMeasuredHeight() - mPaddingTop - mPaddingBottom - lp.topMargin - lp.bottomMargin), MeasureSpec.EXACTLY)
+                    : getChildMeasureSpec(hs, mPaddingTop + mPaddingBottom + lp.topMargin + lp.bottomMargin, lp.height);
                 c.measure(cws, chs);
             }
         }
@@ -92,7 +92,7 @@ public class FrameLayout extends ViewGroup {
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) { layoutChildren(l, t, r, b, false); }
     void layoutChildren(int left, int top, int right, int bottom, boolean forceLeftGravity) {
         int count = getChildCount();
-        int pl = getPaddingLeft(), pr = right - left - getPaddingRight(), pt = getPaddingTop(), pb = bottom - top - getPaddingBottom();
+        int pl = mPaddingLeft, pr = right - left - mPaddingRight, pt = mPaddingTop, pb = bottom - top - mPaddingBottom;
         for (int i = 0; i < count; i++) {
             View c = getChildAt(i);
             if (c.getVisibility() == GONE) continue;

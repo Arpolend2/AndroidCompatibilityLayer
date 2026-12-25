@@ -4,13 +4,13 @@ package android.hardware.lights;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class LightState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.lights.LightState.class);
     public LightState(int p0) {}
     public LightState(int p0, int p1) {}
     public int describeContents() { return 0; }
     public int getColor() { return (meglerProps.get("Color") instanceof Integer ? (Integer) meglerProps.get("Color") : 0); }
     public int getPlayerId() { return (meglerProps.get("PlayerId") instanceof Integer ? (Integer) meglerProps.get("PlayerId") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     LightState() { this((int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

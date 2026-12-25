@@ -4,7 +4,7 @@ package android.service.chooser;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ChooserTarget implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.chooser.ChooserTarget.class);
     public ChooserTarget(java.lang.CharSequence p0, android.graphics.drawable.Icon p1, float p2, android.content.ComponentName p3, android.os.Bundle p4) {}
     public int describeContents() { return 0; }
     public android.content.ComponentName getComponentName() { return (android.content.ComponentName) meglerProps.get("ComponentName"); }
@@ -12,6 +12,6 @@ public final class ChooserTarget implements android.os.Parcelable {
     public android.os.Bundle getIntentExtras() { return (android.os.Bundle) meglerProps.get("IntentExtras"); }
     public float getScore() { return (meglerProps.get("Score") instanceof Float ? (Float) meglerProps.get("Score") : 0f); }
     public java.lang.CharSequence getTitle() { return (java.lang.CharSequence) meglerProps.get("Title"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ChooserTarget() { this((java.lang.CharSequence) null, (android.graphics.drawable.Icon) null, (float) 0f, (android.content.ComponentName) null, (android.os.Bundle) null); }
 }

@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class NetworkRegistrationInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.NetworkRegistrationInfo.class);
     public static final int DOMAIN_CS = 1;
     public static final int DOMAIN_CS_PS = 3;
     public static final int DOMAIN_PS = 2;
@@ -69,7 +69,7 @@ public final class NetworkRegistrationInfo implements android.os.Parcelable {
     public void setNrState(int p0) { meglerProps.put("NrState", Integer.valueOf(p0)); }
     public void setRoamingType(int p0) { meglerProps.put("RoamingType", Integer.valueOf(p0)); }
     public void updateNrState() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     NetworkRegistrationInfo() { this((android.telephony.NetworkRegistrationInfo) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,7 +4,7 @@ package android.net.wifi.p2p;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WifiP2pDeviceList implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.p2p.WifiP2pDeviceList.class);
     public WifiP2pDeviceList() {}
     public WifiP2pDeviceList(android.net.wifi.p2p.WifiP2pDeviceList p0) {}
     public WifiP2pDeviceList(java.util.ArrayList p0) {}
@@ -20,5 +20,5 @@ public class WifiP2pDeviceList implements android.os.Parcelable {
     public void updateGroupCapability(java.lang.String p0, int p1) {}
     public void updateStatus(java.lang.String p0, int p1) {}
     public void updateSupplicantDetails(android.net.wifi.p2p.WifiP2pDevice p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

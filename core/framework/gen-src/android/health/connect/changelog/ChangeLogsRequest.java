@@ -4,11 +4,11 @@ package android.health.connect.changelog;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ChangeLogsRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.health.connect.changelog.ChangeLogsRequest.class);
     public int describeContents() { return 0; }
     public int getPageSize() { return (meglerProps.get("PageSize") instanceof Integer ? (Integer) meglerProps.get("PageSize") : 0); }
     public java.lang.String getToken() { return (java.lang.String) meglerProps.get("Token"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ChangeLogsRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

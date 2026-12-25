@@ -4,7 +4,7 @@ package android.view;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ContentInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.ContentInfo.class);
     public static final int FLAG_CONVERT_TO_PLAIN_TEXT = 1;
     public static final int SOURCE_APP = 0;
     public static final int SOURCE_AUTOFILL = 4;
@@ -20,7 +20,7 @@ public final class ContentInfo implements android.os.Parcelable {
     public int getSource() { return (meglerProps.get("Source") instanceof Integer ? (Integer) meglerProps.get("Source") : 0); }
     public android.util.Pair partition(java.util.function.Predicate p0) { return null; }
     public void releasePermissions() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ContentInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -266,11 +266,40 @@ static void test_pending_state(void)
     mg_bluetooth_end();
 }
 
+/*
+ * A radio Windows is slow to say (the stand-in answers 1.5 seconds after it is asked): the first query waits half a second
+ * and is told nothing known, the next is told so at once, and the answer comes as a STATE event, after which the queries
+ * have it -- where the radio's state waited for the shell's answer, as long as Windows took (GitHub issue 61).
+ */
+static void test_state_soon(void)
+{
+    megler_bluetooth_event *e;
+    u64 t0, waited, again;
+    mg_bluetooth_standin_slow(1500);
+    t0 = mg_time_monotonic_ns();
+    CHECK_INT(mg_bluetooth_state_soon(), -1);
+    waited = (mg_time_monotonic_ns() - t0) / 1000000ull;
+    t0 = mg_time_monotonic_ns();
+    CHECK_INT(mg_bluetooth_state_soon(), -1);
+    again = (mg_time_monotonic_ns() - t0) / 1000000ull;
+    say("  the radio not yet said: the first query waited %d ms, the next %d ms", (int)waited, (int)again);
+    CHECK(waited >= 400 && waited < 1200 && again < 100);
+    e = next_kind(MEGLER_BT_EVENT_STATE, 5000);
+    CHECK(e != NULL && e->value == MEGLER_BT_RADIO_ON && e->name && !strcmp(e->name, "Test Radio"));
+    if (e) mg_bluetooth_free(e);
+    CHECK_INT(mg_bluetooth_state_soon(), MEGLER_BT_RADIO_ON);
+    mg_bluetooth_standin_slow(0);
+}
+
 int mg_bluetooth_tests_run(mg_test_sink sink, void *user, int *checks)
 {
     t_checks = t_failed = 0;
     t_sink = sink;
     t_sink_user = user;
+    mg_bluetooth_standin_reset();
+    mg_bluetooth_set_host(mg_bluetooth_standin());
+    test_state_soon();
+    /* (Again as an app starts: the shell not yet asked.) */
     mg_bluetooth_standin_reset();
     mg_bluetooth_set_host(mg_bluetooth_standin());
     test_state();

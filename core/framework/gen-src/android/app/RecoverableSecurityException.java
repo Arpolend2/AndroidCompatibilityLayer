@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RecoverableSecurityException extends java.lang.SecurityException implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.RecoverableSecurityException.class);
     public RecoverableSecurityException(android.os.Parcel p0) { super(); }
     public RecoverableSecurityException(java.lang.Throwable p0, java.lang.CharSequence p1, android.app.RemoteAction p2) { super(); }
     public int describeContents() { return 0; }
@@ -12,7 +12,7 @@ public final class RecoverableSecurityException extends java.lang.SecurityExcept
     public java.lang.CharSequence getUserMessage() { return (java.lang.CharSequence) meglerProps.get("UserMessage"); }
     public void showAsDialog(android.app.Activity p0) {}
     public void showAsNotification(android.content.Context p0, java.lang.String p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     RecoverableSecurityException() { this((android.os.Parcel) null); }
     public static class LocalDialog extends android.app.DialogFragment {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

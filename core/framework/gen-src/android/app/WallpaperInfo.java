@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WallpaperInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.WallpaperInfo.class);
     public WallpaperInfo(android.content.Context p0, android.content.pm.ResolveInfo p1) {}
     public int describeContents() { return 0; }
     public void dump(android.util.Printer p0, java.lang.String p1) {}
@@ -25,6 +25,6 @@ public final class WallpaperInfo implements android.os.Parcelable {
     public boolean shouldUseDefaultUnfoldTransition() { return false; }
     public boolean supportsAmbientMode() { return false; }
     public boolean supportsMultipleDisplays() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     WallpaperInfo() { this((android.content.Context) null, (android.content.pm.ResolveInfo) null); }
 }

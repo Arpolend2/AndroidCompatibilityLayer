@@ -4,7 +4,7 @@ package android.app.sdksandbox;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class LoadSdkException extends java.lang.Exception implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.sdksandbox.LoadSdkException.class);
     public LoadSdkException(int p0, java.lang.String p1) { super(); }
     public LoadSdkException(int p0, java.lang.String p1, java.lang.Throwable p2) { super(); }
     public LoadSdkException(int p0, java.lang.String p1, java.lang.Throwable p2, android.os.Bundle p3) { super(); }
@@ -12,6 +12,6 @@ public final class LoadSdkException extends java.lang.Exception implements andro
     public int describeContents() { return 0; }
     public android.os.Bundle getExtraInformation() { return (android.os.Bundle) meglerProps.get("ExtraInformation"); }
     public int getLoadSdkErrorCode() { return (meglerProps.get("LoadSdkErrorCode") instanceof Integer ? (Integer) meglerProps.get("LoadSdkErrorCode") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     LoadSdkException() { this((int) 0, (java.lang.String) null); }
 }

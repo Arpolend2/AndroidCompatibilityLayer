@@ -3,12 +3,15 @@
 // (ui/SeparateApps.h); above them, Update All when some were made by another Megler; Install APK, the floating action
 // button.
 #include "pch.h"
+#include "shell/Arm64Runtime.h"
 
 #include "library/Library.h"
 #include "shell/AppPackage.h"
 #include "shell/BundledApks.h"
 #include "shell/OwnUpdate.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
+#include "ui/AfterUpdate.h"
 #include "ui/AppShell.h"
 #include "ui/Components.h"
 #include "ui/GooglePlay.h"
@@ -17,6 +20,8 @@
 
 namespace megler::app::ui {
 
+using i18n::plural;
+using i18n::t;
 using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
@@ -39,8 +44,8 @@ UIElement apkRow(const ApkEntry& entry) {
     auto middle = vstack(0);
     middle.VerticalAlignment(VerticalAlignment::Center);
     middle.Margin(ThicknessHelper::FromLengths(16, 0, 0, 0));
-    auto line = [&middle](const std::string& t, double size, Color color) {
-        auto b = text(t, size, weightNormal(), color);
+    auto line = [&middle](const std::string& words, double size, Color color) {
+        auto b = text(words, size, weightNormal(), color);
         b.TextWrapping(TextWrapping::NoWrap);
         b.TextTrimming(TextTrimming::CharacterEllipsis);
         add(middle, b);
@@ -59,10 +64,13 @@ UIElement apkRow(const ApkEntry& entry) {
         onPhone = phone.step;
         color = p.primary;
     } else if (phone.installed == separateApps::Installed::yes) {
-        onPhone = phone.outdated ? "Installed, made by Megler " + phone.version + ": to update" : std::string("Installed");
+        // (To update: made by another Megler, or its Graphics no longer what its package was made with -- shell/Graphics.h.)
+        onPhone = !phone.outdated                                         ? t("library.installed")
+                  : phone.graphics == separateApps::Graphics::asMade ? t("library.installed.otherMegler", {{"version", phone.version}})
+                                                                          : t("library.installed.graphicsChanged");
         color = phone.outdated ? p.orange : p.green;
-    } else if (phone.installed == separateApps::Installed::no && entry.report.ready()) {
-        onPhone = "Not installed";
+    } else if (phone.installed == separateApps::Installed::no && arm64Runtime::canPackage(entry)) {
+        onPhone = t("library.notInstalled");
         color = p.onSurfaceVariant;
     }
     if (!onPhone.empty()) line(onPhone, font::bodyMedium, *color);
@@ -121,7 +129,7 @@ public:
         add(otaColumn, otaBar_);
         add(otaColumn, otaDetail_);
         otaCard_ = card(otaColumn, 12, 16);
-        otaButton_ = button(otaCard_, [this] { ota::showProgress(shell_); }, ButtonKind::rounded, "Megler's download");
+        otaButton_ = button(otaCard_, [this] { ota::showProgress(shell_); }, ButtonKind::rounded, t("library.ota.download"));
         otaButton_.Margin(ThicknessHelper::FromLengths(0, 8, 0, 8));
         setVisible(otaButton_, false);
         add(column_, otaButton_);
@@ -186,7 +194,7 @@ public:
         add(column_, listHost_);
 
         // Install APK: Material's extended floating action button, at the end of the screen over the list.
-        addButton_ = fab("Install APK", glyphs::add, [this] { addApk(); });
+        addButton_ = fab(t("library.installApk"), glyphs::add, [this] { addApk(); });
         addButton_.Margin(ThicknessHelper::FromLengths(16, 16, 16, 16));
 
         Grid layers;
@@ -203,22 +211,25 @@ public:
         const bool copying = import.active && !import.name.empty();
         setVisible(importCard_, copying);
         if (copying) {
-            importTitle_.Text(hs((import.unpacking ? "Unpacking " : import.copied ? "Copying " : "Opening ") + import.name));
+            importTitle_.Text(hs(t(import.unpacking ? "library.import.unpacking" : import.copied ? "library.import.copying" : "library.import.opening",
+                                   {{"name", import.name}})));
             importBar_.Value(import.total ? double(import.copied) / double(import.total) : 0);
-            importDetail_.Text(hs(formattedByteCount(import.copied) + " of " + formattedByteCount(import.total)));
+            importDetail_.Text(hs(t("common.sizeOf", {{"done", formattedByteCount(import.copied)}, {"total", formattedByteCount(import.total)}})));
         }
         addButton_.IsEnabled(!import.active);
         const bundledApks::Progress bundled = bundledApks::progress();
         setVisible(bundledCard_, bundled.active);
         if (bundled.active) {
-            const char* doing = bundled.stage == files::Stage::copying    ? "Copying "
-                                : bundled.stage == files::Stage::flushing ? "Saving "
-                                                                          : "Checking the copy of ";
-            bundledTitle_.Text(hs(doing + bundled.what));
+            const char* doing = bundled.stage == files::Stage::copying    ? "library.bundled.copying"
+                                : bundled.stage == files::Stage::flushing ? "library.bundled.saving"
+                                                                          : "library.bundled.checking";
+            bundledTitle_.Text(hs(t(doing, {{"name", bundled.what}})));
             bundledBar_.Value(bundled.total ? double(bundled.done) / double(bundled.total) : 0);
-            bundledDetail_.Text(hs(formattedByteCount(bundled.done) + " of " + formattedByteCount(bundled.total) +
-                                   (bundled.count > 1 ? format(", copy %d of %d", bundled.index, bundled.count) : std::string()) +
-                                   ", from Megler's own package"));
+            const i18n::Values sizes = {{"done", formattedByteCount(bundled.done)},
+                                        {"total", formattedByteCount(bundled.total)},
+                                        {"index", std::to_string(bundled.index)},
+                                        {"count", std::to_string(bundled.count)}};
+            bundledDetail_.Text(hs(t(bundled.count > 1 ? "library.bundled.detailCopies" : "library.bundled.detail", sizes)));
         }
         const std::string updating = appPackage::selfUpdateVersion();
         // And why it was not installed, which went with nothing said: a Lumia 650's owner saw the card "for a second", and
@@ -231,9 +242,7 @@ public:
             updateShown_ = shown;
             // (Windows's deployment engine closed a Lumia 650's Megler 646 nine seconds after it was given 648. A few minutes,
             // as this said, were the Device Portal's, which installed Megler's updates before the engine did.)
-            updateText_.Text(hs(updating.empty() ? failed
-                                                 : "Megler " + updating + " is being installed. Windows closes Megler when it takes it, as a "
-                                                   "rule within a minute: leave the phone on, then open Megler again."));
+            updateText_.Text(hs(updating.empty() ? failed : t("library.selfUpdate.installing", {{"version", updating}})));
             updateText_.Foreground(brush(updating.empty() ? palette().error : palette().onSurface));
         }
         // (Installed, it is the card above: appPackage::selfUpdateVersion.)
@@ -241,7 +250,7 @@ public:
         const bool otaComing = coming.kind == ota::Progress::Kind::downloading, otaAwaited = coming.kind == ota::Progress::Kind::waiting;
         setVisible(otaButton_, otaComing || otaAwaited);
         if (otaComing || otaAwaited) {
-            const std::string title = otaComing ? "Downloading Megler " + coming.version : "Megler " + coming.version + " with the browser";
+            const std::string title = t(otaComing ? "library.ota.downloading" : "library.ota.browser", {{"version", coming.version}});
             if (title != otaTitleShown_) {
                 otaTitleShown_ = title;
                 otaTitle_.Text(hs(title));
@@ -250,9 +259,9 @@ public:
             if (otaComing) otaBar_.Value(coming.total ? double(coming.got) / double(coming.total) : 0);
             // (Why a file that came was not installed is the card above's to say.)
             const std::string detail =
-                otaComing ? ownUpdate::progressLine(coming.got, coming.total, coming.bytesPerSecond) + ". Tap for more, or to stop it."
-                          : (coming.state.empty() || !failed.empty() ? "Megler looks for " + coming.file + " in Pictures\\Megler" : coming.state) +
-                                ". Tap for how to get it.";
+                otaComing ? t("library.ota.tapToStop", {{"progress", ownUpdate::progressLine(coming.got, coming.total, coming.bytesPerSecond)}})
+                          : t("library.ota.tapForHow",
+                              {{"state", coming.state.empty() || !failed.empty() ? t("library.ota.looksFor", {{"file", coming.file}}) : coming.state}});
             if (detail != otaDetailShown_) {
                 otaDetailShown_ = detail;
                 otaDetail_.Text(hs(detail));
@@ -263,7 +272,10 @@ public:
         if (!working.empty() && narrow(std::wstring(workText_.Text())) != working) workText_.Text(hs(working));
 
         const unsigned generation = Library::instance().generation(), phone = separateApps::generation();
-        if (generation == generation_ && phone == phoneGeneration_) return;
+        // (And when what Update All by itself waits for changed: ui/AfterUpdate.h.)
+        const std::string waits = afterUpdate::waiting();
+        if (generation == generation_ && phone == phoneGeneration_ && waits == waitsShown_) return;
+        waitsShown_ = waits;
         generation_ = generation;
         phoneGeneration_ = phone;
         rebuildList();
@@ -273,29 +285,34 @@ private:
     void rebuildList() {
         const auto entries = Library::instance().entries();
         if (entries.empty()) {
-            auto empty = contentUnavailable(glyphs::game, "No Apps Yet",
-                                            "Pick an Android app's APK on this phone, or a bundle of split APKs (.apks, .xapk, .apkm): "
-                                            "Megler reads it where it is, tells you whether it can run here, and installs it as an "
-                                            "app of the phone's own.");
+            auto empty = contentUnavailable(glyphs::game, t("library.empty.title"), t("library.empty"));
             empty.Margin(ThicknessHelper::FromLengths(8, 64, 8, 0));
-            auto first = primaryButton("Install APK", glyphs::add, [this] { addApk(); });
+            auto first = primaryButton(t("library.installApk"), glyphs::add, [this] { addApk(); });
             first.HorizontalAlignment(HorizontalAlignment::Center);
             first.Margin(ThicknessHelper::FromLengths(0, 24, 0, 0));
             empty.Children().Append(first);
             if (Library::hasDemo()) {
                 // The package's own small app: the first thing to run on a
                 // phone, since its picture says what is right and what is not.
-                auto demo = textButton("Add the Demo", [this] { addDemo(); });
+                auto demo = textButton(t("library.addDemo"), [this] { addDemo(); });
                 demo.HorizontalAlignment(HorizontalAlignment::Center);
                 demo.Margin(ThicknessHelper::FromLengths(0, 8, 0, 0));
                 empty.Children().Append(demo);
             }
             if (Library::hasPackaged("hello.apk")) {
                 // A package built with --java: two small apps whose code is Java alone, to see such an app drawn.
-                auto java = textButton("Add the Java Test Apps", [this] { addJavaApps(); });
+                auto java = textButton(t("library.addJavaApps"), [this] { addJavaApps(); });
                 java.HorizontalAlignment(HorizontalAlignment::Center);
                 java.Margin(ThicknessHelper::FromLengths(0, 4, 0, 0));
                 empty.Children().Append(java);
+            }
+            // Apps of Megler's installed on the phone that its library lacks: moved from another phone (WP Migrate), or
+            // installed while Megler had another library (separateApps::strayCount).
+            if (const unsigned stray = separateApps::strayCount()) {
+                auto rescan = textButton(plural("library.addStray", stray), [this] { separateApps::rescanLibrary(shell_); });
+                rescan.HorizontalAlignment(HorizontalAlignment::Center);
+                rescan.Margin(ThicknessHelper::FromLengths(0, 4, 0, 0));
+                empty.Children().Append(rescan);
             }
             listHost_.Content(empty);
             return;
@@ -307,8 +324,7 @@ private:
         // Update All's coming is expected (the owner's wish, 2026-11-04).
         if (separateApps::checking()) {
             auto column = vstack(0);
-            auto line = text("Please wait: checking whether the apps installed on the phone carry this Megler…", font::bodyMedium,
-                             weightNormal(), palette().onSurfaceVariant);
+            auto line = text(t("library.checking"), font::bodyMedium, weightNormal(), palette().onSurfaceVariant);
             line.TextWrapping(TextWrapping::Wrap);
             add(column, line);
             ProgressBar bar;
@@ -324,7 +340,7 @@ private:
         // Windows refused Megler's installs for access (Megler has not got packageManagement): why and what to do, once for all
         // the apps, Update All's included -- each app's page says it too, by its Open the Package.
         if (separateApps::installsRefused()) {
-            auto warning = warningCard(appPackage::accessDeniedText("each app's page has Open the Package: Windows's own installer installs it."));
+            auto warning = warningCard(appPackage::accessDeniedText(t("library.accessDenied.each")));
             add(top, warning);
         }
         // Google Play chosen at the first start and not installed yet: said, with microG meanwhile (ui/GooglePlay.h).
@@ -338,27 +354,45 @@ private:
         const auto outdated = separateApps::outdatedIds();
         if (separateApps::working().empty() && !outdated.empty()) {
             auto column = vstack(16);
-            auto line = text(format("%u of the apps on the phone were made by another Megler. A package carries the Megler that made it: "
-                                    "Update All makes and installs each again with this one.",
-                                    unsigned(outdated.size())),
+            // (Or their Graphics changed, where Mesa's freedreno can be chosen: it goes into an app's package only while the app
+            // draws with it, shell/Graphics.h.) What Update All by itself waits for, when it waits: the battery, an app running
+            // (ui/AfterUpdate.h); the button does it at once all the same.
+            auto line = text(!waitsShown_.empty() ? waitsShown_
+                             : appPackage::mesaChoosable() ? plural("library.outdated.graphics", (long long)outdated.size())
+                                                           : plural("library.outdated", (long long)outdated.size()),
                              font::bodyMedium, weightNormal(), palette().onSurfaceVariant);
             line.TextWrapping(TextWrapping::Wrap);
             add(column, line);
-            auto update = primaryButton("Update All", glyphs::refresh, [this] { separateApps::updateAll(shell_); });
+            auto update = primaryButton(t("library.updateAll"), glyphs::refresh, [this] { separateApps::updateAll(shell_); });
             update.HorizontalAlignment(HorizontalAlignment::Right);
             add(column, update);
             auto box = card(column, 12, 16);
             box.Margin(ThicknessHelper::FromLengths(0, 8, 0, 8));
             add(top, box);
         }
+        // Apps of Megler's installed on the phone that the library has no entry of: moved from another phone with Megler's shared
+        // folder (WP Migrate installs their packages, and Megler's library stays behind), or installed while Megler had another
+        // library. They ran, but had no page here, and Update All left them out.
+        if (const unsigned stray = separateApps::strayCount(); stray && separateApps::working().empty()) {
+            auto column = vstack(16);
+            auto line = text(plural("library.stray", stray), font::bodyMedium, weightNormal(), palette().onSurfaceVariant);
+            line.TextWrapping(TextWrapping::Wrap);
+            add(column, line);
+            auto rescan = primaryButton(t("library.addToLibrary"), glyphs::add, [this] { separateApps::rescanLibrary(shell_); });
+            rescan.HorizontalAlignment(HorizontalAlignment::Right);
+            add(column, rescan);
+            auto box = card(column, 12, 16);
+            box.Margin(ThicknessHelper::FromLengths(0, 8, 0, 8));
+            add(top, box);
+        }
         if (!separateApps::listProblem().empty()) {
-            auto warning = warningCard("Megler can't tell which apps are installed: " + separateApps::listProblem());
+            auto warning = warningCard(t("library.noList", {{"why", separateApps::listProblem()}}));
             warning.Margin(ThicknessHelper::FromLengths(0, 8, 0, 8));
             add(top, warning);
 #if defined(MEGLER_XBOX)
             // On an Xbox the console's Device Portal lists them: its user name and password asked for where it wants them,
             // else the list asked for again (and what to do said once more), without an install to try first.
-            auto again = textButton(appPackage::portalWantsSignIn() ? "Sign In to the Device Portal" : "Try Again",
+            auto again = textButton(appPackage::portalWantsSignIn() ? t("portal.signIn") : t("common.tryAgain"),
                                     [this] { separateApps::requireList(shell_); });
             again.HorizontalAlignment(HorizontalAlignment::Right);
             add(top, again);
@@ -373,15 +407,15 @@ private:
         // A package built with --java, on a phone whose library already has apps in it: the same offer as on the empty page.
         const bool hasHello = std::any_of(entries.begin(), entries.end(), [](const ApkEntry& e) { return e.id == "hello.apk"; });
         if (Library::hasPackaged("hello.apk") && !hasHello) {
-            rows.push_back(button(listItem("Add the Java Test Apps", "hello, demos and gl, which the package carries", glyphs::add),
-                                  [this] { addJavaApps(); }, ButtonKind::plain, "Add the Java Test Apps"));
+            rows.push_back(button(listItem(t("library.addJavaApps"), t("library.addJavaApps.detail"), glyphs::add), [this] { addJavaApps(); },
+                                  ButtonKind::plain, t("library.addJavaApps")));
         }
         add(top, listSection("", rows));
         listHost_.Content(top);
     }
 
     void addDemo() {
-        if (!Library::instance().addDemo()) shell_.alert("Couldn't Add the Demo", "The copy into Megler's library failed.");
+        if (!Library::instance().addDemo()) shell_.alert(t("library.addDemo.failed"), t("library.copyFailed"));
         refresh();
     }
 
@@ -390,7 +424,7 @@ private:
         if (Library::hasPackaged("demos.apk")) added = Library::instance().addPackaged("demos.apk") && added;
         // (OpenGL ES from Java: a GLSurfaceView, EGL14 and EGL10.)
         if (Library::hasPackaged("gl.apk")) added = Library::instance().addPackaged("gl.apk") && added;
-        if (!added) shell_.alert("Couldn't Add the Java Test Apps", "The copy into Megler's library failed.");
+        if (!added) shell_.alert(t("library.addJavaApps.failed"), t("library.copyFailed"));
         refresh();
     }
 
@@ -398,7 +432,7 @@ private:
         std::weak_ptr<Page> weak = weak_from_this();
         shell_.importApk([this, weak](std::string id, std::string error) {
             if (!weak.lock()) return;
-            if (!error.empty()) shell_.alert("Couldn't Install This APK", error);
+            if (!error.empty()) shell_.alert(t("install.failed"), error);
             refresh();
         });
         refresh();
@@ -429,6 +463,7 @@ private:
     TextBlock workText_{nullptr};
     Button addButton_{nullptr};
     unsigned generation_ = 0, phoneGeneration_ = 0;
+    std::string waitsShown_; // what Update All by itself waited for when the list was built
 };
 
 } // namespace

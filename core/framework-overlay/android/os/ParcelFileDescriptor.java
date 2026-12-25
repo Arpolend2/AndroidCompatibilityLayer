@@ -3,7 +3,8 @@
 //  - dup(FileDescriptor), dup() and fromFd(int) make a descriptor of their own (Os.dup), and the result owns it: close()
 //    closes that copy, and the original stays as it was. The original's wrapped the same descriptor and owned nothing.
 //  - adoptFd(int) takes the descriptor over: close() closes it.
-//  - detachFd() gives the number away: close() no longer closes it.
+//  - detachFd() gives the number away: close() no longer closes it, nor does the stream open() made it with (its
+//    FileDescriptor object holds -1 from then on), whose finalizer closed it when the stream was collected.
 //
 // Why. Code duplicates a descriptor and then closes its own: GeckoView's GeckoRuntime.startCrashHelper (Firefox 152)
 // makes two socket pairs with Os.socketpair, wraps each end with ParcelFileDescriptor.dup, closes the four originals,
@@ -18,6 +19,14 @@
 //
 // And the file it was opened from is said (meglerFile), for android.content.res.loader.ResourcesProvider.loadFromApk, which
 // opens an APK by its descriptor: Google Play services' modules' resources.
+//
+// And getStatSize() asks the descriptor (Os.fstat), as Android's: the size of a regular file or a link, -1 of anything else
+// (a socket, a pipe) or of a descriptor that cannot be asked. It was the length of the file open() was given, and -1 for
+// every descriptor made another way (dup, fromFd, adoptFd, one read from a Parcel), whatever it was a descriptor of.
+// AssetFileDescriptor.getLength() goes by it (see there: Files by Google's copies).
+//
+// And fromSocket and fromDatagramSocket give a duplicate of the socket's descriptor, as Android 10 and later do; they gave null
+// (Facebook Lite, see there).
 //
 // Everything else is the original's, unchanged.
 package android.os;
@@ -59,6 +68,11 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
             return new ParcelFileDescriptor(raf.getFD(), raf, f);
         } catch (FileNotFoundException e) { throw e; } catch (IOException e) { throw new FileNotFoundException(e.toString()); }
     }
+    /** Megler: the FileDescriptor object made to hold no descriptor (-1), the number given away. */
+    private static void meglerForget(FileDescriptor f) {
+        try { meglerDescriptorField().setInt(f, -1); }
+        catch (ReflectiveOperationException e) { throw new IllegalStateException("File descriptor access is unavailable", e); }
+    }
     /** Megler: a FileDescriptor object for a descriptor number. */
     private static java.lang.reflect.Field meglerDescriptorField() throws ReflectiveOperationException {
         java.lang.reflect.Field field;
@@ -67,7 +81,7 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
         field.setAccessible(true);
         return field;
     }
-    private static FileDescriptor meglerOf(int fd) {
+    static FileDescriptor meglerOf(int fd) {
         FileDescriptor f = new FileDescriptor();
         try { meglerDescriptorField().setInt(f, fd); }
         catch (ReflectiveOperationException e) { throw new IllegalStateException("File descriptor access is unavailable", e); }
@@ -94,6 +108,27 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
     }
     public static ParcelFileDescriptor dup(FileDescriptor fd) throws IOException { return meglerDup(fd, null); }
     public static ParcelFileDescriptor fromFd(int fd) throws IOException { return meglerDup(meglerOf(fd), null); }
+    /*
+     * A socket's descriptor, a duplicate of its own (libcore's getFileDescriptor$), as Android's: the socket keeps its own. They
+     * were null, and Facebook Lite's early socket ("Failed to get fd from EarlySocket") left its first activity waiting for
+     * good from its second start on.
+     */
+    public static ParcelFileDescriptor fromSocket(java.net.Socket socket) { return meglerSocketDup(socket, java.net.Socket.class); }
+    public static ParcelFileDescriptor fromDatagramSocket(java.net.DatagramSocket socket) { return meglerSocketDup(socket, java.net.DatagramSocket.class); }
+    private static ParcelFileDescriptor meglerSocketDup(Object socket, Class<?> c) {
+        FileDescriptor fd;
+        try {
+            fd = (FileDescriptor) c.getMethod("getFileDescriptor$").invoke(socket);
+        } catch (ReflectiveOperationException e) {
+            android.util.Log.w("Megler", "Could not obtain socket file descriptor", e);
+            return null;
+        }
+        try {
+            return fd != null && fd.valid() ? dup(fd) : null;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
     public static ParcelFileDescriptor adoptFd(int fd) { FileDescriptor f = meglerOf(fd); return new ParcelFileDescriptor(f, meglerCloser(f), null); }
     public static ParcelFileDescriptor[] createPipe() throws IOException {
         if (megler.SharedMicrogFdTransport.available()) {
@@ -128,6 +163,10 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
         int fd = getFd();
         try { sendStatus(2, null); }
         catch (IOException e) { System.err.println("ParcelFileDescriptor status delivery failed"); }
+        if (fd >= 0) {
+            meglerForget(mFd);
+            megler.Processes.claimDescriptor(fd);
+        }
         mDetached = true;
         mClosed = true;
         return fd;
@@ -321,9 +360,7 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
         }
     }
     public static android.os.ParcelFileDescriptor fromData(byte[] p0, java.lang.String p1) { return null; }
-    public static android.os.ParcelFileDescriptor fromDatagramSocket(java.net.DatagramSocket p0) { return null; }
     public static android.os.ParcelFileDescriptor fromFd(java.io.FileDescriptor p0, android.os.Handler p1, android.os.ParcelFileDescriptor.OnCloseListener p2) { return null; }
-    public static android.os.ParcelFileDescriptor fromSocket(java.net.Socket p0) { return null; }
     public static java.io.File getFile(java.io.FileDescriptor p0) { return null; }
     public static android.os.ParcelFileDescriptor open(java.io.File p0, int p1, android.os.Handler p2, android.os.ParcelFileDescriptor.OnCloseListener p3) { return null; }
     public static android.os.ParcelFileDescriptor wrap(android.os.ParcelFileDescriptor p0, android.os.Handler p1, android.os.ParcelFileDescriptor.OnCloseListener p2) { return null; }

@@ -142,9 +142,178 @@ static int g_locked(JNIEnv *env, jobject self)
     return enter * 10 + leave;
 }
 
+/*
+ * What each JNI call costs from native code, as a library calls them (the dvm tests' JNI benchmark, mg_dvm_tests_jni.c):
+ * Guest.bench(kind, n) makes the call of that kind n times in a loop and returns a sum of what came back, so that nothing
+ * is left out. Facebook's main thread spent 4.6 s of 7.5 in native methods while its feed was scrolled (0.1.0.878, HP Elite
+ * x3), its TreeJNI.reinterpret among them, and nothing said what of it was the app's own code and what JNI's. The kinds,
+ * in the order the test names them; a reference made is deleted, as fbjni's local_ref and global_ref do.
+ */
+void *malloc(__SIZE_TYPE__ n);
+void free(void *p);
+/* (Where the blocks go between malloc and free: a pair the compiler sees through it may leave out, as clang does.) */
+static void *volatile g_block;
+
+enum {
+    B_NOTHING, B_OBJECT_CLASS, B_FIND_CLASS, B_METHOD_ID, B_STATIC_METHOD_ID, B_FIELD_ID, B_CALL_INT, B_CALL_STATIC_INT, B_CALL_VOID,
+    B_NEW_OBJECT, B_ALLOC_OBJECT, B_INT_FIELD, B_OBJECT_FIELD, B_NEW_INT_ARRAY, B_INT_REGION, B_CRITICAL, B_GLOBAL_REF, B_WEAK_REF,
+    B_LOCAL_REF, B_LOCAL_FRAME, B_NEW_STRING_UTF, B_STRING_UTF_CHARS, B_STRING_REGION, B_EXCEPTION_CHECK, B_INSTANCE_OF,
+    B_SAME_OBJECT, B_MONITOR, B_MALLOC_SMALL, B_MALLOC_KB, B_KINDS
+};
+
+static long long g_bench(JNIEnv *env, jobject cls, int kind, int n)
+{
+    typedef jobject (*obj_fn)(JNIEnv *, jobject);
+    typedef void (*void_fn)(JNIEnv *, jobject);
+    typedef void *(*id_fn)(JNIEnv *, jobject, const char *, const char *);
+    id_fn method_id = F(env, 33, id_fn), static_method_id = F(env, 113, id_fn), field_id = F(env, 94, id_fn);
+    void_fn delete_local = F(env, 23, void_fn);
+    void *ctor = method_id(env, cls, "<init>", "(I)V"), *scale = method_id(env, cls, "scale", "(I)I");
+    void *twice = static_method_id(env, cls, "twice", "(I)I"), *touch = method_id(env, cls, "touch", "()V");
+    void *count = field_id(env, cls, "count", "I"), *ref = field_id(env, cls, "ref", "Ljava/lang/Object;");
+    jobject obj = F(env, 28, jobject (*)(JNIEnv *, jobject, void *, ...))(env, cls, ctor, 3);                        /* NewObject */
+    jobject arr = F(env, 179, jobject (*)(JNIEnv *, int))(env, 16);                                                  /* NewIntArray */
+    jobject str = new_string(env, "a string of some length");
+    long long sum = 0;
+    int i, buf[4] = { 1, 2, 3, 4 };
+    unsigned short chars[8];
+    if (!obj || !arr || !str || !ctor || !scale || !twice || !touch || !count || !ref) return -1;
+    for (i = 0; i < n; i++) {
+        switch (kind) {
+        case B_NOTHING: sum += i; break;
+        case B_OBJECT_CLASS: {
+            jobject c = F(env, 31, obj_fn)(env, obj);                                                               /* GetObjectClass */
+            sum += c != 0;
+            delete_local(env, c);
+            break;
+        }
+        case B_FIND_CLASS: {
+            jobject c = find_class(env, "t/Guest");
+            sum += c != 0;
+            delete_local(env, c);
+            break;
+        }
+        case B_METHOD_ID: sum += method_id(env, cls, "scale", "(I)I") != 0; break;
+        case B_STATIC_METHOD_ID: sum += static_method_id(env, cls, "twice", "(I)I") != 0; break;
+        case B_FIELD_ID: sum += field_id(env, cls, "count", "I") != 0; break;
+        case B_CALL_INT: sum += F(env, 49, int (*)(JNIEnv *, jobject, void *, ...))(env, obj, scale, i); break;             /* CallIntMethod */
+        case B_CALL_STATIC_INT: sum += F(env, 129, int (*)(JNIEnv *, jobject, void *, ...))(env, cls, twice, i); break;    /* CallStaticIntMethod */
+        case B_CALL_VOID: F(env, 61, void (*)(JNIEnv *, jobject, void *, ...))(env, obj, touch); sum++; break;              /* CallVoidMethod */
+        case B_NEW_OBJECT: {
+            jobject o = F(env, 28, jobject (*)(JNIEnv *, jobject, void *, ...))(env, cls, ctor, i);
+            sum += o != 0;
+            delete_local(env, o);
+            break;
+        }
+        case B_ALLOC_OBJECT: {
+            jobject o = F(env, 27, obj_fn)(env, cls);                                                               /* AllocObject */
+            sum += o != 0;
+            delete_local(env, o);
+            break;
+        }
+        case B_INT_FIELD: {
+            int c = F(env, 100, int (*)(JNIEnv *, jobject, void *))(env, obj, count);                                /* GetIntField */
+            F(env, 109, void (*)(JNIEnv *, jobject, void *, int))(env, obj, count, c + 1);                           /* SetIntField */
+            sum += c;
+            break;
+        }
+        case B_OBJECT_FIELD: {
+            jobject o;
+            F(env, 104, void (*)(JNIEnv *, jobject, void *, jobject))(env, obj, ref, str);                           /* SetObjectField */
+            o = F(env, 95, jobject (*)(JNIEnv *, jobject, void *))(env, obj, ref);                                   /* GetObjectField */
+            sum += o == str;
+            delete_local(env, o);
+            break;
+        }
+        case B_NEW_INT_ARRAY: {
+            jobject a = F(env, 179, jobject (*)(JNIEnv *, int))(env, 8);
+            sum += a != 0;
+            delete_local(env, a);
+            break;
+        }
+        case B_INT_REGION:
+            F(env, 211, void (*)(JNIEnv *, jobject, int, int, const int *))(env, arr, 4, 4, buf);                     /* SetIntArrayRegion */
+            F(env, 203, void (*)(JNIEnv *, jobject, int, int, int *))(env, arr, 4, 4, buf);                           /* GetIntArrayRegion */
+            sum += buf[3];
+            break;
+        case B_CRITICAL: {
+            int *e = F(env, 222, int *(*)(JNIEnv *, jobject, void *))(env, arr, 0);                                  /* GetPrimitiveArrayCritical */
+            sum += e ? e[0] : -1;
+            F(env, 223, void (*)(JNIEnv *, jobject, void *, int))(env, arr, e, 0);                                   /* ReleasePrimitiveArrayCritical */
+            break;
+        }
+        case B_GLOBAL_REF: {
+            jobject g = F(env, 21, obj_fn)(env, obj);                                                               /* NewGlobalRef */
+            sum += g != 0;
+            F(env, 22, void_fn)(env, g);                                                                            /* DeleteGlobalRef */
+            break;
+        }
+        case B_WEAK_REF: {
+            jobject w = F(env, 226, obj_fn)(env, obj);                                                              /* NewWeakGlobalRef */
+            sum += w != 0;
+            F(env, 227, void_fn)(env, w);                                                                           /* DeleteWeakGlobalRef */
+            break;
+        }
+        case B_LOCAL_REF: {
+            jobject l = F(env, 25, obj_fn)(env, obj);                                                               /* NewLocalRef */
+            sum += l != 0;
+            delete_local(env, l);
+            break;
+        }
+        case B_LOCAL_FRAME:
+            sum += F(env, 19, int (*)(JNIEnv *, int))(env, 16) == 0;                                                 /* PushLocalFrame */
+            F(env, 20, obj_fn)(env, 0);                                                                             /* PopLocalFrame */
+            break;
+        case B_NEW_STRING_UTF: {
+            jobject s = new_string(env, "sixteen chars...");
+            sum += s != 0;
+            delete_local(env, s);
+            break;
+        }
+        case B_STRING_UTF_CHARS: {
+            const char *t = F(env, 169, const char *(*)(JNIEnv *, jobject, void *))(env, str, 0);                     /* GetStringUTFChars */
+            sum += t ? t[0] : -1;
+            F(env, 170, void (*)(JNIEnv *, jobject, const char *))(env, str, t);                                     /* ReleaseStringUTFChars */
+            break;
+        }
+        case B_STRING_REGION: {
+            int len = F(env, 164, int (*)(JNIEnv *, jobject))(env, str);                                            /* GetStringLength */
+            F(env, 220, void (*)(JNIEnv *, jobject, int, int, unsigned short *))(env, str, 0, len < 8 ? len : 8, chars);   /* GetStringRegion */
+            sum += chars[0];
+            break;
+        }
+        case B_EXCEPTION_CHECK: sum += F(env, 228, unsigned char (*)(JNIEnv *))(env) + 1; break;                    /* ExceptionCheck */
+        case B_INSTANCE_OF: sum += F(env, 32, unsigned char (*)(JNIEnv *, jobject, jobject))(env, obj, cls); break; /* IsInstanceOf */
+        case B_SAME_OBJECT: sum += F(env, 24, unsigned char (*)(JNIEnv *, jobject, jobject))(env, obj, obj); break; /* IsSameObject */
+        case B_MONITOR:
+            sum += F(env, 217, int (*)(JNIEnv *, jobject))(env, obj) == 0;                                           /* MonitorEnter */
+            F(env, 218, int (*)(JNIEnv *, jobject))(env, obj);                                                       /* MonitorExit */
+            break;
+        case B_MALLOC_SMALL: {
+            g_block = malloc(48);
+            sum += g_block != 0;
+            free(g_block);
+            break;
+        }
+        case B_MALLOC_KB: {
+            g_block = malloc(1000);
+            sum += g_block != 0;
+            free(g_block);
+            break;
+        }
+        default: return -2;
+        }
+    }
+    delete_local(env, obj);
+    delete_local(env, arr);
+    delete_local(env, str);
+    return sum;
+}
+
 int JNI_OnLoad(void ***vm, void *reserved)
 {
     static const struct { const char *name, *sig; void *fn; } methods[] = {
+        { "bench", "(II)J", (void *)g_bench },
         { "mix", "(IJDFLjava/lang/String;[I)J", (void *)g_mix },
         { "many", "(JJJJJJJJJJJJJJ)J", (void *)g_many },
         { "greet", "(Ljava/lang/String;)Ljava/lang/String;", (void *)g_greet },

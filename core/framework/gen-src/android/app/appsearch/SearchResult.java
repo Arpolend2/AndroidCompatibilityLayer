@@ -4,7 +4,7 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class SearchResult extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchResult.class);
     public java.lang.String getDatabaseName() { return (java.lang.String) meglerProps.get("DatabaseName"); }
     public android.app.appsearch.GenericDocument getGenericDocument() { return (android.app.appsearch.GenericDocument) meglerProps.get("GenericDocument"); }
     public java.util.List getInformationalRankingSignals() { return (meglerProps.get("InformationalRankingSignals") != null ? (java.util.List) meglerProps.get("InformationalRankingSignals") : new java.util.ArrayList()); }
@@ -13,7 +13,7 @@ public abstract class SearchResult extends android.app.appsearch.safeparcel.Abst
     public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
     public java.util.Map getParentTypeMap() { return (meglerProps.get("ParentTypeMap") != null ? (java.util.Map) meglerProps.get("ParentTypeMap") : new java.util.HashMap()); }
     public double getRankingSignal() { return (meglerProps.get("RankingSignal") instanceof Double ? (Double) meglerProps.get("RankingSignal") : 0d); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SearchResult() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -32,17 +32,17 @@ public abstract class SearchResult extends android.app.appsearch.safeparcel.Abst
     }
     public static abstract class EmbeddingMatchInfo extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchResult.EmbeddingMatchInfo.class);
         public EmbeddingMatchInfo(double p0, int p1, int p2) { super(); }
         public int getEmbeddingSearchMetricType() { return (meglerProps.get("EmbeddingSearchMetricType") instanceof Integer ? (Integer) meglerProps.get("EmbeddingSearchMetricType") : 0); }
         public int getQueryEmbeddingVectorIndex() { return (meglerProps.get("QueryEmbeddingVectorIndex") instanceof Integer ? (Integer) meglerProps.get("QueryEmbeddingVectorIndex") : 0); }
         public double getSemanticScore() { return (meglerProps.get("SemanticScore") instanceof Double ? (Double) meglerProps.get("SemanticScore") : 0d); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         EmbeddingMatchInfo() { this((double) 0d, (int) 0, (int) 0); }
     }
     public static abstract class MatchInfo extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchResult.MatchInfo.class);
         public android.app.appsearch.SearchResult.EmbeddingMatchInfo getEmbeddingMatch() { return (android.app.appsearch.SearchResult.EmbeddingMatchInfo) meglerProps.get("EmbeddingMatch"); }
         public java.lang.CharSequence getExactMatch() { return (java.lang.CharSequence) meglerProps.get("ExactMatch"); }
         public android.app.appsearch.SearchResult.MatchRange getExactMatchRange() { return (android.app.appsearch.SearchResult.MatchRange) meglerProps.get("ExactMatchRange"); }
@@ -54,7 +54,7 @@ public abstract class SearchResult extends android.app.appsearch.safeparcel.Abst
         public java.lang.CharSequence getSubmatch() { return (java.lang.CharSequence) meglerProps.get("Submatch"); }
         public android.app.appsearch.SearchResult.MatchRange getSubmatchRange() { return (android.app.appsearch.SearchResult.MatchRange) meglerProps.get("SubmatchRange"); }
         public android.app.appsearch.SearchResult.TextMatchInfo getTextMatch() { return (android.app.appsearch.SearchResult.TextMatchInfo) meglerProps.get("TextMatch"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected MatchInfo() { super(); }
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -70,16 +70,16 @@ public abstract class SearchResult extends android.app.appsearch.safeparcel.Abst
     }
     public static abstract class MatchRange extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchResult.MatchRange.class);
         public MatchRange(int p0, int p1) { super(); }
         public int getEnd() { return (meglerProps.get("End") instanceof Integer ? (Integer) meglerProps.get("End") : 0); }
         public int getStart() { return (meglerProps.get("Start") instanceof Integer ? (Integer) meglerProps.get("Start") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         MatchRange() { this((int) 0, (int) 0); }
     }
     public static abstract class TextMatchInfo extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchResult.TextMatchInfo.class);
         public TextMatchInfo(android.app.appsearch.SearchResult.MatchRange p0, android.app.appsearch.SearchResult.MatchRange p1, android.app.appsearch.SearchResult.MatchRange p2) { super(); }
         public java.lang.CharSequence getExactMatch() { return (java.lang.CharSequence) meglerProps.get("ExactMatch"); }
         public android.app.appsearch.SearchResult.MatchRange getExactMatchRange() { return (android.app.appsearch.SearchResult.MatchRange) meglerProps.get("ExactMatchRange"); }
@@ -88,7 +88,7 @@ public abstract class SearchResult extends android.app.appsearch.safeparcel.Abst
         public android.app.appsearch.SearchResult.MatchRange getSnippetRange() { return (android.app.appsearch.SearchResult.MatchRange) meglerProps.get("SnippetRange"); }
         public java.lang.CharSequence getSubmatch() { return (java.lang.CharSequence) meglerProps.get("Submatch"); }
         public android.app.appsearch.SearchResult.MatchRange getSubmatchRange() { return (android.app.appsearch.SearchResult.MatchRange) meglerProps.get("SubmatchRange"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         TextMatchInfo() { this((android.app.appsearch.SearchResult.MatchRange) null, (android.app.appsearch.SearchResult.MatchRange) null, (android.app.appsearch.SearchResult.MatchRange) null); }
     }
 }

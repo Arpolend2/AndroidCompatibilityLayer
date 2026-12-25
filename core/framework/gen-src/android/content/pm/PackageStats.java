@@ -4,7 +4,7 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class PackageStats implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.PackageStats.class);
     public long apkSize;
     public long cacheSize;
     public long codeSize;
@@ -26,6 +26,6 @@ public class PackageStats implements android.os.Parcelable {
     public PackageStats(java.lang.String p0) {}
     public PackageStats(java.lang.String p0, int p1) {}
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PackageStats() { this((android.content.pm.PackageStats) null); }
 }

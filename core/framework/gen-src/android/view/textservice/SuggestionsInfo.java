@@ -4,7 +4,7 @@ package android.view.textservice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SuggestionsInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textservice.SuggestionsInfo.class);
     public static final int RESULT_ATTR_DONT_SHOW_UI_FOR_SUGGESTIONS = 16;
     public static final int RESULT_ATTR_HAS_RECOMMENDED_SUGGESTIONS = 4;
     public static final int RESULT_ATTR_IN_THE_DICTIONARY = 1;
@@ -20,6 +20,6 @@ public final class SuggestionsInfo implements android.os.Parcelable {
     public int getSuggestionsAttributes() { return (meglerProps.get("SuggestionsAttributes") instanceof Integer ? (Integer) meglerProps.get("SuggestionsAttributes") : 0); }
     public int getSuggestionsCount() { return (meglerProps.get("SuggestionsCount") instanceof Integer ? (Integer) meglerProps.get("SuggestionsCount") : 0); }
     public void setCookieAndSequence(int p0, int p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SuggestionsInfo() { this((android.os.Parcel) null); }
 }

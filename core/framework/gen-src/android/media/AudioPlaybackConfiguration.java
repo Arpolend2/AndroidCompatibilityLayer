@@ -4,7 +4,7 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AudioPlaybackConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.AudioPlaybackConfiguration.class);
     public static final java.lang.String EXTRA_PLAYER_EVENT_CHANNEL_MASK = "android.media.extra.PLAYER_EVENT_CHANNEL_MASK";
     public static final java.lang.String EXTRA_PLAYER_EVENT_MUTE = "android.media.extra.PLAYER_EVENT_MUTE";
     public static final java.lang.String EXTRA_PLAYER_EVENT_SAMPLE_RATE = "android.media.extra.PLAYER_EVENT_SAMPLE_RATE";
@@ -71,14 +71,14 @@ public final class AudioPlaybackConfiguration implements android.os.Parcelable {
     public boolean isActive() { return (meglerProps.get("Active") instanceof Boolean ? (Boolean) meglerProps.get("Active") : false); }
     public boolean isMuted() { return (meglerProps.get("Muted") instanceof Boolean ? (Boolean) meglerProps.get("Muted") : false); }
     public boolean isSpatialized() { return (meglerProps.get("Spatialized") instanceof Boolean ? (Boolean) meglerProps.get("Spatialized") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AudioPlaybackConfiguration() { this((android.media.PlayerBase.PlayerIdCard) null, (int) 0, (int) 0, (int) 0); }
     public static final class FormatInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.AudioPlaybackConfiguration.FormatInfo.class);
         public FormatInfo(boolean p0, int p1, int p2) {}
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         FormatInfo() { this((boolean) false, (int) 0, (int) 0); }
     }
     public interface PlayerDeathMonitor {

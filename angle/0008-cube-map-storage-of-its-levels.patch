@@ -1,0 +1,35 @@
+--- a/src/libANGLE/renderer/d3d/TextureD3D.cpp
++++ b/src/libANGLE/renderer/d3d/TextureD3D.cpp
+@@ -2403,6 +2403,32 @@
+     // use existing storage level count, when previously specified by TexStorage*D
+     GLint levels = (mTexStorage ? mTexStorage->getLevelCount() : creationLevels(size, size, 1));
+ 
++    // Megler (angle/0008-cube-map-storage-of-its-levels.patch): a cube map whose faces have level
++    // zero alone -- glTexImage2D or glCompressedTexImage2D of level 0 for each face, as Unity makes
++    // a reflection cube -- is given storage of that one level, not of a whole mipmap chain of which
++    // one level is defined. Sampled through a view of the first level of a chain, such a cube hung
++    // the HP Elite x3's Adreno 530 under Direct3D 11 (DXGI_ERROR_DEVICE_HUNG some 2.5 s after the
++    // draw: Subway Surfers' reflective trains, Megler 0.1.0.888); a cube of one level is what the
++    // zeroMaxLodWorkaround, which avoided the hang, samples. A level defined later (or made by
++    // glGenerateMipmap) discards this storage for a whole chain, as a level beyond the storage always
++    // has (redefineImage).
++    if (!mTexStorage && getBaseLevel() == 0 && levels > 1)
++    {
++        bool levelZeroOnly = true;
++        for (int faceIndex = 0;
++             faceIndex < static_cast<int>(gl::kCubeFaceCount) && levelZeroOnly; faceIndex++)
++        {
++            for (int level = 1; level < levels && levelZeroOnly; level++)
++            {
++                levelZeroOnly = mImageArray[faceIndex][level]->getWidth() == 0;
++            }
++        }
++        if (levelZeroOnly)
++        {
++            levels = 1;
++        }
++    }
++
+     bool hintLevelZeroOnly = false;
+     if (mRenderer->getFeatures().zeroMaxLodWorkaround.enabled)
+     {

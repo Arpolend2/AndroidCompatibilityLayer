@@ -110,12 +110,23 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "../artvm/mg_artvm.h"
 #include "../bionic/mg_bionic.h"
 #include "../dvm/mg_dvm.h"
 #include "../host/mg_host.h"
 #include "../mg_core.h"
 #include "../webp/mg_webp.h"
+#include "../apk/mg_icon.h"
+#include "mg_agsl.h"
 #include "mg_java_gfx.h"
+
+/* NEON where the compiler has it, as in mg_java_camera.c. */
+#if (MG_ARCH_ARM32 && defined(_MSC_VER)) || (defined(__GNUC__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#define MG_GFX_NEON 1
+#include <arm_neon.h>
+#else
+#define MG_GFX_NEON 0
+#endif
 
 #define N(name) static void name(mg_jcall *c)
 
@@ -152,6 +163,7 @@ typedef struct gbitmap {
     int scene_writers;
     u32 scene_writer;
     scene_bitmap_snapshot *scene_pins;
+    u32 opaque_version;                /* the version whose every alpha is known to be 255 (G_bmRaw); 0: none */
 } gbitmap;
 
 struct scene_bitmap_snapshot {
@@ -160,6 +172,7 @@ struct scene_bitmap_snapshot {
     void *gpu_snapshot;
     u32 version;
     bool pinned;
+    bool gpu_snapshot_failed;
     bool *frame_invalid, *frame_queued;
     scene_bitmap_snapshot *next_bitmap, *next_frame, *next_hash;
 };
@@ -267,7 +280,7 @@ void mg_java_gfx_end_frame(void)
 /*
  * The time spent in the shell's drawing, summed for each thread: GFX(statement) runs a statement that calls G and adds what
  * it took, by the clock. Two readings of the clock a call; the Java driver's frame meter reads the main thread's sum
- * (mg_java_gfx_host_ns).
+ * (mg_java_gfx_host_ns). And the thread says it draws meanwhile, for the processor's profile (mg_dvm_drawing_begins).
  */
 static MG_THREAD_LOCAL u64 t_host_ns;
 static MG_THREAD_LOCAL u64 t_text_calls;
@@ -310,12 +323,14 @@ static void bitmap_profile_end(bitmap_profile *p, const char *stage, u64 lock_ns
 
 #define GFX(statement)                                    \
     do {                                                  \
+        const int gfx_was_ = mg_dvm_drawing_begins();     \
         u64 gfx_started_ = mg_time_monotonic_ns();        \
         if (host_enter()) {                               \
             statement;                                    \
             host_leave();                                 \
         }                                                 \
         t_host_ns += mg_time_monotonic_ns() - gfx_started_; \
+        mg_dvm_drawing_ends(gfx_was_);                    \
     } while (0)
 static struct {
     void (*fn)(void *user, const void *pixels, int width, int height, int stride);
@@ -326,7 +341,7 @@ static struct {
     void (*probe)(const void *pixels, int width, int height, int stride);
 } g_present;
 /* The bitmaps' counts, each bitmap's list of canvases and their two flags, and the typefaces made. */
-static mg_lock g_lock = MG_LOCK_INIT;
+static mg_lock g_lock = MG_LOCK_NAMED("the drawing's lock");
 static mg_cond g_scene_bitmap_idle = MG_COND_INIT;
 static void rt_wait(void);
 static u64 g_scene_copy_bytes, g_scene_copy_count, g_scene_copy_ns, g_scene_copy_since;
@@ -388,7 +403,10 @@ static void bm_wait_settled(gbitmap *b)
 }
 static void bm_wait_presented(gbitmap *b)
 {
-    while (b->presenting || b->settling) mg_cond_wait(&g_presented, &g_lock);
+    while (b->presenting || b->settling) {
+        mg_thread_wait_say("a bitmap's showing or settling");
+        mg_cond_wait(&g_presented, &g_lock);
+    }
 }
 static u64 g_bytes;
 static u32 g_count, g_next_id;
@@ -587,6 +605,119 @@ static void bm_expose(gbitmap *b)
     bm_write_leave(b);
 }
 
+/* ---- Android's BlendModes past PorterDuff's (API 29), megler.h's table: the W3C's separable and non-separable modes */
+
+static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }
+
+/* B(Sc, Dc) of a separable mode, on unpremultiplied colours in 0..1. */
+static float blend_separable(int mode, float sc, float dc)
+{
+    switch (mode) {
+    case MEGLER_GFX_BLEND_COLOR_DODGE: return dc <= 0 ? 0 : sc >= 1 ? 1 : (dc / (1 - sc) < 1 ? dc / (1 - sc) : 1);
+    case MEGLER_GFX_BLEND_COLOR_BURN: return dc >= 1 ? 1 : sc <= 0 ? 0 : 1 - ((1 - dc) / sc < 1 ? (1 - dc) / sc : 1);
+    case MEGLER_GFX_BLEND_HARD_LIGHT: return sc <= 0.5f ? 2 * sc * dc : 1 - 2 * (1 - sc) * (1 - dc);
+    case MEGLER_GFX_BLEND_SOFT_LIGHT:
+        if (sc <= 0.5f) return dc - (1 - 2 * sc) * dc * (1 - dc);
+        return dc + (2 * sc - 1) * ((dc <= 0.25f ? ((16 * dc - 12) * dc + 4) * dc : sqrtf(dc)) - dc);
+    case MEGLER_GFX_BLEND_DIFFERENCE: return sc > dc ? sc - dc : dc - sc;
+    case MEGLER_GFX_BLEND_EXCLUSION: return sc + dc - 2 * sc * dc;
+    default: return sc;
+    }
+}
+
+static float lum3(const float *c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+
+static void clip_color(float *c)
+{
+    float l = lum3(c), n = c[0], x = c[0];
+    int i;
+    for (i = 1; i < 3; i++) {
+        if (c[i] < n) n = c[i];
+        if (c[i] > x) x = c[i];
+    }
+    for (i = 0; i < 3; i++) {
+        if (n < 0 && l - n > 0) c[i] = l + (c[i] - l) * l / (l - n);
+        if (x > 1 && x - l > 0) c[i] = l + (c[i] - l) * (1 - l) / (x - l);
+    }
+}
+
+static void set_lum(float *c, float l)
+{
+    float d = l - lum3(c);
+    c[0] += d;
+    c[1] += d;
+    c[2] += d;
+    clip_color(c);
+}
+
+static float sat3(const float *c)
+{
+    float n = c[0] < c[1] ? (c[0] < c[2] ? c[0] : c[2]) : (c[1] < c[2] ? c[1] : c[2]);
+    float x = c[0] > c[1] ? (c[0] > c[2] ? c[0] : c[2]) : (c[1] > c[2] ? c[1] : c[2]);
+    return x - n;
+}
+
+static void set_sat(float *c, float s)
+{
+    int mx = 0, mn = 0, md, i;
+    for (i = 1; i < 3; i++) {
+        if (c[i] > c[mx]) mx = i;
+        if (c[i] < c[mn]) mn = i;
+    }
+    if (mx == mn) {
+        c[0] = c[1] = c[2] = 0;
+        return;
+    }
+    md = 3 - mx - mn;
+    c[md] = (c[md] - c[mn]) * s / (c[mx] - c[mn]);
+    c[mx] = s;
+    c[mn] = 0;
+}
+
+/*
+ * S put on D by any of megler.h's numbers, the whole pixel: alpha then red, green and blue, premultiplied, in 0..1. The
+ * PorterDuff ones are blend_channel's; the BlendModes past them take the colours together (the last four need all three).
+ * The Android shell's own blending, where its Android has no such mode (before API 29), is this too.
+ */
+void mg_gfx_blend_pixel(int mode, const float *s, const float *d, float *o)
+{
+    float sa = s[0], da = d[0], sc[3], dc[3], b[3];
+    int i;
+    if (mode < MEGLER_GFX_BLEND_COLOR_DODGE || mode > MEGLER_GFX_BLEND_LUMINOSITY) {
+        for (i = 0; i < 4; i++) o[i] = blend_channel(mode, s[i], d[i], sa, da);
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        sc[i] = sa > 0 ? clamp01(s[i + 1] / sa) : 0;
+        dc[i] = da > 0 ? clamp01(d[i + 1] / da) : 0;
+    }
+    switch (mode) {
+    case MEGLER_GFX_BLEND_HUE:
+        b[0] = sc[0], b[1] = sc[1], b[2] = sc[2];
+        set_sat(b, sat3(dc));
+        set_lum(b, lum3(dc));
+        break;
+    case MEGLER_GFX_BLEND_SATURATION:
+        b[0] = dc[0], b[1] = dc[1], b[2] = dc[2];
+        set_sat(b, sat3(sc));
+        set_lum(b, lum3(dc));
+        break;
+    case MEGLER_GFX_BLEND_COLOR:
+        b[0] = sc[0], b[1] = sc[1], b[2] = sc[2];
+        set_lum(b, lum3(dc));
+        break;
+    case MEGLER_GFX_BLEND_LUMINOSITY:
+        b[0] = dc[0], b[1] = dc[1], b[2] = dc[2];
+        set_lum(b, lum3(sc));
+        break;
+    default:
+        for (i = 0; i < 3; i++) b[i] = blend_separable(mode, sc[i], dc[i]);
+        break;
+    }
+    o[0] = sa + da - sa * da;
+    for (i = 0; i < 3; i++) o[i + 1] = s[i + 1] * (1 - da) + d[i + 1] * (1 - sa) + sa * da * clamp01(b[i]);
+}
+
 /*
  * What a colour filter makes of a plain colour: the filter's colour as the
  * source on the paint's as the destination. Android filters a paint's colour
@@ -606,7 +737,7 @@ static u32 filtered(int mode, u32 filter, u32 color)
         s[i] *= s[0];
         d[i] *= d[0];
     }
-    for (i = 0; i < 4; i++) o[i] = blend_channel(mode, s[i], d[i], s[0], d[0]);
+    mg_gfx_blend_pixel(mode, s, d, o);
     if (!(o[0] > 0)) return 0;
     if (o[0] > 1) o[0] = 1;
     for (i = 0; i < 4; i++) {
@@ -620,16 +751,35 @@ static u32 filtered(int mode, u32 filter, u32 color)
 
 /* ---------------------------------------------------------------- bitmaps */
 
-static gbitmap *bm_new(i64 w, i64 h)
+/* (`say`: a big one that finds no room says so and the address map; bm_new_collecting says it only after its second try.) */
+static gbitmap *bm_make(i64 w, i64 h, bool say)
 {
     gbitmap *b;
     /* The original's limit: 2^28 pixels, a gigabyte. calloc refuses long before that on a phone. */
     if (w <= 0 || h <= 0 || w > 0x7fffffff / 4 || w * h > ((i64)1 << 28)) return NULL;
     b = (gbitmap *)calloc(1, sizeof(*b));
     if (!b) return NULL;
-    b->px = (u8 *)calloc((size_t)h, (size_t)w * 4);
+    /*
+     * A big block (mg_base.c, "big blocks"): in a 32-bit process pixels of 512 KB or more go at the top of the free addresses,
+     * away from the heap's segments that cut up what such pictures left at the bottom (Facebook, 0.1.0.876); where no free
+     * stretch holds them, one of the reserves of addresses (mg_host.h) gives them its top. Facebook ended on 0.1.0.872 with
+     * java.lang.OutOfMemoryError: Bitmap 1536x2048 (12 MB, a picture its native code decoded), its 32-bit process's free
+     * addresses cut into stretches of 7 MB at most, both 48 MB reserves still kept.
+     */
+    b->px = (u8 *)mg_big_alloc_pixels((size_t)h * (size_t)w * 4, "bitmaps' pixels");
     if (!b->px) {
         free(b);
+        /*
+         * What cut the addresses up, where a big one found none: the map, with what lies on each side of each free stretch
+         * (mg_host_address_map, at most twice a minute). Facebook's 12 MB found no room on 0.1.0.876 with 365 MB free and
+         * no map said after it.
+         */
+        if (say && (u64)w * (u64)h * 4 >= ((u64)4 << 20)) {
+            char why[96];
+            snprintf(why, sizeof(why), "a bitmap of %dx%d (%llu KB) found no room", (int)w, (int)h, (unsigned long long)((u64)w * (u64)h * 4 >> 10));
+            mg_warn("gfx: %s", why);
+            mg_host_address_map(why, false);
+        }
         return NULL;
     }
     b->magic = BM_MAGIC;
@@ -664,6 +814,44 @@ static gbitmap *bm_new_scene(i64 w, i64 h)
     b->id = g_next_id;
     g_count++;
     mg_lock_release(&g_lock);
+    return b;
+}
+
+static gbitmap *bm_new(i64 w, i64 h) { return bm_make(w, h, true); }
+
+/*
+ * A bitmap the Java makes (Bitmap.createBitmap, reconfigure): where its pixels find no room even with a reserve of
+ * addresses, the heap is collected and what the collection found to finalize is finalized -- Bitmaps the app let go of
+ * without recycle(), whose finalizers free their pixels -- and it is tried once more before the Java throws
+ * OutOfMemoryError. Android's runtime collects as native memory grows (VMRuntime.registerNativeAllocation, which a
+ * Bitmap's NativeAllocationRegistry calls), so a picture let go of has gone by the time a phone's 4 GB of addresses run
+ * short; here they count toward the next collection too (mg_dvm_gc_native), but a 32-bit process's 2 GB on Windows run
+ * short before. Facebook's 12 MB AVIF picture found no room so (0.1.0.876) and ended the app. Only here, where the call
+ * holds nothing of the Java's: a decode or a copy holds its arrays' elements.
+ */
+static gbitmap *bm_new_collecting(i64 w, i64 h)
+{
+    gbitmap *b = bm_make(w, h, false);
+    u64 bytes = 0;
+    u32 count = 0;
+    if (b || w <= 0 || h <= 0 || w > 0x7fffffff / 4 || w * h > ((i64)1 << 28)) return b;
+    /*
+     * Under ART, first the heap's tail, where the heap does not need it (artvm/mg_artvm.c, "the heap's tail"): 64 MB in one
+     * stretch, the system's from now on, and the picture tried there at once.
+     */
+    if (mg_artvm_routed() && mg_artvm_heap_give("a picture found no room") && (b = bm_make(w, h, false)) != NULL) {
+        mg_info("gfx: a bitmap of %dx%d was made once the heap gave back its tail", (int)w, (int)h);
+        return b;
+    }
+    mg_java_gfx_stats(&bytes, &count);
+    mg_info("gfx: a bitmap of %dx%d found no room (%u bitmaps hold %u MB): the heap is collected and finalized, and it is tried once more",
+            (int)w, (int)h, (unsigned)count, (unsigned)(bytes >> 20));
+    mg_dvm_gc("a bitmap found no room", NULL);
+    mg_dvm_gc_run_finalization();
+    b = bm_make(w, h, true);
+    mg_java_gfx_stats(&bytes, &count);
+    mg_info("gfx: the bitmap of %dx%d %s after the collection (%u bitmaps hold %u MB)", (int)w, (int)h, b ? "was made" : "found no room either",
+            (unsigned)count, (unsigned)(bytes >> 20));
     return b;
 }
 
@@ -740,7 +928,7 @@ static void *bm_scene_snapshot(gbitmap *b, u32 *version)
     gcanvas *v, *first;
     void *snapshot = NULL;
     if (!b || !G.bitmap_scene_snapshot || !G.bitmap_scene_snapshot_free ||
-        !G.draw_bitmap_scene_snapshot || !G.bitmap_scene_snapshot_readback)
+        !G.draw_bitmap_scene_snapshot)
         return NULL;
     bm_write_enter(b);
     mg_lock_acquire(&g_lock);
@@ -789,7 +977,7 @@ static void bm_destroy(gbitmap *b)
 {
     if (G.bitmap_gone) GFX(G.bitmap_gone(G.user, b->id));
     b->magic = 0;
-    free(b->px);
+    mg_big_free(b->px);
     free(b);
 }
 
@@ -866,18 +1054,44 @@ static void image_of(const gbitmap *b, megler_gfx_image *out)
     out->version = b->version;
 }
 
-/* Red and blue change places: between this file's order and Android's, either way. */
-static void swap_red_blue(u8 *dst, const u8 *src, size_t pixels)
+/*
+ * Red and blue change places: between this file's order and Android's, either way; dst may be src. `opaque`: every alpha
+ * becomes 255 on the way. A video an app decodes itself goes through here whole, picture by picture (TikTok Lite's 576x722
+ * and 720x1280 on a Lumia 830), so eight pixels at a time where there is NEON.
+ */
+static void swap_red_blue(u8 *dst, const u8 *src, size_t pixels, bool opaque)
 {
-    size_t i;
-    for (i = 0; i < pixels; i++) {
+    size_t i = 0;
+#if MG_GFX_NEON
+    /* (Not vld4 and vst4: MSVC puts the four registers of each on the stack and takes them back.) */
+    const uint32x4_t colours = vdupq_n_u32(0x00FF00FFu), alpha = vdupq_n_u32(opaque ? 0xFF000000u : 0u);
+    for (; i + 8 <= pixels; i += 8) {
+        const uint32x4_t a = vreinterpretq_u32_u8(vld1q_u8(src + 4 * i)), b = vreinterpretq_u32_u8(vld1q_u8(src + 4 * i + 16));
+        const uint32x4_t c = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(a)));
+        const uint32x4_t d = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(b)));
+#if defined(_MSC_VER)
+        __prefetch(src + 4 * i + 256);
+#else
+        __builtin_prefetch(src + 4 * i + 256);
+#endif
+        vst1q_u8(dst + 4 * i, vreinterpretq_u8_u32(vorrq_u32(vbslq_u32(colours, c, a), alpha)));
+        vst1q_u8(dst + 4 * i + 16, vreinterpretq_u8_u32(vorrq_u32(vbslq_u32(colours, d, b), alpha)));
+    }
+#endif
+    for (; i < pixels; i++) {
         u8 b = src[4 * i], r = src[4 * i + 2];
         dst[4 * i] = r;
         dst[4 * i + 1] = src[4 * i + 1];
         dst[4 * i + 2] = b;
-        dst[4 * i + 3] = src[4 * i + 3];
+        dst[4 * i + 3] = opaque ? 255 : src[4 * i + 3];
     }
 }
+
+void mg_java_gfx_swap_opaque(void *dst, const void *src, size_t pixels) { swap_red_blue((u8 *)dst, (const u8 *)src, pixels, true); }
+
+/* What the calling thread's next pixels from R, G, B, A (G_bmRaw) have for alpha: true, anything, and 255 is meant. */
+static MG_THREAD_LOCAL bool t_raw_opaque;
+void mg_java_gfx_raw_opaque(bool on) { t_raw_opaque = on; }
 
 /* ---- scaling a bitmap without the shell: createScaledBitmap, and every picture a resource scales to the screen's density */
 
@@ -992,7 +1206,7 @@ enum {
     P_SCALEX, P_SKEWX, P_LSPACE, P_XFER, P_CFCOLOR, P_CFMODE, P_ALPHA, P_BLUR, P_BLURSTYLE, P_COUNT,
     P_BASE_COUNT = P_BLUR
 };
-enum { PF_AA = 1, PF_FILTER = 2, PF_FAKEBOLD = 4, PF_UNDERLINE = 8, PF_STRIKE = 16, PF_UNDRAWABLE = 32 };
+enum { PF_AA = 1, PF_FILTER = 2, PF_FAKEBOLD = 4, PF_UNDERLINE = 8, PF_STRIKE = 16, PF_UNDRAWABLE = 32, PF_ALPHA_MASK = 64 };
 
 typedef struct gpaint {
     megler_gfx_paint p;
@@ -1000,10 +1214,21 @@ typedef struct gpaint {
     bool undrawable;                   /* its shader is one the framework cannot draw (Paint's PF_UNDRAWABLE) */
     float blur;                        /* a BlurMaskFilter's radius (P_BLUR), 0 for none: what the paint fills is drawn blurred (shape_call) */
     int blur_style;                    /* ... and its style, BLUR_NORMAL to BLUR_INNER (BlurMaskFilter.Blur's order) */
+    bool alpha_mask;                   /* the bitmap drawn is an ALPHA_8 one (Paint's PF_ALPHA_MASK): its alpha in the paint's colour */
+    int filter_full;                   /* the colour filter's mode, any of megler.h's (-1: none), for filtering a plain colour here */
 } gpaint;
 
-/* A PorterDuff number the shell can be given: what the framework has no number for is SRC_OVER there already. */
-static int blend_number(i32 mode) { return mode >= 0 && mode <= MEGLER_GFX_BLEND_MULTIPLY ? (int)mode : MEGLER_GFX_BLEND_SRC_OVER; }
+/*
+ * A blend number the shell can be given: PorterDuff's, and Android's BlendModes past them where the shell says it draws
+ * them (megler_gfx_host.blend_max); anything else is SRC_OVER, as it was to every shell before.
+ */
+static int blend_known(i32 mode) { return mode >= 0 && mode <= MEGLER_GFX_BLEND_LUMINOSITY ? (int)mode : MEGLER_GFX_BLEND_SRC_OVER; }
+static int blend_number(i32 mode)
+{
+    int max = G.blend_max > MEGLER_GFX_BLEND_MULTIPLY ? (G.blend_max < MEGLER_GFX_BLEND_LUMINOSITY ? G.blend_max : MEGLER_GFX_BLEND_LUMINOSITY)
+                                                     : MEGLER_GFX_BLEND_MULTIPLY;
+    return mode >= 0 && mode <= max ? (int)mode : MEGLER_GFX_BLEND_SRC_OVER;
+}
 
 /*
  * The paint of a drawing call, unpacked and made safe to hand on. No array
@@ -1020,6 +1245,7 @@ static void paint_unpack(const i32 *a, u32 count, gpaint *out)
     p->text_scale_x = 1;
     p->blend = MEGLER_GFX_BLEND_SRC_OVER;
     p->filter_mode = -1;
+    out->filter_full = -1;
     if (!a) return;
     p->color = (u32)a[P_COLOR];
     p->style = a[P_STYLE] == 1 || a[P_STYLE] == 2 ? (int)a[P_STYLE] : MEGLER_GFX_FILL;
@@ -1030,6 +1256,7 @@ static void paint_unpack(const i32 *a, u32 count, gpaint *out)
     out->underline = (a[P_FLAGS] & PF_UNDERLINE) != 0;
     out->strike = (a[P_FLAGS] & PF_STRIKE) != 0;
     out->undrawable = (a[P_FLAGS] & PF_UNDRAWABLE) != 0;
+    out->alpha_mask = (a[P_FLAGS] & PF_ALPHA_MASK) != 0;
     p->cap = a[P_CAP] == 1 || a[P_CAP] == 2 ? (int)a[P_CAP] : MEGLER_GFX_CAP_BUTT;
     p->join = a[P_JOIN] == 1 || a[P_JOIN] == 2 ? (int)a[P_JOIN] : MEGLER_GFX_JOIN_MITER;
     p->miter_limit = number(mg_f((u32)a[P_MITER]), 4);
@@ -1043,6 +1270,7 @@ static void paint_unpack(const i32 *a, u32 count, gpaint *out)
     p->letter_spacing = number(mg_f((u32)a[P_LSPACE]), 0);
     p->blend = blend_number(a[P_XFER]);
     p->filter_mode = a[P_CFMODE] < 0 ? -1 : blend_number(a[P_CFMODE]);
+    out->filter_full = a[P_CFMODE] < 0 ? -1 : blend_known(a[P_CFMODE]);
     p->filter_color = (u32)a[P_CFCOLOR];
     p->shadow_radius = number(mg_f((u32)a[P_SHRAD]), 0);
     if (!(p->shadow_radius > 0)) p->shadow_radius = 0;
@@ -1058,8 +1286,7 @@ static void paint_unpack(const i32 *a, u32 count, gpaint *out)
 
 static void paint_of(mg_jobj *array, gpaint *out)
 {
-    u32 count = length_of(array);
-    paint_unpack((const i32 *)elements(array, 'I', P_BASE_COUNT), count, out);
+    paint_unpack((const i32 *)elements(array, 'I', P_BASE_COUNT), length_of(array), out);
 }
 
 /*
@@ -1078,7 +1305,7 @@ static bool paint_for(mg_jobj *array, bool plain, gpaint *out)
     if (out->p.blend == MEGLER_GFX_BLEND_DST) return false;
     if (plain && out->undrawable) return false;
     if (plain && out->p.filter_mode >= 0) {
-        out->p.color = filtered(out->p.filter_mode, out->p.filter_color, out->p.color);
+        out->p.color = filtered(out->filter_full >= 0 ? out->filter_full : out->p.filter_mode, out->p.filter_color, out->p.color);
         out->p.filter_mode = -1;
     }
     return true;
@@ -1357,8 +1584,11 @@ static void path_transform(gpath *p, const float *m)
 
 enum {
     OP_MOVE, OP_LINE, OP_QUAD, OP_CUBIC, OP_CLOSE, OP_ARC, OP_RECT, OP_OVAL, OP_RRECT, OP_TRANSFORM, OP_RMOVE, OP_RLINE, OP_RQUAD, OP_RCUBIC, OP_RRECT8,
-    OP_COUNT
+    OP_SUB, OP_COUNT
 };
+
+/* How deep paths added to paths are built as their own (OP_SUB); deeper, a sub-path's stream is taken as this one's. */
+#define SUB_DEPTH 32
 
 /*
  * The framework's stream of operations into figures. It follows the original
@@ -1367,10 +1597,24 @@ enum {
  * oval leaves it alone, and the direction flags of the oval and the round
  * rectangles are not used. A stream that ends in the middle of an operation,
  * or holds a number that is no operation, ends there.
+ *
+ * A transform (Path.transform, offset) maps everything built before it. A path
+ * added to this one with a matrix or an offset, or one that was transformed
+ * itself, is a sub-path (OP_SUB, its length, its own stream): built on its own,
+ * its transforms its own, and its figures put after this one's, the current
+ * point and figure from there on its. Path.addPath put the added path's stream
+ * and its transform after this one's, and the transform moved this one's
+ * figures too: Lottie puts a group's shapes into one path with the group's
+ * matrix, and VK's pause button had its first bar moved by the group's offset
+ * twice (one bar where it belongs, the other below it and to its right).
  */
-static void path_build(gpath *p, const float *f, i32 n)
+static void path_build_at(gpath *p, const float *f, i32 n, int depth);
+
+static void path_build(gpath *p, const float *f, i32 n) { path_build_at(p, f, n, 0); }
+
+static void path_build_at(gpath *p, const float *f, i32 n, int depth)
 {
-    static const int operands[OP_COUNT] = { 2, 2, 4, 6, 0, 7, 5, 5, 7, 6, 2, 2, 4, 6, 13 };
+    static const int operands[OP_COUNT] = { 2, 2, 4, 6, 0, 7, 5, 5, 7, 6, 2, 2, 4, 6, 13, 1 };
     float lx = 0, ly = 0, ox, oy, rad[8];
     i32 i = 0;
     int op, k;
@@ -1379,6 +1623,30 @@ static void path_build(gpath *p, const float *f, i32 n)
         if (!(f[i] >= 0 && f[i] < OP_COUNT)) break;
         op = (int)f[i++];
         if (i + operands[op] > n) break;
+        if (op == OP_SUB) {
+            const float len = f[i];
+            gpath q;
+            if (!(len >= 0 && len <= (float)(n - i - 1))) break;
+            if (depth >= SUB_DEPTH) {
+                /* (Too deep: its stream goes on as this one's.) */
+                i++;
+                continue;
+            }
+            path_build_at(&q, f + i + 1, (i32)len, depth + 1);
+            if (q.any) {
+                path_append(p, &q);
+                p->sx = q.sx;
+                p->sy = q.sy;
+                p->cx = lx = q.cx;
+                p->cy = ly = q.cy;
+                p->any = true;
+                p->open = q.open;
+                p->segments = q.segments;
+            }
+            path_free(&q);
+            i += 1 + (i32)len;
+            continue;
+        }
         ox = op >= OP_RMOVE && op <= OP_RCUBIC ? lx : 0;
         oy = op >= OP_RMOVE && op <= OP_RCUBIC ? ly : 0;
         switch (op) {
@@ -2061,7 +2329,7 @@ static void snapshot_bitmap(scene_snapshot *snapshot, gbitmap *bitmap, mg_gfx_fr
         }
         if (!bitmap->gpu_dirty) break;
         if (G.bitmap_scene_snapshot && G.bitmap_scene_snapshot_free &&
-            G.draw_bitmap_scene_snapshot && G.bitmap_scene_snapshot_readback) {
+            G.draw_bitmap_scene_snapshot) {
             u32 version = 0;
             mg_lock_release(&g_lock);
             started = mg_time_monotonic_ns();
@@ -2087,6 +2355,11 @@ static void snapshot_bitmap(scene_snapshot *snapshot, gbitmap *bitmap, mg_gfx_fr
                 return;
             }
             if (!bitmap->gpu_dirty) break;
+            entry->gpu_snapshot_failed = true;
+            entry->version = bitmap->version;
+            mg_lock_release(&g_lock);
+            mg_note_once("gfx: GPU scene bitmap snapshot failed; CPU fallback is disabled");
+            goto snapshot_ready;
         }
         if (!G.bitmap_readback) {
             snapshot->invalid = true;
@@ -2570,7 +2843,7 @@ static void cv_free(gcanvas *v)
 
 /* ------------------------------------------------------------ Gfx: bitmaps */
 
-N(G_bmNew) { c->ret.j = handle(bm_new(c->args[0].i, c->args[1].i)); }
+N(G_bmNew) { c->ret.j = handle(bm_new_collecting(c->args[0].i, c->args[1].i)); }
 N(G_bmNewScene) { c->ret.j = handle(bm_new_scene(c->args[0].i, c->args[1].i)); }
 
 N(G_bmFree)
@@ -2712,15 +2985,20 @@ N(G_bmRaw)
 {
     gbitmap *b = bm_of(c->args[0].j);
     u8 *at = (u8 *)pointer(c->args[1].j);
+    bool opaque = c->args[2].z && t_raw_opaque;
+    if (c->args[2].z) t_raw_opaque = false;
     if (!b || !at) return;
     if (!bm_settle(b)) return;
     if (c->args[2].z) {
         bm_write_enter(b);
-        swap_red_blue(b->px, at, (size_t)b->w * (size_t)b->h);
+        swap_red_blue(b->px, at, (size_t)b->w * (size_t)b->h, opaque);
         bm_changed(b);
+        mg_lock_acquire(&g_lock);
+        b->opaque_version = opaque ? b->version : 0;
+        mg_lock_release(&g_lock);
         bm_write_leave(b);
     } else {
-        swap_red_blue(at, b->px, (size_t)b->w * (size_t)b->h);
+        swap_red_blue(at, b->px, (size_t)b->w * (size_t)b->h, false);
     }
 }
 
@@ -2730,12 +3008,24 @@ N(G_bmOpaque)
 {
     gbitmap *b = bm_of(c->args[0].j);
     i32 x, y;
+    bool already_opaque;
     if (!b) return;
     if (!bm_settle(b)) return;
     bm_write_enter(b);
+    mg_lock_acquire(&g_lock);
+    already_opaque = b->opaque_version && b->opaque_version == b->version && !b->canvases && !b->exposed;
+    mg_lock_release(&g_lock);
+    if (already_opaque) {
+        bm_write_leave(b);
+        return;
+    }
     for (y = 0; y < b->h; y++) {
         u32 *row = bm_row(b, y);
-        for (x = 0; x < b->w; x++) row[x] |= 0xFF000000u;
+        x = 0;
+#if MG_GFX_NEON
+        for (; x + 4 <= b->w; x += 4) vst1q_u32(row + x, vorrq_u32(vld1q_u32(row + x), vdupq_n_u32(0xFF000000u)));
+#endif
+        for (; x < b->w; x++) row[x] |= 0xFF000000u;
     }
     bm_changed(b);
     bm_write_leave(b);
@@ -2767,7 +3057,7 @@ N(G_bmDecode)
     i32 sample = c->args[3].i, *wh = (i32 *)elements(c->args[4].l, 'I', 2);
     int w = 0, h = 0;
     gbitmap *b;
-    bool webp, decoded = false;
+    bool webp, png = false, decoded = false;
     if (!data || off < 0 || n <= 0 || off + n > len) return;
     if (sample < 1) sample = 1;
     data += (size_t)off;
@@ -2782,6 +3072,8 @@ N(G_bmDecode)
     }
     if (webp) {
         if (!mg_webp_size(data, (size_t)n, &w, &h)) return;
+    } else if ((!G.image_size || !G.image_decode) && mg_png_size(data, (size_t)n, &w, &h)) {
+        png = true;
     } else {
         bool sized = false;
         if (HAS(image_size)) GFX(sized = G.image_size(G.user, data, (size_t)n, &w, &h));
@@ -2796,10 +3088,11 @@ N(G_bmDecode)
         }
         return;
     }
-    if (!webp && !HAS(image_decode)) return;
+    if (!webp && !png && !HAS(image_decode)) return;
     b = bm_new(w, h);
     if (!b) return;
     if (webp) decoded = mg_webp_decode(data, (size_t)n, b->px, b->w, b->h, b->stride);
+    else if (png) decoded = mg_png_decode_bgra(data, (size_t)n, b->px, b->w, b->h, b->stride);
     else GFX(decoded = G.image_decode(G.user, data, (size_t)n, b->px, b->w, b->h, b->stride));
     if (!decoded) {
         bm_free(b);
@@ -3730,6 +4023,11 @@ static void draw_bitmap(gcanvas *v, gbitmap *b, float *src, float *dst, const gp
     }
     if (pin) {
         if (!cv_draw(v, false)) return;
+        if (pin->gpu_snapshot_failed) {
+            cv_commit(v);
+            mg_note_once("gfx: GPU scene bitmap snapshot failed; bitmap omitted");
+            return;
+        }
         if (pin->gpu_snapshot && G.draw_bitmap_scene_snapshot) {
             bool drawn = false;
             GFX(drawn = G.draw_bitmap_scene_snapshot(G.user, v->host, pin->gpu_snapshot,
@@ -3738,23 +4036,9 @@ static void draw_bitmap(gcanvas *v, gbitmap *b, float *src, float *dst, const gp
                 cv_commit(v);
                 return;
             }
-            if (!pin->pixels) {
-                size_t bytes = (size_t)b->stride * (size_t)b->h;
-                pin->pixels = (u8 *)malloc(bytes);
-                if (!pin->pixels) {
-                    mg_warn("gfx: scene bitmap snapshot readback allocation failed");
-                    return;
-                }
-                bool read = false;
-                GFX(read = G.bitmap_scene_snapshot_readback(G.user, pin->gpu_snapshot,
-                                                              pin->pixels, b->w, b->h, b->stride));
-                if (!read) {
-                    free(pin->pixels);
-                    pin->pixels = NULL;
-                    mg_warn("gfx: scene bitmap snapshot readback failed; bitmap draw skipped");
-                    return;
-                }
-            }
+            cv_commit(v);
+            mg_note_once("gfx: GPU scene bitmap draw was unsupported; CPU fallback is disabled");
+            return;
         }
         mg_lock_acquire(&g_lock);
         image_of(b, &image);
@@ -3816,11 +4100,28 @@ static void draw_bitmap(gcanvas *v, gbitmap *b, float *src, float *dst, const gp
     }
 }
 
+/*
+ * The paint of an ALPHA_8 bitmap (Canvas.meglerMaskPaint): Android draws such a bitmap as a mask, its alpha in the paint's colour
+ * put through the paint's colour filter (Skia colours an alpha-only image with the paint). Here every bitmap keeps the colours drawn
+ * into it, and the shell draws a bitmap's own: the paint's colour, filtered, becomes a filter of its own, SRC_IN, which keeps of
+ * each pixel its alpha alone (already multiplied by the paint's, as megler.h has it) and gives it that colour. Instagram Lite's and
+ * Facebook Lite's icon glyphs are drawn into ALPHA_8 bitmaps with a black paint and drawn from them in the text's colour: they were
+ * black on a dark theme.
+ */
+static void alpha_mask_paint(megler_gfx_paint *p)
+{
+    u32 c = p->filter_mode >= 0 ? filtered(p->filter_mode, p->filter_color, p->color) : p->color;
+    p->filter_mode = MEGLER_GFX_BLEND_SRC_IN;
+    p->filter_color = c | 0xFF000000u;
+    p->color = (c & 0xFF000000u) | (p->color & 0x00FFFFFFu);
+}
+
 /* The paint of a call that draws a bitmap. drawBitmap without a Paint samples smoothly, as the original has it. False: it draws nothing. */
 static bool bitmap_paint(mg_jobj *paint, gpaint *p)
 {
     if (!paint_for(paint, false, p)) return false;
     if (!paint) p->p.flags |= MEGLER_GFX_FILTER_BITMAP;
+    if (p->alpha_mask) alpha_mask_paint(&p->p);
     return true;
 }
 
@@ -3994,6 +4295,46 @@ static float text_width(const u16 *text, i32 count, const gpaint *p, void *face)
 }
 
 /*
+ * The flag trace-text: each short run of text (eight units at most) the first time it is drawn at a size, or every time it
+ * is left out for a clip with nothing left in it -- its place on the canvas in pixels, the clip's box there, its size and
+ * colour, and whether it went to the shell -- 120 lines at most. Sberbank Online's PIN pad (0.1.0.782, an HP Elite x3)
+ * showed the small letters of its keys and none of their digits but the 1's until a key was pressed; under qemu and on a
+ * PC the same keyboard's digits are drawn, and this says on the phone whether the core hands a digit to the shell.
+ */
+static void trace_text(const gcanvas *v, const u16 *text, i32 count, float x, float y, const gpaint *p, bool drawn)
+{
+    static i32 lines, on = -1;
+    static u32 seen[256];
+    const gstate *s;
+    char run[8 * 6 + 1], *at = run;
+    u32 key = 2166136261u;
+    i32 i, slot;
+    if (on < 0) on = mg_flag("trace-text") ? 1 : 0;
+    if (!on || count > 8 || lines >= 120) return;
+    s = cv_state((gcanvas *)v);
+    for (i = 0; i < count; i++) key = (key ^ text[i]) * 16777619u;
+    key = (key ^ (u32)(p->p.text_size * 4)) * 16777619u;
+    if (!key) key = 1;
+    mg_lock_acquire(&g_lock);
+    for (slot = 0; slot < (i32)MG_COUNT(seen) && seen[slot] && seen[slot] != key; slot++) {}
+    if (drawn && slot < (i32)MG_COUNT(seen) && seen[slot] == key) {
+        mg_lock_release(&g_lock);
+        return;
+    }
+    if (slot < (i32)MG_COUNT(seen)) seen[slot] = key;
+    lines++;
+    mg_lock_release(&g_lock);
+    for (i = 0; i < count; i++) {
+        if (text[i] >= 0x20 && text[i] < 0x7F && text[i] != '"') *at++ = (char)text[i];
+        else at += snprintf(at, 7, "\\u%04x", text[i]);
+    }
+    *at = 0;
+    mg_info("gfx: text \"%s\" at %.0f,%.0f (pixels %.0f,%.0f), size %.1f, colour %08x: %s; the clip's box %.0f,%.0f to %.0f,%.0f%s", run, x, y,
+            s->m[0] * x + s->m[1] * y + s->m[2], s->m[3] * x + s->m[4] * y + s->m[5], p->p.text_size, p->p.color,
+            drawn ? "drawn" : "left out", s->clip[0], s->clip[1], s->clip[2], s->clip[3], s->empty ? " (nothing left)" : "");
+}
+
+/*
  * A run of text, its baseline at y and x by the paint's alignment. An
  * underline and a strike-through are bars drawn here, where the original
  * puts them: a ninth of the text's size below the baseline and three tenths
@@ -4003,8 +4344,11 @@ static void draw_text(gcanvas *v, const u16 *text, i32 count, float x, float y, 
 {
     gpaint p = *paint;
     float width, size, thick;
+    bool drawn;
     if (!v || !v->host || !text || count <= 0) return;
-    if (HAS(draw_text) && cv_draw(v, false)) {
+    drawn = HAS(draw_text) && cv_draw(v, false);
+    trace_text(v, text, count, x, y, &p, drawn);
+    if (drawn) {
         GFX(G.draw_text(G.user, v->host, text, count, x, y, &p.p, face, shader));
         cv_commit(v);
     }
@@ -5565,7 +5909,6 @@ N(G_rnSet)
     const float *f = (const float *)elements(c->args[1].l, 'F', 20);
     const i32 *k = (const i32 *)elements(c->args[2].l, 'I', 5), *paint = (const i32 *)elements(c->args[4].l, 'I', P_BASE_COUNT);
     i32 layer_paint[P_COUNT] = { 0 };
-    u32 paint_count = length_of(c->args[4].l);
     gpath p;
     float *path = NULL, *old_path, m[6], alpha, radius;
     i32 path_n = 0, path_fill = 0, kind, flags, layer_alpha;
@@ -5573,6 +5916,7 @@ N(G_rnSet)
     int i;
     if (!n || !f || !k) return;
     if (paint) {
+        u32 paint_count = length_of(c->args[4].l);
         if (paint_count > P_COUNT) paint_count = P_COUNT;
         memcpy(layer_paint, paint, sizeof(*paint) * paint_count);
     }
@@ -5883,7 +6227,7 @@ static struct {
     gface *face;
 } g_font_files[FONT_FILES];
 static u32 g_nfont_files;
-static mg_lock g_font_making = MG_LOCK_INIT;
+static mg_lock g_font_making = MG_LOCK_NAMED("the fonts' making");
 
 /* A font file's bytes summed (FNV-1a, a word at a time, then the bytes left): some 10 ms for Facebook's 20 MB on a phone. */
 static u64 font_sum(const u8 *p, size_t n)
@@ -5931,14 +6275,14 @@ N(G_tfFromFile)
     view = mg_file_map(f, 0, (size_t)st.size, &base, &mapped);
     if (!view) {
         u64 at = 0;
-        bytes = (u8 *)malloc((size_t)st.size);
+        bytes = (u8 *)mg_big_alloc((size_t)st.size, "a font file's bytes");
         while (bytes && at < st.size) {
             i64 n = mg_file_pread(f, bytes + at, (size_t)(st.size - at), at, &err);
             if (n <= 0) break;
             at += (u64)n;
         }
         if (bytes && at < st.size) {
-            free(bytes);
+            mg_big_free(bytes);
             bytes = NULL;
         }
     }
@@ -5958,7 +6302,7 @@ N(G_tfFromFile)
     }
     if (data && !face) GFX(host_face = G.typeface_from_data(G.user, data, (size_t)st.size));
     if (view) mg_section_unmap(base, mapped);
-    if (bytes) free(bytes);
+    if (bytes) mg_big_free(bytes);
     if (again) {
         mg_info("gfx: the font file %s is the face it was (its time or id changed, its %llu KB did not)", path, (unsigned long long)(st.size >> 10));
         goto done;
@@ -6110,6 +6454,141 @@ N(G_shFree)
     if (s) sh_release(s);
 }
 
+/* -------------------------------------------------- Gfx: RuntimeShader's AGSL */
+
+/*
+ * A RuntimeShader's program, run here on the processor (mg_agsl.c): the framework's RuntimeShader keeps one, gives it its
+ * uniforms and inputs at each draw, and has it rendered into a bitmap over what the paint covers, which it then fills with
+ * as a bitmap shader. A handle is an mg_agsl; 0 where the program is not understood (said once a program, with why).
+ */
+static u32 g_agsl_refused[32];
+static i32 g_agsl_nrefused;
+
+static u32 agsl_hash(const char *s)
+{
+    u32 h = 2166136261u;
+    for (; *s; s++) h = (h ^ (u8)*s) * 16777619u;
+    return h;
+}
+
+static mg_agsl *rs_of(i64 h) { return (mg_agsl *)pointer(h); }
+
+/* (String sksl) -> long */
+N(G_rsNew)
+{
+    const char *src = c->args[0].l ? mg_dvm_string_utf8(c->args[0].l) : NULL;
+    char err[200];
+    mg_agsl *s;
+    if (!src) return;
+    s = mg_agsl_new(src, err, sizeof(err));
+    if (!s) {
+        u32 h = agsl_hash(src);
+        bool said = false;
+        i32 i;
+        char first[64];
+        size_t n = 0;
+        const char *at = src;
+        mg_lock_acquire(&g_lock);
+        for (i = 0; i < g_agsl_nrefused; i++)
+            if (g_agsl_refused[i] == h) said = true;
+        if (!said && g_agsl_nrefused < (i32)(sizeof(g_agsl_refused) / sizeof(g_agsl_refused[0]))) g_agsl_refused[g_agsl_nrefused++] = h;
+        mg_lock_release(&g_lock);
+        if (!said) {
+            while (*at == ' ' || *at == '\n' || *at == '\r' || *at == '\t') at++;
+            while (at[n] && at[n] != '\n' && n < sizeof(first) - 1) n++;
+            memcpy(first, at, n);
+            first[n] = 0;
+            mg_warn("gfx: a RuntimeShader's AGSL program is not run here (%s); it begins \"%s\": a paint with it fills with what it holds "
+                    "that can be drawn, else nothing", err, first);
+        }
+        return;
+    }
+    c->ret.j = handle(s);
+}
+
+N(G_rsFree) { mg_agsl_free(rs_of(c->args[0].j)); }
+
+/* (long rs, String name) -> int: mg_agsl_kind's */
+N(G_rsKind)
+{
+    const char *name = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    c->ret.i = rs_of(c->args[0].j) && name ? mg_agsl_kind(rs_of(c->args[0].j), name) : 0;
+}
+
+/* (long rs, String name, float[] values) -> boolean */
+N(G_rsFloats)
+{
+    const char *name = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    const float *v = (const float *)elements(c->args[2].l, 'F', 0);
+    c->ret.z = rs_of(c->args[0].j) && name && v && mg_agsl_set_floats(rs_of(c->args[0].j), name, v, (int)length_of(c->args[2].l));
+}
+
+/* (long rs, String name, int[] values) -> boolean */
+N(G_rsInts)
+{
+    const char *name = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    const i32 *v = (const i32 *)elements(c->args[2].l, 'I', 0);
+    c->ret.z = rs_of(c->args[0].j) && name && v && mg_agsl_set_ints(rs_of(c->args[0].j), name, v, (int)length_of(c->args[2].l));
+}
+
+/* (long rs, String name, int argb) -> boolean */
+N(G_rsColor)
+{
+    const char *name = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    c->ret.z = rs_of(c->args[0].j) && name && mg_agsl_set_color(rs_of(c->args[0].j), name, (u32)c->args[2].i);
+}
+
+/* A local matrix's inverse as the Java passes it: float[6], or null for none. */
+static const float *rs_inverse(mg_jobj *a)
+{
+    const float *m = (const float *)elements(a, 'F', 6);
+    int i;
+    for (i = 0; m && i < 6; i++)
+        if (!isfinite(m[i])) return NULL;
+    return m;
+}
+
+/* (long rs, String name, long bm, int tileX, int tileY, boolean filter, float[] inverse) -> boolean: a BitmapShader input */
+N(G_rsChildBitmap)
+{
+    mg_agsl *s = rs_of(c->args[0].j);
+    const char *name = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    gbitmap *b = bm_of(c->args[2].j);
+    if (!s || !name) return;
+    if (!b || b->rgba_locks) {
+        c->ret.z = mg_agsl_child_none(s, name);
+        return;
+    }
+    bm_settle(b);
+    c->ret.z = mg_agsl_child_image(s, name, (const u32 *)(const void *)b->px, b->w, b->h, b->stride, b->id, b->version, c->args[3].i,
+                                   c->args[4].i, c->args[5].z != 0, rs_inverse(c->args[6].l));
+}
+
+/* (long rs, String name, long child, float[] inverse) -> boolean: another RuntimeShader as the input (0: none) */
+N(G_rsChildShader)
+{
+    mg_agsl *s = rs_of(c->args[0].j), *child = rs_of(c->args[2].j);
+    const char *name = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    if (!s || !name) return;
+    c->ret.z = child ? mg_agsl_child_shader(s, name, child, rs_inverse(c->args[3].l)) : mg_agsl_child_none(s, name);
+}
+
+/* (long rs) -> long: changes whenever what it would render does */
+N(G_rsSerial) { c->ret.j = rs_of(c->args[0].j) ? (i64)mg_agsl_serial(rs_of(c->args[0].j)) : 0; }
+
+/* (long rs, long bm, float[6] m) -> boolean: the program run for every pixel of the bitmap, the pixel (x, y)'s centre at
+   (m0 (x + 0.5) + m1 (y + 0.5) + m2, m3 (x + 0.5) + m4 (y + 0.5) + m5) in its coordinates */
+N(G_rsRender)
+{
+    mg_agsl *s = rs_of(c->args[0].j);
+    gbitmap *b = bm_of(c->args[1].j);
+    const float *m = (const float *)elements(c->args[2].l, 'F', 6);
+    if (!s || !b || !m) return;
+    bm_settle(b);
+    c->ret.z = mg_agsl_render(s, (u32 *)(void *)b->px, b->w, b->h, b->stride, m);
+    bm_changed(b);
+}
+
 /* ------------------------------------------------------------- Gfx: paths */
 
 /* (float[] path, int n, float[4] out): Path.computeBounds. Zeros for a path with nothing in it. */
@@ -6250,6 +6729,7 @@ void mg_java_gfx_take_scene_record_timing(u64 *nanos, u64 *count)
 static struct {
     i32 started;                       /* 0 not yet, 1 it runs, 2 none: frames are drawn and shown on the main thread */
     bool busy;                         /* a frame has been handed over and is not shown yet */
+    bool drawing;                      /* the handed-over frame still reads its recorded nodes */
     bool release;                      /* release this thread's host resources before reporting app exit */
     gcanvas *cv;                       /* the frame handed over: the screen's canvas and bitmap, the list, the part it changes */
     gbitmap *bm;
@@ -6264,6 +6744,7 @@ static struct {
     u64 log_start_ns, log_end_ns;
 } R;
 static void (*g_present_part)(const i32 part[4]);
+static void (*g_scene_present_prepare)(void);
 
 static u64 frame_probe_next_seq(void)
 {
@@ -6440,7 +6921,7 @@ static void present_bitmap(gbitmap *b)
  * frame walk that went through it (G_damage), whose boxes leave out the nodes that draw nowhere in the part (node_play).
  */
 static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32 cull, scene_snapshot *snapshot,
-                       mg_gfx_render_probe *probe)
+                       mg_gfx_render_probe *probe, bool queued)
 {
     u64 t0 = mg_time_monotonic_ns(), t1;
     u64 cpu_start = mg_thread_cpu_ns(NULL), cpu_end;
@@ -6453,6 +6934,12 @@ static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32
             mg_warn("gfx: screen scene host is closing; frame was not presented");
             snapshot_free(snapshot);
             dl_unref(l);
+            if (queued) {
+                mg_lock_acquire(&g_rt_lock);
+                R.drawing = false;
+                mg_cond_broadcast(&g_rt_idle);
+                mg_lock_release(&g_rt_lock);
+            }
             probe->status = MG_GFX_RENDER_HOST_CLOSING;
             cpu_end = mg_thread_cpu_ns(NULL);
             probe->cpu_ok = mg_gfx_frame_probe_cpu(cpu_start, cpu_end, &probe->cpu_ns);
@@ -6493,6 +6980,12 @@ static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32
     while (v->depth > d0) cv_restore(v);
     snapshot_free(snapshot);
     dl_unref(l);
+    if (queued) {
+        mg_lock_acquire(&g_rt_lock);
+        R.drawing = false;
+        mg_cond_broadcast(&g_rt_idle);
+        mg_lock_release(&g_rt_lock);
+    }
     t1 = mg_time_monotonic_ns();
     probe->replay_end_ns = t1;
     probe->status = MG_GFX_RENDER_NOT_REQUESTED;
@@ -6501,6 +6994,7 @@ static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32
         if (scene) {
             bool shown = false;
             if (host_enter()) {
+                if (g_scene_present_prepare) g_scene_present_prepare();
                 GFX(shown = G.present_scene_frame(G.user, v->host, (int)b->w, (int)b->h));
                 host_leave();
             }
@@ -6529,6 +7023,7 @@ static MG_HOSTCB void rt_main(void *arg)
 {
     (void)arg;
     t_retains_host_context = true;
+    mg_thread_set_priority(NULL, 1);
     mg_lock_acquire(&g_rt_lock);
     for (;;) {
         gcanvas *v;
@@ -6571,6 +7066,7 @@ static MG_HOSTCB void rt_main(void *arg)
         memcpy(part, R.part, sizeof(part));
         cull = R.cull;
         probe = R.probe;
+        probe.previous = R.last_render;
         probe.current.seq = probe.producer.seq;
         probe.current.producer_end_ns = probe.producer.end_ns;
         probe.current.log_start_ns = R.log_start_ns;
@@ -6578,13 +7074,16 @@ static MG_HOSTCB void rt_main(void *arg)
         R.list = NULL;
         R.snapshot = NULL;
         mg_lock_release(&g_rt_lock);
-        frame_show(v, b, l, part, cull, snapshot, &probe.current);
+        frame_show(v, b, l, part, cull, snapshot, &probe.current, true);
         mg_lock_acquire(&g_rt_lock);
         R.last_render = probe.current;
         mg_gfx_frame_probe_push(&g_frame_probes, &probe);
-        R.busy = false;
-        R.cv = NULL;
-        R.bm = NULL;
+        R.busy = R.list != NULL;
+        if (!R.busy) {
+            R.drawing = false;
+            R.cv = NULL;
+            R.bm = NULL;
+        }
         mg_cond_broadcast(&g_rt_idle);
         now = mg_time_monotonic_ns();
         if (!R.since) R.since = now;
@@ -6655,6 +7154,8 @@ static void rt_wait(void)
     mg_lock_release(&g_rt_lock);
 }
 
+void mg_java_gfx_frames_wait(void) { rt_wait(); }
+
 void mg_java_gfx_frames_finish(void)
 {
     rt_wait();
@@ -6676,7 +7177,7 @@ void mg_java_gfx_frames_finish(void)
 /*
  * (long screen canvas, long screen bitmap, long recording canvas, int left, int top, int right, int bottom): Gfx.frame. What the
  * recording canvas recorded (its recording ended here) drawn onto the screen's canvas and the screen shown, `part` the part of
- * it the frame changes (right 0: all of it; -1: drawn and not shown); by the render thread, once the frame before has been shown.
+ * it the frame changes (right 0: all of it; -1: drawn and not shown); by the render thread, once the frame before has been drawn.
  */
 N(G_frame)
 {
@@ -6718,7 +7219,7 @@ N(G_frame)
         probe.producer.status = MG_GFX_FRAME_SYNC;
         mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_PREPARE, mg_time_monotonic_ns());
         probe.current.seq = probe.producer.seq;
-        frame_show(v, b, l, part, cull, NULL, &probe.current);
+        frame_show(v, b, l, part, cull, NULL, &probe.current, false);
         frame_probe_finish(&probe.producer, MG_GFX_FRAME_INLINE, cpu_start);
         frame_probe_store(&probe);
         return;
@@ -6739,7 +7240,7 @@ N(G_frame)
     t0 = probe.producer.end_ns;
     mg_lock_acquire(&g_rt_lock);
     mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_LOCK, mg_time_monotonic_ns());
-    while (R.busy) mg_cond_wait(&g_rt_idle, &g_rt_lock);
+    while (R.drawing) mg_cond_wait(&g_rt_idle, &g_rt_lock);
     mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_BUSY, mg_time_monotonic_ns());
     probe.previous = R.last_render;
     R.wait_ns += probe.producer.end_ns - t0;
@@ -6750,13 +7251,14 @@ N(G_frame)
         if (!invalid) snapshot->queued = true;
         mg_lock_release(&g_lock);
         if (invalid) {
+            while (R.busy) mg_cond_wait(&g_rt_idle, &g_rt_lock);
             mg_lock_release(&g_rt_lock);
             probe.producer.status = MG_GFX_FRAME_SNAPSHOT_INVALID;
             mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_VALIDATE, mg_time_monotonic_ns());
             mg_warn("gfx: scene bitmap snapshot failed; drawing this frame synchronously");
             snapshot_free(snapshot);
             probe.current.seq = probe.producer.seq;
-            frame_show(v, b, l, part, cull, NULL, &probe.current);
+            frame_show(v, b, l, part, cull, NULL, &probe.current, false);
             frame_probe_finish(&probe.producer, MG_GFX_FRAME_INLINE, cpu_start);
             frame_probe_store(&probe);
             return;
@@ -6773,6 +7275,7 @@ N(G_frame)
     memcpy(R.part, part, sizeof(part));
     R.cull = cull;
     R.busy = true;
+    R.drawing = true;
     mg_cond_signal(&g_rt_wake);
     probe.producer.status = MG_GFX_FRAME_QUEUED;
     R.probe = probe;
@@ -6785,6 +7288,31 @@ N(G_frameWait)
 {
     (void)c;
     rt_wait();
+}
+
+N(G_frameWaitDrawn)
+{
+    (void)c;
+    mg_lock_acquire(&g_rt_lock);
+    while (R.drawing) {
+        mg_thread_wait_say("the render thread's drawing of the frame before");
+        mg_cond_wait(&g_rt_idle, &g_rt_lock);
+    }
+    mg_lock_release(&g_rt_lock);
+}
+
+/* Gfx.frameDrawing(): whether the render thread is still drawing the frame handed over last -- asked, not waited for. */
+N(G_frameDrawing)
+{
+    bool drawing;
+    if (R.started != 1) {
+        c->ret.z = 0;
+        return;
+    }
+    mg_lock_acquire(&g_rt_lock);
+    drawing = R.drawing;
+    mg_lock_release(&g_rt_lock);
+    c->ret.z = drawing;
 }
 
 /* (long bm): the bitmap shown as it is, on the calling thread, after any frame handed to the render thread; 0: nothing to show. */
@@ -6806,7 +7334,7 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "bmFree", "(J)V", G_bmFree },
     { "megler/Gfx", "bmErase", "(JI)V", G_bmErase },
     { "megler/Gfx", "bmEraseMemory", "(JI)V", G_bmEraseMemory },
-    { "megler/Gfx", "bmDiffer", NULL, G_bmDiffer },
+    { "megler/Gfx", "bmDiffer", "(JJ[I)I", G_bmDiffer },
     { "megler/Gfx", "auroraSeed", "(I)V", G_auroraSeed },
     { "megler/Gfx", "bmGetPixel", "(JII)I", G_bmGetPixel },
     { "megler/Gfx", "bmSetPixel", "(JIII)V", G_bmSetPixel },
@@ -6864,6 +7392,16 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "shBitmap", "(JI)J", G_shBitmap },
     { "megler/Gfx", "shMatrix", "(J[F)V", G_shMatrix },
     { "megler/Gfx", "shFree", "(J)V", G_shFree },
+    { "megler/Gfx", "rsNew", "(Ljava/lang/String;)J", G_rsNew },
+    { "megler/Gfx", "rsFree", "(J)V", G_rsFree },
+    { "megler/Gfx", "rsKind", "(JLjava/lang/String;)I", G_rsKind },
+    { "megler/Gfx", "rsFloats", "(JLjava/lang/String;[F)Z", G_rsFloats },
+    { "megler/Gfx", "rsInts", "(JLjava/lang/String;[I)Z", G_rsInts },
+    { "megler/Gfx", "rsColor", "(JLjava/lang/String;I)Z", G_rsColor },
+    { "megler/Gfx", "rsChildBitmap", "(JLjava/lang/String;JIIZ[F)Z", G_rsChildBitmap },
+    { "megler/Gfx", "rsChildShader", "(JLjava/lang/String;J[F)Z", G_rsChildShader },
+    { "megler/Gfx", "rsSerial", "(J)J", G_rsSerial },
+    { "megler/Gfx", "rsRender", "(JJ[F)Z", G_rsRender },
     { "megler/Gfx", "pathBounds", "([FI[F)V", G_pathBounds },
     { "megler/Gfx", "pathSegments", "([FI)[F", G_pathSegments },
     { "megler/Gfx", "pathContains", "([FIIFF)Z", G_pathContains },
@@ -6871,6 +7409,8 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "present", "(J)V", G_present },
     { "megler/Gfx", "frame", "(JJJIIII)V", G_frame },
     { "megler/Gfx", "frameWait", "()V", G_frameWait },
+    { "megler/Gfx", "frameWaitDrawn", "()V", G_frameWaitDrawn },
+    { "megler/Gfx", "frameDrawing", "()Z", G_frameDrawing },
     { "megler/Gfx", "cvRecord", "(II)J", G_cvRecord },
     { "megler/Gfx", "cvEndRecord", "(J)J", G_cvEndRecord },
     { "megler/Gfx", "cvDrawNode", "(JJ)V", G_cvDrawNode },
@@ -6925,6 +7465,11 @@ void mg_java_gfx_set_present_canvas(bool (*fn)(void *user, void *canvas, int wid
     g_present.canvas_user = user;
 }
 
+void mg_java_gfx_set_scene_present_prepare(void (*fn)(void))
+{
+    g_scene_present_prepare = fn;
+}
+
 void mg_java_gfx_set_present_probe(bool (*due)(void), void (*probe)(const void *pixels, int width, int height, int stride))
 {
     g_present.probe_due = due;
@@ -6974,7 +7519,7 @@ bool mg_java_gfx_lock_rgba(i64 bm, mg_java_gfx_bitmap *out)
     mg_lock_acquire(&g_lock);
     first = b->rgba_locks++ == 0;
     mg_lock_release(&g_lock);
-    if (first) swap_red_blue(b->px, b->px, (size_t)b->w * (size_t)b->h);
+    if (first) swap_red_blue(b->px, b->px, (size_t)b->w * (size_t)b->h, false);
     info_of(b, out);
     return true;
 }
@@ -7022,6 +7567,6 @@ void mg_java_gfx_unlock_rgba(i64 bm)
     last = b->rgba_locks > 0 && --b->rgba_locks == 0;
     mg_lock_release(&g_lock);
     if (!last) return;
-    swap_red_blue(b->px, b->px, (size_t)b->w * (size_t)b->h);
+    swap_red_blue(b->px, b->px, (size_t)b->w * (size_t)b->h, false);
     bm_changed(b);
 }

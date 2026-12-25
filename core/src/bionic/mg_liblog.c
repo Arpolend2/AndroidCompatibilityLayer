@@ -68,7 +68,7 @@ static void g_log_assert(const char *cond, const char *tag, const char *fmt, ...
         vsnprintf(line, sizeof(line), fmt, ap);
         va_end(ap);
     }
-    mg_fatal("F/%s: assertion failed: %s %s", tag ? tag : "", cond ? cond : "", line);
+    mg_guest_fatal("F/%s: assertion failed: %s %s", tag ? tag : "", cond ? cond : "", line);
 }
 
 /*
@@ -105,6 +105,72 @@ static int g_log_bswrite(i32 tag, const char *payload)
     return event_said(tag, sizeof(tag) + 1 + 4 + (payload ? strlen(payload) : 0));
 }
 
+/*
+ * android_errorWriteLog's entry (log/log.h): a SafetyNet event, with the tag 0x534e4554 ("SNET") and a bug's number as its
+ * subTag. Platform code calls it where it caught bad input: libutils' String16 and Unicode, which ART links in.
+ */
+static int g_log_error_write(int tag, const char *sub_tag, i32 uid, const char *data, u32 data_len)
+{
+    (void)data;
+    mg_info("event: error entry, tag 0x%x, %s, uid %d, %u bytes", tag, sub_tag ? sub_tag : "", uid, (unsigned)data_len);
+    return 0;
+}
+
+/*
+ * The event list (log/log_event_list.h): an entry of several values, begun with create_android_logger, written with
+ * android_log_write_list, ended with android_log_destroy. ART logs lock contention so (monitor_android.cc). The values
+ * are counted, not kept; the entry is said as the binary ones above are.
+ */
+typedef struct event_list {
+    u32 tag, values, bytes;
+} event_list;
+
+static void *g_create_android_logger(u32 tag)
+{
+    event_list *l = (event_list *)mg_alloc(sizeof(*l));
+    l->tag = tag;
+    return l;
+}
+
+static int g_log_write_int32(event_list *l, i32 value)
+{
+    (void)value;
+    if (!l) return -9;          /* -EBADF, as liblog answers a list it never made */
+    l->values++;
+    l->bytes += 1 + 4;
+    return 0;
+}
+
+static int g_log_write_string8_len(event_list *l, const char *value, size_t maxlen)
+{
+    size_t n = value ? strlen(value) : 0;
+    if (!l) return -9;
+    if (n > maxlen) n = maxlen;
+    l->values++;
+    l->bytes += 1 + 4 + (u32)n;
+    return (int)n;
+}
+
+static int g_log_write_string8(event_list *l, const char *value) { return g_log_write_string8_len(l, value, (size_t)-1); }
+
+static int g_log_write_list(event_list *l, int log_id)
+{
+    (void)log_id;
+    if (!l) return -9;
+    return event_said((int)l->tag, sizeof(l->tag) + 2 + l->bytes);
+}
+
+static int g_log_destroy(event_list **l)
+{
+    if (!l || !*l) return -9;
+    free(*l);
+    *l = NULL;
+    return 0;
+}
+
+/* Whether the device is a debuggable build (ro.debuggable): a phone's, never. */
+static int g_log_is_debuggable(void) { return 0; }
+
 static int g_log_is_loggable(int prio, const char *tag, int def) { (void)prio; (void)tag; (void)def; return 1; }
 static void g_set_abort_message(const char *msg) { mg_err("abort message: %s", msg ? msg : ""); }
 
@@ -118,6 +184,14 @@ const mg_sym mg_tab_log[] = {
     MG_WRAP("__android_log_bwrite", g_log_bwrite),
     MG_WRAP("__android_log_btwrite", g_log_btwrite),
     MG_WRAP("__android_log_bswrite", g_log_bswrite),
+    MG_WRAP("__android_log_error_write", g_log_error_write),
+    MG_WRAP("create_android_logger", g_create_android_logger),
+    MG_WRAP("android_log_write_int32", g_log_write_int32),
+    MG_WRAP("android_log_write_string8", g_log_write_string8),
+    MG_WRAP("android_log_write_string8_len", g_log_write_string8_len),
+    MG_WRAP("android_log_write_list", g_log_write_list),
+    MG_WRAP("android_log_destroy", g_log_destroy),
+    MG_WRAP("__android_log_is_debuggable", g_log_is_debuggable),
     MG_WRAP("__android_log_is_loggable", g_log_is_loggable),
     MG_WRAP("android_set_abort_message", g_set_abort_message),
     MG_END

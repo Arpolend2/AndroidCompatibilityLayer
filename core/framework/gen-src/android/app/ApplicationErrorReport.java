@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class ApplicationErrorReport implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.ApplicationErrorReport.class);
     public static final int TYPE_ANR = 2;
     public static final int TYPE_BATTERY = 3;
     public static final int TYPE_CRASH = 1;
@@ -25,7 +25,7 @@ public class ApplicationErrorReport implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public void dump(android.util.Printer p0, java.lang.String p1) {}
     public void readFromParcel(android.os.Parcel p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static class AnrInfo {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public java.lang.String activity;
@@ -67,7 +67,8 @@ public class ApplicationErrorReport implements android.os.Parcelable {
     }
     public static class ParcelableCrashInfo extends android.app.ApplicationErrorReport.CrashInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.ApplicationErrorReport.ParcelableCrashInfo.class);
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         public ParcelableCrashInfo() { super(); }
         public ParcelableCrashInfo(android.os.Parcel p0) { super(p0); }
         public ParcelableCrashInfo(java.lang.Throwable p0) { super(p0); }

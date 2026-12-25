@@ -51,6 +51,9 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $root 'core\framework\src\android\text\StaticLayout.java') `
     (Join-Path $PSScriptRoot 'NativeTextSessionTest.java') `
     (Join-Path $root 'core\framework-overlay\android\view\View.java') `
+    (Join-Path $root 'core\framework-overlay\megler\AppUiProfile.java') `
+    (Join-Path $PSScriptRoot 'stubs\ru\fourpda\client\Widgets.java') `
+    (Join-Path $PSScriptRoot 'AppUiProfileTest.java') `
     (Join-Path $root 'core\framework-overlay\android\widget\TextView.java') `
     (Join-Path $root 'core\framework\src\android\graphics\drawable\Drawable.java') `
     (Join-Path $root 'core\framework-overlay\megler\ResInflate.java') `
@@ -67,6 +70,8 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $root 'core\framework\src\megler\MenuImpl.java') `
     (Join-Path $root 'core\framework\src\android\widget\PopupMenu.java') `
     (Join-Path $root 'core\framework\src\android\widget\Toolbar.java') `
+    (Join-Path $root 'core\framework\src\megler\SimpleActionBar.java') `
+    (Join-Path $PSScriptRoot 'ActionBarHostTest.java') `
     (Join-Path $root 'core\framework\src\android\widget\Toast.java') `
     (Join-Path $PSScriptRoot 'AuroraSurfaceStyleTest.java') `
     (Join-Path $PSScriptRoot 'ContextMenuTest.java') `
@@ -86,6 +91,7 @@ $webViewSources = @('WebView', 'WebViewProvider', 'AuroraWebViewProvider', 'Auro
     (Join-Path $PSScriptRoot 'AppCompatVisualOverrideTest.java') `
     (Join-Path $PSScriptRoot 'ControlGeometryMeasureTest.java') `
     (Join-Path $PSScriptRoot 'PlatformDefaultStyleTest.java') `
+    (Join-Path $PSScriptRoot 'ResourceMergeHostTest.java') `
     (Join-Path $PSScriptRoot 'AuroraThemeIconsTest.java') `
     (Join-Path $PSScriptRoot 'AlertDialogSurfaceTest.java') `
     (Join-Path $PSScriptRoot 'AlertDialogIconTest.java') `
@@ -112,6 +118,8 @@ $geometryStubs = Join-Path $Output 'geometry-stubs'
 New-Item -ItemType Directory -Force $geometryStubs | Out-Null
 & (Join-Path $Jdk 'bin\javac.exe') -source 8 -target 8 -d $geometryStubs (Join-Path $PSScriptRoot 'stubs\megler\Gfx.java')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" megler.AppUiProfileTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" megler.NativeTextSessionTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$Output;$FrameworkClasses" android.view.textclassifier.TextClassifierFallbackTest
@@ -132,9 +140,13 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.widget.AuroraSurfaceStyleTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" ActionBarHostTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.widget.ContextMenuTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$Output;$FrameworkClasses" android.content.res.PlatformDefaultStyleTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp "$Output;$FrameworkClasses" android.content.res.ResourceMergeHostTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp "$geometryStubs;$Output;$iconStubs;$FrameworkClasses" android.content.res.SwitchPlatformStyleTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

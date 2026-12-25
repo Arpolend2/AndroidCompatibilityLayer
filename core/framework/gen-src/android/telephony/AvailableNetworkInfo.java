@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AvailableNetworkInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.AvailableNetworkInfo.class);
     public static final int PRIORITY_HIGH = 1;
     public static final int PRIORITY_LOW = 3;
     public static final int PRIORITY_MED = 2;
@@ -15,7 +15,7 @@ public final class AvailableNetworkInfo implements android.os.Parcelable {
     public int getPriority() { return (meglerProps.get("Priority") instanceof Integer ? (Integer) meglerProps.get("Priority") : 0); }
     public java.util.List getRadioAccessSpecifiers() { return (meglerProps.get("RadioAccessSpecifiers") != null ? (java.util.List) meglerProps.get("RadioAccessSpecifiers") : new java.util.ArrayList()); }
     public int getSubId() { return (meglerProps.get("SubId") instanceof Integer ? (Integer) meglerProps.get("SubId") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AvailableNetworkInfo() { this((int) 0, (int) 0, (java.util.List) null, (java.util.List) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

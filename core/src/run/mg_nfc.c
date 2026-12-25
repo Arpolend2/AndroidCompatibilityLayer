@@ -41,7 +41,8 @@ typedef struct group {
     int policy;
 } group;
 
-static megler_nfc_host g_host;
+static megler_nfc_host g_host, g_next_host;
+static bool g_has_next_host;
 static bool g_has_host, g_ended = true, g_reading, g_allowed;
 static mg_lock g_lock = MG_LOCK_INIT;
 static mg_cond g_cond;
@@ -292,9 +293,8 @@ static void drop_locked(void)
         }
 }
 
-void mg_nfc_set_host(const megler_nfc_host *host)
+static void set_host_locked(const megler_nfc_host *host)
 {
-    mg_lock_acquire(&g_lock);
     cond_ready_locked();
     if (host) g_host = *host;
     else memset(&g_host, 0, sizeof(g_host));
@@ -307,15 +307,25 @@ void mg_nfc_set_host(const megler_nfc_host *host)
     g_reading = false;
     g_ntags = g_ngroups = 0;
     g_tags_seen = g_apdus = g_transceives = 0;
+}
+
+void mg_nfc_start(const megler_nfc_host *host, bool allowed)
+{
+    mg_lock_acquire(&g_lock);
+    if ((!host || !host->state) && g_has_next_host) host = &g_next_host;
+    set_host_locked(host);
+    g_allowed = allowed;
+    memset(&g_next_host, 0, sizeof(g_next_host));
+    g_has_next_host = false;
     mg_lock_release(&g_lock);
 }
 
-void megler_nfc_set_host(const megler_nfc_host *host) { mg_nfc_set_host(host); }
-
-void mg_nfc_set_allowed(bool allowed)
+void megler_nfc_set_host(const megler_nfc_host *host)
 {
     mg_lock_acquire(&g_lock);
-    g_allowed = allowed;
+    if (host) g_next_host = *host;
+    else memset(&g_next_host, 0, sizeof(g_next_host));
+    g_has_next_host = host && host->state;
     mg_lock_release(&g_lock);
 }
 

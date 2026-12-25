@@ -1,0 +1,63 @@
+From 55c653f42aaf7746a236647f67a8e111bfbc28dc Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 19:17:54 +0700
+Subject: [PATCH] freedreno: don't leak a batch through a replaced fence on TC
+ async flush
+
+With TC_FLUSH_ASYNC, fd_context_flush() replaced batch->fence with the
+pre-created tc fence.  If the batch already had a fence (from an earlier
+regular flush), that old fence kept its fence->batch reference and never
+got a submit fence, so every such batch leaked one reference.  On a5xx
+with tc (dEQP-GLES2 color_clear, clear + ReadPixels loop) the batch cache
+filled up with flushed batches at ref=1 and alloc_batch_locked() spun
+forever.  Point the old fence at the new one with
+fd_pipe_fence_repopulate(), which also drops its batch reference.  Also
+print refcount/flushed/nondraw/current in fd_bc_dump().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/freedreno_batch_cache.c | 8 ++++++--
+ src/gallium/drivers/freedreno/freedreno_context.c     | 8 ++++++++
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch_cache.c b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+index dc308d2..b0bf9f5 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch_cache.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+@@ -289,8 +289,12 @@ fd_bc_dump(struct fd_context *ctx, const char *fmt, ...)
+    for (int i = 0; i < ARRAY_SIZE(cache->batches); i++) {
+       struct fd_batch *batch = cache->batches[i];
+       if (batch) {
+-         fprintf(stderr, "  %p<%u>%s\n", batch, batch->seqno,
+-                batch->needs_flush ? ", NEEDS FLUSH" : "");
++         fprintf(stderr, "  %p<%u> ref=%d%s%s%s%s\n", batch, batch->seqno,
++                 p_atomic_read(&batch->reference.count),
++                 batch->needs_flush ? ", NEEDS FLUSH" : "",
++                 batch->flushed ? ", flushed" : "",
++                 batch->nondraw ? ", nondraw" : "",
++                 batch == ctx->batch ? ", cur" : "");
+       }
+    }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index 8c076b5..36477bc 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -55,6 +55,14 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+     * one created earlier
+     */
+    if ((flags & TC_FLUSH_ASYNC) && fencep) {
++      /* batch da co fence cu (vd tu mot lan flush thuong truoc do): fence cu
++       * giu ref toi batch (fence->batch) va se khong bao gio nhan submit
++       * fence sau khi bi thay -> batch ro, batch cache day dan roi
++       * alloc_batch_locked quay vong (a5xx + tc, dEQP color_clear). Cho fence
++       * cu tro sang fence moi; repopulate cung nha ref batch.
++       */
++      if (batch->fence && batch->fence != *fencep)
++         fd_pipe_fence_repopulate(batch->fence, *fencep);
+       fd_pipe_fence_set_batch(*fencep, batch);
+       fd_pipe_fence_ref(&batch->fence, *fencep);
+ 
+-- 
+2.35.1.windows.2
+

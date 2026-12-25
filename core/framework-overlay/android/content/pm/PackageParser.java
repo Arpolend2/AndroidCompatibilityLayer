@@ -58,6 +58,8 @@ public class PackageParser {
     /** An APK, or the base manifest of a validated split APK directory. */
     public Package parsePackage(File packageFile, int flags) throws PackageParserException {
         if (packageFile != null && packageFile.isDirectory()) {
+            if ((flags & PARSE_MUST_BE_APK) != 0)
+                throw new PackageParserException(PackageManager.INSTALL_PARSE_FAILED_NOT_APK, "Not an APK: " + packageFile);
             PackageLite lite = parseClusterPackageLite(packageFile, flags);
             Package p = parseMonolithicPackage(new File(lite.baseCodePath), flags);
             p.setCodePath(lite.codePath);

@@ -3,8 +3,9 @@
  * AAPCS64 -- desktop Windows on ARM64 (a Snapdragon X), and the arm64 tests under qemu-aarch64. Included by mg_dvm_jit.c
  * alone, after its emitter and before its compiler.
  *
- * Registers: x19 the frame's registers (ctx->regs), x20 the context, x21 the slow flag's address, all three callee-saved
- * and so kept by the calls the code makes; x0-x3 and x9-x11 for values, x16 for the address of a function called, d0, d1
+ * Registers: x19 the frame's registers (ctx->regs), x20 the context, x21 the slow flag's address, x22 the code's table
+ * (ctx->table: mg_dvm_jit.c, "the table"), all four callee-saved and so kept by the calls the code makes; x0-x3 and x9-x11
+ * for values, x16 for the address of a function called, d0, d1
  * for floating point. Nothing is kept in them from one instruction to the next, and a reference only ever in x0-x3: the
  * collector, which reads x0-x28, fp and lr of a thread it stops but no vector register, finds each either there or in the
  * frame's registers. x18 is never touched: it is Windows' TEB on ARM64 (and Android's platform register), and code that
@@ -23,22 +24,25 @@
  */
 
 #define JIT_ISA "A64"
+#define JIT_ISA_ID 2u
 #define JIT_CODE_BIT 0
 
 typedef char jit_register_dword[sizeof(mg_dvm_reg) == 8 ? 1 : -1];
 /* Where the code finds what mg_dvm_jit_ctx holds. */
-enum { JIT_CTX_REGS = 0, JIT_CTX_SLOW = 8, JIT_CTX_PC = 16, JIT_CTX_T = 24, JIT_CTX_F = 32, JIT_CTX_RESULT = 48 };
+enum { JIT_CTX_REGS = 0, JIT_CTX_SLOW = 8, JIT_CTX_PC = 16, JIT_CTX_T = 24, JIT_CTX_F = 32, JIT_CTX_TABLE = 40, JIT_CTX_RESULT = 48 };
 typedef char jit_ctx_layout[offsetof(mg_dvm_jit_ctx, regs) == JIT_CTX_REGS && offsetof(mg_dvm_jit_ctx, slow) == JIT_CTX_SLOW &&
                                     offsetof(mg_dvm_jit_ctx, pc) == JIT_CTX_PC && offsetof(mg_dvm_jit_ctx, t) == JIT_CTX_T &&
-                                    offsetof(mg_dvm_jit_ctx, f) == JIT_CTX_F && offsetof(mg_dvm_jit_ctx, result) == JIT_CTX_RESULT
+                                    offsetof(mg_dvm_jit_ctx, f) == JIT_CTX_F && offsetof(mg_dvm_jit_ctx, table) == JIT_CTX_TABLE &&
+                                    offsetof(mg_dvm_jit_ctx, result) == JIT_CTX_RESULT
                                 ? 1
                                 : -1];
 
 /* (Every ARMv8 processor has what the code uses: nothing to look at.) */
 static const char *jit_processor(void) { return ""; }
+static u32 jit_features(void) { return 0; }
 
 /* The registers the code uses (x18 is none of them). */
-enum { X0, X1, X2, X3, X9 = 9, X10 = 10, X11 = 11, X16 = 16, XREGS = 19, XCTX = 20, XSLOW = 21, XZR = 31 };
+enum { X0, X1, X2, X3, X9 = 9, X10 = 10, X11 = 11, X16 = 16, XREGS = 19, XCTX = 20, XSLOW = 21, XTAB = 22, XZR = 31 };
 
 /*
  * Past ARM's conditions: a branch on a register's being zero (CBZ) or not (CBNZ), its W or its X: bit 7 says so, bit 6
@@ -183,27 +187,6 @@ static void mov_w(emitter *e, int rd, u32 v)
     }
 }
 
-/* x<rd> = v: a MOVZ (or a MOVN, where more of its halfwords are all ones than none) and a MOVK for each other halfword. */
-static void mov_x(emitter *e, int rd, u64 v)
-{
-    u32 k, zeros = 0, ones = 0;
-    bool first = true, inverted;
-    for (k = 0; k < 4; k++) {
-        u32 h = (u32)(v >> (16 * k)) & 0xFFFF;
-        zeros += h == 0;
-        ones += h == 0xFFFF;
-    }
-    inverted = ones > zeros;
-    for (k = 0; k < 4; k++) {
-        u32 h = (u32)(v >> (16 * k)) & 0xFFFF;
-        if (h == (inverted ? 0xFFFFu : 0u)) continue;
-        if (first) ins(e, (inverted ? 0x92800000u | (~h & 0xFFFF) << 5 : 0xD2800000u | h << 5) | k << 21 | (u32)rd);
-        else ins(e, 0xF2800000u | k << 21 | h << 5 | (u32)rd);
-        first = false;
-    }
-    if (first) ins(e, (inverted ? 0x92800000u : 0xD2800000u) | (u32)rd);   /* all ones, or zero */
-}
-
 /* Data processing, rd = rn op rm: the W form for an int, the X form for a long or a reference. */
 enum {
     A_ADD = 0x0B000000u, A_SUB = 0x4B000000u, A_SUBS = 0x6B000000u, A_AND = 0x0A000000u, A_ORR = 0x2A000000u, A_EOR = 0x4A000000u,
@@ -244,9 +227,13 @@ static void cset_w(emitter *e, int rd, u8 cond) { ins(e, 0x1A9F07E0u | (u32)(con
 static void csneg_w(emitter *e, int rd, int rn, int rm, u8 cond) { ins(e, 0x5A800400u | (u32)rm << 16 | (u32)cond << 12 | (u32)rn << 5 | (u32)rd); }
 static void csel_w(emitter *e, int rd, int rn, int rm, u8 cond) { ins(e, 0x1A800000u | (u32)rm << 16 | (u32)cond << 12 | (u32)rn << 5 | (u32)rd); }
 
-static void call_c(emitter *e, mg_addr fn)
+/* x<rt> = the table's entry k. */
+static void load_ref(emitter *e, int rt, u32 k) { ldr_x(e, rt, XTAB, k * 8); }
+
+/* A call of the runtime's function FN_* through the table. */
+static void call_c(emitter *e, u32 fn)
 {
-    mov_x(e, X16, (u64)fn);
+    load_ref(e, X16, table_ref(e, JIT_REF_FN, 0, fn, 0));
     ins(e, 0xD63F0000u | (u32)X16 << 5);                         /* blr x16 */
 }
 
@@ -363,10 +350,11 @@ static void emit_const_wide(emitter *e, u32 vd, u64 v)
     pair(e, true, lo ? X0 : XZR, hi ? X1 : XZR, vd);
 }
 
-/* A reference the code holds as a constant: a string already made (interned, never freed). */
-static void emit_const_object(emitter *e, u32 vd, const void *p)
+/* const-string: the table's string `k` (interned, never freed), 0 where it is not made yet: the frame handed back at `pc`. */
+static void emit_const_object(emitter *e, u32 pc, u32 vd, u32 k)
 {
-    mov_x(e, X0, (u64)(mg_addr)p);
+    load_ref(e, X0, k);
+    fix(e, FIX_EXIT, pc, C_CBZ_X(X0));
     str_vx(e, X0, vd);
 }
 
@@ -478,23 +466,43 @@ static void field_value(emitter *e, bool store, int type, u32 vr, u32 off)
 /*
  * iget and iput of a field resolved by now, at `off` in the object: the object checked for null and for having the slot
  * (an object the runtime keeps its fields for by name does not: the interpreter's slotless_field), each failure an exit.
+ * The slot compared is the table's entry `k` (~0 where a later run's field is not that slot: the frame handed back); its
+ * whole X is compared, so that ~0 is never below the object's count.
  */
-static void emit_instance_field(emitter *e, u32 pc, bool store, int type, u32 vr, u32 vo, u32 slot, u32 off)
+static void emit_instance_field(emitter *e, u32 pc, bool store, int type, u32 vr, u32 vo, u32 k, u32 off)
 {
     ldr_vx(e, X0, vo);
     fix(e, FIX_EXIT, pc, C_CBZ_X(X0));
     ldr_x(e, X1, X0, (u32)offsetof(mg_dvm_obj, cls));
     ldr_w(e, X1, X1, (u32)offsetof(mg_dvm_class, nslots));
-    mov_w(e, X2, slot);
-    cmp_r(e, false, X2, X1);
+    load_ref(e, X2, k);
+    cmp_r(e, true, X2, X1);
     fix(e, FIX_EXIT, pc, C_HS);
     field_value(e, store, type, vr, off);
 }
 
-/* sget and sput of a class initialised by now: its slot's address is the code's own constant. */
-static void emit_static_field(emitter *e, bool store, int type, u32 vr, mg_jvalue *slot)
+/*
+ * iget and iput of a field not resolved as the code was compiled: its slot the table's entry `k` (~0 until it is had: the
+ * check fails and the frame is handed back), the field at the object + its slot * 8 + the header.
+ */
+static void emit_instance_field_any(emitter *e, u32 pc, bool store, int type, u32 vr, u32 vo, u32 k)
 {
-    mov_x(e, X0, (u64)(mg_addr)slot);
+    ldr_vx(e, X0, vo);
+    fix(e, FIX_EXIT, pc, C_CBZ_X(X0));
+    ldr_x(e, X1, X0, (u32)offsetof(mg_dvm_obj, cls));
+    ldr_w(e, X1, X1, (u32)offsetof(mg_dvm_class, nslots));
+    load_ref(e, X2, k);
+    cmp_r(e, true, X2, X1);
+    fix(e, FIX_EXIT, pc, C_HS);
+    ins(e, 0x8B000000u | (u32)X2 << 16 | 3u << 10 | (u32)X0 << 5 | (u32)X0);   /* add x0, x0, x2, lsl #3 */
+    field_value(e, store, type, vr, (u32)MG_DVM_HEADER);
+}
+
+/* sget and sput: the slot's address the table's entry `k`, 0 where its class is not initialised yet (the frame handed back at `pc`). */
+static void emit_static_field(emitter *e, u32 pc, bool store, int type, u32 vr, u32 k)
+{
+    load_ref(e, X0, k);
+    fix(e, FIX_EXIT, pc, C_CBZ_X(X0));
     field_value(e, store, type, vr, 0);
 }
 
@@ -652,17 +660,31 @@ static void emit_long_convert(emitter *e, u32 op, u32 va, u32 vb)
 static float jit_rem_float(float a, float b) { return fmodf(a, b); }
 static double jit_rem_double(double a, double b) { return fmod(a, b); }
 
+/* The functions the code calls, by FN_* (mg_dvm_jit.c, "the table"). */
+static mg_addr jit_fn(u32 id)
+{
+    switch (id) {
+    case FN_INVOKE: return (mg_addr)mg_dvm_jit_invoke;
+    case FN_OP: return (mg_addr)mg_dvm_jit_op;
+    case FN_FAST: return (mg_addr)mg_dvm_jit_fast;
+    case FN_DIRECT: return (mg_addr)mg_dvm_jit_direct;
+    case FN_REM_FLOAT: return (mg_addr)jit_rem_float;
+    case FN_REM_DOUBLE: return (mg_addr)jit_rem_double;
+    default: return 0;
+    }
+}
+
 static void emit_fp_remainder(emitter *e, bool dbl, u32 vd, u32 va, u32 vb)
 {
     if (dbl) {
         ldr_double(e, 0, va);
         ldr_double(e, 1, vb);
-        call_c(e, (mg_addr)jit_rem_double);
+        call_c(e, FN_REM_DOUBLE);
         str_double(e, 0, vd);
     } else {
         ldr_vs(e, 0, va);
         ldr_vs(e, 1, vb);
-        call_c(e, (mg_addr)jit_rem_float);
+        call_c(e, FN_REM_FLOAT);
         ins(e, 0x1E260000u);                                     /* fmov w0, s0: the float alone, zero-extended */
         str_vx(e, X0, vd);
     }
@@ -680,7 +702,7 @@ static void emit_invoke(emitter *e, u32 pc)
     ldr_x(e, X1, XCTX, JIT_CTX_F);
     mov_w(e, X2, pc);
     alu_imm(e, I_ADD | 0x80000000u, X3, XCTX, JIT_CTX_RESULT);  /* add x3, x20, #result */
-    call_c(e, (mg_addr)mg_dvm_jit_invoke);
+    call_c(e, FN_INVOKE);
     alu_imm(e, I_SUBS, XZR, X0, 1);
     fix(e, FIX_THROW, pc, C_EQ);
     alu_imm(e, I_SUBS, XZR, X0, 2);
@@ -688,29 +710,34 @@ static void emit_invoke(emitter *e, u32 pc)
 }
 
 /*
- * The quick way (the front end's fast_invoke): mg_dvm_jit_fast(ctx, m, desc, pc); 1 back is an exception pending, 3 a call
- * it did not make, which goes the general way. `known`: the method is the one called, and whether its code has a start
- * for such calls is asked in the code first, with no call when not.
+ * The quick way (the front end's fast_invoke): mg_dvm_jit_fast(ctx, m, desc, pc), m the table's entry `k` (0: the general
+ * way); 1 back is an exception pending, 3 a call it did not make, which goes the general way. `known`: the method is the
+ * one called, and whether its code has a start for such calls is asked in the code first, with no call when not.
  */
-static void emit_fast_invoke(emitter *e, u32 pc, const mg_dvm_method *ref, u32 desc, bool known)
+static void emit_fast_invoke(emitter *e, u32 pc, u32 fn, u32 k, u32 desc, bool known)
 {
-    u32 done, slow[2], nslow = 0, i;
-    mov_x(e, X1, (u64)(mg_addr)ref);
+    u32 done, slow[3], nslow = 0, i;
+    u8 conds[3];
+    load_ref(e, X1, k);
+    conds[nslow] = C_CBZ_X(X1);
+    slow[nslow++] = local_branch(e, C_CBZ_X(X1));
     if (known) {
         ldr_x(e, X0, X1, (u32)offsetof(mg_dvm_method, jit));
+        conds[nslow] = C_CBZ_X(X0);
         slow[nslow++] = local_branch(e, C_CBZ_X(X0));
         ldr_x(e, X0, X0, (u32)offsetof(mg_dvm_jit_code, fast));
+        conds[nslow] = C_CBZ_X(X0);
         slow[nslow++] = local_branch(e, C_CBZ_X(X0));
     }
     mov_r(e, X0, XCTX);
     mov_w(e, X2, desc);
     mov_w(e, X3, pc);
-    call_c(e, (mg_addr)mg_dvm_jit_fast);
+    call_c(e, fn);
     alu_imm(e, I_SUBS, XZR, X0, 1);
     fix(e, FIX_THROW, pc, C_EQ);
     alu_imm(e, I_SUBS, XZR, X0, 3);
     done = local_branch(e, C_NE);
-    for (i = 0; i < nslow; i++) local_to(e, slow[i], C_CBZ_X(X0));
+    for (i = 0; i < nslow; i++) local_to(e, slow[i], conds[i]);
     emit_invoke(e, pc);
     local_to(e, done, C_NE);
 }
@@ -776,14 +803,22 @@ static void getter_result(emitter *e, int type, u32 off)
     str_x(e, X2, XCTX, JIT_CTX_RESULT);
 }
 
-/* A call of a trivial method or an intrinsic done in the code, as the front end's inline_call found it may be. */
+/*
+ * A call of a trivial method or an intrinsic done in the code, as the front end's inline_call found it may be. Where the
+ * plan no longer holds in a later run, the table's method is 0, its slot ~0 and its static address 0: one of the checks
+ * below sends the call the general way (inline_plan's `guard`: the method's entry looked at first where none would).
+ */
 static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
 {
-    u32 fails[6], i, nfails = 0, done;
-    u8 conds[6];
+    u32 fails[8], i, nfails = 0, done;
+    u8 conds[8];
+    if (p->hooks || p->guard) {
+        load_ref(e, X1, p->t_method);
+        conds[nfails] = C_CBZ_X(X1);
+        fails[nfails++] = local_branch(e, C_CBZ_X(X1));
+    }
     if (p->hooks) {
         /* The method hooked since (mg_dvm_hook.c): by mg_dvm_jit_invoke, which calls the hook. */
-        mov_x(e, X1, (u64)(mg_addr)p->target);
         ldst(e, LDRB, 0, X1, X1, (u32)offsetof(mg_dvm_method, hooked));
         conds[nfails] = C_CBNZ_W(X1);
         fails[nfails++] = local_branch(e, C_CBNZ_W(X1));
@@ -801,7 +836,7 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
             fails[nfails++] = local_branch(e, C_HS);
             ldr_x(e, X1, X1, (u32)offsetof(mg_dvm_class, vtab));
             ldst_reg(e, LDR_X, 3, X1, X1, X3);                   /* x1 = vtab[vidx] */
-            mov_x(e, X2, (u64)(mg_addr)p->target);
+            load_ref(e, X2, p->t_method);
             cmp_r(e, true, X1, X2);
             conds[nfails] = C_NE;
             fails[nfails++] = local_branch(e, C_NE);
@@ -809,8 +844,8 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
         if (p->slots) {
             ldr_x(e, X1, X0, (u32)offsetof(mg_dvm_obj, cls));
             ldr_w(e, X1, X1, (u32)offsetof(mg_dvm_class, nslots));
-            mov_w(e, X2, p->fld->slot);
-            cmp_r(e, false, X2, X1);
+            load_ref(e, X2, p->t_slot);
+            cmp_r(e, true, X2, X1);
             conds[nfails] = C_HS;
             fails[nfails++] = local_branch(e, C_HS);
         }
@@ -823,7 +858,9 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
         str_x(e, X0, XCTX, JIT_CTX_RESULT);
         break;
     case SHAPE_STATIC_GETTER:
-        mov_x(e, X0, (u64)(mg_addr)&p->fld->cls->statics[p->fld->slot]);
+        load_ref(e, X0, p->t_static);
+        conds[nfails] = C_CBZ_X(X0);
+        fails[nfails++] = local_branch(e, C_CBZ_X(X0));
         getter_result(e, p->type, 0);
         break;
     case SHAPE_GETTER:
@@ -844,7 +881,7 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
 }
 
 /*
- * const-class, the monitors, check-cast, instance-of, new-instance, new-array, aput-object, sput-object: mg_dvm_jit_op(t, f, pc), which
+ * const-class, the monitors, check-cast, instance-of, new-instance, new-array, aput-object, iput-object, sput-object: mg_dvm_jit_op(t, f, pc), which
  * does it on the frame's registers as the interpreter does; 1 back is an exception pending, 2 one it leaves to the interpreter.
  */
 static void emit_runtime(emitter *e, u32 pc)
@@ -852,21 +889,24 @@ static void emit_runtime(emitter *e, u32 pc)
     ldr_x(e, X0, XCTX, JIT_CTX_T);
     ldr_x(e, X1, XCTX, JIT_CTX_F);
     mov_w(e, X2, pc);
-    call_c(e, (mg_addr)mg_dvm_jit_op);
+    call_c(e, FN_OP);
     alu_imm(e, I_SUBS, XZR, X0, 1);
     fix(e, FIX_THROW, pc, C_EQ);
     alu_imm(e, I_SUBS, XZR, X0, 2);
     fix(e, FIX_EXIT, pc, C_EQ);
 }
 
-/* check-cast and instance-of of class `c`, resolved: the code's own answer for null and for the very class, the runtime's for the rest. */
-static void emit_type_test(emitter *e, u32 pc, bool instance_of, u32 vo, u32 vd, const mg_dvm_class *c)
+/*
+ * check-cast and instance-of of the table's class `k`, resolved (0 where not: no object's class): the code's own answer for
+ * null and for the very class, the runtime's for the rest.
+ */
+static void emit_type_test(emitter *e, u32 pc, bool instance_of, u32 vo, u32 vd, u32 k)
 {
     u32 null_done, same_done, slow_done;
     ldr_vx(e, X0, vo);
     null_done = local_branch(e, C_CBZ_X(X0));
     ldr_x(e, X1, X0, (u32)offsetof(mg_dvm_obj, cls));
-    mov_x(e, X2, (u64)(mg_addr)c);
+    load_ref(e, X2, k);
     cmp_r(e, true, X1, X2);
     same_done = local_branch(e, C_EQ);
     emit_runtime(e, pc);
@@ -887,26 +927,27 @@ static void emit_type_test(emitter *e, u32 pc, bool instance_of, u32 vo, u32 vd,
 /* ------------------------------------------------------------------ the way in and out */
 
 /*
- * stp x29, x30, [sp, #-48]!; mov x29, sp; stp x19, x20, [sp, #16]; str x21, [sp, #32] (a frame of 48 bytes: sp stays
- * 16-byte aligned for the calls); x20 = ctx, x19 = ctx->regs, x21 = ctx->slow; br x1 (the entry).
+ * stp x29, x30, [sp, #-48]!; mov x29, sp; stp x19, x20, [sp, #16]; stp x21, x22, [sp, #32] (a frame of 48 bytes: sp stays
+ * 16-byte aligned for the calls); x20 = ctx, x19 = ctx->regs, x21 = ctx->slow, x22 = ctx->table; br x1 (the entry).
  */
 static void emit_prologue(emitter *e)
 {
     ins(e, 0xA9BD7BFDu);
     ins(e, 0x910003FDu);
     ins(e, 0xA90153F3u);
-    ins(e, 0xF90013F5u);
+    ins(e, 0xA9025BF5u);
     mov_r(e, XCTX, X0);
     ldr_x(e, XREGS, X0, JIT_CTX_REGS);
     ldr_x(e, XSLOW, X0, JIT_CTX_SLOW);
+    ldr_x(e, XTAB, X0, JIT_CTX_TABLE);
     ins(e, 0xD61F0000u | (u32)X1 << 5);
 }
 
-/* x19-x21, x29 and x30 back as they were, and back to the caller. */
+/* x19-x22, x29 and x30 back as they were, and back to the caller. */
 static void restore_and_return(emitter *e)
 {
     ins(e, 0xA94153F3u);                                         /* ldp x19, x20, [sp, #16] */
-    ins(e, 0xF94013F5u);                                         /* ldr x21, [sp, #32] */
+    ins(e, 0xA9425BF5u);                                         /* ldp x21, x22, [sp, #32] */
     ins(e, 0xA8C37BFDu);                                         /* ldp x29, x30, [sp], #48 */
     ins(e, 0xD65F03C0u);                                         /* ret */
 }

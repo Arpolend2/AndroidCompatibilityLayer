@@ -4,13 +4,13 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VisualVoicemailSms implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.VisualVoicemailSms.class);
     public int describeContents() { return 0; }
     public android.os.Bundle getFields() { return (android.os.Bundle) meglerProps.get("Fields"); }
     public java.lang.String getMessageBody() { return (java.lang.String) meglerProps.get("MessageBody"); }
     public android.telecom.PhoneAccountHandle getPhoneAccountHandle() { return (android.telecom.PhoneAccountHandle) meglerProps.get("PhoneAccountHandle"); }
     public java.lang.String getPrefix() { return (java.lang.String) meglerProps.get("Prefix"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected VisualVoicemailSms() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -3,7 +3,7 @@ package android.view.textclassifier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextSelection implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator<TextSelection> CREATOR = megler.Parcels.kept(TextSelection.class);
     public int describeContents() { return 0; }
     public float getConfidenceScore(String entity) { return 0f; }
     public String getEntity(int index) { return null; }
@@ -18,7 +18,7 @@ public final class TextSelection implements android.os.Parcelable {
         builder.meglerProps.putAll(meglerProps);
         return builder;
     }
-    public void writeToParcel(android.os.Parcel parcel, int flags) {}
+    public void writeToParcel(android.os.Parcel parcel, int flags) { megler.Parcels.write(parcel, this); }
     private TextSelection() {}
 
     public static final class Builder {
@@ -37,7 +37,7 @@ public final class TextSelection implements android.os.Parcelable {
 
     public static final class Request implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator<Request> CREATOR = megler.Parcels.kept(Request.class);
         public int describeContents() { return 0; }
         public String getCallingPackageName() { return (String) meglerProps.get("CallingPackageName"); }
         public android.os.LocaleList getDefaultLocales() { return (android.os.LocaleList) meglerProps.get("DefaultLocales"); }
@@ -49,7 +49,7 @@ public final class TextSelection implements android.os.Parcelable {
         public boolean isDarkLaunchAllowed() { return Boolean.TRUE.equals(meglerProps.get("DarkLaunchAllowed")); }
         public void setSystemTextClassifierMetadata(SystemTextClassifierMetadata metadata) { meglerProps.put("SystemTextClassifierMetadata", metadata); }
         public boolean shouldIncludeTextClassification() { return Boolean.TRUE.equals(meglerProps.get("IncludeTextClassification")); }
-        public void writeToParcel(android.os.Parcel parcel, int flags) {}
+        public void writeToParcel(android.os.Parcel parcel, int flags) { megler.Parcels.write(parcel, this); }
         private Request() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

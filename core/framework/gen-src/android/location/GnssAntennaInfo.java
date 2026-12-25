@@ -4,13 +4,13 @@ package android.location;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GnssAntennaInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssAntennaInfo.class);
     public int describeContents() { return 0; }
     public double getCarrierFrequencyMHz() { return (meglerProps.get("CarrierFrequencyMHz") instanceof Double ? (Double) meglerProps.get("CarrierFrequencyMHz") : 0d); }
     public android.location.GnssAntennaInfo.PhaseCenterOffset getPhaseCenterOffset() { return (android.location.GnssAntennaInfo.PhaseCenterOffset) meglerProps.get("PhaseCenterOffset"); }
     public android.location.GnssAntennaInfo.SphericalCorrections getPhaseCenterVariationCorrections() { return (android.location.GnssAntennaInfo.SphericalCorrections) meglerProps.get("PhaseCenterVariationCorrections"); }
     public android.location.GnssAntennaInfo.SphericalCorrections getSignalGainCorrections() { return (android.location.GnssAntennaInfo.SphericalCorrections) meglerProps.get("SignalGainCorrections"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GnssAntennaInfo() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -27,7 +27,7 @@ public final class GnssAntennaInfo implements android.os.Parcelable {
     }
     public static final class PhaseCenterOffset implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssAntennaInfo.PhaseCenterOffset.class);
         public PhaseCenterOffset(double p0, double p1, double p2, double p3, double p4, double p5) {}
         public int describeContents() { return 0; }
         public double getXOffsetMm() { return (meglerProps.get("XOffsetMm") instanceof Double ? (Double) meglerProps.get("XOffsetMm") : 0d); }
@@ -36,19 +36,19 @@ public final class GnssAntennaInfo implements android.os.Parcelable {
         public double getYOffsetUncertaintyMm() { return (meglerProps.get("YOffsetUncertaintyMm") instanceof Double ? (Double) meglerProps.get("YOffsetUncertaintyMm") : 0d); }
         public double getZOffsetMm() { return (meglerProps.get("ZOffsetMm") instanceof Double ? (Double) meglerProps.get("ZOffsetMm") : 0d); }
         public double getZOffsetUncertaintyMm() { return (meglerProps.get("ZOffsetUncertaintyMm") instanceof Double ? (Double) meglerProps.get("ZOffsetUncertaintyMm") : 0d); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         PhaseCenterOffset() { this((double) 0d, (double) 0d, (double) 0d, (double) 0d, (double) 0d, (double) 0d); }
     }
     public static final class SphericalCorrections implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssAntennaInfo.SphericalCorrections.class);
         public SphericalCorrections(double[][] p0, double[][] p1) {}
         public int describeContents() { return 0; }
         public double[][] getCorrectionUncertaintiesArray() { return (double[][]) meglerProps.get("CorrectionUncertaintiesArray"); }
         public double[][] getCorrectionsArray() { return (double[][]) meglerProps.get("CorrectionsArray"); }
         public double getDeltaPhi() { return (meglerProps.get("DeltaPhi") instanceof Double ? (Double) meglerProps.get("DeltaPhi") : 0d); }
         public double getDeltaTheta() { return (meglerProps.get("DeltaTheta") instanceof Double ? (Double) meglerProps.get("DeltaTheta") : 0d); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         SphericalCorrections() { this((double[][]) null, (double[][]) null); }
     }
 }

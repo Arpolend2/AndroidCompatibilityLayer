@@ -80,6 +80,14 @@
             <pin digest="SHA-256">pD+Xkmb+lEmEARDnDSbkudmFur1HtxEQkveu4njf1NQ=</pin>
         </pin-set>
     </domain-config>
+    <!-- user.megler.test: the authorities the user installed alone (Main's step "network-trust-user", which installs the test
+         authority among them and removes it again). -->
+    <domain-config>
+        <domain>user.megler.test</domain>
+        <trust-anchors>
+            <certificates src="user" />
+        </trust-anchors>
+    </domain-config>
     <!-- For a debuggable app alone, which this is not: had it counted, every configuration with anchors would have the test
          authority, and 127.0.0.1 would be trusted. -->
     <debug-overrides>

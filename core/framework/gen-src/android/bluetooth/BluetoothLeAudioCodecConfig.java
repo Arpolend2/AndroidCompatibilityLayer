@@ -14,7 +14,7 @@ public final class BluetoothLeAudioCodecConfig implements android.os.Parcelable 
     public static final int CODEC_PRIORITY_DEFAULT = 0;
     public static final int CODEC_PRIORITY_DISABLED = -1;
     public static final int CODEC_PRIORITY_HIGHEST = 1000000;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothLeAudioCodecConfig.class);
     public static final int FRAME_DURATION_10000 = 2;
     public static final int FRAME_DURATION_20000 = 4;
     public static final int FRAME_DURATION_7500 = 1;
@@ -48,7 +48,7 @@ public final class BluetoothLeAudioCodecConfig implements android.os.Parcelable 
     public int getMinOctetsPerFrame() { return (meglerProps.get("MinOctetsPerFrame") instanceof Integer ? (Integer) meglerProps.get("MinOctetsPerFrame") : 0); }
     public int getOctetsPerFrame() { return (meglerProps.get("OctetsPerFrame") instanceof Integer ? (Integer) meglerProps.get("OctetsPerFrame") : 0); }
     public int getSampleRate() { return (meglerProps.get("SampleRate") instanceof Integer ? (Integer) meglerProps.get("SampleRate") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected BluetoothLeAudioCodecConfig() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

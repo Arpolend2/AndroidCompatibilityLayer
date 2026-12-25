@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VisualVoicemailSmsFilterSettings implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.VisualVoicemailSmsFilterSettings.class);
     public static final java.lang.String DEFAULT_CLIENT_PREFIX = "//VVM";
     public static final int DEFAULT_DESTINATION_PORT = -1;
     public static java.util.List DEFAULT_ORIGINATING_NUMBERS;
@@ -17,7 +17,7 @@ public final class VisualVoicemailSmsFilterSettings implements android.os.Parcel
     public java.util.List originatingNumbers;
     public java.lang.String packageName;
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected VisualVoicemailSmsFilterSettings() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -1,0 +1,80 @@
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index cec7813..ae7800e 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -54,12 +54,13 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+     GenMemory128Accessors();
+     GenFastmemFallbacks();
+     GenTerminalHandlers();
+-    code.PreludeComplete();
+-    ClearFastDispatchTable();
+-
++    // On Windows the callback updates unwind data stored in the writable code prelude.
+     exception_handler.SetFastmemCallback([this](u64 rip_) {
+         return FastmemCallback(rip_);
+     });
++
++    code.PreludeComplete();
++    ClearFastDispatchTable();
+ }
+ 
+ A64EmitX64::~A64EmitX64() = default;
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 22d9868..dd120e1 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -55,13 +55,18 @@ const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> BlockOfCode::ABI_PARAMS = {Block
+ namespace {
+ 
+ constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
+-constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
++// The constant pool commits its own pages. Grow compiled code in 1 MiB steps after the prelude.
++constexpr size_t PRELUDE_COMMIT_SIZE = 1 * 1024 * 1024;
+ 
+ class CustomXbyakAllocator : public Xbyak::Allocator {
+ public:
+ #ifdef _WIN32
+     uint8_t* alloc(size_t size) override {
++#    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
++        void* p = VirtualAllocFromApp(nullptr, size, MEM_RESERVE, PAGE_READWRITE);
++#    else
+         void* p = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_READWRITE);
++#    endif
+         if (p == nullptr) {
+             throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
+         }
+@@ -119,8 +124,13 @@ CustomXbyakAllocator s_allocator;
+ #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+ void ProtectMemory(const void* base, size_t size, bool is_executable) {
+ #    ifdef _WIN32
+-    DWORD oldProtect = 0;
+-    VirtualProtect(const_cast<void*>(base), size, is_executable ? PAGE_EXECUTE_READ : PAGE_READWRITE, &oldProtect);
++    if (size == 0)
++        return;
++    DWORD previous = 0;
++    if (!VirtualProtectFromApp(const_cast<void*>(base), size, is_executable ? PAGE_EXECUTE_READ : PAGE_READWRITE, &previous))
++        throw Xbyak::Error(Xbyak::ERR_CANT_PROTECT);
++    if (is_executable && !FlushInstructionCache(GetCurrentProcess(), base, size))
++        throw Xbyak::Error(Xbyak::ERR_CANT_PROTECT);
+ #    else
+     static const size_t pageSize = sysconf(_SC_PAGESIZE);
+     const size_t iaddr = reinterpret_cast<size_t>(base);
+@@ -273,12 +283,15 @@ size_t BlockOfCode::SpaceRemaining() const {
+ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
+ #ifdef _WIN32
+     if (committed_size < size_ + codesize) {
+-        committed_size = std::min<size_t>(maxSize_, committed_size + codesize);
++        const size_t new_size = std::min<size_t>(maxSize_, committed_size + codesize);
+ #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+-        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_READWRITE);
++        void* result = VirtualAllocFromApp(top_, new_size, MEM_COMMIT, PAGE_READWRITE);
+ #    else
+-        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
++        void* result = VirtualAlloc(top_, new_size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+ #    endif
++        if (!result)
++            throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
++        committed_size = new_size;
+     }
+ #endif
+ }

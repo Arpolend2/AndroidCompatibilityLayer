@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Main's step "table-weights": Android's TableRow measures its cells with LinearLayout's own pass, so a 0dp cell with a
+     weight takes its share of the row (issue #100's two halves; EhViewer's category table, #95). The second column is
+     stretchable, so it takes what the narrow cells of the second row leave over; the third row's one cell spans both columns
+     and is placed in them by its gravity. -->
+<TableLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:stretchColumns="1">
+    <TableRow>
+        <View
+            android:layout_width="0dp"
+            android:layout_height="40px"
+            android:layout_weight="1"
+            android:background="#ffff0000" />
+        <View
+            android:layout_width="0dp"
+            android:layout_height="40px"
+            android:layout_weight="1"
+            android:background="#ff0000ff" />
+    </TableRow>
+    <TableRow>
+        <View
+            android:layout_width="50px"
+            android:layout_height="10px" />
+        <View
+            android:layout_width="30px"
+            android:layout_height="10px" />
+    </TableRow>
+    <TableRow>
+        <TextView
+            android:layout_span="2"
+            android:layout_gravity="right"
+            android:text="x" />
+    </TableRow>
+</TableLayout>

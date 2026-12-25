@@ -12,8 +12,36 @@
 #include <QVariantMap>
 #include <memory>
 
+Q_DECLARE_METATYPE(QPainterPath)
+
 class RefreshOffscreenSurface;
 class QTimer;
+
+class PreviewSceneClipMask : public QQuickItem
+{
+    Q_OBJECT
+    Q_PROPERTY(QVariant path READ path WRITE setPath NOTIFY pathChanged)
+    Q_PROPERTY(bool drawMask READ drawMask WRITE setDrawMask NOTIFY drawMaskChanged)
+
+public:
+    explicit PreviewSceneClipMask(QQuickItem *parent = nullptr);
+    QVariant path() const;
+    void setPath(const QVariant &path);
+    bool drawMask() const { return m_drawMask; }
+    void setDrawMask(bool draw);
+    bool contains(const QPointF &point) const override;
+
+signals:
+    void pathChanged();
+    void drawMaskChanged();
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) override;
+
+private:
+    QPainterPath m_path;
+    bool m_drawMask = false;
+};
 
 class PreviewSceneComposition : public QQuickItem
 {

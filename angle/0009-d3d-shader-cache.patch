@@ -1,0 +1,330 @@
+--- a/src/libANGLE/Shader.cpp
++++ b/src/libANGLE/Shader.cpp
+@@ -42,7 +42,11 @@ namespace gl
+ 
+ namespace
+ {
+-constexpr uint32_t kShaderCacheIdentifier = 0x12345678;
++// Megler (angle/0009-d3d-shader-cache.patch): a shader kept in the blob cache is the front end's
++// compiled state followed by the backend's own part (rx::SerializeShaderD3D, which
++// ShaderD3D::load reads back), under an identifier of its own: entries of the front end's state
++// alone, kept by an ANGLE without the patch, are not taken for it.
++constexpr uint32_t kShaderCacheIdentifier = 0x3144474D;  // "MGD1" as its bytes
+ 
+ // Environment variable (and associated Android property) for the path to read and write shader
+ // dumps
+@@ -345,6 +349,18 @@ angle::JobThreadSafety GetTranslateTaskThreadSafety(const Context *context)
+ 
+ }  // anonymous namespace
+ 
++#if defined(ANGLE_ENABLE_D3D9) || defined(ANGLE_ENABLE_D3D11)
++}  // namespace gl
++namespace rx
++{
++// Megler: the Direct3D backend's part of a shader kept in the blob cache (ShaderD3D.cpp). This
++// ANGLE is built with the Direct3D backends alone, so every shader's implementation is a ShaderD3D.
++void SerializeShaderD3D(const ShaderImpl *shader, gl::BinaryOutputStream *stream);
++}  // namespace rx
++namespace gl
++{
++#endif
++
+ const char *GetShaderTypeString(ShaderType type)
+ {
+     switch (type)
+@@ -671,6 +687,17 @@ void Shader::compile(const Context *context, angle::JobResultExpectancy resultEx
+         options.skipAllValidationAndTransforms = true;
+     }
+ 
++    // Megler (angle/0009-d3d-shader-cache.patch): the backend adds its options first (Direct3D's
++    // workarounds, the feature level's loop indexing...), so that the shader's key in the blob cache
++    // covers every option it is translated with: a shader translated with other workarounds, or for
++    // another feature level, is not loaded for this one. Where the cache has it, this translate task
++    // is let go of.
++    std::shared_ptr<rx::ShaderTranslateTask> translateTask;
++    if (!context->getState().usesPassthroughShaders())
++    {
++        translateTask = mImplementation->compile(context, &options);
++    }
++
+     // Find a shader in Blob Cache
+     Compiler *compiler = context->getCompiler();
+     setShaderKey(context, options, compiler->getShaderOutputType(),
+@@ -712,9 +739,7 @@ void Shader::compile(const Context *context, angle::JobResultExpectancy resultEx
+     // Cache load failed, fall through normal compiling.
+     mState.mCompileStatus = CompileStatus::COMPILE_REQUESTED;
+ 
+-    // Ask the backend to prepare the translate task
+-    std::shared_ptr<rx::ShaderTranslateTask> translateTask =
+-        mImplementation->compile(context, &options);
++    // (The backend's translate task was prepared above, before the cache was looked in.)
+ 
+     // Prepare the complete compile task
+     const size_t maxComputeWorkGroupInvocations =
+@@ -858,6 +883,13 @@ angle::Result Shader::serialize(const Context *context, angle::MemoryBuffer *bin
+ 
+     stream.writeInt(kShaderCacheIdentifier);
+     mState.mCompiledState->serialize(stream);
++#if defined(ANGLE_ENABLE_D3D9) || defined(ANGLE_ENABLE_D3D11)
++    // Megler: and the backend's part, which ShaderD3D::load reads back. Without it a shader loaded
++    // from the cache had no Direct3D state (ShaderD3D::load was UNREACHABLE()), and the first
++    // program linked with it read through a null pointer
++    // (CompiledShaderStateD3D::generateWorkarounds, address 0x14).
++    rx::SerializeShaderD3D(mImplementation.get(), &stream);
++#endif
+ 
+     if (!binaryOut->resize(stream.size()))
+     {
+@@ -967,6 +999,14 @@ bool Shader::loadBinaryImpl(const Context *context,
+     std::shared_ptr<rx::ShaderTranslateTask> translateTask =
+         mImplementation->load(context, &stream);
+ 
++    // Megler: a backend that finds its part missing, short or not its own gives no task, and the
++    // shader is then compiled from its source (and kept again) rather than loaded half.
++    if (!translateTask || stream.error())
++    {
++        mState.mCompileStatus = CompileStatus::NOT_COMPILED;
++        return false;
++    }
++
+     std::shared_ptr<CompileTask> compileTask(new CompileTask(
+         context->getFrontendFeatures(), mState.mCompiledState, std::move(translateTask)));
+ 
+--- a/src/libANGLE/renderer/d3d/ShaderD3D.cpp
++++ b/src/libANGLE/renderer/d3d/ShaderD3D.cpp
+@@ -19,6 +19,7 @@
+ #include "libANGLE/renderer/d3d/ProgramD3D.h"
+ #include "libANGLE/renderer/d3d/RendererD3D.h"
+ #include "libANGLE/trace.h"
++#include "common/BinaryStream.h"
+ 
+ namespace rx
+ {
+@@ -341,11 +342,225 @@ std::shared_ptr<ShaderTranslateTask> ShaderD3D::compile(const gl::Context *conte
+         new ShaderTranslateTaskD3D(mCompiledState, std::move(sourcePath)));
+ }
+ 
++// Megler (angle/0009-d3d-shader-cache.patch): a shader kept in the blob cache (the front end's
++// cacheCompiledShader) has the Direct3D state its translation left after the front end's
++// (Shader::serialize): which built-ins its HLSL uses, the registers of its uniforms, uniform
++// blocks and images -- what the translator tells only while it holds the compiled shader, and what
++// linking a program with it reads. Upstream ANGLE turns cacheCompiledShader on for Vulkan alone
++// and has no load here (UNREACHABLE(), which a release build skips): a shader found in the cache
++// was left with no Direct3D state, and the first program linked with it read through a null
++// pointer (CompiledShaderStateD3D::generateWorkarounds). Its own magic and version, so that a part
++// of another layout is refused (the shader is then translated again, and kept anew).
++namespace
++{
++constexpr uint32_t kShaderD3DCacheMagic   = 0x4433474D;  // "MG3D"
++constexpr uint32_t kShaderD3DCacheVersion = 1;
++
++void WriteCachedStringUintMap(gl::BinaryOutputStream *stream,
++                        const std::map<std::string, unsigned int> &map)
++{
++    stream->writeInt(map.size());
++    for (const auto &entry : map)
++    {
++        stream->writeString(entry.first);
++        stream->writeInt(entry.second);
++    }
++}
++
++void WriteCachedStringBoolMap(gl::BinaryOutputStream *stream, const std::map<std::string, bool> &map)
++{
++    stream->writeInt(map.size());
++    for (const auto &entry : map)
++    {
++        stream->writeString(entry.first);
++        stream->writeBool(entry.second);
++    }
++}
++
++void WriteCachedStringSet(gl::BinaryOutputStream *stream, const std::set<std::string> &set)
++{
++    stream->writeInt(set.size());
++    for (const std::string &name : set)
++    {
++        stream->writeString(name);
++    }
++}
++
++// A count read back: never more entries than bytes left (each has a string's length at least), so
++// that a damaged part cannot make a large allocation.
++bool ReadCachedCount(gl::BinaryInputStream *stream, size_t *count)
++{
++    *count = stream->readInt<size_t>();
++    return !stream->error() && *count <= stream->remainingSpan().size();
++}
++
++bool ReadCachedStringUintMap(gl::BinaryInputStream *stream, std::map<std::string, unsigned int> *map)
++{
++    size_t count;
++    if (!ReadCachedCount(stream, &count))
++    {
++        return false;
++    }
++    for (size_t i = 0; i < count && !stream->error(); i++)
++    {
++        std::string name        = stream->readString();
++        unsigned int value      = stream->readInt<unsigned int>();
++        (*map)[std::move(name)] = value;
++    }
++    return !stream->error();
++}
++
++bool ReadCachedStringBoolMap(gl::BinaryInputStream *stream, std::map<std::string, bool> *map)
++{
++    size_t count;
++    if (!ReadCachedCount(stream, &count))
++    {
++        return false;
++    }
++    for (size_t i = 0; i < count && !stream->error(); i++)
++    {
++        std::string name        = stream->readString();
++        bool value              = stream->readBool();
++        (*map)[std::move(name)] = value;
++    }
++    return !stream->error();
++}
++
++bool ReadCachedStringSet(gl::BinaryInputStream *stream, std::set<std::string> *set)
++{
++    size_t count;
++    if (!ReadCachedCount(stream, &count))
++    {
++        return false;
++    }
++    for (size_t i = 0; i < count && !stream->error(); i++)
++    {
++        set->insert(stream->readString());
++    }
++    return !stream->error();
++}
++
++// The task of a shader loaded from the cache: its debug information made from its HLSL, as a
++// translation makes it.
++class ShaderLoadTaskD3D final : public ShaderTranslateTask
++{
++  public:
++    ShaderLoadTaskD3D(const SharedCompiledShaderStateD3D &shader) : mShader(shader) {}
++    ~ShaderLoadTaskD3D() override = default;
++
++    void load(const gl::CompiledShaderState &compiledState) override
++    {
++        if (compiledState.translatedSource)
++        {
++            mShader->debugInfo += "// INITIAL HLSL BEGIN\n\n" + *compiledState.translatedSource +
++                                  "\n// INITIAL HLSL END\n\n\n";
++        }
++    }
++
++  private:
++    SharedCompiledShaderStateD3D mShader;
++};
++}  // anonymous namespace
++
++void SerializeShaderD3D(const ShaderImpl *shader, gl::BinaryOutputStream *stream)
++{
++    const CompiledShaderStateD3D *state =
++        static_cast<const ShaderD3D *>(shader)->getCompiledState().get();
++    if (state == nullptr)
++    {
++        // (No state of its own: a part ShaderD3D::load refuses.)
++        stream->writeInt(0u);
++        return;
++    }
++
++    stream->writeInt(kShaderD3DCacheMagic);
++    stream->writeInt(kShaderD3DCacheVersion);
++    stream->writeEnum(state->compilerOutputType);
++    stream->writeBool(state->usesMultipleRenderTargets);
++    stream->writeBool(state->usesFragColor);
++    stream->writeBool(state->usesFragData);
++    stream->writeBool(state->usesSecondaryColor);
++    stream->writeBool(state->usesFragCoord);
++    stream->writeBool(state->usesFrontFacing);
++    stream->writeBool(state->usesPointSize);
++    stream->writeBool(state->usesPointCoord);
++    stream->writeBool(state->usesDepthRange);
++    stream->writeBool(state->usesSampleID);
++    stream->writeBool(state->usesSamplePosition);
++    stream->writeBool(state->usesSampleMaskIn);
++    stream->writeBool(state->usesSampleMask);
++    stream->writeBool(state->hasMultiviewEnabled);
++    stream->writeBool(state->usesVertexID);
++    stream->writeBool(state->usesViewID);
++    stream->writeBool(state->usesDiscardRewriting);
++    stream->writeBool(state->usesNestedBreak);
++    stream->writeBool(state->requiresIEEEStrictCompiling);
++    stream->writeEnum(state->fragDepthUsage);
++    stream->writeInt(state->clipDistanceSize);
++    stream->writeInt(state->cullDistanceSize);
++    WriteCachedStringUintMap(stream, state->uniformRegisterMap);
++    WriteCachedStringUintMap(stream, state->uniformBlockRegisterMap);
++    WriteCachedStringBoolMap(stream, state->uniformBlockUseStructuredBufferMap);
++    WriteCachedStringSet(stream, state->slowCompilingUniformBlockSet);
++    stream->writeInt(state->readonlyImage2DRegisterIndex);
++    stream->writeInt(state->image2DRegisterIndex);
++    WriteCachedStringSet(stream, state->usedImage2DFunctionNames);
++    // (Its end, checked as it is read back.)
++    stream->writeInt(kShaderD3DCacheMagic);
++}
++
+ std::shared_ptr<ShaderTranslateTask> ShaderD3D::load(const gl::Context *context,
+                                                      gl::BinaryInputStream *stream)
+ {
+-    UNREACHABLE();
+-    return std::shared_ptr<ShaderTranslateTask>(new ShaderTranslateTask);
++    if (stream->readInt<uint32_t>() != kShaderD3DCacheMagic ||
++        stream->readInt<uint32_t>() != kShaderD3DCacheVersion || stream->error())
++    {
++        return nullptr;
++    }
++
++    SharedCompiledShaderStateD3D state = std::make_shared<CompiledShaderStateD3D>();
++    stream->readEnum(&state->compilerOutputType);
++    state->usesMultipleRenderTargets   = stream->readBool();
++    state->usesFragColor               = stream->readBool();
++    state->usesFragData                = stream->readBool();
++    state->usesSecondaryColor          = stream->readBool();
++    state->usesFragCoord               = stream->readBool();
++    state->usesFrontFacing             = stream->readBool();
++    state->usesPointSize               = stream->readBool();
++    state->usesPointCoord              = stream->readBool();
++    state->usesDepthRange              = stream->readBool();
++    state->usesSampleID                = stream->readBool();
++    state->usesSamplePosition          = stream->readBool();
++    state->usesSampleMaskIn            = stream->readBool();
++    state->usesSampleMask              = stream->readBool();
++    state->hasMultiviewEnabled         = stream->readBool();
++    state->usesVertexID                = stream->readBool();
++    state->usesViewID                  = stream->readBool();
++    state->usesDiscardRewriting        = stream->readBool();
++    state->usesNestedBreak             = stream->readBool();
++    state->requiresIEEEStrictCompiling = stream->readBool();
++    stream->readEnum(&state->fragDepthUsage);
++    state->clipDistanceSize = stream->readInt<uint8_t>();
++    state->cullDistanceSize = stream->readInt<uint8_t>();
++    if (stream->error() || !ReadCachedStringUintMap(stream, &state->uniformRegisterMap) ||
++        !ReadCachedStringUintMap(stream, &state->uniformBlockRegisterMap) ||
++        !ReadCachedStringBoolMap(stream, &state->uniformBlockUseStructuredBufferMap) ||
++        !ReadCachedStringSet(stream, &state->slowCompilingUniformBlockSet))
++    {
++        return nullptr;
++    }
++    state->readonlyImage2DRegisterIndex = stream->readInt<unsigned int>();
++    state->image2DRegisterIndex         = stream->readInt<unsigned int>();
++    if (stream->error() || !ReadCachedStringSet(stream, &state->usedImage2DFunctionNames) ||
++        stream->readInt<uint32_t>() != kShaderD3DCacheMagic || stream->error() ||
++        state->fragDepthUsage > FragDepthUsage::Less)
++    {
++        return nullptr;
++    }
++
++    // Only now the shader's: a part refused above leaves the state a translation would fill.
++    mCompiledState = state;
++    return std::shared_ptr<ShaderTranslateTask>(new ShaderLoadTaskD3D(mCompiledState));
+ }
+ 
+ bool CompiledShaderStateD3D::hasUniform(const std::string &name) const

@@ -9,7 +9,11 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
 
-/** The platform action bar a plain Activity gets from its theme: a title bar (megler.DecorView's), its menu shown as actions when there is room. */
+/**
+ * The platform action bar a plain Activity gets from its theme: a title bar (megler.DecorView's), its menu shown as actions when
+ * there is room. Or the action bar of a Toolbar of the app's own, which Activity.setActionBar makes it (Android's
+ * ToolbarActionBar): the activity's title on the toolbar as its display options say, its navigation button the up indicator.
+ */
 public final class SimpleActionBar extends ActionBar {
     private final Activity mActivity;
     private final DecorView mDecor;
@@ -19,12 +23,25 @@ public final class SimpleActionBar extends ActionBar {
     private View mCustom;
     private boolean mShowing = true;
     private final ArrayList<OnMenuVisibilityListener> mMenuListeners = new ArrayList<>();
+    private Drawable mNavIcon, mDefaultNavIcon;
+    private boolean mTitleSet;
     public SimpleActionBar(Activity a, DecorView d) {
         this(a, d, null);
     }
     public SimpleActionBar(Activity a, DecorView d, android.widget.Toolbar toolbar) {
-        mActivity = a; mDecor = d; mTitle = a.getTitle();
+        mActivity = a; mDecor = toolbar == null ? d : null;
         mToolbar = toolbar;
+        mTitle = toolbar == null ? a.getTitle() : toolbar.getTitle();
+        if (toolbar != null) {
+            mTitleSet = mTitle != null;
+            mNavIcon = toolbar.getNavigationIcon();
+            int[] attrs = { android.R.attr.homeAsUpIndicator };
+            android.content.res.TypedArray style = toolbar.getContext().obtainStyledAttributes(null, attrs, android.R.attr.actionBarStyle, 0);
+            try { mDefaultNavIcon = style.getDrawable(0); } finally { style.recycle(); }
+            if (mNavIcon != null) mOptions |= DISPLAY_HOME_AS_UP;
+            toolbar.setNavigationOnClickListener(v -> mActivity.onMenuItemSelected(android.view.Window.FEATURE_OPTIONS_PANEL, new megler.MenuImpl(mActivity).add(0, android.R.id.home, 0, "")));
+            if (!mTitleSet) setWindowTitle(a.getTitle());
+        }
         android.widget.Toolbar tb = bar();
         if (tb != null) {
             tb.setLayoutDirection(a.getResources().getConfiguration().getLayoutDirection());
@@ -40,9 +57,20 @@ public final class SimpleActionBar extends ActionBar {
                 });
         }
         // the options menu, made once the activity's onCreate is done (as the platform makes its panel menu)
-        d.post(this::invalidateOptionsMenu);
+        (toolbar != null ? toolbar : d).post(this::invalidateOptionsMenu);
     }
     private android.widget.Toolbar bar() { View v = mToolbar != null ? mToolbar : mDecor.actionBarView(); return v instanceof android.widget.Toolbar ? (android.widget.Toolbar) v : null; }
+    /** The activity's title (Activity.onTitleChanged): the toolbar's, unless the app gave it one of its own. */
+    @Override public void setWindowTitle(CharSequence t) {
+        if (mToolbar == null || mTitleSet) return;
+        mTitle = t;
+        updateTitle();
+    }
+    private void updateTitle() {
+        boolean show = (mOptions & DISPLAY_SHOW_TITLE) != 0;
+        mToolbar.setTitle(show ? mTitle : null);
+        mToolbar.setSubtitle(show ? mSubtitle : null);
+    }
     /** The activity's options menu on the bar: actions where there is room, the rest in the overflow; picks go to onMenuItemSelected. */
     @Override public boolean invalidateOptionsMenu() {
         android.widget.Toolbar tb = bar();
@@ -59,6 +87,11 @@ public final class SimpleActionBar extends ActionBar {
     private void updateHome() {
         android.widget.Toolbar tb = bar();
         if (tb == null) return;
+        if (mToolbar != null) {
+            Drawable up = mUpIndicator != null ? mUpIndicator : mNavIcon != null ? mNavIcon : mDefaultNavIcon;
+            tb.setNavigationIcon((mOptions & DISPLAY_HOME_AS_UP) == 0 ? null : up != null ? up : new UpArrow(tb.getTitleTextColorMegler(), tb));
+            return;
+        }
         if ((mOptions & DISPLAY_HOME_AS_UP) != 0) {
             tb.setNavigationIcon(mUpIndicator != null ? mUpIndicator : new UpArrow(tb.getTitleTextColorMegler(), tb));
             tb.setNavigationContentDescription(tb.getResources().getText(megler.IR.string.action_bar_up_description, "Navigate up"));
@@ -87,14 +120,34 @@ public final class SimpleActionBar extends ActionBar {
     }
     public void setCustomView(View v) { mCustom = v; } public void setCustomView(View v, LayoutParams p) { mCustom = v; } public void setCustomView(int r) { mCustom = android.view.LayoutInflater.from(mActivity).inflate(r, null); }
     public void setIcon(int r) {} public void setIcon(Drawable d) {} public void setLogo(int r) {} public void setLogo(Drawable d) {}
-    public void setDisplayOptions(int o) { mOptions = o; updateHome(); } public void setDisplayOptions(int o, int mask) { mOptions = (mOptions & ~mask) | (o & mask); updateHome(); }
+    public void setDisplayOptions(int o) { setDisplayOptions(o, -1); }
+    public void setDisplayOptions(int o, int mask) {
+        int was = mOptions;
+        mOptions = (mOptions & ~mask) | (o & mask);
+        updateHome();
+        if (mToolbar != null && ((was ^ mOptions) & DISPLAY_SHOW_TITLE) != 0) updateTitle();
+    }
     public void setDisplayUseLogoEnabled(boolean e) {} public void setDisplayShowHomeEnabled(boolean e) {} public void setDisplayHomeAsUpEnabled(boolean e) { setDisplayOptions(e ? DISPLAY_HOME_AS_UP : 0, DISPLAY_HOME_AS_UP); }
-    public void setDisplayShowTitleEnabled(boolean e) { if (bar() != null) bar().setTitle(e ? mTitle : ""); } public void setDisplayShowCustomEnabled(boolean e) {}
+    public void setDisplayShowTitleEnabled(boolean e) {
+        if (mToolbar != null) setDisplayOptions(e ? DISPLAY_SHOW_TITLE : 0, DISPLAY_SHOW_TITLE);
+        else if (bar() != null) bar().setTitle(e ? mTitle : "");
+    }
+    public void setDisplayShowCustomEnabled(boolean e) {}
     public void setBackgroundDrawable(Drawable d) { View v = bar(); if (v != null) v.setBackground(d); }
     public View getCustomView() { return mCustom; }
     public CharSequence getTitle() { return mTitle; } public CharSequence getSubtitle() { return mSubtitle; }
-    public void setTitle(CharSequence t) { mTitle = t; if (bar() != null) bar().setTitle(t); } public void setTitle(int r) { setTitle(mActivity.getText(r)); }
-    public void setSubtitle(CharSequence s) { mSubtitle = s; android.widget.Toolbar tb = bar(); if (tb != null) tb.setSubtitle(s); } public void setSubtitle(int r) { setSubtitle(mActivity.getText(r)); }
+    public void setTitle(CharSequence t) {
+        mTitle = t;
+        if (mToolbar != null) { mTitleSet = true; updateTitle(); }
+        else if (bar() != null) bar().setTitle(t);
+    }
+    public void setTitle(int r) { setTitle(mActivity.getText(r)); }
+    public void setSubtitle(CharSequence s) {
+        mSubtitle = s;
+        android.widget.Toolbar tb = bar();
+        if (tb != null && (mToolbar == null || (mOptions & DISPLAY_SHOW_TITLE) != 0)) tb.setSubtitle(s);
+    }
+    public void setSubtitle(int r) { setSubtitle(mActivity.getText(r)); }
     public int getDisplayOptions() { return mOptions; }
     public int getHeight() { View v = bar(); return v == null ? 0 : v.getHeight(); }
     public void show() { mShowing = true; if (bar() != null) bar().setVisibility(View.VISIBLE); } public void hide() { if (bar() != null) { bar().hideOverflowMenu(); bar().setVisibility(View.GONE); } mShowing = false; }
@@ -110,7 +163,7 @@ public final class SimpleActionBar extends ActionBar {
     @Override public void dispatchMenuVisibilityChanged(boolean visible) {
         for (OnMenuVisibilityListener listener : new ArrayList<>(mMenuListeners)) listener.onMenuVisibilityChanged(visible);
     }
-    public android.content.Context getThemedContext() { return mActivity; }
+    public android.content.Context getThemedContext() { return mToolbar != null ? mToolbar.getContext() : mActivity; }
 
     /* ---- navigation tabs (NAVIGATION_MODE_TABS): a row under the bar; selecting one runs the app's TabListener with a transaction
        on the activity's fragments, committed after, as the platform's does */
@@ -152,6 +205,7 @@ public final class SimpleActionBar extends ActionBar {
         updateStrip();
     }
     private void updateStrip() {
+        if (mDecor == null) return;                            /* (a toolbar of the app's own has no tabs, as on Android) */
         if (mNavMode != NAVIGATION_MODE_TABS || mTabs.isEmpty()) { mDecor.setTabStrip(null); return; }
         if (mStrip == null) {
             mStrip = new LinearLayout(mActivity);

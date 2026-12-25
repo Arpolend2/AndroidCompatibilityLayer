@@ -2,6 +2,7 @@ package megler.test.gc;
 
 import android.app.Activity;
 import android.graphics.Bitmap;
+import android.graphics.Paint;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -223,6 +224,33 @@ public class Main extends Activity {
             for (Thread t : threads) t.join();
             detail = good.get() + " rounds right, " + bad.get() + " wrong";
             return bad.get() == 0 && good.get() == 48;
+        });
+        step("pressure", () -> {
+            /*
+             * Bitmaps nobody keeps and nobody collects by hand: 512 of 8 MB, 4 GB of pixels, more addresses than a 32-bit
+             * process has. The runtime collects as their pixels grow (VMRuntime.registerNativeAllocation) and when one finds
+             * no room (core/src/drivers/mg_java_gfx.c) -- under ART too: Facebook on 0.1.0.937 ended out of memory, its 113
+             * bitmaps never collected, Megler's own collector asked and not ART's.
+             */
+            for (int i = 0; i < 512; i++) Bitmap.createBitmap(2048, 1024, Bitmap.Config.ARGB_8888);
+            return true;
+        });
+        step("handles", () -> {
+            /*
+             * 60000 strings, each measured once by Megler's text (a native handed the string) and all kept alive. Under ART
+             * each one a native is handed gets a handle holding a weak global reference, of which ART allows 51200: Spotify
+             * on 0.1.0.937 ended so. The handles of those not used again are let go of (core/src/artvm/mg_artvm.c, sweep).
+             */
+            Paint p = new Paint();
+            ArrayList<String> kept = new ArrayList<>();
+            float sum = 0;
+            for (int i = 0; i < 60000; i++) {
+                String s = "megler-handle-" + i;
+                kept.add(s);
+                sum += p.measureText(s);
+            }
+            detail = kept.size() + " strings kept, measured " + (int) sum;
+            return sum > 0;
         });
         step("bitmaps", () -> {
             /* Bitmaps nobody keeps: their pixels go when they are finalized (Bitmap.finalize recycles). */

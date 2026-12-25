@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class StaticIpConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.StaticIpConfiguration.class);
     public java.util.ArrayList dnsServers;
     public java.lang.String domains;
     public java.net.InetAddress gateway;
@@ -21,7 +21,7 @@ public final class StaticIpConfiguration implements android.os.Parcelable {
     public android.net.LinkAddress getIpAddress() { return (android.net.LinkAddress) meglerProps.get("IpAddress"); }
     public java.util.List getRoutes(java.lang.String p0) { return new java.util.ArrayList(); }
     public android.net.LinkProperties toLinkProperties(java.lang.String p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

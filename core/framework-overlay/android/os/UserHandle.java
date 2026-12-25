@@ -7,6 +7,8 @@
 // Why. getAppId answered 0, which is root's: AOSP's WebViewFactory.getProvider refuses a WebView to a process whose app id
 // is root's, system's or phone's ("For security reasons, WebView is not allowed in privileged processes"), and every app
 // was refused. The app's uid here is 10100 (Process.myUid, getuid), an app's on Android, and its app id is 10100 too.
+// And a handle is written into a parcel as Android writes it, its id, with a CREATOR and the static readFromParcel and
+// writeToParcel that read and write it so (the original's CREATOR was null).
 package android.os;
 public final class UserHandle implements Parcelable {
     private final int mHandle;
@@ -20,6 +22,7 @@ public final class UserHandle implements Parcelable {
     public int describeContents() { return 0; }
     @Override public boolean equals(Object o) { return o instanceof UserHandle && ((UserHandle) o).mHandle == mHandle; }
     @Override public int hashCode() { return mHandle; }
+    public UserHandle(Parcel in) { mHandle = in.readInt(); }
     public static final Parcelable.Creator<UserHandle> CREATOR = new Parcelable.Creator<UserHandle>() {
         public UserHandle createFromParcel(Parcel in) { return of(in.readInt()); }
         public UserHandle[] newArray(int size) { return new UserHandle[size]; }

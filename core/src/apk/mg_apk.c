@@ -430,6 +430,10 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
         if (attrs[i].id == ATTR_PERMISSION && !strcmp(tag, "receiver") && !strcmp(attrs[i].text, SMS_RETRIEVER_SENDER)) info->sms_retriever = true;
     }
     if (name && !strcmp(tag, "action") && !strcmp(name->text, SMS_RETRIEVED_ACTION)) info->sms_retriever = true;
+    /* A component of microG's own: microG, whatever its package and its files are (mg_apk_info.microg_components). */
+    if (c->in_application && name && name->type == 0x03 && !strncmp(name->text, "org.microg.", 11) &&
+        (!strcmp(tag, "service") || !strcmp(tag, "activity") || !strcmp(tag, "activity-alias") || !strcmp(tag, "receiver") || !strcmp(tag, "provider")))
+        info->microg_components = true;
     if (!strcmp(tag, "manifest")) {
         for (i = 0; i < nattrs; i++) {
             if (!attrs[i].id && !strcmp(attrs[i].name, "package")) mg_strlcpy(info->package, attrs[i].text, sizeof(info->package));
@@ -451,6 +455,9 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
         info->uses_split_declared = true;
         if (name && name->id == ATTR_NAME && name->type == 0x03 && strlen(name->text) < sizeof(info->uses_split))
             mg_strlcpy(info->uses_split, name->text, sizeof(info->uses_split));
+    } else if (!c->in_application && !strcmp(tag, "uses-feature") && name &&
+               !strcmp(name->text, "android.hardware.gamepad")) {
+        info->declares_gamepad = true;
     } else if (!strcmp(tag, "uses-sdk")) {
         for (i = 0; i < nattrs; i++) {
             if (attrs[i].id == ATTR_MIN_SDK) info->min_sdk = (int)attrs[i].data;
@@ -669,7 +676,7 @@ typedef struct lib_walk {
     int count;
 } lib_walk;
 
-enum { L_UNITY, L_UE4, L_COCOS, L_GODOT, L_SDL, L_MAIN, L_GDX, L_FLUTTER, L_MONO, L_IL2CPP, L_DEXPROTECTOR, L_VULKAN_ONLY, L_PAIRIP };
+enum { L_UNITY, L_UE4, L_COCOS, L_GODOT, L_SDL, L_MAIN, L_GDX, L_FLUTTER, L_MONO, L_IL2CPP, L_DEXPROTECTOR, L_VULKAN_ONLY, L_PAIRIP, L_FIREBASE };
 
 static void lib_seen(const mg_zip_entry *e, void *user)
 {
@@ -690,6 +697,8 @@ static void lib_seen(const mg_zip_entry *e, void *user)
     if (!strcmp(name, "libflutter.so")) w->has[L_FLUTTER] = true;
     if (!strcmp(name, "libdexprotector.so")) w->has[L_DEXPROTECTOR] = true;
     if (!strcmp(name, "libpairipcore.so")) w->has[L_PAIRIP] = true;
+    /* Firebase's C++ SDK, libFirebaseCppApp-<version>.so (libFirebaseCppApp-7_0_2.so, -9_1_0.so), as its Unity package ships it. */
+    if (!strncmp(name, "libFirebaseCppApp", 17)) w->has[L_FIREBASE] = true;
 }
 
 static void abi_seen(const mg_zip_entry *e, void *user)
@@ -913,15 +922,13 @@ done:
  * Whether the library android.app.lib_name names exports NativeActivity's entry -- android.app.func_name, else
  * ANativeActivity_onCreate --, in whichever of the app's APKs has it, stored or deflated: 1 yes, 0 no, -1 not known (no
  * such library, not this processor's ELF, damaged). (A deflated library is inflated as far as its dynamic section, past its
- * code; the first 32 MB of it are kept for the tables, which come before.) The flag native-entry-at-start leaves the
- * library unread, not known: the start then loads it and asks it (core/src/run/mg_run.c).
+ * code; the first 32 MB of it are kept for the tables, which come before.)
  */
 static int native_entry(mg_zip *const *zips, int nzips, const mg_apk_info *info)
 {
     char path[160];
     const char *want = info->func_name[0] ? info->func_name : "ANativeActivity_onCreate";
     int k, found = -1;
-    if (mg_flag("native-entry-at-start")) return -1;
     snprintf(path, sizeof(path), "lib/%s/lib%s.so", info->abi, info->native_library);
     for (k = 0; k < nzips && found < 0; k++) {
         const mg_zip_entry *e = mg_zip_find(zips[k], path);
@@ -930,6 +937,77 @@ static int native_entry(mg_zip *const *zips, int nzips, const mg_apk_info *info)
         mg_zip_cursor_close(c);
     }
     return found;
+}
+
+/*
+ * Whether any DEX file of the app's APKs names the class `cls` (dotted, as the manifest says it): its descriptor among their
+ * bytes up to the end of each one's data section (the header's data_off and data_size), inflated a piece at a time
+ * (mg_zip_stream) until it is found. A DEX that defines a class has its descriptor in its strings; one that names it nowhere
+ * does not have it, and the class comes from code that something else makes. What lies past a DEX's data is no part of it:
+ * Ark ReCode's classes.dex is AppGuard's shell, 2.9 MB of DEX, with 6.4 MB of the app's own code after it (its header's
+ * file_size counts them), where Unity's player is named in the clear.
+ */
+typedef struct class_scan {
+    char want[208];
+    size_t len;
+    u8 seam[416];          /* the end of the piece before and the start of this one: a name across two pieces */
+    size_t ntail;
+    u64 at, end;           /* the bytes of this DEX seen so far; where its data ends (0 until its header is seen) */
+    bool found;
+} class_scan;
+
+static bool bytes_name(const u8 *data, size_t n, const char *name, size_t len)
+{
+    const u8 *at = data, *end = data + n;
+    while (at + len <= end && (at = (const u8 *)memchr(at, name[0], (size_t)(end - at - len + 1))) != NULL) {
+        if (!memcmp(at, name, len)) return true;
+        at++;
+    }
+    return false;
+}
+
+static bool class_piece(void *user, const u8 *data, size_t n)
+{
+    class_scan *s = (class_scan *)user;
+    size_t keep = sizeof(s->seam) / 2, head;
+    if (!s->at) {
+        /* (The header's data_size and data_off; a header not whole in the first piece, or one that makes no sense: the whole file.) */
+        u32 size = n >= 112 ? mg_rd32(data + 104) : 0, off = n >= 112 ? mg_rd32(data + 108) : 0;
+        s->end = n >= 112 && off >= 112 && size ? (u64)off + size : (u64)-1;
+    }
+    if (s->at >= s->end) return false;
+    if (s->at + n > s->end) n = (size_t)(s->end - s->at);
+    s->at += n;
+    head = n < keep ? n : keep;
+    memcpy(s->seam + s->ntail, data, head);
+    if (bytes_name(s->seam, s->ntail + head, s->want, s->len) || bytes_name(data, n, s->want, s->len)) s->found = true;
+    s->ntail = n < keep ? n : keep;
+    memcpy(s->seam, data + n - s->ntail, s->ntail);
+    return !s->found;
+}
+
+static bool dex_names_class(mg_zip *const *zips, int nzips, const char *cls)
+{
+    class_scan s;
+    size_t i;
+    int k;
+    memset(&s, 0, sizeof(s));
+    s.len = strlen(cls) + 2;
+    if (s.len >= sizeof(s.want) || s.len > sizeof(s.seam) / 2) return true;
+    s.want[0] = 'L';
+    for (i = 0; cls[i]; i++) s.want[i + 1] = cls[i] == '.' ? '/' : cls[i];
+    s.want[s.len - 1] = ';';
+    for (k = 0; k < nzips && !s.found; k++) {
+        static const char *const names[] = { "classes.dex", "classes2.dex", "classes3.dex", "classes4.dex", "classes5.dex", "classes6.dex" };
+        size_t d;
+        for (d = 0; d < MG_COUNT(names) && !s.found; d++) {
+            const mg_zip_entry *e = mg_zip_find(zips[k], names[d]);
+            s.ntail = 0;
+            s.at = s.end = 0;
+            if (e) mg_zip_stream(zips[k], e, class_piece, &s, NULL, 0);
+        }
+    }
+    return s.found;
 }
 
 /*
@@ -944,6 +1022,7 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     int i, k;
     bool v7 = false, v5 = false, any64 = false, in_parts = info->nsplits > 0 || info->nleft_out > 0, abi_split_missing;
     bool has_dex = false;
+    bool unity_own_activity = false, unity_shell = false, java_driver = false;
     info->native_entry = -2;
     for (k = 0; k < nzips; k++)
         if (mg_zip_find(zips[k], "classes.dex")) has_dex = true;
@@ -962,6 +1041,14 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     else if (v5) strcpy(info->abi, "armeabi");
 #else
     if (v7) strcpy(info->abi, MG_GUEST_ABI);
+#if MG_ARCH_X86_64
+    /* (Only where this package has the ARM64 translator, MEGLER_ARM64_RUNTIME_DLL: elsewhere an app with ARM64 code alone
+     * is one with no x86_64 code, said as ever, not one waiting for a translator Megler's releases never carry.) */
+    if (!v7 && !info->split[0] && mg_arm64_translation_available()) {
+        for (i = 0; i < info->nabis; i++)
+            if (!strcmp(info->abis[i], "arm64-v8a")) info->arm64_fallback = true;
+    }
+#endif
     (void)v5;
 #endif
     for (i = 0; i < nbundle_abis; i++) abi_add(info, bundle_abis[i]);
@@ -984,7 +1071,62 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
         for (k = 0; k < nzips; k++) mg_zip_each(zips[k], prefix, lib_seen, &w);
     }
 
-    if (w.has[L_UNITY]) strcpy(info->engine, "unity");
+    /*
+     * A Unity game that carries Firebase's C++ SDK, with bytecode and an activity of its own, is a Java app's. Firebase's
+     * C++ App asks Firebase's own Java (FirebaseApp, its options, its components, in the app's DEX) for everything, and the
+     * Unity driver runs none of the app's Java: Temple Run 2 1.99.0 under qemu loaded libFirebaseCppApp-9_1_0.so there,
+     * was told no Firebase options, and Firebase's C# threw "Firebase app creation failed" into the game's own Awake, after
+     * which the game loaded nothing more. In the Java driver the game's own UnityPlayer starts the engine as on Android,
+     * Firebase's Java starts with it ("FirebaseApp initialization successful"), and the game loads on.
+     *
+     * So is one whose launcher activity is a class of the game's own, on top of Unity's (not com.unity3d.player's): that
+     * activity is Java the game's C# calls, through UnityPlayer.currentActivity, and starts its SDKs from, and the Unity
+     * driver runs none of it -- each call is "not implemented (returns zero)". Muv-Luv Girls Garden X (Unity 6000.0,
+     * com.kms.muvluv.UnityPlayerActivityOverride on UnityPlayerActivity): its activity signs in with Google
+     * (signInWithGoogle, createCredentialsAndSignIn: androidx.credentials) and asks for a review, answering the C# through
+     * UnitySendMessage("AndroidMessageReciever", ...); its C# names Erolabs' ErolabsSdkAndroidBridge, WebViewBridge (the
+     * login page, a WebView over the game), CustomTabsBrowserLauncher and DeepLinkStore, Adjust and Google Play Billing,
+     * all Java of its DEX; and Unity 6's own Java the driver plays in C grew (PlayAssetDeliveryUnityWrapper,
+     * UnityAccessibilityDelegate, HFPStatus, the game state's hints). The flag unity-driver keeps such a game in the
+     * Unity driver. A game whose launcher is Unity's own activity keeps the Unity driver.
+     *
+     * The flag java-driver, first: an app with bytecode and an activity runs in the Java driver whatever engine it carries --
+     * its Application, providers, activity and SDKs as Android runs them, and Unity's player (or the framework's
+     * NativeActivity) starting its engine -- for one whose engine's own driver is the wrong one for it, which no rule here
+     * tells yet. Ark ReCode (com.nerversoft.ark.recode, Unity's own UnityPlayerActivity as its launcher) was the first tried
+     * so, before the rule below for a Unity game whose Application makes the rest of its Java took it.
+     */
+    if (info->activity[0] && mg_zip_find(zips[0], "classes.dex") && mg_flag("java-driver")) {
+        strcpy(info->engine, "java");
+        java_driver = true;
+        mg_info("apk: %s: the flag java-driver: the Java driver runs it (its activity %s)", info->package, info->activity);
+    } else if (w.has[L_UNITY] && w.has[L_FIREBASE] && info->activity[0] && mg_zip_find(zips[0], "classes.dex")) {
+        strcpy(info->engine, "java");
+        mg_info("apk: %s is a Unity game with Firebase's C++ SDK: the Java driver runs it (its own UnityPlayer, and Firebase's Java)", info->package);
+    } else if (w.has[L_UNITY] && info->activity[0] && strncmp(info->activity, "com.unity3d.player.", 19) && mg_zip_find(zips[0], "classes.dex") &&
+               !mg_flag("unity-driver")) {
+        strcpy(info->engine, "java");
+        unity_own_activity = true;
+        mg_info("apk: %s is a Unity game with an activity of its own (%s): the Java driver runs it (its activity's Java and its SDKs', which "
+                "its C# calls); the flag unity-driver keeps the Unity driver", info->package, info->activity);
+    } else if (w.has[L_UNITY] && info->activity[0] && info->application[0] && strcmp(info->application, "android.app.Application") &&
+               mg_zip_find(zips[0], "classes.dex") && !mg_flag("unity-driver") && !dex_names_class(zips, nzips, info->activity)) {
+        /*
+         * And so is one whose Application, a class of its own, makes the rest of its Java: none of its DEX files names even its
+         * launcher activity, Unity's own. A protection's shell, which Android runs before any activity: Ark ReCode's
+         * (com.nerversoft.ark.recode, 5.0.0) is AppGuard's com.AppGuard.AppGuard.ENILG, whose classes.dex holds AppGuard's
+         * five classes and androidx's and, past its end, the rest enciphered -- Unity's player, Erolabs' SDK, UniWebView,
+         * Google Play Billing -- which ENILG's attachBaseContext and libAppGuard.so decipher. Its IL2CPP metadata
+         * (global-metadata.dat) is enciphered too: in the Unity driver, which runs no Java and so no AppGuard, IL2CPP read its
+         * sizes from the enciphered bytes and Unity's start ended asking for 3.4 GB (under qemu, once its libil2cpp.so
+         * unpacked as on Android, arm/mg_patch.c). The flag unity-driver keeps such a game in the Unity driver.
+         */
+        strcpy(info->engine, "java");
+        unity_shell = true;
+        mg_info("apk: %s is a Unity game whose Application (%s) makes the rest of its Java (no DEX file of its names its activity %s): the "
+                "Java driver runs it, that Application first, as Android does; the flag unity-driver keeps the Unity driver", info->package,
+                info->application, info->activity);
+    } else if (w.has[L_UNITY]) strcpy(info->engine, "unity");
     else if (w.has[L_UE4]) strcpy(info->engine, "unreal");
     else if (w.has[L_GODOT]) strcpy(info->engine, "godot");
     /*
@@ -1003,16 +1145,18 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     else if (w.has[L_FLUTTER] && info->activity[0] && has_dex) strcpy(info->engine, "java");
     else if (w.has[L_FLUTTER]) strcpy(info->engine, "flutter");
     /*
-     * android.app.lib_name on an activity of the app's own is a subclass of NativeActivity's -- unless the library has no
-     * NativeActivity entry: then the activity is one that loads the library and starts it through JNI itself, and the app
-     * is a Java one. Qt's QtActivity names its library so: 2GIS (libv4android.so, 277 MB) was taken for a NativeActivity,
-     * and its start ended in "has no ANativeActivity_onCreate: it is not a NativeActivity library" (package 576; and again
-     * in 681, its dynamic section being past the part of the library that was read). Where the library cannot be looked
-     * into (native_entry -1), it is a NativeActivity here and the start asks the library itself (core/src/run/mg_run.c).
+     * The NativeActivity driver runs an app whose activity is Android's own NativeActivity, or that has no code of its own:
+     * its activity is a stand-in with a name, and no Java runs. An activity of the app's own that names its library with
+     * android.app.lib_name is the app's Java code, on top of NativeActivity or not, and the Java driver runs it, as Android
+     * does: a subclass of NativeActivity loads the library and calls its entry through the framework's NativeActivity, and
+     * the library's JNI calls on the activity are the app's own Java. Under the NativeActivity driver every such call
+     * returned zero: KOReader's launcher (org.koreader.launcher.MainActivity) asks its activity to extractAssets() and ended
+     * at its start, the answer false (issue #23). An activity that loads its library and starts it through JNI itself, as
+     * Qt's QtActivity does (2GIS, libv4android.so, 277 MB, taken for a NativeActivity until package 576), is a Java app
+     * all the more. Whether the library has NativeActivity's entry is still looked at, for the report's note (native_entry).
      */
     else if (!strcmp(info->activity, "android.app.NativeActivity") || (!info->has_code && !has_dex && w.count) ||
-             (info->native_library[0] &&
-              !(has_dex && info->activity[0] && (info->native_entry = native_entry(zips, nzips, info)) == 0)))
+             (info->native_library[0] && !(has_dex && info->activity[0])))
         strcpy(info->engine, "native-activity");
     /*
      * And an SDL app: SDLActivity (or the app's own on top of it) is an activity that loads libSDL2.so and the app's
@@ -1036,6 +1180,9 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     else if (info->activity[0] && has_dex) strcpy(info->engine, "java");
     else strcpy(info->engine, "unknown");
     info->supported = mg_driver_supported(info->engine);
+    /* For the note below: whether the library of an activity of the app's own is a NativeActivity's. */
+    if (!strcmp(info->engine, "java") && info->native_library[0] && has_dex && info->activity[0])
+        info->native_entry = native_entry(zips, nzips, info);
 
     /* A NativeActivity with no android.app.lib_name loads "main". */
     if (!strcmp(info->engine, "native-activity") && !info->native_library[0]) strcpy(info->native_library, "main");
@@ -1081,7 +1228,9 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
         info->runnable = false;
 #if !MG_APK_ABI_ARM
         (void)any64;
-        if (in_parts)
+        if (info->arm64_fallback && mg_arm64_translation_available())
+            mg_strlcpy(info->reason, "ARM64 package. Launch requires a supported translated Android runtime.", sizeof(info->reason));
+        else if (in_parts)
             snprintf(info->reason, sizeof(info->reason), "This app has no %s code: the bundle it came in has native code for %s only. This Megler runs its own processor's code and translates no other's; look for a version of the app built for %s.",
                      MG_GUEST_ABI, others[0] ? others : info->abis[0], MG_GUEST_ABI);
         else
@@ -1089,10 +1238,10 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
                      MG_GUEST_ABI, others[0] ? others : info->abis[0], MG_GUEST_ABI);
 #else
         if (in_parts)
-            snprintf(info->reason, sizeof(info->reason), "This app has no 32-bit ARM code: the bundle it came in has native code for %s only. Windows 10 Mobile is a 32-bit system and cannot run it; look for a version of the app that still includes armeabi-v7a.",
+            snprintf(info->reason, sizeof(info->reason), "This app has no 32-bit ARM code: the bundle it came in has native code for %s only. " MG_SYSTEM_32BIT " and cannot run it; look for a version of the app that still includes armeabi-v7a.",
                      others[0] ? others : info->abis[0]);
         else
-            snprintf(info->reason, sizeof(info->reason), "This APK has no 32-bit ARM code (only %s). Windows 10 Mobile is a 32-bit system and cannot run it; look for a version of the app that still includes armeabi-v7a.",
+            snprintf(info->reason, sizeof(info->reason), "This APK has no 32-bit ARM code (only %s). " MG_SYSTEM_32BIT " and cannot run it; look for a version of the app that still includes armeabi-v7a.",
                      any64 ? "arm64-v8a" : info->abis[0]);
 #endif
     } else if (!info->supported) {
@@ -1109,6 +1258,14 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     if (w.has[L_MONO] && mg_core_arm_state() < 0) note(info, "Unity with Mono: its JIT writes ARM-mode code at run time, which this phone does not keep running.");
     if (!strcmp(info->engine, "unity"))
         note(info, "The Unity driver is new and unfinished: the engine and the game's code start, and no Unity game has been seen to draw on a phone yet.");
+    if (java_driver)
+        note(info, "The flag java-driver is set: it runs as a Java app, its own Java and its engine started as on Android, whatever driver its engine would have.");
+    else if (unity_shell)
+        note(info, "A Unity game whose own Application makes the rest of its Java (a protection's, which deciphers it): it runs as a Java app, that Application first, as on Android, because the Unity driver runs none of it.");
+    else if (w.has[L_UNITY] && !strcmp(info->engine, "java") && unity_own_activity)
+        note(info, "A Unity game with an activity of its own: it runs as a Java app, its activity and Unity's player starting the engine, because the game's code calls that activity's Java and its SDKs', which the Unity driver does not run.");
+    else if (w.has[L_UNITY] && !strcmp(info->engine, "java"))
+        note(info, "A Unity game with Firebase: it runs as a Java app, the game's own Unity player starting the engine, because Firebase needs its Java part, which the Unity driver does not run.");
     if (w.has[L_FLUTTER] && !strcmp(info->engine, "java"))
         note(info, "Built with Flutter: its engine runs inside the Java app and draws with OpenGL ES (there is no Vulkan here). Flutter apps are new here.");
     if (w.has[L_GDX] && !strcmp(info->engine, "java"))
@@ -1131,6 +1288,9 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
     if (!strcmp(info->engine, "native-activity") && info->has_code && strcmp(info->activity, "android.app.NativeActivity"))
         note(info, "Its activity (%s) is the app's own Java class on top of NativeActivity. That Java code is not run here: the app starts, and gets as far as it can without it.",
              info->activity);
+    if (!strcmp(info->engine, "java") && info->native_entry == 1)
+        note(info, "Its activity (%s) is the app's own Java class on top of NativeActivity: it runs as a Java app, its native code (lib%s.so) started by Android's NativeActivity.",
+             info->activity, info->native_library);
     /* A base alone that says it needs its splits, and runs all the same as far as anyone can tell from here. */
     if (!info->split[0] && !abi_split_missing && info->split_required && !in_parts)
         note(info, "This APK is only the base of an app that comes in several APKs (its manifest says it needs them): pictures for some screen densities, some languages or other parts of it may be missing. If it came in a bundle (.apks or .xapk), add the bundle instead.");
@@ -1256,6 +1416,7 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
             free(zips[nz]);
             continue;
         }
+        info->declares_gamepad |= part->declares_gamepad;
         info->split_feature[info->nsplits] = part->feature_split;
         info->split_parent[info->nsplits] = -1;
         if (deps) {
@@ -1527,6 +1688,18 @@ bool mg_apk_gms_name(const char *package)
 }
 
 /* Whether the APK is microG's Google Play services: it has files under org/microg/ (its address formats, among others). */
+bool mg_apk_dex_names_class(const char *path, const char *cls)
+{
+    mg_zip z, *zips[1];
+    char err[160];
+    bool named;
+    if (!mg_zip_open(&z, path, err, sizeof(err))) return false;
+    zips[0] = &z;
+    named = dex_names_class(zips, 1, cls);
+    mg_zip_close(&z);
+    return named;
+}
+
 bool mg_apk_is_microg(const char *path)
 {
     mg_zip z;
@@ -1710,18 +1883,25 @@ static char *report(const char *apk_path, char *const *splits, int nsplits, cons
         mg_jkey(&j, "abi", false);
         mg_jstr(&j, info->abi);
     }
+    if (info->arm64_fallback) {
+        mg_jkey(&j, "arm64Fallback", false);
+        mg_jraw(&j, "true");
+    }
     mg_jkey(&j, "engine", false);
     mg_jstr(&j, info->engine);
     mg_jkey(&j, "supported", false);
     mg_jraw(&j, info->supported ? "true" : "false");
     /* Google Play services that are microG's: the shell keeps them apart from Google's own, each app taking the one it is set to. */
     /* (And a microG of another name, ReVanced's MicroG RE, app.revanced.android.gms: the shell hosts it for the apps that ask for it.) */
-    if (mg_apk_gms_name(info->package) && mg_apk_is_microg(apk_path)) {
+    /* (Its files under org/microg/, or the components of its manifest: MicroG RE 6.1.4 has no such file.) */
+    if (mg_apk_gms_name(info->package) && (info->microg_components || mg_apk_is_microg(apk_path))) {
         mg_jkey(&j, "microg", false);
         mg_jraw(&j, "true");
     }
     mg_jkey(&j, "activity", false);
     mg_jstr(&j, info->activity);
+    mg_jkey(&j, "gamepad", false);
+    mg_jraw(&j, info->declares_gamepad ? "true" : "false");
     mg_jkey(&j, "orientation", false);
     mg_jstr(&j, info->orientation == MG_APK_LANDSCAPE ? "landscape" : info->orientation == MG_APK_PORTRAIT ? "portrait" : "unspecified");
     if (info->native_library[0]) {
@@ -2079,7 +2259,7 @@ bool megler_apk_adaptive_icon_splits(const char *apk_path, const char *splits_di
     return true;
 }
 
-/* ------------------------------------------------- the activities, for another app's launcher */
+/* ------------------------------------------------- the activities and the services, for another app */
 
 #define ATTR_EXPORTED 0x01010010u
 #define ATTR_MIME_TYPE 0x01010026u
@@ -2105,7 +2285,7 @@ typedef struct acts_ctx {
     char application_permission[200];
     bool application_enabled;
     const icon_apks *apks;     /* every APK's resources, for the labels */
-    mg_jbuf out, act, filters;  /* the description; the activity being read; its filters */
+    mg_jbuf out, act, filters;  /* the description; the activity or service being read; its filters */
     mg_jbuf services;
     bool in_application, in_activity, in_filter, began, listed, exported_given, exported, is_service;
     bool split_pass, accepted_split;
@@ -2621,6 +2801,7 @@ bool megler_apk_describe_activities(const char *apk_path, const char *splits_dir
                 mg_warn("apk: ignoring %s in activity description: not a readable split of %s", a->zips[k].path, c->package);
             free(split);
         }
+        c->split_pass = false;
         if (!c->listed) {
             mg_jkey(&c->out, "activities", false);
             mg_jraw(&c->out, "[");

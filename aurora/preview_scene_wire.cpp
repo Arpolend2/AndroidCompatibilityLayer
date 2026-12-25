@@ -12,7 +12,7 @@
 namespace {
 
 const quint32 magic = 0x53434e45;
-const quint16 version = 3;
+const quint16 version = 5;
 const int maxBytes = 32 * 1024 * 1024 - 1;
 const quint32 maxCommands = 65536;
 const quint32 maxElements = 65536;
@@ -34,6 +34,14 @@ bool fail(QString *error, const char *reason)
 }
 
 bool finiteReal(qreal value) { return qIsFinite(double(value)); }
+
+bool validEglFilter(const PreviewSceneCommand &command)
+{
+    return command.type != PreviewSceneCommand::EglTexture ||
+           (command.style >= PreviewSceneCommand::NoEglFilter &&
+            command.style <= PreviewSceneCommand::EglSrcAtop &&
+            (command.style == PreviewSceneCommand::NoEglFilter || command.color.isValid()));
+}
 
 bool validPathData(const QVector<qreal> &data)
 {
@@ -196,9 +204,11 @@ bool getImage(QDataStream &stream, QImage *image)
 
 bool putCommand(QDataStream &stream, const PreviewSceneCommand &c, quint64 token, quint32 imageIndex)
 {
-    if (c.type < PreviewSceneCommand::Rectangle || c.type > PreviewSceneCommand::FallbackEnd ||
+    if (c.type < PreviewSceneCommand::Rectangle || c.type > PreviewSceneCommand::Clear ||
         c.identity.size() > int(maxIdentity) || c.pathData.size() > int(maxElements) ||
-        !validPathData(c.pathData)) return false;
+        !validPathData(c.pathData) || !validEglFilter(c) ||
+        c.linearGradient.tile < MEGLER_GFX_TILE_CLAMP ||
+        c.linearGradient.tile > MEGLER_GFX_TILE_MIRROR) return false;
     stream << quint8(c.type) << quint32(c.identity.size());
     for (quint64 id : c.identity) stream << id;
     stream << quint32(c.subIndex);
@@ -218,7 +228,7 @@ bool putCommand(QDataStream &stream, const PreviewSceneCommand &c, quint64 token
         if (!finiteReal(value)) return false;
         stream << double(value);
     }
-    stream << quint8(c.linearGradient.enabled);
+    stream << quint8(c.linearGradient.enabled ? c.linearGradient.tile + 1 : 0);
     putColor(stream, c.color); putColor(stream, c.linearGradient.first); putColor(stream, c.linearGradient.last);
     stream << qint32(c.style) << qint32(c.fillRule) << qint32(c.strokeCap) << qint32(c.strokeJoin);
     stream << quint32(c.pathData.size());
@@ -242,7 +252,7 @@ bool getCommand(QDataStream &stream, const QVector<QImage> &images, PreviewScene
     quint8 type = 0, enabled = 0, smooth = 0, bold = 0, fallback = 0;
     quint32 count = 0, index = 0;
     stream >> type >> count;
-    if (stream.status() != QDataStream::Ok || type > PreviewSceneCommand::FallbackEnd ||
+    if (stream.status() != QDataStream::Ok || type > PreviewSceneCommand::Clear ||
         count > maxIdentity || quint64(count) * 8 > quint64(stream.device()->bytesAvailable())) return false;
     c->type = PreviewSceneCommand::Type(type);
     c->identity.reserve(int(count));
@@ -264,9 +274,10 @@ bool getCommand(QDataStream &stream, const QVector<QImage> &images, PreviewScene
     c->textX = values[9]; c->baseline = values[10]; c->fontSize = values[11]; c->textScaleX = values[12];
     c->letterSpacing = values[13]; c->controlValue = values[14]; c->controlSecondary = values[15];
     stream >> enabled;
-    if (enabled > 1 || !getColor(stream, &c->color) || !getColor(stream, &c->linearGradient.first) ||
+    if (enabled > 3 || !getColor(stream, &c->color) || !getColor(stream, &c->linearGradient.first) ||
         !getColor(stream, &c->linearGradient.last)) return false;
-    c->linearGradient.enabled = enabled;
+    c->linearGradient.enabled = enabled != 0;
+    c->linearGradient.tile = enabled ? enabled - 1 : MEGLER_GFX_TILE_CLAMP;
     qint32 style, fill, cap, join;
     stream >> style >> fill >> cap >> join >> count;
     if (stream.status() != QDataStream::Ok || count > maxElements ||
@@ -292,7 +303,8 @@ bool getCommand(QDataStream &stream, const QVector<QImage> &images, PreviewScene
            >> panelRole >> c->panelViewId >> c->panelOccurrence;
     if (!getRect(stream, &c->semanticBounds)) return false;
     if (stream.status() != QDataStream::Ok || smooth > 1 || bold > 1 || fallback > 1 ||
-        ((c->type == PreviewSceneCommand::EglTexture) != (*token != 0))) return false;
+        ((c->type == PreviewSceneCommand::EglTexture) != (*token != 0)) ||
+        !validEglFilter(*c)) return false;
     c->smooth = smooth; c->alignment = alignment; c->fakeBold = bold;
     c->controlKind = kind; c->hasRecordedFallback = fallback; c->controlFlags = flags;
     c->semanticRole = semanticRole; c->panelRole = panelRole;

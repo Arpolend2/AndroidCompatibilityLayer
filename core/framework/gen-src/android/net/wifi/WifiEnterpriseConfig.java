@@ -12,7 +12,7 @@ public class WifiEnterpriseConfig implements android.os.Parcelable {
     public static final java.lang.String CA_PATH_KEY = "ca_path";
     public static final java.lang.String CLIENT_CERT_KEY = "client_cert";
     public static final java.lang.String CLIENT_CERT_PREFIX = "keystore://USRCERT_";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.WifiEnterpriseConfig.class);
     public static final java.lang.String DECORATED_IDENTITY_PREFIX_KEY = "decorated_username_prefix";
     public static final java.lang.String DOM_SUFFIX_MATCH_KEY = "domain_suffix_match";
     public static final java.lang.String EAP_ERP = "eap_erp";
@@ -144,7 +144,7 @@ public class WifiEnterpriseConfig implements android.os.Parcelable {
     public void setTofuDialogState(int p0) { meglerProps.put("TofuDialogState", Integer.valueOf(p0)); }
     public void setUserApproveNoCaCert(boolean p0) { meglerProps.put("UserApproveNoCaCert", Boolean.valueOf(p0)); }
     public void setWapiCertSuite(java.lang.String p0) { meglerProps.put("WapiCertSuite", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Eap {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public static final int AKA = 5;

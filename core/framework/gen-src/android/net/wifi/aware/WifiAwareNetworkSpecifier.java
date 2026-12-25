@@ -4,7 +4,7 @@ package android.net.wifi.aware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiAwareNetworkSpecifier extends android.net.NetworkSpecifier implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.aware.WifiAwareNetworkSpecifier.class);
     public static final int NETWORK_SPECIFIER_TYPE_IB = 0;
     public static final int NETWORK_SPECIFIER_TYPE_IB_ANY_PEER = 1;
     public static final int NETWORK_SPECIFIER_TYPE_MAX_VALID = 3;
@@ -28,7 +28,7 @@ public final class WifiAwareNetworkSpecifier extends android.net.NetworkSpecifie
     public android.net.wifi.aware.WifiAwareDataPathSecurityConfig getWifiAwareDataPathSecurityConfig() { return (android.net.wifi.aware.WifiAwareDataPathSecurityConfig) meglerProps.get("WifiAwareDataPathSecurityConfig"); }
     public boolean isChannelRequired() { return (meglerProps.get("ChannelRequired") instanceof Boolean ? (Boolean) meglerProps.get("ChannelRequired") : false); }
     public boolean isOutOfBand() { return (meglerProps.get("OutOfBand") instanceof Boolean ? (Boolean) meglerProps.get("OutOfBand") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     WifiAwareNetworkSpecifier() { this((int) 0, (int) 0, (int) 0, (int) 0, (int) 0, (byte[]) null, (byte[]) null, (java.lang.String) null, (int) 0, (int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

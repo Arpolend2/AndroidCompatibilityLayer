@@ -236,8 +236,21 @@ static MEGLER_CB void close_decoder(void *user, void *codec)
     count(&g_counts.closed);
 }
 
+/* A weak phone's H.264 decoder: 720p at 30 (said the other way up, as the layer must take it too). */
+static MEGLER_CB bool limits(void *user, int kind, megler_codec_limits *out)
+{
+    (void)user;
+    if (kind != MEGLER_CODEC_H264) return false;
+    out->max_width = 720;
+    out->max_height = 1280;
+    out->max_rate = 30;
+    out->hardware = true;
+    return true;
+}
+
 const megler_codec_host *mg_codec_standin(void)
 {
-    static const megler_codec_host host = { NULL, 4, supports, open_decoder, push, drain, pull_picture, release_picture, pull_sound, flush, close_decoder };
+    static const megler_codec_host host = { NULL, 4, supports, open_decoder, push, drain, pull_picture, release_picture, pull_sound, flush, close_decoder,
+                                            NULL, NULL, limits };
     return &host;
 }

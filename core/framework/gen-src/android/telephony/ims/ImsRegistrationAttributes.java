@@ -7,7 +7,7 @@ public final class ImsRegistrationAttributes implements android.os.Parcelable {
     public static final int ATTR_EPDG_OVER_CELL_INTERNET = 1;
     public static final int ATTR_REGISTRATION_TYPE_EMERGENCY = 2;
     public static final int ATTR_VIRTUAL_FOR_ANONYMOUS_EMERGENCY_CALL = 4;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.ims.ImsRegistrationAttributes.class);
     public ImsRegistrationAttributes(int p0, int p1, int p2, java.util.Set p3) {}
     public ImsRegistrationAttributes(int p0, int p1, int p2, java.util.Set p3, android.telephony.ims.SipDetails p4) {}
     public ImsRegistrationAttributes(int p0, int p1, int p2, java.util.Set p3, android.telephony.ims.SipDetails p4, java.lang.String p5) {}
@@ -21,7 +21,7 @@ public final class ImsRegistrationAttributes implements android.os.Parcelable {
     public int getRegistrationTechnology() { return (meglerProps.get("RegistrationTechnology") instanceof Integer ? (Integer) meglerProps.get("RegistrationTechnology") : 0); }
     public android.telephony.ims.SipDetails getSipDetails() { return (android.telephony.ims.SipDetails) meglerProps.get("SipDetails"); }
     public int getTransportType() { return (meglerProps.get("TransportType") instanceof Integer ? (Integer) meglerProps.get("TransportType") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ImsRegistrationAttributes() { this((android.os.Parcel) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

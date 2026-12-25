@@ -4,10 +4,10 @@ package android.credentials;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ClearCredentialStateRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.credentials.ClearCredentialStateRequest.class);
     public ClearCredentialStateRequest(android.os.Bundle p0) {}
     public int describeContents() { return 0; }
     public android.os.Bundle getData() { return (android.os.Bundle) meglerProps.get("Data"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ClearCredentialStateRequest() { this((android.os.Bundle) null); }
 }

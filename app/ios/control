@@ -1,0 +1,9 @@
+Package: ru.computershik.megler
+Name: Megler
+Version: 0.1.0-@BUILD@
+Architecture: iphoneos-arm
+Description: Android apps and games (32-bit ARM) on iOS 6 and later
+Maintainer: Computershik
+Author: Computershik
+Section: Utilities
+Depends: firmware (>= 6.0)

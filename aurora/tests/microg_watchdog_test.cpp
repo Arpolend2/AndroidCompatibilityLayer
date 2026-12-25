@@ -48,6 +48,7 @@ int main(int argc, char **argv)
         QDBusConnection bus = QDBusConnection::sessionBus();
         if (!bus.registerService(QString::fromLatin1(managerService))) return 1;
         SharedMicrogProviderObject provider(bus);
+        provider.setAndroidRoot(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")));
         bool running = false;
         provider.setWorkerCheckHandler([&running](QString *error) {
             if (QFile::exists(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")) + QStringLiteral("/fail-worker"))) {
@@ -73,10 +74,16 @@ int main(int argc, char **argv)
     if (!directory.isValid()) return 1;
     qputenv("XDG_CONFIG_HOME", directory.path().toLocal8Bit());
     QSettings settings;
+    const QString apkPath = QDir(directory.path()).filePath(QStringLiteral("microg.apk"));
+    settings.setValue(QStringLiteral("googleServices/gmsApkPath"), apkPath);
     settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("none"));
     settings.sync();
     const QString markerPath = QDir(directory.path()).filePath(QStringLiteral("launches"));
     if (settings.status() != QSettings::NoError || !runWatchdog() || QFile::exists(markerPath)) return 1;
+    QFile apk(apkPath);
+    if (!apk.open(QIODevice::WriteOnly)) return 1;
+    apk.close();
+    if (!runWatchdog() || !QFile::exists(markerPath)) return 1;
 
     settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("microg"));
     settings.sync();
@@ -97,5 +104,10 @@ int main(int argc, char **argv)
     QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
     const QDBusReply<bool> registered = bus
         ? bus->isServiceRegistered(QString::fromLatin1(managerService)) : QDBusReply<bool>();
-    return registered.isValid() && !registered.value() ? 0 : 1;
+    if (!registered.isValid() || registered.value()) return 1;
+    settings.setValue(QStringLiteral("googleServices/gmsApkPath"), QString());
+    settings.sync();
+    if (settings.status() != QSettings::NoError || !runWatchdog()) return 1;
+    if (!starts.open(QIODevice::ReadOnly) || starts.readAll() != "1\n") return 1;
+    return 0;
 }

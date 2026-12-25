@@ -286,6 +286,9 @@
 </context>
 <context>
     <name>GoogleServicesSettings</name>
+    <message><source>Select microG or Companion APK</source><translation>Выберите APK microG или Companion</translation></message>
+    <message><source>Import microG or Companion</source><translation>Импорт microG или Companion</translation></message>
+    <message><source>Import</source><translation>Импортировать</translation></message>
     <message>
         <source>Google services</source>
         <translation>Сервисы Google</translation>
@@ -455,11 +458,13 @@
 </context>
 <context>
     <name>AndroidCompatibilityLayer</name>
+    <message><source>Downloading...</source><translation>Загрузка...</translation></message>
     <message><source>Google sign-in</source><translation>Вход в Google</translation></message>
     <message><source>Waiting for the Google sign-in screen...</source><translation>Ожидание экрана входа в Google...</translation></message>
     <message><source>Cancel sign-in</source><translation>Отменить вход</translation></message>
     <message><source>What's new in this build</source><translation>Что нового в этой сборке</translation></message>
-    <message><source>- Added a new GPU scene and improved rendering performance.&#10;- Replaced some Android controls with native Aurora elements and system icons.&#10;- Added a previous-screen preview for the Back gesture.&#10;- Switched Android WebView to Aurora's system WebView.&#10;- Improved text input, menus, navigation and app compatibility.&#10;- Improved diagnostics and standalone log storage.</source><translation>- Добавлена новая GPU-сцена и улучшена производительность отрисовки.&#10;- Часть Android-контролов заменена нативными элементами и системными иконками Авроры.&#10;- Добавлен предпросмотр предыдущего экрана при жесте «Назад».&#10;- Android WebView переведён на системный WebView Авроры.&#10;- Улучшены ввод текста, меню, навигация и совместимость приложений.&#10;- Улучшены диагностика и сохранение журналов отдельных приложений.</translation></message>
+    <message><source>- games work!!!1!;&#10;- integrated Megler updates: IPC, accounts, camera, audio and MediaCodec;&#10;- updated GPU surface and WebView handling;&#10;- moved the runtime into a shared library;&#10;- removed unnecessary directories and font files from the package;&#10;- reduced the package size by about 5 times</source><translation>- работают игры!!!1!;&#10;- интегрировали обновления Megler: IPC, аккаунты, камеру, аудио и MediaCodec;&#10;- обновили обработку GPU-поверхностей и WebView;&#10;- вынесли runtime в общую библиотеку;&#10;- убрали лишние каталоги и файлы шрифтов из пакета;&#10;- уменьшили пакет в ~5 раз</translation></message>
+    <message><source>Adding application to library...</source><translation>Добавление приложения в библиотеку...</translation></message>
     <message><source>Could not open the link.</source><translation>Не удалось открыть ссылку.</translation></message>
     <message><source>Disable and clear logs</source><translation>Выключить и очистить журнал</translation></message>
     <message><source>Detailed logs may contain passwords, tokens, app data, paths and network addresses. Standalone snapshots are stored in a shared organization folder. Turning logging off clears the current and shared logs, but keeps files exported to Documents. Running apps may briefly recreate snapshots. Review logs before sharing.</source><translation>Подробный журнал может содержать пароли, токены, данные приложений, пути и сетевые адреса. Снимки отдельных приложений хранятся в общей папке организации. Выключение записи очищает текущий и общие журналы, но сохраняет файлы, экспортированные в «Документы». Запущенные приложения могут ненадолго создать снимки снова. Проверяйте журнал перед отправкой.</translation></message>
@@ -494,12 +499,12 @@
         <translation>Автоматически устанавливать приложения как RPM</translation>
     </message>
     <message>
-        <source>Android elements only</source>
-        <translation>Только Android-элементы</translation>
+        <source>Additional Aurora elements</source>
+        <translation>Дополнительные элементы Авроры</translation>
     </message>
     <message>
-        <source>Turn off all native Aurora elements, including the Aurora WebView: apps show their own Android controls, dialogs and menus and use the Android WebView. Applies when an app is next opened; recreate standalone RPMs. The Android WebView (Chromium) ships in the app&apos;s shared Android runtime.</source>
-        <translation>Отключить все нативные элементы Авроры, включая WebView Авроры: приложения показывают собственные Android-элементы, диалоги и меню и используют Android WebView. Применяется при следующем открытии приложения; отдельные RPM нужно пересоздать. Android WebView (Chromium) поставляется в общей среде Android приложения.</translation>
+        <source>Use additional Aurora controls, dialogs and menus in Android apps. Applies when an app is next opened; recreate standalone RPMs.</source>
+        <translation>Использовать дополнительные элементы управления, диалоги и меню Авроры в Android-приложениях. Применяется при следующем открытии приложения; отдельные RPM нужно пересоздать.</translation>
     </message>
     <message>
         <source>Create an RPM when an app is added to the library. The system installer may ask for confirmation.</source>
@@ -746,10 +751,6 @@
 Pick an Android app&apos;s APK to add it to the library.</source>
         <translation>Пока нет приложений
 Выберите APK Android-приложения, чтобы добавить его в библиотеку.</translation>
-    </message>
-    <message>
-        <source>An external installation is in progress.</source>
-        <translation>Выполняется внешняя установка.</translation>
     </message>
     <message>
         <source>Log capture could not be started.</source>
@@ -1232,6 +1233,9 @@ Pick an Android app&apos;s APK to add it to the library.</source>
 </context>
 <context>
     <name>Probe</name>
+    <message><source>Wait for the current microG operation to finish.</source><translation>Дождитесь завершения текущей операции microG.</translation></message>
+    <message><source>microG Companion imported. It will be available when apps next start.</source><translation>microG Companion импортирован. Он будет доступен при следующем запуске приложений.</translation></message>
+    <message><source>Could not import the selected APK: %1</source><translation>Не удалось импортировать выбранный APK: %1</translation></message>
     <message>
         <source>Choose a standalone microG Companion APK (com.android.vending).</source>
         <translation>Выберите APK microG Companion (com.android.vending), не требующий дополнительных APK.</translation>
@@ -1271,7 +1275,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message><source>Could not switch to Aurora Store: %1</source><translation>Не удалось переключиться на Aurora Store: %1</translation></message>
     <message><source>Switching to Aurora Store...</source><translation>Переключение на Aurora Store...</translation></message>
     <message><source>Could not start Aurora Store: %1</source><translation>Не удалось запустить Aurora Store: %1</translation></message>
-    <message><source>Starting Aurora Store...</source><translation>Запуск Aurora Store...</translation></message>
     <message>
         <source>Cannot determine the detailed logging state: %1</source>
         <translation>Не удалось определить состояние подробного журнала: %1</translation>
@@ -1449,8 +1452,8 @@ Pick an Android app&apos;s APK to add it to the library.</source>
         <translation>Не удалось сохранить тему.</translation>
     </message>
     <message>
-        <source>Could not save the Android elements setting.</source>
-        <translation>Не удалось сохранить настройку Android-элементов.</translation>
+        <source>Could not save the native elements setting.</source>
+        <translation>Не удалось сохранить настройку элементов Авроры.</translation>
     </message>
     <message>
         <source>Enter a valid latitude and longitude.</source>
@@ -1963,6 +1966,17 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message>
         <source>Unsupported executable architecture.</source>
         <translation>Неподдерживаемая архитектура исполняемого файла.</translation>
+    </message>
+</context>
+<context>
+    <name>NativeRuntimeError</name>
+    <message>
+        <source>The shared ACL runtime is unavailable or incompatible. Update the manager and recreate this app if necessary. The manager and the app must be signed with the same key.</source>
+        <translation>Общая среда ACL недоступна или несовместима. Обновите менеджер и при необходимости создайте приложение заново. Менеджер и приложение должны быть подписаны одним ключом.</translation>
+    </message>
+    <message>
+        <source>Close</source>
+        <translation>Закрыть</translation>
     </message>
 </context>
 <context>

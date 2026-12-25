@@ -4,7 +4,7 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class InstrumentationInfo extends android.content.pm.PackageItemInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.InstrumentationInfo.class);
     public java.lang.String credentialProtectedDataDir;
     public java.lang.String dataDir;
     public java.lang.String deviceProtectedDataDir;
@@ -26,5 +26,5 @@ public class InstrumentationInfo extends android.content.pm.PackageItemInfo impl
     public InstrumentationInfo(android.content.pm.InstrumentationInfo p0) { super(); }
     public void copyTo(android.content.pm.ApplicationInfo p0) {}
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

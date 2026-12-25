@@ -536,6 +536,7 @@ int main(int argc, char **argv)
     qmlRegisterType<PreviewSceneImageItem>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneBitmap");
     qmlRegisterType<PreviewScenePathItem>("AndroidCompatibilityLayer.Preview", 1, 0, "ScenePath");
     qmlRegisterType<PreviewSceneComposition>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneComposition");
+    qmlRegisterType<PreviewSceneClipMask>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneClipMask");
     TestPlayer player;
     if (nativeCompositionRender || nativePanelRender)
         return renderSemanticHeader(argv[1], &player, nativePanelRender);
@@ -1035,7 +1036,7 @@ int main(int argc, char **argv)
             QObject *loader = checkItem ? checkItem->findChild<QObject *>(QStringLiteral("nativeSceneControlLoader")) : nullptr;
             QObject *visual = loader ? loader->property("item").value<QObject *>() : nullptr;
             if (!visual || !visual->property("checked").toBool() ||
-                visual->property("enabled").toBool() || visual->property("automaticCheck").toBool()) {
+                visual->property("enabled").toBool() || visual->property("automaticCheck") != QVariant(false)) {
                 std::fprintf(stderr, "Native radio/checkbox state was not preserved\n");
                 return 1;
             }
@@ -1488,17 +1489,14 @@ int main(int argc, char **argv)
         for (int index : {6, 7}) {
             QVariantList updated = sceneCommands;
             QVariantMap state = updated[index].toMap();
-            state.insert(QStringLiteral("flags"), 4);
+            state.insert(QStringLiteral("flags"), int(MEGLER_GFX_CONTROL_CHECKED));
             updated[index] = state;
             scene->setProperty("commands", updated);
             QCoreApplication::processEvents();
-            QQuickItem *item = nullptr;
-            QMetaObject::invokeMethod(repeater, "itemAt", Qt::DirectConnection,
-                                      Q_RETURN_ARG(QQuickItem *, item), Q_ARG(int, index));
-            QObject *loader = item ? item->findChild<QObject *>(QStringLiteral("nativeSceneControlLoader")) : nullptr;
+            QObject *loader = commands[index]->findChild<QObject *>(QStringLiteral("nativeSceneControlLoader"));
             QObject *visual = loader ? loader->property("item").value<QObject *>() : nullptr;
             if (!visual || !visual->property("checked").toBool() ||
-                visual->property("enabled").toBool() || visual->property("automaticCheck").toBool()) {
+                visual->property("enabled").toBool() || visual->property("automaticCheck") != QVariant(false)) {
                 std::fprintf(stderr, "Native layer radio/checkbox state was not preserved\n");
                 return 1;
             }

@@ -4,7 +4,7 @@ package android.companion;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AssociationInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.companion.AssociationInfo.class);
     public static final java.lang.String METADATA_TIMESTAMP = "_timestamp_";
     public boolean belongsToPackage(int p0, java.lang.String p1) { return false; }
     public int describeContents() { return 0; }
@@ -34,7 +34,7 @@ public final class AssociationInfo implements android.os.Parcelable {
     public boolean isSelfManaged() { return (meglerProps.get("SelfManaged") instanceof Boolean ? (Boolean) meglerProps.get("SelfManaged") : false); }
     public boolean shouldBindWhenPresent() { return false; }
     public java.lang.String toShortString() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AssociationInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

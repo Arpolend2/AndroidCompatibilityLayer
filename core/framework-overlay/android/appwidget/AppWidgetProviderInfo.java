@@ -9,7 +9,7 @@ package android.appwidget;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class AppWidgetProviderInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.appwidget.AppWidgetProviderInfo.class);
     public static final int RESIZE_BOTH = 3;
     public static final int RESIZE_HORIZONTAL = 1;
     public static final int RESIZE_NONE = 0;
@@ -61,5 +61,5 @@ public class AppWidgetProviderInfo implements android.os.Parcelable {
     public java.lang.String loadLabel(android.content.pm.PackageManager p0) { return null; }
     public android.graphics.drawable.Drawable loadPreviewImage(android.content.Context p0, int p1) { return null; }
     public void updateDimensions(android.util.DisplayMetrics p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

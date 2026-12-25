@@ -13,7 +13,7 @@ public final class Splits {
 
     public static boolean isolated() { return GRAPH != null; }
 
-    static String of(Manifest.Component component) {
+    public static String of(Manifest.Component component) {
         if (component == null) return null;
         if ("activity-alias".equals(component.kind) && component.parentActivity != null) {
             Manifest.Component target = Manifest.activity(component.parentActivity);
@@ -29,7 +29,7 @@ public final class Splits {
         throw new PackageManager.NameNotFoundException("Split name '" + name + "' is not installed");
     }
 
-    static synchronized ClassLoader classLoader(String name) throws PackageManager.NameNotFoundException {
+    public static synchronized ClassLoader classLoader(String name) throws PackageManager.NameNotFoundException {
         return name == null || !isolated() ? AppRunner.classLoader() : loader(indexOf(name));
     }
 
@@ -51,12 +51,23 @@ public final class Splits {
         }
     }
 
-    static ClassLoader loaderOf(Manifest.Component component) throws PackageManager.NameNotFoundException {
-        return classLoader(of(component));
+    public static ClassLoader loaderOf(Manifest.Component component) {
+        try {
+            return classLoader(of(component));
+        } catch (PackageManager.NameNotFoundException e) {
+            android.util.Log.w("Megler", "Component split is unavailable; using the base class loader", e);
+            return AppRunner.classLoader();
+        }
     }
 
-    static Context contextOf(Context base, Manifest.Component component) throws PackageManager.NameNotFoundException {
+    public static Context contextOf(Context base, Manifest.Component component) {
         String name = of(component);
-        return name == null || !isolated() ? base : base.createContextForSplit(name);
+        if (name == null || !isolated()) return base;
+        try {
+            return base.createContextForSplit(name);
+        } catch (PackageManager.NameNotFoundException e) {
+            android.util.Log.w("Megler", "Component split is unavailable; using the base context", e);
+            return base;
+        }
     }
 }

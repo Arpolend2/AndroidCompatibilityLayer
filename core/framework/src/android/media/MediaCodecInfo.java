@@ -24,9 +24,12 @@ public final class MediaCodecInfo {
     public String getCanonicalName() { return mName; }
     public boolean isAlias() { return false; }
     public boolean isEncoder() { return mEncoder; }
-    public boolean isHardwareAccelerated() { return true; }
-    public boolean isSoftwareOnly() { return false; }
-    public boolean isVendor() { return true; }
+    // Audio decoders are software, as Android's are (c2.android.aac.decoder, c2.android.mp3.decoder: software only, not
+    // the vendor's); the video decoders stand for a phone's hardware ones.
+    private boolean audioOnly() { for (CodecCapabilities c : mCaps) if (c.mAudio == null) return false; return mCaps.length > 0; }
+    public boolean isHardwareAccelerated() { return !audioOnly(); }
+    public boolean isSoftwareOnly() { return audioOnly(); }
+    public boolean isVendor() { return !audioOnly(); }
     public int getSecurityModel() { return SECURITY_MODEL_SANDBOXED; }
     public String[] getSupportedTypes() { return mTypes.clone(); }
     public CodecCapabilities getCapabilitiesForType(String type) {
@@ -114,12 +117,18 @@ public final class MediaCodecInfo {
         VideoCapabilities mVideo; AudioCapabilities mAudio;
         final Set<String> mFeatures = new HashSet<>();
         public CodecCapabilities() {}
-        static CodecCapabilities video(String mime, int[][] pl) {
+        /** A picture decoder of `profiles`, each at the highest level `video` decodes (VideoCapabilities.level). */
+        static CodecCapabilities video(String mime, int[] profiles, VideoCapabilities video) {
+            int[][] pl = new int[profiles.length][];
+            for (int i = 0; i < profiles.length; i++) pl[i] = new int[] { profiles[i], video.level() };
+            return video(mime, pl, video);
+        }
+        static CodecCapabilities video(String mime, int[][] pl, VideoCapabilities video) {
             CodecCapabilities c = new CodecCapabilities(); c.mMime = mime;
             c.colorFormats = new int[] { COLOR_FormatSurface, COLOR_FormatYUV420Flexible, COLOR_FormatYUV420SemiPlanar };
             c.profileLevels = new CodecProfileLevel[pl.length];
             for (int i = 0; i < pl.length; i++) { c.profileLevels[i] = new CodecProfileLevel(); c.profileLevels[i].profile = pl[i][0]; c.profileLevels[i].level = pl[i][1]; }
-            c.mVideo = new VideoCapabilities(); c.mFeatures.add(FEATURE_AdaptivePlayback);
+            c.mVideo = video; c.mFeatures.add(FEATURE_AdaptivePlayback);
             return c;
         }
         static CodecCapabilities audio(String mime, int maxChannels, int[] profiles) {
@@ -130,7 +139,7 @@ public final class MediaCodecInfo {
             return c;
         }
         public static CodecCapabilities createFromProfileLevel(String mime, int profile, int level) {
-            CodecCapabilities c = mime.startsWith("video/") ? video(mime, new int[][] { { profile, level } }) : audio(mime, 8, new int[] { profile }); return c;
+            CodecCapabilities c = mime.startsWith("video/") ? video(mime, new int[][] { { profile, level } }, VideoCapabilities.forLevel(mime, level)) : audio(mime, 8, new int[] { profile }); return c;
         }
         public CodecCapabilities dup() { return this; }
         public String getMimeType() { return mMime; }
@@ -148,6 +157,14 @@ public final class MediaCodecInfo {
             String m = f.getString(MediaFormat.KEY_MIME);
             if (m != null && !m.equalsIgnoreCase(mMime)) return false;
             for (String feat : new String[] { FEATURE_SecurePlayback, FEATURE_TunneledPlayback }) if (f.containsKey("feature-" + feat) && f.getInteger("feature-" + feat) != 0) return false;
+            // AAC's profile, where the format says one, as Android checks it (supportsProfileLevel; AAC has no levels): one the
+            // decoder lists. Megler's lists no xHE-AAC (42), which Windows' decoder cannot decode.
+            if (MediaFormat.MIMETYPE_AUDIO_AAC.equalsIgnoreCase(mMime) && f.containsKey(MediaFormat.KEY_PROFILE) && profileLevels != null) {
+                int profile = f.getInteger(MediaFormat.KEY_PROFILE);
+                boolean listed = false;
+                for (CodecProfileLevel pl : profileLevels) if (pl.profile == profile) listed = true;
+                if (!listed) return false;
+            }
             if (mVideo != null) return mVideo.supportsFormat(f);
             if (mAudio != null) return mAudio.supportsFormat(f);
             return true;
@@ -457,28 +474,105 @@ public final class MediaCodecInfo {
         @Override public int hashCode() { return profile * 31 + level; }
     }
 
+    /**
+     * How large and how fast a decoder's pictures may be, as Android's VideoCapabilities say it from the device's
+     * media_codecs.xml: here from the device itself (megler.MediaCodecNative.limits: the decoder Windows has on this
+     * device's graphics processor, DXVA, or what its class of phone decodes), never more than that. The largest picture,
+     * the longer side first, a picture the other way up as good (Android's can-swap-width-height, as Qualcomm's decoders
+     * say it), and the frames a second at that size; the rest follows from them: blocks of 16 x 16, as many as that picture
+     * has at most, as many a second as that rate gives, so a smaller picture may go faster (up to 240). Each profile is
+     * given the highest level whose usual stream the device decodes (LEVELS_*: a level's largest everyday picture and its
+     * rate, as 1080p at 30 for H.264's 4.1), and the bit rate is that level's.
+     */
     public static final class VideoCapabilities {
-        private static final int MAX_W = 4096, MAX_H = 4096;
-        private static final long MAX_PIXEL_RATE = 3840L * 2160 * 60;
-        VideoCapabilities() {}
-        public Range<Integer> getBitrateRange() { return new Range<>(1, 240000000); }
-        public Range<Integer> getSupportedWidths() { return new Range<>(2, MAX_W); }
-        public Range<Integer> getSupportedHeights() { return new Range<>(2, MAX_H); }
+        /* Each level: its value, the picture and rate of its usual stream, and its bit rate in kbit/s (H.264's High profile's). */
+        static final int[][] LEVELS_AVC = {
+            { CodecProfileLevel.AVCLevel1, 176, 144, 15, 80 }, { CodecProfileLevel.AVCLevel1b, 176, 144, 15, 160 },
+            { CodecProfileLevel.AVCLevel11, 176, 144, 30, 240 }, { CodecProfileLevel.AVCLevel12, 352, 288, 15, 480 },
+            { CodecProfileLevel.AVCLevel13, 352, 288, 30, 960 }, { CodecProfileLevel.AVCLevel2, 352, 288, 30, 2500 },
+            { CodecProfileLevel.AVCLevel21, 352, 576, 25, 5000 }, { CodecProfileLevel.AVCLevel22, 720, 576, 12, 5000 },
+            { CodecProfileLevel.AVCLevel3, 720, 576, 25, 12500 }, { CodecProfileLevel.AVCLevel31, 1280, 720, 30, 17500 },
+            { CodecProfileLevel.AVCLevel32, 1280, 720, 60, 25000 }, { CodecProfileLevel.AVCLevel4, 1920, 1080, 30, 25000 },
+            { CodecProfileLevel.AVCLevel41, 1920, 1080, 30, 62500 }, { CodecProfileLevel.AVCLevel42, 1920, 1080, 60, 62500 },
+            { CodecProfileLevel.AVCLevel5, 2560, 1440, 40, 168750 }, { CodecProfileLevel.AVCLevel51, 3840, 2160, 30, 300000 },
+            { CodecProfileLevel.AVCLevel52, 3840, 2160, 60, 300000 },
+        };
+        static final int[][] LEVELS_HEVC = {
+            { CodecProfileLevel.HEVCMainTierLevel1, 176, 144, 15, 128 }, { CodecProfileLevel.HEVCMainTierLevel2, 352, 288, 30, 1500 },
+            { CodecProfileLevel.HEVCMainTierLevel21, 640, 360, 30, 3000 }, { CodecProfileLevel.HEVCMainTierLevel3, 960, 540, 30, 6000 },
+            { CodecProfileLevel.HEVCMainTierLevel31, 1280, 720, 30, 10000 }, { CodecProfileLevel.HEVCMainTierLevel4, 1920, 1080, 30, 12000 },
+            { CodecProfileLevel.HEVCMainTierLevel41, 1920, 1080, 60, 20000 }, { CodecProfileLevel.HEVCMainTierLevel5, 3840, 2160, 30, 25000 },
+            { CodecProfileLevel.HEVCMainTierLevel51, 3840, 2160, 60, 40000 }, { CodecProfileLevel.HEVCMainTierLevel52, 3840, 2160, 120, 60000 },
+        };
+        private static final int MAX_FPS = 240;
+        private final int mLong, mShort, mRate, mMaxBlocks, mMaxFps, mLevel, mBitrate;
+        private final long mBlocksPerSecond;
+
+        static int blocks(int w, int h) { return ((w + 15) / 16) * ((h + 15) / 16); }
+        static int[][] levels(String mime) {
+            return MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(mime) ? LEVELS_AVC : MediaFormat.MIMETYPE_VIDEO_HEVC.equalsIgnoreCase(mime) ? LEVELS_HEVC : null;
+        }
+
+        /** For `mime`, pictures of at most longSide x shortSide (either way up) at `rate` frames a second at that size. */
+        VideoCapabilities(String mime, int longSide, int shortSide, int rate) {
+            mLong = Math.max(longSide, shortSide); mShort = Math.min(longSide, shortSide); mRate = Math.max(1, rate);
+            mMaxBlocks = blocks(mLong, mShort);
+            mBlocksPerSecond = (long) mMaxBlocks * mRate;
+            mMaxFps = (int) Math.min(MAX_FPS, Math.max(mRate, mBlocksPerSecond / blocks(Math.min(1280, mLong), Math.min(720, mShort))));
+            int level = 0, bitrate = 0;
+            int[][] table = levels(mime);
+            if (table != null) for (int[] l : table) {
+                if (l[1] <= mLong && l[2] <= mShort && (long) blocks(l[1], l[2]) * l[3] <= mBlocksPerSecond) { level = l[0]; bitrate = l[4]; }
+            }
+            mLevel = level;
+            mBitrate = bitrate > 0 ? bitrate * 1000 : (int) Math.min(240000000L, mBlocksPerSecond * 256 * 12 / 10); // (1.2 bits a pixel where no level says)
+        }
+        /** What a decoder of `level` (of `mime`'s table) decodes: its usual stream's picture and rate; 1080p at 30 for a level the table has not. */
+        static VideoCapabilities forLevel(String mime, int level) {
+            int[][] table = levels(mime);
+            if (table != null) for (int[] l : table) if (l[0] == level) return new VideoCapabilities(mime, l[1], l[2], l[3]);
+            return new VideoCapabilities(mime, 1920, 1088, 30);
+        }
+        /** The highest level of `mime` whose usual stream fits (0 when none, or the type has no table). */
+        int level() { return mLevel; }
+
+        public Range<Integer> getBitrateRange() { return new Range<>(1, mBitrate); }
+        public Range<Integer> getSupportedWidths() { return new Range<>(2, mLong); }
+        public Range<Integer> getSupportedHeights() { return new Range<>(2, mLong); }
         public int getWidthAlignment() { return 2; }
         public int getHeightAlignment() { return 2; }
-        public int getSmallerDimensionUpperLimit() { return 2304; }
-        public Range<Integer> getSupportedFrameRates() { return new Range<>(0, 960); }
-        public boolean isSizeSupported(int w, int h) { return w >= 2 && h >= 2 && w <= MAX_W && h <= MAX_H && Math.min(w, h) <= 2304 && w % 2 == 0 && h % 2 == 0; }
-        public Range<Integer> getSupportedWidthsFor(int h) { if (h < 2 || h > MAX_H) throw new IllegalArgumentException("unsupported height"); return new Range<>(2, MAX_W); }
-        public Range<Integer> getSupportedHeightsFor(int w) { if (w < 2 || w > MAX_W) throw new IllegalArgumentException("unsupported width"); return new Range<>(2, MAX_H); }
+        public int getSmallerDimensionUpperLimit() { return mShort; }
+        public Range<Integer> getSupportedFrameRates() { return new Range<>(0, mMaxFps); }
+        /** Android's hidden ones: the blocks a picture is counted in, how many a picture may have, how many a second. */
+        public android.util.Size getBlockSize() { return new android.util.Size(16, 16); }
+        public Range<Integer> getBlockCountRange() { return new Range<>(1, mMaxBlocks); }
+        public Range<Long> getBlocksPerSecondRange() { return new Range<>(1L, mBlocksPerSecond); }
+        public boolean isSizeSupported(int w, int h) {
+            return w >= 2 && h >= 2 && w <= mLong && h <= mLong && Math.min(w, h) <= mShort && w % 2 == 0 && h % 2 == 0 && blocks(w, h) <= mMaxBlocks;
+        }
+        /** The longest the other side may be beside a side of `side`: within the longer side, the shorter one where `side` is past it, and the blocks. */
+        private int otherSide(int side) {
+            if (side < 2 || side > mLong) return -1;
+            int hi = Math.min(side > mShort ? mShort : mLong, (mMaxBlocks / ((side + 15) / 16)) * 16);
+            hi = Math.min(hi, mLong) & ~1;
+            return hi >= 2 ? hi : -1;
+        }
+        public Range<Integer> getSupportedWidthsFor(int h) { int hi = otherSide(h); if (hi < 0) throw new IllegalArgumentException("unsupported height"); return new Range<>(2, hi); }
+        public Range<Integer> getSupportedHeightsFor(int w) { int hi = otherSide(w); if (hi < 0) throw new IllegalArgumentException("unsupported width"); return new Range<>(2, hi); }
+        private double maxRateFor(int w, int h) { return Math.min((double) mMaxFps, (double) mBlocksPerSecond / blocks(w, h)); }
         public Range<Double> getSupportedFrameRatesFor(int w, int h) {
             if (!isSizeSupported(w, h)) throw new IllegalArgumentException("unsupported size");
-            return new Range<>(0.0, Math.min(960.0, (double) MAX_PIXEL_RATE / ((long) w * h)));
+            return new Range<>(0.0, maxRateFor(w, h));
         }
         public Range<Double> getAchievableFrameRatesFor(int w, int h) { return getSupportedFrameRatesFor(w, h); }
-        public boolean areSizeAndRateSupported(int w, int h, double rate) { return isSizeSupported(w, h) && rate <= (double) MAX_PIXEL_RATE / ((long) w * h); }
+        public boolean areSizeAndRateSupported(int w, int h, double rate) { return isSizeSupported(w, h) && rate <= maxRateFor(w, h); }
+        /** The largest picture at its rate, then 1080p, 720p and 480p where they are smaller, each as fast as the blocks a second let it. */
         public java.util.List<PerformancePoint> getSupportedPerformancePoints() {
-            return java.util.Arrays.asList(new PerformancePoint(3840, 2160, 60), new PerformancePoint(1920, 1080, 240));
+            java.util.ArrayList<PerformancePoint> points = new java.util.ArrayList<>();
+            points.add(new PerformancePoint(mLong, mShort, mRate));
+            for (int[] s : new int[][] { { 1920, 1080 }, { 1280, 720 }, { 720, 480 } })
+                if (blocks(s[0], s[1]) < mMaxBlocks && isSizeSupported(s[0], s[1])) points.add(new PerformancePoint(s[0], s[1], (int) maxRateFor(s[0], s[1])));
+            return points;
         }
         public boolean supportsFormat(MediaFormat f) {
             int w = f.containsKey(MediaFormat.KEY_WIDTH) ? f.getInteger(MediaFormat.KEY_WIDTH) : 0, h = f.containsKey(MediaFormat.KEY_HEIGHT) ? f.getInteger(MediaFormat.KEY_HEIGHT) : 0;

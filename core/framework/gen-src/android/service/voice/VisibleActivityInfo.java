@@ -4,12 +4,12 @@ package android.service.voice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VisibleActivityInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.voice.VisibleActivityInfo.class);
     public static final int TYPE_ACTIVITY_ADDED = 1;
     public static final int TYPE_ACTIVITY_REMOVED = 2;
     public VisibleActivityInfo(int p0, android.os.IBinder p1) {}
     public int describeContents() { return 0; }
     public android.service.voice.VoiceInteractionSession.ActivityId getActivityId() { return (android.service.voice.VoiceInteractionSession.ActivityId) meglerProps.get("ActivityId"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     VisibleActivityInfo() { this((int) 0, (android.os.IBinder) null); }
 }

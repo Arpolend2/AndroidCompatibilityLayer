@@ -12,7 +12,7 @@ public class IntentFilter implements android.os.Parcelable {
     private final ArrayList<AuthorityEntry> mAuthorities = new ArrayList<>();
     private final ArrayList<android.os.PatternMatcher> mPaths = new ArrayList<>(), mSchemeSpecificParts = new ArrayList<>();
     private int mPriority;
-    private boolean mComplexDataConstraints;
+    boolean mComplexDataConstraints;
     public IntentFilter() {}
     public IntentFilter(String action) { addAction(action); }
     public IntentFilter(String action, String type) throws MalformedMimeTypeException { addAction(action); addDataType(type); }
@@ -73,9 +73,10 @@ public class IntentFilter implements android.os.Parcelable {
     public final int match(String action, String type, String scheme, android.net.Uri data, java.util.Set<String> categories, String tag) { return hasAction(action) ? MATCH_CATEGORY_EMPTY : NO_MATCH_ACTION; }
     public final int match(ContentResolver r, Intent i, boolean resolve, String tag) { return match(i.getAction(), i.getType(), i.getScheme(), i.getData(), i.getCategories(), tag); }
     public int describeContents() { return 0; }
-    @Override public void writeToParcel(android.os.Parcel out, int flags) { out.writeValue(new IntentFilter(this)); }
+    @Override public void writeToParcel(android.os.Parcel out, int flags) { IntentFilterWire.write(this, out); }
     private static IntentFilter readParcelSnapshot(android.os.Parcel in) {
         Object value = in.readValue(IntentFilter.class.getClassLoader());
+        if (value instanceof android.os.Bundle) return IntentFilterWire.read((android.os.Bundle) value);
         if (!(value instanceof IntentFilter)) throw new android.os.BadParcelableException("Expected an IntentFilter snapshot");
         return (IntentFilter) value;
     }

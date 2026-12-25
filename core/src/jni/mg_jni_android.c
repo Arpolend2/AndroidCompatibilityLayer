@@ -764,8 +764,7 @@ mg_jobj *mg_jni_android_setup(const char *activity_class, const char *package, c
     mg_jni_init();
     mg_strlcpy(g_package, package, sizeof(g_package));
     snprintf(g_apk_guest, sizeof(g_apk_guest), "/data/app/%s-1/base.apk", package);
-    snprintf(g_lib_dir, sizeof(g_lib_dir), "/data/app/%s-1/lib/%s", package,
-             MG_ARCH_ARM32 ? "arm" : MG_ARCH_ARM64 ? "arm64" : MG_ARCH_X86_64 ? "x86_64" : "x86");
+    snprintf(g_lib_dir, sizeof(g_lib_dir), "/data/app/%s-1/lib/" MG_GUEST_ISA, package);
     g_width = width;
     g_height = height;
     g_density = density_dpi > 0 ? density_dpi : 320;

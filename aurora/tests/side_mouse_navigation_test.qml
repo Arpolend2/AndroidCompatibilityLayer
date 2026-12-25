@@ -1,4 +1,5 @@
 import QtQuick 2.0
+import QtQml 2.0
 import "../../qml" as Astoria
 
 Item {
@@ -48,7 +49,7 @@ Item {
         stack: testStack
         rootPage: launcher
         section: root.section
-        sectionCount: 4
+        sectionCount: 3
         blocked: root.blocked
         onSectionRequested: {
             root.section = section

@@ -4,7 +4,7 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class FillRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.FillRequest.class);
     public static final int FLAG_COMPATIBILITY_MODE_REQUEST = 2;
     public static final int FLAG_IME_SHOWING = 128;
     public static final int FLAG_MANUAL_REQUEST = 1;
@@ -26,6 +26,6 @@ public final class FillRequest implements android.os.Parcelable {
     public java.util.List getHints() { return (meglerProps.get("Hints") != null ? (java.util.List) meglerProps.get("Hints") : new java.util.ArrayList()); }
     public int getId() { return (meglerProps.get("Id") instanceof Integer ? (Integer) meglerProps.get("Id") : 0); }
     public android.view.inputmethod.InlineSuggestionsRequest getInlineSuggestionsRequest() { return (android.view.inputmethod.InlineSuggestionsRequest) meglerProps.get("InlineSuggestionsRequest"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     FillRequest() { this((int) 0, (java.util.List) null, (java.util.List) null, (android.os.Bundle) null, (int) 0, (android.view.inputmethod.InlineSuggestionsRequest) null, (android.content.IntentSender) null); }
 }

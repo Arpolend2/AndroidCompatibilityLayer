@@ -1,0 +1,40 @@
+From 257e46bcf4a11bfd3037dd824a4b71d280cfefdf Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 17:55:48 +0700
+Subject: [PATCH] freedreno: keep a5xx batches with clears in GMEM under
+ autotune
+
+The a5xx sysmem path does not emit batch->cleared clears (they are only
+resolved per tile in GMEM), so autotune sending a cleared batch to bypass
+dropped the clear: dEQP-GLES2 color_clear scissored/masked_scissored
+failed (5/19) and Asphalt 9 showed black blocks.  Only allow autotune
+bypass on gen < 6 for batches without clears.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/freedreno_gmem.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index 3d96cbb..bbfe2d3 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -731,7 +731,14 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+    }
+ 
+    if (ctx->emit_sysmem_prep && !sysmem) {
+-      if (fd_autotune_use_bypass(&ctx->autotune, batch) && !FD_DBG(GMEM)) {
++      /* a5xx: duong sysmem khong phat clear cua batch (batch->cleared chi
++       * duoc xu ly trong GMEM: clear nhanh/RB_BLIT theo tile) -> batch co
++       * clear phai o GMEM, autotune khong duoc dua sang sysmem (dEQP
++       * color_clear scissored 5/19 fail, A9 o den).
++       */
++      bool can_bypass = !(ctx->screen->gen < 6 && batch->cleared);
++      if (can_bypass && fd_autotune_use_bypass(&ctx->autotune, batch) &&
++          !FD_DBG(GMEM)) {
+          sysmem = true;
+          p_atomic_inc(&fd_gmem_counters.batch_sysmem_autotune);
+       }
+-- 
+2.35.1.windows.2
+

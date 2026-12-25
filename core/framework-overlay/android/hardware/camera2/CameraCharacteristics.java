@@ -22,7 +22,20 @@ public final class CameraCharacteristics extends android.hardware.camera2.Camera
         }
     }
     /** This layer's: the value of the key of this name, or null. */
-    public java.lang.Object meglerGet(java.lang.String name) { return mMeglerValues.get(name); }
+    public java.lang.Object meglerGet(java.lang.String name) { return meglerRead(name); }
+    private Runnable mMeglerLoadDetails;
+    /** These fields need the camera's stream capabilities; listing their keys need not open it. */
+    public void meglerDeferDetails(Runnable load, Key... keys) {
+        mMeglerLoadDetails = load;
+        for (Key key : keys) mMeglerKeys.put(key.getName(), key);
+    }
+    private synchronized java.lang.Object meglerRead(java.lang.String name) {
+        if (mMeglerLoadDetails != null && !mMeglerValues.containsKey(name) && mMeglerKeys.containsKey(name)) {
+            mMeglerLoadDetails.run();
+            mMeglerLoadDetails = null;
+        }
+        return mMeglerValues.get(name);
+    }
     private java.util.List<CaptureRequest.Key> mMeglerRequestKeys = new java.util.ArrayList<>();
     private java.util.List<CaptureResult.Key> mMeglerResultKeys = new java.util.ArrayList<>();
     /** This layer's: the request and result keys the camera takes and says (getAvailableCaptureRequestKeys, ...ResultKeys). */
@@ -227,14 +240,14 @@ public final class CameraCharacteristics extends android.hardware.camera2.Camera
     public static final android.hardware.camera2.CameraCharacteristics.Key TONEMAP_AVAILABLE_TONE_MAP_MODES = new android.hardware.camera2.CameraCharacteristics.Key("android.tonemap.availableToneMapModes", java.lang.Object.class);
     public static final android.hardware.camera2.CameraCharacteristics.Key TONEMAP_MAX_CURVE_POINTS = new android.hardware.camera2.CameraCharacteristics.Key("android.tonemap.maxCurvePoints", java.lang.Object.class);
     public CameraCharacteristics(android.hardware.camera2.impl.CameraMetadataNative p0) { super(); }
-    public java.lang.Object get(android.hardware.camera2.CameraCharacteristics.Key p0) { return p0 == null ? null : mMeglerValues.get(p0.getName()); }
+    public java.lang.Object get(android.hardware.camera2.CameraCharacteristics.Key p0) { return p0 == null ? null : meglerRead(p0.getName()); }
     public java.util.List getAvailableCaptureRequestKeys() { return java.util.Collections.unmodifiableList(mMeglerRequestKeys); }
     public java.util.List getAvailableCaptureResultKeys() { return java.util.Collections.unmodifiableList(mMeglerResultKeys); }
     public java.util.List getAvailablePhysicalCameraRequestKeys() { return (meglerProps.get("AvailablePhysicalCameraRequestKeys") != null ? (java.util.List) meglerProps.get("AvailablePhysicalCameraRequestKeys") : new java.util.ArrayList()); }
     public java.util.List getAvailableSessionCharacteristicsKeys() { return (meglerProps.get("AvailableSessionCharacteristicsKeys") != null ? (java.util.List) meglerProps.get("AvailableSessionCharacteristicsKeys") : new java.util.ArrayList()); }
     public java.util.List getAvailableSessionKeys() { return java.util.Collections.emptyList(); }
     public java.lang.Class getKeyClass() { return Key.class; }
-    public java.util.List getKeys() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mMeglerKeys.values())); }
+    public synchronized java.util.List getKeys() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mMeglerKeys.values())); }
     public java.util.List getKeysNeedingPermission() { return (meglerProps.get("KeysNeedingPermission") != null ? (java.util.List) meglerProps.get("KeysNeedingPermission") : new java.util.ArrayList()); }
     public android.hardware.camera2.impl.CameraMetadataNative getNativeCopy() { return (android.hardware.camera2.impl.CameraMetadataNative) meglerProps.get("NativeCopy"); }
     public java.util.Set getPhysicalCameraIds() { return (meglerProps.get("PhysicalCameraIds") != null ? (java.util.Set) meglerProps.get("PhysicalCameraIds") : new java.util.HashSet()); }

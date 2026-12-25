@@ -70,7 +70,7 @@ public final class CaptureRequest extends android.hardware.camera2.CameraMetadat
     public static final android.hardware.camera2.CaptureRequest.Key CONTROL_VIDEO_STABILIZATION_MODE = new android.hardware.camera2.CaptureRequest.Key("android.control.videoStabilizationMode", java.lang.Object.class);
     public static final android.hardware.camera2.CaptureRequest.Key CONTROL_ZOOM_METHOD = new android.hardware.camera2.CaptureRequest.Key("android.control.zoomMethod", java.lang.Object.class);
     public static final android.hardware.camera2.CaptureRequest.Key CONTROL_ZOOM_RATIO = new android.hardware.camera2.CaptureRequest.Key("android.control.zoomRatio", java.lang.Object.class);
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.camera2.CaptureRequest.class);
     public static final android.hardware.camera2.CaptureRequest.Key DISTORTION_CORRECTION_MODE = new android.hardware.camera2.CaptureRequest.Key("android.distortion.correctionMode", java.lang.Object.class);
     public static final android.hardware.camera2.CaptureRequest.Key EDGE_MODE = new android.hardware.camera2.CaptureRequest.Key("android.edge.mode", java.lang.Object.class);
     public static final android.hardware.camera2.CaptureRequest.Key EXTENSION_STRENGTH = new android.hardware.camera2.CaptureRequest.Key("android.extension.strength", java.lang.Object.class);
@@ -139,7 +139,7 @@ public final class CaptureRequest extends android.hardware.camera2.CameraMetadat
     public boolean isPartOfCRequestList() { return (meglerProps.get("PartOfCRequestList") instanceof Boolean ? (Boolean) meglerProps.get("PartOfCRequestList") : false); }
     public boolean isReprocess() { return false; }
     public void recoverStreamIdToSurface() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected CaptureRequest() { super(); }
     /** A request being made: its values and its target surfaces, kept until build(). */
     public static final class Builder {

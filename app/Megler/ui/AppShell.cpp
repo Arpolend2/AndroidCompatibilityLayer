@@ -1,9 +1,11 @@
 #include "pch.h"
+#include "shell/Arm64Runtime.h"
 
 #include "ui/AppShell.h"
 
 #include "auto/AutoRun.h"
 #include "library/Library.h"
+#include "player/DisplayHost.h"
 #include "player/Session.h"
 #include "player/StorageHost.h"
 #include "shell/AppPackage.h"
@@ -11,11 +13,16 @@
 #include "shell/Files.h"
 #include "shell/PickedFile.h"
 #include "shell/Placement.h"
+#include "shell/Relaunch.h"
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
+#include "ui/AfterUpdate.h"
+#include "ui/AndroidSettings.h"
 #include "ui/GooglePlay.h"
 #include "ui/Ota.h"
+#include "ui/ScreenSaver.h"
 #include "ui/SeparateApps.h"
 #include "ui/SharedFolders.h"
 #include "ui/Theme.h"
@@ -27,10 +34,19 @@
 
 #include <winrt/Windows.System.UserProfile.h>
 
+#include <cmath>
+
 namespace megler::app::ui {
 
+using i18n::t;
 using namespace winrt;
 using namespace winrt::Windows::Foundation;
+
+namespace {
+/// Who asked to install or uninstall, as a dialog names it: the request through Megler's link has no app's name, and the
+/// log's words for it ("An app of the phone's own") are said in the language.
+std::string shownFrom(const std::string& from) { return from == "An app of the phone's own" ? t("shell.phoneApp") : from; }
+} // namespace
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
 using namespace winrt::Windows::UI::ViewManagement;
@@ -142,6 +158,12 @@ UIElement AppShell::root() {
     buildChrome();
     buildTabBar();
     showTop();
+    // The screen saver, over all of it, and the input that keeps it away.
+    saver_ = std::make_unique<ScreenSaver>(root_, [this] {
+        refreshChrome();
+        updateCovered();
+    });
+    watchInput();
 
     // Keep clear of the status bar and the navigation bar. On the phone
     // UseVisible alone (App.cpp) still leaves the window spanning the whole
@@ -168,7 +190,7 @@ UIElement AppShell::root() {
             if (auto self = weak.lock()) self->uninstallApp(package, from);
         };
         hooks.cannotLaunch = [weak](const std::string& why) {
-            if (auto self = weak.lock()) self->alert("Couldn't Start the App", why);
+            if (auto self = weak.lock()) self->alert(t("shell.cannotStart"), why);
         };
         // A permission the app requests that Megler asks the user for itself (player/PermissionHost.h), in its turn.
         hooks.ask = [weak](const std::string& title, const std::string& message, const std::vector<std::string>& buttons, std::function<void(int)> done) {
@@ -244,10 +266,16 @@ void AppShell::applyFullScreen(bool fullScreen, unsigned orientations, bool hide
         // only when it asks (the player: when its app does).
         auto view = ApplicationView::GetForCurrentView();
         view.SetDesiredBoundsMode(fullScreen ? ApplicationViewBoundsMode::UseCoreWindow : ApplicationViewBoundsMode::UseVisible);
-        if (hideNavigation)
+        // Off a phone there are no bars to hide, and Windows' full-screen mode is the window's own size: an app's bars
+        // hidden or shown leave the window as it is, as on Android, where hiding the system bars changes the insets and never
+        // the window's size. Entering and leaving it at each request resized YouTube's window between 1280x720 and 1280x800
+        // every two seconds as its full-screen player hid and showed the bars in turn (issue #62).
+        if (!platform::isMobile()) {
+        } else if (hideNavigation) {
             entered = view.TryEnterFullScreenMode();
-        else
+        } else {
             view.ExitFullScreenMode();
+        }
     } catch (const hresult_error& e) {
         shellLog::write("ui: full-screen mode failed: " + narrow(e.message()));
     }
@@ -278,7 +306,9 @@ void AppShell::applyFullScreen(bool fullScreen, unsigned orientations, bool hide
                            : "turned as the phone is";
     shellLog::write(!fullScreen ? std::string("ui: back to portrait")
                                 : std::string("ui: ") + held + format(" (DisplayOrientations %u), full screen", orientations) +
-                                      (hideNavigation ? (entered ? ", the phone's bars hidden" : ", the phone's bars hidden (full-screen mode refused)")
+                                      (hideNavigation ? (!platform::isMobile() ? ", the app's bars hidden (the window keeps its size off a phone)"
+                                                         : entered           ? ", the phone's bars hidden"
+                                                                             : ", the phone's bars hidden (full-screen mode refused)")
                                        : hideStatus   ? ", the status bar hidden, the navigation bar shown"
                                                       : ", the phone's bars shown"));
     applyVisibleBounds();
@@ -297,7 +327,7 @@ void AppShell::buildChrome() {
         navigationBar_.ColumnDefinitions().Append(c);
     }
 
-    backButton_ = iconButton(glyphs::back, [this] { pop(); }, "Back", p.onSurface);
+    backButton_ = iconButton(glyphs::back, [this] { pop(); }, t("common.back"), p.onSurface);
     backButton_.Margin(ThicknessHelper::FromLengths(4, 0, 0, 0));
     backButton_.VerticalAlignment(VerticalAlignment::Center);
     navigationBar_.Children().Append(backButton_);
@@ -336,8 +366,10 @@ void AppShell::buildTabBar() {
     tabButtons_.clear();
     tabIndicators_.clear();
     tabLabels_.clear();
-    const std::pair<const char*, wchar_t> tabs[] = {
-        {"Library", glyphs::library}, {"Device", glyphs::device}, {"Log", glyphs::log}, {"Settings", glyphs::settings}};
+    const std::pair<std::string, wchar_t> tabs[] = {{t("tab.library"), glyphs::library},
+                                                    {t("tab.device"), glyphs::device},
+                                                    {t("tab.log"), glyphs::log},
+                                                    {t("tab.settings"), glyphs::settings}};
     for (int i = 0; i < 4; ++i) {
         ColumnDefinition c;
         c.Width(GridLengthHelper::FromValueAndType(1, GridUnitType::Star));
@@ -357,7 +389,13 @@ void AppShell::buildTabBar() {
         auto t = text(tabs[i].first, font::labelMedium, weightMedium());
         t.HorizontalAlignment(HorizontalAlignment::Center);
         t.TextWrapping(TextWrapping::NoWrap);
-        add(content, t);
+        // A longer language's word ("Einstellungen", "Configurações") made smaller to fit a phone's quarter of the width,
+        // never larger.
+        Viewbox fit;
+        fit.StretchDirection(StretchDirection::DownOnly);
+        fit.Margin(ThicknessHelper::FromLengths(2, 0, 2, 0));
+        fit.Child(t);
+        add(content, fit);
         auto b = button(content, [this, i] { selectTab(i); }, ButtonKind::plain, tabs[i].first);
         b.VerticalAlignment(VerticalAlignment::Stretch);
         b.Padding(ThicknessHelper::FromLengths(0, 12, 0, 16));
@@ -393,7 +431,13 @@ void AppShell::refreshChrome() {
     auto& stack = currentStack();
     auto page = stack.pages.back();
     const bool full = page->fullScreen();
-    applyFullScreen(full, page->orientations(), page->hideStatusBar(), page->hideNavigationBar(), page->lightStatusBar());
+    // The screen saver up over one of Megler's pages on a phone: the whole screen, the phone's bars gone (their icons stay
+    // lit in one place too), upright as the page was. Over a full-screen page (the player, its app not drawn yet) the bars
+    // are as the page has them: the app being started is told what they cover, and is not to lay itself out again for it.
+    if (!full && saver_ && saver_->hidesBars())
+        applyFullScreen(true, unsigned(winrt::Windows::Graphics::Display::DisplayOrientations::Portrait), true, true, false);
+    else
+        applyFullScreen(full, page->orientations(), page->hideStatusBar(), page->hideNavigationBar(), page->lightStatusBar());
     setVisible(navigationBar_, !full);
     setVisible(tabBar_, !full);
     const bool canGoBack = stack.pages.size() > 1;
@@ -415,7 +459,7 @@ void AppShell::push(std::shared_ptr<Page> page) {
     auto& stack = currentStack();
     stack.pages.back()->disappeared();
     stack.pages.push_back(std::move(page));
-    shellLog::write("ui: showing " + stack.pages.back()->title());
+    shellLog::write("ui: showing " + i18n::english([&] { return stack.pages.back()->title(); }));
     showTop();
 }
 
@@ -432,6 +476,11 @@ void AppShell::pop() {
 }
 
 bool AppShell::goBack() {
+    // Back takes the screen saver away and does nothing more: the screen is as it was.
+    if (saver_ && saver_->shown()) {
+        saver_->dismiss("Back");
+        return true;
+    }
     if (dialogOpen_) {
         closeDialog(-1); // Back dismisses a dialog, as on Android
         return true;
@@ -477,9 +526,14 @@ void AppShell::selectTab(int tab) {
 
 void AppShell::poll() {
     try {
-        if (!stacks_.empty()) currentStack().pages.back()->refresh();
-        refreshChrome();
+        // Under the screen saver one of Megler's own pages is not looked at: it is not refreshed (it is again, and its chrome,
+        // the moment the saver goes: AppShell::refreshChrome through the saver's word). The player's refresh goes on: it
+        // follows the app it starts, whose first picture takes the saver away.
+        const bool covered = saver_ && saver_->shown() && !stacks_.empty() && !currentStack().pages.back()->fullScreen();
+        if (!stacks_.empty() && !covered) currentStack().pages.back()->refresh();
+        if (!covered) refreshChrome();
         updateDisplayRequest();
+        updateScreenSaver();
         platform::sampleMemory();
         autorun::tick(*this);
         uiShots::poll(*this);
@@ -488,6 +542,12 @@ void AppShell::poll() {
         refreshDialogLive();
         // Google Play or not, asked at the first start; once wanted, Megler's own installed (ui/GooglePlay.h).
         googlePlay::tick(*this);
+        // Android's own Settings, which Megler's package brings: put in the library and installed once (ui/AndroidSettings.h).
+        androidSettings::tick(*this);
+        // The first start of a new Megler that finds apps made by another: Update All by itself, once (ui/AfterUpdate.h).
+        afterUpdate::tick(*this);
+        // An app's compile ahead of time cut off while Megler was suspended or out of sight: taken up again once it is shown.
+        if (windowVisible_) separateApps::takeUpCutOff(*this);
         // A newer Megler on GitHub, for this Windows and processor: offered, downloaded and installed (ui/Ota.h).
         ota::tick(*this);
         // An app's own package opens its app as soon as the library has it read: straight into the player when it can
@@ -499,11 +559,11 @@ void AppShell::poll() {
         if (appPackage::isSingleApp() && !singleAppOpened_ && !appPackage::singleAppProblem().empty()) singleAppOpened_ = true;
         if (appPackage::isSingleApp() && !singleAppOpened_) {
             const auto entry = Library::instance().find(appPackage::singleAppId());
-            if (entry && entry->analysed && (!entry->report.ready() || StorageHost::shared().searched())) {
+            if (entry && entry->analysed && (!arm64Runtime::canPlay(*entry) || StorageHost::shared().searched())) {
                 singleAppOpened_ = true;
                 shellLog::write("app package: opening " + entry->report.package);
                 const std::string id = entry->id;
-                if (entry->report.ready() && playStoreCanStart(entry->report.package)) {
+                if (arm64Runtime::canPlay(*entry) && playStoreCanStart(entry->report.package)) {
                     // The app's private files Megler handed over when it made this package, taken first (shell/AppPackage.h).
                     std::weak_ptr<AppShell> weak = weak_from_this();
                     const bool offerFolders = sharedFolders::wantedBy(entry->report);
@@ -528,9 +588,9 @@ void AppShell::poll() {
             placementSaid_ = true;
             if (const std::string& onCard = appPackage::meglerOnCard(); !onCard.empty()) {
                 DialogSpec spec;
-                spec.title = "Megler Has No Shared Folder";
+                spec.title = t("shell.noSharedFolder");
                 spec.message = onCard;
-                spec.buttons = {"OK"};
+                spec.buttons = {t("common.ok")};
                 dialogWhenFree(std::move(spec), nullptr);
             }
         }
@@ -565,7 +625,10 @@ void AppShell::updateDisplayRequest() {
     const bool installing = !separateApps::working().empty() || appPackage::selfUpdating() || ota::busy();
     // And always, while Megler is in front, under the flag keep-screen-on (LocalState\flags): a phone left waiting for the
     // next package, which is copied to it and installed from it, or for a test, is not to lock meanwhile.
-    const bool wanted = state == session::State::starting || state == session::State::running || checks::running() || installing ||
+    // An app runs: on until it says the screen may turn off (Android's Sleep timeout and Stay awake, decided by the
+    // framework: megler_display_host.keep_awake), then the phone's own timeout turns it off.
+    const bool appAwake = state == session::State::starting || (state == session::State::running && DisplayHost::shared().appKeepsAwake());
+    const bool wanted = appAwake || checks::running() || installing ||
                         files::exists(platform::localStateDirectory() + L"\\flags\\keep-screen-on");
     if (wanted == displayRequestActive_) return;
     try {
@@ -580,6 +643,100 @@ void AppShell::updateDisplayRequest() {
         shellLog::write("display: DisplayRequest failed: " + narrow(e.message()));
     }
     displayRequestActive_ = wanted;
+}
+
+void AppShell::watchInput() {
+    using namespace winrt::Windows::UI::Xaml::Input;
+    auto any = [this](auto&&, auto&&) {
+        if (saver_) saver_->input();
+    };
+    // Every touch, click, wheel and key of the window, from the window itself and again from XAML, handled by whatever took
+    // it or not (the saver's own included): one route left out by the other (a control's own input) still counts.
+    try {
+        auto core = Window::Current().CoreWindow();
+        core.PointerPressed(any);
+        core.PointerWheelChanged(any);
+        core.KeyDown(any);
+        // And a mouse that moves (a finger moves only after it pressed), not one that stays where it is.
+        core.PointerMoved([this](auto&&, winrt::Windows::UI::Core::PointerEventArgs const& e) {
+            const auto at = e.CurrentPoint().Position();
+            if (std::fabs(at.X - pointerAt_.X) + std::fabs(at.Y - pointerAt_.Y) < 3) return;
+            pointerAt_ = at;
+            if (saver_) saver_->input();
+        });
+    } catch (const hresult_error& e) {
+        shellLog::write("ui: the window's input is not heard for the screen saver: " + narrow(e.message()));
+    }
+    try {
+        root_.AddHandler(UIElement::PointerPressedEvent(), box_value(PointerEventHandler(any)), true);
+        root_.AddHandler(UIElement::KeyDownEvent(), box_value(KeyEventHandler(any)), true);
+    } catch (const hresult_error& e) {
+        shellLog::write("ui: XAML's input is not heard for the screen saver: " + narrow(e.message()));
+    }
+    // Megler out of sight: no saver, nothing of it running; on a PC, another window in front: not Megler's idle time.
+    Window::Current().VisibilityChanged([this](auto&&, winrt::Windows::UI::Core::VisibilityChangedEventArgs const& e) {
+        windowVisible_ = e.Visible();
+        if (saver_ && !e.Visible()) saver_->dismiss("Megler went out of sight");
+        // (Seen again: its screens have been looked at only from now.)
+        if (saver_ && e.Visible()) saver_->input();
+    });
+    Window::Current().Activated([this](auto&&, winrt::Windows::UI::Core::WindowActivatedEventArgs const& e) {
+        windowActive_ = e.WindowActivationState() != winrt::Windows::UI::Core::CoreWindowActivationState::Deactivated;
+        if (saver_) saver_->input();
+    });
+}
+
+void AppShell::updateScreenSaver() {
+    if (!saver_ || stacks_.empty()) return;
+    auto page = currentStack().pages.back();
+    // An app whose window came in front while the saver was up (its first picture) has the screen now.
+    const bool appWindow = page->showsAppWindow();
+    if (appWindow && !saverOverApp_ && saver_->shown()) saver_->dismiss("the app's own window is in front");
+    saverOverApp_ = appWindow;
+    // On a phone, in every state of Megler's -- its own pages and an app's window alike -- once nothing has touched it for
+    // the time set: against the burn-in of an AMOLED screen (the owner, 2026-11-23: "make the saver come in any mode of
+    // Megler's"). The phone may keep the screen on by its own setting (Lock screen > Screen times out after: Never), which
+    // Megler cannot read; where the phone's timeout comes first the screen simply goes off. Asked only while Megler kept the
+    // display on and never over an app, the saver never came over an idle Library or an app left open on a phone set never
+    // to time out (0.1.0.785, HP Elite x3). Not over an app that keeps the screen on itself (a video playing, a game's
+    // FLAG_KEEP_SCREEN_ON): what it shows is meant to be looked at without a touch. That is the window's own word alone
+    // (megler_display_host.window_awake), not keep_awake's, which holds too while Android's Sleep timeout runs (30 minutes
+    // until set) and while Stay awake and the charger do: with it the saver never came over an app on 0.1.0.788 (Sberbank
+    // Online left three minutes untouched on the HP Elite x3, plugged in). On a PC, only over Megler's own pages, while
+    // Megler keeps the display on and its window is the one in front: otherwise the PC's own screen saver comes.
+    const bool appAwake = appWindow && DisplayHost::shared().appWindowKeepsAwake();
+    if (appAwake && saver_->shown()) saver_->dismiss("a window of the app's keeps the screen on");
+    const bool eligible = windowVisible_ && (platform::isMobile() ? !appAwake : displayRequestActive_ && windowActive_ && !appWindow);
+    // (The page's title for the log alone: in English.)
+    saver_->poll(eligible, i18n::english([&] { return page->title(); }));
+    updateCovered();
+}
+
+void AppShell::updateCovered() {
+    // The saver up over the app's own window: the app is told the screen is off (session::setCovered); over one of Megler's
+    // pages, or gone, it is not. (A touch that takes the saver away tells it at once: the saver's word, in its constructor's callback.)
+    const bool covered = saver_ && saver_->shown() && !stacks_.empty() && currentStack().pages.back()->showsAppWindow();
+    if (covered == covered_) return;
+    covered_ = covered;
+    session::setCovered(covered);
+}
+
+void AppShell::showScreenSaver(const std::string& why) {
+    if (saver_ && !stacks_.empty()) saver_->show(why + ", over " + i18n::english([&] { return currentStack().pages.back()->title(); }));
+}
+
+void AppShell::holdScreenSaver(bool hold) {
+    if (saver_) saver_->holdForPicture(hold);
+}
+
+void AppShell::inputElsewhere() {
+    if (saver_) saver_->input();
+}
+
+void AppShell::flagActed(bool dismiss, const std::string& why) {
+    if (!saver_) return;
+    saver_->input();
+    if (dismiss) saver_->dismiss(why);
 }
 
 void AppShell::runInBackground(std::function<void()> work, std::function<void()> then) {
@@ -738,7 +895,16 @@ void AppShell::dialog(DialogSpec spec, std::function<void(int, std::string)> don
     }
     // Three buttons side by side are wider than a phone's window lets the sheet be, and the row would cut its last one off,
     // the confirming one: there they stand one under the other, as Material stacks them, in the same order.
-    const bool stacked = spec.buttons.size() >= 3 && root_.ActualWidth() < 420;
+    // So too two buttons whose words are longer than the sheet is wide, as a longer language's may be (shell/Text.h): their
+    // width reckoned at 9 DIPs a character of label large and 24 of a text button's padding, against the sheet's inside.
+    double wanted = 0;
+    for (const std::string& b : spec.buttons) {
+        size_t letters = 0;
+        for (const char c : b) letters += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+        wanted += letters * 9.0 + 24 + 8;
+    }
+    const double room = std::min(root_.ActualWidth() - 48, 560.0) - 36;
+    const bool stacked = (spec.buttons.size() >= 3 && root_.ActualWidth() < 420) || (root_.ActualWidth() > 0 && wanted > room);
     auto actions = stacked ? vstack(0) : hstack(8);
     actions.HorizontalAlignment(HorizontalAlignment::Right);
     actions.Margin(ThicknessHelper::FromLengths(24, 24, 12, -8));
@@ -848,7 +1014,7 @@ void AppShell::alert(std::string title, std::string message) {
     DialogSpec spec;
     spec.title = std::move(title);
     spec.message = std::move(message);
-    spec.buttons = {"OK"};
+    spec.buttons = {t("common.ok")};
     dialog(std::move(spec), nullptr);
 }
 
@@ -857,7 +1023,7 @@ void AppShell::confirm(std::string title, std::string message, std::string confi
     DialogSpec spec;
     spec.title = std::move(title);
     spec.message = std::move(message);
-    spec.buttons = {"Cancel", std::move(confirmTitle)};
+    spec.buttons = {t("common.cancel"), std::move(confirmTitle)};
     spec.destructive = destructive;
     dialog(std::move(spec), [onConfirm, onCancel](int button, std::string) {
         if (button == 1) {
@@ -1087,16 +1253,17 @@ void AppShell::importApk(std::function<void(std::string, std::string)> done) {
 void AppShell::installApkFile(winrt::Windows::Storage::StorageFile const& file) {
     const std::string name = narrow(file.Name());
     shellLog::write("import: " + name + " opened in Megler");
-    if (!separateApps::requireList(*this)) return;
+    // File activation can precede the first package list. Keep the StorageFile
+    // (and its access grant) until we can show the usual install confirmation.
+    std::weak_ptr<AppShell> weak = weak_from_this();
+    if (!separateApps::requireList(*this, [weak, file] {
+            if (auto self = weak.lock()) self->installApkFile(file);
+        })) return;
     if (import_->active) {
-        alert("Another APK Is on Its Way", "Megler is installing an APK already. Open " + name + " again when it is done.");
+        alert(t("install.busy.title"), t("install.busy.open", {{"name", name}}));
         return;
     }
-    std::weak_ptr<AppShell> weak = weak_from_this();
-    confirm("Install " + name + "?",
-            "Megler reads it, tells you whether it can run here, and installs it as an app of the phone's own; the Library shows "
-            "how it goes.",
-            "Install", false, [this, weak, file] {
+    confirm(t("install.confirm.title", {{"name", name}}), t("install.confirm.file"), t("install.button"), false, [this, weak, file] {
                 if (!weak.lock() || import_->active) return;
                 *import_ = ImportProgress();
                 import_->active = true;
@@ -1104,7 +1271,7 @@ void AppShell::installApkFile(winrt::Windows::Storage::StorageFile const& file) 
                 source.file = file;
                 if (selectedTab_ != 0) selectTab(0);
                 installFrom(weak, import_, std::move(source), [weak](std::string, std::string error) {
-                    if (auto self = weak.lock(); self && !error.empty()) self->alert("Couldn't Install This APK", error);
+                    if (auto self = weak.lock(); self && !error.empty()) self->alert(t("install.failed"), error);
                 });
             });
 }
@@ -1148,14 +1315,12 @@ void AppShell::installApkPath(const std::wstring& path, const std::string& name,
     // What becomes of it is told to the app that asked (library/PhoneAppsList.h): its installer session waits for it.
     if (import_->active) {
         phoneAppsList::installOutcome(name, "busy", "Megler is installing another APK. Ask again when it is done.");
-        alert("Another APK Is on Its Way", "Megler is installing an APK already. Ask " + from + " again when it is done.");
+        alert(t("install.busy.title"), t("install.busy.ask", {{"app", shownFrom(from)}}));
         drop();
         return;
     }
     std::weak_ptr<AppShell> weak = weak_from_this();
-    confirm("Install " + name + "?", from + " wants to install this app. Megler reads it, tells you whether it can run here, and installs it "
-                                            "as an app of the phone's own.",
-            "Install", false,
+    confirm(t("install.confirm.title", {{"name", name}}), t("install.confirm.asked", {{"app", shownFrom(from)}}), t("install.button"), false,
             [this, weak, path, name, drop] {
                 if (!weak.lock()) return;
                 if (import_->active) {
@@ -1173,7 +1338,7 @@ void AppShell::installApkPath(const std::wstring& path, const std::string& name,
                     auto self = weak.lock();
                     if (!error.empty()) {
                         phoneAppsList::installOutcome(name, "failed", error);
-                        if (self) self->alert("Couldn't Install This APK", error);
+                        if (self) self->alert(t("install.failed"), error);
                     } else if (self && !id.empty()) {
                         self->askedInstalls_.push_back({id, name});
                     }
@@ -1194,20 +1359,16 @@ bool AppShell::playStoreCanStart(const std::string& package) {
     if (package != "com.android.vending" || appPackage::hasGoogleServices()) return true;
     shellLog::write("app package: Google Play Store not started: Google's own Google Play services is not installed as an app of its own");
     if (appPackage::isSingleApp()) {
-        confirm("Install Google Play Services First",
-                "Google Play Store runs with Google Play services, which Megler has built in. Open Megler, install Google Play services "
-                "from its Library, then start Google Play Store again.",
-                "Open Megler", false, [] { systemHost::openMegler(L"library"); });
+        confirm(t("playStore.needsServices.title"), t("playStore.needsServices.single"), t("common.openMegler"), false,
+                [] { systemHost::openMegler(L"library"); });
         return false;
     }
     std::string gms;
     for (const ApkEntry& e : Library::instance().entries())
         if (e.report.package == "com.google.android.gms") gms = e.id;
     std::weak_ptr<AppShell> weak = weak_from_this();
-    confirm("Install Google Play Services First",
-            "Google Play Store runs with Google Play services, which Megler has built in: install them from the Library first, then "
-            "start Google Play Store.",
-            gms.empty() ? "OK" : "Show Google Play Services", false, [weak, gms] {
+    confirm(t("playStore.needsServices.title"), t("playStore.needsServices.library"),
+            gms.empty() ? t("common.ok") : t("playStore.needsServices.show"), false, [weak, gms] {
                 if (auto self = weak.lock(); self && !gms.empty()) {
                     if (self->selectedTab_ != 0) self->selectTab(0);
                     self->push(makeAppDetailScreen(*self, gms));
@@ -1229,10 +1390,7 @@ void AppShell::uninstallApp(const std::string& package, const std::string& from)
     const std::string id = found->id, title = found->title();
     // What Android's uninstall does: the app goes, its own package and Megler's copy of it, so that the phone's apps no
     // longer have it (library/PhoneAppsList.h), which the app that asked waits for.
-    confirm("Uninstall " + title + "?",
-            from + " wants to uninstall this app. It goes from the phone and from Megler's library, with its private files; what it has "
-                   "in Android's storage stays in the shared folder.",
-            "Uninstall", true,
+    confirm(t("uninstall.confirm.title", {{"app", title}}), t("uninstall.confirm.asked", {{"app", shownFrom(from)}}), t("uninstall.button"), true,
             [this, package, id] {
                 if (separateApps::status(package).installed == separateApps::Installed::yes) separateApps::uninstall(*this, package);
                 Library::instance().remove(id);
@@ -1241,11 +1399,11 @@ void AppShell::uninstallApp(const std::string& package, const std::string& from)
 }
 
 void AppShell::tellAskedInstalls() {
-    // An app that cannot run here is in the library but not in the phone's apps: the app that asked is told why.
+    // Tell the requesting installer why an APK in the library cannot be made into a separate app.
     for (auto it = askedInstalls_.begin(); it != askedInstalls_.end();) {
         const auto entry = Library::instance().find(it->first);
         if (entry && entry->analysed) {
-            if (!entry->report.ready()) phoneAppsList::installOutcome(it->second, "incompatible", entry->report.status());
+            if (!arm64Runtime::canPackage(*entry)) phoneAppsList::installOutcome(it->second, "incompatible", i18n::english([&] { return entry->report.status(); }));
             it = askedInstalls_.erase(it);
         } else {
             ++it;
@@ -1281,10 +1439,7 @@ void AppShell::openLink(winrt::Windows::Foundation::Uri const& uri) {
             shellLog::write("app: " + name + " is not in " + (shared.empty() ? std::string("the shared folder: Windows gave Megler none") : narrow(path)) +
                             ": nothing installed");
             phoneAppsList::installOutcome(name, "failed", "Megler did not find the APK in its shared folder.");
-            alert("Couldn't Install This APK",
-                  "An app of the phone's own asked Megler to install " + name + ", and Megler did not find it in its shared folder" +
-                      (shared.empty() ? std::string(" (Windows gave Megler none)") : std::string()) +
-                      ". Ask the app for it again; if it stays so, save Megler's logs (Save All Logs, in Megler) and report it.");
+            alert(t("install.failed"), t(shared.empty() ? "install.notInShared.none" : "install.notInShared", {{"name", name}}));
             return;
         }
         installApkPath(path, name, "An app of the phone's own");
@@ -1302,14 +1457,13 @@ void AppShell::openLink(winrt::Windows::Foundation::Uri const& uri) {
         }
         std::optional<ApkEntry> found;
         for (const ApkEntry& e : Library::instance().entries())
-            if (e.report.package == package && e.report.ready()) found = e;
+            if (e.report.package == package && arm64Runtime::canPlay(e)) found = e;
         if (!found) {
-            alert("Couldn't Start the App", package + " is not in Megler's library.");
+            alert(t("shell.cannotStart"), t("shell.notInLibrary", {{"package", package}}));
             return;
         }
         if (session::snapshot().state != session::State::idle || session::spent()) {
-            alert("Megler Runs One App at a Time", found->title() + " can start once Megler is closed and opened again, or as an app of the phone's "
-                                                                   "own: its page in the Library, Install.");
+            alert(t("shell.oneApp.title"), t("shell.oneApp", {{"app", found->title()}}));
             return;
         }
         if (!playStoreCanStart(found->report.package)) return;
@@ -1318,6 +1472,24 @@ void AppShell::openLink(winrt::Windows::Foundation::Uri const& uri) {
     } else if (what == L"library") {
         // (Google Play Store's own package sends the owner here to install Google Play services: the Library in front.)
         if (selectedTab_ != 0) selectTab(0);
+    } else if (what == L"relaunch") {
+        /*
+         * An app's own package ends to be started again (megler_restart_asked: ProcessPhoenix's way; shell/Relaunch.h), and its
+         * Windows cannot restart a package: once its process has let go of the file it holds, it is started again, its own
+         * package (systemHost::launch), which starts it for the activities its process ended with.
+         */
+        const std::string package = value(L"package");
+        if (relaunch::holdFile(appPackage::sharedFolder(), package).empty() || appPackage::isSingleApp()) {
+            shellLog::write("app: a relaunch of no app's own package, or asked of one: nothing started");
+            return;
+        }
+        shellLog::write("app: " + package + " ends to be started again: started once its process has ended");
+        auto ended = std::make_shared<bool>(false);
+        runInBackground([package, ended] { *ended = relaunch::waitForEnd(appPackage::sharedFolder(), package, 20000); },
+                        [package, ended] {
+                            shellLog::write("app: " + package + (*ended ? "'s process has ended: it is started again" : "'s process has not ended in 20 s: it is started all the same"));
+                            systemHost::launch(package);
+                        });
     }
 }
 

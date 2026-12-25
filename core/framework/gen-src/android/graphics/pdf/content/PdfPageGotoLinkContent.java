@@ -4,23 +4,23 @@ package android.graphics.pdf.content;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PdfPageGotoLinkContent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.pdf.content.PdfPageGotoLinkContent.class);
     public PdfPageGotoLinkContent(java.util.List p0, android.graphics.pdf.content.PdfPageGotoLinkContent.Destination p1) {}
     public int describeContents() { return 0; }
     public java.util.List getBounds() { return (meglerProps.get("Bounds") != null ? (java.util.List) meglerProps.get("Bounds") : new java.util.ArrayList()); }
     public android.graphics.pdf.content.PdfPageGotoLinkContent.Destination getDestination() { return (android.graphics.pdf.content.PdfPageGotoLinkContent.Destination) meglerProps.get("Destination"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PdfPageGotoLinkContent() { this((java.util.List) null, (android.graphics.pdf.content.PdfPageGotoLinkContent.Destination) null); }
     public static final class Destination implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.pdf.content.PdfPageGotoLinkContent.Destination.class);
         public Destination(int p0, float p1, float p2, float p3) {}
         public int describeContents() { return 0; }
         public int getPageNumber() { return (meglerProps.get("PageNumber") instanceof Integer ? (Integer) meglerProps.get("PageNumber") : 0); }
         public float getXCoordinate() { return (meglerProps.get("XCoordinate") instanceof Float ? (Float) meglerProps.get("XCoordinate") : 0f); }
         public float getYCoordinate() { return (meglerProps.get("YCoordinate") instanceof Float ? (Float) meglerProps.get("YCoordinate") : 0f); }
         public float getZoom() { return (meglerProps.get("Zoom") instanceof Float ? (Float) meglerProps.get("Zoom") : 0f); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         Destination() { this((int) 0, (float) 0f, (float) 0f, (float) 0f); }
     }
 }

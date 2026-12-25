@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CellInfoGsm extends android.telephony.CellInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.CellInfoGsm.class);
     public CellInfoGsm() { super(); }
     public CellInfoGsm(int p0, boolean p1, long p2, android.telephony.CellIdentityGsm p3, android.telephony.CellSignalStrengthGsm p4) { super(); }
     public CellInfoGsm(android.telephony.CellInfoGsm p0) { super(); }
@@ -15,5 +15,5 @@ public final class CellInfoGsm extends android.telephony.CellInfo implements and
     public android.telephony.CellInfo sanitizeLocationInfo() { return null; }
     public void setCellIdentity(android.telephony.CellIdentityGsm p0) { meglerProps.put("CellIdentity", p0); }
     public void setCellSignalStrength(android.telephony.CellSignalStrengthGsm p0) { meglerProps.put("CellSignalStrength", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

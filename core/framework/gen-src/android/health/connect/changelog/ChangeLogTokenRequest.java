@@ -4,14 +4,14 @@ package android.health.connect.changelog;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ChangeLogTokenRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.health.connect.changelog.ChangeLogTokenRequest.class);
     public int describeContents() { return 0; }
     public java.util.Set getDataOriginFilters() { return (meglerProps.get("DataOriginFilters") != null ? (java.util.Set) meglerProps.get("DataOriginFilters") : new java.util.HashSet()); }
     public java.util.Set getMedicalResourceTypes() { return (meglerProps.get("MedicalResourceTypes") != null ? (java.util.Set) meglerProps.get("MedicalResourceTypes") : new java.util.HashSet()); }
     public java.util.Set getPackageNamesToFilter() { return (meglerProps.get("PackageNamesToFilter") != null ? (java.util.Set) meglerProps.get("PackageNamesToFilter") : new java.util.HashSet()); }
     public java.util.Set getRecordTypeIds() { return (meglerProps.get("RecordTypeIds") != null ? (java.util.Set) meglerProps.get("RecordTypeIds") : new java.util.HashSet()); }
     public java.util.Set getRecordTypes() { return (meglerProps.get("RecordTypes") != null ? (java.util.Set) meglerProps.get("RecordTypes") : new java.util.HashSet()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ChangeLogTokenRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

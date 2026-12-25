@@ -4,7 +4,7 @@ package android.bluetooth;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BluetoothHidDeviceAppQosSettings implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothHidDeviceAppQosSettings.class);
     public static final int MAX = -1;
     public static final int SERVICE_BEST_EFFORT = 1;
     public static final int SERVICE_GUARANTEED = 2;
@@ -17,6 +17,6 @@ public final class BluetoothHidDeviceAppQosSettings implements android.os.Parcel
     public int getServiceType() { return (meglerProps.get("ServiceType") instanceof Integer ? (Integer) meglerProps.get("ServiceType") : 0); }
     public int getTokenBucketSize() { return (meglerProps.get("TokenBucketSize") instanceof Integer ? (Integer) meglerProps.get("TokenBucketSize") : 0); }
     public int getTokenRate() { return (meglerProps.get("TokenRate") instanceof Integer ? (Integer) meglerProps.get("TokenRate") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     BluetoothHidDeviceAppQosSettings() { this((int) 0, (int) 0, (int) 0, (int) 0, (int) 0, (int) 0); }
 }

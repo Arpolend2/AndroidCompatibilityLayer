@@ -4,7 +4,7 @@ package android.telephony.data;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UrspRule implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.data.UrspRule.class);
     public static final int MAX_URSP_PRECEDENCE = 255;
     public static int MIN_URSP_PRECEDENCE;
     public UrspRule(int p0, java.util.List p1, java.util.List p2) {}
@@ -12,6 +12,6 @@ public final class UrspRule implements android.os.Parcelable {
     public int getPrecedence() { return (meglerProps.get("Precedence") instanceof Integer ? (Integer) meglerProps.get("Precedence") : 0); }
     public java.util.List getRouteSelectionDescriptor() { return (meglerProps.get("RouteSelectionDescriptor") != null ? (java.util.List) meglerProps.get("RouteSelectionDescriptor") : new java.util.ArrayList()); }
     public java.util.List getTrafficDescriptors() { return (meglerProps.get("TrafficDescriptors") != null ? (java.util.List) meglerProps.get("TrafficDescriptors") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     UrspRule() { this((int) 0, (java.util.List) null, (java.util.List) null); }
 }

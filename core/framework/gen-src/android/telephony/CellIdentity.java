@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class CellIdentity implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.CellIdentity.class);
     public static final int INVALID_CHANNEL_NUMBER = 2147483647;
     public static final int MCC_LENGTH = 3;
     public static final int MNC_MAX_LENGTH = 3;
@@ -38,6 +38,6 @@ public abstract class CellIdentity implements android.os.Parcelable {
     public void setOperatorAlphaLong(java.lang.String p0) { meglerProps.put("OperatorAlphaLong", p0); }
     public void setOperatorAlphaShort(java.lang.String p0) { meglerProps.put("OperatorAlphaShort", p0); }
     protected abstract void updateGlobalCellId();
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CellIdentity() { this((java.lang.String) null, (int) 0, (android.os.Parcel) null); }
 }

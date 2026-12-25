@@ -4,7 +4,8 @@
 // managed; it runs an app itself only in an auto run (auto/AutoRun.h).
 //
 // A package carries the Megler that made it: an update of Megler updates none of them, so those made by another Megler are
-// "outdated", and Update All makes and installs each of them again.
+// "outdated", and Update All makes and installs each of them again. So is one whose Graphics changed since it was made
+// (shell/Graphics.h): Mesa's freedreno is in an app's package only while the app goes by it.
 //
 // After an install Megler keeps no copy of the APK when it can read the installed package's (Library::adopt): the update
 // is made from that one. An APK picked to be installed is read where it is (shell/PickedFile.h) and copied only when
@@ -15,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,11 +31,15 @@ class AppShell;
 namespace megler::app::ui::separateApps {
 
 enum class Installed { unknown, no, yes };
+/// Whether an installed app's package has what its Graphics ask for (shell/Graphics.h): Mesa's freedreno in it or not.
+enum class Graphics { asMade, addMesa, dropMesa };
 
 struct Status {
     Installed installed = Installed::unknown; // unknown until the list of the apps' packages has come, or when it could not be had
     std::string version;                      // the installed package's: the Megler that made it
-    bool outdated = false;                    // made by another Megler than this one
+    bool outdated = false;                    // to update: made by another Megler than this one, or `graphics` is not asMade
+    Graphics graphics = Graphics::asMade;     // its package lacks Mesa's DLLs its Graphics ask for now (addMesa), or has them
+                                              // where they no longer do (dropMesa): Update makes it again
     bool queued = false;                      // an action of it is waiting or going on
     std::string step;                         // what is being done, or how the last action ended
     appPackage::Made made;                    // the last package made of it here
@@ -58,14 +64,28 @@ void install(AppShell& shell, const std::string& apkId, bool whenRead = false);
 /// An APK the user picked, installed straight from where it is, as the library's `apkId`. UI thread.
 void installPicked(AppShell& shell, std::shared_ptr<PickedFile> picked, const std::string& apkId);
 void uninstall(AppShell& shell, const std::string& androidPackage);
-/// The library's apps installed from another Megler's packages: each installed again.
+/// The library's apps to update (Status::outdated): each installed again.
 std::vector<std::string> outdatedIds();
+/// Whether the installed package of `androidPackage` has Mesa's freedreno (shell/Graphics.h), as the last list found it
+/// (or the install since); nothing where it is not installed, the list has not come, or Mesa cannot be chosen here.
+std::optional<bool> packageHasMesa(const std::string& androidPackage);
 void updateAll(AppShell& shell);
 /// What is going on, "Updating Instagram (2 of 3): Packing…"; empty when nothing is.
 std::string working();
+/// Megler's window is shown (AppShell::poll): an app's compile ahead of time cut off by Megler's suspension, or while Megler
+/// was out of sight, is taken up again now, where nothing else is going on (playService::compileAhead, cutOff). UI thread.
+void takeUpCutOff(AppShell& shell);
 /// Whether Windows refused an install or an uninstall for access since Megler started, and has done none since: Megler has
 /// not got packageManagement (appPackage::accessDeniedText), and the Library says so once for all its apps.
 bool installsRefused();
+/// The apps of Megler's installed on the phone that the library has no entry of, whose APK in the shared folder is known for
+/// sure, as the last listing found them: moved from another phone with the shared folder (WP Migrate), or installed while
+/// Megler had another library (Megler installed afresh). The Library offers to add them.
+unsigned strayCount();
+/// The library rescanned: the APKs a PC put in Pictures\Megler\apks taken, and each installed app the library has no entry
+/// of added to it, its entry reading the APK its package reads, as Megler's own install leaves one -- so that its page,
+/// Update All and Uninstall have it again. The list is asked for first. `tell`: an alert says what came of it. UI thread.
+void rescanLibrary(AppShell& shell, bool tell = true);
 
 /// The list of the apps' packages, which Windows's package manager gives (on an Xbox, the console's Device Portal:
 /// appPackage::installedApps): ready once it came (or once its lister has answered at all), unavailable when it could not be

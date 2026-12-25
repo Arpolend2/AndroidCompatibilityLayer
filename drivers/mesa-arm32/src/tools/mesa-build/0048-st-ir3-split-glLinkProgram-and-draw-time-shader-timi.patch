@@ -1,0 +1,164 @@
+From c27b81937d9b22faaa97544f66bbb575cf54c00a Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 07:49:09 +0700
+Subject: [PATCH] st, ir3: split glLinkProgram and draw-time shader timings
+
+Time NIR restore, gl_nir_link_glsl, disk-cache store and
+st_finalize_program separately, plus ir3 variants compiled after the
+initial variants (draw time) and GL-thread waits for the async initial
+variant compile, and print them in the d3dkmt memory stats line.  Used to
+find which part of a ~50 ms link blocks the GL thread before moving work
+to the background.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_shader.c                   |  5 ++++-
+ src/gallium/drivers/freedreno/freedreno_screen.c | 12 ++++++++++++
+ src/gallium/drivers/freedreno/ir3/ir3_gallium.c  |  8 +++++++-
+ src/mesa/state_tracker/st_glsl_to_nir.cpp        | 14 +++++++++++++-
+ src/util/u_memstat.h                             |  7 +++++++
+ 5 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index 0c0d36f..8c45e0b 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -775,7 +775,10 @@ ir3_shader_get_variant(struct ir3_shader *shader, const struct ir3_shader_key *k
+          v->next = shader->variants;
+          shader->variants = v;
+       }
+-      u_timestat_add(U_TIMESTAT_IR3_COMPILE, os_time_get_nano() - t0);
++      int64_t dt = os_time_get_nano() - t0;
++      u_timestat_add(U_TIMESTAT_IR3_COMPILE, dt);
++      if (shader->initial_variants_done)
++         u_timestat_add(U_TIMESTAT_IR3_DRAWTIME, dt);
+    }
+ 
+    if (v && binning_pass) {
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 59f79e7..0b38671 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -249,6 +249,18 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+                p_atomic_read(&u_timestat_ns[U_TIMESTAT_IR3_COMPILE]) * S,
+                (int)p_atomic_read(&u_timestat_cnt[U_TIMESTAT_TEX_UPLOAD]),
+                p_atomic_read(&u_timestat_ns[U_TIMESTAT_TEX_UPLOAD]) * S);
++      n = strlen(buf);
++   }
++   if (n + 1 < size) {
++      const double S = 1e-9;
++#define TS(id) (int)p_atomic_read(&u_timestat_cnt[id]), p_atomic_read(&u_timestat_ns[id]) * S
++      snprintf(buf + n, size - n,
++               " | link restore %d/%.2fs glsl %d/%.2fs store %d/%.2fs "
++               "finalize %d/%.2fs | ir3 draw-time %d/%.2fs wait %d/%.2fs",
++               TS(U_TIMESTAT_LINK_RESTORE), TS(U_TIMESTAT_LINK_GLSL),
++               TS(U_TIMESTAT_LINK_STORE), TS(U_TIMESTAT_LINK_FINALIZE),
++               TS(U_TIMESTAT_IR3_DRAWTIME), TS(U_TIMESTAT_IR3_WAIT));
++#undef TS
+    }
+ }
+ #endif
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+index 1033e90..e394a2a 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -6,6 +6,8 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include "util/os_time.h"
++#include "util/u_memstat.h"
+ #include "pipe/p_screen.h"
+ #include "pipe/p_state.h"
+ #include "tgsi/tgsi_dump.h"
+@@ -418,7 +420,11 @@ ir3_get_shader(struct ir3_shader_state *hwcso)
+               shader->nir->info.name,
+               shader->nir->info.label) {
+       /* wait for initial variants to compile: */
+-      util_queue_fence_wait(&hwcso->ready);
++      if (!util_queue_fence_is_signalled(&hwcso->ready)) {
++         int64_t w0 = os_time_get_nano();
++         util_queue_fence_wait(&hwcso->ready);
++         u_timestat_add(U_TIMESTAT_IR3_WAIT, os_time_get_nano() - w0);
++      }
+    }
+ 
+    return shader;
+diff --git a/src/mesa/state_tracker/st_glsl_to_nir.cpp b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+index 30ec3b3..de8649a 100644
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -21,6 +21,8 @@
+  * SOFTWARE.
+  */
+ 
++#include "util/os_time.h"
++#include "util/u_memstat.h"
+ #include "st_nir.h"
+ 
+ #include "pipe/p_defines.h"
+@@ -453,7 +455,10 @@ st_link_glsl_to_nir(struct gl_context *ctx,
+    assert(shader_program->data->LinkStatus);
+ 
+    if (!shader_program->data->spirv) {
+-      if (!gl_nir_link_glsl(ctx, shader_program))
++      int64_t lt0 = os_time_get_nano();
++      bool ok = gl_nir_link_glsl(ctx, shader_program);
++      u_timestat_add(U_TIMESTAT_LINK_GLSL, os_time_get_nano() - lt0);
++      if (!ok)
+          return GL_FALSE;
+    }
+ 
+@@ -641,10 +646,14 @@ st_link_glsl_to_nir(struct gl_context *ctx,
+           shader->Stage == MESA_SHADER_GEOMETRY)
+          st_translate_stream_output_info(prog);
+ 
++      int64_t st0 = os_time_get_nano();
+       st_store_nir_in_disk_cache(st, prog);
++      int64_t st1 = os_time_get_nano();
++      u_timestat_add(U_TIMESTAT_LINK_STORE, st1 - st0);
+ 
+       st_release_variants(st, prog);
+       char *error = st_finalize_program(st, prog, true);
++      u_timestat_add(U_TIMESTAT_LINK_FINALIZE, os_time_get_nano() - st1);
+ 
+       if (error) {
+          linker_error(shader_program, error);
+@@ -781,6 +790,7 @@ static void st_link_shader_impl(struct gl_context *ctx,
+ void
+ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+ {
++   int64_t rt0 = os_time_get_nano();
+    for (unsigned i = 0; i < prog->NumShaders; i++) {
+       struct gl_shader *sh = prog->Shaders[i];
+       if (!_mesa_shader_restore_nir(sh)) {
+@@ -792,6 +802,8 @@ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
+       }
+    }
+ 
++   u_timestat_add(U_TIMESTAT_LINK_RESTORE, os_time_get_nano() - rt0);
++
+    st_link_shader_impl(ctx, prog);
+ 
+    for (unsigned i = 0; i < prog->NumShaders; i++)
+diff --git a/src/util/u_memstat.h b/src/util/u_memstat.h
+index e90f05f..69fe2b0 100644
+--- a/src/util/u_memstat.h
++++ b/src/util/u_memstat.h
+@@ -41,6 +41,13 @@ enum u_timestat_id {
+    U_TIMESTAT_GLSL_LINK,     /* glLinkProgram (link NIR + st finalize) */
+    U_TIMESTAT_IR3_COMPILE,   /* NIR -> ir3 (moi bien the, gom upload) */
+    U_TIMESTAT_TEX_UPLOAD,    /* glTex(Sub)Image / glCompressedTex(Sub)Image */
++   /* Tach glLinkProgram (de biet phan nao dang chan luong GL): */
++   U_TIMESTAT_LINK_RESTORE,  /* giai nen NIR cua shader (blob) truoc link */
++   U_TIMESTAT_LINK_GLSL,     /* gl_nir_link_glsl */
++   U_TIMESTAT_LINK_STORE,    /* st_store_nir_in_disk_cache */
++   U_TIMESTAT_LINK_FINALIZE, /* st_finalize_program: finalize_nir + tao state */
++   U_TIMESTAT_IR3_DRAWTIME,  /* bien the ir3 bien dich luc ve (sau initial) */
++   U_TIMESTAT_IR3_WAIT,      /* luong GL cho initial variants (queue nen) */
+    U_TIMESTAT_COUNT
+ };
+ 
+-- 
+2.35.1.windows.2
+

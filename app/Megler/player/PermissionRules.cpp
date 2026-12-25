@@ -8,6 +8,7 @@
 #include "library/Library.h"
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
+#include "shell/Text.h"
 
 #include <cstring>
 #include <iterator>
@@ -46,54 +47,34 @@ const struct {
     {"POST_NOTIFICATIONS", "notifications"}, {"ACTIVITY_RECOGNITION", "activity_recognition"},
 };
 
-/* The groups in Android's order: what each lets an app have, its title in Android's settings, who decides it by default, its
-   icon, Megler's question (after "Allow <app> to ") and what it amounts to here. */
+/* The groups in Android's order: who decides each by default and its icon; what it lets an app have, its title in Android's
+   settings, Megler's question and what it amounts to here are Megler's texts (permission.<group>.*), in its language. */
 struct Kind {
-    const char* group;
-    const char* what;
-    const char* title;
+    const char* group; // its words: the texts permission.<group>.what, .title, .question and .explanation (shell/Text.h)
     Decider decider;
     wchar_t icon;
-    const char* question;
-    const char* explanation;
 };
 /* Google Location Accuracy's group, Megler's own and no permission of Android's: asked of an app that holds the location, as
    its Google Play services want it (megler.LocationAccuracy, which writes the answer into Google's settings, every app's). */
 constexpr const char* kLocationAccuracy = "location_accuracy";
 
 const Kind kKinds[] = {
-    {"location", "the location", "Location", Decider::windows, 0xE707, "use this phone's location?",
-     "Where the phone is, as Windows finds it: the satellites, Wi-Fi, the cell network."},
-    {kLocationAccuracy, "Google Location Accuracy", "Google Location Accuracy", Decider::megler, 0xE81D, "use Google Location Accuracy?",
-     "Google Play services in the app then finds the phone from the Wi-Fi networks around it, as on Android: it sends the networks "
-     "it hears, their addresses and signals, to Google, which answers where they are -- within tens of metres, where Windows finds "
-     "the phone by the cell network alone. It is one setting for every app, as Android's is."},
-    {"camera", "the camera", "Camera", Decider::windows, 0xE722, "take pictures and record video?", "The phone's cameras."},
-    {"microphone", "the microphone", "Microphone", Decider::windows, 0xE720, "record audio?", "The phone's microphone."},
-    {"storage", "photos, media and files", "Files and media", Decider::megler, 0xE8B7, "have the photos, media and files on this phone?",
-     "The phone's pictures, music and videos, and the files Android apps keep in their shared storage (/sdcard)."},
-    {"read_media_visual", "photos and videos", "Photos and videos", Decider::megler, 0xE8B9, "have the photos and videos on this phone?",
-     "The phone's Pictures, Videos and the camera's pictures."},
-    {"read_media_aural", "music and audio", "Music and audio", Decider::megler, 0xE8D6, "have the music and audio on this phone?",
-     "The phone's Music."},
-    {"sms", "text messages", "SMS", Decider::megler, 0xE8BD, "read text messages?",
-     "The text messages that come in while it runs: a code it waits for comes so. None that came before."},
-    {"phone", "the phone's calls", "Phone", Decider::megler, 0xE717, "know of the phone's calls?",
-     "That a call comes in or ends while it runs, and the phone's SIM."},
-    {"call_log", "the call history", "Call logs", Decider::megler, 0xE81C, "read the call history?",
-     "The calls of the phone's history that end while it runs, with their numbers."},
-    {"contacts", "contacts", "Contacts", Decider::none, 0xE77B, "have your contacts?",
-     "Megler has none of the phone's contacts to give: the app finds none, allowed or not. Its own accounts are its own."},
-    {"calendar", "the calendar", "Calendar", Decider::none, 0xE787, "have your calendar?",
-     "Megler has none of the phone's calendar to give: the app finds none, allowed or not."},
-    {"sensors", "body sensors", "Body sensors", Decider::none, 0xE95E, "have the body sensors' readings?",
-     "Megler has no body sensors to give: the app finds none, allowed or not."},
-    {"nearby_devices", "nearby devices", "Nearby devices", Decider::none, 0xE702, "find and connect to nearby devices?",
-     "Bluetooth LE's devices around the phone. Windows refuses them too where its privacy settings of other devices say so."},
-    {"notifications", "notifications", "Notifications", Decider::none, 0xEA8F, "send you notifications?",
-     "Its notifications: Megler shows none of them, allowed or not."},
-    {"activity_recognition", "physical activity", "Physical activity", Decider::none, 0xE726, "have your physical activity?",
-     "Megler has no activity recognition to give: the app finds none, allowed or not."},
+    {"location", Decider::windows, 0xE707},
+    {kLocationAccuracy, Decider::megler, 0xE81D},
+    {"camera", Decider::windows, 0xE722},
+    {"microphone", Decider::windows, 0xE720},
+    {"storage", Decider::megler, 0xE8B7},
+    {"read_media_visual", Decider::megler, 0xE8B9},
+    {"read_media_aural", Decider::megler, 0xE8D6},
+    {"sms", Decider::megler, 0xE8BD},
+    {"phone", Decider::megler, 0xE717},
+    {"call_log", Decider::megler, 0xE81C},
+    {"contacts", Decider::none, 0xE77B},
+    {"calendar", Decider::none, 0xE787},
+    {"sensors", Decider::none, 0xE95E},
+    {"nearby_devices", Decider::none, 0xE702},
+    {"notifications", Decider::none, 0xEA8F},
+    {"activity_recognition", Decider::none, 0xE726},
 };
 
 const Kind* kindOf(const std::string& group) {
@@ -102,7 +83,9 @@ const Kind* kindOf(const std::string& group) {
     return nullptr;
 }
 
-Group groupOf(const Kind& k) { return Group{k.group, k.what, k.title, k.decider, k.icon}; }
+std::string words(const char* group, const char* which) { return i18n::t(std::string("permission.") + group + "." + which); }
+
+Group groupOf(const Kind& k) { return Group{k.group, words(k.group, "what"), words(k.group, "title"), k.decider, k.icon}; }
 
 const char* keptName(int state) {
     switch (state) {
@@ -163,12 +146,12 @@ std::string groupOfPermission(const std::string& permission) {
 
 std::string questionOf(const std::string& group, const std::string& app) {
     const Kind* k = kindOf(group);
-    return "Allow " + app + " to " + (k ? k->question : "have " + group + "?");
+    return k ? i18n::t("permission." + group + ".question", {{"app", app}}) : i18n::t("permission.question", {{"app", app}, {"group", group}});
 }
 
 std::string explanationOf(const std::string& group) {
     const Kind* k = kindOf(group);
-    return k ? k->explanation : std::string();
+    return k ? words(k->group, "explanation") : std::string();
 }
 
 int kept(const std::string& package, const std::string& group) {

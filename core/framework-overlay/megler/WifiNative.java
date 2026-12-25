@@ -35,4 +35,7 @@ public final class WifiNative {
     public static native int join(byte[] ssid, String password);
     /** The Wi-Fi radio turned on or off (Windows may ask the user first, this thread waiting): true when it was. */
     public static native boolean power(boolean on);
+    /** The networks Windows knows (megler_wifi_host.known): "<kind>\t<name>" each, kind open, wep, psk or eap; null where the
+     *  shell cannot say. */
+    public static native String[] known();
 }

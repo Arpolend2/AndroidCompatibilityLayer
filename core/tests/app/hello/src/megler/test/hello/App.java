@@ -40,5 +40,8 @@ public class App extends Application {
         }
         Log.i("HelloTest", "loader=" + loader.getClass().getName() + " same=" + same + " manifest=" + manifest + " loads=" + loads + " missing=" + missing + " system="
                 + String.class.getClassLoader().getClass().getName() + " apk=" + new File(getPackageCodePath()).isFile());
+        // The phone's contacts as a sync adapter uses them (Contacts), on a thread of its own as a sync runs.
+        final Application app = this;
+        new Thread(new Runnable() { public void run() { Contacts.check(app); } }, "contacts").start();
     }
 }

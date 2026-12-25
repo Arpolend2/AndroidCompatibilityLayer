@@ -159,6 +159,78 @@ QString PreviewGpuState::lastFailure() const
     return failureReason;
 }
 
+QVector<PreviewGpuState::SceneLayer> PreviewGpuState::sceneLayers() const
+{
+    QMutexLocker lock(&mutex);
+    QVector<SceneLayer> result;
+    result.reserve(LayerCount);
+    for (int i = 0; i < LayerCount; ++i) {
+        SceneLayer layer;
+        layer.rect = layers[i].rect;
+        layer.flags = layers[i].flags;
+        layer.frame = layers[i].sceneFrame;
+        layer.opaqueFrame = layers[i].sceneOpaqueFrame;
+        result.append(layer);
+    }
+    return result;
+}
+
+int PreviewGpuState::submitScene(EGLDisplay display, EGLSurface surface, int width, int height, int layer)
+{
+    quint64 currentGeneration;
+    quint64 layerGeneration;
+    {
+        QMutexLocker lock(&mutex);
+        if (layer < 0 || layer >= LayerCount) {
+            failureReason = QStringLiteral("invalid SurfaceView layer index");
+            return 0;
+        }
+        currentGeneration = generation;
+        layerGeneration = layers[layer].generation;
+        if (frameCaptureRequested) {
+            frameCaptureRequested = false;
+            frameCaptureCompleted = true;
+            frameCaptureFailure = QStringLiteral("frame-pair capture is unavailable for native scene SurfaceView");
+        }
+    }
+    AuroraEglFrame captured = {}, opaque = {};
+    char failure[160] = {};
+    AuroraEglFrameResult result;
+    QElapsedTimer transportTimer;
+    transportTimer.start();
+    QMutexLocker captureLock(&captureMutex);
+    result = aurora_egl_frame_capture_cached(&captureContext, display, surface, width, height,
+                                              0, &captured, failure, sizeof(failure));
+    if (result == AURORA_EGL_FRAME_READY)
+        result = aurora_egl_frame_capture_cached(&captureContext, display, surface, width, height,
+                                                  1, &opaque, failure, sizeof(failure));
+    NativeSceneTimings::instance().transportFinished(transportTimer.nsecsElapsed(),
+        result == AURORA_EGL_FRAME_READY ? quint64(width) * height * 8 : 0,
+        result == AURORA_EGL_FRAME_READY);
+    if (result != AURORA_EGL_FRAME_READY) {
+        aurora_egl_frame_release(&captured);
+        aurora_egl_frame_release(&opaque);
+        QMutexLocker lock(&mutex);
+        failureReason = failure[0] ? QString::fromLatin1(failure)
+                                   : QStringLiteral("SurfaceView EGL capture failed");
+        return result == AURORA_EGL_FRAME_CONTEXT_LOST ? -1 : 0;
+    }
+    PreviewSceneEglFramePtr frame = std::make_shared<PreviewSceneEglFrame>();
+    PreviewSceneEglFramePtr opaqueFrame = std::make_shared<PreviewSceneEglFrame>();
+    frame->frame = captured;
+    opaqueFrame->frame = opaque;
+    QMutexLocker lock(&mutex);
+    if (generation != currentGeneration || layers[layer].generation != layerGeneration) {
+        // A placement or reset raced the capture: drop only this frame, the layer keeps composing.
+        failureReason = QStringLiteral("SurfaceView frame became stale before publication");
+        return SceneFrameDropped;
+    }
+    layers[layer].sceneFrame = frame;
+    layers[layer].sceneOpaqueFrame = opaqueFrame;
+    failureReason.clear();
+    return 1;
+}
+
 bool PreviewGpuState::canCaptureSingleCanvas() const
 {
     return backCaptureStatus() == BackCaptureReady;
@@ -649,6 +721,8 @@ void PreviewGpuState::place(int layer, int x, int y, int width, int height, int 
     if (width <= 0 || height <= 0) {
         l.rect = QRect();
         ++l.generation;
+        l.sceneFrame.reset();
+        l.sceneOpaqueFrame.reset();
     } else {
         l.rect = QRect(x, y, width, height);
     }
@@ -686,6 +760,8 @@ void PreviewGpuState::clearLocked()
     for (int i = 0; i < LayerCount; ++i) {
         layers[i].rect = QRect();
         ++layers[i].generation;
+        layers[i].sceneFrame.reset();
+        layers[i].sceneOpaqueFrame.reset();
     }
     if (pending) {
         aurora_egl_frame_release(&frame);
@@ -725,6 +801,14 @@ void PreviewGpuState::invalidate()
     consumerContext = nullptr;
 }
 
+void PreviewGpuState::invalidateSceneConsumer()
+{
+    QMutexLocker lock(&mutex);
+    // Native scene EGLImages belong to the producer, not the attaching Qt window.
+    consumerDisplay = EGL_NO_DISPLAY;
+    consumerContext = nullptr;
+}
+
 PreviewGpuItem::PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQuickItem *parent,
                                bool contextOnly)
     : QQuickItem(parent), m_state(state), m_contextOnly(contextOnly)
@@ -734,11 +818,16 @@ PreviewGpuItem::PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQ
     auto watchWindow = [this](QQuickWindow *window) {
         disconnect(m_invalidation);
         disconnect(m_afterRendering);
-        m_state->invalidate();
+        if (m_contextOnly) m_state->invalidateSceneConsumer();
+        else m_state->invalidate();
         if (window) {
             std::shared_ptr<PreviewGpuState> state = m_state;
+            const bool contextOnly = m_contextOnly;
             m_invalidation = connect(window, &QQuickWindow::sceneGraphInvalidated, this,
-                                     [state]() { state->invalidate(); }, Qt::DirectConnection);
+                                     [state, contextOnly]() {
+                                         if (contextOnly) state->invalidateSceneConsumer();
+                                         else state->invalidate();
+                                     }, Qt::DirectConnection);
             m_afterRendering = connect(window, &QQuickWindow::afterRendering, this, [state, window]() {
                 QMutexLocker lock(&state->mutex);
                 if (!state->frameCaptureAwaitingRender) return;
@@ -756,7 +845,11 @@ PreviewGpuItem::PreviewGpuItem(const std::shared_ptr<PreviewGpuState> &state, QQ
     watchWindow(window());
 }
 
-PreviewGpuItem::~PreviewGpuItem() { m_state->invalidate(); }
+PreviewGpuItem::~PreviewGpuItem()
+{
+    if (m_contextOnly) m_state->invalidateSceneConsumer();
+    else m_state->invalidate();
+}
 
 QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 {
@@ -1056,4 +1149,8 @@ QSGNode *PreviewGpuItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *
     return root;
 }
 
-void PreviewGpuItem::releaseResources() { m_state->invalidate(); }
+void PreviewGpuItem::releaseResources()
+{
+    if (m_contextOnly) m_state->invalidateSceneConsumer();
+    else m_state->invalidate();
+}

@@ -1,0 +1,457 @@
+--- a/src/libANGLE/renderer/d3d/d3d11/Renderer11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/Renderer11.h
+@@ -51,6 +51,9 @@
+     D3D_FEATURE_LEVEL featureLevel;
+     bool supportsClearView;                       // Support for ID3D11DeviceContext1::ClearView
+     bool supportsConstantBufferOffsets;           // Support for Constant buffer offset
++    // Megler: Map(WRITE_NO_OVERWRITE) of a dynamic constant buffer (D3D11_FEATURE_D3D11_OPTIONS'
++    // MapNoOverwriteOnDynamicConstantBuffer): with the offsets, the default uniforms' ring.
++    bool supportsMapNoOverwriteOnDynamicConstantBuffer;
+     bool supportsVpRtIndexWriteFromVertexShader;  // VP/RT can be selected in the Vertex Shader
+                                                   // stage.
+     bool supportsMultisampledDepthStencilSRVs;   // D3D feature level 10.0 no longer allows creation
+--- a/src/libANGLE/renderer/d3d/d3d11/Renderer11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/Renderer11.cpp
+@@ -433,6 +433,7 @@
+ 
+     mRenderer11DeviceCaps.supportsClearView                      = false;
+     mRenderer11DeviceCaps.supportsConstantBufferOffsets          = false;
++    mRenderer11DeviceCaps.supportsMapNoOverwriteOnDynamicConstantBuffer = false;
+     mRenderer11DeviceCaps.supportsVpRtIndexWriteFromVertexShader = false;
+     mRenderer11DeviceCaps.allowES3OnFL10_0                       = false;
+     mRenderer11DeviceCaps.supportsTypedUAVLoadAdditionalFormats  = false;
+@@ -1166,6 +1167,8 @@
+             mRenderer11DeviceCaps.supportsClearView = (d3d11Options.ClearView != FALSE);
+             mRenderer11DeviceCaps.supportsConstantBufferOffsets =
+                 (d3d11Options.ConstantBufferOffsetting != FALSE);
++            mRenderer11DeviceCaps.supportsMapNoOverwriteOnDynamicConstantBuffer =
++                (d3d11Options.MapNoOverwriteOnDynamicConstantBuffer != FALSE);
+         }
+     }
+ 
+--- a/src/libANGLE/renderer/d3d/d3d11/ShaderExecutable11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/ShaderExecutable11.h
+@@ -53,12 +53,31 @@
+     UniformStorage11(size_t initialSize);
+     ~UniformStorage11() override;
+ 
++    // Megler: `dynamic` makes the buffer a dynamic one, written with Map(WRITE_DISCARD), where it
++    // is a default one written with UpdateSubresource (StateManager11.cpp, UpdateUniformBuffer); as
++    // the first call asked, for the buffer's life.
+     angle::Result getConstantBuffer(const gl::Context *context,
+                                     Renderer11 *renderer,
++                                    bool dynamic,
+                                     const d3d11::Buffer **bufferOut);
++    bool isConstantBufferDynamic() const { return mConstantBufferDynamic; }
++
++    // Megler: where the uniforms were last written in StateManager11's ring of constants (angle/
++    // 0013): the ring's write epoch then (0: never; a new one each time the ring is discarded and
++    // begun again, unique in the process) and their first constant there.
++    uint64_t ringEpoch() const { return mRingEpoch; }
++    UINT ringFirstConstant() const { return mRingFirstConstant; }
++    void setRingPlace(uint64_t epoch, UINT firstConstant)
++    {
++        mRingEpoch         = epoch;
++        mRingFirstConstant = firstConstant;
++    }
+ 
+   private:
+     d3d11::Buffer mConstantBuffer;
++    bool mConstantBufferDynamic = false;
++    uint64_t mRingEpoch         = 0;
++    UINT mRingFirstConstant     = 0;
+ };
+ 
+ }  // namespace rx
+--- a/src/libANGLE/renderer/d3d/d3d11/ShaderExecutable11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/ShaderExecutable11.cpp
+@@ -69,16 +69,6 @@
+     return mStreamOutExecutable;
+ }
+ 
+-// Megler: whether the default uniform block's constant buffers are dynamic ones, written with
+-// Map(WRITE_DISCARD) (StateManager11.cpp, UpdateUniformBuffer), where they are default ones written
+-// with UpdateSubresource: the environment variable MEGLER_ANGLE_UNIFORMS_MAPPED, which Megler sets
+-// from its flag angle-uniforms-mapped before ANGLE loads, to compare the two on a phone's driver.
+-bool MeglerUniformsMapped()
+-{
+-    static const bool mapped = GetEnvironmentVariableA("MEGLER_ANGLE_UNIFORMS_MAPPED", nullptr, 0) > 0;
+-    return mapped;
+-}
+-
+ UniformStorage11::UniformStorage11(size_t initialSize)
+     : UniformStorageD3D(initialSize), mConstantBuffer()
+ {}
+@@ -87,18 +77,20 @@
+ 
+ angle::Result UniformStorage11::getConstantBuffer(const gl::Context *context,
+                                                   Renderer11 *renderer,
++                                                  bool dynamic,
+                                                   const d3d11::Buffer **bufferOut)
+ {
+     if (size() > 0 && !mConstantBuffer.valid())
+     {
+         D3D11_BUFFER_DESC desc = {};
+         desc.ByteWidth         = static_cast<unsigned int>(size());
+-        desc.Usage             = MeglerUniformsMapped() ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
++        desc.Usage             = dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+         desc.BindFlags         = D3D11_BIND_CONSTANT_BUFFER;
+-        desc.CPUAccessFlags    = MeglerUniformsMapped() ? D3D11_CPU_ACCESS_WRITE : 0;
++        desc.CPUAccessFlags    = dynamic ? D3D11_CPU_ACCESS_WRITE : 0;
+ 
+         ANGLE_TRY(
+             renderer->allocateResource(GetImplAs<Context11>(context), desc, &mConstantBuffer));
++        mConstantBufferDynamic = dynamic;
+     }
+ 
+     *bufferOut = &mConstantBuffer;
+--- a/src/libANGLE/renderer/d3d/d3d11/StateManager11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/StateManager11.h
+@@ -362,6 +362,10 @@
+                                                gl::ShaderType shaderType);
+     angle::Result applyUniforms(const gl::Context *context);
+     angle::Result applyUniformsForShader(const gl::Context *context, gl::ShaderType shaderType);
++    // Megler (angle/0013): the default uniforms of the vertex and pixel shaders written into one
++    // dynamic constant buffer used as a ring, and bound at their offsets in it.
++    void chooseUniformsWay();
++    angle::Result applyUniformsRing(const gl::Context *context, bool *applied);
+ 
+     angle::Result syncUniformBuffers(const gl::Context *context);
+     angle::Result syncUniformBuffersForShader(const gl::Context *context,
+@@ -591,6 +595,17 @@
+     // Driver Constants.
+     gl::ShaderMap<d3d11::Buffer> mShaderDriverConstantBuffers;
+ 
++    // Megler (angle/0013): how the default uniform block's constants are written, chosen at the
++    // first draw (chooseUniformsWay); the ring, its size and next free byte, and the epoch of its
++    // contents (unique in the process, a new one at each Map(WRITE_DISCARD) of it).
++    bool mUniformsWayChosen = false;
++    bool mUniformRingOn     = false;
++    bool mUniformsMapped    = false;
++    d3d11::Buffer mUniformRing;
++    UINT mUniformRingSize      = 0;
++    UINT mUniformRingNext      = 0;
++    uint64_t mUniformRingEpoch = 0;
++
+     ResourceSerial mCurrentGeometryConstantBuffer;
+ 
+     template <typename T>
+--- a/src/libANGLE/renderer/d3d/d3d11/StateManager11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/StateManager11.cpp
+@@ -33,10 +33,39 @@
+ #include "libANGLE/renderer/d3d/d3d11/TransformFeedback11.h"
+ #include "libANGLE/renderer/d3d/d3d11/VertexArray11.h"
+ #include "libANGLE/renderer/d3d/d3d11/VertexBuffer11.h"
++#include "libANGLE/renderer/driver_utils.h"
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ 
+ namespace rx
+ {
+-bool MeglerUniformsMapped();  // ShaderExecutable11.cpp
++
++namespace
++{
++// Megler: an environment variable Megler sets from its flags before ANGLE loads (ndk/mg_egl.c).
++bool MeglerEnvSet(const char *name)
++{
++    return GetEnvironmentVariableA(name, nullptr, 0) > 0;
++}
++
++UINT MeglerEnvUInt(const char *name, UINT otherwise)
++{
++    char text[24];
++    DWORD length = GetEnvironmentVariableA(name, text, sizeof(text));
++    if (length == 0 || length >= sizeof(text))
++    {
++        return otherwise;
++    }
++    return static_cast<UINT>(strtoul(text, nullptr, 10));
++}
++
++// Megler (angle/0013): the epochs of the uniform rings' contents, each new one unique in the
++// process, so that a place a program's uniforms were written at is never taken for one in another
++// ring, or in the same ring before it was discarded.
++std::atomic<uint64_t> gMeglerUniformRingEpochs{0};
++}  // namespace
+ 
+ namespace
+ {
+@@ -174,15 +203,18 @@
+ 
+ // Megler: the default uniform block's constant buffer is written whole at each draw after a uniform
+ // changed -- for each of Minecraft's chunks, three thousand draws a frame with a glUniform4fv each.
+-// Where MeglerUniformsMapped() (the flag angle-uniforms-mapped) it is a dynamic buffer written with
++// Where the buffer is a dynamic one (StateManager11::chooseUniformsWay: the flag
++// angle-uniforms-mapped, or a Qualcomm driver of feature level 10_0 or above) it is written with
+ // Map(WRITE_DISCARD), Direct3D 11's way for constants that change every draw, the driver giving each
+ // write memory of its own; on this PC's NVIDIA driver that cost 3% of Minecraft's frames more than
+-// UpdateSubresource, and a phone's Qualcomm driver is to be compared with it.
++// UpdateSubresource, and on the Lumia 950 XL's Qualcomm one Minecraft's world went from some 12
++// frames a second to 15 (the kernel's lock of a renamed default buffer at each draw gone). Where the
++// uniform ring is on (angle/0013) this is only for a program whose uniforms do not fit in it.
+ void UpdateUniformBuffer(ID3D11DeviceContext *deviceContext,
+                          UniformStorage11 *storage,
+                          const d3d11::Buffer *buffer)
+ {
+-    if (MeglerUniformsMapped())
++    if (storage->isConstantBufferDynamic())
+     {
+         D3D11_MAPPED_SUBRESOURCE mapped = {};
+         if (SUCCEEDED(deviceContext->Map(buffer->get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+@@ -1764,6 +1796,11 @@
+     {
+         ShaderDriverConstantBuffer.reset();
+     }
++
++    // Megler (angle/0013): the ring goes with the device, and the way is chosen again for the next.
++    mUniformRing.reset();
++    mUniformRingEpoch  = 0;
++    mUniformsWayChosen = false;
+ }
+ 
+ // Applies the render target surface, depth stencil surface, viewport rectangle and
+@@ -3029,7 +3066,8 @@
+     ID3D11DeviceContext *deviceContext = mRenderer->getDeviceContext();
+ 
+     const d3d11::Buffer *shaderConstantBuffer = nullptr;
+-    ANGLE_TRY(shaderUniformStorage->getConstantBuffer(context, mRenderer, &shaderConstantBuffer));
++    ANGLE_TRY(shaderUniformStorage->getConstantBuffer(context, mRenderer, mUniformsMapped,
++                                                      &shaderConstantBuffer));
+ 
+     if (shaderUniformStorage->size() > 0 && mExecutableD3D->areShaderUniformsDirty(shaderType))
+     {
+@@ -3073,10 +3111,229 @@
+     return angle::Result::Continue;
+ }
+ 
++// Megler (angle/0013): how the default uniform block's constants are written, chosen once for the
++// device, at its first draw.
++//
++// A program's default uniforms are written whole into a constant buffer of its own at each draw
++// after one of them changed: Minecraft sets a uniform for each of its chunks, some five hundred
++// draws a frame on a phone. Into a default buffer with UpdateSubresource, the Lumia 950 XL's
++// Qualcomm driver renames the buffer for each write, a lock and an unlock of a new allocation in the
++// kernel each (some 500 a frame, 11.6 us each); into a dynamic buffer with Map(WRITE_DISCARD) (the
++// flag angle-uniforms-mapped, angle/0011) the locks were gone but the driver took fresh memory for
++// many of the writes. Here, where the device binds constant buffers at an offset and maps a dynamic
++// constant buffer with WRITE_NO_OVERWRITE (D3D11_FEATURE_D3D11_OPTIONS' ConstantBufferOffsetting and
++// MapNoOverwriteOnDynamicConstantBuffer; feature level 10_0 or above), the vertex and pixel shaders'
++// default uniforms are written one after the other into one large dynamic buffer, a ring: each
++// write at the next 256 bytes (16 constants), mapped with WRITE_NO_OVERWRITE, as the draws already
++// made read what is before it; WRITE_DISCARD only when the ring is full, which gives it new memory
++// and begins it again. Each stage's block is bound at its place with *SSetConstantBuffers1. A
++// program whose uniforms did not change since they were written keeps their place while the ring's
++// contents are the same (its epoch). The binding is on the immediate context, where the runtime
++// takes a new offset of the same buffer as it is: Microsoft's note of offsets kept on a re-bind of
++// the same buffer is of command lists it emulates on a deferred context.
++//
++// The ring is for Qualcomm's drivers (the phones, and Windows on ARM's PCs): on a desktop PC's NVIDIA
++// driver it cost more than UpdateSubresource did -- the Unmap at each draw (the runtime's lock let go
++// of) -- the uniforms 9.7% of Minecraft's GL thread against 3.8%, some 2.5% fewer frames. Elsewhere it
++// is used where MEGLER_ANGLE_UNIFORM_RING (Megler's flag angle-uniform-ring) asks for it, as the
++// tests do. MEGLER_ANGLE_NO_UNIFORM_RING (the flag angle-no-uniform-ring) keeps a buffer for each
++// program on any; MEGLER_ANGLE_UNIFORM_RING_KB the ring's size (4096 KB, at least 1). Where the ring is
++// not used, the buffers are dynamic ones written with Map(WRITE_DISCARD) on a Qualcomm driver of
++// feature level 10_0 or above (on the Lumia 950 XL, 12 frames a second of Minecraft's world went to
++// 15 with it), or with the flag angle-uniforms-mapped; default ones written with UpdateSubresource
++// elsewhere. The way chosen is said once in the process's environment variable
++// MEGLER_ANGLE_UNIFORMS_WAY, which Megler puts in its log.
++void StateManager11::chooseUniformsWay()
++{
++    mUniformsWayChosen = true;
++
++    const Renderer11DeviceCaps &caps = mRenderer->getRenderer11DeviceCaps();
++    const DeviceIdentifier adapter   = mRenderer->getAdapterIdentifier();
++    const bool level10               = caps.featureLevel >= D3D_FEATURE_LEVEL_10_0;
++    const bool qualcomm              = IsQualcomm(adapter.VendorId);
++    const bool killed                = MeglerEnvSet("MEGLER_ANGLE_NO_UNIFORM_RING");
++    const bool asked                 = MeglerEnvSet("MEGLER_ANGLE_UNIFORM_RING");
++    const bool able = level10 && caps.supportsConstantBufferOffsets &&
++                      caps.supportsMapNoOverwriteOnDynamicConstantBuffer &&
++                      mRenderer->getDeviceContext1IfSupported() != nullptr;
++
++    mUniformsMapped = MeglerEnvSet("MEGLER_ANGLE_UNIFORMS_MAPPED") || (qualcomm && level10);
++    mUniformRingOn  = able && !killed && (qualcomm || asked);
++    UINT kilobytes   = MeglerEnvUInt("MEGLER_ANGLE_UNIFORM_RING_KB", 4096);
++    kilobytes        = std::min<UINT>(std::max<UINT>(kilobytes, 1), 65536);
++    mUniformRingSize = kilobytes * 1024;
++    mUniformRingNext = mUniformRingSize;
++
++    char way[96];
++    if (mUniformRingOn)
++    {
++        snprintf(way, sizeof(way), "a ring of %u KB, WRITE_NO_OVERWRITE", kilobytes);
++    }
++    else
++    {
++        snprintf(way, sizeof(way), "a buffer for each program, %s%s",
++                 mUniformsMapped ? "Map(WRITE_DISCARD)" : "UpdateSubresource",
++                 killed                   ? " (angle-no-uniform-ring)"
++                 : !able                  ? " (no ring on this device)"
++                 : !(qualcomm || asked)   ? " (the ring is for Qualcomm's drivers)"
++                                          : "");
++    }
++    char said[256];
++    snprintf(said, sizeof(said),
++             "%s; ConstantBufferOffsetting %d, MapNoOverwriteOnDynamicConstantBuffer %d, "
++             "feature level %u_%u, vendor 0x%04x",
++             way, caps.supportsConstantBufferOffsets ? 1 : 0,
++             caps.supportsMapNoOverwriteOnDynamicConstantBuffer ? 1 : 0,
++             (static_cast<unsigned>(caps.featureLevel) >> 12) & 0xf,
++             (static_cast<unsigned>(caps.featureLevel) >> 8) & 0xf, adapter.VendorId);
++    SetEnvironmentVariableA("MEGLER_ANGLE_UNIFORMS_WAY", said);
++}
++
++angle::Result StateManager11::applyUniformsRing(const gl::Context *context, bool *applied)
++{
++    *applied = false;
++
++    const gl::ShaderType stages[2] = {gl::ShaderType::Vertex, gl::ShaderType::Fragment};
++    UniformStorage11 *storages[2]  = {};
++    UINT bytes[2]                  = {};
++    bool fits = true;
++    for (int i = 0; i < 2; i++)
++    {
++        storages[i] = GetAs<UniformStorage11>(mExecutableD3D->getShaderUniformStorage(stages[i]));
++        ASSERT(storages[i]);
++        // A block is bound as a multiple of 16 constants, at most 4096 of them.
++        size_t size = storages[i]->size();
++        fits        = fits && size <= 4096 * 16;
++        bytes[i]    = static_cast<UINT>(roundUpPow2(size, static_cast<size_t>(256)));
++    }
++    if (!fits || bytes[0] + bytes[1] > mUniformRingSize)
++    {
++        // A buffer of the program's own, as without the ring (its places in the ring forgotten,
++        // the buffers having what is written now).
++        storages[0]->setRingPlace(0, 0);
++        storages[1]->setRingPlace(0, 0);
++        return angle::Result::Continue;
++    }
++
++    if (!mUniformRing.valid())
++    {
++        D3D11_BUFFER_DESC desc = {};
++        desc.ByteWidth         = mUniformRingSize;
++        desc.Usage             = D3D11_USAGE_DYNAMIC;
++        desc.BindFlags         = D3D11_BIND_CONSTANT_BUFFER;
++        desc.CPUAccessFlags    = D3D11_CPU_ACCESS_WRITE;
++        ANGLE_TRY(mRenderer->allocateResource(GetImplAs<Context11>(context), desc, &mUniformRing));
++        mUniformRing.setInternalName("Megler.UniformRing");
++        mUniformRingEpoch = ++gMeglerUniformRingEpochs;
++        mUniformRingNext  = mUniformRingSize;  // the first write discards
++    }
++
++    // A stage's block is written where its uniforms changed, or where its place is not in the
++    // ring's contents now.
++    bool write[2];
++    UINT total = 0;
++    for (int i = 0; i < 2; i++)
++    {
++        write[i] = bytes[i] != 0 && (mExecutableD3D->areShaderUniformsDirty(stages[i]) ||
++                                     storages[i]->ringEpoch() != mUniformRingEpoch);
++        total += write[i] ? bytes[i] : 0;
++    }
++
++    if (total != 0)
++    {
++        D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
++        if (mUniformRingNext + total > mUniformRingSize)
++        {
++            // Full: new contents, in which both stages' blocks are to be written.
++            mapType           = D3D11_MAP_WRITE_DISCARD;
++            mUniformRingNext  = 0;
++            mUniformRingEpoch = ++gMeglerUniformRingEpochs;
++            for (int i = 0; i < 2; i++)
++            {
++                write[i] = bytes[i] != 0;
++            }
++        }
++
++        D3D11_MAPPED_SUBRESOURCE mapped = {};
++        ANGLE_TRY(mRenderer->mapResource(context, mUniformRing.get(), 0, mapType, 0, &mapped));
++        uint8_t *ring = static_cast<uint8_t *>(mapped.pData);
++        for (int i = 0; i < 2; i++)
++        {
++            if (!write[i])
++            {
++                continue;
++            }
++            memcpy(ring + mUniformRingNext, storages[i]->getDataPointer(0, 0), storages[i]->size());
++            storages[i]->setRingPlace(mUniformRingEpoch, mUniformRingNext / 16);
++            mUniformRingNext += bytes[i];
++        }
++        mRenderer->getDeviceContext()->Unmap(mUniformRing.get(), 0);
++    }
++
++    ID3D11DeviceContext1 *deviceContext1 = mRenderer->getDeviceContext1IfSupported();
++    const unsigned int slot = d3d11::RESERVED_CONSTANT_BUFFER_SLOT_DEFAULT_UNIFORM_BLOCK;
++    for (int i = 0; i < 2; i++)
++    {
++        if (bytes[i] == 0)
++        {
++            // No uniforms: bound as before (no buffer).
++            ANGLE_TRY(applyUniformsForShader(context, stages[i]));
++            continue;
++        }
++        UINT firstConstant           = storages[i]->ringFirstConstant();
++        UINT numConstants            = bytes[i] / 16;
++        const GLintptr offset        = static_cast<GLintptr>(firstConstant) * 16;
++        const GLsizeiptr size        = static_cast<GLsizeiptr>(bytes[i]);
++        const ResourceSerial serial  = mUniformRing.getSerial();
++        if (stages[i] == gl::ShaderType::Vertex)
++        {
++            if (mCurrentConstantBufferVS[slot] != serial ||
++                mCurrentConstantBufferVSOffset[slot] != offset ||
++                mCurrentConstantBufferVSSize[slot] != size)
++            {
++                deviceContext1->VSSetConstantBuffers1(slot, 1, mUniformRing.getPointer(),
++                                                      &firstConstant, &numConstants);
++                mCurrentConstantBufferVS[slot]       = serial;
++                mCurrentConstantBufferVSOffset[slot] = offset;
++                mCurrentConstantBufferVSSize[slot]   = size;
++            }
++        }
++        else
++        {
++            if (mCurrentConstantBufferPS[slot] != serial ||
++                mCurrentConstantBufferPSOffset[slot] != offset ||
++                mCurrentConstantBufferPSSize[slot] != size)
++            {
++                deviceContext1->PSSetConstantBuffers1(slot, 1, mUniformRing.getPointer(),
++                                                      &firstConstant, &numConstants);
++                mCurrentConstantBufferPS[slot]       = serial;
++                mCurrentConstantBufferPSOffset[slot] = offset;
++                mCurrentConstantBufferPSSize[slot]   = size;
++            }
++        }
++    }
++
++    *applied = true;
++    return angle::Result::Continue;
++}
++
+ angle::Result StateManager11::applyUniforms(const gl::Context *context)
+ {
+-    ANGLE_TRY(applyUniformsForShader(context, gl::ShaderType::Vertex));
+-    ANGLE_TRY(applyUniformsForShader(context, gl::ShaderType::Fragment));
++    if (!mUniformsWayChosen)
++    {
++        chooseUniformsWay();
++    }
++
++    bool applied = false;
++    if (mUniformRingOn)
++    {
++        ANGLE_TRY(applyUniformsRing(context, &applied));
++    }
++    if (!applied)
++    {
++        ANGLE_TRY(applyUniformsForShader(context, gl::ShaderType::Vertex));
++        ANGLE_TRY(applyUniformsForShader(context, gl::ShaderType::Fragment));
++    }
+     if (mExecutableD3D->hasShaderStage(gl::ShaderType::Geometry))
+     {
+         ANGLE_TRY(applyUniformsForShader(context, gl::ShaderType::Geometry));

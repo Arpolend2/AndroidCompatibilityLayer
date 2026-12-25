@@ -2,6 +2,14 @@ package android.os;
 
 public class Handler {
     public interface Callback { boolean handleMessage(Message msg); }
+    /*
+     * Its looper and that looper's queue, both taken as it is made, as Android 9's Handler has them (mLooper, mQueue, mCallback,
+     * mAsynchronous): a message goes to the queue it was made with. A looper of null fails here, where it was given, with the
+     * NullPointerException Android's throws, and not at the first message on whichever thread sends it: WeChat 8.0.42's
+     * static handler (BusinessStackRecorder) ended four pool threads and the main thread at its sendEmptyMessage, "Attempt
+     * to read from field 'android/os/Looper.mQueue' on a null object reference" (issue #81). Apps reach both fields by
+     * reflection (WeChat's serial handlers put a looper of theirs in mLooper): their names are Android's.
+     */
     final Looper mLooper;
     final MessageQueue mQueue;
     final Callback mCallback;
@@ -42,21 +50,21 @@ public class Handler {
             r.run();
             return true;
         }
-        return enqueue(Message.obtain(this, r), SystemClock.uptimeMillis() + Math.max(0, ms));
+        return sendMessageDelayed(Message.obtain(this, r), ms);
     }
     private boolean enqueue(Message m, long uptime) {
         m.target = this;
         if (mAsynchronous) m.setAsynchronous(true);
         return mQueue.enqueue(m, uptime);
     }
-    public final boolean postDelayed(Runnable r, Object token, long ms) { Message m = Message.obtain(this, r); m.obj = token; return enqueue(m, SystemClock.uptimeMillis() + Math.max(0, ms)); }
-    public final boolean postAtTime(Runnable r, long uptime) { return enqueue(Message.obtain(this, r), uptime); }
+    public final boolean postDelayed(Runnable r, Object token, long ms) { Message m = Message.obtain(this, r); m.obj = token; return sendMessageDelayed(m, ms); }
+    public final boolean postAtTime(Runnable r, long uptime) { return sendMessageAtTime(Message.obtain(this, r), uptime); }
     public final boolean postAtFrontOfQueue(Runnable r) { return enqueue(Message.obtain(this, r), 0); }
     public final boolean sendMessage(Message m) { return sendMessageDelayed(m, 0); }
     public final boolean sendEmptyMessage(int what) { return sendMessage(Message.obtain(this, what)); }
     public final boolean sendEmptyMessageDelayed(int what, long ms) { return sendMessageDelayed(Message.obtain(this, what), ms); }
-    public final boolean sendMessageDelayed(Message m, long ms) { return enqueue(m, SystemClock.uptimeMillis() + Math.max(0, ms)); }
-    public final boolean sendMessageAtTime(Message m, long uptime) { return enqueue(m, uptime); }
+    public final boolean sendMessageDelayed(Message m, long ms) { return sendMessageAtTime(m, SystemClock.uptimeMillis() + Math.max(0, ms)); }
+    public boolean sendMessageAtTime(Message m, long uptime) { return enqueue(m, uptime); }
     public final void removeCallbacks(Runnable r) { mQueue.remove(this, r, 0, false, null); }
     public final void removeCallbacks(Runnable r, Object token) { mQueue.remove(this, r, 0, false, token); }
     public final void removeMessages(int what) { mQueue.remove(this, null, what, true, null); }
@@ -75,8 +83,8 @@ public class Handler {
     private static Handler sMain;
     public static synchronized Handler getMain() { if (sMain == null) sMain = new Handler(Looper.getMainLooper()); return sMain; }
     public static Handler mainIfNull(Handler h) { return h != null ? h : getMain(); }
-    public final boolean postAtTime(Runnable r, Object token, long uptime) { Message m = Message.obtain(this, r); m.obj = token; return enqueue(m, uptime); }
-    public final boolean postDelayed(Runnable r, int what, long ms) { Message m = Message.obtain(this, r); m.what = what; return enqueue(m, SystemClock.uptimeMillis() + Math.max(0, ms)); }
+    public final boolean postAtTime(Runnable r, Object token, long uptime) { Message m = Message.obtain(this, r); m.obj = token; return sendMessageAtTime(m, uptime); }
+    public final boolean postDelayed(Runnable r, int what, long ms) { Message m = Message.obtain(this, r); m.what = what; return sendMessageDelayed(m, ms); }
     public final boolean sendEmptyMessageAtTime(int what, long uptime) { return sendMessageAtTime(Message.obtain(this, what), uptime); }
     public final boolean sendMessageAtFrontOfQueue(Message m) { return enqueue(m, 0); }
     public final boolean executeOrSendMessage(Message m) { if (Looper.myLooper() == mLooper) { dispatchMessage(m); return true; } return sendMessage(m); }

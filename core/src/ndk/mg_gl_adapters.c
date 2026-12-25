@@ -5,7 +5,8 @@
  * ANGLE's functions are Windows' code, of Windows' convention: Microsoft's x64 one on x86_64, __stdcall on x86 (MG_GLAPI,
  * mg_base.h). So on those two nothing is given ANGLE's own function: mg_egl.c's angle() gives its adapter instead, which is
  * what guest code is bound to and what the core's own callers call -- a function of the guest's convention that calls
- * ANGLE's. tools/gl-adapters.py makes one for every entry point of the NDK's headers (mg_gl_adapters.inc), and its table.
+ * ANGLE's. tools/gl-adapters.py makes one for every entry point of the NDK's headers and of ANGLE's own (mg_gl_adapters.inc),
+ * and its table.
  *
  * A function that takes a function of its caller's is written here: ANGLE would call that one with Windows' convention.
  * ANGLE is given a function of this file's instead, of that convention -- MG_GLCB for what the headers call through a
@@ -59,7 +60,7 @@ void *mg_gl_adapter(const char *name, void *host)
     if (!name || !host) return NULL;
     e = entry_of(name);
     if (!e) {
-        mg_note_once("egl: ANGLE has %s, which none of the NDK's headers declares: it is not given (no adapter between the two conventions)", name);
+        mg_note_once("egl: ANGLE has %s, which neither the NDK's headers nor ANGLE's declare: it is not given (no adapter between the two conventions)", name);
         return NULL;
     }
     /* (Set again where it differs: a test that gives the core another OpenGL ES, mg_egl_set_provider.) */

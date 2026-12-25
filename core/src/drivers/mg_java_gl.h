@@ -52,25 +52,40 @@ const mg_jhle *mg_java_gl_natives(void);
  * EGL window surfaces native code makes on a SurfaceView's window (ANativeWindow_fromSurface, mg_java_ndk.c; eglCreateWindowSurface,
  * ndk/mg_egl.c): a pbuffer width x height on the view's layer, its frames shown where the view is and paced as those of a window
  * surface made from Java on the view are; the view is told it is drawn with EGL (its hole). With no view (a SurfaceTexture's
- * window) a pbuffer whose frames are read back for its consumer. Made with the first of `configs` (EGL configurations) that EGL
+ * window) a pbuffer whose frames must be shared with the GPU consumer. Made with the first of `configs` (EGL configurations) that EGL
  * makes a pbuffer with; NULL when none.
  */
 void *mg_java_gl_window_surface(mg_jobj *view, int width, int height, void *const *configs, int count);
 /* The pbuffer it is now (EGL's surface, which the app's stands for) and its size; either pointer may be NULL. */
 void *mg_java_gl_window_handle(void *surface, int *width, int *height);
+#if MG_MOBILE_GRAPHICS
 /*
- * A swap of it on the calling thread, where it is current in whatever context the app made: the frame shown under the view, or
- * on no view read back (mg_java_gl_window_pixels); paced. Then, if the window's buffers are now width x height and the pbuffer
+ * A swap of it on the calling thread, where it is current in whatever context the app made: the frame shown under the view;
+ * a failed GPU presentation falls back to reading the frame back and composing it on the CPU. False if that read-back fails.
+ * Then, if the window's buffers are now width x height and the pbuffer
  * is not, it is a new pbuffer of that size from here on (the old one destroyed): the caller makes the new one current in the
  * old one's place.
  */
-void mg_java_gl_window_swap(void *surface, int width, int height);
+bool mg_java_gl_window_swap(void *surface, int width, int height);
 /*
  * The same, on no view, for a texture a TextureView shows under `texture_id` (1 and up; 0: none): the frame handed to the shell
- * as that id's picture on the graphics processor (megler_gfx_host.texture_frame), nothing read back. False: it was read back as
- * by mg_java_gl_window_swap (the shell does not keep pictures so, or refused this one).
+ * as that id's picture on the graphics processor (megler_gfx_host.texture_frame), nothing read back. False: the shell could not
+ * take the frame; no CPU fallback is used.
  */
 bool mg_java_gl_window_swap_texture(void *surface, int width, int height, int texture_id);
+#else
+typedef struct mg_java_gl_window_frame {
+    const void *pixels;                /* RGBA, rows bottom first; NULL when the GPU took the frame */
+    int width, height;
+    bool on_gpu;
+} mg_java_gl_window_frame;
+/* Swap the current surface. Returns 0 or an EGL error. Without a view, return the frame through frame when provided.
+ * A positive texture_id allows the shell to keep it on the GPU. A resize after the swap does not change that frame's size;
+ * the caller binds the replacement pbuffer before drawing again. */
+i32 mg_java_gl_window_swap(void *surface, int width, int height, int texture_id, mg_java_gl_window_frame *frame);
+#endif
+/* The part of a window surface the app draws in (the size it asked for, from the bottom left): what the shell shows of its frames. */
+void mg_java_gl_window_content(void *surface, int width, int height);
 /*
  * A pbuffer's frame handed to the shell as the picture of `id` (megler_gfx_host.texture_frame), on the thread that drew it, in
  * whatever context: finished (flushed, where a keyed mutex orders the two devices' work), the texture's keyed mutex let go of
@@ -79,7 +94,11 @@ bool mg_java_gl_window_swap_texture(void *surface, int width, int height, int te
  * and keyed mutex asked for the first time. False: the shell does not keep pictures so, or refused this one.
  */
 typedef struct mg_java_gl_share {
+#if MG_MOBILE_GRAPHICS
     bool asked;
+#else
+    bool asked, mutex_failed;
+#endif
     void *handle, *mutex;
 } mg_java_gl_share;
 bool mg_java_gl_share_frame(void *display, void *pbuffer, mg_java_gl_share *share, int id, int width, int height);
@@ -93,8 +112,10 @@ void mg_java_gl_native_surface_free(void *token);
 bool mg_java_gl_shares_frames(void);
 /* The shell's picture of `id` let go. */
 void mg_java_gl_share_gone(int id);
+#if MG_MOBILE_GRAPHICS
 /* On no view: the frame the last swap read back, R, G, B, A, rows bottom first, and its size; NULL before the first. */
 const void *mg_java_gl_window_pixels(void *surface, int *width, int *height);
+#endif
 void mg_java_gl_window_destroy(void *surface);
 /* Present the current native activity pbuffer through the shell's pixel callback. */
 bool mg_java_gl_present_native(void *display, void *surface, int width, int height,
@@ -108,6 +129,9 @@ bool mg_java_gl_views_probe_due(void);
 void mg_java_gl_views_probe(const void *pixels, int width, int height, int stride);
 /* mg_java_ndk.c: the view's surface has gone (EGLNative.forget): the windows native code has of it are no longer valid. */
 void mg_java_ndk_view_gone(mg_jobj *view);
+/* mg_java_ndk.c: ANativeWindow_fromSurface's window of the framework's Surface (a SurfaceView's, a SurfaceTexture's), a reference
+   of the caller's (ndk/mg_ndk.h, mg_nwindow_release); NULL where it has none. For EGL14's window surfaces (mg_java_gl.c). */
+struct mg_nwindow *mg_java_ndk_window_from_surface(mg_jobj *surface);
 
 /* mg_java_gles.c (generated by tools/gles-natives.py): the GLES natives that are a plain call of their function. */
 const mg_jhle *mg_java_gles_natives(void);

@@ -1,7 +1,7 @@
 // Megler's own updates over the air, from its releases on GitHub (Computershik73/megler-w10m; the owner's wish,
 // 2026-11-05).
 //
-// Megler asks GitHub's API for the releases when it starts, at most once in six hours (Settings: at start, or only when
+// Megler asks GitHub's API for the releases when it starts and while it is open, at most once an hour (Settings: at start, or only when
 // asked), and takes the newest that has a package for this Megler: a release's assets are named by the Windows and the
 // processor they are for (docs/RELEASES.md), and only that name is taken:
 //   Megler_<version>_ARM.appx     Windows 10 Mobile, 32-bit ARM (every release so far)
@@ -16,6 +16,13 @@
 // asset, and installed as Megler's own update from Pictures\Megler is (shell/AppPackage.h, installOwnUpdate): Windows's
 // deployment engine (on an Xbox, the console's Device Portal) closes this Megler, and Megler is opened again once Windows
 // has installed it. Not in an app's own package. Off the UI thread, all of it but the dialogs.
+//
+// A download that breaks off or is stopped keeps what had come (LocalState\update\<file>.part), and goes on from there
+// with an HTTP Range, which GitHub's assets answer after the redirect to their CDN (shell/HttpRange.h; issue #105): five
+// times in a row where nothing comes, waiting 2 to 30 seconds between, then on Try Again, Check Now or the next start (a
+// .part of a Megler newer than this one is kept until that Megler is installed). A file that goes on from a .part and is
+// not GitHub's SHA-256 once whole is fetched once more from its start. (Up to 0.1.0.885 a download that failed at 80%
+// began again from nothing.)
 //
 // While it is downloaded a dialog says how far it is, how fast it comes and how long it has left (shell/OwnUpdate.h), with
 // Stop and Hide; hidden, the Library's card says the same and brings the dialog back, as Settings' Check Now does. What
@@ -71,6 +78,9 @@ struct Progress {
     enum class Kind { none, downloading, installing, waiting } kind = Kind::none;
     std::string version, file, state;
     uint64_t got = 0, total = 0;
+    /// Downloaded in part (shell/OwnDelta.h): the whole package's size, and how much of it is written (`total` is what is
+    /// downloaded of it); 0 for a whole download.
+    uint64_t full = 0, written = 0;
     double bytesPerSecond = -1; // as ownUpdate::Speed::at says it: 0 nothing coming, less than 0 not known yet
 };
 Progress progress();

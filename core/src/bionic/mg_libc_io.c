@@ -61,10 +61,12 @@ typedef struct mount {
 #define MOUNT_BLOCK 256
 static mount *g_mount_blocks[256];
 static volatile i32 g_nmounts;
-static mg_lock g_mount_lock = MG_LOCK_INIT;        /* held by whoever changes the table */
+static mg_lock g_mount_lock = MG_LOCK_NAMED("the mount table's lock");        /* held by whoever changes the table */
 #define MOUNT_AT(i) (&g_mount_blocks[(i) / MOUNT_BLOCK][(i) % MOUNT_BLOCK])
 enum { MOUNT_LINK = 1, MOUNT_READ_ONLY = 2, MOUNT_OTHER = 4, MOUNT_HOST_FILE = 8 };
 static char g_package[160] = "com.example.app";
+/* The Android process the app runs as (mg_fs_set_process), where it is not the package's own: what /proc/self says. */
+static char g_process[200];
 static char g_internal[256] = "/data/data/com.example.app";
 static char g_external[64] = EXTERNAL;
 static char g_cwd[512] = "/";
@@ -72,7 +74,7 @@ static char *g_space_dir;              /* a host folder on the volume everything
 static bool g_camera_alias_pending, g_camera_alias_enabled, g_camera_alias_blocked;
 static char g_camera_alias_package[sizeof(g_package)];
 
-bool megler_set_camera_storage_alias(const char *package, bool enabled)
+MEGLER_API bool megler_set_camera_storage_alias(const char *package, bool enabled)
 {
     if (megler_running()) {
         mg_warn("storage: camera directory alias cannot change while an app runs");
@@ -86,6 +88,7 @@ bool megler_set_camera_storage_alias(const char *package, bool enabled)
     g_camera_alias_pending = enabled;
     return true;
 }
+static char *g_lib_dir;                /* the app's library folder on the host, "<data folder>/lib/": its files are executable (exec_bit) */
 
 static const struct {
     const char *path;
@@ -394,6 +397,23 @@ void mg_fs_configure(const char *package, const char *internal_dir, const char *
         free(p);
         free(h);
     }
+    /*
+     * ART's dalvik cache (/data/dalvik-cache/arm, where it looks for an app's code compiled ahead of time, by its APK's path:
+     * data@app@<package>-1@base.apk@classes.dex and .vdex): a folder beside the app's data, not in it, so that clearing the
+     * app's data keeps its compiled code and the app sees none of it (docs/ART-PLAN.md, milestone 6).
+     */
+    {
+        const char *slash = strrchr(internal_dir, '/'), *back = strrchr(internal_dir, '\\');
+        if (back > slash) slash = back;
+        if (slash) {
+            h = mg_sprintf("%.*s/dalvik-cache", (int)(slash - internal_dir), internal_dir);
+            p = mg_sprintf("%s/arm", h);
+            mg_path_mkdirs(p);
+            free(p);
+            mg_fs_mount("/data/dalvik-cache", h);
+            free(h);
+        }
+    }
     p = mg_sprintf("%s/tmp", internal_dir);
     mg_path_mkdirs(p);
     mg_fs_mount("/data/local/tmp", p);
@@ -401,6 +421,8 @@ void mg_fs_configure(const char *package, const char *internal_dir, const char *
     free(p);
     mg_strlcpy(g_cwd, g_internal, sizeof(g_cwd));
     if (!g_space_dir) g_space_dir = mg_strdup(internal_dir);
+    /* (The one before is not freed: a thread may be reading it in exec_bit.) */
+    g_lib_dir = mg_sprintf("%s/lib/", internal_dir);
 }
 
 void mg_fs_shared_storage(const char *shared_dir, const mg_fs_link *links, int count)
@@ -471,7 +493,7 @@ void mg_fs_other_app(const char *package, const char *external_dir)
 static void (*g_others_find)(void *user);
 static void *g_others_user;
 static volatile i32 g_others_wanted;               /* 1: not looked for yet */
-static mg_lock g_others_lock = MG_LOCK_INIT;
+static mg_lock g_others_lock = MG_LOCK_NAMED("the files' others lock");
 
 void mg_fs_other_apps(void (*find)(void *user), void *user)
 {
@@ -513,9 +535,110 @@ static void others_mount(void)
     mg_lock_release(&g_others_lock);
 }
 
+/*
+ * Another app's APK, /data/app/<package>-1/base.apk, is in no mount until a path asks for something of that folder:
+ * `g_apk_find` then says where that app's APK is on the host (mg_fs_other_apks), and it is mounted there to be read. A
+ * split of it, split_<name>.apk beside it, likewise once a path names it.
+ */
+#define APPS_DIR "/data/app/"
+#define APPS_DIR_LEN 10
+static char *(*g_apk_find)(const char *package, const char *file, void *user);
+static void *g_apk_user;
+static mg_lock g_apk_lock = MG_LOCK_NAMED("the APK files' lock");
+
+void mg_fs_other_apks(char *(*find)(const char *package, const char *file, void *user), void *user)
+{
+    mg_lock_acquire(&g_apk_lock);
+    g_apk_find = find;
+    g_apk_user = user;
+    mg_lock_release(&g_apk_lock);
+}
+
+/*
+ * The other apps' files looked for and not there, not looked for again for ten seconds (with g_apk_lock held): the Play
+ * Store asks for its apps' files -- base.apk, split_<name>.apk -- over and over, and each look read the app's source.txt
+ * and took a stat on the host, half a millisecond and more each on QNX.
+ */
+#define APK_MISSES 64
+static struct { char path[200]; u64 at_ns; } g_apk_misses[APK_MISSES];
+static int g_apk_miss_next;
+
+static bool apk_missed(const char *guest)
+{
+    const u64 now = mg_time_monotonic_ns();
+    int i;
+    for (i = 0; i < APK_MISSES; i++)
+        if (g_apk_misses[i].at_ns && now - g_apk_misses[i].at_ns < 10000000000ull && !strcmp(g_apk_misses[i].path, guest)) return true;
+    return false;
+}
+
+static void apk_miss(const char *guest)
+{
+    if (strlen(guest) >= sizeof(g_apk_misses[0].path)) return;
+    strcpy(g_apk_misses[g_apk_miss_next].path, guest);
+    g_apk_misses[g_apk_miss_next].at_ns = mg_time_monotonic_ns();
+    g_apk_miss_next = (g_apk_miss_next + 1) % APK_MISSES;
+}
+
+/* The APK of the app whose folder a normalized path in /data/app names -- or the split the path names in it --, mounted if
+   it is another app's that has one and was not mounted yet: true when it was mounted now. */
+static bool other_apk_mount(const char *g)
+{
+    const char *name = g + APPS_DIR_LEN, *end = strchr(name, '/'), *file = "base.apk";
+    size_t n = end ? (size_t)(end - name) : strlen(name);
+    char package[160], *guest, *host;
+    bool mounted = false;
+    if (n < 3 || n - 2 >= sizeof(package) || name[n - 2] != '-' || name[n - 1] != '1') return false;
+    memcpy(package, name, n - 2);
+    package[n - 2] = 0;
+    if (!strcmp(package, g_package)) return false;
+    if (end && !strncmp(end + 1, "split_", 6) && !strchr(end + 1, '/')) file = end + 1;
+    guest = mg_sprintf(APPS_DIR "%s-1/%s", package, file);
+    mg_lock_acquire(&g_apk_lock);
+    if (g_apk_find && !mount_find(guest) && !apk_missed(guest)) {
+        if ((host = g_apk_find(package, file, g_apk_user)) != NULL) {
+            mount_put(guest, host, MOUNT_READ_ONLY);
+            free(host);
+            mounted = true;
+        } else {
+            apk_miss(guest);
+        }
+    }
+    mg_lock_release(&g_apk_lock);
+    free(guest);
+    return mounted;
+}
+
 const char *mg_fs_internal_dir(void) { return g_internal; }
 const char *mg_fs_external_dir(void) { return g_external; }
 const char *mg_fs_package(void) { return g_package; }
+
+/*
+ * The Android process the app runs as, named as its manifest names it ("<package>:googleapp"): the process of the activity it
+ * was started for, where that is not the package's own (megler.Processes.own, before any code of the app's runs). Android
+ * names the process so in /proc/self/cmdline and the main thread so in /proc/self/status, and the app's code that reads
+ * them is told the name Application.getProcessName tells: the Google app chooses the object graph of the process it runs
+ * in by it. Said once, on the app's main thread.
+ */
+void mg_fs_set_process(const char *process)
+{
+    mg_strlcpy(g_process, process && strcmp(process, g_package) ? process : "", sizeof(g_process));
+}
+
+static const char *process_name(void) { return g_process[0] ? g_process : g_package; }
+
+/*
+ * The main thread's name, the kernel's comm of the process, as Android's runtime sets it from the process's name
+ * (art/runtime/utils.cc, SetThreadName): 15 characters at most, the last 15 of a longer name with a dot and no '@'
+ * ("ndroid.systemui" for com.android.systemui), else the first. Malloc'd.
+ */
+static char *comm_name(void)
+{
+    const char *name = process_name();
+    size_t n = strlen(name);
+    if (n >= 15 && strchr(name, '.') && !strchr(name, '@')) name += n - 15;
+    return mg_sprintf("%.15s", name);
+}
 
 /* A path that begins with one of the shared storage's other names, said with its own; else the path as it is. Takes `g`. */
 static char *without_alias(char *g)
@@ -540,9 +663,16 @@ static char *without_alias(char *g)
  */
 static char *proc_self(char *g)
 {
-    static const char *const names[] = { "/proc/4242", "/proc/thread-self" };
+    /* (And /proc/<pid> of the app's other process whose code asks, which getpid answers there: megler.Processes.) */
+    char own[24];
+    const char *names[3] = { "/proc/4242", "/proc/thread-self", NULL };
+    int scope = mg_ld_scope(), pid = scope ? mg_bionic_process_pid(scope) : 0;
     size_t i;
-    for (i = 0; i < MG_COUNT(names); i++) {
+    if (pid) {
+        snprintf(own, sizeof(own), "/proc/%d", pid);
+        names[2] = own;
+    }
+    for (i = 0; i < MG_COUNT(names) && names[i]; i++) {
         size_t n = strlen(names[i]);
         if (!strncmp(g, names[i], n) && (!g[n] || g[n] == '/')) {
             char *out = mg_sprintf("/proc/self%s", g + n);
@@ -597,42 +727,6 @@ static char *normalize(const char *path)
     return out;
 }
 
-#define APPS_DIR "/data/app/"
-#define APPS_DIR_LEN 10
-static char *(*g_apk_find)(const char *package, void *user);
-static void *g_apk_user;
-static mg_lock g_apk_lock = MG_LOCK_INIT;
-
-void mg_fs_other_apks(char *(*find)(const char *package, void *user), void *user)
-{
-    mg_lock_acquire(&g_apk_lock);
-    g_apk_find = find;
-    g_apk_user = user;
-    mg_lock_release(&g_apk_lock);
-}
-
-static bool other_apk_mount(const char *g)
-{
-    const char *name = g + APPS_DIR_LEN, *end = strchr(name, '/');
-    size_t n = end ? (size_t)(end - name) : strlen(name);
-    char package[160], *guest, *host;
-    bool mounted = false;
-    if (n < 3 || n - 2 >= sizeof(package) || name[n - 2] != '-' || name[n - 1] != '1') return false;
-    memcpy(package, name, n - 2);
-    package[n - 2] = 0;
-    if (!strcmp(package, g_package)) return false;
-    guest = mg_sprintf(APPS_DIR "%s-1/base.apk", package);
-    mg_lock_acquire(&g_apk_lock);
-    if (g_apk_find && !mount_find(guest) && (host = g_apk_find(package, g_apk_user)) != NULL) {
-        mount_put(guest, host, MOUNT_READ_ONLY);
-        free(host);
-        mounted = true;
-    }
-    mg_lock_release(&g_apk_lock);
-    free(guest);
-    return mounted;
-}
-
 static const mount *mount_longest(const char *g)
 {
     const mount *best = NULL;
@@ -650,7 +744,8 @@ static const mount *mount_longest(const char *g)
 
 /*
  * The mount a normalized path is in: the one with the longest prefix. A path in Android/data or Android/obb that is in
- * no mount of its own may be in another app's part, which are mounted now if they have not been looked for yet.
+ * no mount of its own may be in another app's part, which are mounted now if they have not been looked for yet; one in
+ * /data/app that is in none may be of another app's APK, which is mounted now if that app has one (other_apk_mount).
  */
 static const mount *mount_of(const char *g)
 {
@@ -728,6 +823,87 @@ static bool in_fixed_file(const char *g)
     return m && m->read_only && !m->link;
 }
 
+/* --------------------------------------------- the Android filesystem's owners
+ *
+ * On a real Android device the owner and the writability of a file depend on where it is, not on which app looks at it.
+ * Megler ran each app as one owner (10100) for every path and let the app write anything it could reach, including the
+ * installed APK and /system; that is wrong emulation. The model below gives each resolved guest path the owner and mode
+ * AOSP actually sets, and the writes the model calls read-only are refused to the app as Linux refuses them. The app's
+ * identity is u0_a100, uid 10100, as getuid() and the rest already report it (bionic/mg_libc_misc.c).
+ *
+ * The owners (system/core/include/private/android_filesystem_config.h):
+ *  - AID_ROOT 0, AID_SYSTEM 1000, AID_SDCARD_RW 1015, the app 10000 + appid (AID_APP_START 10000).
+ * Where each kind of path lives and who owns it:
+ *  - /system, /system_ext, /vendor, /product, /apex, /odm, /oem, /vendor_dlkm, /system_dlkm: the read-only system image,
+ *    root:root, mounted read-only by init from the device fstab (system/core/rootdir, the partitions are `ro`); dirs 0755,
+ *    files 0644 (executables and .so 0755). A write is refused EROFS, as on a read-only filesystem.
+ *  - /data/app/<pkg>-N/ (base.apk, split_<name>.apk, lib/<abi>/, oat): the installed package, left by PackageManagerService
+ *    and installd owned system:system, world-readable, read-only to the app (frameworks/base PackageManagerService +
+ *    frameworks/native/cmds/installd): dir 0755, base.apk 0644, libraries 0755. The app is not the owner and the data
+ *    filesystem is read-write, so a write is refused EACCES, not EROFS -- an Android app cannot write its own APK.
+ *  - /data/data/<pkg>, /data/user/0/<pkg>, /data/user_de/0/<pkg>: the app's own data, created by installd owned
+ *    appuid:appuid (frameworks/native/cmds/installd, create_app_data); the app owns and may write it. /data/local/tmp and
+ *    /tmp (the app's scratch here) are the app's too.
+ *  - /storage/emulated/0 (the emulated external storage, sdcardfs on Android 9: fs/sdcardfs): presented to the owning app
+ *    with the app's uid and the sdcard_rw group, writable (the app holds WRITE_EXTERNAL_STORAGE on API 28). This is a
+ *    deliberate simplification of sdcardfs's gid derivation; the app owns the files it makes here either way.
+ *  - /proc/self/* (and the app's own pid, which normalize() rewrites to /proc/self): owned by the app, as /proc/<pid> is
+ *    the process's. Other /proc, /sys, /dev entries and the structural root directories (/, /data, /storage, /mnt): root.
+ * Other packages' data under /data/data or /data/user is not mounted at all and so is unreachable (ENOENT), as on Android.
+ */
+#define AID_ROOT 0u
+#define AID_SYSTEM 1000u
+#define AID_SDCARD_RW 1015u
+#define AID_APP 10100u                     /* this app, u0_a100: getuid(), getgrgid and the rest say it (mg_libc_misc.c) */
+
+typedef enum {
+    FS_OWN_APP = 0,                        /* the app's own files: uid/gid the app, writable where the host file is */
+    FS_OWN_SYSTEM,                         /* the read-only system image: root:root, read-only (EROFS on a write) */
+    FS_OWN_APK,                            /* the installed package under /data/app: system:system, read-only (EACCES) */
+    FS_OWN_SDCARD,                         /* emulated external storage: the app's uid, sdcard_rw group, writable */
+    FS_OWN_ROOT                            /* /proc, /sys, /dev and the structural root directories: root:root */
+} fs_own;
+
+/* Whether `g` is `base` or lies below it: `base` has no trailing slash, and the match ends on a whole component. */
+static bool fs_under(const char *g, const char *base)
+{
+    size_t n = strlen(base);
+    return !strncmp(g, base, n) && (g[n] == 0 || g[n] == '/');
+}
+
+/* Which Android owner a normalized guest path has. The longest, most specific role wins, so /data/app and the app's own
+   /proc/self are decided before the broad /data and /proc fall-throughs. */
+static fs_own fs_owner_of(const char *g)
+{
+    if (!g || g[0] != '/') return FS_OWN_APP;                       /* a pipe, an ashmem region and the like: the app's */
+    if (fs_under(g, EXTERNAL)) return FS_OWN_SDCARD;
+    if (fs_under(g, "/data/app")) return FS_OWN_APK;
+    if (fs_under(g, "/system") || fs_under(g, "/system_ext") || fs_under(g, "/vendor") || fs_under(g, "/product") ||
+        fs_under(g, "/apex") || fs_under(g, "/odm") || fs_under(g, "/oem") || fs_under(g, "/vendor_dlkm") || fs_under(g, "/system_dlkm"))
+        return FS_OWN_SYSTEM;
+    if (fs_under(g, "/proc/self")) return FS_OWN_APP;
+    if (fs_under(g, "/proc") || fs_under(g, "/sys") || fs_under(g, "/dev") || fs_under(g, "/acct") || fs_under(g, "/config") ||
+        fs_under(g, "/sbin") || fs_under(g, "/storage") || fs_under(g, "/mnt") || fs_under(g, "/cache") || !strcmp(g, "/") || !strcmp(g, "/data"))
+        return FS_OWN_ROOT;
+    return FS_OWN_APP;                                              /* /data/data/<pkg>, /data/user/0/<pkg>, /data/local/tmp, /tmp */
+}
+
+/*
+ * The errno with which the app's attempt to write (create, truncate, unlink, rename, chmod, set times at) the path `g` is
+ * refused by its real Android ownership, or 0 when ownership does not stand in the way (the host file's own mode then
+ * decides, as before). The system image is a read-only filesystem (EROFS); the installed package is the system's on a
+ * read-write filesystem, which the app does not own (EACCES). The debug flag files-writable-apk lifts only the APK, for
+ * tracing an app that wrongly relies on writing its own files; the default is Android-truthful.
+ */
+static int fs_write_denied(const char *g)
+{
+    switch (fs_owner_of(g)) {
+    case FS_OWN_SYSTEM: return GE_ROFS;
+    case FS_OWN_APK: return mg_flag("files-writable-apk") ? 0 : GE_ACCES;
+    default: return 0;
+    }
+}
+
 char *mg_fs_host_path(const char *guest_path)
 {
     char *g = normalize(guest_path), *h = host_of_normal(g);
@@ -768,11 +944,48 @@ static void tb_add(textbuf *t, const char *fmt, ...)
     if (n > 0) t->n += (size_t)n < t->cap - t->n ? (size_t)n : t->cap - t->n - 1;
 }
 
-/* /proc/self/maps, and smaps (`details`): each region followed by its sizes, as Linux gives them. */
-typedef struct maps_out {
-    textbuf *t;
-    bool details;
-} maps_out;
+/* The process's executable, as Android names it: the zygote of the ABI's width, which /proc/self/exe names. */
+#define EXE_PATH (MG_GUEST_LP64 ? "/system/bin/app_process64" : "/system/bin/app_process32")
+
+/*
+ * /proc/self/maps, smaps and map_files: the mappings of files there are, in the order of their addresses, as Linux lists
+ * them -- the loaded libraries' segments and what the app mapped of files itself (mg_mmap_files) -- each with its access
+ * ("r-xp"), the file's offset at its start, its inode and its path.
+ */
+typedef struct map_entry {
+    u64 lo, hi, offset;
+    u32 ino;
+    char perms[5];
+    char *path;
+} map_entry;
+
+typedef struct map_list {
+    map_entry *e;
+    u32 n, cap;
+} map_list;
+
+static void map_add(map_list *l, u64 lo, u64 hi, const char *perms, u64 offset, u32 ino, char *path)
+{
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 64;
+        l->e = (map_entry *)mg_realloc(l->e, l->cap * sizeof(*l->e));
+    }
+    l->e[l->n].lo = lo;
+    l->e[l->n].hi = hi;
+    l->e[l->n].offset = offset;
+    l->e[l->n].ino = ino;
+    mg_strlcpy(l->e[l->n].perms, perms, sizeof(l->e[l->n].perms));
+    l->e[l->n].path = path;
+    l->n++;
+}
+
+static void map_list_free(map_list *l)
+{
+    u32 i;
+    for (i = 0; i < l->n; i++) free(l->e[i].path);
+    free(l->e);
+    memset(l, 0, sizeof(*l));
+}
 
 /*
  * What smaps says of a region after its maps line: its size, the kernel's page size (Instagram reads KernelPageSize there to
@@ -788,110 +1001,326 @@ static void smaps_details(textbuf *t, u32 size, int prot)
            (unsigned)(size >> 10), (prot & PF_R) ? " rd" : "", (prot & PF_W) ? " wr" : "", (prot & PF_X) ? " ex" : "");
 }
 
-/* The folder of an APK's libraries for the ABI: lib/arm, lib/arm64, lib/x86, lib/x86_64; and the system's, lib or lib64. */
-#if MG_ARCH_ARM32
-#define G_LIB_ISA "arm"
-#elif MG_ARCH_ARM64
-#define G_LIB_ISA "arm64"
-#elif MG_ARCH_X86_64
-#define G_LIB_ISA "x86_64"
-#else
-#define G_LIB_ISA "x86"
-#endif
-#if MG_ARCH_ARM64 || MG_ARCH_X86_64
-#define G_SYSTEM_LIB "/system/lib64/"
-#else
-#define G_SYSTEM_LIB "/system/lib/"
-#endif
-
+/*
+ * A loaded library's path, as Android has it: the app's own libraries are its APK's (/data/app/<package>-1/lib/<isa>/), and
+ * Android's own, which the runtime loads from its root (libjavacore.so, libicuuc.so, libcrypto.so and the rest:
+ * mg_ld_load_runtime), and the system's libraries, the system's, where Android keeps them. Malloc'd.
+ */
 char *mg_fs_lib_path(const char *name, bool system)
 {
-    return system ? mg_sprintf(G_SYSTEM_LIB "%s", name) :
-                    mg_sprintf("/data/app/%s-1/lib/" G_LIB_ISA "/%s", g_package, name);
+    return system ? mg_sprintf(MG_SYSTEM_LIB_DIR "/%s", name) : mg_sprintf("/data/app/%s-1/lib/" MG_GUEST_ISA "/%s", g_package, name);
 }
 
-static int maps_one(mg_addr bias, const char *path, const void *phdr, unsigned phnum, void *user)
+/*
+ * A loaded library's segments, as the kernel's maps has them: addresses of eight hex digits at least, as many as they take,
+ * and the library's path (mg_ld_lib_path). They were all named the app's: Zona (package 573) looks in maps for libraries in
+ * its folder that its APK does not have, called Android's eight "EXTRA .SO FOUND", and was then served the same decoy video
+ * for every film.
+ */
+static u32 path_hash(const char *s);
+
+static int maps_one(mg_addr bias, const char *name, const void *phdr, unsigned phnum, void *user)
 {
-    maps_out *o = (maps_out *)user;
-    textbuf *t = o->t;
+    map_list *l = (map_list *)user;
     const ElfW(Phdr) *ph = (const ElfW(Phdr) *)phdr;
+    const mg_lib *lib = NULL;
+    char *path;
+    mg_addr rlo = 0, rhi = 0;
     unsigned i;
+    for (i = 0; i < phnum && !lib; i++)
+        if (ph[i].p_type == PT_LOAD) lib = mg_ld_lib_of((const void *)(bias + (mg_addr)ph[i].p_vaddr));
+    /* (A library's path as its loader names it: the system's lib folder's, the linker's /system/bin/linker, an app's file's.) */
+    path = lib ? mg_strdup(mg_ld_lib_path((mg_lib *)lib)) : mg_fs_lib_path(name, false);
+    /* Its RELRO, made read-only once relocated (ld/mg_ld.c, seal_protect: the whole pages inside it), [rlo, rhi). */
+    for (i = 0; i < phnum; i++)
+        if (ph[i].p_type == PT_GNU_RELRO) {
+            rlo = (mg_addr)MG_ALIGN_UP(ph[i].p_vaddr, MG_PAGE);
+            rhi = (mg_addr)MG_ALIGN_DOWN(ph[i].p_vaddr + ph[i].p_memsz, MG_PAGE);
+        }
     for (i = 0; i < phnum; i++) {
-        mg_addr lo, hi;
+        mg_addr lo, hi, off;
+        char perms[5];
         if (ph[i].p_type != PT_LOAD) continue;
         lo = (mg_addr)MG_ALIGN_DOWN(ph[i].p_vaddr, MG_PAGE);
         hi = (mg_addr)MG_ALIGN_UP(ph[i].p_vaddr + ph[i].p_memsz, MG_PAGE);
-        tb_add(t, "%08llx-%08llx %c%c%cp %08llx 103:01 %u ", (unsigned long long)(bias + lo), (unsigned long long)(bias + hi), (ph[i].p_flags & PF_R) ? 'r' : '-',
-               (ph[i].p_flags & PF_W) ? 'w' : '-', (ph[i].p_flags & PF_X) ? 'x' : '-', (unsigned long long)MG_ALIGN_DOWN(ph[i].p_offset, MG_PAGE), 1000 + i);
-        tb_add(t, "%s\n", path);
-        if (o->details) smaps_details(t, (u32)(hi - lo), (int)ph[i].p_flags);
+        off = (mg_addr)MG_ALIGN_DOWN(ph[i].p_offset, MG_PAGE);
+        perms[0] = (ph[i].p_flags & PF_R) ? 'r' : '-';
+        perms[1] = (ph[i].p_flags & PF_W) ? 'w' : '-';
+        perms[2] = (ph[i].p_flags & PF_X) ? 'x' : '-';
+        perms[3] = 'p';
+        perms[4] = 0;
+        /*
+         * A writable segment's RELRO is its own line, r--p, as Android's maps shows it once the linker has protected it
+         * (the system's libc.so's whole data is RELRO: its GOT).
+         */
+        if ((ph[i].p_flags & PF_W) && rlo < rhi && rlo <= lo && rhi > lo) {
+            mg_addr end = rhi < hi ? rhi : hi;
+            map_add(l, (u64)(bias + lo), (u64)(bias + end), "r--p", (u64)off, path_hash(path), mg_strdup(path));
+            off += end - lo;
+            lo = end;
+            if (lo >= hi) continue;
+        }
+        /* (The segments of one file are of one inode.) */
+        map_add(l, (u64)(bias + lo), (u64)(bias + hi), perms, (u64)off, path_hash(path), mg_strdup(path));
     }
+    free(path);
     return 0;
-}
-
-static const char *proc_comm(void)
-{
-    size_t n = strlen(g_package);
-    return n > 15 && strchr(g_package, '.') && !strchr(g_package, '@') ? g_package + n - 15 : g_package;
-}
-
-static void proc_self_stat(textbuf *t)
-{
-    const mg_addr stack = mg_bionic_initial_stack();
-    const char *arg0 = mg_bionic_initial_argv()[0];
-    const mg_addr args_end = (mg_addr)arg0 + strlen(arg0) + 1;
-    const u64 rss = mg_mem_usage();
-    mg_addr start = 0, end = 0;
-    int pid, ppid;
-    if (mg_ld_executable_info(&start, NULL, NULL, NULL)) end = start + MG_PAGE;
-    mg_bionic_process_ids(&pid, &ppid);
-    tb_add(t, "%d (%.15s) R %d %d %d 0 -1 0 0 0 0 0", pid, proc_comm(), ppid, pid, pid);  /* 1..13 */
-    tb_add(t, " %llu 0 0 0 20 0 1 0 %llu %llu %llu %llu",                                 /* 14..25 */
-           (unsigned long long)(mg_process_cpu_ns() / 10000000ull),
-           (unsigned long long)(mg_bionic_process_start_ns() / 10000000ull), (unsigned long long)rss,
-           (unsigned long long)(rss / MG_PAGE), (unsigned long long)(MG_GUEST_LP64 ? ~0ull : 0xffffffffull));
-    tb_add(t, " %llu %llu %llu 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0",                        /* 26..44 */
-           (unsigned long long)start, (unsigned long long)end, (unsigned long long)stack);
-    tb_add(t, " 0 0 0 %llu %llu %llu %llu 0\n",                                            /* 45..52 */
-           (unsigned long long)(mg_addr)arg0, (unsigned long long)args_end,
-           (unsigned long long)args_end, (unsigned long long)args_end);
 }
 
 static int g_open(const char *path, int flags, int mode);
 static int g_close(int fd);
+static int g_open_said(const char *path, int flags, int mode);
 
 /*
  * The app's APK as maps shows it on Android, where the runtime maps its base.apk to read its resources and code: the first
- * 64 KB of it, mapped read-only and shared (a view of the file) the first time maps is read, and kept. Zona looks for the
- * APK's path in such a line to check its signature, and with none ("apkPath = ", "isGoodApk = 0") took itself for tampered.
+ * 64 KB of it, mapped read-only and shared (a view of the file) the first time maps is read, and kept: a mapping of the
+ * app's own (mg_mmap_files) from then on. Zona looks for the APK's path in such a line to check its signature, and with
+ * none ("apkPath = ", "isGoodApk = 0") took itself for tampered.
  */
-static void maps_apk(textbuf *t, bool details)
+static void maps_apk(void)
 {
     static volatile i32 state;                     /* 0 not tried, 1 being mapped, 2 done */
-    static void *at;
     if (mg_atomic_cas(&state, 0, 1) == 0) {
         char *path = mg_sprintf("/data/app/%s-1/base.apk", g_package);
         int fd = g_open(path, 0 /* O_RDONLY */, 0);
         if (fd >= 0) {
-            void *p = mg_g_mmap2(NULL, 65536, 1 /* PROT_READ */, 1 /* MAP_SHARED */, fd, 0);
-            if (p && p != (void *)(mg_addr)-1) at = p;
+            mg_g_mmap2(NULL, 65536, 1 /* PROT_READ */, 1 /* MAP_SHARED */, fd, 0);
             g_close(fd);
         }
         free(path);
         mg_atomic_xchg(&state, 2);
     }
-    if (state != 2 || !at) return;
-    tb_add(t, "%08llx-%08llx r--s 00000000 103:01 999 /data/app/%s-1/base.apk\n", (unsigned long long)(mg_addr)at,
-           (unsigned long long)((mg_addr)at + 65536), g_package);
-    if (details) smaps_details(t, 65536, PF_R);
+}
+
+static int map_order(const void *a, const void *b)
+{
+    const map_entry *x = (const map_entry *)a, *y = (const map_entry *)b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+/* The runtime's memory listed as a system library's (mg_fs_maps_add_system): made at the runtime's start, never taken out. */
+typedef struct maps_system {
+    mg_addr lo, hi;
+    const char *name;
+    const char *perms;
+} maps_system;
+static maps_system g_maps_system[8];
+static volatile i32 g_nmaps_system;
+
+static void maps_add_system(const void *lo, const void *hi, const char *name, const char *perms)
+{
+    i32 n = g_nmaps_system;
+    if (n >= (i32)MG_COUNT(g_maps_system) || !lo || hi <= lo) return;
+    g_maps_system[n].lo = (mg_addr)MG_ALIGN_DOWN((mg_addr)lo, MG_PAGE);
+    g_maps_system[n].hi = (mg_addr)MG_ALIGN_UP((mg_addr)hi, MG_PAGE);
+    g_maps_system[n].name = name;
+    g_maps_system[n].perms = perms;
+    mg_atomic_xchg(&g_nmaps_system, n + 1);
+}
+
+void mg_fs_maps_add_system(const void *lo, const void *hi, const char *name) { maps_add_system(lo, hi, name, "r--p"); }
+void mg_fs_maps_add_system_code(const void *lo, const void *hi, const char *name) { maps_add_system(lo, hi, name, "r-xp"); }
+/* The lines of `name` added so, gone from maps: the runtime's own memory that a library file of its name has taken over
+   (libart.so's: jni/mg_jni.c, mg_jni_runtime_tables). */
+void mg_fs_maps_drop_system(const char *name)
+{
+    i32 i;
+    for (i = 0; i < g_nmaps_system; i++)
+        if (g_maps_system[i].name && !strcmp(g_maps_system[i].name, name)) g_maps_system[i].name = NULL;
+}
+
+/* The mappings of files there are, in the order of their addresses (see map_entry). */
+static void maps_collect(map_list *l)
+{
+    mg_mmap_file *files;
+    u32 n = 0, i;
+    memset(l, 0, sizeof(*l));
+    maps_apk();
+    {
+        /* The executable, app_process, where its image is (ld/mg_ld_debug.c), mapped from the file of that name (synthetic()). */
+        mg_addr lo = 0, hi = 0;
+        if (mg_ld_exe_phdr(NULL, NULL, &lo, &hi) && hi > lo) map_add(l, (u64)lo, (u64)hi, "r-xp", 0, path_hash(EXE_PATH), mg_strdup(EXE_PATH));
+    }
+    mg_ld_iterate(maps_one, l);
+    files = mg_mmap_files(&n);
+    for (i = 0; i < n; i++) {
+        char perms[5];
+        perms[0] = (files[i].prot & 1) ? 'r' : '-';
+        perms[1] = (files[i].prot & 2) ? 'w' : '-';
+        perms[2] = (files[i].prot & 4) ? 'x' : '-';
+        perms[3] = files[i].shared ? 's' : 'p';
+        perms[4] = 0;
+        map_add(l, (u64)files[i].lo, (u64)files[i].hi, perms, files[i].offset, files[i].ino, files[i].path);
+        files[i].path = NULL;
+    }
+    mg_mmap_files_free(files, n);
+    /*
+     * The runtime's memory Android has in a library of its own: the JNI function table, which is libart.so's on Android
+     * (art::gJniNativeInterface, in its RELRO, r--p), each thread's JNIEnv pointing to it. Discord Phoenix's runtime finds
+     * the table's page in maps to make it writable and patch it, and with no line there said "JNI table patch failed:
+     * 0x1119000 is not in any mapping" (0.1.0.758). The page is the core's own (mprotect leaves it as it is and says it
+     * did, bionic/mg_libc_mem.c), at an offset into the file past its ELF header's page, as a RELRO is.
+     */
+    for (i = 0; i < (u32)g_nmaps_system; i++) {
+        const maps_system *m = &g_maps_system[i];
+        u32 k;
+        bool overlaps = false;
+        char *path;
+        if (!m->name) continue;                    /* (dropped: mg_fs_maps_drop_system) */
+        for (k = 0; k < l->n && !overlaps; k++) overlaps = l->e[k].lo < (u64)m->hi && (u64)m->lo < l->e[k].hi;
+        if (overlaps) continue;
+        path = mg_fs_lib_path(m->name, true);
+        map_add(l, (u64)m->lo, (u64)m->hi, m->perms, 0x400000u + ((u64)m->lo & 0xff000u), path_hash(path), path);
+    }
+    if (l->n > 1) qsort(l->e, l->n, sizeof(*l->e), map_order);
+}
+
+/* maps, or smaps (`details`): each mapping, and in smaps its sizes after it, as Linux writes them. */
+static void maps_text(textbuf *t, bool details)
+{
+    map_list l;
+    u32 i;
+    maps_collect(&l);
+    for (i = 0; i < l.n; i++) {
+        const map_entry *e = &l.e[i];
+        tb_add(t, "%08llx-%08llx %s %08llx 103:01 %u %s\n", (unsigned long long)e->lo, (unsigned long long)e->hi, e->perms,
+               (unsigned long long)e->offset, (unsigned)e->ino, e->path);
+        if (details)
+            smaps_details(t, (u32)(e->hi - e->lo), (e->perms[0] == 'r' ? PF_R : 0) | (e->perms[1] == 'w' ? PF_W : 0) | (e->perms[2] == 'x' ? PF_X : 0));
+    }
+    map_list_free(&l);
+}
+
+/*
+ * /proc/self/map_files, as Linux 4.4 (Android 9's) has it for an app: a directory (dr-x------) with a symbolic link for each
+ * mapping of a file in maps, named by its start and end in hex with no leading zeros ("7f0a1000-7f0a3000"); readlink of
+ * one says the file's path, lstat says a link (lr--------, lrw------- for a mapping that may be written: Linux's is the
+ * file's open mode, which is not kept here); following one -- stat, open, access -- needs CAP_SYS_ADMIN, which an app
+ * has not: EPERM. A name
+ * that is no mapping's is not there. Knowunity's and DevCheck's protection, Google Play's PairIP (libpairipcore.so), lists
+ * the directory as it starts, after it has mapped its own APK and read maps; it was not there at all (ENOENT), and the
+ * app ended in a fault in the library right after (package 758, a Lumia 650; issue 20).
+ */
+#define MAP_FILES "/proc/self/map_files"
+#define MAP_FILES_LEN 20
+
+static bool map_hex(const char **p, u64 *v)
+{
+    const char *s = *p;
+    u64 x = 0;
+    int digits = 0;
+    for (;; s++, digits++) {
+        int d = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 : *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : -1;
+        if (d < 0 || digits > 16) break;
+        x = x * 16 + (u64)d;
+    }
+    if (!digits) return false;
+    *p = s;
+    *v = x;
+    return true;
+}
+
+/*
+ * What a normalized path is in /proc/self/map_files: -1 not in it, 0 nothing there (ENOENT), 1 the directory, 2 a mapping's
+ * link, whose entry (its path the caller's, with map_list_free) is in `*out` when it is not NULL.
+ */
+static int map_files_what(const char *g, map_entry *out)
+{
+    const char *p;
+    u64 lo, hi;
+    map_list l;
+    u32 i;
+    int what = 0;
+    if (strncmp(g, MAP_FILES, MAP_FILES_LEN) || (g[MAP_FILES_LEN] && g[MAP_FILES_LEN] != '/')) return -1;
+    if (!g[MAP_FILES_LEN]) return 1;
+    p = g + MAP_FILES_LEN + 1;
+    if (!map_hex(&p, &lo) || *p++ != '-' || !map_hex(&p, &hi) || *p) return 0;
+    maps_collect(&l);
+    for (i = 0; i < l.n && !what; i++) {
+        if (l.e[i].lo != lo || l.e[i].hi != hi) continue;
+        what = 2;
+        if (out) {
+            *out = l.e[i];
+            l.e[i].path = NULL;
+        }
+    }
+    map_list_free(&l);
+    return what;
+}
+
+/* The directory's entries, after "." and "..": each mapping's, a link (DT_LNK). */
+static void map_files_list(void (*add)(const char *name, void *user), void *user)
+{
+    map_list l;
+    u32 i;
+    maps_collect(&l);
+    for (i = 0; i < l.n; i++) {
+        char name[48];
+        /* (Two mappings of one range are one entry: Linux has one mapping there.) */
+        if (i && l.e[i].lo == l.e[i - 1].lo && l.e[i].hi == l.e[i - 1].hi) continue;
+        snprintf(name, sizeof(name), "%llx-%llx", (unsigned long long)l.e[i].lo, (unsigned long long)l.e[i].hi);
+        add(name, user);
+    }
+    map_list_free(&l);
 }
 
 /*
  * The command line Chromium-based apps (Brave and its kind) read at start. Renderer and GPU run as Android services in
- * processes of their own, which this platform cannot start: in a single process the renderer runs on threads of the
- * browser's, and the GPU too.
+ * processes of their own: in a single process the renderer runs on threads of the browser's, and the GPU too.
+ *
+ * Google's Chrome has its renderer in a process of its own (chrome_itself): an isolated service bound by
+ * bindIsolatedService, which runs here as a process of the app's own (megler.Processes.instance) with a copy of its own of
+ * libchrome.so. Chrome 158 does not support a single process -- its renderer, on a thread of the browser's, ended at a CHECK
+ * that the process is a renderer's ("type") as it registered its URL schemes. Its GPU stays on a thread of the browser's,
+ * and one renderer process serves every tab: each copy of libchrome.so is 100 MB of the 2 GB of addresses a process has on
+ * the phone, which have room for two beside the rest and hardly for a third.
+ *
+ * And no site of its own process: --disable-site-isolation-trials, the partial site isolation Android's Chrome leaves out
+ * on a phone under 1900 MB. On the HP Elite x3 (3.2 GB) Chrome locked its renderer to a site that sent
+ * Cross-Origin-Opener-Policy (Google's search, DuckDuckGo's) or where a password was typed, and the limit of one renderer
+ * gives way to that lock: the next site had a process started for it past the limit, whose copy of libchrome.so found no
+ * 101 MB of addresses left in one piece (0.1.0.794: browserbench.org from DuckDuckGo's results, "no address space for 101
+ * MB", 395 MB free, the largest stretch 40) and never showed. Every app's processes share one 2 GB of addresses here, less
+ * than such a phone's Chrome counts on.
+ *
+ * And Chrome is told it runs on a low-end phone (--enable-low-end-device-mode: base's SysInfo::IsLowEndDevice and the Java
+ * SysUtils.isLowEndDevice say so): it keeps less memory, its GPU's too. Its GPU lost its context on 0.1.0.793-794 when a
+ * texture found no room at about 1 GB in use. Only Chrome is told: other apps hear what the phone is (the owner's choice,
+ * 2026-11-24).
+ *
+ * On a 64-bit Megler (ARM64, x64: Windows 10 Mobile's ARM64 builds, a PC) every Chromium-based app has its renderer in a
+ * process of its own so (chromium_processes), with Chrome's --in-process-gpu, --renderer-process-limit=1 and
+ * --disable-site-isolation-trials but not its low-end mode: its addresses are no limit there, and a single process fails
+ * Chromium's own checks. Microsoft Edge's renderer, on a thread of the browser's, added an observer to a registry of the
+ * browser's as its first navigation committed (RenderFrameImpl::DidCommitNavigation, a function-local static's first use),
+ * and Chromium's ObserverList::AddObserver checked that it was the registry's own sequence: brk at libchrome.so+0x6d5b5f8
+ * (Lumia 950 XL, 0.1.0.817). The flag chromium-single-process keeps such an app in one process; a 32-bit Megler keeps
+ * every one but Chrome there, for its 2 GB of addresses.
+ *
+ * And its GPU's rasterization draws no paths multisampled (--gpu-rasterization-msaa-sample-count=0: Skia's coverage
+ * antialiasing instead, as Chrome has where the GPU does no MSAA). Speedometer's charts had it make renderbuffers of four
+ * samples for every path and canvas -- 128x128, 512x16, a canvas of 1472x608 and its stencil, each four times its pixels --
+ * and Direct3D's memory grew by 150 MB in four minutes, in the addresses Chrome ran out of (HP Elite x3, 0.1.0.802). The flag
+ * chrome-msaa leaves it to Chrome, as before 0.1.0.804.
  */
 #define CHROME_COMMAND_LINE "/data/local/chrome-command-line"
+
+static bool chrome_itself(void)
+{
+    return !strcmp(g_package, "com.android.chrome") || !strcmp(g_package, "com.chrome.beta") || !strcmp(g_package, "com.chrome.dev")
+        || !strcmp(g_package, "com.chrome.canary");
+}
+
+/* Whether the app's Chromium has its renderer in a process of its own (above): Chrome's always; on a 64-bit Megler every one's. */
+static bool chromium_processes(void)
+{
+    if (chrome_itself()) return true;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    return !mg_flag("chromium-single-process");
+#else
+    return false;
+#endif
+}
 
 /*
  * The kernel's UUIDs, as text: /proc/sys/kernel/random/boot_id, one for as long as the phone has been up (made from the
@@ -925,10 +1354,66 @@ static void kernel_uuid(textbuf *t, bool boot)
            b[11], b[12], b[13], b[14], b[15]);
 }
 
+/* A made-up file's mode: the executable's as Android's (-rwxr-xr-x), the others' read-only. */
+static unsigned synthetic_mode(const char *g) { return !strcmp(g, EXE_PATH) || !strcmp(g, "/proc/self/exe") ? 0755u : 0444u; }
+
+/*
+ * The process's threads as /proc/self/task lists them: each guest thread of the calling thread's process (the app's other
+ * processes are theirs: mg_bionic_process_pid of its scope; the app's own is 4242) that has not ended, by the id gettid()
+ * gives it, with its name.
+ */
+typedef struct task_list {
+    i32 pid;
+    i32 tids[512];
+    char names[512][16];
+    int n;
+} task_list;
+
+static i32 process_of_scope(int scope)
+{
+    i32 pid = scope ? mg_bionic_process_pid(scope) : 0;
+    return pid ? pid : 4242;
+}
+
+static void task_one(mg_gthread *t, void *user)
+{
+    task_list *l = (task_list *)user;
+    if (l->n >= (int)MG_COUNT(l->tids) || t->exited || process_of_scope(t->ld_scope) != l->pid) return;
+    l->tids[l->n] = t->tid;
+    mg_strlcpy(l->names[l->n], t->name, sizeof(l->names[0]));
+    l->n++;
+}
+
+static task_list *process_tasks(void)
+{
+    task_list *l = (task_list *)mg_alloc(sizeof(*l));
+    memset(l, 0, sizeof(*l));
+    l->pid = process_of_scope(mg_ld_scope());
+    mg_gthreads_each(task_one, l);
+    return l;
+}
+
+/* "/proc/self/task/<tid>" (and what follows it, in *rest): the thread's index in `l`, -1 where the path names none of them. */
+static int task_of(const task_list *l, const char *g, const char **rest)
+{
+    const char *p = g + 16;
+    i32 tid = 0;
+    int i;
+    if (strncmp(g, "/proc/self/task/", 16) || *p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') tid = tid * 10 + (*p++ - '0');
+    if (*p && *p != '/') return -1;
+    for (i = 0; i < l->n; i++)
+        if (l->tids[i] == tid) {
+            if (rest) *rest = p;
+            return i;
+        }
+    return -1;
+}
+
 /* Whether a path is one of the files synthetic() makes up. */
 static bool is_synthetic(const char *g)
 {
-    return !strncmp(g, "/proc/", 6) || !strncmp(g, "/sys/", 5) || !strcmp(g, CHROME_COMMAND_LINE);
+    return !strncmp(g, "/proc/", 6) || !strncmp(g, "/sys/", 5) || !strcmp(g, CHROME_COMMAND_LINE) || !strcmp(g, EXE_PATH);
 }
 
 /*
@@ -1046,12 +1531,75 @@ static void cpu_mask(textbuf *t, int from, int to, int cpus)
     }
 }
 
+/*
+ * The process's sizes in bytes as /proc/self/status, statm and stat say them to the process that reads them: what it has
+ * resident, and of that what is shared (files' pages and shared memory, which its private footprint leaves out). Every
+ * process of the app is one process here, whose memory Windows counts as one. An isolated process -- Chrome's renderer,
+ * whose native code has a scope of the linker's own -- has what its own copies of the libraries hold and what their code
+ * mapped (mg_mem_scope_usage); the app's own process the rest of Windows' count. Chrome's renderer had read the whole of it
+ * for its own from the statm 0.1.0.804 added, 850 MB, and paused its page as one that used too much memory: Speedometer's
+ * Start Test did nothing, and a page opened next stayed black (HP Elite x3, 0.1.0.806). The flag statm-whole gives every
+ * process the whole again. The scope the sizes are of, 0 for the app's own process.
+ */
+static int process_sizes(u64 *resident, u64 *shared)
+{
+    const int scope = mg_ld_scope();
+    const bool whole = mg_flag("statm-whole");
+    u64 own, views, others = 0;
+    int k;
+    if (!whole && scope > 0 && scope < MG_LD_MAX_SCOPES && mg_bionic_process_pid(scope)) {
+        mg_mem_scope_usage(scope, &own, &views);
+        *shared = views + mg_ld_scope_bytes(scope);
+        *resident = own + *shared;
+        return scope;
+    }
+    *resident = mg_mem_usage();
+    *shared = 0;
+    if (whole) return 0;
+    for (k = 1; k < MG_LD_MAX_SCOPES; k++) {
+        if (!mg_bionic_process_pid(k)) continue;
+        mg_mem_scope_usage(k, &own, &views);
+        others += own;
+    }
+    /* (A quarter of the count at least: what is counted for the others is Windows' too, but asked at another moment.) */
+    *resident = others < *resident - *resident / 4 ? *resident - others : *resident / 4;
+    return 0;
+}
+
+static u32 process_rss_kb(void)
+{
+    u64 resident, shared;
+    process_sizes(&resident, &shared);
+    return (u32)(resident >> 10);
+}
+
 static char *synthetic(const char *g, size_t *size)
 {
     textbuf t;
     const char *rest;
-    int cpus = mg_cpu_count(), i;
+    int cpus = mg_cpu_count(), i, threads = 1;
+    /* A thread's own files, /proc/self/task/<tid>/comm, status and stat: the process's, with the thread's id and name. */
+    i32 task_tid = 0;
+    char task_name[16], leaf[40];
+    task_name[0] = 0;
     memset(&t, 0, sizeof(t));
+    /* (The list only for the files that say the threads: walking them is not for every read of maps.) */
+    if (!strncmp(g, "/proc/self/task/", 16) || !strcmp(g, "/proc/self/status") || !strcmp(g, "/proc/self/stat")) {
+        task_list *l = process_tasks();
+        int k = task_of(l, g, &rest);
+        threads = l->n ? l->n : 1;
+        if (!strncmp(g, "/proc/self/task/", 16)) {
+            if (k < 0 || !*rest || strlen(rest) >= sizeof(leaf) - 10) {
+                free(l);
+                return NULL;
+            }
+            task_tid = l->tids[k];
+            mg_strlcpy(task_name, l->names[k], sizeof(task_name));
+            snprintf(leaf, sizeof(leaf), "/proc/self%s", rest);
+            g = leaf;
+        }
+        free(l);
+    }
     if (!strcmp(g, "/proc/cpuinfo")) {
         /* The processor's own, as Linux's file for it says it: what an app chooses its code by (NEON, sse4_2, asimd). */
 #if MG_ARCH_X86_64 || MG_ARCH_X86
@@ -1088,13 +1636,10 @@ static char *synthetic(const char *g, size_t *size)
                    "SwapTotal:      0 kB\nSwapFree:       0 kB\n",
                (unsigned)(limit >> 10), (unsigned)((limit > used ? limit - used : 0) >> 10), (unsigned)((limit > used ? limit - used : 0) >> 10));
     } else if (!strcmp(g, "/proc/self/maps") || !strcmp(g, "/proc/self/smaps")) {
-        maps_out o;
-        o.t = &t;
-        o.details = g[11] == 's';
-        maps_apk(&t, o.details);
-        mg_ld_iterate(maps_one, &o);
+        const bool details = g[11] == 's';
+        maps_text(&t, details);
         /* (With no library loaded yet, smaps still says the page size, of a region of the app's heap.) */
-        if (o.details && !t.n) {
+        if (details && !t.n) {
             tb_add(&t, "10000000-10001000 rw-p 00000000 00:00 0 [anon:libc_malloc]\n");
             smaps_details(&t, MG_PAGE, PF_R | PF_W);
         }
@@ -1112,46 +1657,128 @@ static char *synthetic(const char *g, size_t *size)
         memcpy(t.s, words, n * sizeof(gulong));
         t.n = n * sizeof(gulong);
     } else if (!strcmp(g, "/proc/self/cmdline")) {
-        tb_add(&t, "%s", g_package);
+        tb_add(&t, "%s", process_name());
         t.n++;                 /* the terminating NUL is part of the file */
-    } else if (!strcmp(g, "/proc/self/statm")) {
-        /* The process's sizes in pages, the kernel's seven: size, resident, shared, text, lib (0 since Linux 2.6), data and
-           dirty (0 likewise), as status says them in kilobytes (VmExe 20 kB: 5 pages). 2GIS's updater reads it. */
-        const u32 pages = (u32)(mg_mem_usage() >> 12);
-        tb_add(&t, "%u %u 0 5 0 %u 0\n", pages, pages, pages);
-    } else if (!strcmp(g, "/proc/self/stat")) {
-        proc_self_stat(&t);
     } else if (!strcmp(g, "/proc/self/status")) {
         /* The memory lines as the kernel writes them: what the process uses (Windows' count of it) is its resident and
            anonymous size, and its high-water mark the most it has been seen to use. Google Play services' memory metric
            reads VmHWM, and "failed to find: VmHWM" when it was not there (package 576). */
-        static volatile u32 hwm_kb;
-        u32 rss = (u32)(mg_mem_usage() >> 10), hwm;
-        int pid, ppid;
-        if (rss > hwm_kb) hwm_kb = rss;
-        hwm = hwm_kb > rss ? hwm_kb : rss;
-        mg_bionic_process_ids(&pid, &ppid);
-        tb_add(&t, "Name:\t%.15s\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t10100\t10100\t10100\t10100\n"
-                   "Gid:\t10100\t10100\t10100\t10100\n", proc_comm(), pid, pid, ppid);
+        static volatile u32 hwm_kb[MG_LD_MAX_SCOPES];
+        u64 resident, shared;
+        const int slot = process_sizes(&resident, &shared);
+        u32 rss = (u32)(resident >> 10), file = (u32)(shared >> 10), hwm;
+        char *comm = task_name[0] ? mg_strdup(task_name) : comm_name();
+        if (file > rss) file = rss;
+        if (rss > hwm_kb[slot]) hwm_kb[slot] = rss;
+        hwm = hwm_kb[slot] > rss ? hwm_kb[slot] : rss;
+        /* Every line Android 9's kernel (4.4) writes, in its order: an app's groups (inet, everybody, its cache's and its
+           shared group), the namespaces' numbers, no capabilities, the system call filter every app has on Android 8 and
+           later (Seccomp 2), and all processors allowed. Google Play's PairIP (libpairipcore.so) reads the file as it
+           starts, with its maps and map_files. */
+        /* (The process's id: 4242, or that of the app's other process whose code asks, as getpid answers there.) */
+        int me, parent;
+        mg_bionic_process_ids(&me, &parent);
+        tb_add(&t, "Name:\t%s\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t10100\t10100\t10100\t10100\n"
+                   "Gid:\t10100\t10100\t10100\t10100\nFDSize:\t256\nGroups:\t3003 9997 20100 50100 \nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
+                   "NSsid:\t%d\n", comm, me, task_tid ? (int)task_tid : me, parent, me, task_tid ? (int)task_tid : me, me, me);
+        free(comm);
         tb_add(&t, "VmPeak:\t%8u kB\nVmSize:\t%8u kB\nVmLck:\t%8u kB\nVmPin:\t%8u kB\nVmHWM:\t%8u kB\nVmRSS:\t%8u kB\n"
                    "RssAnon:\t%8u kB\nRssFile:\t%8u kB\nRssShmem:\t%8u kB\nVmData:\t%8u kB\nVmStk:\t%8u kB\nVmExe:\t%8u kB\n"
-                   "VmLib:\t%8u kB\nVmPTE:\t%8u kB\nVmPMD:\t%8u kB\nVmSwap:\t%8u kB\nThreads:\t1\n",
-               hwm, rss, 0u, 0u, hwm, rss, rss, 0u, 0u, rss, 136u, 20u, 0u, 0u, 0u, 0u);
+                   "VmLib:\t%8u kB\nVmPTE:\t%8u kB\nVmPMD:\t%8u kB\nVmSwap:\t%8u kB\nThreads:\t%d\n",
+               hwm, rss, 0u, 0u, hwm, rss, rss - file, file, 0u, rss - file, 136u, 20u, 0u, 0u, 0u, 0u, threads);
+        tb_add(&t, "SigQ:\t0/13342\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n"
+                   "SigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"
+                   "CapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nSeccomp:\t2\n");
+        tb_add(&t, "Cpus_allowed:\t%x\nCpus_allowed_list:\t", cpus >= 32 ? 0xFFFFFFFFu : (1u << cpus) - 1u);
+        cpu_list(&t, cpus);
+        tb_add(&t, "Mems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t100\nnonvoluntary_ctxt_switches:\t10\n");
+    } else if (!strcmp(g, "/proc/self/statm")) {
+        /*
+         * The process's sizes in pages, the kernel's seven: size, resident, shared, text, lib (0 since Linux 2.6), data and
+         * dirty (0 likewise), as status says them in kilobytes. 2GIS's updater reads it (QtAppCoreUtil's SystemInformationCore)
+         * and logged it missing just before it aborted (HP Elite x3, 0.1.0.803). The process's own (process_sizes).
+         */
+        u64 resident, shared;
+        u32 pages, shared_pages;
+        process_sizes(&resident, &shared);
+        pages = (u32)(resident >> 12);
+        shared_pages = (u32)(shared >> 12);
+        if (shared_pages > pages) shared_pages = pages;
+        tb_add(&t, "%u %u %u 34 0 %u 0\n", pages, pages, shared_pages, pages - shared_pages);
+    } else if (!strcmp(g, "/proc/self/stat")) {
+        /*
+         * The process's line, the kernel's 52 fields: its number, its name in parentheses (the main thread's, as status
+         * says it), state, parent, group and session as getppid, getpgrp and getsid answer them, its processor time in
+         * ticks of 100 a second (all of it user time: Windows' count is one), its start after the boot, its sizes as
+         * status says them, and the executable's and the first stack's places: the code's span (startcode, endcode, and
+         * the data's and the heap's start after it), the first stack (startstack: argc, then argv, envp and the auxiliary
+         * vector, bionic/mg_libc_misc.c), argv's strings and envp's (none).
+         * Mir Pay's protection library (libgp.so) opens it as its first act, takes startstack for its way to the auxiliary
+         * vector and on to the linker's list of libraries (ld/mg_ld_debug.c), and read through null when the file was not
+         * there (package 759).
+         */
+        mg_addr code_lo = 0, code_hi = 0, stack = mg_bionic_initial_stack();
+        const char *arg0 = ((char **)(void *)(stack + sizeof(mg_addr)))[0];
+        mg_addr args_lo = (mg_addr)arg0, args_hi = args_lo + strlen(arg0) + 1;
+        u64 cpu = mg_process_cpu_ns() / 10000000ull, start = mg_time_process_start_ns() / 10000000ull;
+        u32 rss = process_rss_kb();
+        char *comm = task_name[0] ? mg_strdup(task_name) : comm_name();
+        mg_ld_exe_phdr(NULL, NULL, &code_lo, &code_hi);
+        int me, parent;
+        mg_bionic_process_ids(&me, &parent);
+        tb_add(&t, "%d (%s) R %d %d %d 0 -1 4194368 0 0 0 0 %llu 0 0 0 20 0 %d 0 %llu %llu %u %llu %llu %llu %llu 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 "
+                   "%llu %llu %llu %llu %llu %llu %llu 0\n",
+               task_tid ? (int)task_tid : me, comm, parent, me, me, (unsigned long long)cpu, threads, (unsigned long long)start, (unsigned long long)rss * 1024ull, rss / 4u,
+               (unsigned long long)(MG_GUEST_LP64 ? ~0ull : 0xFFFFFFFFull), (unsigned long long)code_lo, (unsigned long long)code_hi, (unsigned long long)stack,
+               (unsigned long long)code_hi, (unsigned long long)code_hi, (unsigned long long)code_hi, (unsigned long long)args_lo,
+               (unsigned long long)args_hi, (unsigned long long)args_hi, (unsigned long long)args_hi);
+        free(comm);
+    } else if (!strcmp(g, "/proc/self/comm")) {
+        /* The thread's name, the process's main thread's for the process (comm_name), as prctl and pthread_setname_np set it. */
+        char *comm = task_name[0] ? mg_strdup(task_name) : comm_name();
+        tb_add(&t, "%s\n", comm);
+        free(comm);
+    } else if (!strcmp(g, EXE_PATH) || !strcmp(g, "/proc/self/exe")) {
+        /*
+         * The executable, as a file: the image of app_process the process is shown to have (ld/mg_ld_debug.c), the bytes
+         * that maps says are mapped from it at its place -- its ELF header, program headers and dynamic section, as the
+         * file has them where Android's kernel mapped the real one. Code that finds the linker's list from the file reads
+         * them so: T-Bank's and Mir Pay's protection (their unpacked code) reads /proc/self/exe's link, opens the file,
+         * takes PT_DYNAMIC's distance from the first PT_LOAD, adds it to the file's first line in maps and looks there for
+         * DT_DEBUG. Neither the file nor the line was there, and the code read r_debug from a null it kept.
+         */
+        mg_addr lo = 0, hi = 0;
+        if (!mg_ld_exe_phdr(NULL, NULL, &lo, &hi) || hi <= lo) return NULL;
+        t.s = (char *)mg_realloc(NULL, (size_t)(hi - lo) + 1);
+        memcpy(t.s, (const void *)lo, (size_t)(hi - lo));
+        t.n = (size_t)(hi - lo);
     } else if (!strcmp(g, "/proc/stat")) {
         tb_add(&t, "cpu  100 0 100 10000 0 0 0 0 0 0\n");
         for (i = 0; i < cpus; i++) tb_add(&t, "cpu%d 100 0 100 10000 0 0 0 0 0 0\n", i);
     } else if (!strcmp(g, "/proc/sys/kernel/random/boot_id") || !strcmp(g, "/proc/sys/kernel/random/uuid")) {
         kernel_uuid(&t, !strcmp(g, "/proc/sys/kernel/random/boot_id"));
     } else if (!strcmp(g, "/proc/version")) {
+#if defined(__APPLE__)
+        tb_add(&t, "Linux version 4.4.0-megler (megler@ios) #1 SMP PREEMPT\n");
+#else
         tb_add(&t, "Linux version 4.4.0-megler (megler@w10m) #1 SMP PREEMPT\n");
+#endif
     } else if (!strcmp(g, "/sys/devices/system/cpu/possible") || !strcmp(g, "/sys/devices/system/cpu/present") ||
                !strcmp(g, "/sys/devices/system/cpu/online")) {
         cpu_list(&t, cpus);
     } else if (!strncmp(g, "/sys/devices/system/cpu/cpu", 27) && strstr(g, "/cpufreq/")) {
         const char *leaf = strrchr(g, '/') + 1;
-        if (atoi(g + 27) >= cpus) return NULL;
-        if (!strcmp(leaf, "cpuinfo_max_freq") || !strcmp(leaf, "scaling_max_freq") || !strcmp(leaf, "scaling_cur_freq")) tb_add(&t, "1800000\n");
-        else if (!strcmp(leaf, "cpuinfo_min_freq") || !strcmp(leaf, "scaling_min_freq")) tb_add(&t, "300000\n");
+        const int n = atoi(g + 27);
+        /*
+         * A big.LITTLE phone's, as a Snapdragon 820 has them (the Elite x3's: two Kryo cores at 1.59 GHz, two at 2.15): the
+         * first half of the cores little, the rest big. One frequency for every core left games that sort their cores by it
+         * with an empty group: Asphalt 9 took the first of its (hw.cpuLittleMask/hw.cpuBigMask) and read address 0.
+         */
+        const bool big = cpus < 2 || n >= cpus / 2;
+        if (n >= cpus) return NULL;
+        if (!strcmp(leaf, "cpuinfo_max_freq") || !strcmp(leaf, "scaling_max_freq") || !strcmp(leaf, "scaling_cur_freq"))
+            tb_add(&t, big ? "2150400\n" : "1593600\n");
+        else if (!strcmp(leaf, "cpuinfo_min_freq") || !strcmp(leaf, "scaling_min_freq")) tb_add(&t, "307200\n");
         /* (The governor of a frequency that is the highest there is at every read, as these leaves say this one is: the
            kernel's "performance", which keeps it there. CPU-Z shows the governor, and logged FileNotFoundException for it.) */
         else if (!strcmp(leaf, "scaling_governor")) tb_add(&t, "performance\n");
@@ -1171,7 +1798,11 @@ static char *synthetic(const char *g, size_t *size)
         else if (!strcmp(leaf, "physical_package_id")) tb_add(&t, "0\n");
         else return NULL;
     } else if (!strcmp(g, CHROME_COMMAND_LINE)) {
-        tb_add(&t, "chrome --single-process --in-process-gpu\n");
+        if (chrome_itself())
+            tb_add(&t, "chrome --in-process-gpu --renderer-process-limit=1 --disable-site-isolation-trials --enable-low-end-device-mode%s\n",
+                   mg_flag("chrome-msaa") ? "" : " --gpu-rasterization-msaa-sample-count=0");
+        else if (chromium_processes()) tb_add(&t, "chrome --in-process-gpu --renderer-process-limit=1 --disable-site-isolation-trials\n");
+        else tb_add(&t, "chrome --single-process --in-process-gpu\n");
     } else {
         return NULL;
     }
@@ -1181,7 +1812,8 @@ static char *synthetic(const char *g, size_t *size)
 
 /* ----------------------------------------------------- open descriptions */
 
-enum { OBJ_FILE = 1, OBJ_MEM, OBJ_NULL, OBJ_RANDOM, OBJ_PIPE_R, OBJ_PIPE_W, OBJ_EVENT, OBJ_LOG, OBJ_EPOLL, OBJ_DIRFD, OBJ_EXT, OBJ_TIMER, OBJ_INOTIFY, OBJ_FIFO };
+enum { OBJ_FILE = 1, OBJ_MEM, OBJ_NULL, OBJ_RANDOM, OBJ_PIPE_R, OBJ_PIPE_W, OBJ_EVENT, OBJ_LOG, OBJ_EPOLL, OBJ_DIRFD, OBJ_EXT, OBJ_TIMER, OBJ_INOTIFY,
+       OBJ_SIGNAL, OBJ_FIFO };
 
 #define PIPE_CAP 65536u
 
@@ -1214,6 +1846,7 @@ typedef struct gobj {
     char *path;                    /* guest path, for files and directories */
     const mg_lib *db_locker;        /* First caller image of a database lock; protected by g_io_lock. */
     bool db_sqlite, db_warned;
+    u32 ino;                       /* OBJ_FILE: its inode number (file_ino), its own for as long as it is open */
     u8 *mem;
     size_t mem_size;
     u64 pos;
@@ -1225,6 +1858,7 @@ typedef struct gobj {
     /* timerfd: when it next expires, on the monotonic clock (0: disarmed); its interval; the expirations not read yet */
     u64 timer_next, timer_interval, timer_ticks;
     int timer_clock;
+    u64 sig_mask;                  /* signalfd: its signals, bit n-1 for signal n (below) */
     char line[512];                /* a standard stream's unfinished line */
     u32 line_len;
     int log_level;
@@ -1237,6 +1871,7 @@ typedef struct gobj {
     bool shm;
     int shm_prot;
     int shm_seals;                 /* memfd's F_ADD_SEALS */
+    bool shm_written;              /* written, or mapped shared and writable, since it was made: else all zero (mg_fd_shm_zero) */
     /*
      * Its pages: a section of the host's (mg_section), of which every mmap is a view (mg_fd_shm_map), all the same memory,
      * as Linux's mappings of an ashmem region or a memfd are. `capacity` is what the section holds; NULL while the size is
@@ -1244,6 +1879,11 @@ typedef struct gobj {
      * (shm_copy). A view of its own took the region's size in address space once more while the descriptor was open:
      * Chromium in a single process maps each image it decodes twice, so that made three stretches of its size, and
      * Spotify's WebView ended out of memory on one of 126 MB with 135 MB the largest stretch free.
+     *
+     * Made only once something needs its pages (shm_section): a shared mapping of it, or a write. Until then it is all zero,
+     * which a private mapping or a read needs no section for. Windows charges a section's whole size to the commit as it is
+     * made, and ART makes each of its spaces an ashmem region it maps privately and closes at once: its 512 MB main space
+     * in dex2oat was 512 MB more for an instant beside the private mapping's own (Spotify's compile, 0.1.0.952, 574 MB).
      */
     mg_section *section;
     size_t capacity;
@@ -1351,9 +1991,145 @@ static void ino_destroy(struct gobj *o);
 
 #define MAX_FDS 1024
 static gobj *g_fds[MAX_FDS];
+/* Each descriptor's fdsan owner tag (android_fdsan_exchange_owner_tag, below g_close), 0 for none. */
+static u64 g_fd_tags[MAX_FDS];
 static u8 g_cloexec[MAX_FDS];
-static mg_lock g_io_lock = MG_LOCK_INIT;
+static u8 g_fork_fd_unavailable[MAX_FDS];
+/*
+ * The process each descriptor is its own: the linker scope of one of the app's other processes whose code made it, or was
+ * handed it (mg_fd_set_process: a ParcelFileDescriptor detached there), 0 for the app's own process. When such a process
+ * ends its own are closed (mg_fd_close_process), as the kernel closes a dead process's: the WebView's renderer in a process
+ * of its own, ended, kept its end of the Mojo channel open, and the browser, never told, waited for good on its
+ * synchronous compositor's call to it.
+ */
+static u8 g_fd_process[MAX_FDS];
+static void fd_made(int fd);
+static mg_lock g_io_lock = MG_LOCK_NAMED("the descriptors' lock");
 static bool g_io_inited;
+static u32 file_ino(const char *host_path);
+
+void mg_fd_fork_child(void)
+{
+    for (int fd = 0; fd < MAX_FDS; ++fd) {
+        const gobj *o = g_fds[fd];
+        if (!o || o->type == OBJ_FILE || o->type == OBJ_LOG || o->type == OBJ_NULL || o->type == OBJ_RANDOM) continue;
+        /* Keep the descriptor number reserved. The child may close it or overwrite it. */
+        g_fds[fd] = NULL;
+        g_fork_fd_unavailable[fd] = 1;
+    }
+}
+
+static int fd_lookup_error(int fd)
+{
+    int error;
+    if (fd < 0 || fd >= MAX_FDS) return GE_BADF;
+    mg_lock_acquire(&g_io_lock);
+    error = g_fork_fd_unavailable[fd] ? GE_OPNOTSUPP : GE_BADF;
+    mg_lock_release(&g_io_lock);
+    return error;
+}
+
+/*
+ * A file's execute bit, which Windows has nowhere to keep. Android makes an app's files without one (FileOutputStream's
+ * 0666 under the app's umask, 077), and access(X_OK) -- File.canExecute -- says no of such a file; here it said yes of
+ * every file there was, though stat never gave one an execute bit. Facebook's apps load a module they downloaded only
+ * when File.canWrite and File.canExecute say no of it and File.canRead yes: Messenger 586 on 0.1.0.734 made its language
+ * pack read-only (which works since 0.1.0.672) and still said "Downloaded module file must be read only: ... download.zip
+ * exists: true, read only:false / NoSplitFile" at every start, and the pack never loaded.
+ *
+ * What chmod gives a file -- its owner's execute bit, which is what access goes by for the app that owns it -- is kept
+ * here, by the file's path on the host, for as long as the process runs: a rename takes it along (a directory's renamed
+ * takes those of its files), an unlink drops it, and so does a file made anew at the path. A new start finds such a file
+ * as Android makes one, without. The files of the app's own library folder have one, as Android's package manager gives
+ * the libraries it puts there 0755. A directory has its own (0771): it may be searched.
+ */
+static mg_lock g_exec_lock = MG_LOCK_NAMED("exec's lock");
+static char **g_exec;
+static volatile i32 g_nexec;
+static i32 g_exec_cap;
+
+static i32 exec_find(const char *h)
+{
+    i32 i;
+    for (i = 0; i < g_nexec; i++) {
+        if (!strcmp(g_exec[i], h)) return i;
+    }
+    return -1;
+}
+
+static void exec_drop(i32 i)
+{
+    free(g_exec[i]);
+    g_exec[i] = g_exec[g_nexec - 1];
+    g_nexec = g_nexec - 1;
+}
+
+/* Whether the file at the host path `h` (not a directory's) has an execute bit. */
+static bool exec_bit(const char *h)
+{
+    bool yes;
+    if (g_lib_dir && !strncmp(h, g_lib_dir, strlen(g_lib_dir))) return true;
+    if (!g_nexec) return false;
+    mg_lock_acquire(&g_exec_lock);
+    yes = exec_find(h) >= 0;
+    mg_lock_release(&g_exec_lock);
+    return yes;
+}
+
+/* The file at the host path `h` given an execute bit, or its bit taken away (chmod; an unlink; a file made anew). */
+static void exec_set(const char *h, bool on)
+{
+    i32 i;
+    if (!on && !g_nexec) return;
+    mg_lock_acquire(&g_exec_lock);
+    i = exec_find(h);
+    if (on && i < 0) {
+        if (g_nexec == g_exec_cap) {
+            g_exec_cap = g_exec_cap ? g_exec_cap * 2 : 8;
+            g_exec = (char **)mg_realloc(g_exec, (size_t)g_exec_cap * sizeof(*g_exec));
+        }
+        g_exec[g_nexec] = mg_strdup(h);
+        g_nexec = g_nexec + 1;
+    } else if (!on && i >= 0) {
+        exec_drop(i);
+    }
+    mg_lock_release(&g_exec_lock);
+}
+
+/* The host path `a` renamed to `b`: what was at `b` is gone, and `a`'s bit goes along, and those of the files under `a`. */
+static void exec_renamed(const char *a, const char *b)
+{
+    size_t n = strlen(a);
+    i32 i;
+    if (!g_nexec || !strcmp(a, b)) return;
+    mg_lock_acquire(&g_exec_lock);
+    i = exec_find(b);
+    if (i >= 0) exec_drop(i);
+    for (i = 0; i < g_nexec; i++) {
+        if (!strncmp(g_exec[i], a, n) && (g_exec[i][n] == 0 || g_exec[i][n] == '/')) {
+            char *moved = mg_sprintf("%s%s", b, g_exec[i] + n);
+            free(g_exec[i]);
+            g_exec[i] = moved;
+        }
+    }
+    mg_lock_release(&g_exec_lock);
+}
+
+/*
+ * exec_bit of a file by its guest path (normalized), the host's asked for only where a bit may be. A descriptor the core
+ * opened by a host path (mg_fd_open_host: a ParcelFileDescriptor's file, an APK's) has no guest path, and no bit.
+ */
+static bool exec_bit_of(const char *g)
+{
+    char *h;
+    bool yes;
+    if (!g) return false;
+    if (!g_nexec && !strstr(g, "/lib/")) return false;
+    h = host_of_normal(g);
+    yes = h && exec_bit(h);
+    free(h);
+    return yes;
+}
 
 /*
  * The descriptors' lock is never taken by a thread that holds the mappings' lock (mg_libc_mem.c). A thread that holds this
@@ -1394,7 +2170,17 @@ u32 mg_fd_lock_taken_under_mappings(void) { return (u32)g_io_under_mappings; }
  * is seen within it, as the many other changes, which each woke every waiter, made it seen before. (Their callers work out
  * their own limits: a wait that ends so is one more look.)
  */
-#define IO_ANNOUNCED_LOOK_NS 200000000ull
+static u64 io_announced_look_ns(void)
+{
+#if MG_ARCH_ARM64
+    /* The translated scheduler cannot enter guest code from Winsock's host callbacks. (Asked once: every wait of every
+     * ARM64 Megler comes here.) */
+    static volatile i32 translated = -1;
+    if (translated < 0) translated = !strcmp(mg_host_name(), "win32-x64-arm64-translated");
+    if (translated) return 8000000ull;
+#endif
+    return 200000000ull;
+}
 typedef struct io_waiter {
     struct io_waiter *prev, *next;     /* among g_waiters while it waits */
     mg_cond *cond;
@@ -1406,7 +2192,14 @@ typedef struct io_waiter {
 static io_waiter *g_waiters;           /* those waiting now */
 static io_waiter *g_looking;           /* the one whose look (wait_ready's check) is under way: ready_locked notes for it */
 
-static const void *wake_key(const gobj *o) { return o->pipe ? (const void *)o->pipe : (const void *)o; }
+/* What every signalfd's waiters wait on: a signal that comes for one may be for any of them (mg_fd_signals_changed). */
+static const u8 g_signalfd_key = 0;
+
+static const void *wake_key(const gobj *o)
+{
+    if (o->type == OBJ_SIGNAL) return &g_signalfd_key;
+    return o->pipe ? (const void *)o->pipe : (const void *)o;
+}
 static bool announces(const gobj *o) { return o->type == OBJ_EXT && o->ops && o->ops->announces; }
 
 static void watch_note(io_waiter *w, const gobj *o)
@@ -1467,9 +2260,13 @@ static int fd_alloc_locked(gobj *o, int at_least)
 {
     int fd;
     for (fd = at_least < 0 ? 0 : at_least; fd < MAX_FDS; fd++) {
-        if (!g_fds[fd]) {
+        if (!g_fds[fd] && !g_fork_fd_unavailable[fd]) {
+            int scope = mg_ld_scope();
             g_fds[fd] = o;
+            g_fd_tags[fd] = 0;
             g_cloexec[fd] = 0;
+            g_fd_process[fd] = scope > 0 && scope < 256 && mg_bionic_process_pid(scope) ? (u8)scope : 0;
+            fd_made(fd);
             return fd;
         }
     }
@@ -1506,6 +2303,7 @@ static void obj_destroy(gobj *o)
     if (g_ino_watches && o->path && ((o->type == OBJ_FILE && o->file) || o->type == OBJ_DIRFD))
         ino_path(o->path, (o->flags & G_O_ACCMODE) ? G_IN_CLOSE_WRITE : G_IN_CLOSE_NOWRITE, 0, o->type == OBJ_DIRFD);
     if (o->type == OBJ_INOTIFY) ino_destroy(o);
+    if (o->type == OBJ_SIGNAL) mg_signalfd_watch(o->sig_mask, 0);
     if (o->file) mg_file_close(o->file);
     if (o->type == OBJ_EXT && o->ops && o->ops->close) o->ops->close(o->ext);
     if (o->type == OBJ_LOG && o->line_len) mg_log(o->log_level, "%.*s", (int)o->line_len, o->line);
@@ -1619,6 +2417,7 @@ int mg_fd_open_host(const char *host_path, int host_flags)
     o->type = OBJ_FILE;
     o->refs = 1;
     o->file = f;
+    o->ino = file_ino(host_path);
     o->flags = (host_flags & MG_O_WRITE) ? ((host_flags & MG_O_READ) ? 2 : 1) : 0;
     fd = fd_new(o);
     if (fd < 0) obj_destroy(o);
@@ -1686,7 +2485,8 @@ int mg_fd_import_native_regular(int fd)
  * what the call gave, at most 3000 lines a run. What a library that checks the device it runs on looks at: Google Play
  * services' DroidGuard opens /proc/cpuinfo so (its calls by number, /sys/fs/selinux/enforce, are trace-syscalls'). Known
  * by the call's return address, which is the library's where its code calls the C library directly, as on a 32-bit ARM
- * host; a call from another function of this layer is not said.
+ * host; a call from another function of this layer is not said. Code that is no library's -- a protector's, which unpacks
+ * itself into memory of its own (Mir Pay's libgp.so) -- is "anonymous" (trace-files-anonymous), said by its address.
  */
 const char *megler_data_dir(void);
 const char *mg_ld_symbol_at(const void *addr, const char **lib_name, const void **sym_addr, const void **lib_base);
@@ -1712,7 +2512,12 @@ static void file_said(const char *what, const char *path, long result, const voi
     }
     if (!g_files_traced_n || !ret) return;
     mg_ld_symbol_at(ret, &lib, &sym, &base);
-    if (!lib) return;
+    /* (trace-files-anonymous: code of no library's -- a protector's, unpacked into memory of its own, as Mir Pay's is.) */
+    if (!lib) {
+        if (!mg_mmap_holds(ret)) return;          /* (the layer's own code: Megler's opens of the Android root) */
+        lib = "anonymous";
+        base = NULL;
+    }
     for (i = 0; i < g_files_traced_n; i++) {
         if (strncmp(lib, g_files_traced[i], strlen(g_files_traced[i]))) continue;
         err[0] = 0;
@@ -1728,7 +2533,7 @@ static void file_said(const char *what, const char *path, long result, const voi
 #pragma intrinsic(_ReturnAddress)
 #define FILE_CALLER() _ReturnAddress()
 #else
-#define FILE_CALLER() __builtin_return_address(0)
+#define FILE_CALLER() MG_HOST_CALLER()
 #endif
 #define FILE_SAID(what, path, result) file_said(what, path, (long)(result), FILE_CALLER())
 
@@ -1826,37 +2631,41 @@ static bool db_unlink(const char *host, const char *guest, int *err)
  * A file opened over and over: the first 200 opens of one path within 10 s are said once, with the Java frames of the
  * thread that opened it last (mg_core_thread_detail), as an app's loop shows itself (Google Play services read its module
  * configuration and rewrote ChimeraConfigService.xml a hundred times a second, on several threads, in every app). A few
- * paths at most are said; the table is by a hash of the path, and a collision only starts a count again.
+ * paths at most are said; the table is by a hash of the path, and a collision only starts a count again. stat is counted
+ * the same way (stat_counted), in a table of its own: the Play Store's main thread spent a third to three quarters of its
+ * time in File.lastModified on the BlackBerry Leap, where a stat costs a millisecond or more.
  */
-static void open_counted(const char *path)
+static void path_counted(int kind, const char *path)
 {
     enum { SLOTS = 64, TIMES = 200, WINDOW_MS = 10000, SAID_MAX = 6 };
-    static struct { volatile u32 hash, count, from, said; } slots[SLOTS];
-    static volatile i32 said_total;
+    static struct { volatile u32 hash, count, from, said; } slots[2][SLOTS];
+    static volatile i32 said_total[2];
     u32 h = 2166136261u, now = (u32)(mg_time_monotonic_ns() / 1000000ull), i;
     const char *c;
     char frames[1500];
     for (c = path; *c; c++) h = (h ^ (u8)*c) * 16777619u;
     i = h % SLOTS;
-    if (slots[i].hash != h || now - slots[i].from > WINDOW_MS) {
-        slots[i].hash = h;
-        slots[i].from = now;
-        slots[i].count = 1;
+    if (slots[kind][i].hash != h || now - slots[kind][i].from > WINDOW_MS) {
+        slots[kind][i].hash = h;
+        slots[kind][i].from = now;
+        slots[kind][i].count = 1;
         return;
     }
-    if (++slots[i].count != TIMES || slots[i].said || mg_atomic_add(&said_total, 1) > SAID_MAX) return;
-    slots[i].said = 1;
+    if (++slots[kind][i].count != TIMES || slots[kind][i].said || mg_atomic_add(&said_total[kind], 1) > SAID_MAX) return;
+    slots[kind][i].said = 1;
     mg_core_thread_detail(frames, sizeof(frames));
-    mg_warn("open: %s opened %u times in %u ms%s", path, (unsigned)TIMES, (unsigned)(now - slots[i].from),
-            frames[0] ? frames : " (not from Java)");
+    mg_warn("%s: %s %s %u times in %u ms%s", kind ? "stat" : "open", path, kind ? "asked of" : "opened", (unsigned)TIMES,
+            (unsigned)(now - slots[kind][i].from), frames[0] ? frames : " (not from Java)");
 }
+static void open_counted(const char *path) { path_counted(0, path); }
+static void stat_counted(const char *path) { path_counted(1, path); }
 
 static int g_open(const char *path, int flags, int mode)
 {
     char *g, *h;
     gobj *o;
     mg_stat st;
-    int fd, err = 0, hf = 0, acc = flags & G_O_ACCMODE;
+    int fd, err = 0, hf = 0, acc = flags & G_O_ACCMODE, mf;
     (void)mode;
     mg_trace("open(%s, 0x%x)", path ? path : "(null)", (unsigned)flags);
     if (path && *path) open_counted(path);
@@ -1880,6 +2689,14 @@ static int g_open(const char *path, int flags, int mode)
         o->shm_prot = 7;
         o->mem = (u8 *)mg_alloc(1);
         o->mem_size = 0;
+    } else if ((mf = map_files_what(g, NULL)) >= 0) {
+        /* /proc/self/map_files: the directory opens as one; its links are not followed for an app (EPERM). */
+        if (mf != 1 || acc) {
+            obj_destroy(o);
+            mg_set_errno(mf == 1 ? GE_ISDIR : mf == 2 ? GE_PERM : GE_NOENT);
+            return -1;
+        }
+        o->type = OBJ_DIRFD;
     } else if (is_synthetic(g)) {
         size_t n = 0;
         o->mem = (u8 *)synthetic(g, &n);
@@ -1921,11 +2738,16 @@ static int g_open(const char *path, int flags, int mode)
         if (!why && !is_dir && acc && read_only) why = GE_ACCES;
         /* Nor is a file of the host's own, which Android has on a file system mounted read-only (/system). */
         if (!why && !is_dir && (acc || (flags & (G_O_TRUNC | G_O_CREAT))) && in_fixed_file(g)) why = GE_ROFS;
+        if (!why && !is_dir && (acc || (flags & (G_O_CREAT | G_O_TRUNC)))) {
+            int denied = fs_write_denied(g);
+            if (denied) why = denied;
+        }
         if (!why && node) {
             if ((flags & (G_O_CREAT | G_O_EXCL)) == (G_O_CREAT | G_O_EXCL)) why = GE_EXIST;
             else if (acc == G_O_ACCMODE) why = GE_INVAL;
             else if ((acc != 1 && !(o->fifo_mode & 0400)) || (acc != 0 && !(o->fifo_mode & 0200))) why = GE_ACCES;
             else {
+                o->ino = file_ino(h);
                 mg_lock_release(&g_fifo_fs_lock);
                 guarded = false;
                 why = fifo_open(o, node);
@@ -1940,9 +2762,18 @@ static int g_open(const char *path, int flags, int mode)
             if (flags & G_O_TRUNC) hf |= MG_O_TRUNC;
             if (flags & G_O_APPEND) hf |= MG_O_APPEND;
             o->file = mg_file_open(h, hf, &err);
-            if (o->file) o->type = OBJ_FILE;
-            else if (!asked && err == MG_E_ISDIR) is_dir = true;
-            else why = mg_errno_of(err);
+            if (o->file) {
+                o->type = OBJ_FILE;
+                o->ino = file_ino(h);
+            } else if (!asked && err == MG_E_ISDIR) is_dir = true;
+            else {
+                /* (An error the layer has no name for, an I/O error to the app: said with the host's number, the first 10.) */
+                static volatile i32 said;
+                if (err == MG_E_IO && mg_atomic_add(&said, 1) <= 10)
+                    mg_warn("file: an open of %s (0x%x) failed: the host's error %u, an I/O error to the app", g, (unsigned)flags,
+                            (unsigned)mg_host_last_error());
+                why = mg_errno_of(err);
+            }
         }
         if (!why && is_dir) {
             if (acc) why = GE_ISDIR;
@@ -1950,6 +2781,8 @@ static int g_open(const char *path, int flags, int mode)
         }
         if (guarded) mg_lock_release(&g_fifo_fs_lock);
         if (node) mg_file_close(node);
+        /* (A file made where there was none has no execute bit, whatever one that was there once had.) */
+        if (!why && o->type == OBJ_FILE && (flags & G_O_CREAT) && !existed) exec_set(h, false);
         free(h);
         if (why) {
             obj_destroy(o);
@@ -1998,9 +2831,36 @@ static int g_creat(const char *path, int mode) { return g_open(path, 1 | G_O_CRE
 static int g_open_2(const char *path, int flags) { return g_open(path, flags, 0); }
 static int g_openat_2(int dirfd, const char *path, int flags) { return g_openat(dirfd, path, flags, 0); }
 
+/*
+ * Who closed each descriptor last (its thread's id and its process's linker scope), for the line a close of one that is
+ * not open says: all of an app's processes share one table here, and a descriptor one closes under another's feet is
+ * found so (the WebView's renderer apart: Chromium ends the app when a close fails).
+ */
+static i32 g_fd_closed_tid[MAX_FDS];
+static u8 g_fd_closed_scope[MAX_FDS];
+/* And who made it (its thread's id and the linker scope then): fd_alloc_locked, g_dup3. */
+static i32 g_fd_made_tid[MAX_FDS];
+static u8 g_fd_made_scope[MAX_FDS];
+/* (The first 20 such closes are said.) */
+static volatile i32 g_fd_ebadf_said;
+static void fd_made(int fd)
+{
+    if (mg_guest_tp_get()) {
+        int scope = mg_ld_scope();
+        g_fd_made_tid[fd] = mg_gthread_self()->tid;
+        g_fd_made_scope[fd] = scope > 0 && scope < 256 ? (u8)scope : 0;
+    } else {
+        g_fd_made_tid[fd] = 0;
+        g_fd_made_scope[fd] = 0;
+    }
+}
+
 static int close_selected(int fd, const gobj *held)
 {
     gobj *o;
+    bool unavailable;
+    i32 made_tid = 0, closed_tid = 0;
+    u8 made_scope = 0, closed_scope = 0;
     io_init();
     if (fd < 0 || fd >= MAX_FDS) {
         mg_set_errno(GE_BADF);
@@ -2008,10 +2868,33 @@ static int close_selected(int fd, const gobj *held)
     }
     mg_lock_acquire(&g_io_lock);
     o = g_fds[fd];
+    unavailable = false;
     if (held && o != held) o = NULL;
-    else g_fds[fd] = NULL;
+    else {
+        g_fds[fd] = NULL;
+        unavailable = g_fork_fd_unavailable[fd] != 0;
+        g_fork_fd_unavailable[fd] = 0;
+        g_fd_tags[fd] = 0;
+    }
+    if (o && mg_guest_tp_get()) {
+        int scope = mg_ld_scope();
+        g_fd_closed_tid[fd] = mg_gthread_self()->tid;
+        g_fd_closed_scope[fd] = scope > 0 && scope < 256 ? (u8)scope : 0;
+    } else if (!o) {
+        made_tid = g_fd_made_tid[fd];
+        made_scope = g_fd_made_scope[fd];
+        closed_tid = g_fd_closed_tid[fd];
+        closed_scope = g_fd_closed_scope[fd];
+    }
     mg_lock_release(&g_io_lock);
+    if (unavailable) return 0;
     if (!o) {
+        if (mg_guest_tp_get() && mg_atomic_add(&g_fd_ebadf_said, 1) < 20) {
+            int scope = mg_ld_scope();
+            mg_warn("close(%d): not open (EBADF), asked by thread %d of scope %d; it was made by thread %d of scope %d and closed last by"
+                    " thread %d of scope %d", fd, (int)mg_gthread_self()->tid, scope, (int)made_tid, (int)made_scope,
+                    (int)closed_tid, (int)closed_scope);
+        }
         mg_set_errno(GE_BADF);
         return -1;
     }
@@ -2024,6 +2907,84 @@ int mg_fd_close_held(int fd, void *held)
 {
     if (!held) { mg_set_errno(GE_BADF); return -1; }
     return close_selected(fd, held);
+}
+
+/*
+ * fdsan, bionic's file descriptor sanitizer (Android 10 on, <android/fdsan.h>): the owner tag of each descriptor
+ * (android_fdsan_exchange_owner_tag, _close_with_tag, _get_owner_tag), the tags' parts, and the process's error level. Its
+ * functions were not here at all, and Android 9's libc.so has none: QQ Music's libfd_scan_setter.so, told the device is
+ * Android 14, takes android_fdsan_set_error_level by dlsym and calls it unchecked, and the app ended calling address 0
+ * (0.1.0.880); Tencent's RMonitor and Cronet import them weakly. The tags are kept and answered as bionic's are -- an
+ * exchange takes only from the tag expected, a close drops the tag -- but nothing is checked: a mismatch, or a plain close
+ * of an owned descriptor, which Android reports at the error level (or aborts at FATAL), passes here unsaid. The level is
+ * kept and told; it starts at WARN_ONCE, an app's process's on Android.
+ */
+static volatile i32 g_fdsan_level = 1;           /* ANDROID_FDSAN_ERROR_LEVEL_WARN_ONCE */
+
+static u64 g_fdsan_create_owner_tag(u32 type, u64 tag)
+{
+    if (!tag) return 0;
+    return ((u64)(type & 0xFF) << 56) | (tag & ((1ull << 56) - 1));
+}
+
+static void g_fdsan_exchange_owner_tag(int fd, u64 expected, u64 tag)
+{
+    if (fd < 0 || fd >= MAX_FDS) return;
+    mg_lock_acquire(&g_io_lock);
+    if (g_fd_tags[fd] == expected) g_fd_tags[fd] = tag;
+    mg_lock_release(&g_io_lock);
+}
+
+static u64 g_fdsan_get_owner_tag(int fd)
+{
+    u64 tag;
+    if (fd < 0 || fd >= MAX_FDS) return 0;
+    mg_lock_acquire(&g_io_lock);
+    tag = g_fd_tags[fd];
+    mg_lock_release(&g_io_lock);
+    return tag;
+}
+
+static int g_fdsan_close_with_tag(int fd, u64 tag)
+{
+    (void)tag;
+    return g_close(fd);
+}
+
+static const char *g_fdsan_get_tag_type(u64 tag)
+{
+    static const char *const names[] = { "native object of unknown type", "FILE*", "DIR*", "unique_fd", "sqlite", "FileInputStream",
+                                         "FileOutputStream", "RandomAccessFile", "ParcelFileDescriptor", "ART FdFile",
+                                         "DatagramSocketImpl", "SocketImpl", "ZipArchive", "native_handle_t", "Parcel" };
+    u32 type = (u32)(tag >> 56);
+    if (type == 0xFF) return "Java object of unknown type";
+    return type < MG_COUNT(names) ? names[type] : names[0];
+}
+
+static u64 g_fdsan_get_tag_value(u64 tag) { return (u64)((i64)(tag << 8) >> 8); }
+static int g_fdsan_get_error_level(void) { return g_fdsan_level; }
+static int g_fdsan_set_error_level(int level) { return mg_atomic_xchg(&g_fdsan_level, level); }
+static int g_fdsan_set_error_level_from_property(int level) { return g_fdsan_set_error_level(level); }
+
+/*
+ * An open or a close that bionic makes inside its C library for an app's call -- fopen's open, fclose's close, mkstemp's,
+ * zlib's gzopen's -- made through libc.so's open and close as there (tools/libc-calls.c), which go on through __openat and
+ * ___close: an inline hook an app put there (AppGuard's, Ark ReCode's) sees it, as on Android. The core's own files are
+ * not opened so. With no libc.so of the system's (or the flag libc-direct), the core's functions. No lock of the core's is
+ * held around the call: the hook is the app's code, which may open, close and read files of its own.
+ */
+int mg_guest_open(const char *path, int flags, int mode)
+{
+    void *fn = mg_ld_libc_function("open");
+    if (fn) return MG_GFN(int (*)(const char *, int, int), fn)(path, flags, mode);
+    return g_open_said(path, flags, mode);
+}
+
+int mg_guest_close(int fd)
+{
+    void *fn = mg_ld_libc_function("close");
+    if (fn) return MG_GFN(int (*)(int), fn)(fd);
+    return g_close(fd);
 }
 
 /* ------------------------------------------------------------ read, write */
@@ -2092,6 +3053,8 @@ static int io_wait_as(io_waiter *w, u64 ns)
     if (g_waiters) g_waiters->prev = w;
     g_waiters = w;
     t->sig_wait_cond = w->cond;
+    /* (A thread of a process that ends meanwhile goes back to none of its code: mg_gwait says how.) */
+    mg_atomic_xchg(&t->waiting, 1);
     if (!mg_signals_ready(t)) {
         io_cond_waiting c;
         c.cond = w->cond;
@@ -2101,6 +3064,7 @@ static int io_wait_as(io_waiter *w, u64 ns)
         mg_lock_acquire(&g_io_lock);
         ok = c.ok;
     }
+    mg_atomic_xchg(&t->waiting, 0);
     t->sig_wait_cond = NULL;
     if (w->prev) w->prev->next = w->next;
     else g_waiters = w->next;
@@ -2140,12 +3104,26 @@ int mg_fd_wait_locked(u64 timeout_ns)
     w.nwatch = 0;
     w.all = false;
     w.announced = true;
-    if (!timeout_ns || timeout_ns > IO_ANNOUNCED_LOOK_NS) timeout_ns = IO_ANNOUNCED_LOOK_NS;
+    const u64 look = io_announced_look_ns();
+    if (!timeout_ns || timeout_ns > look) timeout_ns = look;
     return io_wait_as(&w, timeout_ns);
 }
 
 static bool shm_copy(gobj *o, u64 at, void *buf, size_t n, bool write);
 static i32 ino_read(gobj *o, void *buf, u32 n);
+static i32 signalfd_read(gobj *o, void *buf, u32 n);
+
+/*
+ * A read of a file the host refused with an error the layer has no name for (an I/O error to the app), said with the host's
+ * own number, the first 10: Play Store's counters read EIO on the BlackBerry Leap (RandomAccessFile.readLong).
+ */
+static void read_failed(const gobj *o, u32 n, u32 host_error)
+{
+    static volatile i32 said;
+    if (mg_atomic_add(&said, 1) > 10) return;
+    mg_warn("file: a read of %u bytes of %s failed: the host's error %u, an I/O error to the app (opened 0x%x)", (unsigned)n,
+            o->path ? o->path : "(no path)", (unsigned)host_error, (unsigned)o->flags);
+}
 
 static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
 {
@@ -2154,6 +3132,7 @@ static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
     switch (o->type) {
     case OBJ_FILE:
         r = positioned ? mg_file_pread(o->file, buf, n, offset, &err) : mg_file_read(o->file, buf, n, &err);
+        if (r < 0 && err == MG_E_IO) read_failed(o, n, mg_host_last_error());
         if (r < 0) mg_set_errno(mg_errno_of(err));
         else if (r > 0 && g_ino_watches) ino_path(o->path, G_IN_ACCESS, 0, false);
         return (i32)r;
@@ -2268,6 +3247,8 @@ static i32 obj_read(gobj *o, void *buf, u32 n, bool positioned, u64 offset)
         break;
     case OBJ_INOTIFY:
         return ino_read(o, buf, n);
+    case OBJ_SIGNAL:
+        return signalfd_read(o, buf, n);
     default:
         break;
     }
@@ -2294,6 +3275,7 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
             mg_set_errno(GE_NOMEM);
             return -1;
         }
+        if (n) o->shm_written = true;
         if (!positioned) o->pos += n;
         return (i32)n;
     }
@@ -2310,7 +3292,13 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
         if (r > 0 && g_ino_watches) ino_path(o->path, G_IN_MODIFY, 0, false);
         return (i32)r;
     case OBJ_NULL:
+        return (i32)n;
     case OBJ_RANDOM:
+        /* The kernel reads what is written to the pool (copy_from_user): EFAULT from memory the app may not read. */
+        if (n && !mg_mmap_readable(buf, n)) {
+            mg_set_errno(GE_FAULT);
+            return -1;
+        }
         return (i32)n;
     case OBJ_LOG: {
         /* A line at a time: what the app prints arrives in pieces. */
@@ -2407,7 +3395,7 @@ static i32 obj_write(gobj *o, const void *buf, u32 n, bool positioned, u64 offse
 #define WITH_FD(fd, o, fail)        \
     gobj *o = fd_get(fd);           \
     if (!o) {                       \
-        mg_set_errno(GE_BADF);      \
+        mg_set_errno(fd_lookup_error(fd)); \
         return fail;                \
     }
 
@@ -2433,6 +3421,55 @@ static gssize g_write(int fd, const void *buf, size_t n)
 i32 mg_fd_read(int fd, void *buf, u32 n) { return (i32)g_read(fd, buf, n); }
 i32 mg_fd_write(int fd, const void *buf, u32 n) { return (i32)g_write(fd, buf, n); }
 int mg_fd_close(int fd) { return g_close(fd); }
+
+void mg_fd_set_process(int fd, int ld_scope)
+{
+    if (fd < 0 || fd >= MAX_FDS || ld_scope < 0 || ld_scope >= 256) return;
+    mg_lock_acquire(&g_io_lock);
+    if (g_fds[fd]) g_fd_process[fd] = (u8)ld_scope;
+    mg_lock_release(&g_io_lock);
+}
+
+int mg_fd_close_process(int ld_scope)
+{
+    int fd, n = 0;
+    if (ld_scope <= 0 || ld_scope >= 256) return 0;
+    io_init();
+    for (fd = 3; fd < MAX_FDS; fd++) {
+        bool its, shared = false;
+        int other, e;
+        mg_lock_acquire(&g_io_lock);
+        its = g_fds[fd] && g_fd_process[fd] == (u8)ld_scope;
+        for (other = 0; its && !shared && other < MAX_FDS; other++)
+            shared = other != fd && g_fds[other] == g_fds[fd] && g_fd_process[other] != (u8)ld_scope;
+        mg_lock_release(&g_io_lock);
+        if (!its || shared) continue;
+        /*
+         * A socket no live process holds a descriptor of is shut, as the last close of it is on Linux: its peer hears the end.
+         * The number itself stays taken: whose a descriptor is goes by the thread that made it, and the browser's own code
+         * runs on the renderer's threads here (the binder's calls back are made on the caller's thread), so a descriptor of
+         * the browser's may be counted the renderer's; closed, the browser's own close of it later failed (EBADF), and
+         * Chromium's ScopedFD ends the app on that. Left open, it costs a slot of the table.
+         */
+        e = *mg_errno_ptr();
+        if (mg_net_shutdown_fd(fd) == 0) n++;
+        mg_set_errno(e);
+    }
+    return n;
+}
+
+char *mg_fd_file_path(int fd, u32 *ino)
+{
+    gobj *o = fd_get(fd);
+    char *path = NULL;
+    if (!o) return NULL;
+    if (o->type == OBJ_FILE && o->path) {
+        path = mg_strdup(o->path);
+        if (ino) *ino = o->ino;
+    }
+    fd_put(o);
+    return path;
+}
 
 i32 mg_fd_pread(int fd, void *buf, u32 n, u64 offset)
 {
@@ -2490,11 +3527,32 @@ i32 mg_fd_held_pread(void *held, void *buf, u32 n, u64 offset)
 bool mg_fd_held_same(const void *a, const void *b)
 {
     const gobj *x = (const gobj *)a, *y = (const gobj *)b;
-    return x == y || (x && y && x->type == OBJ_FILE && y->type == OBJ_FILE && x->path && y->path && !strcmp(x->path, y->path));
+    return x == y || (x && y && x->type == OBJ_FILE && y->type == OBJ_FILE && x->ino == y->ino && x->path && y->path && !strcmp(x->path, y->path));
 }
 void mg_fd_let_go(void *held)
 {
     if (held) fd_put((gobj *)held);
+}
+void *mg_fd_ref(int fd)
+{
+    gobj *o = fd_get(fd);
+    if (!o) mg_set_errno(GE_BADF);
+    return o;
+}
+int mg_fd_install(void *ref, bool cloexec)
+{
+    int fd;
+    if (!ref) {
+        mg_set_errno(GE_BADF);
+        return -1;
+    }
+    io_init();
+    mg_lock_acquire(&g_io_lock);
+    fd = fd_alloc_locked((gobj *)ref, 0);
+    if (fd >= 0) g_cloexec[fd] = cloexec;
+    mg_lock_release(&g_io_lock);
+    if (fd < 0) mg_set_errno(GE_MFILE);
+    return fd;
 }
 /* Data went through a held socket (send, recv, accept, and their kin in mg_net.c): epoll_check's EPOLLET reports it anew. Not
    for the calls that move none (getsockopt, setsockopt, names): an app that made one for each report would be told again
@@ -2547,6 +3605,57 @@ static gssize g_writev(int fd, const g_iovec *iov, int count)
         if ((size_t)r < iov[i].len) break;
     }
     return total;
+}
+
+/* preadv and pwritev, and their 64-bit names: readv and writev at an offset, which they leave the file's position as it was. */
+static gssize g_preadv64(int fd, const g_iovec *iov, int count, i64 offset)
+{
+    gssize total = 0;
+    int i;
+    for (i = 0; i < count; i++) {
+        gssize r = mg_fd_pread(fd, iov[i].base, mg_rw_count(iov[i].len), (u64)(offset + total));
+        if (r < 0) return total ? total : -1;
+        total += r;
+        if ((size_t)r < iov[i].len) break;
+    }
+    return total;
+}
+static gssize g_pwritev64(int fd, const g_iovec *iov, int count, i64 offset)
+{
+    gssize total = 0;
+    int i;
+    for (i = 0; i < count; i++) {
+        gssize r = g_pwrite64(fd, iov[i].base, iov[i].len, offset + total);
+        if (r < 0) return total ? total : -1;
+        total += r;
+        if ((size_t)r < iov[i].len) break;
+    }
+    return total;
+}
+static gssize g_preadv(int fd, const g_iovec *iov, int count, goff offset) { return g_preadv64(fd, iov, count, (i64)(gulong)offset); }
+static gssize g_pwritev(int fd, const g_iovec *iov, int count, goff offset) { return g_pwritev64(fd, iov, count, (i64)(gulong)offset); }
+
+/*
+ * vmsplice: the memory given goes into the pipe, or, from a pipe's reading end, what the pipe has comes into it. Linux
+ * moves the pages themselves where it can; a copy is the same to a caller that does not write to them after (with
+ * SPLICE_F_GIFT it promises not to). Anything but a pipe is EBADF, as Linux's. VLC's libvlc.so imports it (issue #28).
+ */
+static gssize g_vmsplice(int fd, const g_iovec *iov, gulong count, unsigned flags)
+{
+    int type, access;
+    (void)flags;
+    {
+        WITH_FD(fd, o, -1)
+        type = o->type;
+        access = o->flags;
+        fd_put(o);
+    }
+    if (type == OBJ_PIPE_W) return g_writev(fd, iov, (int)count);
+    if (type == OBJ_PIPE_R) return g_readv(fd, iov, (int)count);
+    /* (A named pipe's end: into the pipe where it may write, as Linux's vmsplice takes one opened O_RDWR.) */
+    if (type == OBJ_FIFO) return (access & G_O_ACCMODE) ? g_writev(fd, iov, (int)count) : g_readv(fd, iov, (int)count);
+    mg_set_errno(GE_BADF);
+    return -1;
 }
 
 i64 mg_fd_seek(int fd, i64 offset, int whence)
@@ -2615,10 +3724,38 @@ static bool section_copy(mg_section *s, u64 at, void *buf, size_t n, bool write)
     return true;
 }
 
+/*
+ * The section of shared memory, made now where it is not yet (see the struct), for its size so far: false, errno ENOMEM,
+ * where it cannot be. Two threads making it at once keep the first one's.
+ */
+static bool shm_section(gobj *o)
+{
+    mg_section *s;
+    size_t capacity = MG_ALIGN_UP(o->mem_size, MG_PAGE);
+    if (o->section) return true;
+    if (!capacity || !(s = mg_section_create(capacity))) {
+        mg_set_errno(GE_NOMEM);
+        return false;
+    }
+    if (mg_atomic_cas_ptr((void *volatile *)(void *)&o->section, NULL, s) != NULL) {
+        mg_section_close(s);
+        return true;
+    }
+    o->capacity = capacity;
+    return true;
+}
+
 /* Shared memory's bytes for read and write (see the struct). */
 static bool shm_copy(gobj *o, u64 at, void *buf, size_t n, bool write)
 {
-    return !n || (o->section && section_copy(o->section, at, buf, n, write));
+    if (!n) return true;
+    /* (No section yet: all of it is zero -- read as zero, zeroed already; written, the section made first.) */
+    if (!o->section && !write) {
+        memset(buf, 0, n);
+        return true;
+    }
+    if (!o->section && !buf) return true;
+    return shm_section(o) && section_copy(o->section, at, buf, n, write);
 }
 
 /*
@@ -2642,6 +3779,11 @@ static bool shm_resize(gobj *o, size_t size)
     }
     if (!size) {
         o->mem_size = 0;
+        return true;
+    }
+    /* (No section yet and nothing written: a new size alone, all of it zero still. The section is made when needed.) */
+    if (!o->section && !o->shm_written) {
+        o->mem_size = size;
         return true;
     }
     s = mg_section_create(capacity);
@@ -2671,6 +3813,19 @@ static bool shm_resize(gobj *o, size_t size)
 }
 
 /*
+ * The bytes of a regular file of `st` that a view of [offset, offset + len) maps: `len`, or what the file has from `offset`
+ * where `len` goes past its end within its last page, the view holding that page whole, zero past the end, as Linux's
+ * mapping does. ART's MemMap asks for whole pages, and a file ends where it ends: dex2oat's class loader context maps
+ * megler-framework.dex (7.7 MB) so, and it was a copy for that alone (Spotify's compile under qemu, 0.1.0.953). 0 where the
+ * range goes further.
+ */
+static size_t view_bytes(const mg_stat *st, u64 offset, size_t len)
+{
+    if (offset >= st->size || offset + len > MG_ALIGN_UP(st->size, (u64)MG_PAGE)) return 0;
+    return offset + len > st->size ? (size_t)(st->size - offset) : len;
+}
+
+/*
  * A view of a descriptor's shared memory for mmap(MAP_SHARED) (bionic/mg_libc_mem.c): the same pages as every other
  * mapping of it, writable when the region still allows writing. NULL, with errno, when the descriptor is no shared memory
  * (ENODEV: the caller makes a private copy as before) or the range is past its end.
@@ -2679,11 +3834,45 @@ void *mg_fd_file_map(int fd, u64 offset, size_t len, void **base, size_t *mapped
 {
     void *p = NULL;
     mg_stat st;
+    size_t n = 0;
     WITH_FD(fd, o, NULL)
-    if (o->type != OBJ_FILE || (o->flags & G_O_ACCMODE) != 0 || !mg_file_stat(o->file, &st) || offset + len > st.size) {
+    if (o->type != OBJ_FILE || (o->flags & G_O_ACCMODE) != 0 || !mg_file_stat(o->file, &st) || !(n = view_bytes(&st, offset, len))) {
         mg_set_errno(GE_NODEV);
     } else {
-        p = mg_file_map(o->file, offset, len, base, mapped);
+        p = mg_file_map(o->file, offset, n, base, mapped);
+        if (!p) mg_set_errno(GE_NODEV);
+    }
+    fd_put(o);
+    return p;
+}
+
+void *mg_fd_file_map_cow(int fd, u64 offset, size_t len, void **base, size_t *mapped)
+{
+    void *p = NULL;
+    mg_stat st;
+    size_t n = 0;
+    WITH_FD(fd, o, NULL)
+    if (o->type != OBJ_FILE || (o->flags & G_O_ACCMODE) == 1 || !mg_file_stat(o->file, &st) || !(n = view_bytes(&st, offset, len))) {
+        mg_set_errno(GE_NODEV);
+    } else {
+        p = mg_file_map_cow(o->file, offset, n, base, mapped);
+        if (!p) mg_set_errno(GE_NODEV);
+    }
+    fd_put(o);
+    return p;
+}
+
+/* (To the file's end where the length goes past it within its last page, view_bytes: the DEX dex2oat copied into the vdex.) */
+void *mg_fd_file_map_shared(int fd, u64 offset, size_t len, void **base, size_t *mapped)
+{
+    void *p = NULL;
+    mg_stat st;
+    size_t n = 0;
+    WITH_FD(fd, o, NULL)
+    if (o->type != OBJ_FILE || (o->flags & G_O_ACCMODE) != 2 || !mg_file_stat(o->file, &st) || !(n = view_bytes(&st, offset, len))) {
+        mg_set_errno(GE_NODEV);
+    } else {
+        p = mg_file_map_shared(o->file, offset, n, base, mapped);
         if (!p) mg_set_errno(GE_NODEV);
     }
     fd_put(o);
@@ -2714,13 +3903,16 @@ void *mg_fd_shm_map(int fd, u64 offset, size_t len, bool code, bool *writable, v
     WITH_FD(fd, o, NULL)
     if (o->type != OBJ_MEM || !o->shm) {
         mg_set_errno(GE_NODEV);
-    } else if (!o->section || offset + len > MG_ALIGN_UP(o->mem_size, MG_PAGE) || (offset & (MG_PAGE - 1))) {
+    } else if (!o->mem_size || offset + len > MG_ALIGN_UP(o->mem_size, MG_PAGE) || (offset & (MG_PAGE - 1))) {
         mg_set_errno(GE_INVAL);
+    } else if (!shm_section(o)) {
+        /* (errno ENOMEM: the section could not be made.) */
     } else {
         *writable = (o->shm_prot & 2) != 0;
         p = code ? mg_section_map_code(o->section, offset, MG_ALIGN_UP(len, MG_PAGE), base) : NULL;
         if (p) *writable = false;
         else p = mg_section_map(o->section, offset, MG_ALIGN_UP(len, MG_PAGE), *writable, base);
+        if (p && *writable) o->shm_written = true;
         if (!p) mg_set_errno(GE_NOMEM);
         else *mapped = MG_ALIGN_UP(len, MG_PAGE) + (size_t)((u8 *)p - (u8 *)*base);
     }
@@ -2838,18 +4030,168 @@ static u32 path_hash(const char *s)
     return h ? h : 1;
 }
 
-static void fill_stat(g_stat *out, const mg_stat *st, const char *gpath)
+/*
+ * A file's inode number (st_ino), which with the device's is what a program knows an open file by. SQLite keeps what it
+ * holds of an open file -- its locks, the index of its write-ahead log and the mapping of that -- under the two numbers,
+ * once for all the connections of the process (os_unix.c's unixInodeInfo). The number is the hash of the file's path on
+ * the host, so that one file under the two names of a folder mounted twice (/data/data/<package> and
+ * /data/user/0/<package>) is one file, until a file open at the path is unlinked, renamed away or replaced by a rename:
+ * the open file keeps its number, as an inode's stays with its file, and what is at the path next has another. Telegram
+ * made its database again at its path while a connection to the old one was still open (the close had failed on an
+ * unfinalized statement, after "database disk image is malformed"): by the path's hash alone SQLite took the new file
+ * for the old one, with the old write-ahead log's index, and from then on every statement failed with "no such table".
+ *
+ * `g_inos`: the paths, by their hash, whose number is not that hash, few at a time; one is dropped once no open file has
+ * its number or the hash (inos_swept, when the list grows). All of it under g_io_lock. A file held only by a mapping,
+ * with no descriptor left, is not seen here: its path may get its number again, as every path did before.
+ */
+typedef struct ino_named {
+    u32 key, ino;
+} ino_named;
+#define INOS_MAX 64
+static ino_named g_inos[INOS_MAX];
+static volatile i32 g_ninos;
+static u32 g_inos_made;
+
+static ino_named *inos_find(u32 key)
 {
+    i32 i;
+    for (i = 0; i < g_ninos; i++) {
+        if (g_inos[i].key == key) return &g_inos[i];
+    }
+    return NULL;
+}
+
+static u32 ino_of_key(u32 key)
+{
+    ino_named *e = g_ninos ? inos_find(key) : NULL;
+    return e ? e->ino : key;
+}
+
+/* How many descriptors' files have the number. */
+static int ino_open(u32 ino)
+{
+    int i, n = 0;
+    for (i = 0; i < MAX_FDS; i++) {
+        if (g_fds[i] && (g_fds[i]->type == OBJ_FILE || g_fds[i]->type == OBJ_FIFO) && g_fds[i]->ino == ino) n++;
+    }
+    return n;
+}
+
+static void inos_swept(void)
+{
+    i32 i, kept = 0;
+    for (i = 0; i < g_ninos; i++) {
+        if (ino_open(g_inos[i].ino) || ino_open(g_inos[i].key)) g_inos[kept++] = g_inos[i];
+    }
+    g_ninos = kept;
+}
+
+/* A number that no open file has, for the path with the hash `key`. */
+static u32 ino_fresh(u32 key)
+{
+    u32 ino;
+    do ino = key ^ (++g_inos_made * 2654435761u); while (!ino || ino == key || ino_open(ino));
+    return ino;
+}
+
+/* The path with the hash `key` has the number `ino` from now on. */
+static void inos_set(u32 key, u32 ino)
+{
+    ino_named *e = inos_find(key);
+    if (!e) {
+        if (g_ninos >= 16) inos_swept();
+        e = &g_inos[g_ninos < INOS_MAX ? g_ninos++ : (i32)(++g_inos_made % INOS_MAX)];
+        e->key = key;
+    }
+    e->ino = ino;
+}
+
+static u32 file_ino(const char *host_path)
+{
+    u32 key = path_hash(host_path), ino = key;
+    if (g_ninos) {
+        mg_lock_acquire(&g_io_lock);
+        ino = ino_of_key(key);
+        mg_lock_release(&g_io_lock);
+    }
+    return ino;
+}
+
+/*
+ * The name at host path `h` is gone: a file still open there keeps its number, and the path has a new one.
+ */
+static void file_unlinked(const char *h)
+{
+    u32 key = path_hash(h);
+    int open;
+    exec_set(h, false);
+    mg_lock_acquire(&g_io_lock);
+    open = ino_open(ino_of_key(key));
+    if (open) inos_set(key, ino_fresh(key));
+    mg_lock_release(&g_io_lock);
+}
+
+/*
+ * The host path `a` was renamed to `b`. An open file that was at `a` is at `b` now, with its number, and `a` has a new
+ * one; a file that was at `b` and is still open is at no path any more, and `b` has another number than its.
+ */
+static void file_renamed(const char *a, const char *b)
+{
+    u32 ka = path_hash(a), kb = path_hash(b), ia;
+    int moved, replaced = 0;
+    if (ka == kb) return;
+    mg_lock_acquire(&g_io_lock);
+    ia = ino_of_key(ka);
+    moved = ino_open(ia);
+    if (moved) {
+        inos_set(kb, ia);
+        inos_set(ka, ino_fresh(ka));
+    } else if ((replaced = ino_open(ino_of_key(kb))) != 0) {
+        inos_set(kb, ino_fresh(kb));
+    }
+    mg_lock_release(&g_io_lock);
+}
+
+static void fill_stat(g_stat *out, const mg_stat *st, u32 ino, bool exec, const char *gpath)
+{
+    fs_own own = fs_owner_of(gpath);
     memset(out, 0, sizeof(*out));
     out->st_dev = 0x801;
-    out->st_ino = path_hash(gpath);
+    out->st_ino = ino;
 #if !MG_GUEST_LP64
     out->st_ino32 = (u32)out->st_ino;              /* (the kernel's stat64 has it twice) */
 #endif
-    /* (A file made read-only by chmod -- its write bits taken away, mg_path_set_writable -- says so.) */
-    out->st_mode = st->is_dir ? (G_S_IFDIR | 0771) : (G_S_IFREG | (st->read_only ? 0440 : 0660));
+    /*
+     * The owner and the mode by where the file is (fs_owner_of, "the Android filesystem's owners" above). The system image
+     * and the installed APK read as root:root / system:system, world-readable and read-only to the app, whatever the host's
+     * own attribute; the app's own files keep the host's writability (a file made read-only by chmod -- its write bits taken
+     * away, mg_path_set_writable -- says so) and the owner's execute bit (exec_bit).
+     */
+    switch (own) {
+    case FS_OWN_SYSTEM:
+        out->st_uid = out->st_gid = AID_ROOT;
+        out->st_mode = st->is_dir ? (G_S_IFDIR | 0755) : (G_S_IFREG | 0644 | (exec ? 0111 : 0));
+        break;
+    case FS_OWN_APK:
+        out->st_uid = out->st_gid = AID_SYSTEM;
+        out->st_mode = st->is_dir ? (G_S_IFDIR | 0755) : (G_S_IFREG | 0644 | (exec ? 0111 : 0));
+        break;
+    case FS_OWN_ROOT:
+        out->st_uid = out->st_gid = AID_ROOT;
+        out->st_mode = st->is_dir ? (G_S_IFDIR | 0755) : (G_S_IFREG | (st->read_only ? 0444 : 0644) | (exec ? 0111 : 0));
+        break;
+    case FS_OWN_SDCARD:
+        out->st_uid = AID_APP;
+        out->st_gid = AID_SDCARD_RW;
+        out->st_mode = st->is_dir ? (G_S_IFDIR | 0771) : (G_S_IFREG | (st->read_only ? 0440 : 0660) | (exec ? 0110 : 0));
+        break;
+    default:                                       /* FS_OWN_APP */
+        out->st_uid = out->st_gid = AID_APP;
+        out->st_mode = st->is_dir ? (G_S_IFDIR | 0771) : (G_S_IFREG | (st->read_only ? 0440 : 0660) | (exec ? 0110 : 0));
+        break;
+    }
     out->st_nlink = 1;
-    out->st_uid = out->st_gid = 10100;
     out->st_size = (i64)st->size;
     out->st_blksize = 4096;
     out->st_blocks = (st->size + 511) / 512;
@@ -2867,13 +4209,13 @@ static void fill_special(g_stat *out, u32 mode, u64 size, const char *gpath)
     memset(&st, 0, sizeof(st));
     st.size = size;
     st.mtime_ns = st.atime_ns = st.ctime_ns = (i64)mg_time_realtime_ns();
-    fill_stat(out, &st, gpath);
+    fill_stat(out, &st, path_hash(gpath), false, gpath);
     out->st_mode = mode;
 }
 
-static void fill_fifo(g_stat *out, const mg_stat *st, const char *path, unsigned mode)
+static void fill_fifo(g_stat *out, const mg_stat *st, const char *path, unsigned mode, u32 ino)
 {
-    fill_stat(out, st, path);
+    fill_stat(out, st, st->id ? (u32)st->id : ino, false, path);
     out->st_mode = G_S_IFIFO | (st->read_only ? mode & ~0222u : mode);
     out->st_size = out->st_blocks = 0;
     out->st_ino = st->id ? st->id : out->st_ino;
@@ -2897,23 +4239,75 @@ static void fill_ashmem(g_stat *out, u64 size, const char *gpath)
 static int g_fstat(int fd, g_stat *out);
 static int fd_link_number(const char *path);
 
+static int g_stat_path_do(const char *path, g_stat *out);
+
+/*
+ * With the flag stat-times: a stat that took 2 ms or more is said (the first 60), and every 10 s how many there were and
+ * the time they took in all, the slowest's path. On the BlackBerry Leap a stat the host answers in 0.6 ms took 4 to 50 ms
+ * and more, every thread of Play Store's at one priority (mg_thread_set_priority in mg_host_posix.c).
+ */
 static int g_stat_path(const char *path, g_stat *out)
+{
+    static volatile i32 timed = -1, slow_said, calls, us_sum, sums_said;
+    static volatile u32 from_ms;
+    static char top[160];
+    static volatile u32 top_us;
+    u64 t0, us;
+    u32 now;
+    int r;
+    if (timed < 0) {
+        if (!megler_data_dir()[0]) return g_stat_path_do(path, out);
+        timed = mg_flag("stat-times") ? 1 : 0;
+    }
+    if (!timed) return g_stat_path_do(path, out);
+    t0 = mg_time_monotonic_ns();
+    r = g_stat_path_do(path, out);
+    us = (mg_time_monotonic_ns() - t0) / 1000ull;
+    now = (u32)(t0 / 1000000ull);
+    if (us >= 2000 && mg_atomic_add(&slow_said, 1) < 60) mg_info("stat: %s took %u us (%d)", path ? path : "(null)", (unsigned)us, r);
+    mg_atomic_add(&calls, 1);
+    mg_atomic_add(&us_sum, (i32)us);
+    if (us > top_us) { top_us = (u32)us; mg_strlcpy(top, path ? path : "", sizeof(top)); }
+    if (!from_ms) from_ms = now;
+    if (now - from_ms >= 10000) {
+        from_ms = now;
+        if (mg_atomic_add(&sums_said, 1) < 30)
+            mg_info("stat: %d calls in 10 s, %d ms in all; the slowest %u us, %s", (int)calls, (int)(us_sum / 1000), (unsigned)top_us, top);
+        calls = 0;
+        us_sum = 0;
+        top_us = 0;
+    }
+    return r;
+}
+
+static int g_stat_path_do(const char *path, g_stat *out)
 {
     char *g, *h;
     mg_stat st;
-    int err = 0;
+    int err = 0, mf;
     size_t n = 0;
     char *text;
     if (!path || !*path) {
         mg_set_errno(GE_NOENT);
         return -1;
     }
+    stat_counted(path);
     /* A descriptor's link in /proc/self/fd, followed: what the descriptor is (fstat), as Linux follows it. */
     if (!strncmp(path, "/proc/", 6) && strstr(path, "/fd/")) {
         int fd = fd_link_number(path);
         if (fd >= 0) return g_fstat(fd, out);
     }
     g = normalize(path);
+    /* /proc/self/map_files: the directory; its links are not followed for an app (EPERM, map_files_what). */
+    if ((mf = map_files_what(g, NULL)) >= 0) {
+        free(g);
+        if (mf == 1) {
+            fill_special(out, G_S_IFDIR | 0500, 0, MAP_FILES);
+            return 0;
+        }
+        mg_set_errno(mf == 2 ? GE_PERM : GE_NOENT);
+        return -1;
+    }
     if (!strncmp(g, "/dev/", 5) && (!strcmp(g, "/dev/null") || !strcmp(g, "/dev/zero") || !strcmp(g, "/dev/urandom") || !strcmp(g, "/dev/random"))) {
         fill_special(out, G_S_IFCHR | 0666, 0, g);
         free(g);
@@ -2927,7 +4321,7 @@ static int g_stat_path(const char *path, g_stat *out)
     text = is_synthetic(g) ? synthetic(g, &n) : NULL;
     if (text) {
         free(text);
-        fill_special(out, G_S_IFREG | 0444, n, g);
+        fill_special(out, G_S_IFREG | synthetic_mode(g), n, g);
         free(g);
         return 0;
     }
@@ -2948,8 +4342,8 @@ static int g_stat_path(const char *path, g_stat *out)
     {
         unsigned mode;
         mg_file *node = fifo_node(g, h, &st, &mode);
-        if (node && mg_file_stat(node, &st)) fill_fifo(out, &st, g, mode);
-        else fill_stat(out, &st, g);
+        if (node && mg_file_stat(node, &st)) fill_fifo(out, &st, g, mode, file_ino(h));
+        else fill_stat(out, &st, st.is_dir ? path_hash(g) : file_ino(h), !st.is_dir && exec_bit(h), g);
         if (node) mg_file_close(node);
     }
     free(h);
@@ -2992,7 +4386,7 @@ static bool is_exe_link(const char *path)
  * it, its size 0); of anything else, stat's. It said "no such file" of a link readlink read. Dart's runtime
  * (Platform.resolvedExecutable) asks lstat whether /proc/self/exe is a link before it reads it, takes its own -1 for a
  * length, and copies that many bytes: LocalSend's Flutter engine ended there, in memcpy, three seconds into its start.
- * (What the link names is no file here: stat, which follows it, finds none.)
+ * (What the link names is the executable's image, a file of its own here: synthetic().)
  */
 static int g_lstat_path(const char *path, g_stat *out)
 {
@@ -3012,6 +4406,18 @@ static int g_lstat_path(const char *path, g_stat *out)
         fill_special(out, G_S_IFLNK | 0700, 64, path);
         return 0;
     }
+    /* A link of /proc/self/map_files, itself: lr-------- (lrw------- for a mapping that may be written), 64 bytes, as Linux's. */
+    if (path && !strncmp(path, "/proc/", 6)) {
+        map_entry e;
+        char *g = normalize(path);
+        if (map_files_what(g, &e) == 2) {
+            fill_special(out, G_S_IFLNK | (e.perms[1] == 'w' ? 0600 : 0400), 64, g);
+            free(e.path);
+            free(g);
+            return 0;
+        }
+        free(g);
+    }
     return g_stat_path(path, out);
 }
 
@@ -3026,17 +4432,17 @@ static int g_fstat(int fd, g_stat *out)
             mg_set_errno(GE_IO);
             r = -1;
         } else {
-            fill_stat(out, &st, o->path);
+            fill_stat(out, &st, o->ino ? o->ino : path_hash(o->path), !st.is_dir && exec_bit_of(o->path), o->path);
         }
         break;
     case OBJ_MEM:
         if (o->shm) fill_ashmem(out, o->mem_size, o->path);
-        else fill_special(out, G_S_IFREG | 0444, o->mem_size, o->path);
+        else fill_special(out, G_S_IFREG | (o->path ? synthetic_mode(o->path) : 0444), o->mem_size, o->path);
         break;
-    case OBJ_DIRFD: fill_special(out, G_S_IFDIR | 0771, 4096, o->path); break;
+    case OBJ_DIRFD: fill_special(out, G_S_IFDIR | (map_files_what(o->path, NULL) == 1 ? 0500 : 0771), 4096, o->path); break;
     case OBJ_PIPE_R: case OBJ_PIPE_W: fill_special(out, G_S_IFIFO | 0600, 0, "pipe"); break;
     case OBJ_FIFO:
-        if (mg_file_stat(o->pipe->node, &st)) fill_fifo(out, &st, o->path, o->fifo_mode);
+        if (mg_file_stat(o->pipe->node, &st)) fill_fifo(out, &st, o->path, o->fifo_mode, o->ino);
         else { mg_set_errno(GE_IO); r = -1; }
         break;
     case OBJ_EXT:
@@ -3071,16 +4477,25 @@ static int g_fstatat(int dirfd, const char *path, g_stat *out, int flags)
  * Everything that is there can be read. What cannot be written is what lies in a link the shell marked so, and a file whose
  * mode has no write bit: one made read-only by chmod (File.setReadOnly), or one of the system's (/proc's, 0444). Facebook
  * makes each module it downloads read-only and checks File.canWrite before it loads one: "Downloaded module file must be read
- * only", and no language pack of its own ever loaded.
+ * only", and no language pack of its own ever loaded. What can be executed is a directory (searched), and a file whose mode has
+ * an execute bit (exec_bit): Facebook asks File.canExecute of the module too.
  */
 static int access_of(const char *path, int mode, int r, const g_stat *st)
 {
+    if (r == 0 && (mode & 1) && st && (st->st_mode & 0170000u) != G_S_IFDIR && !(st->st_mode & 0111u)) {
+        mg_set_errno(GE_ACCES);
+        return -1;
+    }
     if (r == 0 && (mode & 2)) {
         char *g = normalize(path);
-        bool no = in_read_only(g) || (st && (st->st_mode & 0170000u) != G_S_IFDIR && !(st->st_mode & 0222u));
+        /* The system image and the installed APK report an owner-writable mode (0644/0755) but a root/system owner the app
+           is not, so the mode bits alone would call them writable; fs_write_denied is what keeps access(W_OK) in step with
+           open and the rest -- EROFS for /system, EACCES for the APK. */
+        int denied = fs_write_denied(g);
+        bool no = denied || in_read_only(g) || (st && (st->st_mode & 0170000u) != G_S_IFDIR && !(st->st_mode & 0222u));
         free(g);
         if (no) {
-            mg_set_errno(GE_ACCES);
+            mg_set_errno(denied ? denied : GE_ACCES);
             return -1;
         }
     }
@@ -3098,9 +4513,9 @@ static int g_faccessat(int dirfd, const char *path, int mode, int flags)
     g_stat st;
     int r = g_fstatat(dirfd, path, &st, flags);
     /* (A path relative to a directory other than the current one is not looked up again: such a one is only said to be there --
-       but a file of it with no write bit is not writable.) */
+       but a file of it with no write bit is not writable, nor one with no execute bit executable.) */
     if (dirfd == -100 || (path && path[0] == '/')) return access_of(path, mode, r, &st);
-    if (r == 0 && (mode & 2) && (st.st_mode & 0170000u) != G_S_IFDIR && !(st.st_mode & 0222u)) {
+    if (r == 0 && (st.st_mode & 0170000u) != G_S_IFDIR && (((mode & 2) && !(st.st_mode & 0222u)) || ((mode & 1) && !(st.st_mode & 0111u)))) {
         mg_set_errno(GE_ACCES);
         return -1;
     }
@@ -3200,8 +4615,9 @@ static int fixed_name(const char *g, int why)
     return in_fixed_file(g) ? GE_ROFS : 0;
 }
 
-/* (`done`: what the watches are told once it is done, of the normalized path `g`: inotify, below.) */
-#define PATH_OP(name, fixed, call, done)            \
+/* (`after`: what follows when it is done, with the host path `h`; `done`: what the watches are then told, of the normalized
+   path `g`: inotify, below.) */
+#define PATH_OP(name, fixed, call, after, done)     \
     static int name(const char *path)               \
     {                                               \
         char *g, *h;                                \
@@ -3213,6 +4629,7 @@ static int fixed_name(const char *g, int why)
         }                                           \
         g = normalize(path);                        \
         why = fixed_name(g, fixed);                 \
+        if (!why) why = fs_write_denied(g);         \
         h = why ? NULL : host_of_normal(g);         \
         if (!h) {                                   \
             free(g);                                \
@@ -3220,6 +4637,7 @@ static int fixed_name(const char *g, int why)
             return -1;                              \
         }                                           \
         ok = call;                                  \
+        if (ok) after;                              \
         free(h);                                    \
         if (!ok) {                                  \
             free(g);                                \
@@ -3242,9 +4660,9 @@ static void ino_removed(const char *g, bool dir)
     ino_self(g, G_IN_DELETE_SELF, dir);
 }
 
-PATH_OP(g_unlink, GE_BUSY, db_unlink(h, g, &err), ino_removed(g, false))
-PATH_OP(g_rmdir, GE_BUSY, mg_path_rmdir(h, &err), ino_removed(g, true))
-PATH_OP(mkdir_host, GE_EXIST, mg_path_mkdir(h, &err), ino_path(g, G_IN_CREATE, 0, true))
+PATH_OP(g_unlink, GE_BUSY, db_unlink(h, g, &err), file_unlinked(h), ino_removed(g, false))
+PATH_OP(g_rmdir, GE_BUSY, mg_path_rmdir(h, &err), (void)0, ino_removed(g, true))
+PATH_OP(mkdir_host, GE_EXIST, mg_path_mkdir(h, &err), (void)0, ino_path(g, G_IN_CREATE, 0, true))
 
 static char *path_at(int dirfd, const char *path)
 {
@@ -3283,7 +4701,8 @@ static int g_unlinkat(int dirfd, const char *path, int flags)
         return -1;
     }
     full = path_at(dirfd, path);
-    r = !full ? -1 : (flags & 0x200) ? g_rmdir(full) : g_unlink(full);
+    if (!full) return -1;
+    r = (flags & 0x200) ? g_rmdir(full) : g_unlink(full);
     free(full);
     return r;
 }
@@ -3312,6 +4731,10 @@ static int g_rename(const char *from, const char *to)
     gb = normalize(to);
     why = fixed_name(ga, GE_BUSY);
     if (!why) why = fixed_name(gb, GE_BUSY);
+    /* Neither out of the system image or the APK (removing the old name) nor into it (making the new one): the app owns
+       neither (fs_write_denied). EROFS for /system, EACCES for /data/app, as the write would be. */
+    if (!why) why = fs_write_denied(ga);
+    if (!why) why = fs_write_denied(gb);
     a = why ? NULL : host_of_normal(ga);
     b = why ? NULL : host_of_normal(gb);
     if (a && b && fifo_private(ga) && (!fifo_private(gb) || mg_path_is_foreign(b)) &&
@@ -3331,6 +4754,10 @@ static int g_rename(const char *from, const char *to)
     }
     /* (Between a link and anything else the host layer says EXDEV, as between two file systems: the app copies and removes.) */
     ok = !why && a && b && mg_path_rename(a, b, &err);
+    if (ok) {
+        file_renamed(a, b);
+        exec_renamed(a, b);
+    }
     if (!ok) mg_set_errno(why ? why : a && b ? mg_errno_of(err) : GE_ACCES);
     if (ok && source.opened && db_still_at(source, b) && !db_still_at(source, a) && db_line())
         mg_warn("sqlite io: %s renamed to %s with %d open descriptor(s)", ga, gb, source.opened);
@@ -3343,6 +4770,7 @@ static int g_rename(const char *from, const char *to)
     free(b);
     return ok ? 0 : -1;
 }
+/* (Each name relative to its own directory's descriptor, as mkdirat's.) */
 static int g_renameat(int d1, const char *from, int d2, const char *to)
 {
     char *a = path_at(d1, from), *b = a ? path_at(d2, to) : NULL;
@@ -3450,6 +4878,7 @@ static gssize fd_link(int fd, char *buf, size_t n)
     case OBJ_EPOLL: text = "anon_inode:[eventpoll]"; break;
     case OBJ_TIMER: text = "anon_inode:[timerfd]"; break;
     case OBJ_INOTIFY: text = "anon_inode:inotify"; break;
+    case OBJ_SIGNAL: text = "anon_inode:[signalfd]"; break;
     case OBJ_EXT:
         if (o->ops && o->ops->file_type == 0140000u) {
             snprintf(made, sizeof(made), "socket:[%u]", (unsigned)(((mg_addr)o->ext >> 4) & 0x7fffffff));
@@ -3466,9 +4895,33 @@ static gssize fd_link(int fd, char *buf, size_t n)
     return (gssize)len;
 }
 
+/* readlink of /proc/self/map_files and what is in it: a mapping's file, cut to the buffer as Linux cuts it; -2 for any other path. */
+static gssize map_files_readlink(const char *path, char *buf, size_t n)
+{
+    map_entry e;
+    char *g;
+    int what;
+    size_t len;
+    if (!path || strncmp(path, "/proc/", 6)) return -2;
+    g = normalize(path);
+    what = map_files_what(g, &e);
+    free(g);
+    if (what < 0) return -2;
+    if (what != 2) {
+        mg_set_errno(what == 1 ? GE_INVAL : GE_NOENT);
+        return -1;
+    }
+    len = strlen(e.path);
+    if (len > n) len = n;
+    memcpy(buf, e.path, len);
+    free(e.path);
+    return (gssize)len;
+}
+
 static gssize g_readlink(const char *path, char *buf, size_t n)
 {
     int fd;
+    gssize mapped;
     /* A descriptor's link in /proc/self/fd (fd_link). */
     if (path && !strncmp(path, "/proc/", 6) && strstr(path, "/fd/") && (fd = fd_link_number(path)) >= 0) return fd_link(fd, buf, n);
     /* The one link code reads: its own executable, the zygote of the ABI's width. */
@@ -3479,6 +4932,8 @@ static gssize g_readlink(const char *path, char *buf, size_t n)
         memcpy(buf, exe, len);
         return (gssize)len;
     }
+    /* A mapping's link in /proc/self/map_files: the file mapped there. */
+    if ((mapped = map_files_readlink(path, buf, n)) != -2) return mapped;
     mg_set_errno(GE_INVAL);
     return -1;
 }
@@ -3660,6 +5115,58 @@ static glong g_io_notsup(void) { mg_set_errno(GE_OPNOTSUPP); return -1; }
 /* And no descriptor is a terminal. */
 static int g_io_notty(void) { mg_set_errno(GE_NOTTY); return -1; }
 
+/*
+ * The pseudo-terminals, as bionic makes them: posix_openpt (and getpt, openpty, forkpty) opens /dev/ptmx, which is not
+ * here, and fails with ENOENT -- a terminal's master is for a program started on its other end, and an app's process
+ * starts none here (no fork, no exec: forkAndExec in dvm/mg_dvm_art.c); grantpt has nothing to do, as bionic's; unlockpt,
+ * ptsname_r and ptsname of a descriptor that is no master fail as their ioctls do, ENOTTY (EBADF for one not open). They
+ * were missing: Pebrel's terminal (ghostty's libpebrel_ghostty.so) called the loader's stubs, which answer 0, and took
+ * descriptor 0 for its master before its local shell failed to start (issue #30).
+ */
+static int pty_not_master(int fd)
+{
+    gobj *o = fd_get(fd);
+    if (!o) return GE_BADF;
+    fd_put(o);
+    return GE_NOTTY;
+}
+static int g_posix_openpt(int flags)
+{
+    (void)flags;
+    mg_set_errno(GE_NOENT);
+    return -1;
+}
+static int g_getpt(void) { return g_posix_openpt(2 /* O_RDWR */); }
+static int g_grantpt(int fd) { (void)fd; return 0; }
+static int g_unlockpt(int fd)
+{
+    mg_set_errno(pty_not_master(fd));
+    return -1;
+}
+/* ptsname_r says its error as its result too, as bionic's. */
+static int g_ptsname_r(int fd, char *buf, size_t n)
+{
+    int e = buf ? pty_not_master(fd) : GE_INVAL;
+    (void)n;
+    mg_set_errno(e);
+    return e;
+}
+static char *g_ptsname(int fd)
+{
+    mg_set_errno(pty_not_master(fd));
+    return NULL;
+}
+static int g_openpty(int *master, int *slave, char *name, const void *termios, const void *winsize)
+{
+    (void)master; (void)slave; (void)name; (void)termios; (void)winsize;
+    return g_posix_openpt(2);
+}
+static int g_forkpty(int *master, char *name, const void *termios, const void *winsize)
+{
+    (void)master; (void)name; (void)termios; (void)winsize;
+    return g_posix_openpt(2);
+}
+
 /* pathconf: the limits of the one kind of file system there is. Those it has no figure for answer -1 and leave errno alone, which is how "no limit" is said. */
 static glong g_pathconf(const char *path, int name)
 {
@@ -3695,6 +5202,7 @@ typedef struct g_dir {
     u8 *types;
     u32 count, cap, at;
     int fd;
+    char *path;                     /* the guest's path of it, whole: what dirfd opens (g_dirfd) */
     g_dirent ent;
 } g_dir;
 
@@ -3767,7 +5275,15 @@ static void dir_add_mounted(g_dir *d, const char *g, const char *below, const ch
     dir_add(name, is_dir, d);
 }
 
-static g_dir *g_opendir(const char *path)
+/* An entry of /proc/self/map_files: a link (DT_LNK). */
+static void map_files_dir_add(const char *name, void *user)
+{
+    g_dir *d = (g_dir *)user;
+    dir_add(name, false, d);
+    d->types[d->count - 1] = 10;
+}
+
+static g_dir *g_opendir_listed(const char *path)
 {
     char *g, *h;
     g_dir *d;
@@ -3779,12 +5295,151 @@ static g_dir *g_opendir(const char *path)
         return NULL;
     }
     g = normalize(path);
+    /* /proc/self/map_files: a link for each mapping of a file (map_files_what); a link of it is not followed (EPERM). */
+    if ((k = map_files_what(g, NULL)) >= 0) {
+        free(g);
+        if (k != 1) {
+            mg_set_errno(k == 2 ? GE_PERM : GE_NOENT);
+            return NULL;
+        }
+        d = (g_dir *)mg_alloc(sizeof(*d));
+        d->fd = -1;
+        dir_add(".", true, d);
+        dir_add("..", true, d);
+        map_files_list(map_files_dir_add, d);
+        return d;
+    }
+    /*
+     * /proc/self/task: a folder for each of the process's threads, by the id gettid() gives it (process_tasks), with its
+     * comm, stat and status (synthetic()); /proc/self/fd: a link for each descriptor open now (fd_link). AppGuard (Ark
+     * ReCode's protection) lists both, and found neither folder.
+     */
+    if (!strcmp(g, "/proc/self/task") || !strncmp(g, "/proc/self/task/", 16) || !strcmp(g, "/proc/self/fd")) {
+        char name[16];
+        d = NULL;
+        if (!strcmp(g, "/proc/self/fd")) {
+            io_init();
+            d = (g_dir *)mg_alloc(sizeof(*d));
+            d->fd = -1;
+            dir_add(".", true, d);
+            dir_add("..", true, d);
+            for (k = 0; k < MAX_FDS; k++) {
+                bool open_now;
+                mg_lock_acquire(&g_io_lock);
+                open_now = g_fds[k] != NULL;
+                mg_lock_release(&g_io_lock);
+                if (!open_now) continue;
+                snprintf(name, sizeof(name), "%d", k);
+                dir_add(name, false, d);
+            }
+        } else {
+            task_list *l = process_tasks();
+            const char *rest = NULL;
+            int t = g[15] ? task_of(l, g, &rest) : -1;
+            if (!g[15] || (t >= 0 && (!*rest || !strcmp(rest, "/")))) {
+                d = (g_dir *)mg_alloc(sizeof(*d));
+                d->fd = -1;
+                dir_add(".", true, d);
+                dir_add("..", true, d);
+                if (!g[15]) {
+                    for (k = 0; k < l->n; k++) {
+                        snprintf(name, sizeof(name), "%d", (int)l->tids[k]);
+                        dir_add(name, true, d);
+                    }
+                } else {
+                    dir_add("comm", false, d);
+                    dir_add("stat", false, d);
+                    dir_add("status", false, d);
+                }
+            }
+            free(l);
+        }
+        free(g);
+        if (!d) mg_set_errno(GE_NOENT);
+        return d;
+    }
+    /*
+     * /proc itself: the process's own folder by its pid (getpid's, the app's other process's where its code asks), self and
+     * thread-self, and the files made up for it. It was no folder at all: GTA Vice City's code said "can't open /proc"
+     * (compatibility report #164). Other processes' folders are not there, as an app on Android 7 and later sees none.
+     */
+    if (!strcmp(g, "/proc")) {
+        static const char *const files[] = { "cpuinfo", "meminfo", "stat", "version" };
+        char name[16];
+        int scope = mg_ld_scope(), pid = scope ? mg_bionic_process_pid(scope) : 0;
+        d = (g_dir *)mg_alloc(sizeof(*d));
+        d->fd = -1;
+        dir_add(".", true, d);
+        dir_add("..", true, d);
+        snprintf(name, sizeof(name), "%d", pid ? pid : 4242);
+        dir_add(name, true, d);
+        dir_add("self", false, d);
+        d->types[d->count - 1] = 10;            /* DT_LNK, as Linux lists its links */
+        dir_add("thread-self", false, d);
+        d->types[d->count - 1] = 10;
+        dir_add("sys", true, d);
+        for (k = 0; k < (int)MG_COUNT(files); k++) dir_add(files[k], false, d);
+        free(g);
+        return d;
+    }
     h = host_of_normal(g);
     has_host = h != NULL;
     d = (g_dir *)mg_alloc(sizeof(*d));
     d->fd = -1;
     dir_add(".", true, d);
     dir_add("..", true, d);
+    if (!strncmp(g, "/sys/devices/system/cpu", 23) && (!g[23] || g[23] == '/')) {
+        /*
+         * The CPUs' folders, as the files in them are made up (sys_file): a game that counts its cores by the cpu<N> names
+         * in /sys/devices/system/cpu found none (no folder of the host's is there), and Asphalt 9 took the first of none.
+         */
+        const int cpus = mg_cpu_count();
+        const char *rest = g + 23;
+        int c;
+        char name[16];
+        if (!*rest || !strcmp(rest, "/")) {
+            for (c = 0; c < cpus; c++) {
+                snprintf(name, sizeof(name), "cpu%d", c);
+                dir_add(name, true, d);
+            }
+            dir_add("online", false, d);
+            dir_add("possible", false, d);
+            dir_add("present", false, d);
+            free(h);
+            free(g);
+            return d;
+        }
+        if (!strncmp(rest, "/cpu", 4) && rest[4] >= '0' && rest[4] <= '9' && atoi(rest + 4) < cpus) {
+            const char *after = rest + 4;
+            while (*after >= '0' && *after <= '9') after++;
+            if (!*after || !strcmp(after, "/")) {
+                dir_add("cpufreq", true, d);
+                /* (And the files of a core's place among the others, made up as well: sys_file's topology.) */
+                dir_add("topology", true, d);
+                dir_add("cpu_capacity", false, d);
+                free(h);
+                free(g);
+                return d;
+            }
+            if (!strcmp(after, "/topology") || !strcmp(after, "/topology/")) {
+                static const char *const leaves[] = { "core_id", "core_siblings", "core_siblings_list", "package_cpus", "package_cpus_list",
+                                                      "physical_package_id", "thread_siblings", "thread_siblings_list", "core_cpus",
+                                                      "core_cpus_list" };
+                for (c = 0; c < (int)MG_COUNT(leaves); c++) dir_add(leaves[c], false, d);
+                free(h);
+                free(g);
+                return d;
+            }
+            if (!strcmp(after, "/cpufreq") || !strcmp(after, "/cpufreq/")) {
+                static const char *const leaves[] = { "cpuinfo_max_freq", "cpuinfo_min_freq", "scaling_cur_freq", "scaling_max_freq",
+                                                      "scaling_min_freq", "scaling_governor" };
+                for (c = 0; c < (int)MG_COUNT(leaves); c++) dir_add(leaves[c], false, d);
+                free(h);
+                free(g);
+                return d;
+            }
+        }
+    }
     if (h && (fifo_private(g) || !strcmp(g, g_internal)) && !mg_path_is_foreign(h)) {
         fifo_listing listing = { d, g, h };
         listed = mg_path_list_stat(h, fifo_dir_entry, &listing, &err);
@@ -3817,6 +5472,14 @@ static g_dir *g_opendir(const char *path)
         dir_add_mounted(d, g, a, NULL, false);
     }
     free(g);
+    return d;
+}
+
+/* A directory listed, with the whole path it was opened by kept for dirfd (g_dirfd). */
+static g_dir *g_opendir(const char *path)
+{
+    g_dir *d = g_opendir_listed(path);
+    if (d) d->path = normalize(path);
     return d;
 }
 
@@ -3861,6 +5524,7 @@ static int g_closedir(g_dir *d)
     u32 i;
     if (!d) return -1;
     if (d->fd >= 0) g_close(d->fd);
+    free(d->path);
     for (i = 0; i < d->count; i++) free(d->names[i]);
     free(d->names);
     free(d->types);
@@ -3927,11 +5591,27 @@ static gssize g_getdents64(int fd, void *buf, size_t size)
 static void g_rewinddir(g_dir *d) { if (d) d->at = 0; }
 static long g_telldir(g_dir *d) { return d ? (long)d->at : -1; }
 static void g_seekdir(g_dir *d, long at) { if (d && at >= 0 && (u32)at <= d->count) d->at = (u32)at; }
+/*
+ * dirfd: the directory's descriptor, as bionic's DIR holds one from its opendir -- here opened at the first call (read-only,
+ * O_DIRECTORY, close-on-exec), by the whole path the listing was made from, and closed by closedir; fdopendir's own. Rust's
+ * std reads an entry's metadata by fstatat(dirfd(dir), name) (fs::read_dir's DirEntry::metadata), and this said EOPNOTSUPP:
+ * AnkiDroid's media sync (its Rust backend) failed at once with "Operation not supported on transport endpoint (os error
+ * 95)" (compatibility report #128, 0.1.0.880).
+ */
 static int g_dirfd(g_dir *d)
 {
-    (void)d;
-    mg_set_errno(GE_OPNOTSUPP);
-    return -1;
+    if (!d) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    if (d->fd < 0) {
+        if (!d->path) {
+            mg_set_errno(GE_NOENT);
+            return -1;
+        }
+        d->fd = g_open(d->path, G_O_DIRECTORY | G_O_CLOEXEC, 0);
+    }
+    return d->fd;
 }
 
 static int g_scandir(const char *path, g_dirent ***out, mg_addr filter, mg_addr compare)
@@ -3964,6 +5644,7 @@ static int g_scandir(const char *path, g_dirent ***out, mg_addr filter, mg_addr 
     return n;
 }
 
+/* scandirat: scandir of the directory relative to `dirfd`, as openat takes it (bionic has it, Android 9 exports it). */
 static int g_scandirat(int dirfd, const char *path, g_dirent ***out, mg_addr filter, mg_addr compare)
 {
     char *full = path_at(dirfd, path);
@@ -4230,7 +5911,7 @@ int mg_fd_shm_create(const char *name, u64 size)
     o->refs = 1;
     o->shm = true;
     o->shm_prot = 7;                                 /* PROT_READ | PROT_WRITE | PROT_EXEC */
-    /* (Its pages are a section's, made for its size: shm_resize. An app asking for too much is told so.) */
+    /* (Its pages are a section's, made for its size once they are needed: shm_resize, shm_section.) */
     if (!shm_resize(o, (size_t)size)) {
         free(o);
         return -1;
@@ -4263,6 +5944,30 @@ int mg_fd_shm_prot(int fd)
     int r = o && o->type == OBJ_MEM && o->shm ? o->shm_prot : -1;
     if (o) fd_put(o);
     return r;
+}
+
+bool mg_fd_shm_zero(int fd)
+{
+    gobj *o = fd_get(fd);
+    bool r = o && o->type == OBJ_MEM && o->shm && !o->shm_written;
+    if (o) fd_put(o);
+    return r;
+}
+
+bool mg_fd_shm_named(int fd, const char *name)
+{
+    gobj *o = fd_get(fd);
+    bool r = o && o->type == OBJ_MEM && o->shm && o->path && !strncmp(o->path, "/dev/ashmem/", 12) && !strcmp(o->path + 12, name);
+    if (o) fd_put(o);
+    return r;
+}
+
+char *mg_fd_shm_name(int fd)
+{
+    gobj *o = fd_get(fd);
+    char *name = o && o->type == OBJ_MEM && o->shm && o->path && !strncmp(o->path, "/dev/ashmem/", 12) && o->path[12] ? mg_strdup(o->path + 12) : NULL;
+    if (o) fd_put(o);
+    return name;
 }
 
 i64 mg_fd_shm_size(int fd)
@@ -4402,6 +6107,17 @@ static int g_timerfd_gettime(int fd, g_itimerspec *cur)
     return 0;
 }
 
+int mg_fd_timer(void) { return g_timerfd_create(1, G_O_NONBLOCK | 0x80000); }
+
+int mg_fd_timer_at(int fd, u64 when_ns)
+{
+    g_itimerspec t;
+    memset(&t, 0, sizeof(t));
+    t.value_sec = (gtime)(when_ns / 1000000000ull);
+    t.value_nsec = (glong)(when_ns % 1000000000ull);
+    return g_timerfd_settime(fd, 1, &t, NULL);       /* TFD_TIMER_ABSTIME; 0 disarms */
+}
+
 int mg_fd_eventfd(unsigned initial, int flags)
 {
     gobj *o = (gobj *)mg_alloc(sizeof(*o));
@@ -4414,6 +6130,146 @@ int mg_fd_eventfd(unsigned initial, int flags)
     fd = fd_new(o);
     if (fd < 0) free(o);
     return fd;
+}
+
+/* --------------------------------------------------------------- signalfd */
+
+/*
+ * signalfd (Linux 2.6.22, every Android): a descriptor that reads the signals of its mask that wait -- the reading thread's
+ * and the process's, as Linux's dequeue_signal takes them -- as struct signalfd_siginfo records of 128 bytes, each taken off
+ * as a handler's run would take it: as many whole records as fit, EINVAL when not one fits, EAGAIN with SFD_NONBLOCK when
+ * none waits, else a wait until one comes. Poll, select and epoll find it readable while one of its signals waits for the
+ * thread that looks or for the process. A signal waits so only where it is blocked: a thread that blocks it, and an app that
+ * sends it to itself with kill while it blocks it (bionic/mg_libc_misc.c, "signals"); nothing comes from the system.
+ * signalfd(-1, ...) makes one (SFD_NONBLOCK, SFD_CLOEXEC; any other flag EINVAL); signalfd(fd, ...) of one changes its mask
+ * (EINVAL for a descriptor that is no signalfd). SIGKILL and SIGSTOP in a mask are left out, as Linux leaves them.
+ * Apple's libdispatch imports it (Apple Music's libdispatch.so: "1 imports are not provided: signalfd", 0.1.0.826) for its
+ * signal sources, whose signals it blocks and reads through one.
+ */
+#define G_SFD_NONBLOCK G_O_NONBLOCK
+#define G_SFD_CLOEXEC G_O_CLOEXEC
+
+/* Whoever waits on a signalfd looks again: a signal it may read has come (mg_libc_misc.c). */
+void mg_fd_signals_changed(void)
+{
+    io_init();
+    mg_lock_acquire(&g_io_lock);
+    {
+        io_waiter *w;
+        int i;
+        for (w = g_waiters; w; w = w->next) {
+            bool hit = w->all;
+            for (i = 0; !hit && i < w->nwatch; i++) hit = w->watch[i] == (const void *)&g_signalfd_key;
+            if (hit) mg_cond_signal(w->cond);
+        }
+    }
+    mg_lock_release(&g_io_lock);
+}
+
+static int signalfd_set(int fd, u64 mask, int flags)
+{
+    gobj *o;
+    int nfd;
+    mask &= ~((1ull << 8) | (1ull << 18));           /* SIGKILL, SIGSTOP */
+    if (flags & ~(G_SFD_NONBLOCK | G_SFD_CLOEXEC)) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    if (fd != -1) {
+        o = fd_get(fd);
+        if (!o) {
+            mg_set_errno(GE_BADF);
+            return -1;
+        }
+        if (o->type != OBJ_SIGNAL) {
+            fd_put(o);
+            mg_set_errno(GE_INVAL);
+            return -1;
+        }
+        mg_lock_acquire(&g_io_lock);
+        mg_signalfd_watch(o->sig_mask, mask);
+        o->sig_mask = mask;
+        wake_for(o);
+        mg_lock_release(&g_io_lock);
+        fd_put(o);
+        return fd;
+    }
+    o = (gobj *)mg_alloc(sizeof(*o));
+    o->type = OBJ_SIGNAL;
+    o->refs = 1;
+    o->sig_mask = mask;
+    o->flags = 2 | (flags & G_SFD_NONBLOCK);
+    mg_signalfd_watch(0, mask);
+    nfd = fd_new(o);
+    if (nfd < 0) {
+        mg_signalfd_watch(mask, 0);
+        free(o);
+    } else if (flags & G_SFD_CLOEXEC) {
+        g_cloexec[nfd] = 1;
+    }
+    return nfd;
+}
+
+/* bionic's signalfd: its sigset_t is an unsigned long, signals 1 to 32 on the 32-bit ABIs and 1 to 64 on the 64-bit ones. */
+static int g_signalfd(int fd, const gulong *mask, int flags)
+{
+    if (!mask) {
+        mg_set_errno(GE_FAULT);
+        return -1;
+    }
+    return signalfd_set(fd, (u64)*mask, flags);
+}
+
+/* The system call, signalfd4 (and signalfd, with no flags): the kernel's set of 64 signals, its size given (8). */
+int mg_fd_signalfd4(int fd, const void *mask, size_t size, int flags)
+{
+    u64 set;
+    if (size != 8) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    if (!mask) {
+        mg_set_errno(GE_FAULT);
+        return -1;
+    }
+    memcpy(&set, mask, 8);
+    return signalfd_set(fd, set, flags);
+}
+
+static i32 signalfd_read(gobj *o, void *buf, u32 n)
+{
+    u32 got = 0;
+    if (n < 128) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    mg_lock_acquire(&g_io_lock);
+    for (;;) {
+        while (got + 128 <= n) {
+            /* struct signalfd_siginfo: ssi_signo, ssi_errno, ssi_code, ssi_pid, ssi_uid first, the rest 0 here. */
+            i32 info[4];
+            u8 *r = (u8 *)buf + got;
+            if (!mg_signal_take(o->sig_mask, info)) break;
+            memset(r, 0, 128);
+            memcpy(r, &info[0], 4);
+            memcpy(r + 8, &info[1], 12);
+            got += 128;
+        }
+        if (got) break;
+        if (o->flags & G_O_NONBLOCK) {
+            mg_lock_release(&g_io_lock);
+            mg_set_errno(GE_AGAIN);
+            return -1;
+        }
+        /* (A handler that did not ask for SA_RESTART ends the wait with EINTR; one that did, the read goes on.) */
+        if (io_wait_for(o, 0) == MG_FD_INTERRUPTED) {
+            mg_lock_release(&g_io_lock);
+            mg_set_errno(GE_INTR);
+            return -1;
+        }
+    }
+    mg_lock_release(&g_io_lock);
+    return (i32)got;
 }
 
 /* ---------------------------------------------------------------- inotify */
@@ -4809,7 +6665,14 @@ static int g_dup3(int fd, int nfd, int flags)
     mg_lock_acquire(&g_io_lock);
     old = g_fds[nfd];
     g_fds[nfd] = o;
+    g_fd_tags[nfd] = 0;
+    g_fork_fd_unavailable[nfd] = 0;
     g_cloexec[nfd] = (flags & G_O_CLOEXEC) != 0;
+    {
+        int scope = mg_ld_scope();
+        g_fd_process[nfd] = scope > 0 && scope < 256 && mg_bionic_process_pid(scope) ? (u8)scope : 0;
+    }
+    fd_made(nfd);
     mg_lock_release(&g_io_lock);
     if (old) fd_put(old);
     return nfd;
@@ -4981,7 +6844,7 @@ static int g_ioctl(int fd, unsigned request, void *arg)
     if (request == 0x541B) {                       /* FIONREAD */
         int n = 0;
         mg_lock_acquire(&g_io_lock);
-        if (o->type == OBJ_PIPE_R || o->type == OBJ_FIFO) n = (int)o->pipe->count;
+        if (pipe_reads(o)) n = (int)o->pipe->count;
         else if (o->type == OBJ_MEM) n = (int)(o->mem_size > o->pos ? o->mem_size - o->pos : 0);
         else if (o->type == OBJ_INOTIFY) n = (int)o->ino_bytes;   /* the records queued, as read() would give them */
         mg_lock_release(&g_io_lock);
@@ -5061,6 +6924,10 @@ static int ready_locked(gobj *o, int events)
         break;
     case OBJ_INOTIFY:
         if (o->ino_first) r |= G_POLLIN;
+        break;
+    case OBJ_SIGNAL:
+        /* (The looking thread's signals and the process's, as Linux's signalfd_poll looks at current's.) */
+        if (mg_signal_waiting(o->sig_mask)) r |= G_POLLIN;
         break;
     case OBJ_EXT:
         if (o->ops->poll) r = o->ops->poll(o->ext, events);
@@ -5146,7 +7013,10 @@ static int wait_ready(ready_check check, void *ctx, int timeout_ms, bool interru
             if (!left || until < left) left = until;
         }
         if (looks_itself && (!left || left > 5000000ull)) left = 5000000ull;
-        if (me.announced && (!left || left > IO_ANNOUNCED_LOOK_NS)) left = IO_ANNOUNCED_LOOK_NS;
+        if (me.announced) {
+            const u64 look = io_announced_look_ns();
+            if (!left || left > look) left = look;
+        }
         w = io_wait_as(&me, left);
         if (interruptible && w >= MG_FD_HANDLER_RAN) {
             result = -1;
@@ -5491,8 +7361,9 @@ static int g_eventfd_read(int fd, u64 *value) { return g_read(fd, value, 8) == 8
 static int g_eventfd_write(int fd, u64 value) { return g_write(fd, &value, 8) == 8 ? 0 : -1; }
 /*
  * chmod, fchmodat and fchmod: of a file's mode its owner's write bit is kept (mg_path_set_writable: Windows' read-only
- * attribute, the owner's write bit on a POSIX host), which stat, access and open then go by; the rest of the mode is not
- * kept, and a directory's not at all. File.setReadOnly and setWritable come here: Facebook makes each module it downloads read-only and
+ * attribute, the owner's write bit on a POSIX host), which stat, access and open then go by, and its owner's execute bit
+ * (exec_bit: for the process's life), which stat and access go by; the rest of the mode is not kept, and a directory's not at
+ * all. File.setReadOnly, setWritable and setExecutable come here: Facebook makes each module it downloads read-only and
  * loads only one that is ("Downloaded module file must be read only"), and Android 14 loads code only from a file so. A file
  * that is not there is ENOENT; one of the system's (made up here) and a link the shell marked read-only are left as they
  * are. libc++'s std::filesystem::permissions calls fchmodat (Zalo's libc++_shared.so and libzinstant.so).
@@ -5509,8 +7380,23 @@ static int chmod_normal(const char *g, unsigned mode)
         mg_set_errno(GE_NOENT);
         return -1;
     }
+    /* The system image and the installed APK are not the app's to chmod: it does not own them (fs_write_denied). */
+    {
+        int denied = fs_write_denied(g);
+        if (denied) {
+            free(h);
+            mg_set_errno(denied);
+            return -1;
+        }
+    }
     /* (The owner's write bit: the app owns its files, and Linux gives an owner without it no writing, whatever the group's.) */
     ok = in_read_only(g) || mg_path_set_writable(h, (mode & 0200u) != 0, &err);
+    /* And its execute bit, the owner's too (exec_bit): a directory's is its own. */
+    if (ok && !in_read_only(g)) {
+        mg_stat st;
+        if (!(mode & 0100u)) exec_set(h, false);
+        else if (mg_path_stat(h, &st, NULL) && !st.is_dir) exec_set(h, true);
+    }
     if (ok && g_ino_watches) {
         mg_stat st;
         ino_path(g, G_IN_ATTRIB, 0, mg_path_stat(h, &st, NULL) && st.is_dir);
@@ -5593,6 +7479,15 @@ static int times_normal(const char *g, i64 a, i64 m)
         if (leads_to_mount(g)) return 0;
         mg_set_errno(GE_NOENT);
         return -1;
+    }
+    /* The system image and the installed APK are not the app's to touch: it owns neither (fs_write_denied). */
+    {
+        int denied = fs_write_denied(g);
+        if (denied) {
+            free(h);
+            mg_set_errno(denied);
+            return -1;
+        }
     }
     if (in_read_only(g)) {
         ok = false;
@@ -5747,6 +7642,17 @@ static g_dir *g_opendir_said(const char *path) { g_dir *d = g_opendir(path); FIL
 const mg_sym mg_tab_io[] = {
     IO("open", g_open_said), IO("open64", g_open_said), IO("__open_2", g_open_2_said), IO("openat", g_openat_said), IO("openat64", g_openat_said),
     IO("__openat_2", g_openat_2_said), IO("creat", g_creat), IO("creat64", g_creat), IO("close", g_close),
+    IO("android_fdsan_create_owner_tag", g_fdsan_create_owner_tag), IO("android_fdsan_exchange_owner_tag", g_fdsan_exchange_owner_tag),
+    IO("android_fdsan_close_with_tag", g_fdsan_close_with_tag), IO("android_fdsan_get_owner_tag", g_fdsan_get_owner_tag),
+    IO("android_fdsan_get_tag_type", g_fdsan_get_tag_type), IO("android_fdsan_get_tag_value", g_fdsan_get_tag_value),
+    IO("android_fdsan_get_error_level", g_fdsan_get_error_level), IO("android_fdsan_set_error_level", g_fdsan_set_error_level),
+    IO("android_fdsan_set_error_level_from_property", g_fdsan_set_error_level_from_property),
+#if !MG_GUEST_LP64
+    /* bionic's own system call behind open() and openat(), which the 32-bit ABIs' libc.so exports and dlsym finds there (the
+       64-bit ABIs' has it local, in its .symtab only, and so does Megler's: tools/libc-so.py, INTERNAL). Its sibling ___close,
+       local on every ABI, is no name of the core's: dlsym finds nothing of that name on Android. */
+    IO("__openat", g_openat_said),
+#endif
     IO("read", g_read), IO("write", g_write), IO("__read_chk", g_read), IO("__write_chk", g_write),
     IO("pread", g_pread), IO("pread64", g_pread64), IO("pwrite", g_pwrite), IO("pwrite64", g_pwrite64),
     IO("__pread_chk", g_pread_chk), IO("__pread64_chk", g_pread64_chk), IO("__umask_chk", g_umask_chk),
@@ -5763,7 +7669,10 @@ const mg_sym mg_tab_io[] = {
     /* (close_range is for a child about to exec, and no child is started here.) */
     IO("close_range", g_io_nosys),
     IO("tcgetattr", g_io_notty), IO("tcsetattr", g_io_notty), IO("tcdrain", g_io_notty), IO("tcflush", g_io_notty), IO("tcsendbreak", g_io_notty),
-    IO("readv", g_readv), IO("writev", g_writev), IO("lseek", g_lseek), IO("lseek64", g_lseek64),
+    IO("posix_openpt", g_posix_openpt), IO("getpt", g_getpt), IO("grantpt", g_grantpt), IO("unlockpt", g_unlockpt),
+    IO("ptsname_r", g_ptsname_r), IO("ptsname", g_ptsname), IO("openpty", g_openpty), IO("forkpty", g_forkpty),
+    IO("readv", g_readv), IO("writev", g_writev), IO("preadv", g_preadv), IO("pwritev", g_pwritev), IO("preadv64", g_preadv64),
+    IO("pwritev64", g_pwritev64), IO("vmsplice", g_vmsplice), IO("lseek", g_lseek), IO("lseek64", g_lseek64),
     IO("ftruncate", g_ftruncate), IO("ftruncate64", g_ftruncate64), IO("truncate", g_truncate),
     IO("posix_fadvise", g_posix_fadvise), IO("posix_fadvise64", g_posix_fadvise64), IO("posix_fallocate", g_posix_fallocate), IO("fallocate", g_fallocate), IO("fallocate64", g_fallocate64),
     IO("fsync", g_fsync), IO("fdatasync", g_fsync), IO("sync", g_sync),
@@ -5788,7 +7697,7 @@ const mg_sym mg_tab_io[] = {
     IO("scandirat", g_scandirat), IO("scandirat64", g_scandirat),
     IO("ftw", g_ftw_fn), IO("ftw64", g_ftw_fn), IO("nftw", g_nftw), IO("nftw64", g_nftw),
     IO("alphasort", g_alphasort), IO("alphasort64", g_alphasort), IO("getdents64", g_getdents64),
-    IO("pipe", g_pipe), IO("pipe2", g_pipe2), IO("eventfd", g_eventfd), IO("memfd_create", g_memfd_create),
+    IO("pipe", g_pipe), IO("pipe2", g_pipe2), IO("eventfd", g_eventfd), IO("signalfd", g_signalfd), IO("memfd_create", g_memfd_create),
     IO("eventfd_read", g_eventfd_read), IO("eventfd_write", g_eventfd_write), IO("fchmodat", g_fchmodat),
     IO("timerfd_create", g_timerfd_create), IO("timerfd_settime", g_timerfd_settime), IO("timerfd_gettime", g_timerfd_gettime), IO("dup", g_dup), IO("dup2", g_dup2), IO("dup3", g_dup3),
     IO("fcntl", g_fcntl), IO("__fcntl64", g_fcntl), IO("ioctl", g_ioctl), IO("isatty", g_isatty),

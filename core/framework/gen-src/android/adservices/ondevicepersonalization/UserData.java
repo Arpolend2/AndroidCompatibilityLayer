@@ -4,7 +4,7 @@ package android.adservices.ondevicepersonalization;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UserData implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.ondevicepersonalization.UserData.class);
     public int describeContents() { return 0; }
     public java.util.Map getAppInfos() { return (meglerProps.get("AppInfos") != null ? (java.util.Map) meglerProps.get("AppInfos") : new java.util.HashMap()); }
     public long getAvailableStorageBytes() { return (meglerProps.get("AvailableStorageBytes") instanceof Long ? (Long) meglerProps.get("AvailableStorageBytes") : 0L); }
@@ -15,7 +15,7 @@ public final class UserData implements android.os.Parcelable {
     public int getOrientation() { return (meglerProps.get("Orientation") instanceof Integer ? (Integer) meglerProps.get("Orientation") : 0); }
     public java.time.Duration getTimezoneUtcOffset() { return (java.time.Duration) meglerProps.get("TimezoneUtcOffset"); }
     public int getTimezoneUtcOffsetMins() { return (meglerProps.get("TimezoneUtcOffsetMins") instanceof Integer ? (Integer) meglerProps.get("TimezoneUtcOffsetMins") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected UserData() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

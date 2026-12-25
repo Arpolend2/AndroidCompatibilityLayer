@@ -136,6 +136,16 @@ static void g_release(void *buffer)
     free(b);
 }
 
+void mg_ahb_hold(mg_ahb *b)
+{
+    if (b) mg_atomic_add(&b->refs, 1);
+}
+
+void mg_ahb_let_go(mg_ahb *b)
+{
+    if (b) g_release(b);
+}
+
 #if MG_HOST_ARM32
 /* android_native_base_t's incRef and decRef, for code that counts references through the ANativeWindowBuffer. */
 static void anwb_inc(void *base) { g_acquire((u8 *)base - MG_AHB_ANWB_OFFSET); }

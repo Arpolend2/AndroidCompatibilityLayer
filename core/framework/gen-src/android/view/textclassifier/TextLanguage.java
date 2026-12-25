@@ -4,12 +4,12 @@ package android.view.textclassifier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextLanguage implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextLanguage.class);
     public int describeContents() { return 0; }
     public android.os.Bundle getExtras() { return (android.os.Bundle) meglerProps.get("Extras"); }
     public java.lang.String getId() { return (java.lang.String) meglerProps.get("Id"); }
     public int getLocaleHypothesisCount() { return (meglerProps.get("LocaleHypothesisCount") instanceof Integer ? (Integer) meglerProps.get("LocaleHypothesisCount") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextLanguage() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -20,14 +20,14 @@ public final class TextLanguage implements android.os.Parcelable {
     }
     public static final class Request implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextLanguage.Request.class);
         public int describeContents() { return 0; }
         public java.lang.String getCallingPackageName() { return (java.lang.String) meglerProps.get("CallingPackageName"); }
         public android.os.Bundle getExtras() { return (android.os.Bundle) meglerProps.get("Extras"); }
         public android.view.textclassifier.SystemTextClassifierMetadata getSystemTextClassifierMetadata() { return (android.view.textclassifier.SystemTextClassifierMetadata) meglerProps.get("SystemTextClassifierMetadata"); }
         public java.lang.CharSequence getText() { return (java.lang.CharSequence) meglerProps.get("Text"); }
         public void setSystemTextClassifierMetadata(android.view.textclassifier.SystemTextClassifierMetadata p0) { meglerProps.put("SystemTextClassifierMetadata", p0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Request() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

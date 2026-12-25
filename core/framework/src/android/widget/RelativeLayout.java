@@ -234,7 +234,7 @@ public class RelativeLayout extends ViewGroup {
         }
         mBaselineView = baselineView;
         if (isWrapW) {
-            width += getPaddingRight();
+            width += mPaddingRight;
             if (getLayoutParams() != null && getLayoutParams().width >= 0) width = Math.max(width, getLayoutParams().width);
             width = Math.max(width, getSuggestedMinimumWidth());
             width = resolveSize(width, ws);
@@ -245,12 +245,12 @@ public class RelativeLayout extends ViewGroup {
                     LayoutParams p = (LayoutParams) child.getLayoutParams();
                     int[] r = p.mRules;
                     if (r[CENTER_IN_PARENT] != 0 || r[CENTER_HORIZONTAL] != 0) centerHorizontal(child, p, width);
-                    else if (r[ALIGN_PARENT_RIGHT] != 0) { int cw = child.getMeasuredWidth(); p.mLeft = width - getPaddingRight() - cw; p.mRight = p.mLeft + cw; }
+                    else if (r[ALIGN_PARENT_RIGHT] != 0) { int cw = child.getMeasuredWidth(); p.mLeft = width - mPaddingRight - cw; p.mRight = p.mLeft + cw; }
                 }
             }
         }
         if (isWrapH) {
-            height += getPaddingBottom();
+            height += mPaddingBottom;
             if (getLayoutParams() != null && getLayoutParams().height >= 0) height = Math.max(height, getLayoutParams().height);
             height = Math.max(height, getSuggestedMinimumHeight());
             height = resolveSize(height, hs);
@@ -261,13 +261,13 @@ public class RelativeLayout extends ViewGroup {
                     LayoutParams p = (LayoutParams) child.getLayoutParams();
                     int[] r = p.mRules;
                     if (r[CENTER_IN_PARENT] != 0 || r[CENTER_VERTICAL] != 0) centerVertical(child, p, height);
-                    else if (r[ALIGN_PARENT_BOTTOM] != 0) { int ch = child.getMeasuredHeight(); p.mTop = height - getPaddingBottom() - ch; p.mBottom = p.mTop + ch; }
+                    else if (r[ALIGN_PARENT_BOTTOM] != 0) { int ch = child.getMeasuredHeight(); p.mTop = height - mPaddingBottom - ch; p.mBottom = p.mTop + ch; }
                 }
             }
         }
         if (horizontalGravity || verticalGravity) {
             Rect selfBounds = mSelfBounds;
-            selfBounds.set(getPaddingLeft(), getPaddingTop(), width - getPaddingRight(), height - getPaddingBottom());
+            selfBounds.set(mPaddingLeft, mPaddingTop, width - mPaddingRight, height - mPaddingBottom);
             Rect contentBounds = mContentBounds;
             Gravity.apply(mGravity, right - left, bottom - top, selfBounds, contentBounds);
             int hShift = contentBounds.left - left, vShift = contentBounds.top - top;
@@ -285,16 +285,16 @@ public class RelativeLayout extends ViewGroup {
     }
     private int compareLayoutPosition(LayoutParams a, LayoutParams b) { int t = a.mTop - b.mTop; return t != 0 ? t : a.mLeft - b.mLeft; }
     private void measureChild(View child, LayoutParams p, int myWidth, int myHeight) {
-        int cws = getChildMeasureSpec(p.mLeft, p.mRight, p.width, p.leftMargin, p.rightMargin, getPaddingLeft(), getPaddingRight(), myWidth);
-        int chs = getChildMeasureSpec(p.mTop, p.mBottom, p.height, p.topMargin, p.bottomMargin, getPaddingTop(), getPaddingBottom(), myHeight);
+        int cws = getChildMeasureSpec(p.mLeft, p.mRight, p.width, p.leftMargin, p.rightMargin, mPaddingLeft, mPaddingRight, myWidth);
+        int chs = getChildMeasureSpec(p.mTop, p.mBottom, p.height, p.topMargin, p.bottomMargin, mPaddingTop, mPaddingBottom, myHeight);
         child.measure(cws, chs);
     }
     private void measureChildHorizontal(View child, LayoutParams p, int myWidth, int myHeight) {
-        int cws = getChildMeasureSpec(p.mLeft, p.mRight, p.width, p.leftMargin, p.rightMargin, getPaddingLeft(), getPaddingRight(), myWidth);
+        int cws = getChildMeasureSpec(p.mLeft, p.mRight, p.width, p.leftMargin, p.rightMargin, mPaddingLeft, mPaddingRight, myWidth);
         int chs;
         if (myHeight < 0) chs = p.height >= 0 ? MeasureSpec.makeMeasureSpec(p.height, MeasureSpec.EXACTLY) : MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
         else {
-            int maxHeight = Math.max(0, myHeight - getPaddingTop() - getPaddingBottom() - p.topMargin - p.bottomMargin);
+            int maxHeight = Math.max(0, myHeight - mPaddingTop - mPaddingBottom - p.topMargin - p.bottomMargin);
             int mode = p.height == LayoutParams.MATCH_PARENT ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST;
             chs = MeasureSpec.makeMeasureSpec(p.height >= 0 ? p.height : maxHeight, p.height >= 0 ? MeasureSpec.EXACTLY : mode);
         }
@@ -328,9 +328,9 @@ public class RelativeLayout extends ViewGroup {
         else if (p.mLeft == VALUE_NOT_SET && p.mRight == VALUE_NOT_SET) {
             if (r[CENTER_IN_PARENT] != 0 || r[CENTER_HORIZONTAL] != 0) {
                 if (!wrap) centerHorizontal(child, p, myWidth);
-                else { p.mLeft = getPaddingLeft() + p.leftMargin; p.mRight = p.mLeft + child.getMeasuredWidth(); }
+                else { p.mLeft = mPaddingLeft + p.leftMargin; p.mRight = p.mLeft + child.getMeasuredWidth(); }
                 return true;
-            } else { p.mLeft = getPaddingLeft() + p.leftMargin; p.mRight = p.mLeft + child.getMeasuredWidth(); }
+            } else { p.mLeft = mPaddingLeft + p.leftMargin; p.mRight = p.mLeft + child.getMeasuredWidth(); }
         }
         return r[ALIGN_PARENT_RIGHT] != 0;
     }
@@ -341,9 +341,9 @@ public class RelativeLayout extends ViewGroup {
         else if (p.mTop == VALUE_NOT_SET && p.mBottom == VALUE_NOT_SET) {
             if (r[CENTER_IN_PARENT] != 0 || r[CENTER_VERTICAL] != 0) {
                 if (!wrap) centerVertical(child, p, myHeight);
-                else { p.mTop = getPaddingTop() + p.topMargin; p.mBottom = p.mTop + child.getMeasuredHeight(); }
+                else { p.mTop = mPaddingTop + p.topMargin; p.mBottom = p.mTop + child.getMeasuredHeight(); }
                 return true;
-            } else { p.mTop = getPaddingTop() + p.topMargin; p.mBottom = p.mTop + child.getMeasuredHeight(); }
+            } else { p.mTop = mPaddingTop + p.topMargin; p.mBottom = p.mTop + child.getMeasuredHeight(); }
         }
         return r[ALIGN_PARENT_BOTTOM] != 0;
     }
@@ -352,18 +352,18 @@ public class RelativeLayout extends ViewGroup {
         p.mLeft = VALUE_NOT_SET; p.mRight = VALUE_NOT_SET;
         anchor = relatedParams(r, LEFT_OF);
         if (anchor != null) p.mRight = anchor.mLeft - (anchor.leftMargin + p.rightMargin);
-        else if (p.alignWithParent && r[LEFT_OF] != 0 && myWidth >= 0) p.mRight = myWidth - getPaddingRight() - p.rightMargin;
+        else if (p.alignWithParent && r[LEFT_OF] != 0 && myWidth >= 0) p.mRight = myWidth - mPaddingRight - p.rightMargin;
         anchor = relatedParams(r, RIGHT_OF);
         if (anchor != null) p.mLeft = anchor.mRight + (anchor.rightMargin + p.leftMargin);
-        else if (p.alignWithParent && r[RIGHT_OF] != 0) p.mLeft = getPaddingLeft() + p.leftMargin;
+        else if (p.alignWithParent && r[RIGHT_OF] != 0) p.mLeft = mPaddingLeft + p.leftMargin;
         anchor = relatedParams(r, ALIGN_LEFT);
         if (anchor != null) p.mLeft = anchor.mLeft + p.leftMargin;
-        else if (p.alignWithParent && r[ALIGN_LEFT] != 0) p.mLeft = getPaddingLeft() + p.leftMargin;
+        else if (p.alignWithParent && r[ALIGN_LEFT] != 0) p.mLeft = mPaddingLeft + p.leftMargin;
         anchor = relatedParams(r, ALIGN_RIGHT);
         if (anchor != null) p.mRight = anchor.mRight - p.rightMargin;
-        else if (p.alignWithParent && r[ALIGN_RIGHT] != 0 && myWidth >= 0) p.mRight = myWidth - getPaddingRight() - p.rightMargin;
-        if (r[ALIGN_PARENT_LEFT] != 0) p.mLeft = getPaddingLeft() + p.leftMargin;
-        if (r[ALIGN_PARENT_RIGHT] != 0 && myWidth >= 0) p.mRight = myWidth - getPaddingRight() - p.rightMargin;
+        else if (p.alignWithParent && r[ALIGN_RIGHT] != 0 && myWidth >= 0) p.mRight = myWidth - mPaddingRight - p.rightMargin;
+        if (r[ALIGN_PARENT_LEFT] != 0) p.mLeft = mPaddingLeft + p.leftMargin;
+        if (r[ALIGN_PARENT_RIGHT] != 0 && myWidth >= 0) p.mRight = myWidth - mPaddingRight - p.rightMargin;
     }
     private void applyVerticalSizeRules(LayoutParams p, int myHeight, int myBaseline) {
         int[] r = p.mRules;
@@ -377,18 +377,18 @@ public class RelativeLayout extends ViewGroup {
         p.mTop = VALUE_NOT_SET; p.mBottom = VALUE_NOT_SET;
         anchor = relatedParams(r, ABOVE);
         if (anchor != null) p.mBottom = anchor.mTop - (anchor.topMargin + p.bottomMargin);
-        else if (p.alignWithParent && r[ABOVE] != 0 && myHeight >= 0) p.mBottom = myHeight - getPaddingBottom() - p.bottomMargin;
+        else if (p.alignWithParent && r[ABOVE] != 0 && myHeight >= 0) p.mBottom = myHeight - mPaddingBottom - p.bottomMargin;
         anchor = relatedParams(r, BELOW);
         if (anchor != null) p.mTop = anchor.mBottom + (anchor.bottomMargin + p.topMargin);
-        else if (p.alignWithParent && r[BELOW] != 0) p.mTop = getPaddingTop() + p.topMargin;
+        else if (p.alignWithParent && r[BELOW] != 0) p.mTop = mPaddingTop + p.topMargin;
         anchor = relatedParams(r, ALIGN_TOP);
         if (anchor != null) p.mTop = anchor.mTop + p.topMargin;
-        else if (p.alignWithParent && r[ALIGN_TOP] != 0) p.mTop = getPaddingTop() + p.topMargin;
+        else if (p.alignWithParent && r[ALIGN_TOP] != 0) p.mTop = mPaddingTop + p.topMargin;
         anchor = relatedParams(r, ALIGN_BOTTOM);
         if (anchor != null) p.mBottom = anchor.mBottom - p.bottomMargin;
-        else if (p.alignWithParent && r[ALIGN_BOTTOM] != 0 && myHeight >= 0) p.mBottom = myHeight - getPaddingBottom() - p.bottomMargin;
-        if (r[ALIGN_PARENT_TOP] != 0) p.mTop = getPaddingTop() + p.topMargin;
-        if (r[ALIGN_PARENT_BOTTOM] != 0 && myHeight >= 0) p.mBottom = myHeight - getPaddingBottom() - p.bottomMargin;
+        else if (p.alignWithParent && r[ALIGN_BOTTOM] != 0 && myHeight >= 0) p.mBottom = myHeight - mPaddingBottom - p.bottomMargin;
+        if (r[ALIGN_PARENT_TOP] != 0) p.mTop = mPaddingTop + p.topMargin;
+        if (r[ALIGN_PARENT_BOTTOM] != 0 && myHeight >= 0) p.mBottom = myHeight - mPaddingBottom - p.bottomMargin;
     }
     private View relatedView(int[] rules, int relation) {
         int id = rules[relation];

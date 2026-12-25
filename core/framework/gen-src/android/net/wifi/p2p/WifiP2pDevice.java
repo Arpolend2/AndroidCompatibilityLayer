@@ -6,7 +6,7 @@ public class WifiP2pDevice implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final int AVAILABLE = 3;
     public static final int CONNECTED = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.p2p.WifiP2pDevice.class);
     public static final int FAILED = 2;
     public static final int INVITED = 1;
     public static final int UNAVAILABLE = 4;
@@ -50,5 +50,5 @@ public class WifiP2pDevice implements android.os.Parcelable {
     public boolean wpsDisplaySupported() { return false; }
     public boolean wpsKeypadSupported() { return false; }
     public boolean wpsPbcSupported() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

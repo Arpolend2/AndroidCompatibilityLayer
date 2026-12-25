@@ -11,7 +11,7 @@ public final class AdvertiseSettings implements android.os.Parcelable {
     public static final int ADVERTISE_TX_POWER_LOW = 1;
     public static final int ADVERTISE_TX_POWER_MEDIUM = 2;
     public static final int ADVERTISE_TX_POWER_ULTRA_LOW = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.le.AdvertiseSettings.class);
     public int describeContents() { return 0; }
     public int getMode() { return (meglerProps.get("Mode") instanceof Integer ? (Integer) meglerProps.get("Mode") : 0); }
     public int getOwnAddressType() { return (meglerProps.get("OwnAddressType") instanceof Integer ? (Integer) meglerProps.get("OwnAddressType") : 0); }
@@ -19,7 +19,7 @@ public final class AdvertiseSettings implements android.os.Parcelable {
     public int getTxPowerLevel() { return (meglerProps.get("TxPowerLevel") instanceof Integer ? (Integer) meglerProps.get("TxPowerLevel") : 0); }
     public boolean isConnectable() { return (meglerProps.get("Connectable") instanceof Boolean ? (Boolean) meglerProps.get("Connectable") : false); }
     public boolean isDiscoverable() { return (meglerProps.get("Discoverable") instanceof Boolean ? (Boolean) meglerProps.get("Discoverable") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdvertiseSettings() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

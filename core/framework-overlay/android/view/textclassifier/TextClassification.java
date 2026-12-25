@@ -19,7 +19,7 @@ import java.util.Objects;
 
 public final class TextClassification implements Parcelable {
     private final HashMap<String, Object> meglerProps = new HashMap<>();
-    public static Parcelable.Creator<TextClassification> CREATOR;
+    public static final Parcelable.Creator<TextClassification> CREATOR = megler.Parcels.kept(TextClassification.class);
     public static TextClassification EMPTY = new Builder().build();
 
     public static View.OnClickListener createIntentOnClickListener(PendingIntent intent) { return null; }
@@ -37,7 +37,7 @@ public final class TextClassification implements Parcelable {
     public View.OnClickListener getOnClickListener() { return (View.OnClickListener) meglerProps.get("OnClickListener"); }
     public String getText() { return (String) meglerProps.get("Text"); }
     public Builder toBuilder() { return null; }
-    public void writeToParcel(Parcel out, int flags) {}
+    public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
     protected TextClassification() {}
 
     public static final class Builder {
@@ -64,7 +64,7 @@ public final class TextClassification implements Parcelable {
     }
 
     public static final class Request implements Parcelable {
-        public static Parcelable.Creator<Request> CREATOR;
+        public static final Parcelable.Creator<Request> CREATOR = megler.Parcels.kept(Request.class);
         private final CharSequence text;
         private final int start, end;
         private final LocaleList locales;
@@ -91,7 +91,7 @@ public final class TextClassification implements Parcelable {
         public SystemTextClassifierMetadata getSystemTextClassifierMetadata() { return metadata; }
         public CharSequence getText() { return text; }
         public void setSystemTextClassifierMetadata(SystemTextClassifierMetadata metadata) { this.metadata = metadata; }
-        public void writeToParcel(Parcel out, int flags) {}
+        public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
 
         public static final class Builder {
             private final CharSequence text;

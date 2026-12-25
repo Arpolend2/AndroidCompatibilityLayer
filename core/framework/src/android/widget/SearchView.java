@@ -8,7 +8,13 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 
-/** A search field: query text, submit from the keyboard, a close button that clears it. */
+/**
+ * A search field: query text, submit from the keyboard, a close button that clears it. The query field and the close button
+ * have the ids Android's SearchView inflates them with (android:id/search_src_text, a SearchAutoComplete, and
+ * android:id/search_close_btn): apps find the field by that name to set its IME options or its look. YouTube ReVanced
+ * Extended's settings did (getIdentifier("android:id/search_src_text"), then getImeOptions), and their screen stopped on the
+ * null it found.
+ */
 public class SearchView extends LinearLayout {
     public interface OnQueryTextListener { boolean onQueryTextSubmit(String query); boolean onQueryTextChange(String newText); }
     public interface OnCloseListener { boolean onClose(); }
@@ -71,6 +77,7 @@ public class SearchView extends LinearLayout {
         mClose.setVisibility(GONE);
         setIconified(true);
     }
+    /** The platform's id of that name as its resource table has it, where apps look it up (getIdentifier), or none. */
     private static int frameworkId(Context c, String name) {
         int id = c.getResources().getIdentifier(name, "id", "android");
         return id != 0 ? id : View.NO_ID;

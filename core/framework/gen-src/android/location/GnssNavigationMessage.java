@@ -4,7 +4,7 @@ package android.location;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GnssNavigationMessage implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssNavigationMessage.class);
     public static final int STATUS_PARITY_PASSED = 1;
     public static final int STATUS_PARITY_REBUILT = 2;
     public static final int STATUS_UNKNOWN = 0;
@@ -41,7 +41,7 @@ public final class GnssNavigationMessage implements android.os.Parcelable {
     public void setSubmessageId(int p0) { meglerProps.put("SubmessageId", Integer.valueOf(p0)); }
     public void setSvid(int p0) { meglerProps.put("Svid", Integer.valueOf(p0)); }
     public void setType(int p0) { meglerProps.put("Type", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static abstract class Callback {
         protected Callback() {}
     }

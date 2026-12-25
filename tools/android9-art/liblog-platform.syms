@@ -1,0 +1,23 @@
+# Functions of Android 9's liblog.so that only platform code may call; the NDK's liblog.so stub for API 28 leaves them
+# out. tools/android9-art.sh links ART against a stub of the NDK's names and these; at run time Megler's liblog has them
+# (core/src/bionic/mg_liblog.c).
+#
+# android_errorWriteLog / android_errorWriteWithInfoLog (log/log.h), a SafetyNet event: libutils' String16 and Unicode,
+# which libdexfile and libart link in. int __android_log_error_write(int tag, const char *subTag, int32_t uid,
+# const char *data, uint32_t dataLen).
+__android_log_error_write
+
+# The event list (log/log_event_list.h): android_log_event_list, inline in that header, writes an entry of several values
+# with these. ART logs lock contention so (monitor_android.cc). android_log_context create_android_logger(uint32_t tag);
+# int android_log_write_int32(ctx, int32_t); int android_log_write_string8(ctx, const char *);
+# int android_log_write_string8_len(ctx, const char *, size_t maxlen); int android_log_write_list(ctx, log_id_t);
+# int android_log_destroy(android_log_context *).
+create_android_logger
+android_log_write_int32
+android_log_write_string8
+android_log_write_string8_len
+android_log_write_list
+android_log_destroy
+
+# log/log_properties.h: whether the device is a debuggable build (ro.debuggable). int __android_log_is_debuggable(void).
+__android_log_is_debuggable

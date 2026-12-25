@@ -4,7 +4,7 @@ package android.bluetooth.le;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TransportDiscoveryData implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.le.TransportDiscoveryData.class);
     public TransportDiscoveryData(int p0, java.util.List p1) {}
     public TransportDiscoveryData(byte[] p0) {}
     public int describeContents() { return 0; }
@@ -12,6 +12,6 @@ public final class TransportDiscoveryData implements android.os.Parcelable {
     public int getTransportDataType() { return (meglerProps.get("TransportDataType") instanceof Integer ? (Integer) meglerProps.get("TransportDataType") : 0); }
     public byte[] toByteArray() { return null; }
     public int totalBytes() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TransportDiscoveryData() { this((byte[]) null); }
 }

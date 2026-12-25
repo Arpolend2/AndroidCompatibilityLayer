@@ -64,6 +64,61 @@ int main(int argc, char **argv)
     } else {
         ok = expect(false, "decoded command count") && ok;
     }
+    for (int tile : {1, 2}) {
+        source[0].linearGradient.tile = tile;
+        QByteArray tiledBytes;
+        PreviewSceneFrame tiledResult;
+        QVector<quint64> tiledTokens;
+        ok = expect(PreviewSceneWire::encode(source, 480, 800, {}, &tiledBytes, &error) &&
+                    PreviewSceneWire::decode(tiledBytes, &tiledResult, &width, &height,
+                                             &tiledTokens, &error) &&
+                    tiledResult.size() == 1 && tiledResult[0].linearGradient.tile == tile,
+                    "preserve tiled gradient mode across the scene channel") && ok;
+    }
+    source[0].linearGradient.tile = 3;
+    QByteArray invalidTile;
+    ok = expect(!PreviewSceneWire::encode(source, 480, 800, {}, &invalidTile, &error),
+                "reject invalid gradient tile mode") && ok;
+    source[0].linearGradient.tile = 0;
+    QByteArray gradientMarker;
+    QDataStream markerStream(&gradientMarker, QIODevice::WriteOnly);
+    markerStream << quint8(1) << quint8(shape.color.isValid()) << quint32(shape.color.rgba())
+                 << quint8(1) << quint32(shape.linearGradient.first.rgba())
+                 << quint8(1) << quint32(shape.linearGradient.last.rgba());
+    const int gradientOffset = bytes.indexOf(gradientMarker);
+    if (expect(gradientOffset >= 0 && bytes.indexOf(gradientMarker, gradientOffset + 1) < 0,
+               "locate unique gradient mode")) {
+        QByteArray malformed = bytes;
+        malformed[gradientOffset] = char(4);
+        ok = expect(!PreviewSceneWire::decode(malformed, &result, &width, &height, &tokens, &error),
+                    "reject invalid encoded gradient mode") && ok;
+    } else {
+        ok = false;
+    }
+    {
+        PreviewSceneCommand clear;
+        clear.type = PreviewSceneCommand::Clear;
+        clear.identity << 42;
+        clear.rect = QRectF(4, 5, 20, 30);
+        clear.clip = QRectF(0, 0, 100, 100);
+        clear.clipPath.addEllipse(QRectF(2, 3, 10, 12));
+        clear.matrix.translate(7, 8);
+        const PreviewSceneFrame ordered = PreviewSceneFrame() << shape << clear << shape;
+        QByteArray clearBytes;
+        PreviewSceneFrame decoded;
+        QVector<quint64> clearTokens;
+        int clearWidth = 0, clearHeight = 0;
+        ok = expect(PreviewSceneWire::encode(ordered, 800, 480, {}, &clearBytes, &error) &&
+                    PreviewSceneWire::decode(clearBytes, &decoded, &clearWidth, &clearHeight,
+                                             &clearTokens, &error) &&
+                    clearWidth == 800 && clearHeight == 480 && decoded.size() == 3 &&
+                    decoded[0].type == shape.type && decoded[1].type == clear.type &&
+                    decoded[2].type == shape.type && decoded[1].identity == clear.identity &&
+                    decoded[1].rect == clear.rect && decoded[1].clip == clear.clip &&
+                    previewSceneSameClipPath(decoded[1].clipPath, clear.clipPath) &&
+                    decoded[1].matrix == clear.matrix,
+                    "preserve ordered clear geometry across the scene channel") && ok;
+    }
     for (int i = 0; i < bytes.size(); ++i) {
         if (PreviewSceneWire::decode(bytes.left(i), &result, &width, &height, &tokens, &error)) {
             ok = expect(false, "reject every truncated packet") && ok;
@@ -72,6 +127,10 @@ int main(int argc, char **argv)
     }
     ok = expect(!PreviewSceneWire::decode(bytes + 'x', &result, &width, &height, &tokens, &error),
                 "reject trailing data") && ok;
+    QByteArray oldProtocol = bytes;
+    qToBigEndian<quint16>(4, reinterpret_cast<uchar *>(oldProtocol.data() + 4));
+    ok = expect(!PreviewSceneWire::decode(oldProtocol, &result, &width, &height, &tokens, &error),
+                "reject previous protocol without tiled gradient semantics") && ok;
     QByteArray oversized = bytes;
     qToBigEndian<quint32>(0xffffffffu, reinterpret_cast<uchar *>(oversized.data() + 14));
     ok = expect(!PreviewSceneWire::decode(oversized, &result, &width, &height, &tokens, &error),
@@ -114,14 +173,26 @@ int main(int argc, char **argv)
     ok = expect(!PreviewSceneWire::encode(source, 480, 800, {}, &bytes, &error),
                 "reject missing EGL resource") && ok;
     source[0].eglFrame = std::make_shared<PreviewSceneEglFrame>();
+    source[0].style = PreviewSceneCommand::EglSrcAtop;
+    source[0].color = QColor(42, 127, 203, 91);
     const PreviewSceneWire::EglToken exportToken = [](const PreviewSceneEglFramePtr &) {
         return Q_UINT64_C(0xfedcba9876543210);
     };
     ok = expect(PreviewSceneWire::encode(source, 480, 800, exportToken, &bytes, &error) &&
                 PreviewSceneWire::decode(bytes, &result, &width, &height, &tokens, &error) &&
-                result.size() == 1 && !result[0].eglFrame && tokens.size() == 1 &&
+                result.size() == 1 && !result[0].eglFrame &&
+                result[0].style == source[0].style && result[0].color == source[0].color &&
+                tokens.size() == 1 &&
                 tokens[0] == Q_UINT64_C(0xfedcba9876543210),
                 "transport EGL token without process-local handles") && ok;
+    source[0].style = PreviewSceneCommand::EglSrcAtop + 1;
+    ok = expect(!PreviewSceneWire::encode(source, 480, 800, exportToken, &bytes, &error),
+                "reject unknown EGL filters") && ok;
+    source[0].style = PreviewSceneCommand::EglSrcAtop;
+    source[0].color = QColor();
+    ok = expect(!PreviewSceneWire::encode(source, 480, 800, exportToken, &bytes, &error),
+                "reject EGL filter without a color") && ok;
+    source[0].color = QColor(42, 127, 203, 91);
     const PreviewSceneEglFramePtr first = source[0].eglFrame;
     const PreviewSceneEglFramePtr second = std::make_shared<PreviewSceneEglFrame>();
     PreviewSceneCommand otherTexture = source[0];

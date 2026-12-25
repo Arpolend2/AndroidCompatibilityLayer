@@ -4,14 +4,14 @@ package android.location;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GnssMeasurementRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssMeasurementRequest.class);
     public static final int PASSIVE_INTERVAL = 2147483647;
     public int describeContents() { return 0; }
     public int getIntervalMillis() { return (meglerProps.get("IntervalMillis") instanceof Integer ? (Integer) meglerProps.get("IntervalMillis") : 0); }
     public android.os.WorkSource getWorkSource() { return (android.os.WorkSource) meglerProps.get("WorkSource"); }
     public boolean isCorrelationVectorOutputsEnabled() { return (meglerProps.get("CorrelationVectorOutputsEnabled") instanceof Boolean ? (Boolean) meglerProps.get("CorrelationVectorOutputsEnabled") : false); }
     public boolean isFullTracking() { return (meglerProps.get("FullTracking") instanceof Boolean ? (Boolean) meglerProps.get("FullTracking") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GnssMeasurementRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

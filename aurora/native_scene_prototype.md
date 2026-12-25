@@ -353,6 +353,13 @@ Partial CLEAR and SRC with a non-rectangular clip remain unsupported and now
 leave earlier commands intact rather than clearing the entire scene based
 only on the clip's bounding rectangle.
 
+Typed-scene CLEAR commands are applied only where a shown under-view
+SurfaceView layer intersects the clear region. A clear outside those layers is
+ignored so it cannot erase Android content to reveal the empty Aurora window.
+This is a conservative layer-region rule, not a per-SurfaceView association or
+full SurfaceControl hierarchy; multiple overlapping surfaces and their exact
+clear ownership still need device verification.
+
 Bitmap and text nodes whose content creation failed are retried on the next
 scene update even if their commands have not changed. The default viewport
 clip is mapped back into command-local coordinates so it does not incorrectly

@@ -37,11 +37,15 @@ if ($LASTEXITCODE -ne 0) { throw 'stub compilation failed' }
 if ($LASTEXITCODE -ne 0) { throw 'framework compilation failed' }
 & $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$Output\classes;$Output\stubs" -d "$Output\classes" "$PSScriptRoot\Native.java" "$PSScriptRoot\ManifestBackupTest.java"
 if ($LASTEXITCODE -ne 0) { throw 'test compilation failed' }
+& $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$Output\classes;$Output\stubs" -d "$Output\classes" "$PSScriptRoot\ApplicationInfoCopyTest.java"
+if ($LASTEXITCODE -ne 0) { throw 'ApplicationInfo copy test compilation failed' }
 foreach ($variant in @('overlay', 'original')) {
     if ($variant -eq 'original') {
         & $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$Output\classes;$Output\stubs" -d "$Output\classes" (Join-Path $root 'core\framework\src\android\content\pm\ApplicationInfo.java')
         if ($LASTEXITCODE -ne 0) { throw 'original ApplicationInfo compilation failed' }
     }
+    & $java -cp "$Output\classes;$Output\stubs" ApplicationInfoCopyTest
+    if ($LASTEXITCODE -ne 0) { throw "ApplicationInfo copy test failed: $variant" }
     foreach ($name in @('false', 'true', 'default', 'reference-false', 'reference-true')) {
         $expected = $name -ne 'false' -and $name -ne 'reference-false'
         & $java "-Dtest.apk=$Output\$name.apk" -cp "$Output\classes;$Output\stubs" ManifestBackupTest $Output "$expected" "$variant/$name"

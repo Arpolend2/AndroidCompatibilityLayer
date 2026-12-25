@@ -39,7 +39,7 @@ Page {
         id: pickerStack
         property var pending: null
         function push(component, properties) {
-            if (page.storeMode && page.navigationPicker)
+            if (page.navigationPicker)
                 return page.navigationPicker(component, properties, pickerStack)
             if (pending) return null
             if (page.stack.currentPage === page && page.status === PageStatus.Active && !page.stack.busy)
@@ -79,7 +79,7 @@ Page {
         objectName: "embeddedPreviewSurface"
         anchors.fill: parent
         player: page.player
-        edgeZoneWidth: page.storeMode ? Theme.dp(page.player.backGestureEdgeDp) : width / 2
+        edgeZoneWidth: Theme.dp(page.player.backGestureEdgeDp)
         pageOrientation: {
             switch (page.orientation) {
             case Orientation.Portrait: return Qt.PortraitOrientation

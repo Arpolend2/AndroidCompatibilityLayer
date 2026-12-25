@@ -38,6 +38,8 @@
 //                 for a confirmation or a consent, and Windows' own pairing (its dialog asks for the PIN) for a PIN.
 //                 Unpairing is Windows' UnpairAsync.
 //   settings      the phone's Bluetooth settings (ms-settings:bluetooth), through the system host.
+//   power         the radio turned on or off (Radio.SetStateAsync, Windows asking the user first: RequestAccessAsync), as
+//                 Android's BluetoothAdapter.enable and disable; needs the package's "radios" capability.
 //
 // One BluetoothHost serves the process: shared().
 #pragma once

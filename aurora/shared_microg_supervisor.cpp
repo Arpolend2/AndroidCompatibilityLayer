@@ -1,6 +1,7 @@
 #include "shared_microg_supervisor.h"
 
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QSocketNotifier>
@@ -24,6 +25,7 @@ namespace {
 const int HeaderSize = 28;
 const int MaxPackageBytes = 255;
 const int MaxInputBytes = 4096;
+const int MaxWebViewBytes = 128 * 1024;
 const int FrameHeaderSize = 56;
 const int MaxFrameChunkBytes = 60 * 1024;
 const int MaxFrameBytes = 16 * 1024 * 1024;
@@ -438,10 +440,106 @@ bool SharedMicrogSupervisor::sendUiResize(quint64 channelId, int width, int heig
                        static_cast<quint32>(height), dimensions, -1, nullptr);
 }
 
+bool SharedMicrogSupervisor::sendWebViewMessage(MessageType type, quint64 channelId,
+                                                int id, int operation,
+                                                const QByteArray &payload, QString *error)
+{
+    if (channelId != m_authUiChannel || id < 0 || id > 0x7fffffff ||
+        operation < 0 || operation > 0x7fffffff || payload.size() > MaxWebViewBytes) {
+        setError(error, QStringLiteral("Invalid shared microG WebView message."));
+        return false;
+    }
+    QByteArray packet(HeaderSize + 8 + payload.size(), '\0');
+    std::memcpy(packet.data(), "MGR1", 4);
+    write32(packet.data() + 4, static_cast<quint32>(type));
+    write64(packet.data() + 8, channelId);
+    write32(packet.data() + 16, static_cast<quint32>(id));
+    write32(packet.data() + 20, static_cast<quint32>(operation));
+    write32(packet.data() + 24, static_cast<quint32>(8 + payload.size()));
+    write64(packet.data() + HeaderSize, m_authUiGeneration);
+    if (!payload.isEmpty())
+        std::memcpy(packet.data() + HeaderSize + 8, payload.constData(),
+                    static_cast<size_t>(payload.size()));
+
+    struct iovec vector = { packet.data(), static_cast<size_t>(packet.size()) };
+    struct msghdr message = {};
+    message.msg_iov = &vector;
+    message.msg_iovlen = 1;
+    const ssize_t sent = ::sendmsg(m_controlFd, &message, MSG_NOSIGNAL);
+    if (sent != packet.size()) {
+        setError(error, QStringLiteral("Cannot send shared microG WebView message: %1")
+                 .arg(QString::fromLocal8Bit(std::strerror(errno))));
+        return false;
+    }
+    return true;
+}
+
+bool SharedMicrogSupervisor::sendWebViewAction(quint64 channelId, int id,
+                                               int action, int value)
+{
+    if (action < 0 || action > 0xffff || value < 0 || value > 0xffff)
+        return false;
+    return sendWebViewMessage(WebViewAction, channelId, id,
+                              (action << 16) | value, QByteArray(), nullptr);
+}
+
+bool SharedMicrogSupervisor::sendWebViewText(quint64 channelId, int id,
+                                              const QString &payload)
+{
+    return sendWebViewMessage(WebViewText, channelId, id, 0, payload.toUtf8(), nullptr);
+}
+
+bool SharedMicrogSupervisor::sendWebViewProfileResult(quint64 channelId, int id,
+                                                       const QString &payload)
+{
+    return sendWebViewMessage(WebViewProfileResult, channelId, id, 0,
+                              payload.toUtf8(), nullptr);
+}
+
+QString SharedMicrogSupervisor::webViewCall(quint64 channelId, int id,
+                                             const QString &payload)
+{
+    if (channelId != m_authUiChannel || id < 0 || id > 0x7fffffff)
+        return QString();
+    if (m_webViewCallSerial == 0x7fffffff) m_webViewCallSerial = 0;
+    const int token = ++m_webViewCallSerial;
+    QEventLoop loop;
+    PendingWebViewCall pending;
+    pending.loop = &loop;
+    m_pendingWebViewCalls.insert(token, &pending);
+    if (!sendWebViewMessage(WebViewCall, channelId, id, token,
+                            payload.toUtf8(), nullptr)) {
+        m_pendingWebViewCalls.remove(token);
+        return QString();
+    }
+    QTimer timer;
+    timer.setSingleShot(true);
+    connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timer.start(RequestTimeoutMs);
+    loop.exec();
+    m_pendingWebViewCalls.remove(token);
+    return pending.completed && pending.succeeded ? pending.result : QString();
+}
+
+bool SharedMicrogSupervisor::webViewReply(quint64 channelId, int id,
+                                           bool succeeded, const QString &payload)
+{
+    if (channelId != m_authUiChannel || payload.toUtf8().size() > MaxWebViewBytes)
+        return false;
+    PendingWebViewCall *pending = m_pendingWebViewCalls.value(id, nullptr);
+    if (!pending || !pending->loop)
+        return false;
+    pending->result = payload;
+    pending->succeeded = succeeded;
+    pending->completed = true;
+    pending->loop->quit();
+    return true;
+}
+
 bool SharedMicrogSupervisor::receiveMessage(Message *message, QString *error, bool *wouldBlock)
 {
     if (wouldBlock) *wouldBlock = false;
-    char payload[HeaderSize + MaxPackageBytes];
+    char payload[HeaderSize + MaxWebViewBytes + 8];
     char control[CMSG_SPACE(sizeof(int) * 16)];
     struct iovec vector;
     vector.iov_base = payload;
@@ -472,7 +570,8 @@ bool SharedMicrogSupervisor::receiveMessage(Message *message, QString *error, bo
         if (descriptors != 0) unexpectedFd = true;
     }
     if (count < 0 || count == 0 || (received.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-        unexpectedFd || count != HeaderSize || std::memcmp(payload, "MGR1", 4) != 0) {
+        unexpectedFd || count < HeaderSize || static_cast<size_t>(count) > sizeof(payload) ||
+        std::memcmp(payload, "MGR1", 4) != 0) {
         setError(error, QStringLiteral("Invalid shared microG worker response."));
         return false;
     }
@@ -491,7 +590,17 @@ bool SharedMicrogSupervisor::receiveMessage(Message *message, QString *error, bo
                                  message->type == FrameSendFailed;
     const bool keyboard = message->type == KeyboardShow &&
                           message->uid <= 7 && message->pid <= 255 && message->packageLength <= 6;
-    if ((!simple && !ui && !keyboard && !frameDiagnostic) ||
+    const bool webView = (message->type == WebViewRequest ||
+                          message->type == WebViewCallResult) &&
+                         message->channelId != 0 && message->uid != 0 &&
+                         ((message->type == WebViewRequest &&
+                           message->pid >= 9 && message->pid <= 12) ||
+                          (message->type == WebViewCallResult && message->pid <= 1)) &&
+                         message->packageLength >= 8 &&
+                         message->packageLength <= MaxWebViewBytes + 8 &&
+                         static_cast<quint32>(count - HeaderSize) == message->packageLength;
+    if ((!simple && !ui && !keyboard && !frameDiagnostic && !webView) ||
+        ((simple || ui || keyboard || frameDiagnostic) && count != HeaderSize) ||
         (simple && (message->uid || message->pid || message->packageLength)) ||
         (frameDiagnostic && (!message->channelId ||
                              (message->type == FrameDelivered &&
@@ -508,6 +617,14 @@ bool SharedMicrogSupervisor::receiveMessage(Message *message, QString *error, bo
           message->type == KeyboardShow || message->type == KeyboardHide) && !message->channelId)) {
         setError(error, QStringLiteral("Unexpected shared microG worker response."));
         return false;
+    }
+    if (webView) {
+        if (read64(payload + HeaderSize) != m_authUiGeneration) {
+            setError(error, QStringLiteral("Stale shared microG WebView request."));
+            return false;
+        }
+        message->payload = QByteArray(payload + HeaderSize + 8,
+                                      static_cast<int>(message->packageLength - 8));
     }
     return true;
 }
@@ -637,6 +754,13 @@ void SharedMicrogSupervisor::handleWorkerEvent(const Message &message)
         } else {
             m_authUiChannel = 0;
             m_authUiGeneration = 0;
+            const QList<int> pendingIds = m_pendingWebViewCalls.keys();
+            for (int id : pendingIds) {
+                PendingWebViewCall *pending = m_pendingWebViewCalls.value(id, nullptr);
+                if (!pending) continue;
+                pending->completed = false;
+                if (pending->loop) pending->loop->quit();
+            }
         }
         emit authenticationUiChanged(message.channelId, active);
         if (active && m_lastFrameChannel == message.channelId &&
@@ -655,6 +779,16 @@ void SharedMicrogSupervisor::handleWorkerEvent(const Message &message)
     } else if (message.type == KeyboardHide) {
         if (m_channels.contains(message.channelId))
             emit authenticationKeyboardHidden(message.channelId);
+    } else if (message.type == WebViewRequest) {
+        if (message.channelId == m_authUiChannel)
+            emit webViewRequest(message.channelId, m_authUiGeneration,
+                                static_cast<int>(message.pid), static_cast<int>(message.uid),
+                                QString::fromUtf8(message.payload));
+    } else if (message.type == WebViewCallResult) {
+        if (!webViewReply(message.channelId, static_cast<int>(message.uid),
+                          message.pid != 0, QString::fromUtf8(message.payload)))
+            qWarning("Ignoring unmatched shared microG WebView reply: channel=%llu, id=%u",
+                     static_cast<unsigned long long>(message.channelId), message.uid);
     }
 }
 
@@ -703,7 +837,8 @@ bool SharedMicrogSupervisor::waitForReply(MessageType expected, quint64 channelI
         if (reply.type == UiStarted || reply.type == UiFinished ||
             reply.type == KeyboardShow || reply.type == KeyboardHide ||
             reply.type == FrameDelivered || reply.type == FrameSuppressed ||
-            reply.type == FrameSendFailed) {
+            reply.type == FrameSendFailed || reply.type == WebViewRequest ||
+            reply.type == WebViewCallResult) {
             handleWorkerEvent(reply);
             if (m_controlFd < 0) {
                 setError(error, QStringLiteral("The shared microG worker stopped."));
@@ -992,7 +1127,8 @@ void SharedMicrogSupervisor::readUnsolicited()
         if (message.type == UiStarted || message.type == UiFinished ||
             message.type == KeyboardShow || message.type == KeyboardHide ||
             message.type == FrameDelivered || message.type == FrameSuppressed ||
-            message.type == FrameSendFailed) {
+            message.type == FrameSendFailed || message.type == WebViewRequest ||
+            message.type == WebViewCallResult) {
             handleWorkerEvent(message);
             if (m_controlFd < 0) return;
             continue;

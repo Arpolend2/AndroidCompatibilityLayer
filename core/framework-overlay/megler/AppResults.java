@@ -8,8 +8,9 @@
 //  - the caller notes there, in results/<package>/<activity>.caller, that it waits for that activity (its own package), and
 //    keeps which of its activities asked and with which request code;
 //  - the app the activity is in, when an activity another app asked for (AppRunner.startRequested) finishes, writes its result
-//    beside that note (<activity>.json: the result code, and the intent's action, data and extras of plain types) and brings
-//    the caller to the front, as finishing the activity shows the caller's task on Android;
+//    beside that note (<activity>.json: the result code, and the intent -- its action, data and extras of plain types, and
+//    the whole of it as megler.Flat writes one for another process, which the caller reads when it can) and brings the
+//    caller to the front, as finishing the activity shows the caller's task on Android;
 //  - the caller, in front again, gives the result to the activity that asked (onActivityResult, before it resumes). With none
 //    written yet (the user came back without finishing the other app's screen) it goes on waiting.
 package megler;

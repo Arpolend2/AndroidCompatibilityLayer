@@ -4,7 +4,7 @@ package android.bluetooth;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BluetoothCodecStatus implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothCodecStatus.class);
     public static final java.lang.String EXTRA_CODEC_STATUS = "android.bluetooth.extra.CODEC_STATUS";
     public BluetoothCodecStatus(android.bluetooth.BluetoothCodecConfig p0, java.util.List p1, java.util.List p2) {}
     public int describeContents() { return 0; }
@@ -12,7 +12,7 @@ public final class BluetoothCodecStatus implements android.os.Parcelable {
     public java.util.List getCodecsLocalCapabilities() { return (meglerProps.get("CodecsLocalCapabilities") != null ? (java.util.List) meglerProps.get("CodecsLocalCapabilities") : new java.util.ArrayList()); }
     public java.util.List getCodecsSelectableCapabilities() { return (meglerProps.get("CodecsSelectableCapabilities") != null ? (java.util.List) meglerProps.get("CodecsSelectableCapabilities") : new java.util.ArrayList()); }
     public boolean isCodecConfigSelectable(android.bluetooth.BluetoothCodecConfig p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     BluetoothCodecStatus() { this((android.bluetooth.BluetoothCodecConfig) null, (java.util.List) null, (java.util.List) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

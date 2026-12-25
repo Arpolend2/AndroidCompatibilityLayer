@@ -3,29 +3,44 @@
 // guest names and addresses here as it does for getifaddrs and netlink.
 // For a known Aurora interface DNS comes from the same host snapshot.
 package android.net;
+
+@SuppressWarnings({"unchecked", "rawtypes"})
 public final class LinkProperties implements android.os.Parcelable {
-    private String interfaceName;
-    private int mtu;
-    private final java.util.ArrayList<LinkAddress> addresses = new java.util.ArrayList<>();
-    private final java.util.ArrayList<RouteInfo> routes = new java.util.ArrayList<>();
-    private java.util.ArrayList<java.net.InetAddress> dnsServers;
+    private String mIfaceName;
+    private final java.util.ArrayList<LinkAddress> mLinkAddresses = new java.util.ArrayList<>();
+    private final java.util.ArrayList<java.net.InetAddress> mDnses = new java.util.ArrayList<>();
+    private final java.util.ArrayList<java.net.InetAddress> mValidatedPrivateDnses = new java.util.ArrayList<>();
+    private final java.util.ArrayList<java.net.InetAddress> mPcscfs = new java.util.ArrayList<>();
+    private final java.util.ArrayList<RouteInfo> mRoutes = new java.util.ArrayList<>();
+    private final java.util.LinkedHashMap<String, LinkProperties> mStackedLinks = new java.util.LinkedHashMap<>();
+    private boolean mUsePrivateDns;
+    private String mPrivateDnsServerName;
+    private String mDomains;
+    private ProxyInfo mHttpProxy;
+    private int mMtu;
+    private String mTcpBufferSizes;
+    private IpPrefix mNat64Prefix;
+    private java.net.Inet4Address mDhcpServerAddress;
+    private android.net.Uri mCaptivePortalApiUrl;
+    private boolean mWakeOnLanSupported;
+    private boolean mDnsExplicit;
     private static final java.util.concurrent.atomic.AtomicBoolean sReportedLink = new java.util.concurrent.atomic.AtomicBoolean();
 
     static LinkProperties forNetwork(long snapshot) {
         LinkProperties properties = new LinkProperties();
         if (((int) snapshot & 3) == 3) {
-            properties.interfaceName = "en0";
-            properties.mtu = 1500;
+            properties.mIfaceName = "en0";
+            properties.mMtu = 1500;
         } else {
             String[] link = megler.NetworkNative.linkInfo((int) (snapshot >>> 32));
             if (link != null) {
-                properties.interfaceName = link[0];
-                properties.mtu = Integer.parseInt(link[1]);
-                properties.dnsServers = new java.util.ArrayList<>();
+                properties.mIfaceName = link[0];
+                properties.mMtu = Integer.parseInt(link[1]);
+                properties.mDnsExplicit = true;
                 if (link[2] != null) properties.addRoute(new RouteInfo(new IpPrefix("0.0.0.0/0"),
-                        IpPrefix.parseAddress(link[2] + "/0"), properties.interfaceName));
+                        IpPrefix.parseAddress(link[2] + "/0"), properties.mIfaceName));
                 if (link[3] != null) properties.addRoute(new RouteInfo(new IpPrefix("::/0"),
-                        IpPrefix.parseAddress(link[3] + "/0"), properties.interfaceName));
+                        IpPrefix.parseAddress(link[3] + "/0"), properties.mIfaceName));
                 for (int i = 4; i < link.length; i++) {
                     String value = link[i];
                     if (value == null || value.isEmpty()) continue;
@@ -44,73 +59,356 @@ public final class LinkProperties implements android.os.Parcelable {
         }
         return properties;
     }
+
     boolean hasSameLink(LinkProperties other) {
-        return other != null && mtu == other.mtu && java.util.Objects.equals(interfaceName, other.interfaceName)
-                && addresses.size() == other.addresses.size() && addresses.containsAll(other.addresses)
-                && routes.size() == other.routes.size() && routes.containsAll(other.routes)
-                && java.util.Objects.equals(dnsServers, other.dnsServers);
+        return other != null && mMtu == other.mMtu && java.util.Objects.equals(mIfaceName, other.mIfaceName)
+                && sameSet(mLinkAddresses, other.mLinkAddresses) && sameSet(mRoutes, other.mRoutes)
+                && mDnsExplicit == other.mDnsExplicit && (!mDnsExplicit || mDnses.equals(other.mDnses));
     }
-    public String getInterfaceName() { return interfaceName; }
+
+    public LinkProperties() {}
+    public LinkProperties(LinkProperties source) { this(source, false); }
+    public LinkProperties(LinkProperties source, boolean parcelSensitiveFields) {
+        if (source == null) return;
+        mIfaceName = source.mIfaceName;
+        mLinkAddresses.addAll(source.mLinkAddresses);
+        mDnses.addAll(source.mDnses);
+        mDnsExplicit = source.mDnsExplicit;
+        mValidatedPrivateDnses.addAll(source.mValidatedPrivateDnses);
+        mPcscfs.addAll(source.mPcscfs);
+        mRoutes.addAll(source.mRoutes);
+        for (LinkProperties l : source.mStackedLinks.values()) addStackedLink(l);
+        mUsePrivateDns = source.mUsePrivateDns;
+        mPrivateDnsServerName = source.mPrivateDnsServerName;
+        mDomains = source.mDomains;
+        mHttpProxy = source.mHttpProxy;
+        mMtu = source.mMtu;
+        mTcpBufferSizes = source.mTcpBufferSizes;
+        mNat64Prefix = source.mNat64Prefix;
+        mDhcpServerAddress = source.mDhcpServerAddress;
+        mCaptivePortalApiUrl = source.mCaptivePortalApiUrl;
+        mWakeOnLanSupported = source.mWakeOnLanSupported;
+    }
+
+    // ---- the interface
+    public String getInterfaceName() { return mIfaceName; }
+    public void setInterfaceName(String name) {
+        mIfaceName = name;
+        java.util.ArrayList<RouteInfo> routes = new java.util.ArrayList<>(mRoutes);
+        mRoutes.clear();
+        for (RouteInfo r : routes) mRoutes.add(routeWithInterface(r));
+    }
+    public java.util.List<String> getAllInterfaceNames() {
+        java.util.ArrayList<String> l = new java.util.ArrayList<>();
+        if (mIfaceName != null) l.add(mIfaceName);
+        for (LinkProperties s : mStackedLinks.values()) l.addAll(s.getAllInterfaceNames());
+        return l;
+    }
+    public int getMtu() { return mMtu; }
+    public void setMtu(int mtu) { mMtu = mtu; }
+    public static boolean isValidMtu(int mtu, boolean ipv6) { return mtu == 0 || (mtu >= (ipv6 ? 1280 : 68) && mtu <= 10000); }
+    public String getTcpBufferSizes() { return mTcpBufferSizes; }
+    public void setTcpBufferSizes(String sizes) { mTcpBufferSizes = sizes; }
+    public ProxyInfo getHttpProxy() { return mHttpProxy; }
+    public void setHttpProxy(ProxyInfo proxy) { mHttpProxy = proxy; }
+    public boolean isWakeOnLanSupported() { return mWakeOnLanSupported; }
+    public void setWakeOnLanSupported(boolean on) { mWakeOnLanSupported = on; }
+
+    // ---- addresses
+    public java.util.List<LinkAddress> getLinkAddresses() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mLinkAddresses)); }
+    public java.util.List<java.net.InetAddress> getAddresses() {
+        java.util.ArrayList<java.net.InetAddress> l = new java.util.ArrayList<>();
+        for (LinkAddress a : mLinkAddresses) l.add(a.getAddress());
+        return java.util.Collections.unmodifiableList(l);
+    }
+    public java.util.List<java.net.InetAddress> getAllAddresses() {
+        java.util.ArrayList<java.net.InetAddress> l = new java.util.ArrayList<>(getAddresses());
+        for (LinkProperties s : mStackedLinks.values()) l.addAll(s.getAllAddresses());
+        return l;
+    }
+    public java.util.List<LinkAddress> getAllLinkAddresses() {
+        java.util.ArrayList<LinkAddress> l = new java.util.ArrayList<>(mLinkAddresses);
+        for (LinkProperties s : mStackedLinks.values()) l.addAll(s.getAllLinkAddresses());
+        return l;
+    }
+    private int indexOf(LinkAddress a) {
+        for (int i = 0; i < mLinkAddresses.size(); i++) if (mLinkAddresses.get(i).isSameAddressAs(a)) return i;
+        return -1;
+    }
+    public boolean addLinkAddress(LinkAddress a) {
+        if (a == null || a.getAddress() == null) return false;
+        int i = indexOf(a);
+        if (i < 0) { mLinkAddresses.add(a); return true; }
+        if (mLinkAddresses.get(i).equals(a)) return false;
+        mLinkAddresses.set(i, a);
+        return true;
+    }
+    public boolean removeLinkAddress(LinkAddress a) {
+        int i = a == null ? -1 : indexOf(a);
+        if (i < 0) return false;
+        mLinkAddresses.remove(i);
+        return true;
+    }
+    public void setLinkAddresses(java.util.Collection addresses) {
+        mLinkAddresses.clear();
+        if (addresses != null) for (Object a : addresses) addLinkAddress((LinkAddress) a);
+    }
+    private boolean hasAddress(Class<?> kind, boolean global) {
+        for (LinkAddress a : mLinkAddresses)
+            if (kind.isInstance(a.getAddress()) && (!global || a.isGlobalPreferred()) && !a.getAddress().isLoopbackAddress()) return true;
+        return false;
+    }
+    public boolean hasIpv4Address() { return hasAddress(java.net.Inet4Address.class, false); }
+    public boolean hasIPv4Address() { return hasIpv4Address(); }
+    public boolean hasGlobalIpv6Address() { return hasAddress(java.net.Inet6Address.class, true); }
+    public boolean hasGlobalIPv6Address() { return hasGlobalIpv6Address(); }
+
+    // ---- name servers
     public java.util.List<java.net.InetAddress> getDnsServers() {
-        if (dnsServers != null) return new java.util.ArrayList<>(dnsServers);
-        return parseDnsServers(megler.Native.dnsServers());
+        if (mDnsExplicit) return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mDnses));
+        java.util.ArrayList<java.net.InetAddress> result = new java.util.ArrayList<>();
+        String[] servers = megler.Native.dnsServers();
+        if (servers != null) for (String server : servers) {
+            try { result.add(java.net.InetAddress.getByName(server)); }
+            catch (java.net.UnknownHostException ignored) {}
+        }
+        return result;
     }
-    private static java.util.ArrayList<java.net.InetAddress> parseDnsServers(String[] servers) {
-        java.util.ArrayList<java.net.InetAddress> list = new java.util.ArrayList<>();
-        if (servers != null)
-            for (String s : servers) {
-                // (A literal address: no lookup is made for it.)
-                try { list.add(java.net.InetAddress.getByName(s)); } catch (java.net.UnknownHostException e) {}
-            }
-        return list;
+    private void makeDnsExplicit() {
+        if (!mDnsExplicit) { mDnses.addAll(getDnsServers()); mDnsExplicit = true; }
+    }
+    public boolean addDnsServer(java.net.InetAddress a) { if (a == null) return false; makeDnsExplicit(); if (mDnses.contains(a)) return false; mDnses.add(a); return true; }
+    public boolean removeDnsServer(java.net.InetAddress a) { makeDnsExplicit(); return mDnses.remove(a); }
+    public void setDnsServers(java.util.Collection servers) {
+        mDnses.clear();
+        mDnsExplicit = true;
+        if (servers != null) for (Object a : servers) addDnsServer((java.net.InetAddress) a);
     }
     private boolean hasDnsServer(Class<?> kind) { for (java.net.InetAddress a : getDnsServers()) if (kind.isInstance(a)) return true; return false; }
-    public String getDomains() { return null; }
-    public java.util.List<LinkAddress> getLinkAddresses() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(addresses)); }
-    public boolean isPrivateDnsActive() { return false; } public String getPrivateDnsServerName() { return null; }
-    public ProxyInfo getHttpProxy() { return null; } public int getMtu() { return mtu; }
+    public boolean hasIpv4DnsServer() { return hasIpv4Address() && hasDnsServer(java.net.Inet4Address.class); }
+    public boolean hasIPv4DnsServer() { return hasIpv4DnsServer(); }
+    public boolean hasIpv6DnsServer() { return hasGlobalIpv6Address() && hasDnsServer(java.net.Inet6Address.class); }
+    public boolean hasIPv6DnsServer() { return hasIpv6DnsServer(); }
+    public java.util.List getValidatedPrivateDnsServers() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mValidatedPrivateDnses)); }
+    public boolean addValidatedPrivateDnsServer(java.net.InetAddress a) { if (a == null || mValidatedPrivateDnses.contains(a)) return false; mValidatedPrivateDnses.add(a); return true; }
+    public boolean removeValidatedPrivateDnsServer(java.net.InetAddress a) { return mValidatedPrivateDnses.remove(a); }
+    public void setValidatedPrivateDnsServers(java.util.Collection servers) {
+        mValidatedPrivateDnses.clear();
+        if (servers != null) for (Object a : servers) addValidatedPrivateDnsServer((java.net.InetAddress) a);
+    }
+    public boolean isPrivateDnsActive() { return mUsePrivateDns; }
+    public void setUsePrivateDns(boolean on) { mUsePrivateDns = on; }
+    public String getPrivateDnsServerName() { return mPrivateDnsServerName; }
+    public void setPrivateDnsServerName(String name) { mPrivateDnsServerName = name; }
+    public String getDomains() { return mDomains; }
+    public void setDomains(String domains) { mDomains = domains; }
+    public java.util.List getPcscfServers() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mPcscfs)); }
+    public boolean addPcscfServer(java.net.InetAddress a) { if (a == null || mPcscfs.contains(a)) return false; mPcscfs.add(a); return true; }
+    public boolean removePcscfServer(java.net.InetAddress a) { return mPcscfs.remove(a); }
+    public void setPcscfServers(java.util.Collection servers) {
+        mPcscfs.clear();
+        if (servers != null) for (Object a : servers) addPcscfServer((java.net.InetAddress) a);
+    }
+    public boolean hasIpv4PcscfServer() { for (java.net.InetAddress a : mPcscfs) if (a instanceof java.net.Inet4Address) return true; return false; }
+    public boolean hasIpv6PcscfServer() { for (java.net.InetAddress a : mPcscfs) if (a instanceof java.net.Inet6Address) return true; return false; }
+
+    // ---- routes
+    private RouteInfo routeWithInterface(RouteInfo r) {
+        if (java.util.Objects.equals(r.getInterface(), mIfaceName)) return r;
+        return new RouteInfo(r.getDestination(), r.getGateway(), mIfaceName, r.getType(), r.getMtu());
+    }
+    public java.util.List<RouteInfo> getRoutes() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(mRoutes)); }
+    public java.util.List<RouteInfo> getAllRoutes() {
+        java.util.ArrayList<RouteInfo> l = new java.util.ArrayList<>(mRoutes);
+        for (LinkProperties s : mStackedLinks.values()) l.addAll(s.getAllRoutes());
+        return l;
+    }
+    public boolean addRoute(RouteInfo r) {
+        if (r == null) return false;
+        if (r.getInterface() != null && !r.getInterface().equals(mIfaceName))
+            throw new IllegalArgumentException("Route added with non-matching interface: " + r.getInterface() + " vs. " + mIfaceName);
+        r = routeWithInterface(r);
+        for (int i = 0; i < mRoutes.size(); i++) {
+            RouteInfo had = mRoutes.get(i);
+            if (had.getRouteKey().equals(r.getRouteKey())) {
+                if (had.equals(r)) return false;
+                mRoutes.set(i, r);
+                return true;
+            }
+        }
+        mRoutes.add(r);
+        return true;
+    }
+    public boolean removeRoute(RouteInfo r) { return r != null && mRoutes.remove(routeWithInterface(r)); }
+    public void ensureDirectlyConnectedRoutes() {
+        for (LinkAddress a : mLinkAddresses)
+            if (a.getPrefixLength() != 0) addRoute(new RouteInfo(a, null, mIfaceName));
+    }
+    private boolean hasRoute(boolean v4, int type) {
+        for (RouteInfo r : mRoutes) if (r.getDestination().isIPv4() == v4 && r.getDestination().getPrefixLength() == 0 && r.getType() == type) return true;
+        return false;
+    }
+    public boolean hasIpv4DefaultRoute() { return hasRoute(true, RouteInfo.RTN_UNICAST); }
+    public boolean hasIPv4DefaultRoute() { return hasIpv4DefaultRoute(); }
+    public boolean hasIpv6DefaultRoute() { return hasRoute(false, RouteInfo.RTN_UNICAST); }
+    public boolean hasIPv6DefaultRoute() { return hasIpv6DefaultRoute(); }
+    public boolean hasIpv4UnreachableDefaultRoute() { return hasRoute(true, RouteInfo.RTN_UNREACHABLE); }
+    public boolean hasIpv6UnreachableDefaultRoute() { return hasRoute(false, RouteInfo.RTN_UNREACHABLE); }
+    public boolean hasExcludeRoute() { for (RouteInfo r : mRoutes) if (r.getType() == RouteInfo.RTN_THROW) return true; return false; }
+    public boolean isReachable(java.net.InetAddress ip) {
+        RouteInfo best = RouteInfo.selectBestRoute(getAllRoutes(), ip);
+        if (best == null) return false;
+        if (ip instanceof java.net.Inet4Address) return hasIpv4Address();
+        return hasGlobalIpv6Address() || (ip.isLinkLocalAddress() && hasAddress(java.net.Inet6Address.class, false));
+    }
+
+    // ---- provisioning: an address, a default route and a name server of the family, as Android counts it
+    public boolean isIpv4Provisioned() { return hasIpv4Address() && hasIpv4DefaultRoute() && hasIpv4DnsServer(); }
+    public boolean isIPv6Provisioned() { return isIpv6Provisioned(); }
+    public boolean isIpv6Provisioned() { return hasGlobalIpv6Address() && hasIpv6DefaultRoute() && hasIpv6DnsServer(); }
+    public boolean isProvisioned() { return isIpv4Provisioned() || isIpv6Provisioned(); }
+    public static ProvisioningChange compareProvisioning(LinkProperties before, LinkProperties after) {
+        boolean was = before != null && before.isProvisioned(), is = after != null && after.isProvisioned();
+        if (was && is) return ProvisioningChange.STILL_PROVISIONED;
+        if (was) return ProvisioningChange.LOST_PROVISIONING;
+        return is ? ProvisioningChange.GAINED_PROVISIONING : ProvisioningChange.STILL_NOT_PROVISIONED;
+    }
+
+    // ---- stacked links
+    public boolean addStackedLink(LinkProperties link) {
+        if (link == null || link.getInterfaceName() == null) return false;
+        mStackedLinks.put(link.getInterfaceName(), new LinkProperties(link));
+        return true;
+    }
+    public boolean removeStackedLink(String iface) { return iface != null && mStackedLinks.remove(iface) != null; }
+    public java.util.List getStackedLinks() {
+        java.util.ArrayList<LinkProperties> l = new java.util.ArrayList<>();
+        for (LinkProperties s : mStackedLinks.values()) l.add(new LinkProperties(s));
+        return java.util.Collections.unmodifiableList(l);
+    }
+
+    // ---- the rest Android 11 to 14 added
+    public IpPrefix getNat64Prefix() { return mNat64Prefix; }
+    public void setNat64Prefix(IpPrefix prefix) { mNat64Prefix = prefix; }
+    public java.net.Inet4Address getDhcpServerAddress() { return mDhcpServerAddress; }
+    public void setDhcpServerAddress(java.net.Inet4Address a) { mDhcpServerAddress = a; }
+    public android.net.Uri getCaptivePortalApiUrl() { return mCaptivePortalApiUrl; }
+    public void setCaptivePortalApiUrl(android.net.Uri url) { mCaptivePortalApiUrl = url; }
+
+    public void clear() {
+        mIfaceName = null;
+        mLinkAddresses.clear();
+        mDnses.clear();
+        mDnsExplicit = false;
+        mValidatedPrivateDnses.clear();
+        mPcscfs.clear();
+        mRoutes.clear();
+        mStackedLinks.clear();
+        mUsePrivateDns = false;
+        mPrivateDnsServerName = null;
+        mDomains = null;
+        mHttpProxy = null;
+        mMtu = 0;
+        mTcpBufferSizes = null;
+        mNat64Prefix = null;
+        mDhcpServerAddress = null;
+        mCaptivePortalApiUrl = null;
+        mWakeOnLanSupported = false;
+    }
+
+    // ---- comparisons
+    private static <T> boolean sameSet(java.util.Collection<T> a, java.util.Collection<T> b) {
+        return a.size() == b.size() && new java.util.HashSet<>(a).equals(new java.util.HashSet<>(b));
+    }
+    public boolean isIdenticalInterfaceName(LinkProperties t) { return t != null && java.util.Objects.equals(mIfaceName, t.mIfaceName); }
+    public boolean isIdenticalAddresses(LinkProperties t) { return t != null && sameSet(getAddresses(), t.getAddresses()); }
+    public boolean isIdenticalDnses(LinkProperties t) { return t != null && java.util.Objects.equals(mDomains, t.mDomains) && sameSet(getDnsServers(), t.getDnsServers()); }
+    public boolean isIdenticalPrivateDns(LinkProperties t) { return t != null && mUsePrivateDns == t.mUsePrivateDns && java.util.Objects.equals(mPrivateDnsServerName, t.mPrivateDnsServerName); }
+    public boolean isIdenticalValidatedPrivateDnses(LinkProperties t) { return t != null && sameSet(mValidatedPrivateDnses, t.mValidatedPrivateDnses); }
+    public boolean isIdenticalPcscfs(LinkProperties t) { return t != null && sameSet(mPcscfs, t.mPcscfs); }
+    public boolean isIdenticalRoutes(LinkProperties t) { return t != null && sameSet(mRoutes, t.mRoutes); }
+    public boolean isIdenticalHttpProxy(LinkProperties t) { return t != null && java.util.Objects.equals(mHttpProxy, t.mHttpProxy); }
+    public boolean isIdenticalStackedLinks(LinkProperties t) { return t != null && mStackedLinks.keySet().equals(t.mStackedLinks.keySet()) && new java.util.ArrayList<>(mStackedLinks.values()).equals(new java.util.ArrayList<>(t.mStackedLinks.values())); }
+    public boolean isIdenticalMtu(LinkProperties t) { return t != null && mMtu == t.mMtu; }
+    public boolean isIdenticalTcpBufferSizes(LinkProperties t) { return t != null && java.util.Objects.equals(mTcpBufferSizes, t.mTcpBufferSizes); }
+    public boolean isIdenticalNat64Prefix(LinkProperties t) { return t != null && java.util.Objects.equals(mNat64Prefix, t.mNat64Prefix); }
+    public boolean isIdenticalDhcpServerAddress(LinkProperties t) { return t != null && java.util.Objects.equals(mDhcpServerAddress, t.mDhcpServerAddress); }
+    public boolean isIdenticalCaptivePortalApiUrl(LinkProperties t) { return t != null && java.util.Objects.equals(mCaptivePortalApiUrl, t.mCaptivePortalApiUrl); }
+    public boolean isIdenticalCaptivePortalData(LinkProperties t) { return t != null; }
+    public boolean isIdenticalWakeOnLan(LinkProperties t) { return t != null && mWakeOnLanSupported == t.mWakeOnLanSupported; }
+    @Override public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof LinkProperties)) return false;
+        LinkProperties t = (LinkProperties) o;
+        return isIdenticalInterfaceName(t) && sameSet(mLinkAddresses, t.mLinkAddresses) && isIdenticalDnses(t) && isIdenticalPrivateDns(t)
+            && isIdenticalValidatedPrivateDnses(t) && isIdenticalPcscfs(t) && isIdenticalRoutes(t) && isIdenticalHttpProxy(t)
+            && isIdenticalStackedLinks(t) && isIdenticalMtu(t) && isIdenticalTcpBufferSizes(t) && isIdenticalNat64Prefix(t)
+            && isIdenticalDhcpServerAddress(t) && isIdenticalCaptivePortalApiUrl(t) && isIdenticalWakeOnLan(t);
+    }
+    @Override public int hashCode() {
+        return java.util.Objects.hashCode(mIfaceName) * 31 + new java.util.HashSet<>(mLinkAddresses).hashCode() * 37 + new java.util.HashSet<>(getDnsServers()).hashCode() * 41
+            + new java.util.HashSet<>(mRoutes).hashCode() * 43 + mMtu * 51 + java.util.Objects.hashCode(mDomains);
+    }
+    @Override public String toString() {
+        StringBuilder b = new StringBuilder("{");
+        if (mIfaceName != null) b.append("InterfaceName: ").append(mIfaceName).append(' ');
+        b.append("LinkAddresses: ").append(mLinkAddresses).append(' ');
+        b.append("DnsAddresses: [");
+        java.util.List<java.net.InetAddress> dns = getDnsServers();
+        for (int i = 0; i < dns.size(); i++) b.append(i > 0 ? "," : "").append(dns.get(i).getHostAddress());
+        b.append("] ");
+        if (mDomains != null) b.append("Domains: ").append(mDomains).append(' ');
+        if (mMtu != 0) b.append("MTU: ").append(mMtu).append(' ');
+        b.append("Routes: ").append(mRoutes);
+        if (mHttpProxy != null) b.append(" HttpProxy: ").append(mHttpProxy);
+        if (!mStackedLinks.isEmpty()) b.append(" Stacked: ").append(mStackedLinks.values());
+        return b.append('}').toString();
+    }
     public int describeContents() { return 0; }
-    @Override public void writeToParcel(android.os.Parcel out, int flags) {
-        out.writeString(interfaceName);
-        out.writeInt(mtu);
+    public void writeToParcel(android.os.Parcel out, int flags) {
+        out.writeString(mIfaceName);
+        out.writeInt(mMtu);
+        out.writeInt(mLinkAddresses.size());
+        for (LinkAddress address : mLinkAddresses) address.writeToParcel(out, flags);
+        out.writeInt(mRoutes.size());
+        for (RouteInfo route : mRoutes) route.writeToParcel(out, flags);
+        if (mDnsExplicit) writeAddresses(out, mDnses); else out.writeInt(-1);
+        writeAddresses(out, mValidatedPrivateDnses);
+        writeAddresses(out, mPcscfs);
+        out.writeInt(mStackedLinks.size());
+        for (LinkProperties link : mStackedLinks.values()) link.writeToParcel(out, flags);
+        out.writeInt(mUsePrivateDns ? 1 : 0);
+        out.writeString(mPrivateDnsServerName);
+        out.writeString(mDomains);
+        out.writeInt(mHttpProxy == null ? 0 : mHttpProxy.isPacProxy() ? 2 : 1);
+        if (mHttpProxy != null) {
+            if (mHttpProxy.isPacProxy()) {
+                Uri pac = mHttpProxy.getPacFileUrl();
+                out.writeString(pac == null ? null : pac.toString());
+                out.writeInt(mHttpProxy.getPort());
+            } else {
+                out.writeString(mHttpProxy.getHost());
+                out.writeInt(mHttpProxy.getPort());
+                out.writeString(mHttpProxy.getExclusionListAsString());
+            }
+        }
+        out.writeString(mTcpBufferSizes);
+        out.writeInt(mNat64Prefix == null ? 0 : 1);
+        if (mNat64Prefix != null) mNat64Prefix.writeToParcel(out, flags);
+        writeAddresses(out, mDhcpServerAddress == null ? java.util.Collections.emptyList()
+                : java.util.Collections.singletonList(mDhcpServerAddress));
+        out.writeString(mCaptivePortalApiUrl == null ? null : mCaptivePortalApiUrl.toString());
+        out.writeInt(mWakeOnLanSupported ? 1 : 0);
+    }
+
+    private static void writeAddresses(android.os.Parcel out, java.util.List<? extends java.net.InetAddress> addresses) {
         out.writeInt(addresses.size());
-        for (LinkAddress address : addresses) address.writeToParcel(out, flags);
-        out.writeInt(routes.size());
-        for (RouteInfo route : routes) route.writeToParcel(out, flags);
-        out.writeInt(dnsServers == null ? -1 : dnsServers.size());
-        if (dnsServers != null) for (java.net.InetAddress server : dnsServers) {
-            out.writeByteArray(server.getAddress());
-            out.writeInt(server instanceof java.net.Inet6Address ? ((java.net.Inet6Address) server).getScopeId() : 0);
+        for (java.net.InetAddress address : addresses) {
+            out.writeByteArray(address.getAddress());
+            out.writeInt(address instanceof java.net.Inet6Address ? ((java.net.Inet6Address) address).getScopeId() : 0);
         }
     }
-    public static final android.os.Parcelable.Creator<LinkProperties> CREATOR =
-            new android.os.Parcelable.Creator<LinkProperties>() {
-        @Override public LinkProperties createFromParcel(android.os.Parcel in) {
-            LinkProperties result = new LinkProperties();
-            result.interfaceName = in.readString();
-            result.mtu = in.readInt();
-            for (int n = readCount(in, false); n > 0; n--) result.addLinkAddress(LinkAddress.CREATOR.createFromParcel(in));
-            for (int n = readCount(in, false); n > 0; n--) result.addRoute(RouteInfo.CREATOR.createFromParcel(in));
-            int dnsCount = readCount(in, true);
-            if (dnsCount >= 0) {
-                result.dnsServers = new java.util.ArrayList<>();
-                for (int i = 0; i < dnsCount; i++) {
-                    byte[] address = in.createByteArray();
-                    if (address == null || (address.length != 4 && address.length != 16) || in.dataAvail() < 4)
-                        throw new android.os.BadParcelableException("Invalid DNS address");
-                    int scope = in.readInt();
-                    try {
-                        result.addDnsServer(address.length == 16 ? java.net.Inet6Address.getByAddress(null, address, scope)
-                                : java.net.InetAddress.getByAddress(address));
-                    } catch (java.net.UnknownHostException e) {
-                        throw new android.os.BadParcelableException("Invalid DNS address");
-                    }
-                }
-            }
-            return result;
-        }
-        @Override public LinkProperties[] newArray(int size) { return new LinkProperties[size]; }
-    };
+
     private static int readCount(android.os.Parcel in, boolean nullable) {
         if (in.dataAvail() < 4) throw new android.os.BadParcelableException("Missing link list size");
         int count = in.readInt();
@@ -118,211 +416,63 @@ public final class LinkProperties implements android.os.Parcelable {
             throw new android.os.BadParcelableException("Invalid link list size");
         return count;
     }
-    // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
-    public LinkProperties() {}
-    private java.util.HashMap<String, Object> meglerFill; /* made at the first set (megler.Fill) */
-    public LinkProperties(android.net.LinkProperties p0) { this(p0, false); }
-    public LinkProperties(android.net.LinkProperties p0, boolean p1) {
-        if (p0 != null) {
-            interfaceName = p0.interfaceName;
-            mtu = p0.mtu;
-            addresses.addAll(p0.addresses);
-            routes.addAll(p0.routes);
-            dnsServers = p0.dnsServers == null ? null : new java.util.ArrayList<>(p0.dnsServers);
+
+    private static java.util.ArrayList<java.net.InetAddress> readAddresses(android.os.Parcel in, int count) {
+        java.util.ArrayList<java.net.InetAddress> addresses = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            byte[] address = in.createByteArray();
+            if (address == null || (address.length != 4 && address.length != 16) || in.dataAvail() < 4)
+                throw new android.os.BadParcelableException("Invalid address");
+            int scope = in.readInt();
+            try {
+                addresses.add(address.length == 16 ? java.net.Inet6Address.getByAddress(null, address, scope)
+                        : java.net.InetAddress.getByAddress(address));
+            } catch (java.net.UnknownHostException e) {
+                throw new android.os.BadParcelableException("Invalid address");
+            }
         }
+        return addresses;
     }
-    public static ProvisioningChange compareProvisioning(LinkProperties before, LinkProperties after) {
-        boolean was = before != null && before.isProvisioned();
-        boolean now = after != null && after.isProvisioned();
-        if (was) return now ? ProvisioningChange.STILL_PROVISIONED : ProvisioningChange.LOST_PROVISIONING;
-        return now ? ProvisioningChange.GAINED_PROVISIONING : ProvisioningChange.STILL_NOT_PROVISIONED;
-    }
-    public static boolean isValidMtu(int p0, boolean p1) { return false; }
-    public boolean addDnsServer(java.net.InetAddress p0) {
-        if (p0 == null) return false;
-        if (dnsServers == null) dnsServers = new java.util.ArrayList<>(getDnsServers());
-        if (dnsServers.contains(p0)) return false;
-        dnsServers.add(p0);
-        return true;
-    }
-    public boolean addLinkAddress(android.net.LinkAddress p0) {
-        if (p0 == null || p0.getAddress() == null) return false;
-        for (int i = 0; i < addresses.size(); i++) {
-            LinkAddress old = addresses.get(i);
-            if (!old.isSameAddressAs(p0)) continue;
-            if (old.equals(p0)) return false;
-            addresses.set(i, p0);
-            return true;
+
+    public static final android.os.Parcelable.Creator<LinkProperties> CREATOR =
+            new android.os.Parcelable.Creator<LinkProperties>() {
+        public LinkProperties createFromParcel(android.os.Parcel in) {
+            LinkProperties result = new LinkProperties();
+            result.mIfaceName = in.readString();
+            result.mMtu = in.readInt();
+            for (int n = readCount(in, false); n > 0; n--) result.addLinkAddress(LinkAddress.CREATOR.createFromParcel(in));
+            for (int n = readCount(in, false); n > 0; n--) result.addRoute(RouteInfo.CREATOR.createFromParcel(in));
+            int dnsCount = readCount(in, true);
+            if (dnsCount >= 0) {
+                result.mDnsExplicit = true;
+                result.mDnses.addAll(readAddresses(in, dnsCount));
+            }
+            result.mValidatedPrivateDnses.addAll(readAddresses(in, readCount(in, false)));
+            result.mPcscfs.addAll(readAddresses(in, readCount(in, false)));
+            for (int n = readCount(in, false); n > 0; n--) result.addStackedLink(createFromParcel(in));
+            result.mUsePrivateDns = in.readInt() != 0;
+            result.mPrivateDnsServerName = in.readString();
+            result.mDomains = in.readString();
+            int proxyType = in.readInt();
+            if (proxyType == 1) result.mHttpProxy = new ProxyInfo(in.readString(), in.readInt(), in.readString());
+            else if (proxyType == 2) {
+                String pac = in.readString();
+                result.mHttpProxy = new ProxyInfo(pac == null ? null : Uri.parse(pac), in.readInt());
+            } else if (proxyType != 0) throw new android.os.BadParcelableException("Invalid proxy type");
+            result.mTcpBufferSizes = in.readString();
+            if (in.readInt() != 0) result.mNat64Prefix = IpPrefix.CREATOR.createFromParcel(in);
+            java.util.ArrayList<java.net.InetAddress> dhcp = readAddresses(in, readCount(in, false));
+            if (dhcp.size() > 1 || (!dhcp.isEmpty() && !(dhcp.get(0) instanceof java.net.Inet4Address)))
+                throw new android.os.BadParcelableException("Invalid DHCP address");
+            if (!dhcp.isEmpty()) result.mDhcpServerAddress = (java.net.Inet4Address) dhcp.get(0);
+            String captivePortal = in.readString();
+            result.mCaptivePortalApiUrl = captivePortal == null ? null : Uri.parse(captivePortal);
+            result.mWakeOnLanSupported = in.readInt() != 0;
+            return result;
         }
-        addresses.add(p0);
-        return true;
-    }
-    public boolean addPcscfServer(java.net.InetAddress p0) { return false; }
-    public boolean addRoute(android.net.RouteInfo p0) {
-        if (p0 == null) return false;
-        if (p0.getInterface() != null && !p0.getInterface().equals(interfaceName))
-            throw new IllegalArgumentException("Route belongs to a different interface");
-        RouteInfo route = routeWithInterface(p0);
-        for (int i = 0; i < routes.size(); i++) {
-            RouteInfo old = routes.get(i);
-            if (!old.getRouteKey().equals(route.getRouteKey())) continue;
-            if (old.equals(route)) return false;
-            routes.set(i, route);
-            return true;
-        }
-        routes.add(route);
-        return true;
-    }
-    private RouteInfo routeWithInterface(RouteInfo route) {
-        if (java.util.Objects.equals(route.getInterface(), interfaceName)) return route;
-        return new RouteInfo(route.getDestination(), route.getGateway(), interfaceName, route.getType(), route.getMtu());
-    }
-    public boolean addStackedLink(android.net.LinkProperties p0) { return false; }
-    public boolean addValidatedPrivateDnsServer(java.net.InetAddress p0) { return false; }
-    public void clear() {
-        interfaceName = null;
-        mtu = 0;
-        addresses.clear();
-        routes.clear();
-        dnsServers = null;
-        meglerFill = null;
-    }
-    public void ensureDirectlyConnectedRoutes() {
-        for (LinkAddress address : addresses) {
-            if (address.getPrefixLength() == 0) continue;
-            addRoute(new RouteInfo(address, null, interfaceName));
-        }
-    }
-    public java.util.List<java.net.InetAddress> getAddresses() {
-        java.util.ArrayList<java.net.InetAddress> list = new java.util.ArrayList<>();
-        for (LinkAddress address : addresses) list.add(address.getAddress());
-        return java.util.Collections.unmodifiableList(list);
-    }
-    public java.util.List<java.net.InetAddress> getAllAddresses() { return getAddresses(); }
-    public java.util.List<String> getAllInterfaceNames() {
-        return interfaceName == null ? java.util.Collections.emptyList() : java.util.Collections.singletonList(interfaceName);
-    }
-    public java.util.List<LinkAddress> getAllLinkAddresses() { return getLinkAddresses(); }
-    public java.util.List<RouteInfo> getAllRoutes() { return getRoutes(); }
-    public android.net.Uri getCaptivePortalApiUrl() { return (android.net.Uri) megler.Fill.get(meglerFill, "CaptivePortalApiUrl"); }
-    public java.net.Inet4Address getDhcpServerAddress() { return (java.net.Inet4Address) megler.Fill.get(meglerFill, "DhcpServerAddress"); }
-    public android.net.IpPrefix getNat64Prefix() { return (android.net.IpPrefix) megler.Fill.get(meglerFill, "Nat64Prefix"); }
-    public java.util.List getPcscfServers() { return (megler.Fill.get(meglerFill, "PcscfServers") != null ? (java.util.List) megler.Fill.get(meglerFill, "PcscfServers") : new java.util.ArrayList()); }
-    public java.util.List<RouteInfo> getRoutes() { return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(routes)); }
-    public java.util.List getStackedLinks() { return new java.util.ArrayList(); }
-    public java.lang.String getTcpBufferSizes() { return (java.lang.String) megler.Fill.get(meglerFill, "TcpBufferSizes"); }
-    public java.util.List getValidatedPrivateDnsServers() { return (megler.Fill.get(meglerFill, "ValidatedPrivateDnsServers") != null ? (java.util.List) megler.Fill.get(meglerFill, "ValidatedPrivateDnsServers") : new java.util.ArrayList()); }
-    public boolean hasExcludeRoute() {
-        for (RouteInfo route : routes) if (route.getType() == RouteInfo.RTN_THROW) return true;
-        return false;
-    }
-    public boolean hasGlobalIPv6Address() { return hasGlobalIpv6Address(); }
-    public boolean hasGlobalIpv6Address() {
-        for (LinkAddress address : addresses) if (address.isIpv6() && address.isGlobalPreferred()) return true;
-        return false;
-    }
-    public boolean hasIPv4Address() { return hasIpv4Address(); }
-    public boolean hasIPv4DefaultRoute() { return hasIpv4DefaultRoute(); }
-    public boolean hasIPv4DnsServer() { return hasDnsServer(java.net.Inet4Address.class); }
-    public boolean hasIPv6DefaultRoute() { return hasIpv6DefaultRoute(); }
-    public boolean hasIPv6DnsServer() { return hasDnsServer(java.net.Inet6Address.class); }
-    public boolean hasIpv4Address() {
-        for (LinkAddress address : addresses) if (address.isIpv4()) return true;
-        return false;
-    }
-    public boolean hasIpv4DefaultRoute() {
-        for (RouteInfo route : routes) if (route.isIPv4Default()) return true;
-        return false;
-    }
-    public boolean hasIpv4DnsServer() { return hasDnsServer(java.net.Inet4Address.class); }
-    public boolean hasIpv4PcscfServer() { return false; }
-    public boolean hasIpv4UnreachableDefaultRoute() {
-        for (RouteInfo route : routes) if (route.isIPv4UnreachableDefault()) return true;
-        return false;
-    }
-    public boolean hasIpv6DefaultRoute() {
-        for (RouteInfo route : routes) if (route.isIPv6Default()) return true;
-        return false;
-    }
-    public boolean hasIpv6DnsServer() { return hasDnsServer(java.net.Inet6Address.class); }
-    public boolean hasIpv6PcscfServer() { return false; }
-    public boolean hasIpv6UnreachableDefaultRoute() {
-        for (RouteInfo route : routes) if (route.isIPv6UnreachableDefault()) return true;
-        return false;
-    }
-    public boolean isIPv6Provisioned() { return isIpv6Provisioned(); }
-    public boolean isIdenticalAddresses(android.net.LinkProperties p0) {
-        return p0 != null && addresses.size() == p0.addresses.size() && getAddresses().containsAll(p0.getAddresses());
-    }
-    public boolean isIdenticalCaptivePortalApiUrl(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalCaptivePortalData(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalDhcpServerAddress(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalDnses(android.net.LinkProperties p0) {
-        return p0 != null && getDnsServers().equals(p0.getDnsServers());
-    }
-    public boolean isIdenticalHttpProxy(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalInterfaceName(android.net.LinkProperties p0) {
-        return p0 != null && java.util.Objects.equals(interfaceName, p0.interfaceName);
-    }
-    public boolean isIdenticalMtu(android.net.LinkProperties p0) { return p0 != null && mtu == p0.mtu; }
-    public boolean isIdenticalNat64Prefix(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalPcscfs(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalPrivateDns(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalRoutes(android.net.LinkProperties p0) {
-        return p0 != null && routes.size() == p0.routes.size() && routes.containsAll(p0.routes);
-    }
-    public boolean isIdenticalStackedLinks(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalTcpBufferSizes(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalValidatedPrivateDnses(android.net.LinkProperties p0) { return false; }
-    public boolean isIdenticalWakeOnLan(android.net.LinkProperties p0) { return false; }
-    public boolean isIpv4Provisioned() { return hasIpv4Address() && hasIpv4DefaultRoute() && hasIpv4DnsServer(); }
-    public boolean isIpv6Provisioned() { return hasGlobalIpv6Address() && hasIpv6DefaultRoute() && hasIpv6DnsServer(); }
-    public boolean isProvisioned() { return isIpv4Provisioned() || isIpv6Provisioned(); }
-    public boolean isReachable(java.net.InetAddress p0) {
-        if (RouteInfo.selectBestRoute(routes, p0) == null) return false;
-        if (p0 instanceof java.net.Inet4Address) return hasIpv4Address();
-        if (hasGlobalIpv6Address()) return true;
-        if (p0.isLinkLocalAddress())
-            for (LinkAddress address : addresses) if (address.isIpv6()) return true;
-        return false;
-    }
-    public boolean isWakeOnLanSupported() { return (megler.Fill.get(meglerFill, "WakeOnLanSupported") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "WakeOnLanSupported") : false); }
-    public boolean removeDnsServer(java.net.InetAddress p0) {
-        if (dnsServers == null) dnsServers = new java.util.ArrayList<>(getDnsServers());
-        return dnsServers.remove(p0);
-    }
-    public boolean removeLinkAddress(android.net.LinkAddress p0) {
-        return addresses.removeIf(address -> address.isSameAddressAs(p0));
-    }
-    public boolean removePcscfServer(java.net.InetAddress p0) { return false; }
-    public boolean removeRoute(android.net.RouteInfo p0) { return routes.remove(p0); }
-    public boolean removeStackedLink(java.lang.String p0) { return false; }
-    public boolean removeValidatedPrivateDnsServer(java.net.InetAddress p0) { return false; }
-    public void setCaptivePortalApiUrl(android.net.Uri p0) { meglerFill = megler.Fill.put(meglerFill, "CaptivePortalApiUrl", p0); }
-    public void setDhcpServerAddress(java.net.Inet4Address p0) { meglerFill = megler.Fill.put(meglerFill, "DhcpServerAddress", p0); }
-    public void setDnsServers(java.util.Collection<java.net.InetAddress> p0) {
-        dnsServers = new java.util.ArrayList<>();
-        if (p0 != null) for (java.net.InetAddress server : p0) addDnsServer(server);
-    }
-    public void setDomains(java.lang.String p0) {}
-    public void setHttpProxy(android.net.ProxyInfo p0) {}
-    public void setInterfaceName(java.lang.String p0) {
-        interfaceName = p0;
-        for (int i = 0; i < routes.size(); i++) routes.set(i, routeWithInterface(routes.get(i)));
-    }
-    public void setLinkAddresses(java.util.Collection<LinkAddress> p0) {
-        addresses.clear();
-        if (p0 != null) for (LinkAddress address : p0) addLinkAddress(address);
-    }
-    public void setMtu(int p0) { mtu = p0; }
-    public void setNat64Prefix(android.net.IpPrefix p0) { meglerFill = megler.Fill.put(meglerFill, "Nat64Prefix", p0); }
-    public void setPcscfServers(java.util.Collection p0) { meglerFill = megler.Fill.put(meglerFill, "PcscfServers", p0); }
-    public void setPrivateDnsServerName(java.lang.String p0) {}
-    public void setTcpBufferSizes(java.lang.String p0) { meglerFill = megler.Fill.put(meglerFill, "TcpBufferSizes", p0); }
-    public void setUsePrivateDns(boolean p0) {}
-    public void setValidatedPrivateDnsServers(java.util.Collection p0) { meglerFill = megler.Fill.put(meglerFill, "ValidatedPrivateDnsServers", p0); }
-    public void setWakeOnLanSupported(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "WakeOnLanSupported", Boolean.valueOf(p0)); }
-    // ---- end of generated members
+        public LinkProperties[] newArray(int size) { return new LinkProperties[size]; }
+    };
+
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public enum ProvisioningChange {
         GAINED_PROVISIONING, LOST_PROVISIONING, STILL_NOT_PROVISIONED, STILL_PROVISIONED;

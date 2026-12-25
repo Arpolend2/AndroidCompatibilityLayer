@@ -59,7 +59,9 @@ public final class BluetoothDevice implements android.os.Parcelable, android.blu
     }
     public String getAlias() {
         megler.Bluetooth.enforce("android.permission.BLUETOOTH_CONNECT", "BluetoothDevice.getAlias");
-        return megler.Bluetooth.deviceName(mBits);
+        // (the alias Android's Settings gave it, Megler's for every app: megler.Bluetooth.setAlias; else its name)
+        String alias = megler.Bluetooth.alias(mAddress);
+        return alias != null ? alias : megler.Bluetooth.deviceName(mBits);
     }
     /** Low Energy, for a device the radio has heard or is paired with; unknown for one named by its address alone. */
     public int getType() {

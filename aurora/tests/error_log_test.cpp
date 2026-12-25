@@ -88,8 +88,19 @@ int main(int argc, char **argv)
         check(ErrorLog::initialize(QStringLiteral("Android App Manager"), &error) &&
               ErrorLog::setDetailedEnabled(true, &error), "initialize overlay rules");
         const char *events[][2] = {
+            {"Google services provider: none", "Google services: provider none"},
+            {"Google services provider: microg", "Google services: provider microG"},
             {"Native WebView: Android User-Agent selected", "Android WebView: Android User-Agent"},
             {"ACL graphics: SurfaceControl follows SurfaceView", "Graphics: SurfaceControl follows SurfaceView"},
+            {"Native scene SurfaceView: first GPU frame captured", "SurfaceView: GPU frame captured"},
+            {"Native scene SurfaceView: GPU control clip requested", "SurfaceView: GPU control clip requested"},
+            {"Native scene SurfaceView: stale frame dropped; requesting another frame", "SurfaceView: stale frame dropped"},
+            {"Native scene SurfaceView: clear outside SurfaceView kept app drawing", "SurfaceView: clear outside surface ignored"},
+            {"Native scene composed frame probe: embedded-scene 2000x1132 non-black 0.0% saved no", "Scene: composed frame probe"},
+            {"ld: shared library load refused: libaida_opencl.so: could not set code page protections", "Runtime: native library page protection failed"},
+            {"Native scene SurfaceView: EGL displays do not match", "SurfaceView: EGL display mismatch"},
+            {"Native scene SurfaceView: unsupported partial control clipping", "SurfaceView: unsupported control clip"},
+            {"Native scene SurfaceView: control clipping supported again", "SurfaceView: control clip supported"},
             {"ACL runtime: app process inherited shared libraries", "Runtime: process inherited shared libraries"},
             {"ACL display: built-in display category resolved", "Display: built-in category exposes main screen"},
             {"ACL display: main display type is internal", "Display: main screen is internal"},
@@ -101,7 +112,7 @@ int main(int argc, char **argv)
             {"Native WebView: startup timed out", "Android WebView: startup failed"},
             {"Native WebView: per-view setting ignored: JavaScriptEnabled", "Android WebView: system profile retained"},
             {"Native WebView: system profile unavailable", "Android WebView: system profile unavailable"},
-            {"Native WebView: Aurora provider selected; Android Chromium is not loaded", "Android WebView: Aurora provider active"},
+            {"Native WebView: Aurora provider selected", "Android WebView: Aurora provider active"},
             {"Native cookie operation completed", "Android WebView: cookie operation completed"},
             {"Native cookie operation failed", "Android WebView: cookie/profile operation failed"},
             {"Native WebView: unsupported CEF cookie ABI 126.0.1, Chromium 126.0.6478", "Android WebView: cookie/profile operation failed"},
@@ -164,11 +175,15 @@ int main(int argc, char **argv)
             {"Standalone splash: first scene frame presented", "Splash: scene presented"},
             {"Splash icon: APK icon rendered", "Splash icon: APK rendered"},
             {"Splash icon: APK rendering failed; using installed icon", "Splash icon: installed fallback"},
+            {"Splash icon: library icon rendered", "Splash icon: library rendered"},
+            {"Splash icon: library icon rendering failed; using installed icon", "Splash icon: installed fallback"},
             {"Embedded native scene: ordered commands received", "Embedded scene: commands received"},
+            {"Embedded native scene: GPU texture copied to a GBM resource", "Embedded scene: GPU GBM copy active"},
             {"gfx: scene snapshots and bitmap copy-on-write active", "Scene: frame snapshots and bitmap COW active"},
             {"Embedded native scene texture omitted:", "Embedded scene: texture omitted"},
             {"Embedded scene resource rejected:", "Embedded scene: resource rejected"},
             {"Native scene could not import a texture into the current GLES context:", "Embedded scene: texture import failed"},
+            {"SurfaceView GPU frame rejected for layer", "SurfaceView: GPU frame rejected"},
             {"Native scene semantics: View metadata available", nullptr},
             {"Native scene: semantic PageHeader ready", nullptr},
             {"Native scene: control text ownership linked", "Native scene: control text ownership linked"},
@@ -266,6 +281,13 @@ int main(int argc, char **argv)
              "Aurora style: Android Compose menu hidden before native menu"},
             {"ACL aurora-style: native compose menu model refresh capped at 10 Hz",
              "Aurora style: native menu updates capped at 10 Hz"},
+            {"ACL aurora-style: app profile active: ru.fourpda.client 1.9.43, 2 widget classes", "App profile: active"},
+            {"ACL aurora-style: app profile skipped: ru.fourpda.client versionCode 10944 is not the profiled 10943",
+             "App profile: other version, Android kept"},
+            {"ACL aurora-style: app profile checkbox native drawn: ru.fourpda.client.Widgets$CheckboxView",
+             "App profile: checkbox native"},
+            {"ACL aurora-style: app profile checkbox text native drawn: ru.fourpda.client.Widgets$CheckboxTextView",
+             "App profile: checkbox row native"},
             {"ACL aurora-style: compose menu model: nodes=8 panes=1 containers=2 rejected=0 rows=2",
              "Aurora style: Compose menu model updated"},
             {"ACL aurora-style: compose menu waiting for actions", "Aurora style: Compose menu waiting for actions"},
@@ -337,8 +359,15 @@ int main(int argc, char **argv)
             {"ACL aurora-style: popup item highlight drawn", "Aurora style: popup item highlight"},
             {"ACL aurora-style: toast surface drawn", "Aurora style: toast surface drawn"},
             {"ACL aurora-style: vector rtl mirrored", "Aurora style: vector RTL mirrored"},
+            {"ACL theme-icon: platform resource resolved", "Aurora icons: resource resolved"},
+            {"ACL theme-icon: system resource unavailable", "Aurora icons: resource unavailable"},
+            {"ACL theme-icon: invalid platform resource reference", "Aurora icons: invalid resource"},
             {"gfx: Aurora Canvas preserves application colors", "Aurora Canvas: original colors"},
             {"ACL native-font: Aurora font active", "Aurora font: active"},
+            {"ACL system-font: system font links active (30)", "Aurora fonts: system links active"},
+            {"ACL system-font: system font unavailable: /system/fonts/test", "Aurora fonts: system font unavailable"},
+            {"ACL system-font: system font links invalid", "Aurora fonts: invalid system links"},
+            {"ACL system-font: font link manifest unavailable", "Aurora fonts: manifest unavailable"},
             {"Overscroll edge visuals suppressed", "Aurora: overscroll visuals off"},
             {"System foreground and control roles use neutral palettes", "Aurora style: neutral system roles"},
             {"Back preview: frosted glass active", "Back preview: frosted glass active"},
@@ -447,6 +476,7 @@ int main(int argc, char **argv)
             {"ACL intent: restored a filter from a local Parcel", "Intent: restored filter from Parcel"},
             {"ACL surface: window surface handed to app", "Graphics: window surface handed to app"},
             {"ACL runtime: background sampling reduced", "Runtime: background sampling reduced"},
+            {"ACL native runtime: marker verified and dlopen succeeded", "Native runtime: ABI verified; dlopen succeeded"},
             {"ACL wifi: joined a network for the app", "Wi-Fi: network joined for app"},
             {"ACL wifi: restored link information from a local Parcel", "Wi-Fi: restored link information from Parcel"},
             {"ACL wifi: turned the radio for the app", "Wi-Fi: radio switched for app"},
@@ -975,6 +1005,54 @@ int main(int argc, char **argv)
             ErrorLog::record(QStringLiteral("Android"), QStringLiteral("snapshot-only private event"), false);
         }
         check(ErrorLog::flushStandaloneSnapshots(), "publish standalone snapshot");
+        return 0;
+    }
+    if (argc == 4 && QByteArray(argv[1]) == "--standalone-disable-race") {
+        QCoreApplication app(argc, argv);
+        QString error;
+        const QString root = QString::fromLocal8Bit(argv[2]);
+        const QDir control(QString::fromLocal8Bit(argv[3]));
+        const QString appId = QStringLiteral(
+            "ru.androidcompatibilitylayer.Android0123456789abcdef01234567");
+        auto mark = [&](const char *name) {
+            QFile file(control.filePath(QString::fromLatin1(name)));
+            check(file.open(QIODevice::WriteOnly), "publish race test marker");
+        };
+        auto await = [&](const char *name) {
+            QElapsedTimer timer;
+            timer.start();
+            while (!QFileInfo::exists(control.filePath(QString::fromLatin1(name))) && timer.elapsed() < 10000)
+                QThread::msleep(5);
+            check(QFileInfo::exists(control.filePath(QString::fromLatin1(name))), "wait for race test marker");
+        };
+        check(ErrorLog::initialize(QStringLiteral("standalone"), &error) &&
+              ErrorLog::startStandaloneSnapshots(root, appId, &error) &&
+              ErrorLog::startForwarding(&error), "start race test standalone");
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && !MemoryLogBus::clientDetailedEnabled()) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        check(MemoryLogBus::clientDetailedEnabled(), "race client sees enabled state");
+        ErrorLog::record(QStringLiteral("Android"), QStringLiteral("pending-before-disable"), false);
+        mark("ready");
+        await("disabled");
+        check(MemoryLogBus::clientDetailedEnabled() && ErrorLog::flushStandaloneSnapshots(),
+              "discard pending records even before D-Bus state updates");
+        const QDir snapshots(root + QStringLiteral("/AndroidCompatibilityLayer-Standalone-Logs"));
+        check(snapshots.entryList(QStringList() << QStringLiteral("standalone-*.log"), QDir::Files).isEmpty(),
+              "disabled client does not recreate a snapshot");
+        mark("off-done");
+        await("enabled");
+        ErrorLog::record(QStringLiteral("Android"), QStringLiteral("fresh-after-enable"), false);
+        check(ErrorLog::flushStandaloneSnapshots(), "publish after re-enabling");
+        ErrorLog::record(QStringLiteral("Android"), QStringLiteral("pending-before-quick-cycle"), false);
+        mark("quick-ready");
+        await("quick-go");
+        check(ErrorLog::flushStandaloneSnapshots(), "discard pending records across quick off-on cycle");
+        ErrorLog::record(QStringLiteral("Android"), QStringLiteral("fresh-after-quick-cycle"), false);
+        check(ErrorLog::flushStandaloneSnapshots(), "publish after quick off-on cycle");
         return 0;
     }
     if (argc == 4 && QByteArray(argv[1]) == "--standalone-snapshot-update") {
@@ -1877,7 +1955,7 @@ int main(int argc, char **argv)
     check(snapshotFile.open(QIODevice::ReadOnly) &&
           snapshotFile.readAll().count("snapshot-only private event") == 1,
           "snapshot contains the standalone event once");
-    check(ErrorLog::setStandaloneSnapshotRoot(sharedLogRoot.path(), &error),
+    check(ErrorLog::setStandaloneSnapshotRoot(sharedLogRoot.path(), &error, true),
           "configure snapshot root when background manager opens");
     check(ErrorLog::detailedReport(&detailed, &error) &&
           detailed.count(QStringLiteral("snapshot-only private event")) == 1 &&
@@ -2182,6 +2260,65 @@ int main(int argc, char **argv)
     check(ErrorLog::clearSavedLogs(removed, false) && removed == 1 &&
           !QFileInfo::exists(clearSnapshot.fileName()) &&
           QFileInfo::exists(exported.fileName()), "clear shared snapshots without deleting exported files");
+    {
+        QTemporaryDir control;
+        check(control.isValid(), "create logging race test control directory");
+        auto await = [&](const char *name) {
+            QElapsedTimer timer;
+            timer.start();
+            while (!QFileInfo::exists(QDir(control.path()).filePath(QString::fromLatin1(name))) && timer.elapsed() < 10000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(5);
+            }
+            check(QFileInfo::exists(QDir(control.path()).filePath(QString::fromLatin1(name))), "wait for race client marker");
+        };
+        auto mark = [&](const char *name) {
+            QFile file(QDir(control.path()).filePath(QString::fromLatin1(name)));
+            check(file.open(QIODevice::WriteOnly), "publish manager race marker");
+        };
+        child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-disable-race")
+                    << sharedLogRoot.path() << control.path());
+        await("ready");
+        check(ErrorLog::setDetailedEnabled(false, &error) &&
+              ErrorLog::clearSavedLogs(removed, false), "disable and clear while standalone has pending records");
+        mark("disabled");
+        await("off-done");
+        check(ErrorLog::setDetailedEnabled(true, &error), "re-enable after clearing");
+        mark("enabled");
+        await("quick-ready");
+        check(ErrorLog::setDetailedEnabled(false, &error) &&
+              ErrorLog::setDetailedEnabled(true, &error), "quickly toggle capture");
+        mark("quick-go");
+        timeout.start(10000);
+        loop.exec();
+        check(child.state() == QProcess::NotRunning && child.exitCode() == 0,
+              "standalone race client completed");
+        const QStringList names = QDir(snapshotDirectory).entryList(
+            QStringList() << QStringLiteral("standalone-*.log"), QDir::Files);
+        check(names.size() == 1, "one fresh standalone snapshot after re-enable");
+        QFile result(QDir(snapshotDirectory).filePath(names.first()));
+        check(result.open(QIODevice::ReadOnly), "read race test snapshot");
+        const QByteArray contents = result.readAll();
+        check(contents.contains("fresh-after-enable") && contents.contains("fresh-after-quick-cycle") &&
+              !contents.contains("pending-before-disable") && !contents.contains("pending-before-quick-cycle") &&
+              QFileInfo::exists(exported.fileName()), "old pending records stay deleted and exports are preserved");
+    }
+    {
+        const QString marker = QDir(snapshotDirectory).filePath(QStringLiteral(".capture-state"));
+        check(unrelated.open(QIODevice::WriteOnly) && unrelated.write("keep") == 4,
+              "prepare unrelated capture state target");
+        unrelated.close();
+        check(QFile::remove(marker) &&
+              ::symlink(QFile::encodeName(unrelated.fileName()).constData(),
+                        QFile::encodeName(marker).constData()) == 0,
+              "replace capture state with a symlink");
+        check(!ErrorLog::setDetailedEnabled(false, &error) && !error.isEmpty() &&
+              QFileInfo(marker).isSymLink() && unrelated.open(QIODevice::ReadOnly) &&
+              unrelated.readAll() == QByteArray("keep"), "capture state rejects symlinks without altering their target");
+        unrelated.close();
+        check(QFile::remove(marker) && ErrorLog::setDetailedEnabled(true, &error),
+              "restore capture state after rejected symlink");
+    }
     check(ErrorLog::setDetailedEnabled(false, &error), "disable detailed capture");
     check(!ErrorLog::detailedCaptureEnabled(), "disabled detailed capture state is visible");
     child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--gpu-after-disable"));

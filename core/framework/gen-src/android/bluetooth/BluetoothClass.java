@@ -4,7 +4,7 @@ package android.bluetooth;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BluetoothClass implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothClass.class);
     public static final int ERROR = -16777216;
     public static final int PROFILE_A2DP = 1;
     public static final int PROFILE_A2DP_SINK = 6;
@@ -20,7 +20,7 @@ public final class BluetoothClass implements android.os.Parcelable {
     public int getDeviceClass() { return (meglerProps.get("DeviceClass") instanceof Integer ? (Integer) meglerProps.get("DeviceClass") : 0); }
     public int getMajorDeviceClass() { return (meglerProps.get("MajorDeviceClass") instanceof Integer ? (Integer) meglerProps.get("MajorDeviceClass") : 0); }
     public boolean hasService(int p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     BluetoothClass() { this((int) 0); }
     public static class Device {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

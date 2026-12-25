@@ -183,8 +183,12 @@ def sqlite(arguments):
             arg = os.path.abspath(str(original_cwd / arg))
         absolute.append(arg)
         i += 1
-    if not output or not depfile or not dep_target:
-        raise ValueError("SQLite compiler command lacks output or depfile")
+    if not output:
+        raise ValueError("SQLite compiler command lacks output")
+    if not dep_target:
+        dep_target = output
+    if not depfile:
+        depfile = output + ".d"
     filtered = []
     i = 0
     while i < len(absolute):

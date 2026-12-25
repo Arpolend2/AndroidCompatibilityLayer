@@ -16,12 +16,23 @@ extern "C" {
 
 typedef struct mg_nwindow_ops mg_nwindow_ops;
 
+/*
+ * A layer of surface control's (mg_ndk.c) as it is drawn into its window: its hardware buffer (an AHardwareBuffer *), the
+ * part of the buffer drawn, and where in the window -- left, top, right, bottom, in pixels, rows top first, as the buffer's
+ * and the window's are.
+ */
+typedef struct mg_nwindow_layer {
+    void *buffer;
+    i32 src[4], dst[4];
+} mg_nwindow_layer;
+
 typedef struct mg_nwindow {
     volatile i32 refs;
     int width, height;             /* the surface, in pixels */
     int buffer_width, buffer_height;   /* what the app asked to render at (ANativeWindow_setBuffersGeometry); 0: the surface's size */
     int format;
     const mg_nwindow_ops *ops;     /* a window that is not a driver's (a SurfaceView's: drivers/mg_java_ndk.c); NULL for a driver's */
+    i32 dataspace;                 /* what ANativeWindow_setBuffersDataSpace said (ADataSpace); 0, UNKNOWN, before */
 } mg_nwindow;
 
 /*
@@ -37,6 +48,7 @@ struct mg_nwindow_ops {
     /* ANativeWindow_lock and ANativeWindow_unlockAndPost: buffer an ANativeWindow_Buffer, dirty an ARect or NULL; 0 or Android's negative error. */
     int (*lock)(mg_nwindow *w, void *buffer, i32 *dirty);
     int (*unlock)(mg_nwindow *w);
+#if MG_MOBILE_GRAPHICS
     /*
      * An EGL window surface on it (eglCreateWindowSurface), made with the first of `configs` (EGL configurations) that works:
      * its object, NULL when none can be made. Then for that object: the EGLSurface of EGL's own it is now and its size, which
@@ -46,9 +58,31 @@ struct mg_nwindow_ops {
     void *(*egl_create)(mg_nwindow *w, void *const *configs, int count);
     void *(*egl_handle)(void *surface, int *width, int *height);
     bool (*egl_swap)(void *surface);
+#else
+    /*
+     * An EGL window surface on it (eglCreateWindowSurface), made with the first of `configs` (EGL configurations) that works:
+     * its object, NULL when none can be made. Then for that object: the EGLSurface of EGL's own it is now and its size, which
+     * the app's surface stands for in every EGL call (it is another after a swap that found the window resized); a swap on the
+     * calling thread, the surface current there (0 on success, otherwise an EGL error); and its end.
+     */
+    void *(*egl_create)(mg_nwindow *w, void *const *configs, int count);
+    void *(*egl_handle)(void *surface, int *width, int *height);
+    i32 (*egl_swap)(void *surface);
+#endif
     void (*egl_destroy)(void *surface);
     /* The last reference went. */
     void (*gone)(mg_nwindow *w);
+    /*
+     * Surface control's layers, the lowest first, drawn into the window's frame of width x height on the graphics processor
+     * and shown as its next frame, nothing read back; false where that cannot be done, and the layers are copied into its
+     * software buffer instead (lock, unlock). NULL: always so.
+     */
+    bool (*compose)(mg_nwindow *w, const mg_nwindow_layer *layers, int n, int width, int height);
+    /*
+     * The size an EGL window surface on it renders at from its next swap on, the window as it is now: what eglQuerySurface
+     * says of the surface's width and height, as Android's EGL asks the window each time. NULL: the surface's own size.
+     */
+    void (*egl_size)(mg_nwindow *w, int *width, int *height);
 };
 
 mg_nwindow *mg_nwindow_create(int width, int height);
@@ -56,6 +90,8 @@ void mg_nwindow_acquire(mg_nwindow *w);
 void mg_nwindow_release(mg_nwindow *w);
 /* The size frames are rendered at: what ANativeWindow_setBuffersGeometry asked for, else the surface's now. */
 void mg_nwindow_buffer_size(const mg_nwindow *w, int *width, int *height);
+/* The surface's own size, whatever ANativeWindow_setBuffersGeometry asked for: what EGL surfaces on a view's window render at. */
+void mg_nwindow_surface_size(const mg_nwindow *w, int *width, int *height);
 /* Whether the window can still be drawn on (a driver's always can). */
 bool mg_nwindow_valid(const mg_nwindow *w);
 

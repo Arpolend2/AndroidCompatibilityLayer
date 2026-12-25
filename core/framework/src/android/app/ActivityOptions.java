@@ -198,14 +198,14 @@ public class ActivityOptions extends android.app.ComponentOptions {
     ActivityOptions() { this((android.os.Bundle) null); }
     public static final class LaunchCookie implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.ActivityOptions.LaunchCookie.class);
         public android.os.IBinder binder;
         public LaunchCookie() {}
         public LaunchCookie(java.lang.String p0) {}
         public static android.app.ActivityOptions.LaunchCookie readFromParcel(android.os.Parcel p0) { return new LaunchCookie(); }
         public static void writeToParcel(android.app.ActivityOptions.LaunchCookie p0, android.os.Parcel p1) {}
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
     public interface OnAnimationFinishedListener {
         void onAnimationFinished(long p0);
@@ -218,7 +218,7 @@ public class ActivityOptions extends android.app.ComponentOptions {
     }
     public static class SourceInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.ActivityOptions.SourceInfo.class);
         public static final int TYPE_COMPLICATION = 8;
         public static final int TYPE_DESKTOP_ANIMATION = 5;
         public static final int TYPE_LAUNCHER = 1;
@@ -230,7 +230,7 @@ public class ActivityOptions extends android.app.ComponentOptions {
         public long eventTimeMs;
         public int type;
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected SourceInfo() {}
     }
 }

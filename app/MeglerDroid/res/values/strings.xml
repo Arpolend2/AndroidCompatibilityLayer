@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Megler</string>
+
+    <!-- The library -->
+    <string name="add_app">Add app</string>
+    <string name="global_profile">Settings for all apps</string>
+    <string name="selftest">Self-test</string>
+    <string name="about">About</string>
+    <string name="no_root">The Android root is not in place: apps written in Java and Kotlin need it. Megler unpacks it from its own APK when it starts; this build of Megler carries none (tools/build-android-apk.sh --no-root).</string>
+    <string name="no_apps">No apps yet. Choose Add app and pick an APK, or a bundle (.apks, .xapk, .apkm).</string>
+    <string name="no_picker">This phone has no app to pick files with.</string>
+    <string name="wait">Please wait…</string>
+    <string name="failed">Failed: %1$s</string>
+    <string name="installed">%1$s is installed</string>
+    <string name="installed_not_runnable">%1$s is installed, but cannot run on this phone: %2$s</string>
+    <string name="root_unpacking">Android root</string>
+    <string name="bundled_installing">Megler\'s apps</string>
+    <string name="bundled_installing_text">Installing what Megler brings: Google Play services, Google Play Store, Android Settings… Now: %1$s</string>
+    <string name="root_unpacking_text">Unpacking the Android root Java apps run on. Once, after Megler is installed or updated…</string>
+    <string name="not_runnable">This app may not run here: %1$s</string>
+    <string name="not_runnable_short">may not run</string>
+    <string name="run_anyway">Run anyway</string>
+    <string name="run">Run</string>
+    <string name="profile">Settings</string>
+    <string name="show_log">Log of the last run</string>
+    <string name="clear_data">Clear data</string>
+    <string name="remove">Remove</string>
+    <string name="clear_data_ask">Delete all of %1$s\'s own files? It starts afresh next time.</string>
+    <string name="remove_ask">Remove %1$s and its files?</string>
+    <string name="no_log">Nothing has been written yet.</string>
+    <string name="app_line">%1$s · for Android API %2$d–%3$d · this phone: %4$d</string>
+    <string name="about_text">Megler runs apps of a later Android on this one: its own Java runtime, C library and Android 14 framework stand in for this phone\'s around each app.\n\nCore: %1$s\nThis phone: Android %2$s (API %3$d), %4$s</string>
+
+    <!-- The player -->
+    <string name="error_core">Megler\'s core did not load on this phone.</string>
+    <string name="error_no_root">This app is written in Java or Kotlin and needs the Android root, which is not installed yet (Megler unpacks it from its APK when it starts).</string>
+    <string name="error_no_code">This process cannot run Android code.</string>
+    <string name="error_start">The app could not start.</string>
+    <string name="error_install_session">Installing an app in several APKs from inside an app is not supported yet: add it from Megler\'s library.</string>
+    <string name="permission_ask">Allow the app access to: %1$s?</string>
+    <string name="allow">Allow</string>
+    <string name="deny">Deny</string>
+    <string name="selftest_running">The core checks this phone. It takes a minute…</string>
+    <string name="selftest_done">Self-test finished: %1$d checks failed.</string>
+
+    <!-- Profiles -->
+    <string name="profile_of">Settings: %1$s</string>
+    <string name="profile_inherit_note">A setting that is not this app\'s own follows the settings for all apps.</string>
+    <string name="profile_own">Own setting for this app</string>
+    <string name="on">On</string>
+
+    <string name="field_sdk">Android version the app is told</string>
+    <string name="hint_sdk">What Build.VERSION.SDK_INT says. The framework is Android 14\'s whatever this says; a lower number only changes which way an app that checks takes.</string>
+    <string name="choice_sdk_0">Megler\'s own (Android 14, API 34)</string>
+    <string name="choice_sdk_34">Android 14 (API 34)</string>
+    <string name="choice_sdk_33">Android 13 (API 33)</string>
+    <string name="choice_sdk_31">Android 12 (API 31)</string>
+    <string name="choice_sdk_30">Android 11 (API 30)</string>
+    <string name="choice_sdk_29">Android 10 (API 29)</string>
+    <string name="choice_sdk_28">Android 9 (API 28)</string>
+    <string name="choice_sdk_26">Android 8.0 (API 26)</string>
+    <string name="choice_sdk_24">Android 7.0 (API 24)</string>
+    <string name="choice_sdk_23">Android 6.0 (API 23)</string>
+    <string name="choice_sdk_21">Android 5.0 (API 21)</string>
+
+    <string name="field_device">Device the app is told of</string>
+    <string name="hint_device">Its model, maker and board, for apps and games that choose by them.</string>
+    <string name="choice_device_megler">Megler\'s (Google Pixel)</string>
+    <string name="choice_device_host">This phone</string>
+    <string name="choice_device_midrange">A mid-range phone (Moto G5 Plus)</string>
+    <string name="choice_device_custom">Only the properties below</string>
+
+    <string name="field_props">System properties</string>
+    <string name="hint_props">One name=value a line, e.g. ro.product.model=Pixel 7. Build\'s fields follow them.</string>
+    <string name="field_locale">Language</string>
+    <string name="hint_locale">A language tag such as ru-RU; empty: this phone\'s.</string>
+
+    <string name="field_scale">Resolution</string>
+    <string name="hint_scale">The app draws at this part of the screen\'s resolution, stretched to the screen: faster on a weak phone.</string>
+    <string name="choice_scale_100">Full</string>
+    <string name="choice_scale_90">90%</string>
+    <string name="choice_scale_75">75%</string>
+    <string name="choice_scale_67">67%</string>
+    <string name="choice_scale_50">50%</string>
+    <string name="field_dpi">Screen density (dpi)</string>
+    <string name="hint_dpi">0: this phone\'s. Less makes everything smaller and shows more.</string>
+    <string name="field_orientation">Orientation</string>
+    <string name="choice_orientation_app">As the app asks</string>
+    <string name="choice_orientation_portrait">Portrait</string>
+    <string name="choice_orientation_landscape">Landscape</string>
+    <string name="choice_orientation_sensor">Turns with the phone</string>
+    <string name="field_fullscreen">Full screen</string>
+
+    <string name="field_gles">OpenGL ES</string>
+    <string name="hint_gles">The phone\'s own, for games and apps that draw with it (their frames read back and shown with the views); none: such an app shows nothing, for a phone whose driver ends it.</string>
+    <string name="choice_gles_host">This phone\'s</string>
+    <string name="choice_gles_none">None</string>
+
+    <string name="field_jit">Compile hot Java code (JIT)</string>
+    <string name="hint_jit">Off: everything interpreted, slower; for an app that ends where its code is compiled.</string>
+    <string name="field_memory">Memory the app is told (MB)</string>
+    <string name="hint_memory">0: what the process may have. Games choose their detail by it.</string>
+    <string name="field_fastCores">Fast cores only</string>
+    <string name="hint_fastCores">The app\'s busiest threads kept on the big cores.</string>
+    <string name="field_gms">Google services</string>
+    <string name="hint_gms">Google\'s own: Google Play services as Megler brings them (an app of the library; Google Play Store always has them). microG: the free ones. None: no Google Play services.</string>
+    <string name="choice_gms_google">Google\'s own</string>
+    <string name="choice_gms_none">None</string>
+    <string name="choice_gms_microg">microG</string>
+    <string name="field_permissions">Permissions</string>
+    <string name="choice_permissions_grant">Grant every one</string>
+    <string name="choice_permissions_ask">Ask me</string>
+    <string name="choice_permissions_deny">Deny every one</string>
+    <string name="field_flags">Megler\'s flags</string>
+    <string name="hint_flags">Any of the core\'s flags, one a line (docs/STATUS.md): no-concurrent-gc, malloc-guard, trace-calls-&lt;class&gt;…</string>
+    <!-- The notification of an app that plays out of sight (MediaKeeper). -->
+    <string name="media_previous">Previous</string>
+    <string name="media_play">Play</string>
+    <string name="media_pause">Pause</string>
+    <string name="media_next">Next</string>
+</resources>

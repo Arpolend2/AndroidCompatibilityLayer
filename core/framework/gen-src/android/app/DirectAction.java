@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DirectAction implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.DirectAction.class);
     public static final java.lang.String KEY_ACTIONS_LIST = "actions_list";
     public DirectAction(android.app.DirectAction p0) {}
     public DirectAction(java.lang.String p0, android.os.Bundle p1, android.content.LocusId p2) {}
@@ -15,7 +15,7 @@ public final class DirectAction implements android.os.Parcelable {
     public android.content.LocusId getLocusId() { return (android.content.LocusId) meglerProps.get("LocusId"); }
     public int getTaskId() { return (meglerProps.get("TaskId") instanceof Integer ? (Integer) meglerProps.get("TaskId") : 0); }
     public void setSource(int p0, android.os.IBinder p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DirectAction() { this((android.app.DirectAction) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,14 +4,14 @@ package android.location;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GnssMeasurementsEvent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssMeasurementsEvent.class);
     public int describeContents() { return 0; }
     public android.location.GnssClock getClock() { return (android.location.GnssClock) meglerProps.get("Clock"); }
     public java.util.Collection getGnssAutomaticGainControls() { return (meglerProps.get("GnssAutomaticGainControls") != null ? (java.util.Collection) meglerProps.get("GnssAutomaticGainControls") : new java.util.ArrayList()); }
     public java.util.Collection getMeasurements() { return (meglerProps.get("Measurements") != null ? (java.util.Collection) meglerProps.get("Measurements") : new java.util.ArrayList()); }
     public boolean hasIsFullTracking() { return false; }
     public boolean isFullTracking() { return (meglerProps.get("FullTracking") instanceof Boolean ? (Boolean) meglerProps.get("FullTracking") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GnssMeasurementsEvent() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

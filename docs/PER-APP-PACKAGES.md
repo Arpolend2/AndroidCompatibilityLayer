@@ -250,7 +250,31 @@ installed as an app of the phone's own, and Megler is where that is done
   update), or Not installed; a list that cannot be had is said above the list;
 - a package carries the Megler that made it, so an update of Megler updates none:
   above the list, **Update All** makes and installs again every app made by
-  another Megler;
+  another Megler. Since 0.1.0.773 Megler starts it by itself at the first start
+  of a new version that finds such apps (`ui/AfterUpdate.cpp`, decided by
+  `shell/AfterUpdate.h`), once for that version -- `LocalState\update-all.txt`
+  says it began, then that it is done -- and again at the next start when Megler
+  was closed in the middle of it; it waits, the Library saying why, while the
+  battery is under 20% and the phone not charging, and while an app runs in
+  Megler itself;
+- **which apps it updates by itself** (since 2026-12-14, the owner: "not all the
+  dozens of packages, only the ones we test"): Megler's Settings, **After a
+  Megler Update**, say **Update All Apps** (the above) or **Only the Listed
+  Apps** (`megler.afterUpdate` = `all` / `listed`): only the outdated apps named
+  in the testers' list `Pictures\Megler\diag\update-after.txt` -- one Android
+  package per line, `#` comments, put there over USB by
+  `tools/phone-update-list.ps1` before the new Megler's appx is copied -- and no
+  other. Not chosen in Settings, Megler goes by Update All Apps, a release's
+  way, unless the list is on the phone: a phone a tester put the list on goes by
+  it. Only the Listed Apps with no list, or an empty one, updates nothing by
+  itself. The list is read once at Megler's start (`shell/PicturesDiag.cpp`,
+  `readUpdateList`; the log says `update after: the list ... names N apps`), and
+  Settings show what it names. Every other outdated app stays outdated in the
+  Library until **Update All** or its own **Update**, and runs meanwhile as it
+  was: its package carries the whole Megler that made it (the core, the
+  framework, the shell), no Megler checks another's version, and the APK folder
+  of the shared folder it reads stays while it is installed ("Which APK folders
+  stay" below);
 - an app's page has the section **On This Phone**: its state, **Install** (or
   **Update**, **Install Again**), which makes the package and installs it
   by Windows's deployment engine in one go, **App Settings** (below), and
@@ -312,6 +336,17 @@ app of whether Google Play services' own features may use the location
 (`megler.gmsLocation`), which the package that asked writes and every package
 reads as the file has it then (`settings::meglerNow`).
 
+**Graphics** (`megler.gles`, `shell/Graphics.h`), on Windows 10 Mobile alone,
+where Megler's package carries Mesa's freedreno beside ANGLE: which OpenGL ES an
+app draws with, ANGLE (Direct3D 11) or Mesa freedreno (experimental, Adreno GPUs);
+docs/ARCHITECTURE.md, "Mesa's freedreno, chosen per app". Unlike the others it
+changes what an app's package has to carry: Mesa's DLLs, some 20 MB, are in it
+only while the app goes by Mesa (below, step 5). Changed for an app, or in
+Megler's for the apps that go by Megler's, it makes the app "to update" in the
+Library -- its Update, or Update All, makes its package again with Mesa's DLLs or
+without -- and the setting says so where it is changed. An app set to Mesa whose
+package was made without it draws with ANGLE meanwhile, its log saying why.
+
 **Clear Data** and **Clear Cache** on an app's page ask the app's own package to
 clear its data or its cache at its next start, before anything of it is open: a
 file named after the package in `<shared>\clear-data` or `<shared>\clear-cache`
@@ -332,6 +367,27 @@ handed over), a file already there as large left, and writes
 shared folder as its storage, as an app's own package does. What it copied
 stays in LocalState. From then on the handover of an app's data (below) takes
 the private files alone: its part of the storage is the app's already.
+
+**An app that restarts its own process** (ProcessPhoenix's way: Viber at every
+start of 0.1.0.758; docs/JAVA.md, "Jobs, and an app's other processes"). Its
+process ends with an activity still to come, and the core asks for the app to be
+started again (`megler_restart_asked`). A process cannot start its own package
+again while it is alive -- Windows hands the activation to the running one -- so
+the ending process asks (`player/SystemHost.cpp`, `startAgain`, from the
+session's on_exit): Windows' own restart of the package
+(`CoreApplication.RequestRestartAsync`, Windows 10 1709 on: a PC's, the launch's
+arguments `megler-restart`, or `megler-restart:<package>` for an app of Megler's
+own library), else, on Windows 10 Mobile, Megler's own package with
+`megler:relaunch?package=` (`ui/AppShell.cpp`, `openLink`): Megler waits until the
+ending process has let go of a file of the shared folder it holds unshared,
+`relaunch\<package>` (`shell/Relaunch.h`; Windows closes it as the process goes,
+20 s at most), and starts the app's package again (`megler:run`), which takes
+what the core wrote and starts those activities. The ending process keeps its
+extended execution session and ends at once once on_exit has returned, its exit
+handlers not run, so that it is not suspended in the background holding that
+file. Megler's own screen is in front for that moment. Where neither can be
+had (Megler running a library app itself on a phone), the end panel says the
+app could not be started again.
 
 ### What has to be there first
 
@@ -404,7 +460,15 @@ Two things are asked for before anything else (the owner's wish, 2026-11-02):
      Megler's library offers; the services an app hosts come from
      `<shared>\services`; the packages up to 0.1.0.458 carried them, some
      110 MB of Megler's in each instead of some 12 MB), its `resources.pri`
-     and what the packaging makes itself; that manifest and `resources.pri`; and `MeglerApp.ini`.
+     and what the packaging makes itself, and Mesa's freedreno (`libEGL_mesa.dll`,
+     `libGLESv2_mesa.dll`, `libgallium_wgl.dll`, some 20 MB, and the folder of
+     their licences, `mesa-licenses`) unless the app goes
+     by it when the package is made (its Graphics, `appPackage::glesFor`); that
+     manifest and `resources.pri`; and `MeglerApp.ini`, which says `gles=mesa` or
+     `gles=angle` where Megler has Mesa. Which packages have it is written down
+     by full name in `<shared>\apks\<identity name>\graphics.txt`, for the
+     Library: an installed app whose package does not have what its Graphics ask
+     for now is to update (`ui/SeparateApps.cpp`).
      The app's APK is not in it since 0.1.0.645: it is in the shared folder,
      `<shared>\apks\<identity name>\<token>\app.apk`, with the library's report
      and icon of it (`app.apk.json`, `app.apk.icon`, `reports.version`), so
@@ -544,6 +608,8 @@ own, nothing else:
 | `READ_PHONE_STATE`, `READ_CALL_LOG` | `phoneCallHistoryPublic` |
 | `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH`, `BLUETOOTH_ADMIN` | the device capability `bluetooth` (Bluetooth LE, `player/BluetoothHost.h`) |
 | `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `NEARBY_WIFI_DEVICES` | the device capability `wiFiControl` (the Wi-Fi networks a scan hears, `player/WifiHost.h`): Android gives an app a scan's results only with the location (or Android 13's `NEARBY_WIFI_DEVICES`), and Google Play services in the app finds the phone's location from them -- the app needs no Wi-Fi permission of its own for that (Transit names none). The Wi-Fi's own permissions and the background location alone give no scans |
+| `MODIFY_AUDIO_SETTINGS` | `voipCall`: where a call's sound goes (`player/AudioHost.cpp`). A phone's audio policy service answers `AudioRoutingManager.SetAudioEndpoint` with 0x80070005 to a package without it, the earpiece and the loudspeaker alike; Android lets an app say so (`setMode`, `setSpeakerphoneOn`) only with this permission |
+| `NFC`, `NFC_PREFERRED_PAYMENT_INFO` | the device capability `proximity`: Windows gives the NDEF messages of tags (`ProximityDevice`, `player/NfcHost.cpp`, docs/NFC.md) only to a package with it; the NFC smart card reader and the card emulator came to Mir Pay's package without it on the HP Elite x3 |
 | every package | `picturesLibrary` (Megler's diagnosis folder `Pictures\Megler\diag`, `shell/PicturesDiag.h`; the APKs a PC puts in `Pictures\Megler\apks` over USB, which Megler takes into its library at its start, `library/Library.cpp` takeUsbApks; and an app's own pictures, which Android 10 and later let it save without asking), `codeGeneration`, `packageQuery` (the shell checks the Google Play services package is still installed), `backgroundMediaPlayback` (no permission on Android) |
 | no package of an app's | `documentsLibrary` and `removableStorage`, reached only with file types declared, and an app's package declares none; `packageManagement`, Megler's alone |
 
@@ -867,6 +933,29 @@ and more later `apks\MeglerApp.<...>\<token> kept: the installed ... was made
 with it`; the app's own package starts into its app, its log saying `library: 1
 APKs`, at every start after.
 
+### Installed apps the library lacks: Rescan the Library
+
+An installed package whose folder is known for sure but whose app has no entry in
+the library is taken for one the user took out of the library, and no entry is
+made for it by itself. Two other ways lead there: the apps moved from another
+phone with Megler's shared folder (the owner's WP Migrate installs Megler and
+its apps' packages there, made again and signed on the new phone, with the
+shared folder's `apks` and their `made.txt`, while Megler's own `LocalState`,
+where the library is, stays behind), and Megler installed afresh while its
+apps' packages stayed. Their apps were in the phone's Start and ran, and Megler
+had no page of them, Update All and Uninstall none either.
+
+Since 0.1.0.738 the listing keeps those apps (`separateApps::strayCount`): the
+Library says how many there are, with **Add to Library**, and Settings › Apps'
+Storage has **Rescan the Library**, the flag `ui-rescan-library` the same. A
+rescan takes the APKs in `Pictures\Megler\apks`, lists the packages again, and
+gives each such app an entry that reads the APK its package reads, with the
+report and icon the package was made with (`addToLibrary`, `Library::adopt`), as
+Megler's own install leaves one; its id is its Android package's. The next
+listing then takes it as Megler's own install. The log says each one
+(`separate apps: the installed ..., which the library had no entry of, added to
+it as ...`) and how many of how many were added.
+
 ## A memory card
 
 A user reported (2026-11-08, no log with it) that Megler crashes once it, or its
@@ -1125,10 +1214,68 @@ Library (Install Again, or Update All after an update of Megler). Save All Logs
 shows each package's drive (its summary's `Megler's packages` and `Folders`), and
 Megler's log the volumes, the choice, and where each install and move went.
 
+### A link to the card: the flag `probe-card` (2026-12-14)
+
+A user with a card could not install Minion Rush: copying its APK into the shared
+folder ended with error 112, C: being full, though the card had room. Everything
+an app's own package reads is in the shared folder, on C:: its APK
+(`apks\<identity>\<token>`), Android's files (`android\<build>`), and /sdcard
+with each app's `Android/data` and `obb` (`<shared>\sdcard`,
+`<shared>\apps\<package>\sdcard`). The card's FAT32 or exFAT can hold no link,
+but a link in the shared folder, on C:'s NTFS, may lead to it. Whether Windows
+lets Megler make one, and lets an app's package through it, can be learned only
+on a phone, so this is a probe and changes nothing (`shell/CardProbe.h`).
+
+The flag goes in Megler's flags (`Pictures\Megler\diag\megler\flags\probe-card`,
+or `tools/phone-flags.py`) and, for the second half, in one app's
+(`Pictures\Megler\diag\<package>\flags\probe-card`). Start Megler, then the app,
+then Megler again (it lists what the app wrote on the card). Each step is one
+line, `card probe: <step>: ok` or `card probe: <step>: failed (error N)`, N
+being GetLastError's number or the HRESULT:
+
+- **The drives** (Megler): `card probe: volume D:\: removable, exFAT, serial ...,
+  ... free of ...`; `package volume N` (FindPackageVolumes); `removable device
+  N` (KnownFolders.RemovableDevices, whose folders are the broker's view of the
+  card).
+- **The card** (Megler, each drive but C: that is removable or fixed): `D: make
+  D:\Megler-probe (plain)`, `D: write ...\probe.apk (plain)`, `D: read back
+  probe.apk (plain)` are the plain file functions (Win32, what the core's file
+  layer uses); `D: make ... (Windows.Storage)`, `D: probe-broker.apk
+  (Windows.Storage) write` and `read back` are the broker that Megler's
+  `removableStorage` capability opens the card to. The broker shows Megler only
+  the file types it declares (.apk, .apks, .xapk, .apkm), so every probe file is
+  an `.apk`, though none is one.
+- **The links** (Megler, in `<shared>\cardprobe`): `D: symlink
+  ...\symlink-D -> D:\Megler-probe (unprivileged)` (CreateSymbolicLinkW with
+  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE; after a refusal, `(plain flags)`
+  without it) and `D: junction ...\junction-D -> D:\Megler-probe` (an empty
+  directory made a mount point, FSCTL_SET_REPARSE_POINT). For each one made:
+  `where the symlink leads`, `read probe.apk through the symlink`, `write
+  through-symlink-megler.apk through the symlink`, and `... is on the card`;
+  the same for the junction. `D: summary` says it all in one line.
+- **What the apps read**: `<shared>\cardprobe\megler.txt` has each drive's probe
+  folder, links and results.
+- **An app's side** (its own package): `D: read D:\Megler-probe\probe.apk
+  (plain)` and `write ...\app-<package>-plain.apk (plain)` by the card's own
+  path; `(symlink)` and `(junction)` the same through the links, after `where
+  the ... leads`; and `D: summary for <package>`. Megler's next probe lists the
+  files there (`D: list D:\Megler-probe (plain)` or `(Windows.Storage)`).
+
+What would make the feature possible: the junction or the symlink made by
+Megler, and the app's reads and writes through it ok. The app's plain path to
+the card is likely refused: an app's own package declares no `removableStorage`
+(`core/src/appx/mg_appx_manifest.c` takes it out of every app's manifest, for
+an app declares no file types), and even with it the plain file functions may
+need the broker. Nothing but the probe's folders is left behind
+(`<drive>:\Megler-probe`, `<shared>\cardprobe`); the links are made anew at
+each of Megler's probes, taken away as links (RemoveDirectoryW never follows
+one). Not yet run on a phone (written 2026-12-14, compiled for ARM and x64 only).
+
 ## What follows (not done yet)
 
 - What is left of Megler in each package, some 12 MB (`Megler.exe`, ANGLE, the
-  C++ runtime's DLLs, the shell's fonts), is each package's own: a process
+  C++ runtime's DLLs, the shell's fonts; and Mesa's freedreno, 20 MB more, in the
+  package of an app that draws with it), is each package's own: a process
   loads code from its own package alone, another package's install folder
   cannot be read, and a framework package of one's own is not to be had.
 - How apps reach one another (Android's intents to another app, "share", "open

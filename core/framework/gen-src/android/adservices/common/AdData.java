@@ -4,7 +4,7 @@ package android.adservices.common;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdData implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.common.AdData.class);
     public static final int MAX_NUM_AD_COUNTER_KEYS = 10;
     public static final java.lang.String NUM_AD_COUNTER_KEYS_EXCEEDED_FORMAT = "AdData should have no more than %d ad counter keys";
     public int describeContents() { return 0; }
@@ -13,7 +13,7 @@ public final class AdData implements android.os.Parcelable {
     public java.lang.String getAdRenderId() { return (java.lang.String) meglerProps.get("AdRenderId"); }
     public java.lang.String getMetadata() { return (java.lang.String) meglerProps.get("Metadata"); }
     public android.net.Uri getRenderUri() { return (android.net.Uri) meglerProps.get("RenderUri"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdData() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

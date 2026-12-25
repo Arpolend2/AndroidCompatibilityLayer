@@ -366,6 +366,8 @@ struct OverlayRule {
     const char *display;
 };
 const OverlayRule overlayRules[] = {
+    {"native-runtime-load", "ACL native runtime: marker verified and dlopen succeeded",
+     "Native runtime: ABI verified; dlopen succeeded"},
     {"interapp-result", "ACL interapp: activity result channel unavailable", "Interapp: result channel unavailable"},
     {"interapp-file-written", "ACL interapp: Intent file written", "Interapp: Intent file written"},
     {"interapp-file-read", "ACL interapp: Intent file read", "Interapp: Intent file read"},
@@ -490,13 +492,28 @@ const OverlayRule overlayRules[] = {
     {"native-scene", "Native scene omits unsupported operation:", "Native scene: unsupported drawing omitted"},
     {"native-scene", "Native scene renderer could not be initialized", "Native scene: renderer unavailable"},
     {"embedded-scene", "Embedded native scene: ordered commands received", "Embedded scene: commands received"},
+    {"embedded-scene-gbm", "Embedded native scene: GPU texture copied to a GBM resource", "Embedded scene: GPU GBM copy active"},
     {"embedded-scene-export", "Embedded native scene texture omitted:", "Embedded scene: texture omitted"},
     {"embedded-scene-resource", "Embedded scene resource rejected:", "Embedded scene: resource rejected"},
     {"embedded-scene-import", "Native scene could not import a texture into the current GLES context:", "Embedded scene: texture import failed"},
+    {"surface-view-gpu", "SurfaceView GPU frame rejected for layer", "SurfaceView: GPU frame rejected"},
+    {"surface-scene", "Native scene SurfaceView: first GPU frame captured", "SurfaceView: GPU frame captured"},
+    {"surface-scene-mask", "Native scene SurfaceView: GPU control clip requested", "SurfaceView: GPU control clip requested"},
+    {"surface-scene-stale", "Native scene SurfaceView: stale frame dropped", "SurfaceView: stale frame dropped"},
+    {"surface-scene-clear", "Native scene SurfaceView: clear outside SurfaceView kept app drawing", "SurfaceView: clear outside surface ignored"},
+    {"scene-frame-probe", "Native scene composed frame probe:", "Scene: composed frame probe"},
+    {"native-library-protection", "ld: shared library load refused:", "Runtime: native library page protection failed"},
+    {"native-library-private", "host: using private library copies:", "Runtime: using private library copies"},
+    {"surface-scene-clip", "Native scene SurfaceView: unsupported partial control clipping", "SurfaceView: unsupported control clip"},
+    {"surface-scene-clip-ok", "Native scene SurfaceView: control clipping supported again", "SurfaceView: control clip supported"},
+    {"surface-scene-display", "Native scene SurfaceView: EGL displays do not match", "SurfaceView: EGL display mismatch"},
+    {"surface-scene-error", "Native scene SurfaceView:", "SurfaceView: scene error"},
     {"standalone-api", "Standalone API: incompatible", "Standalone API: incompatible"},
     {"standalone-api", "Standalone API: unavailable", "Standalone API: unavailable"},
     {"standalone-splash", "Standalone splash: waiting for the first scene frame", "Splash: waiting for scene"},
     {"standalone-splash", "Standalone splash: first scene frame presented", "Splash: scene presented"},
+    {"splash-icon", "Splash icon: library icon rendered", "Splash icon: library rendered"},
+    {"splash-icon", "Splash icon: library icon rendering failed; using installed icon", "Splash icon: installed fallback"},
     {"splash-icon", "Splash icon: APK icon rendered", "Splash icon: APK rendered"},
     {"splash-icon", "Splash icon: APK rendering failed; using installed icon", "Splash icon: installed fallback"},
     {"embedded-splash", "Embedded splash: waiting for the first scene frame", "Embedded splash: waiting for scene"},
@@ -542,6 +559,10 @@ const OverlayRule overlayRules[] = {
     {"aurora-style", "ACL aurora-style: toast surface drawn", "Aurora style: toast surface drawn"},
     {"aurora-style", "ACL aurora-style: switch platform drawn", "Aurora style: switch platform"},
     {"aurora-style", "ACL aurora-style: checkbox platform drawn", "Aurora style: checkbox platform"},
+    {"aurora-style", "ACL aurora-style: app profile active:", "App profile: active"},
+    {"aurora-style", "ACL aurora-style: app profile skipped:", "App profile: other version, Android kept"},
+    {"aurora-style", "ACL aurora-style: app profile checkbox native drawn", "App profile: checkbox native"},
+    {"aurora-style", "ACL aurora-style: app profile checkbox text native drawn", "App profile: checkbox row native"},
     {"aurora-style", "ACL aurora-style: radio platform drawn", "Aurora style: radio platform"},
     {"aurora-style", "ACL aurora-style: list choice platform drawn", "Aurora style: list choice platform"},
     {"aurora-style", "ACL aurora-style: list selector native recorded", "Aurora style: list selector native recorded"},
@@ -599,6 +620,10 @@ const OverlayRule overlayRules[] = {
     {"aurora-style", "ACL aurora-style: spinner list item platform drawn", "Aurora style: spinner list item platform"},
     {"aurora-style", "ACL aurora-style: edittext platform drawn", "Aurora style: edittext platform"},
     {"aurora-style", "ACL native-font: Aurora font active", "Aurora font: active"},
+    {"system-font", "ACL system-font: system font links active", "Aurora fonts: system links active"},
+    {"system-font-error", "ACL system-font: system font unavailable", "Aurora fonts: system font unavailable"},
+    {"system-font-error", "ACL system-font: system font links invalid", "Aurora fonts: invalid system links"},
+    {"system-font-error", "ACL system-font: font link manifest unavailable", "Aurora fonts: manifest unavailable"},
     {"aurora-style", "ACL aurora-style: autocomplete platform drawn", "Aurora style: autocomplete platform"},
     {"aurora-style", "ACL aurora-style: spinner platform drawn", "Aurora style: spinner platform"},
     {"aurora-style", "ACL aurora-style: imagebutton platform drawn", "Aurora style: imagebutton platform"},
@@ -611,6 +636,9 @@ const OverlayRule overlayRules[] = {
     {"aurora-style", "ACL aurora-style: system icon drawn", "Aurora style: system icon drawn"},
     {"aurora-style", "ACL aurora-style: vector rtl mirrored", "Aurora style: vector RTL mirrored"},
     {"aurora-style", "ACL aurora-style: system icon unavailable", "Aurora style: system icon unavailable"},
+    {"theme-resource", "ACL theme-icon: platform resource resolved", "Aurora icons: resource resolved"},
+    {"theme-resource-error", "ACL theme-icon: system resource unavailable", "Aurora icons: resource unavailable"},
+    {"theme-resource-error", "ACL theme-icon: invalid platform resource reference", "Aurora icons: invalid resource"},
     {"aurora-style", "ACL aurora-style: unmapped icon recorded", "Aurora style: unmapped icon recorded"},
     {"aurora-style", "ACL aurora-style: unmapped icon file unavailable", "Aurora style: unmapped icon file unavailable"},
     {"aurora-style", "ACL aurora-style: background icon name recognized", "Aurora style: background icon name recognized"},
@@ -659,6 +687,7 @@ const OverlayRule overlayRules[] = {
     {"back-preview", "Back preview reason: capture scheduling failed", "Back preview reason: capture scheduling failed"},
     {"camera-still", "camera: still capture is not ready after applying encoding settings", "Camera: still not ready after settings"},
     {"camera-still", "camera: still capture failed:", "Camera: native still failed"},
+    {"camera-metadata", "camera metadata without opening the device:", "Camera2: characteristics read without opening"},
     {"microphone", "ACL microphone: started", "Microphone: started"},
     {"microphone", "ACL microphone: first PCM", "Microphone: first PCM"},
     {"microphone", "ACL microphone: start failed", "Microphone: start failed"},
@@ -811,6 +840,8 @@ const OverlayRule overlayRules[] = {
     {"google-login", "Shared microG client account result: failed", "Shared microG client account result: failed"},
     {"google-login", "Shared microG client channel ready\\.", "Google / microG: client channel ready"},
     {"google-login", "Shared microG client channel open failed\\.", "Google / microG: client channel open failed"},
+    {"google-login", "Google services provider: none", "Google services: provider none"},
+    {"google-login", "Google services provider: microg", "Google services: provider microG"},
     {"microg-tls-module", "Shared microG module APK ready\\.", "microG module: APK ready"},
     {"microg-companion", "microG Companion package ready:", "microG Companion: package metadata loaded"},
     {"microg-tls-module", "Shared microG module APK unavailable:", "microG module: APK unavailable"},
@@ -1494,6 +1525,7 @@ struct StandaloneWriter {
     QString instance;
     QString applicationId;
     QString error;
+    QByteArray captureGeneration;
     QVector<StandaloneEvent> pending;
     int pendingBytes = 0;
     quint64 nextSequence = 0;
@@ -1507,6 +1539,7 @@ struct StandaloneWriter {
 StandaloneWriter standaloneWriter;
 QString sharedStandaloneDirectory;
 QString sharedStandaloneError;
+bool manageStandaloneCaptureState = false;
 bool standaloneSnapshotMode = false;
 QMap<QString, quint64> exportedStandaloneSequences;
 int coreSender = -1;
@@ -2357,6 +2390,97 @@ int lockStandaloneRotation(int directoryFd, QString *error)
     return fd;
 }
 
+bool readStandaloneCaptureState(int directoryFd, QByteArray *state, QString *error)
+{
+    state->clear();
+    const int fd = ::openat(directoryFd, ".capture-state", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            *state = QByteArray("legacy");
+            return true;
+        }
+        *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    struct stat status;
+    char data[34];
+    const ssize_t count = ::read(fd, data, sizeof(data));
+    const bool valid = ::fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
+        status.st_nlink == 1 && count == 33 &&
+        (data[0] == '0' || data[0] == '1');
+    ::close(fd);
+    if (!valid) {
+        *error = QStringLiteral("Invalid standalone capture state.");
+        return false;
+    }
+    for (int i = 1; i < 33; ++i) {
+        if (!((data[i] >= '0' && data[i] <= '9') || (data[i] >= 'a' && data[i] <= 'f'))) {
+            *error = QStringLiteral("Invalid standalone capture generation.");
+            return false;
+        }
+    }
+    *state = QByteArray(data, int(count));
+    return true;
+}
+
+bool writeStandaloneCaptureState(const QString &directory, bool enabled, QString *error)
+{
+    const int directoryFd = ::open(QFile::encodeName(directory).constData(),
+                                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directoryFd < 0) {
+        *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    const int lockFd = lockStandaloneRotation(directoryFd, error);
+    if (lockFd < 0) {
+        ::close(directoryFd);
+        return false;
+    }
+    const int fd = ::openat(directoryFd, ".capture-state",
+                            O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+    struct stat status;
+    const QByteArray state = QByteArray(enabled ? "1" : "0") + newStandaloneInstanceId().toLatin1();
+    bool ok = fd >= 0 && ::fstat(fd, &status) == 0;
+    if (ok && (!S_ISREG(status.st_mode) || status.st_nlink != 1)) {
+        *error = QStringLiteral("Standalone capture state is not an ordinary file.");
+        ok = false;
+    }
+    if (ok) ok = ::ftruncate(fd, 0) == 0;
+    if (ok) {
+        int offset = 0;
+        while (offset < state.size()) {
+            const ssize_t written = ::write(fd, state.constData() + offset, size_t(state.size() - offset));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) {
+                if (written == 0) errno = EIO;
+                ok = false;
+                break;
+            }
+            offset += int(written);
+        }
+    }
+    if (!ok && error->isEmpty()) *error = QStringLiteral("Cannot update standalone capture state: %1")
+        .arg(QString::fromLocal8Bit(std::strerror(errno)));
+    if (fd >= 0) ::close(fd);
+    ::flock(lockFd, LOCK_UN);
+    ::close(lockFd);
+    ::close(directoryFd);
+    return ok;
+}
+
+void clearStandalonePending()
+{
+    standaloneWriter.pending.clear();
+    standaloneWriter.pendingBytes = 0;
+    standaloneWriter.dropped = 0;
+    standaloneWriter.repeats = 0;
+    standaloneWriter.lastErrorSource.clear();
+    standaloneWriter.lastErrorSafeSource.clear();
+    standaloneWriter.lastErrorMessage.clear();
+    standaloneWriter.lastRepeatTime.clear();
+    standaloneWriter.captureGeneration.clear();
+}
+
 bool rotateStandaloneSnapshots(int directoryFd, QString *error)
 {
     QVector<QString> names;
@@ -2421,9 +2545,14 @@ bool flushStandaloneWriter()
     QString applicationId;
     QVector<StandaloneEvent> pending;
     quint64 pendingDropped = 0;
+    QByteArray generation;
     {
         QMutexLocker lock(&mutex);
         if (!standaloneWriter.active) return false;
+        if (!MemoryLogBus::clientDetailedEnabled()) {
+            clearStandalonePending();
+            return true;
+        }
         appendStandaloneRepeatSummary();
         if (standaloneWriter.pending.isEmpty() && standaloneWriter.dropped == 0) return true;
         path = standaloneWriter.directory;
@@ -2431,6 +2560,7 @@ bool flushStandaloneWriter()
         applicationId = standaloneWriter.applicationId;
         pending = standaloneWriter.pending;
         pendingDropped = standaloneWriter.dropped;
+        generation = standaloneWriter.captureGeneration;
     }
     if (path.isEmpty()) {
         QMutexLocker lock(&mutex);
@@ -2458,12 +2588,44 @@ bool flushStandaloneWriter()
     }
     const QString fileName = QStringLiteral("standalone-%1.log").arg(instance);
     QString error;
+    // Serialize the entire write with capture transitions and snapshot rotation.
+    const int rotationLockFd = lockStandaloneRotation(directoryFd, &error);
+    if (rotationLockFd < 0) {
+        ::close(directoryFd);
+        QMutexLocker lock(&mutex);
+        standaloneWriter.error = error;
+        return false;
+    }
+    QByteArray currentGeneration;
+    if (!readStandaloneCaptureState(directoryFd, &currentGeneration, &error)) {
+        ::flock(rotationLockFd, LOCK_UN);
+        ::close(rotationLockFd);
+        ::close(directoryFd);
+        QMutexLocker lock(&mutex);
+        standaloneWriter.error = error;
+        return false;
+    }
+    if (currentGeneration != generation || currentGeneration.startsWith('0') ||
+        !MemoryLogBus::clientDetailedEnabled()) {
+        {
+            QMutexLocker lock(&mutex);
+            clearStandalonePending();
+        }
+        ::flock(rotationLockFd, LOCK_UN);
+        ::close(rotationLockFd);
+        ::close(directoryFd);
+        return true;
+    }
     const int lockFd = lockStandaloneSnapshot(directoryFd, fileName, &error);
     if (lockFd == -2) {
+        ::flock(rotationLockFd, LOCK_UN);
+        ::close(rotationLockFd);
         ::close(directoryFd);
         return false;
     }
     if (lockFd < 0) {
+        ::flock(rotationLockFd, LOCK_UN);
+        ::close(rotationLockFd);
         ::close(directoryFd);
         QMutexLocker lock(&mutex);
         standaloneWriter.error = error;
@@ -2481,10 +2643,8 @@ bool flushStandaloneWriter()
         ok = false;
         error = QStringLiteral("Standalone snapshot is not an ordinary file.");
     }
-    int rotationLockFd = -1;
     if (ok && !exists) {
-        rotationLockFd = lockStandaloneRotation(directoryFd, &error);
-        ok = rotationLockFd >= 0 && rotateStandaloneSnapshots(directoryFd, &error);
+        ok = rotateStandaloneSnapshots(directoryFd, &error);
         payload.prepend(standaloneHeaderLine(instance, applicationId));
     } else if (ok && qint64(status.st_size) + payload.size() > MaxReportBytes) {
         // Rare compaction: keep the newest half so the file stays bounded.
@@ -2536,12 +2696,10 @@ bool flushStandaloneWriter()
             error = QString::fromLocal8Bit(std::strerror(errno));
         }
     }
-    if (rotationLockFd >= 0) {
-        ::flock(rotationLockFd, LOCK_UN);
-        ::close(rotationLockFd);
-    }
     ::flock(lockFd, LOCK_UN);
     ::close(lockFd);
+    ::flock(rotationLockFd, LOCK_UN);
+    ::close(rotationLockFd);
     ::close(directoryFd);
     if (ok) {
         const quint64 lastWritten = pending.isEmpty() ? 0 : pending.last().sequence;
@@ -2553,6 +2711,8 @@ bool flushStandaloneWriter()
         }
         standaloneWriter.dropped = standaloneWriter.dropped >= pendingDropped
             ? standaloneWriter.dropped - pendingDropped : 0;
+        if (standaloneWriter.pending.isEmpty() && standaloneWriter.dropped == 0 && !standaloneWriter.repeats)
+            standaloneWriter.captureGeneration.clear();
         standaloneWriter.error.clear();
     } else {
         QMutexLocker lock(&mutex);
@@ -2909,10 +3069,22 @@ void ErrorLog::record(const QString &source, const QString &message, bool error)
     const QStringList metrics = detailedCaptureEnabled() ? appendOverlay(source, message) : QStringList();
     if (standaloneSnapshotMode) {
         if (!MemoryLogBus::clientDetailedEnabled()) {
-            appendStandaloneRepeatSummary();
-            standaloneWriter.lastErrorSource.clear();
-            standaloneWriter.lastErrorMessage.clear();
+            clearStandalonePending();
             return;
+        }
+        if (standaloneWriter.captureGeneration.isEmpty()) {
+            QString issue;
+            const int fd = ::open(QFile::encodeName(standaloneWriter.directory).constData(),
+                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            QByteArray generation;
+            const bool ok = fd >= 0 && readStandaloneCaptureState(fd, &generation, &issue);
+            if (fd >= 0) ::close(fd);
+            if (!ok) {
+                standaloneWriter.error = fd < 0 ? QString::fromLocal8Bit(std::strerror(errno)) : issue;
+                return;
+            }
+            if (generation.startsWith('0')) return;
+            standaloneWriter.captureGeneration = generation;
         }
         static const QRegularExpression sourcePattern(QStringLiteral("[^A-Za-z0-9_. -]"));
         QString safeSource = source.left(128);
@@ -3057,6 +3229,7 @@ bool ErrorLog::setDetailedEnabled(bool enabled, QString *error)
 {
     if (!error) return false;
     error->clear();
+    QString captureDirectory;
     {
         QMutexLocker lock(&mutex);
         if (memoryDetailedEnabled == enabled) return true;
@@ -3069,8 +3242,12 @@ bool ErrorLog::setDetailedEnabled(bool enabled, QString *error)
         rejectedRemoteEvents = 0;
         memoryDetailedEnabled = enabled;
         memoryDetailedPaused = false;
+        if (manageStandaloneCaptureState) captureDirectory = sharedStandaloneDirectory;
         changed();
     }
+    QString captureError;
+    if (!captureDirectory.isEmpty())
+        writeStandaloneCaptureState(captureDirectory, enabled, &captureError);
     if (!storagePath.isEmpty()) {
         if (storageWorker.thread.joinable()) storageWorker.thread.join();
         flushSnapshot();
@@ -3078,8 +3255,13 @@ bool ErrorLog::setDetailedEnabled(bool enabled, QString *error)
         QMutexLocker lock(&mutex);
         if (!storageError.isEmpty()) {
             *error = storageError;
+            if (!captureError.isEmpty()) *error += QStringLiteral(" ") + captureError;
             return false;
         }
+    }
+    if (!captureError.isEmpty()) {
+        *error = captureError;
+        return false;
     }
     return true;
 }
@@ -3618,7 +3800,7 @@ bool ErrorLog::startForwarding(QString *error)
     return true;
 }
 
-bool ErrorLog::setStandaloneSnapshotRoot(const QString &sharedRoot, QString *error)
+bool ErrorLog::setStandaloneSnapshotRoot(const QString &sharedRoot, QString *error, bool manageCaptureState)
 {
     if (error) error->clear();
     QString path;
@@ -3632,10 +3814,20 @@ bool ErrorLog::setStandaloneSnapshotRoot(const QString &sharedRoot, QString *err
         return false;
     }
     ::close(fd);
+    if (manageCaptureState && !writeStandaloneCaptureState(
+            path, memoryDetailedEnabled.load(std::memory_order_relaxed), &issue)) {
+        QMutexLocker lock(&mutex);
+        sharedStandaloneDirectory.clear();
+        sharedStandaloneError = issue;
+        manageStandaloneCaptureState = false;
+        if (error) *error = issue;
+        return false;
+    }
     {
         QMutexLocker lock(&mutex);
         sharedStandaloneDirectory = path;
         sharedStandaloneError.clear();
+        manageStandaloneCaptureState = manageCaptureState;
     }
     return true;
 }

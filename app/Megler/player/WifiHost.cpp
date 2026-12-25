@@ -8,6 +8,7 @@
 #include <winrt/Windows.Devices.Radios.h>
 #include <winrt/Windows.Devices.WiFi.h>
 #include <winrt/Windows.Networking.Connectivity.h>
+#include <winrt/Windows.Security.Credentials.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,9 @@
 #include <thread>
 #include <vector>
 
+// Left out of the app partition by the SDK's headers, in every Windows's kernelbase all the same (shell/AppPackage.cpp).
+extern "C" __declspec(dllimport) HMODULE WINAPI GetModuleHandleW(LPCWSTR moduleName);
+
 namespace megler::app {
 namespace {
 
@@ -31,15 +35,20 @@ using winrt::Windows::Devices::Radios::RadioState;
 using winrt::Windows::Devices::WiFi::WiFiAccessStatus;
 using winrt::Windows::Devices::WiFi::WiFiAdapter;
 using winrt::Windows::Devices::WiFi::WiFiAvailableNetwork;
+using winrt::Windows::Devices::WiFi::WiFiConnectionStatus;
+using winrt::Windows::Devices::WiFi::WiFiReconnectionKind;
 using winrt::Windows::Devices::WiFi::WiFiNetworkKind;
 using winrt::Windows::Devices::WiFi::WiFiNetworkReport;
 using winrt::Windows::Foundation::AsyncStatus;
 using winrt::Windows::Networking::Connectivity::ConnectionProfile;
+using winrt::Windows::Security::Credentials::PasswordCredential;
 
 /// How long a scan of Windows' is waited for, and how long what is known of the state and the connection is kept.
 constexpr std::chrono::seconds scanLimit{10}, stateKept{10}, connectionKept{10};
 /// How long a call of the core's waits for this host's thread at most: a scan's limit and a little.
 constexpr std::chrono::seconds callLimit{15};
+/// How long joining a network is waited for (Windows' own gives up after about 20 seconds), and turning the radio.
+constexpr std::chrono::seconds joinLimit{30}, powerLimit{30};
 
 /// A thread of the multithreaded apartment that runs what is posted to it, in order.
 class Worker {
@@ -111,6 +120,8 @@ bool gAsked = false;
 std::chrono::steady_clock::time_point gStateAt{};
 WiFiAdapter gAdapter{nullptr};
 std::vector<megler_wifi_network> gLastReport;
+/// The last report's networks as Windows gave them, which joining one takes (WiFiAdapter.ConnectAsync).
+std::vector<WiFiAvailableNetwork> gLastAvailable;
 bool gHaveConnection = false, gConnected = false;
 megler_wifi_network gConnection = {};
 std::chrono::steady_clock::time_point gConnectionAt{};
@@ -305,11 +316,16 @@ int scanNow(std::vector<megler_wifi_network>& out, long long& when) {
     const WiFiNetworkReport report = adapter.NetworkReport();
     when = (report.Timestamp().time_since_epoch().count() - 116444736000000000LL) * 100;
     out.clear();
-    for (const WiFiAvailableNetwork& n : report.AvailableNetworks()) out.push_back(networkOf(n));
+    std::vector<WiFiAvailableNetwork> available;
+    for (const WiFiAvailableNetwork& n : report.AvailableNetworks()) {
+        out.push_back(networkOf(n));
+        available.push_back(n);
+    }
     {
         std::lock_guard<std::mutex> lock(gMutex);
         gLastReport = out;
-        // (The connection's access point is the strongest of its SSID in this report: asked again with it.)
+        gLastAvailable = std::move(available);
+        // (The connection's channel and security are its access point's in this report: asked again with it.)
         gConnectionAt = {};
     }
     static std::atomic<int> said{0};
@@ -317,6 +333,153 @@ int scanNow(std::vector<megler_wifi_network>& out, long long& when) {
         shellLog::write(format("wifi: Windows' first scan: %u networks in %lld ms", unsigned(out.size()),
                                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()));
     return int(out.size());
+}
+
+/*
+ * The association, as Windows' WLAN service has it (wlanapi.dll's WlanQueryInterface, wlan_intf_opcode_current_connection
+ * and _channel_number): the access point the adapter is associated with -- its BSSID, physical layer, signal quality, the
+ * link's receive and transmit rates -- and its channel. Windows' Wi-Fi of WinRT says the connected SSID alone, and a scan's
+ * report does not say which of its access points is the connected one: one SSID on both bands (a dual-band router, a mesh)
+ * read as its strongest access point, mostly the 2.4 GHz radio, so the connection's frequency, BSSID and standard were
+ * another access point's (XStreaming said "Wi-Fi (2.4 GHz)" on a Wi-Fi 6 router, issue #89).
+ *
+ * The WLAN API is the desktop's in the SDK's headers: its types as wlanapi.h and windot11.h have them, and its functions
+ * found by name, where Windows has them and lets the app use them -- where it does not (a phone without the DLL, a
+ * container refused), the connection is made of the scan as before, and the log says why once.
+ */
+struct WlanAssociation {
+    bool known = false;
+    unsigned long long bssid = 0;
+    int phy = 0, quality = -1, rxKbps = 0, txKbps = 0, channel = 0;
+};
+
+struct WlanInterfaceInfo {         // WLAN_INTERFACE_INFO
+    GUID interfaceGuid;
+    WCHAR description[256];
+    int state;
+};
+struct WlanInterfaceList {         // WLAN_INTERFACE_INFO_LIST
+    DWORD count;
+    DWORD index;
+    WlanInterfaceInfo items[1];
+};
+struct WlanConnectionAttributes {  // WLAN_CONNECTION_ATTRIBUTES
+    int state;                     // WLAN_INTERFACE_STATE: 1 connected
+    int mode;
+    WCHAR profileName[256];
+    ULONG ssidLength;              // WLAN_ASSOCIATION_ATTRIBUTES: DOT11_SSID
+    UCHAR ssid[32];
+    int bssType;
+    UCHAR bssid[6];                // DOT11_MAC_ADDRESS
+    int phyType;                   // DOT11_PHY_TYPE: the numbers of WiFiPhyKind and MEGLER_WIFI_PHY_*
+    ULONG phyIndex;
+    ULONG signalQuality;           // 0..100: -100 to -50 dBm
+    ULONG rxRateKbps, txRateKbps;
+    BOOL securityEnabled, oneXEnabled;  // WLAN_SECURITY_ATTRIBUTES
+    int authAlgorithm, cipherAlgorithm;
+};
+static_assert(sizeof(WlanConnectionAttributes) == 604, "WLAN_CONNECTION_ATTRIBUTES as wlanapi.h lays it out");
+static_assert(sizeof(WlanInterfaceInfo) == 532, "WLAN_INTERFACE_INFO as wlanapi.h lays it out");
+
+struct WlanApi {
+    using Open = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
+    using Close = DWORD(WINAPI*)(HANDLE, PVOID);
+    using Enum = DWORD(WINAPI*)(HANDLE, PVOID, WlanInterfaceList**);
+    using Query = DWORD(WINAPI*)(HANDLE, const GUID*, int, PVOID, PDWORD, PVOID*, PVOID);
+    using Free = VOID(WINAPI*)(PVOID);
+    Open open = nullptr;
+    Close close = nullptr;
+    Enum enumerate = nullptr;
+    Query query = nullptr;
+    Free free = nullptr;
+    HANDLE client = nullptr;
+    std::string missing;           // why there is none, once found out
+};
+
+/// The WLAN API, loaded and opened once (on the worker): its client handle null, and why in `missing`, where there is none.
+WlanApi& wlanApi() {
+    static WlanApi* api = [] {
+        auto* a = new WlanApi();
+        using LoadEx = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
+        HMODULE kernel = GetModuleHandleW(L"kernelbase.dll");
+        if (!kernel) kernel = GetModuleHandleW(L"kernel32.dll");
+        const auto loadEx = kernel ? reinterpret_cast<LoadEx>(reinterpret_cast<void*>(GetProcAddress(kernel, "LoadLibraryExW"))) : nullptr;
+        const HMODULE wlan = loadEx ? loadEx(L"wlanapi.dll", nullptr, 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */) : nullptr;
+        if (!wlan) {
+            a->missing = format("Windows has no wlanapi.dll for the app (error %lu)", (unsigned long)GetLastError());
+            return a;
+        }
+        a->open = reinterpret_cast<WlanApi::Open>(reinterpret_cast<void*>(GetProcAddress(wlan, "WlanOpenHandle")));
+        a->close = reinterpret_cast<WlanApi::Close>(reinterpret_cast<void*>(GetProcAddress(wlan, "WlanCloseHandle")));
+        a->enumerate = reinterpret_cast<WlanApi::Enum>(reinterpret_cast<void*>(GetProcAddress(wlan, "WlanEnumInterfaces")));
+        a->query = reinterpret_cast<WlanApi::Query>(reinterpret_cast<void*>(GetProcAddress(wlan, "WlanQueryInterface")));
+        a->free = reinterpret_cast<WlanApi::Free>(reinterpret_cast<void*>(GetProcAddress(wlan, "WlanFreeMemory")));
+        if (!a->open || !a->close || !a->enumerate || !a->query || !a->free) {
+            a->missing = "wlanapi.dll lacks WlanQueryInterface and the like";
+            return a;
+        }
+        DWORD version = 0;
+        const DWORD e = a->open(2, nullptr, &version, &a->client);
+        if (e != ERROR_SUCCESS) {
+            a->client = nullptr;
+            a->missing = format("Windows' WLAN service refused the app a handle (error %lu)", (unsigned long)e);
+        }
+        return a;
+    }();
+    return *api;
+}
+
+/// On the worker: the association of the adapter whose id is `adapterId` (or the only connected one), where Windows says it.
+WlanAssociation associationNow(const winrt::guid& adapterId) {
+    WlanAssociation out;
+    WlanApi* const api = &wlanApi();
+    static std::atomic<int> said{0};
+    if (!api->client) {
+        if (said++ < 1)
+            shellLog::write("wifi: the connection's access point is not told here (" + api->missing + "): the access point of its SSID "
+                            "that the last scan heard with the connection's signal bars stands for it");
+        return out;
+    }
+    WlanInterfaceList* list = nullptr;
+    if (api->enumerate(api->client, nullptr, &list) != ERROR_SUCCESS || !list) return out;
+    const GUID* chosen = nullptr;
+    for (DWORD i = 0; i < list->count; i++) {
+        const WlanInterfaceInfo& n = list->items[i];
+        if (!memcmp(&n.interfaceGuid, &adapterId, sizeof(GUID))) { chosen = &n.interfaceGuid; break; }
+        if (n.state == 1 /* wlan_interface_state_connected */ && !chosen) chosen = &n.interfaceGuid;
+    }
+    if (chosen) {
+        DWORD size = 0;
+        WlanConnectionAttributes* c = nullptr;
+        if (api->query(api->client, chosen, 7 /* wlan_intf_opcode_current_connection */, nullptr, &size, reinterpret_cast<PVOID*>(&c), nullptr) == ERROR_SUCCESS && c) {
+            if (c->state == 1 && size >= sizeof(WlanConnectionAttributes)) {
+                out.known = true;
+                for (int k = 0; k < 6; k++) out.bssid = out.bssid << 8 | c->bssid[k];
+                out.phy = c->phyType;
+                out.quality = int(c->signalQuality);
+                out.rxKbps = int(std::min<ULONG>(c->rxRateKbps, 0x7FFFFFFF));
+                out.txKbps = int(std::min<ULONG>(c->txRateKbps, 0x7FFFFFFF));
+            }
+            api->free(c);
+        }
+        ULONG* channel = nullptr;
+        size = 0;
+        if (out.known && api->query(api->client, chosen, 8 /* wlan_intf_opcode_channel_number */, nullptr, &size, reinterpret_cast<PVOID*>(&channel), nullptr) == ERROR_SUCCESS && channel) {
+            out.channel = int(*channel);
+            api->free(channel);
+        }
+    }
+    api->free(list);
+    return out;
+}
+
+/// A channel's centre in MHz, from its number: 2.4 GHz's 1 to 14, 5 GHz's 32 to 177; 0 for another (6 GHz numbers its
+/// channels from 1 again: the scan's frequency of the BSSID is taken first, which says the band).
+int frequencyOfChannel(int ch) {
+    if (ch >= 1 && ch <= 13) return 2407 + 5 * ch;
+    if (ch == 14) return 2484;
+    if (ch >= 32 && ch <= 177) return 5000 + 5 * ch;
+    return 0;
 }
 
 /// On the worker: the network the phone is connected to by Wi-Fi, kept under gMutex.
@@ -329,19 +492,65 @@ void connectionNow() {
     megler_wifi_network c = {};
     bool connected = false;
     if (adapter) {
-        const ConnectionProfile profile = adapter.NetworkAdapter().GetConnectedProfileAsync().get();
+        const auto network = adapter.NetworkAdapter();
+        const ConnectionProfile profile = network.GetConnectedProfileAsync().get();
         if (profile && profile.IsWlanConnectionProfile()) {
             const std::string ssid = narrow(std::wstring_view(profile.WlanConnectionProfileDetails().GetConnectedSsid()));
             connected = true;
             c.ssid_size = int(std::min<size_t>(ssid.size(), sizeof(c.ssid)));
             memcpy(c.ssid, ssid.data(), size_t(c.ssid_size));
             c.rssi_dbm = -50;
-            if (const auto bars = profile.GetSignalBars()) c.rssi_dbm = -100 + 10 * int(bars.Value());
+            int bars = -1;
+            if (const auto b = profile.GetSignalBars()) {
+                bars = int(b.Value());
+                c.rssi_dbm = -100 + 10 * bars;
+            }
+            // The adapter's speeds (its link's, bits a second): the rates where the WLAN service does not say them.
+            c.rx_mbps = int(std::min<unsigned long long>(network.InboundMaxBitsPerSecond() / 1000000ull, 0x7FFFFFFF));
+            c.tx_mbps = int(std::min<unsigned long long>(network.OutboundMaxBitsPerSecond() / 1000000ull, 0x7FFFFFFF));
+            const WlanAssociation a = associationNow(network.NetworkAdapterId());
             std::lock_guard<std::mutex> lock(gMutex);
-            const megler_wifi_network* best = nullptr;
-            for (const megler_wifi_network& n : gLastReport)
-                if (n.ssid_size == c.ssid_size && !memcmp(n.ssid, c.ssid, size_t(c.ssid_size)) && (!best || n.rssi_dbm > best->rssi_dbm)) best = &n;
-            if (best) c = *best;
+            const megler_wifi_network* heard = nullptr;
+            if (a.known) {
+                // The access point associated with: its channel and security as the last scan heard that BSSID.
+                for (size_t i = 0; i < gLastReport.size() && !heard; i++)
+                    if (gLastReport[i].bssid == a.bssid) heard = &gLastReport[i];
+            } else {
+                // Else the access point of the SSID the scan heard with the connection's signal bars, the strongest such (the
+                // strongest of the SSID where none has them).
+                bool barsMatch = false;
+                for (size_t i = 0; i < gLastReport.size() && i < gLastAvailable.size(); i++) {
+                    const megler_wifi_network& n = gLastReport[i];
+                    if (n.ssid_size != c.ssid_size || memcmp(n.ssid, c.ssid, size_t(c.ssid_size))) continue;
+                    const bool same = bars >= 0 && int(gLastAvailable[i].SignalBars()) == bars;
+                    if (!heard || (same && !barsMatch) || (same == barsMatch && n.rssi_dbm > heard->rssi_dbm)) {
+                        heard = &n;
+                        barsMatch = same;
+                    }
+                }
+            }
+            const int rx = c.rx_mbps, tx = c.tx_mbps;
+            if (heard) {
+                c = *heard;
+                c.rx_mbps = rx;
+                c.tx_mbps = tx;
+            }
+            if (a.known) {
+                c.bssid = a.bssid;
+                if (a.phy) c.phy = a.phy;
+                if (!heard) {
+                    c.frequency_mhz = frequencyOfChannel(a.channel);
+                    if (a.quality >= 0) c.rssi_dbm = a.quality / 2 - 100;
+                }
+                if (a.rxKbps > 0) c.rx_mbps = (a.rxKbps + 500) / 1000;
+                if (a.txKbps > 0) c.tx_mbps = (a.txKbps + 500) / 1000;
+            }
+            static std::atomic<int> said{0};
+            if (said++ < 1)
+                shellLog::write(format("wifi: the connection: %s, %d MHz, PHY %d, %d/%d Mbit/s (receive/transmit)%s",
+                                       a.known ? "the access point associated with, as Windows' WLAN service says it"
+                                               : "an access point of its SSID from the last scan",
+                                       c.frequency_mhz, c.phy, c.rx_mbps, c.tx_mbps, a.known && !heard ? ", its channel from the WLAN service" : ""));
         }
     }
     std::lock_guard<std::mutex> lock(gMutex);
@@ -349,6 +558,77 @@ void connectionNow() {
     gConnected = connected;
     gConnection = c;
     gConnectionAt = std::chrono::steady_clock::now();
+}
+
+/// On the worker: the phone joined to the network of that SSID the last report heard, the strongest (a scan made first when none
+/// did), with the password if one is given -- Windows joining it again by itself later (WiFiReconnectionKind::Automatic).
+int joinNow(const std::string& ssid, const std::string& password, bool withPassword) {
+    WiFiAdapter adapter{nullptr};
+    WiFiAvailableNetwork best{nullptr};
+    for (int round = 0; round < 2 && !best; round++) {
+        if (round == 1) {
+            std::vector<megler_wifi_network> ignored;
+            long long when = 0;
+            if (scanNow(ignored, when) < 0) break;
+        }
+        std::lock_guard<std::mutex> lock(gMutex);
+        adapter = gAdapter;
+        for (size_t i = 0; i < gLastAvailable.size() && i < gLastReport.size(); i++) {
+            const megler_wifi_network& n = gLastReport[i];
+            if (n.ssid_size == int(ssid.size()) && !memcmp(n.ssid, ssid.data(), ssid.size()) &&
+                (!best || n.rssi_dbm > best.NetworkRssiInDecibelMilliwatts()))
+                best = gLastAvailable[i];
+        }
+    }
+    if (!adapter) return MEGLER_WIFI_JOIN_FAILED;
+    if (!best) {
+        shellLog::write("wifi: no network \"" + ssid + "\" was heard to join");
+        return MEGLER_WIFI_JOIN_NOT_HEARD;
+    }
+    WiFiConnectionStatus status;
+    if (withPassword) {
+        PasswordCredential credential;
+        credential.Password(winrt::to_hstring(password));
+        status = adapter.ConnectAsync(best, WiFiReconnectionKind::Automatic, credential).get().ConnectionStatus();
+    } else {
+        status = adapter.ConnectAsync(best, WiFiReconnectionKind::Automatic).get().ConnectionStatus();
+    }
+    {
+        // (The connection is asked again: it is this network now, or still the one before.)
+        std::lock_guard<std::mutex> lock(gMutex);
+        gConnectionAt = {};
+    }
+    shellLog::write(format("wifi: joining \"%s\": Windows says %d", ssid.c_str(), int(status)));
+    switch (status) {
+    case WiFiConnectionStatus::Success: return MEGLER_WIFI_JOIN_OK;
+    case WiFiConnectionStatus::AccessRevoked: return MEGLER_WIFI_JOIN_DENIED;
+    case WiFiConnectionStatus::InvalidCredential: return MEGLER_WIFI_JOIN_BAD_PASSWORD;
+    case WiFiConnectionStatus::NetworkNotAvailable: return MEGLER_WIFI_JOIN_NOT_HEARD;
+    case WiFiConnectionStatus::Timeout: return MEGLER_WIFI_JOIN_TIMEOUT;
+    default: return MEGLER_WIFI_JOIN_FAILED;
+    }
+}
+
+/// On the worker: Windows' Wi-Fi radio turned on or off (Windows asks the user whether Megler may, the first time).
+bool powerNow(bool on) {
+    if (Radio::RequestAccessAsync().get() != winrt::Windows::Devices::Radios::RadioAccessStatus::Allowed) {
+        shellLog::write("wifi: Windows does not let Megler turn the radio");
+        return false;
+    }
+    for (const Radio& r : Radio::GetRadiosAsync().get()) {
+        if (r.Kind() != RadioKind::WiFi) continue;
+        const bool done = r.SetStateAsync(on ? RadioState::On : RadioState::Off).get() == winrt::Windows::Devices::Radios::RadioAccessStatus::Allowed;
+        {
+            // (The state is looked at again.)
+            std::lock_guard<std::mutex> lock(gMutex);
+            gStateAt = {};
+            gConnectionAt = {};
+        }
+        shellLog::write(format("wifi: the radio turned %s: %s", on ? "on" : "off", done ? "done" : "refused"));
+        return done;
+    }
+    shellLog::write("wifi: Windows has no Wi-Fi radio to turn");
+    return false;
 }
 
 int MEGLER_CB stateThunk(void*, bool ask) { return state(ask); }
@@ -385,6 +665,56 @@ bool MEGLER_CB connectionThunk(void*, megler_wifi_network* out) {
     return gHaveConnection && gConnected;
 }
 
+int MEGLER_CB joinThunk(void*, const unsigned char* ssid, int ssidSize, const char* password) {
+    if (state(true) != MEGLER_WIFI_ON) return MEGLER_WIFI_JOIN_NOT_HEARD;
+    auto r = std::make_shared<int>(MEGLER_WIFI_JOIN_TIMEOUT);
+    const std::string name(reinterpret_cast<const char*>(ssid), size_t(ssidSize)), pw = password ? password : "";
+    const bool withPassword = password != nullptr;
+    if (!worker().run([r, name, pw, withPassword] { *r = joinNow(name, pw, withPassword); }, joinLimit)) return MEGLER_WIFI_JOIN_TIMEOUT;
+    return *r;
+}
+
+/// The networks Windows knows, its Wi-Fi profiles (megler_wifi_host.known): "<kind>\t<name>\n" each, by the profile's
+/// authentication (open, wep, psk, eap); -1 when Windows would not say.
+int MEGLER_CB knownThunk(void*, char* out, int size) {
+    auto text = std::make_shared<std::string>();
+    auto count = std::make_shared<int>(-1);
+    if (!worker().run([text, count] {
+            try {
+                int n = 0;
+                for (const ConnectionProfile& p : winrt::Windows::Networking::Connectivity::NetworkInformation::GetConnectionProfiles()) {
+                    if (!p.IsWlanConnectionProfile()) continue;
+                    const std::string name = narrow(p.ProfileName());
+                    if (name.empty()) continue;
+                    std::string kind = "psk";
+                    try {
+                        using winrt::Windows::Networking::Connectivity::NetworkAuthenticationType;
+                        switch (p.NetworkSecuritySettings().NetworkAuthenticationType()) {
+                            case NetworkAuthenticationType::None: case NetworkAuthenticationType::Open80211: kind = "open"; break;
+                            case NetworkAuthenticationType::SharedKey80211: kind = "wep"; break;
+                            case NetworkAuthenticationType::Wpa: case NetworkAuthenticationType::Rsna: kind = "eap"; break;
+                            default: kind = "psk"; break;
+                        }
+                    } catch (const winrt::hresult_error&) {}
+                    *text += kind + "\t" + name + "\n";
+                    n++;
+                }
+                *count = n;
+            } catch (const winrt::hresult_error& e) {
+                shellLog::write(format("wifi: Windows' known networks not listed (0x%08X): %s", unsigned(e.code()), narrow(e.message()).c_str()));
+            }
+        }, callLimit)) return -1;
+    if (*count < 0 || int(text->size()) >= size) return -1;
+    memcpy(out, text->c_str(), text->size() + 1);
+    return *count;
+}
+
+bool MEGLER_CB powerThunk(void*, bool on) {
+    auto r = std::make_shared<bool>(false);
+    if (!worker().run([r, on] { *r = powerNow(on); }, powerLimit)) return false;
+    return *r;
+}
+
 } // namespace
 
 WifiHost& WifiHost::shared() {
@@ -399,6 +729,9 @@ megler_wifi_host WifiHost::callbacks() {
     host.state = &stateThunk;
     host.scan = &scanThunk;
     host.connection = &connectionThunk;
+    host.join = &joinThunk;
+    host.power = &powerThunk;
+    host.known = &knownThunk;
     return host;
 }
 

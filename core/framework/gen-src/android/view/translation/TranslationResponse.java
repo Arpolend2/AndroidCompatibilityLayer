@@ -4,7 +4,7 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TranslationResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.TranslationResponse.class);
     public static final int TRANSLATION_STATUS_CONTEXT_UNSUPPORTED = 2;
     public static final int TRANSLATION_STATUS_SUCCESS = 0;
     public static final int TRANSLATION_STATUS_UNKNOWN_ERROR = 1;
@@ -14,7 +14,7 @@ public final class TranslationResponse implements android.os.Parcelable {
     public int getTranslationStatus() { return (meglerProps.get("TranslationStatus") instanceof Integer ? (Integer) meglerProps.get("TranslationStatus") : 0); }
     public android.util.SparseArray getViewTranslationResponses() { return (android.util.SparseArray) meglerProps.get("ViewTranslationResponses"); }
     public boolean isFinalResponse() { return (meglerProps.get("FinalResponse") instanceof Boolean ? (Boolean) meglerProps.get("FinalResponse") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TranslationResponse() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

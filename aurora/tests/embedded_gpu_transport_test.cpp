@@ -1,4 +1,5 @@
 #include "../embedded_gpu_transport.h"
+#include "../gbm_plane_fd.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -14,9 +15,20 @@
 #include <thread>
 #include <unistd.h>
 
+static int singlePlaneFd(gbm_bo *) { return 11; }
+static int perPlaneFd(gbm_bo *, int plane) { return 20 + plane; }
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    int sentinel = 0;
+    gbm_bo *buffer = reinterpret_cast<gbm_bo *>(&sentinel);
+    if (auroraGbmPlaneFd(buffer, 0, 1, nullptr, singlePlaneFd) != 11 ||
+        auroraGbmPlaneFd(buffer, 0, 1, perPlaneFd, singlePlaneFd) != 20 ||
+        auroraGbmPlaneFd(buffer, 1, 2, perPlaneFd, singlePlaneFd) != 21 ||
+        auroraGbmPlaneFd(buffer, 0, 2, nullptr, singlePlaneFd) != -1 ||
+        auroraGbmPlaneFd(buffer, 1, 1, nullptr, singlePlaneFd) != -1)
+        return 39;
     QString exportError;
     if (EmbeddedGpuTransport::canExportDmaBuf(&exportError) || exportError.isEmpty())
         return 15;
@@ -26,6 +38,18 @@ int main(int argc, char **argv)
     if (EmbeddedGpuTransport::exportSceneFrame(invalidScene, &invalidSceneOutput, &exportError) ||
         exportError.isEmpty())
         return 29;
+    exportError.clear();
+    if (EmbeddedGpuTransport::copySceneTextureToGbm(0, 1, 1, &invalidSceneOutput, &exportError) ||
+        exportError.isEmpty())
+        return 36;
+    exportError.clear();
+    if (EmbeddedGpuTransport::copySceneTextureToGbm(1, 1, 1, nullptr, &exportError) ||
+        exportError.isEmpty())
+        return 37;
+    exportError.clear();
+    if (EmbeddedGpuTransport::copySceneTextureToGbm(1, 1, 1, &invalidSceneOutput, &exportError) ||
+        !exportError.contains(QStringLiteral("no current worker EGL context")))
+        return 38;
     bool available = true;
     if (!EmbeddedGpuTransport::probeGbmRenderTarget(720, 1520, {}, &available).contains(
             QStringLiteral("no current worker EGL context")) || available)

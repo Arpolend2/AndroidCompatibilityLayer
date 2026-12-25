@@ -4,7 +4,7 @@ package android.telephony.ims;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SipDetails implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.ims.SipDetails.class);
     public static final int METHOD_PUBLISH = 2;
     public static final int METHOD_REGISTER = 1;
     public static final int METHOD_SUBSCRIBE = 3;
@@ -17,7 +17,7 @@ public final class SipDetails implements android.os.Parcelable {
     public java.lang.String getReasonHeaderText() { return (java.lang.String) meglerProps.get("ReasonHeaderText"); }
     public int getResponseCode() { return (meglerProps.get("ResponseCode") instanceof Integer ? (Integer) meglerProps.get("ResponseCode") : 0); }
     public java.lang.String getResponsePhrase() { return (java.lang.String) meglerProps.get("ResponsePhrase"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SipDetails() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

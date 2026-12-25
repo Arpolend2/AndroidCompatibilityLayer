@@ -4,14 +4,14 @@ package android.adservices.common;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AppInstallFilters implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.common.AppInstallFilters.class);
     public static final java.lang.String PACKAGE_NAMES_FIELD_NAME = "package_names";
     public static android.adservices.common.AppInstallFilters fromJson(org.json.JSONObject p0) { return new AppInstallFilters(); }
     public int describeContents() { return 0; }
     public java.util.Set getPackageNames() { return (meglerProps.get("PackageNames") != null ? (java.util.Set) meglerProps.get("PackageNames") : new java.util.HashSet()); }
     public int getSizeInBytes() { return (meglerProps.get("SizeInBytes") instanceof Integer ? (Integer) meglerProps.get("SizeInBytes") : 0); }
     public org.json.JSONObject toJson() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AppInstallFilters() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

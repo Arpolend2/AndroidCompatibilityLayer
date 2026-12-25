@@ -23,6 +23,7 @@
 #include "../src/ld/mg_ld.h"
 #include "mg_dvm_ops_cases.h"
 #include "mg_dvm_tests.h"
+#include "zlib.h"
 
 int g_checks, g_failed;
 bool g_libcore;
@@ -317,6 +318,25 @@ static i32 jit_intrinsics(const char *s)
     return (i32)sum;
 }
 
+/* t.Jit.directCalls in C: Math.floor, String.hashCode and equals, System.arraycopy of an int[4] over itself. */
+static i32 jit_direct_calls(const char *s, i32 n)
+{
+    u32 sum = 0, h = 0;
+    i32 a[4] = { 0, 0, 0, 0 }, i;
+    for (i = 0; s[i]; i++) h = h * 31u + (u8)s[i];
+    for (i = 0; i < n; i++) {
+        sum += (u32)(i32)floor((double)i * 0.5);
+        sum ^= h;
+        sum += 1;
+        a[3] = a[2];
+        a[2] = a[1];
+        a[1] = a[0];
+        a[0] = i;
+        sum += (u32)a[3];
+    }
+    return (i32)sum;
+}
+
 static i64 java_d2l(double v) { return v != v ? 0 : v >= 9223372036854775808.0 ? INT64_MAX : v <= -9223372036854775808.0 ? INT64_MIN : (i64)v; }
 static i64 java_ldiv(i64 a, i64 b) { return a == INT64_MIN && b == -1 ? a : a / b; }
 static i64 java_lrem(i64 a, i64 b) { return a == INT64_MIN && b == -1 ? 0 : a % b; }
@@ -594,14 +614,14 @@ static void test_jit(void)
         mg_dvm_thread_costs(&before);
 #endif
         A[0].l = chars;
-        CHECK_INT(call("t/Jit", "newStrings", "([C)I").i, 8000);
+        CHECK_INT(call("t/Jit", "newStringsAliased", "([C)I").i, 8000);
         CHECK_STR(thrown(), "");
 #if MG_DVM_JIT
         mg_dvm_thread_costs(&after);
         CHECK(after.executed - before.executed < 100);
 #endif
         A[0].l = NULL;
-        call("t/Jit", "newStrings", "([C)I");
+        call("t/Jit", "newStringsAliased", "([C)I");
         CHECK(strstr(thrown(), "java.lang.NullPointerException") != NULL);
     }
     /* Trivial methods called from a compiled loop, done in the code: an override and a null object go by the call instead. */
@@ -611,8 +631,17 @@ static void test_jit(void)
         CHECK_INT(call("t/Jit", "inlined", "(I)I").i, jit_inlined(120));
         CHECK_STR(thrown(), "");
 #if MG_DVM_JIT
-        /* setI, getI, seven, total, setC, getC, touch, getJ, getO */
-        CHECK_INT((i32)(g_dvm_jit_in_place - in_place), 9);
+        {
+            /*
+             * setI, getI, seven, total, setC, getC, touch, getJ, getO: inlined's own (the methods it calls are compiled as
+             * well, and since a name not resolved yet is no hand-back one of them has a call done in place too).
+             */
+            mg_dvm_class *jc = mg_dvm_find_class("t/Jit");
+            mg_dvm_method *inl = jc ? mg_dvm_find_method(jc, "inlined", "(I)I", true) : NULL;
+            CHECK(g_dvm_jit_in_place - in_place >= 9);
+            CHECK(inl && inl->jit);
+            if (inl && inl->jit) CHECK_INT(inl->jit->in_place, 9);
+        }
 #else
         (void)in_place;
 #endif
@@ -631,6 +660,59 @@ static void test_jit(void)
     A[1].j = (i64)0x0123456789abcdefll;
     CHECK(call("t/Jit", "bigFrame", "(IJ)J").j == jit_big_frame(50, (i64)0x0123456789abcdefll));
     CHECK_STR(thrown(), "");
+    /*
+     * A loop compiled before its later turns meet a string, a class, its constructor, fields, statics and methods for the
+     * first time: compiled whole all the same, each of them the table's once the interpreter, handed the frame there or
+     * called the general way, has resolved, made or initialised it (mg_dvm_jit.c, "the table"). Before, each was a hand-back
+     * and the loop was never entered compiled.
+     */
+    {
+        i32 n = 50, want = 0, k;
+        i64 sum = 0;
+        mg_dvm_class *jc = mg_dvm_find_class("t/Jit");
+        mg_dvm_method *late = jc ? mg_dvm_find_method(jc, "lateNames", "(I)I", true) : NULL;
+        for (k = 3; k < n; k++) {
+            want += 11 + (k - 2) + (i8)(3 * (k - 2)) + 100 + 2 * k + (k - 2) + k;
+            sum += k;
+        }
+        A[0].i = n;
+        CHECK_INT(call("t/Jit", "lateNames", "(I)I").i, want);
+        CHECK_STR(thrown(), "");
+        CHECK(call("t/JitLate", "state", "()J").j == sum * 1000 + (n - 1));
+#if MG_DVM_JIT
+        if (late && (!late->jit || !mg_dvm_jit_entry(late->jit, 3))) {
+            char explanation[512];
+            mg_dvm_jit_explain(late, explanation, sizeof(explanation));
+            say("  t.Jit.lateNames: %s", explanation);
+        }
+        CHECK(late && late->jit && mg_dvm_jit_entry(late->jit, 3));
+#else
+        (void)late;
+#endif
+    }
+    A[0].i = 5;
+    call("t/Jit", "nullObjectStore", "(I)I");
+    CHECK(strstr(thrown(), "java.lang.NullPointerException") != NULL);
+#if MG_DVM_JIT
+    {
+        mg_dvm_class *jc = mg_dvm_find_class("t/Jit");
+        mg_dvm_method *store = jc ? mg_dvm_find_method(jc, "nullObjectStore", "(I)I", true) : NULL;
+        CHECK(store && store->jit && mg_dvm_jit_entry(store->jit, 3));
+    }
+#endif
+    /* A loop with a throw no turn reaches and its handler inside it: entered compiled at its head all the same. */
+    {
+        mg_dvm_class *jc = mg_dvm_find_class("t/Jit");
+        mg_dvm_method *cold = jc ? mg_dvm_find_method(jc, "coldThrow", "(I)I", true) : NULL;
+        A[0].i = 40;
+        CHECK_INT(call("t/Jit", "coldThrow", "(I)I").i, 780);
+        CHECK_STR(thrown(), "");
+#if MG_DVM_JIT
+        CHECK(cold && cold->jit && mg_dvm_jit_entry(cold->jit, 2));
+#else
+        (void)cold;
+#endif
+    }
     /* A negative index, and a null object, met by compiled loops: thrown as interpreted. */
     A[0].l = ints;
     call("t/Jit", "readDown", "([I)I");
@@ -683,6 +765,96 @@ static void test_jit(void)
         CHECK_INT(after.executed - before.executed, 0);
     }
     /*
+     * Called from C now, the same method goes into its code at its start: none of its instructions interpreted (it began
+     * interpreted, and ran so to its end).
+     */
+    {
+        mg_dvm_costs k0, k1;
+        mg_dvm_thread_costs(&k0);
+        A[0].i = 7;
+        CHECK_INT(call("t/Jit", "minusOne", "(I)I").i, -1);
+        mg_dvm_thread_costs(&k1);
+        CHECK_INT(k1.executed - k0.executed, 0);
+    }
+    /*
+     * new String(char[]) in a compiled loop, done by the compiled call as the interpreter does it: the loop's hundred turns
+     * run compiled (each handed the frame back at the constructor before, and turned in the interpreter to its jump back).
+     */
+    {
+        mg_jobj *five = jit_array("[C", 5);
+        mg_dvm_costs k0, k1;
+        CHECK(five != NULL);
+        if (five) {
+            mg_dvm_thread_costs(&k0);
+            A[0].l = five;
+            CHECK_INT(call("t/Jit", "newStrings", "([C)I").i, 500);
+            CHECK_STR(thrown(), "");
+            mg_dvm_thread_costs(&k1);
+            CHECK(k1.executed - k0.executed < 100);
+            if (k1.executed - k0.executed >= 100) say("  t.Jit.newStrings: %u instructions interpreted", (unsigned)(k1.executed - k0.executed));
+        }
+    }
+    /*
+     * A method with a handler called from a compiled loop, the quick way (mg_dvm_jit_fast; the general way before, which
+     * began it interpreted at pc 0 every call): its frame goes into its compiled code at its start.
+     */
+    {
+        mg_dvm_costs k0, k1;
+        mg_dvm_thread_costs(&k0);
+        A[0].i = 200;
+        CHECK_INT(call("t/Jit", "callsHandled", "(I)I").i, 19900);
+        CHECK_STR(thrown(), "");
+        mg_dvm_thread_costs(&k1);
+        CHECK(k1.executed - k0.executed < 200);
+        if (k1.executed - k0.executed >= 200) say("  t.Jit.callsHandled: %u instructions interpreted", (unsigned)(k1.executed - k0.executed));
+    }
+    /*
+     * A method with handlers called the quick way from a compiled loop, whose code throws: what it catches itself caught by
+     * the interpreter from where its code threw (t->throw_at), what it does not passed on to its caller's handler.
+     */
+    {
+        const u64 general = g_dvm_calls_general, fast = g_dvm_calls_fast;
+        i32 expect = 0, k;
+        for (k = 0; k < 60; k++) expect += k % 3 == 0 ? -1 : k % 5 == 0 ? 1000 : k / (k % 3);
+        A[0].i = 60;
+        CHECK_INT(call("t/Jit", "callsThrowing", "(I)I").i, expect);
+        CHECK_STR(thrown(), "");
+#if MG_DVM_JIT
+        /*
+         * Fewer general calls than its 60 calls of throwsHandled, each of which went the general way before: those left are
+         * the null object's 8 and what the 28 exceptions' constructors call (Throwable.fillInStackTrace, a virtual native:
+         * 38 on the built-in java.lang, 10 on libcore under qemu-arm).
+         */
+        CHECK(g_dvm_calls_general - general < 60 && g_dvm_calls_fast - fast >= 50);
+        if (g_dvm_calls_general - general >= 60 || g_dvm_calls_fast - fast < 50)
+            say("  t.Jit.callsThrowing: %u calls the general way, %u the quick way", (unsigned)(g_dvm_calls_general - general),
+                (unsigned)(g_dvm_calls_fast - fast));
+#else
+        (void)general;
+        (void)fast;
+#endif
+    }
+    /*
+     * Natives and intrinsics a compiled loop's call sites name, called the direct way (mg_dvm_jit_direct): its 300 turns'
+     * Math.floor, String.hashCode and equals and System.arraycopy, none of them the general way once the loop is compiled.
+     */
+    {
+        const u64 general = g_dvm_calls_general, fast = g_dvm_calls_fast;
+        A[0].l = mg_dvm_new_string("compiled code calls natives");
+        A[1].i = 300;
+        CHECK_INT(call("t/Jit", "directCalls", "(Ljava/lang/String;I)I").i, jit_direct_calls("compiled code calls natives", 300));
+        CHECK_STR(thrown(), "");
+#if MG_DVM_JIT
+        CHECK(g_dvm_calls_general - general < 8 && g_dvm_calls_fast - fast >= 4 * 290);
+        if (g_dvm_calls_general - general >= 8 || g_dvm_calls_fast - fast < 4 * 290)
+            say("  t.Jit.directCalls: %u calls the general way, %u the quick or direct way", (unsigned)(g_dvm_calls_general - general),
+                (unsigned)(g_dvm_calls_fast - fast));
+#else
+        (void)general;
+        (void)fast;
+#endif
+    }
+    /*
      * The measure of calls as the JIT has it (mg_dvm_jit.c, worth_entering): a loop whose turns are mostly a call of a
      * synchronized method with its handler, whose body runs in an interpreter loop of its own when compiled code calls it,
      * entered compiled where such a call costs no more than the interpreter's, and left to the interpreter where it does
@@ -730,6 +902,390 @@ static void test_jit(void)
 #endif
     g_dvm_jit_threshold = was;
     g_dvm_jit_call_work = MG_DVM_JIT_CALL_WORK;
+}
+
+/* ------------------------------------------------------------ the JIT's caches */
+
+#if MG_DVM_JIT
+/* The calls test_jit_cache makes of t.Jit's compiled loops, as test_jit makes them: fields, statics, objects, casts, calls of every kind, in place and by intrinsics. */
+static void jit_cache_calls(void)
+{
+    i32 n = 300, k, ii = 0, total = 0, want, i;
+    i8 b = 0;
+    u16 ch = 0;
+    i16 sh = 0;
+    u8 z = 0;
+    A[0].i = 300;
+    A[1].i = 12345;
+    CHECK_INT(call("t/Jit", "mix", "(II)I").i, jit_mix(300, 12345));
+    for (k = 0; k < n; k++) {
+        ii += k;
+        b = (i8)(b + 7);
+        ch = (u16)(ch + 1000);
+        sh = (i16)(sh + 1000);
+        z ^= 1;
+        total += k;
+    }
+    A[0].i = n;
+    CHECK_INT(call("t/Jit", "fields", "(I)I").i, ii + b + ch + sh + z + total);
+    A[0].i = 200;
+    CHECK_INT(call("t/Jit", "callKinds", "(I)I").i, jit_call_kinds(200));
+    A[0].i = 3000;
+    CHECK_INT(call("t/Jit", "deepCalls", "(I)I").i, 3000);
+    A[0].i = 500;
+    A[1].j = (i64)0x0123456789abcdefll;
+    CHECK(call("t/Jit", "longs", "(IJ)J").j == jit_longs(500, (i64)0x0123456789abcdefll));
+    A[0].i = 777;
+    CHECK_INT(call("t/Jit", "switches", "(I)I").i, jit_switches(777));
+    for (want = 0, i = 0; i < 100; i++) want += 3 + i + (i & 7);
+    A[0].i = 100;
+    CHECK_INT(call("t/Jit", "objects", "(I)I").i, want);
+    A[0].i = 10;
+    CHECK_INT(call("t/Jit", "castFails", "(I)I").i, 2005);
+    A[0].i = 300;
+    CHECK(call("t/Jit", "floats", "(I)D").d == jit_floats(300));
+    A[0].i = 40;
+    A[1].j = (i64)0x0123456789abcdefll;
+    CHECK(call("t/Jit", "byCalls", "(IJ)J").j == jit_by_calls(40, (i64)0x0123456789abcdefll));
+    A[0].l = mg_dvm_new_string("compiled code reads this string");
+    CHECK_INT(call("t/Jit", "intrinsics", "(Ljava/lang/String;)I").i, jit_intrinsics("compiled code reads this string"));
+    A[0].i = 120;
+    CHECK_INT(call("t/Jit", "inlined", "(I)I").i, jit_inlined(120));
+    A[0].i = 50;
+    A[1].j = (i64)0x0123456789abcdefll;
+    CHECK(call("t/Jit", "bigFrame", "(IJ)J").j == jit_big_frame(50, (i64)0x0123456789abcdefll));
+    CHECK_STR(thrown(), "");
+}
+
+/* How many of jit_cache_calls' methods have code from where (MG_DVM_JIT_*), and how many have none. */
+static void jit_cache_origins(u32 *compiled, u32 *cached, u32 *none)
+{
+    static const struct { const char *name, *sig; } ms[] = {
+        { "mix", "(II)I" }, { "fields", "(I)I" }, { "callKinds", "(I)I" }, { "deepCalls", "(I)I" }, { "longs", "(IJ)J" }, { "switches", "(I)I" },
+        { "objects", "(I)I" }, { "castFails", "(I)I" }, { "floats", "(I)D" }, { "byCalls", "(IJ)J" }, { "intrinsics", "(Ljava/lang/String;)I" },
+        { "inlined", "(I)I" }, { "bigFrame", "(IJ)J" },
+    };
+    mg_dvm_class *c = mg_dvm_find_class("t/Jit");
+    size_t k;
+    *compiled = *cached = *none = 0;
+    for (k = 0; k < MG_COUNT(ms); k++) {
+        mg_dvm_method *m = c ? mg_dvm_find_method(c, ms[k].name, ms[k].sig, true) : NULL;
+        if (!m || !m->jit) ++*none;
+        else if (m->jit->origin == MG_DVM_JIT_COMPILED) ++*compiled;
+        else ++*cached;
+    }
+}
+
+/* The name of the framework's cache file in `dir` (framework-<isa>-<build>.jit), malloc'd; NULL when there is none. */
+static MG_HOSTCB void jit_cache_name(const char *name, bool is_dir, void *user)
+{
+    char **found = (char **)user;
+    size_t n = strlen(name);
+    if (!is_dir && !strncmp(name, "framework-", 10) && n > 4 && !strcmp(name + n - 4, ".jit") && !*found) *found = mg_strdup(name);
+}
+
+/* The file's header as mg_dvm_jit_cache.c writes it: where its tables are, and its sum (a CRC-32 of the header with it 0 and of both tables). */
+enum { JC_NDEX = 28, JC_NMETH = 32, JC_DEX_OFF = 40, JC_METH_OFF = 44, JC_DATA_OFF = 48, JC_CODE_OFF = 56, JC_CODE_SIZE = 60, JC_SUM = 68, JC_HEADER = 72, JC_DEX = 28, JC_METHOD = 48 };
+
+static u32 jc_rd(const u8 *b, u32 at) { return mg_dvm_rd32(b + at); }
+static void jc_wr(u8 *b, u32 at, u32 v)
+{
+    b[at] = (u8)v;
+    b[at + 1] = (u8)(v >> 8);
+    b[at + 2] = (u8)(v >> 16);
+    b[at + 3] = (u8)(v >> 24);
+}
+
+/* The header's sum made again after the tables were changed. */
+static void jc_resum(u8 *b)
+{
+    u32 sum;
+    jc_wr(b, JC_SUM, 0);
+    sum = (u32)crc32(0, b, JC_HEADER);
+    sum = (u32)crc32(sum, b + jc_rd(b, JC_DEX_OFF), jc_rd(b, JC_NDEX) * JC_DEX);
+    sum = (u32)crc32(sum, b + jc_rd(b, JC_METH_OFF), jc_rd(b, JC_NMETH) * JC_METHOD);
+    jc_wr(b, JC_SUM, sum);
+}
+
+/* The file's bytes put in its place as the cache writes it, beside it and renamed over it: the file may be mapped still (Windows refuses to write one so). */
+static bool jc_replace(const char *path, const u8 *b, size_t size)
+{
+    char *next = mg_sprintf("%s.next", path);
+    bool ok = mg_file_write_all(next, b, size) && mg_path_rename(next, path, NULL);
+    free(next);
+    return ok;
+}
+
+/*
+ * All compiled code forgotten, and the caches read again: the next run, as far as one process can be one. (Each reading
+ * counts a start that has not got far yet, `starts`: removed first, so that only the step that means to finds three.)
+ */
+static void jit_cache_next_run(const char *starts)
+{
+    if (starts) mg_path_remove(starts, NULL);
+    mg_dvm_jit_forget_all();
+    mg_dvm_jit_start(true, 1, false);
+}
+#endif
+
+/*
+ * The JIT's caches (mg_dvm_jit_cache.c, docs/JIT.md "Kept between runs"): what test_jit compiled written to a cache, all
+ * compiled code forgotten, and the cache read again -- the next run -- whose code then runs the same calls to the same
+ * answers with nothing compiled anew, from the file's view and copied to the JIT's pages; then refused whole where the
+ * file is damaged, another build's or the last three starts with it did not get far, and method by method where a
+ * method's code is damaged or its DEX file is another.
+ */
+static void test_jit_cache(const char *scratch)
+{
+#if MG_DVM_JIT
+    char *dir = mg_sprintf("%s/jit-cache", scratch), *name = NULL, *path = NULL, *starts;
+    u32 was = g_dvm_jit_threshold, compiled, cached, none, c0, f0, a0, c1, f1, a1, i;
+    mg_dvm_jit_cache_stats s0, s1;
+    u8 *b;
+    size_t size = 0;
+    bool code_view = false;
+    say("the JIT's caches: code kept between runs");
+    g_dvm_jit_call_work = 0;
+    mg_dvm_jit_cache_dirs(dir, NULL);
+    mg_dvm_jit_start(true, 1, false);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    CHECK_INT(compiled, 13);
+    /* Written: the framework's file (the fixtures are added before anything is the app's). */
+    CHECK(mg_dvm_jit_cache_save("the tests"));
+    mg_path_list(dir, jit_cache_name, &name, NULL);
+    CHECK(name != NULL);
+    if (!name) goto out;
+    path = mg_sprintf("%s/%s", dir, name);
+    starts = mg_sprintf("%s.starts", path);
+
+    /* The next run: every one of those methods' code from the cache, run where the file's view has it, the same answers, nothing compiled. */
+    mg_dvm_jit_cache_stats_get(&s0);
+    mg_dvm_jit_counts(&c0, &f0, &a0);
+    jit_cache_next_run(starts);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    mg_dvm_jit_counts(&c1, &f1, &a1);
+    mg_dvm_jit_cache_stats_get(&s1);
+    say("  the next run: %u of the methods' code from the cache, %u compiled; %u methods taken in all, %u compiled", (unsigned)cached, (unsigned)compiled,
+        (unsigned)(f1 - f0), (unsigned)(c1 - c0));
+    CHECK_INT(cached, 13);
+    CHECK_INT(c1 - c0, 0);
+    CHECK(f1 - f0 >= 13 && a1 == a0);
+    CHECK_INT(s1.files - s0.files, 1);
+    CHECK_INT(s1.refused - s0.refused, 0);
+
+    /* And copied to the JIT's pages, as where a file's view may not run. */
+    mg_dvm_jit_cache_test_copy(true);
+    jit_cache_next_run(starts);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    CHECK_INT(cached, 13);
+    mg_dvm_jit_cache_test_copy(false);
+
+    /* Written again from code taken from it: the same methods, still good for a run after. */
+    CHECK(mg_dvm_jit_cache_save("the tests, again"));
+    jit_cache_next_run(starts);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    CHECK_INT(cached, 13);
+
+    /*
+     * The view's bytes no longer the file's as they were taken: the code run where the view has it changed under this run
+     * (each method's last byte, written into the file where it lies; its way in and the sums as they were), as a phone's view
+     * of a file replaced read other bytes once its pages had been out of memory (0.1.0.850). The caches written now leave
+     * that code out and forget all code, which is then taken again where its record is whole -- none here -- or compiled:
+     * the same answers, and nothing of it in a file. Without that check its bytes were written under sums made over them,
+     * and the run after ran them. Only where the code runs from the file's view: where a view of a file may not run code
+     * (iOS, mg_file_map_code), the cache's code is copied to the JIT's pages as it is read, and a file changed after that
+     * is not what runs.
+     */
+    {
+        size_t vsize = 0;
+        void *view = mg_file_map_code(path, &vsize);
+        if (view) mg_section_unmap(view, vsize);
+        else say("  (the view's bytes changed under the run: left out, a file's view does not run code here -- mg_file_map_code)");
+        code_view = view != NULL;
+    }
+    if (code_view) {
+        size_t n = 0;
+        u8 *f = mg_file_read_all(path, &n);
+        mg_file *w = mg_file_open(path, MG_O_WRITE, NULL);
+        u32 m, nmeth = f && n > JC_HEADER ? jc_rd(f, JC_NMETH) : 0;
+        CHECK(f && w && nmeth >= 13);
+        for (m = 0; f && w && m < nmeth; m++) {
+            const u8 *rec = f + jc_rd(f, JC_METH_OFF) + m * JC_METHOD;
+            u32 at = jc_rd(f, JC_CODE_OFF) + jc_rd(rec, 16) + jc_rd(rec, 20) - 1;
+            u8 byte = (u8)(f[at] ^ 0x01);
+            CHECK(mg_file_pwrite(w, &byte, 1, at, NULL) == 1);
+        }
+        if (w) mg_file_close(w);
+        free(f);
+        mg_dvm_jit_cache_stats_get(&s0);
+        mg_dvm_jit_cache_save("the tests, the view changed");
+        mg_dvm_jit_cache_stats_get(&s1);
+        say("  the view's bytes changed under the run: %u methods' code found changed as the caches were written", (unsigned)(s1.changed - s0.changed));
+        CHECK(s1.changed - s0.changed >= 13);
+        jit_cache_origins(&compiled, &cached, &none);
+        CHECK_INT(none, 13);
+        jit_cache_calls();
+        jit_cache_origins(&compiled, &cached, &none);
+        mg_dvm_jit_cache_stats_get(&s0);
+        CHECK_INT(compiled, 13);
+        CHECK(s0.refused - s1.refused >= 13);
+        /* Written: the code compiled now; the run after takes it. */
+        CHECK(mg_dvm_jit_cache_save("the tests, after the view changed"));
+        jit_cache_next_run(starts);
+        jit_cache_calls();
+        jit_cache_origins(&compiled, &cached, &none);
+        CHECK_INT(cached, 13);
+    }
+
+    /*
+     * Another build's: refused whole, and the methods compiled. (A framework's file is named by its build's key: the file is
+     * put where the other build would look for it, framework-<isa>-<its key>.jit.)
+     */
+    mg_dvm_jit_cache_stats_get(&s0);
+    {
+        const char *dash = strrchr(path, '-');
+        char *other = dash ? mg_sprintf("%.*s-%016llx.jit", (int)(dash - path), path, 0x1234567890abcdefull) : NULL;
+        size_t n = 0;
+        u8 *bytes = mg_file_read_all(path, &n);
+        CHECK(other && bytes && mg_file_write_all(other, bytes, n));
+        free(bytes);
+        free(other);
+    }
+    mg_dvm_jit_cache_test_build(0x1234567890abcdefull);
+    jit_cache_next_run(starts);
+    mg_dvm_jit_cache_test_build(0);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    mg_dvm_jit_cache_stats_get(&s1);
+    CHECK_INT(s1.files_refused - s0.files_refused, 1);
+    CHECK_STR(s1.last_refusal, "another build of Megler wrote it");
+    CHECK_INT(compiled, 13);
+
+    /* Its tables damaged: refused whole. */
+    b = mg_file_read_all(path, &size);
+    CHECK(b && size > JC_HEADER);
+    if (!b) goto out;
+    b[jc_rd(b, JC_METH_OFF) + 4] ^= 0x40;
+    CHECK(jc_replace(path, b, size));
+    mg_dvm_jit_cache_stats_get(&s0);
+    jit_cache_next_run(starts);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    mg_dvm_jit_cache_stats_get(&s1);
+    CHECK_INT(s1.files_refused - s0.files_refused, 1);
+    CHECK(!strncmp(s1.last_refusal, "it is damaged", 13));
+    CHECK_INT(compiled, 13);
+
+    /* Its code damaged, the tables whole: each method refused as it is taken, and compiled. */
+    b[jc_rd(b, JC_METH_OFF) + 4] ^= 0x40;
+    for (i = 0; i < jc_rd(b, JC_CODE_SIZE); i++) b[jc_rd(b, JC_CODE_OFF) + i] ^= 0x5A;
+    CHECK(jc_replace(path, b, size));
+    mg_dvm_jit_cache_stats_get(&s0);
+    jit_cache_next_run(starts);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    mg_dvm_jit_cache_stats_get(&s1);
+    CHECK_INT(s1.files_refused - s0.files_refused, 0);
+    CHECK(s1.refused - s0.refused >= 13);
+    CHECK_STR(s1.taken == s0.taken ? "none taken" : "some taken", "none taken");
+    CHECK_INT(compiled, 13);
+
+    /*
+     * Its code zeros, each method's sum made again over them -- whole to every sum, as 0.1.0.850's phones had files whose code
+     * ran into zeros at every start (Settings, the Play Store, WhatsApp): each method refused as it is taken, its code not
+     * as compiled code is, and compiled; and a file written after has none of the zeros (carry_over leaves them).
+     */
+    {
+        u8 *z = (u8 *)malloc(size);
+        CHECK(z != NULL);
+        if (z) {
+            u32 m, nmeth;
+            memcpy(z, b, size);
+            for (i = 0; i < jc_rd(z, JC_CODE_SIZE); i++) z[jc_rd(z, JC_CODE_OFF) + i] = 0;
+            nmeth = jc_rd(z, JC_NMETH);
+            for (m = 0; m < nmeth; m++) {
+                u8 *rec = z + jc_rd(z, JC_METH_OFF) + m * JC_METHOD;
+                u32 code_at = jc_rd(rec, 16), code_size = jc_rd(rec, 20), data_at = jc_rd(rec, 24);
+                u32 nentries = (u32)rec[28] | (u32)rec[29] << 8, nrefs = (u32)rec[30] | (u32)rec[31] << 8, sum;
+                jc_wr(rec, 44, 0);
+                sum = (u32)crc32(0, rec, JC_METHOD);
+                sum = (u32)crc32(sum, z + jc_rd(z, JC_DATA_OFF) + data_at, nentries * 8u + nrefs * 12u);
+                sum = (u32)crc32(sum, z + jc_rd(z, JC_CODE_OFF) + code_at, code_size);
+                jc_wr(rec, 44, sum);
+            }
+            jc_resum(z);
+            CHECK(jc_replace(path, z, size));
+            mg_dvm_jit_cache_stats_get(&s0);
+            jit_cache_next_run(starts);
+            jit_cache_calls();
+            jit_cache_origins(&compiled, &cached, &none);
+            mg_dvm_jit_cache_stats_get(&s1);
+            say("  its code zeros, each method's sum whole: %u refused, %u taken, %u compiled; the last refusal: %s", (unsigned)(s1.refused - s0.refused),
+                (unsigned)(s1.taken - s0.taken), (unsigned)compiled, s1.last_refusal);
+            CHECK_INT(s1.files_refused - s0.files_refused, 0);
+            CHECK(s1.refused - s0.refused >= 13);
+            CHECK_STR(s1.taken == s0.taken ? "none taken" : "some taken", "none taken");
+            CHECK(strstr(s1.last_refusal, "its code is not as compiled code is") != NULL);
+            CHECK_INT(compiled, 13);
+            /* Written again: the code compiled now, none of the zeros; and the run after takes it. */
+            CHECK(mg_dvm_jit_cache_save("the tests, after the zeros"));
+            jit_cache_next_run(starts);
+            jit_cache_calls();
+            jit_cache_origins(&compiled, &cached, &none);
+            CHECK_INT(cached, 13);
+            free(z);
+        }
+    }
+
+    /* Its DEX files another version of them (their checksums changed, the file's sum made again): nothing of it is any DEX file's here. */
+    for (i = 0; i < jc_rd(b, JC_CODE_SIZE); i++) b[jc_rd(b, JC_CODE_OFF) + i] ^= 0x5A;
+    for (i = 0; i < jc_rd(b, JC_NDEX); i++) b[jc_rd(b, JC_DEX_OFF) + i * JC_DEX + 20] ^= 1;
+    jc_resum(b);
+    CHECK(jc_replace(path, b, size));
+    mg_dvm_jit_cache_stats_get(&s0);
+    mg_dvm_jit_counts(&c0, &f0, &a0);
+    jit_cache_next_run(starts);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    mg_dvm_jit_cache_stats_get(&s1);
+    mg_dvm_jit_counts(&c1, &f1, &a1);
+    CHECK_INT(s1.files - s0.files, 1);
+    CHECK_INT(f1 - f0, 0);
+    CHECK_INT(compiled, 13);
+
+    /* Whole again, but the last three starts with it did not get far: not taken, and removed. */
+    for (i = 0; i < jc_rd(b, JC_NDEX); i++) b[jc_rd(b, JC_DEX_OFF) + i * JC_DEX + 20] ^= 1;
+    jc_resum(b);
+    CHECK(jc_replace(path, b, size));
+    CHECK(mg_file_write_all(starts, "3", 1));
+    mg_dvm_jit_cache_stats_get(&s0);
+    jit_cache_next_run(NULL);
+    jit_cache_calls();
+    jit_cache_origins(&compiled, &cached, &none);
+    mg_dvm_jit_cache_stats_get(&s1);
+    {
+        mg_stat st;
+        CHECK_INT(s1.files_refused - s0.files_refused, 1);
+        CHECK(!mg_path_stat(path, &st, NULL));
+        CHECK_INT(compiled, 13);
+    }
+    free(b);
+    free(starts);
+out:
+    mg_dvm_jit_cache_dirs(NULL, NULL);
+    mg_dvm_jit_start(true, 1, false);
+    g_dvm_jit_threshold = was;
+    g_dvm_jit_call_work = MG_DVM_JIT_CALL_WORK;
+    free(path);
+    free(name);
+    free(dir);
+#else
+    (void)scratch;
+#endif
 }
 
 /* ------------------------------------------------------------- two files */
@@ -819,6 +1375,12 @@ int mg_dvm_tests_run(const mg_dvm_test_config *config, mg_test_sink sink, void *
      */
     mg_dvm_gc_set_poison(true);
     mg_dvm_gc_set_min_budget(1u << 20);
+    /*
+     * And it compacts after every collection (mg_dvm_gc.c, "the compaction"), every arena below 95% in use emptied where there
+     * is room: a reference it failed to rewrite, or an object it moved that something held where nothing is rewritten, would
+     * read the old place, which the poison fills with 0xDB. MEGLER_GC_COMPACT set says otherwise.
+     */
+    if (!getenv("MEGLER_GC_COMPACT")) mg_dvm_gc_set_compact(2);
     /* Much of what is tested is refusal, and each refusal is a warning in the log: only errors are shown unless tracing is asked for. */
     mg_log_set_level(config->trace ? MG_LOG_INFO : MG_LOG_ERROR);
     say("dalvik runtime (%s, %u-bit registers, %u bytes of header to an object, %u registers to a frame)", mg_host_name(), (unsigned)(sizeof(mg_dvm_reg) * 8),
@@ -846,12 +1408,17 @@ int mg_dvm_tests_run(const mg_dvm_test_config *config, mg_test_sink sink, void *
         mg_dvm_set_trace(config->trace);
         test_gc();
         mg_dvm_set_trace(0);
+    } else if (!g_failed && getenv("MG_DVM_TESTS_ONLY") && !strcmp(getenv("MG_DVM_TESTS_ONLY"), "jit")) {
+        mg_dvm_set_trace(config->trace);
+        test_jit();
+        mg_dvm_set_trace(0);
     } else if (!g_failed) {
         mg_dvm_set_trace(config->trace);
         test_ops();
         test_arith();
         test_jit();
         test_ops_jit();
+        if (config->scratch) test_jit_cache(config->scratch);
         test_two_files();
         test_language();
         test_runtime(config->fixtures);

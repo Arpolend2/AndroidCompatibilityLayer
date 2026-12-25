@@ -4,12 +4,12 @@ package android.hardware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class OverlayProperties implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.OverlayProperties.class);
     public static android.hardware.OverlayProperties getDefault() { return new OverlayProperties(); }
     public int describeContents() { return 0; }
     public android.hardware.LutProperties[] getLutProperties() { return (android.hardware.LutProperties[]) meglerProps.get("LutProperties"); }
     public boolean isCombinationSupported(int p0, int p1) { return false; }
     public boolean isMixedColorSpacesSupported() { return (meglerProps.get("MixedColorSpacesSupported") instanceof Boolean ? (Boolean) meglerProps.get("MixedColorSpacesSupported") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected OverlayProperties() {}
 }

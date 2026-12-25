@@ -4,7 +4,7 @@ package android.net.wifi.aware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AwarePairingConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.aware.AwarePairingConfig.class);
     public static final int PAIRING_BOOTSTRAPPING_MAX = 512;
     public static final int PAIRING_BOOTSTRAPPING_NFC_READER = 256;
     public static final int PAIRING_BOOTSTRAPPING_NFC_TAG = 16;
@@ -24,7 +24,7 @@ public final class AwarePairingConfig implements android.os.Parcelable {
     public boolean isPairingCacheEnabled() { return (meglerProps.get("PairingCacheEnabled") instanceof Boolean ? (Boolean) meglerProps.get("PairingCacheEnabled") : false); }
     public boolean isPairingSetupEnabled() { return (meglerProps.get("PairingSetupEnabled") instanceof Boolean ? (Boolean) meglerProps.get("PairingSetupEnabled") : false); }
     public boolean isPairingVerificationEnabled() { return (meglerProps.get("PairingVerificationEnabled") instanceof Boolean ? (Boolean) meglerProps.get("PairingVerificationEnabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AwarePairingConfig() { this((android.os.Parcel) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

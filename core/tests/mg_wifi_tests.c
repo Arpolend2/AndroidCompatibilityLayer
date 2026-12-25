@@ -118,6 +118,7 @@ static void test_connection(void)
     mg_java_wifi_set_host(mg_wifi_standin());
     CHECK(mg_jwifi_connection(&net));
     CHECK(net.bssid == 0x001122334455ull && net.ssid_size == 11 && net.rssi_dbm == -45 && net.frequency_mhz == 2437);
+    CHECK(net.rx_mbps == 144 && net.tx_mbps == 130);
     mg_wifi_standin_set_state(MEGLER_WIFI_OFF);
     CHECK_INT(mg_jwifi_state(false), MEGLER_WIFI_OFF);
     CHECK_INT(mg_jwifi_scan(nets, 4, &t), -1);

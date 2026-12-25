@@ -38,7 +38,7 @@ public final class StreamConfigurationMap {
     public static java.lang.String formatToString(int p0) { return null; }
     public static int[] imageFormatToInternal(int[] p0) { return null; }
     public static int imageFormatToPublic(int p0) { return 0; }
-    public static boolean isOutputSupportedFor(java.lang.Class p0) { return p0 == android.graphics.SurfaceTexture.class || p0 == android.view.SurfaceHolder.class || p0 == android.media.ImageReader.class; }
+    public static boolean isOutputSupportedFor(java.lang.Class p0) { return p0 == android.graphics.SurfaceTexture.class || p0 == android.view.SurfaceHolder.class || p0 == android.media.ImageReader.class || p0 == android.media.MediaRecorder.class || p0 == android.media.MediaCodec.class || p0 != null && "android.renderscript.Allocation".equals(p0.getName()); }
     public android.util.Size[] getHighResolutionOutputSizes(int p0) { return null; }
     public android.util.Range[] getHighSpeedVideoFpsRanges() { return new android.util.Range[0]; }
     public android.util.Range[] getHighSpeedVideoFpsRangesFor(android.util.Size p0) { return null; }

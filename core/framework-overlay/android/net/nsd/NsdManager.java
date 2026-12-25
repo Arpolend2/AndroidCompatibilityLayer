@@ -56,16 +56,15 @@ public final class NsdManager {
     }
     public void discoverServices(DiscoveryRequest request, Executor executor, DiscoveryListener listener) {
         if (request == null || listener == null) throw new IllegalArgumentException("Null NSD request or listener");
-        if (request.getSubtype() != null) {
-            Mdns.callback(executor, () -> listener.onStartDiscoveryFailed(request.getServiceType(), FAILURE_BAD_PARAMETERS));
-            return;
-        }
-        discover(request.getServiceType(), request.getProtocolType(), request.getNetwork(), null, executor, listener);
+        discover(request.getServiceType(), request.getSubtype(), request.getProtocolType(), request.getNetwork(), null, executor, listener);
     }
     private void discover(String type, int protocol, Network network, NetworkRequest request, Executor executor, DiscoveryListener listener) {
+        discover(type, null, protocol, network, request, executor, listener);
+    }
+    private void discover(String type, String subtype, int protocol, Network network, NetworkRequest request, Executor executor, DiscoveryListener listener) {
         checkProtocol(protocol);
         if (type == null || type.isEmpty() || listener == null) throw new IllegalArgumentException("Missing NSD type or listener");
-        String normalized = Mdns.serviceType(type);
+        Mdns.DiscoveryType normalized = Mdns.discoveryType(type, subtype);
         if (normalized == null) Mdns.callback(executor, () -> listener.onStartDiscoveryFailed(type, FAILURE_BAD_PARAMETERS));
         else Mdns.discover(normalized, type, network, request, executor, listener);
     }

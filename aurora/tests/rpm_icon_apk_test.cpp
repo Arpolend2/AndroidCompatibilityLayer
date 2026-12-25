@@ -54,11 +54,11 @@ int main(int argc, char **argv)
     check(large.size() == QSize(384, 384), "adaptive splash rendered at requested size");
     SplashIconProvider adaptive(QString::fromLocal8Bit(argv[2]), QString(), QString());
     QSize returnedSize;
-    const QImage rendered = adaptive.requestImage(QStringLiteral("icon"), &returnedSize, QSize(384, 384));
+    const QImage rendered = adaptive.requestImage(QStringLiteral("icon"), &returnedSize, QSize(80, 80));
     check(rendered.size() == QSize(384, 384) && returnedSize == rendered.size(),
-          "provider styles adaptive icon at requested size");
-    check(rendered.pixelColor(192, 192).hsvSaturation() < large.pixelColor(192, 192).hsvSaturation(),
-          "provider applies Aurora styling");
+          "provider renders adaptive icon at high resolution");
+    check(rendered == QImage::fromData(RpmIcon::png(original, 384), "PNG"),
+          "adaptive splash uses the same library icon and style as the appgrid");
     check(megler_apk_splash_icon_splits(argv[1], nullptr, 384, &splash, &splashSize),
           "raster splash icon extracted");
     const QImage raster = QImage::fromData(splash, int(splashSize));
@@ -70,8 +70,14 @@ int main(int argc, char **argv)
     check(splitResult == raster, "non-split APK must not override launcher resources");
     SplashIconProvider rasterProvider(QString::fromLocal8Bit(argv[1]), QString(), QString());
     const QImage rasterStyled = rasterProvider.requestImage(QStringLiteral("icon"), &returnedSize, QSize(384, 384));
-    check(!raster.isNull() && rasterStyled.width() == qMin(384, qMin(raster.width(), raster.height())),
-          "provider does not inflate small raster icons");
+    uint8_t *library = nullptr;
+    size_t librarySize = 0;
+    check(megler_apk_icon_splits(argv[1], nullptr, &library, &librarySize), "raster library icon extracted");
+    const QImage libraryIcon = QImage::fromData(library, int(librarySize));
+    megler_free(library);
+    check(!libraryIcon.isNull() && rasterStyled.size() == QSize(384, 384) &&
+          rasterStyled == QImage::fromData(RpmIcon::png(libraryIcon, 384), "PNG"),
+          "raster splash uses the same library icon and style as the appgrid at requested size");
     check(!megler_apk_splash_icon_splits(argv[1], nullptr, 2048, &splash, &splashSize) &&
           !splash && splashSize == 0, "invalid render size rejected");
     QTemporaryDir fallbackDirectory;

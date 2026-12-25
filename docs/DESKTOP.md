@@ -11,6 +11,27 @@ This document says how, and what of it is **proven**. The phone's build is
 not touched by any of it: its core is still MSVC's, for 32-bit ARM, as
 [ARCHITECTURE.md](ARCHITECTURE.md) describes.
 
+The ARM64 package is also Megler for Windows 10 Mobile's ARM64 builds (15254,
+`arm64fre.feature2`, on the Lumia 950 and 950 XL): its manifest has the
+phone's device family from 15063, and it is linked against SDK 15063's
+libraries (`tools/build-appx.sh`), so it imports nothing that Windows lacks.
+Its shell takes the phone's ways there by the device family, as the 32-bit
+one does; so does the core's network (`loopback_bounded`). That Windows'
+unwinder is the first ARM64 one: it refuses the unwind data of functions
+that sign their return address (packed CR 2, the code `pac_sign_lr`), which
+MSVC's ARM64 C runtime and C++ library have, so no C++ exception could be
+dispatched there (0.1.0.813 ended at its first). `tools/build-appx.sh arm64`
+rewrites the staged Megler.exe and ANGLE's DLLs with
+`tools/arm64-unwind-1703.py`: the Snapdragon 808 and 810 are ARMv8.0, where
+`pacibsp` and `autibsp` are NOPs, and the tool describes them as nops. That
+kernel also does not emulate a user-mode read of `CurrentEL`, which MSVC's C
+runtime makes to check for the LSE atomics (`_InterlockedDetectSupport`), so
+the first outlined interlocked call ended the process (0.1.0.814: AIDA64 in
+ANGLE's `libGLESv2.dll`). The tool makes each such `mrs Xt, CurrentEL`
+`movz Xt, #0`, the value user mode (EL0) reads on every Windows, and stops
+the build at any other read of a register user mode may not read, unless it
+is in the code that test now skips (`ID_AA64ISAR0_EL1`).
+
 ## The core as an ELF
 
 On the phone, guest code and the core share one convention but for how
@@ -75,7 +96,7 @@ would be called with the wrong convention without a word from the compiler
 | `tools/desktop-stubs.py` | from the ELF's own symbols: a stub in Megler.exe for each function the core exports, jumping through a slot the loader fills, and the table of Megler.exe's functions the core imports |
 | `tools/abi-check.py` | what the core gives guest code -- every binding of bionic's and the NDK's names, 54 structures -- against the NDK's headers, for each of the four ABIs (0 differences) |
 | `tools/build-angle.py --arch x64\|x86\|arm64` | ANGLE for the processor, from gecko-w10m's sources and object directory (below, "OpenGL ES") |
-| `tools/gl-adapters.py` | `ndk/mg_gl_adapters.inc` from the NDK's EGL and GLES headers: an adapter from the guest's convention to ANGLE's for each entry point |
+| `tools/gl-adapters.py` | `ndk/mg_gl_adapters.inc` from the NDK's EGL and GLES headers and ANGLE's own: an adapter from the guest's convention to ANGLE's for each entry point |
 
 ## Guest code of the processor's own
 
@@ -130,7 +151,36 @@ before the code is made executable:
   to rip is given the displacement that reaches the same place from the
   piece. A syscall with no such place around it (a jump into it, a jump or a
   return on both sides) is left and said.
-- **ARM64** (`arm64/mg_patch_arm64.c`): `mrs xN, tpidr_el0` becomes
+- **Code a library unpacks as it runs** (x86_64 and x86): a protection's
+  loader may keep a library's code enciphered in its file and decipher it in
+  place from an init function of its own outside the sections the file names
+  -- Clash of Clans' libsupercell_clashofclans.so, whose .text (4.6 MB) is
+  enciphered whole, its one init function and JNI_OnLoad in the 140 KB past
+  it. Walked at load, that noise gave 6605 "accesses of the segment" and 25
+  "system calls", 20 of which became jumps written into the enciphered bytes.
+  A page of the code whose bytes are as even as enciphered ones (chi-square
+  against 256 equally likely values under 512: random pages about 255,
+  compiled code above 1000) is left at load and marked packed, and walked as
+  the rest was once the app has written it and makes it executable again
+  (mprotect; or an mmap over it), each site rewritten or led out then, the
+  island writable for the while. What no walk saw -- code outside the
+  sections, code written into memory of the app's own -- reads the slots as
+  the file has them, and on Windows, whose `%fs` has base 0 for a 64-bit
+  thread, `mov %fs:0x28, %rax` faults at 0x28 (`mg_patch_tp_fault`): such a
+  mov is done by the fault handler -- the register given the value, the
+  thread sent on past it -- and its bytes stay as the file has them, at a
+  fault each time it runs, since Clash of Clans' protection keys the cipher
+  of its code with a sum of its own (its init function's three reads
+  rewritten, it deciphered noise and JNI_OnLoad ran into it); any other such
+  instruction is rewritten where it is, as the walk would have, and run
+  again. x86's `mov %gs:0x14, %eax` does not fault
+  under WOW64 (its `%gs` has a base of its own there) and reads what is
+  there: on x86 only the walks answer it.
+- **ARM64** (`arm64/mg_patch_arm64.c`): `mrs xN, tpidr_el0` is left as it
+  is where Windows keeps TPIDR_EL0 with each thread, which the host tries as
+  the core starts: the register holds the guest's thread pointer then, as on
+  Android (below, "The guest's thread pointer in TPIDR_EL0, and code that
+  uses x18"). Elsewhere, and with the flag `tp-in-x18`, it becomes
   `ldr xN, [x18, #0x1480+8*slot]` (x18 is the TEB, and Android's compilers
   leave it alone since Android 10 -- not Android 9's: below, "ARM64's system
   calls, its stacks, and x18"), the canary following through the guest's own block --
@@ -140,6 +190,14 @@ before the code is made executable:
   leads the call out to the core (below, "ARM64's system calls"). TLS
   descriptors (`R_AARCH64_TLSDESC`, ARM64's compilers' way to dynamic TLS)
   are given one resolver that returns the offset in the layer's static block.
+- **The patched code shared by a library's copies** in an app's processes,
+  and filled as touched (docs/ARCHITECTURE.md, "Code shared between copies,
+  and filled as it is touched"): what each processor's patcher writes is the
+  same in every copy (branches to the island at the same distance, the
+  core's addresses, x86's TEB slots in place), so a copy in another scope
+  maps the first copy's views and is not patched. Filled as touched on ARM64
+  and x86; on x86_64 filled whole when made, as Windows lays a fault's
+  records over System V's red zone, where a leaf function's locals are.
 - **System calls by number**: `syscall()` and ARM64's traps take the ABI's
   own numbers, made 32-bit ARM's (`bionic/mg_syscall_abi.c`, its table made
   by `tools/syscall-numbers.py` from the NDK's headers), with the arguments
@@ -281,6 +339,239 @@ process. On Windows ARM64 alone, two things more, once each:
   thread is stopped: the table is said once no thread is (the last
   `mg_thread_resume`, the end of an interruption). The pc names the code that
   wrote x18, or code after it.
+
+### The guest's thread pointer in TPIDR_EL0, and code that uses x18
+
+What Windows 10 Mobile 15254's kernel (`ntoskrnl.exe` of
+15254.0.arm64fre.feature2, the Lumia 950 XL's; RVAs) does with the two
+registers:
+
+- **x18 is never the user's.** Every entry from user mode loads it with the
+  processor's KPCR before anything is saved (`mrs x18, tpidr_el1; and x18,
+  x18, #~0xfff`: the synchronous and IRQ vectors at 0x29C24 and 0x29C80, the
+  system call's at 0x28940), and every return loads it with the thread's TEB
+  (`ldr x18, [x18, #0x988]; ldr x18, [x18, #0xe8]`, KTHREAD.Teb: 0x2A184 and
+  0x2A194, the system call's 0x28AB0 and 0x28AC0). A value of user code's own
+  in x18 lasts until the thread's next interrupt, system call or exception.
+  The context of a fault says nothing of it either: CONTEXT.X18 is the
+  trap frame's slot, the KPCR there (the owner's patched kernel writes the
+  TEB into it).
+- **TPIDR_EL0 is each thread's own.** The context switch saves the old
+  thread's to KTHREAD+0x218 (0x3B38C) and loads the next one's from there
+  (0xFA7F8); neither the kernel otherwise nor 15254's ntdll reads or writes
+  it.
+
+So the guest's thread pointer is in TPIDR_EL0 now, as on Android: the host
+tries the register once as the core starts (`mg_host_win32.c`,
+`tpidr_kept`: a value written on this thread and another on a second thread
+at once each stay across waits that switch threads; the log says `host:
+TPIDR_EL0 keeps each thread's own value here`), gives it the guest's thread
+pointer wherever it gives the TLS slot one (`mg_guest_tp_set`), and the
+patcher leaves every `mrs` and `msr` of it as it is (`ld: <library>: N
+accesses of TPIDR_EL0 left as Android has them`); a system call's piece reads
+it with one `mrs`. The flag `tp-in-x18` keeps the slot through x18. The
+system call entry makes x18 the thread's TEB for the call (slot 14 of the
+guest's thread block holds it, `MG_TCB_HOST`, copied into the block of the
+thread's stack for system calls) and gives the guest its own back after.
+
+**Why: Unity 6's libunity.so.** Its code writes x18 in 2485 instructions
+(Unity 6000.0.59f2, Muv-Luv Girls Garden X): 1997 in 412 functions the
+unwind tables name and 487 in FMOD's code, which has no unwind tables
+(libunity.so+0x184415c..0x18d5c4c), all in the third-party code at the end of
+the library -- PhysX, Enlighten, NvCloth and FMOD (+0x14b0000..+0x18d6000);
+Unity's own code writes it once. They are compiled code that took x18 as its
+last scratch register: 408 of the 412 functions name every one of x9..x17
+too, and FMOD's +0x185a4e8 walks a table of 0x38-byte entries with x18 as
+its pointer (`mov x18, x13; ... ldr w1, [x18]; ... add x18, x18, #0x38`).
+The 950 XL ran FMOD's +0x185a4e8 and then +0xc2a290, the check of FMOD's
+results, whose stack guard was read through the patched `ldr x26, [x18,
+#0x14b0]`: FMOD's own data, 0x29800000015, and the read of the guard at +0x28
+faulted at 0x2980000003d (+0x185a618, the walk's return address, was on the
+faulting thread's stack just above +0xc2af1c, the check's caller). The
+fault's context said x18 was the TEB: the kernel had put it there.
+
+Two things were left: such code's own value replaced by the TEB under it at
+an interrupt, on 15254 (with the flag `no-virtual-x18`, the first time a
+library that writes x18 is loaded, the loading thread watches a mark in x18
+over 40 million turns of a loop and the warning says whether the kernel kept
+it); and a call into the core or Windows made with such a value in x18, or an
+exception taken with it, on any Windows. Both are mended now, below.
+
+### A virtual x18
+
+What was not mended -- such code's own value replaced by the TEB under it at
+any interrupt, and a call into the core or Windows, or an exception, made with
+its value in x18 -- is mended in user mode, with no change to the kernel: no
+instruction of such code touches the real x18 any more
+(`arm64/mg_x18_arm64.c`). As a library the walk finds writing x18 is loaded
+(the line above), every instruction of its code that reads or writes x18 is
+replaced, one word for one, by a branch to a piece of its island that does the
+same with another register standing in for x18 -- loaded from a word of the
+guest's thread block where the instruction reads x18, stored back there where
+it writes it -- and branches back. The word is slot 13 of the block
+(`MG_TCB_X18`), reached through TPIDR_EL0 (the TEB's slot through x18 with the
+flag `tp-in-x18`, the host's TLS under Linux): the virtual x18. The piece keeps
+the register it takes on the stack, below the old sp only once sp is below it
+(`str x16, [sp, #-16]!`: Windows lays an exception's records below sp, the
+core's demand faults among them), and changes no flag the instruction does not:
+
+        str   x16, [sp, #-16]!          ; ldr w1, [x18, #4], FMOD's walk
+        mrs   x16, tpidr_el0
+        ldr   x16, [x16, #104]          ; the virtual x18
+        ldr   w1, [x16, #4]
+        ldr   x16, [sp], #16
+        b     <the site + 4>
+
+So the real x18 is the TEB throughout, as Windows wants it: an interrupt, a
+system call, an exception, a call into the core or Windows find it so, on any
+Windows ARM64. A branch into the middle of what is rewritten lands on an
+instruction that is a branch of its own.
+
+The forms (`a64_decode` says which fields of an instruction are general
+registers, read or written, and where 31 is sp there -- ARMv8.0 to 8.4):
+
+- **One instruction renamed**: data processing with x18 as a source or the
+  destination (mov, movk, add and sub shifted and extended, logic,
+  cmp/cmn/tst, the csel family, madd and its kin, bitfields, extr, rbit, clz),
+  loads and stores with x18 as the base (offsets, pre- and post-index, a
+  register offset) or as the register moved (ldr, str, ldp, stp, w18,
+  ldrsw, ldrsh, LSE's atomics and cas, ldar, stlr), moves between x18 and the
+  vector registers (fmov, ins, dup, umov, smov, scvtf, fcvtzs with and without
+  fixed point), mrs and msr. One that only reads x18 takes one register, one
+  that writes it a second for the thread block. With sp among its operands: a
+  load or store at an offset that does not reach below sp gets 16 more on it
+  (sp is 16 lower in the piece), `add x18, sp, #n` is followed by `add x16,
+  x16, #16`, and anything else names a third register holding the old sp in
+  sp's place, a writeback to sp becoming a fixed add once the registers are
+  back (the piece's registers below whatever the instruction reaches below the
+  old sp). x18 written into sp is not rewritten (no compiled code does it).
+- **Runs**: a site and its neighbours up to the last site among the next 16
+  words, where nothing between is a branch, names sp, reads the pc or is
+  otherwise not to be moved, and two registers are left that none of them
+  names, are one piece: x18 loaded once and stored once, the instructions
+  between copied as they are. The run's first site branches to it; every other
+  site keeps a piece of its own, for a branch into the middle.
+- **cbz, cbnz, tbz, tbnz** of x18: the test on the stand-in, and a way back for
+  each outcome.
+- **adr, adrp, ldr of a literal** into x18: the address, or the literal, from the
+  island by adrp and add (the island is as far from the code in every copy of
+  the library, and both are page-aligned alike: what the copies share stays
+  the same, `ld/mg_ld_text.c`).
+- **blr x18**: x16 given the slot's value and x30 the site's own way back (adrp,
+  add), then `br x16`: x16 is free at a call, AAPCS64's veneers may take it.
+- **br x18** of a jump table, as clang makes the dispatch (`ldrsw x18, [xB, xI,
+  lsl #2]; add x18, x18, xB; br x18`, or with the table's address in x18 itself
+  and the entry loaded elsewhere, `ldrsw xT, [x18, xI, lsl #2]; add x18, xT,
+  x18`, as FreeType's switches in Minecraft's libminecraftpe.so have it; the
+  table found by xB's adrp and add, or
+  the adr lld relaxes them into, its length by the `cmp wI, #n` before): the
+  piece takes the lowest target from the slot's value and compares the rest by
+  subtraction and cbz -- no flags -- to a branch to each. A value none of them
+  is, any other br x18 and ret x18 go to `udf #0xa7`, where the fault handler
+  sends the thread to the slot's value, every register as it was
+  (`mg_patch_x18_fault`): correct, and slow.
+- **An exclusive sequence** that names x18 (`ld[a]xr ... st[l]xr`, and the cbnz
+  that tries again): one piece, x18 loaded before the exclusive load and
+  stored after the store, its branches within it kept within it and those out
+  of it each through a piece of its own that stores x18 -- nothing writes
+  memory between the exclusive load and the store, which could clear the
+  monitor and loop for ever. Its head, the exclusive load, becomes the branch.
+
+**Which words are code.** The walk's own (the executable sections, less what
+mapping symbols mark as data); where the library has unwind tables
+(.eh_frame_hdr), a word in a function they name, each function's extent read
+from its FDE only when a site near it asks; a word between two of them only
+where the whole stretch between reads as instructions -- no word of the
+encodings no ARMv8.0 instruction has (op0 0000 to 0011, which zeros, small
+numbers and text are full of). The rest is left as it is and said ("in
+doubt").
+
+**A signal's handler** that runs on the thread finds the slot as the code it
+interrupted left it, and the slot is put back after it (`mg_libc_misc.c`,
+call_handler), as the kernel keeps a register across a handler.
+
+**Where.** Libraries the walk finds writing x18, on Windows ARM64 by default;
+the flag `no-virtual-x18` leaves them as they are (and the warning above, with
+what the kernel did to a mark in x18); elsewhere the flag `virtual-x18` makes
+it (the tests turn it on themselves). One line a library: `ld: <library>: x18
+made a word of the thread's block, a virtual x18: N instructions rewritten (R
+read it alone, W write it; O of them outside the unwind tables' functions, in S
+stretches that read as code), Q exclusive sequences whole, J jump tables, T
+branches by trap, U leading a run of neighbours made one piece (...); K KB of
+island, M ms; L left as they are (...); D in doubt (...)`.
+
+**libunity.so** (Unity 6000.0.59f2) names x18 in 5492 instructions -- every
+one llvm-objdump finds -- 3006 that only read it and 2486 that write it (the
+walk's count says 2485: it misses `fcvtzs w18, s16, #15`, a conversion to
+fixed point, at +0x189b394). 4417 are in functions of its unwind tables; 1073
+in FMOD's 583 KB without them (+0x184415c..0x18d5c4c, whose 149180 words all
+read as code, as LLVM's disassembler reads them too) and 2 in LLVM libunwind's
+`__unw_getcontext` and `__libunwind_Registers_arm64_jumpto` at the end of its
+`.text` (`stp x18, x19, [x0, #0x90]`, `ldp x18, x19, [x0, #0x90]`: the
+context saved and put back is the virtual x18 then): none in doubt, none
+left. 5300 are renamed where they stand (168 of them with sp, every one by
+the offset or the add of 16, none needing a third register), 65 cbz or cbnz
+and 82 tbz or tbnz, 43 adrp, and 2 br x18 -- FMOD's UTF-8 decoder's two jump
+tables (+0x18bc784 and +0x18bc800, 21 and 4 entries to 5 and 4 targets),
+both recognised: no trap. None of its 2214 exclusive loads and stores is in a
+sequence that names x18. 4366 of its sites have another within 16 words of
+straight-line code: 2822 sites lead a run. 228 KB of island (155 KB without
+the runs). libil2cpp.so and libc++_shared.so write x18 once each, in the same
+libunwind's two functions: 2 sites each.
+
+**Checked against the file, site by site** (`tools/x18-verify.py`): `mg_tests
+--load` with `MG_TESTS_LOAD_VIRTUAL_X18=1 MG_TESTS_LOAD_NO_INIT=1
+MG_TESTS_LOAD_CODE_DUMP=<prefix>` under qemu-aarch64 writes the library as
+the loader left it (its image, a shared text's pages filled as they are read,
+its islands); the script checks that every word capstone reads as naming x18
+or w18 was changed, that every changed word is a branch into an island,
+`udf #0xa7` or the walk's own patch, and runs each piece under unicorn from
+its site against the file's code from the same random registers, flags,
+vectors and memory -- registers, flags, vectors, memory at and above sp and x18
+(the slot) must come out the same, the real x18 untouched; br, blr and ret x18
+with each target the piece names and one it does not. Minecraft 1.14.60's
+libminecraftpe.so names x18 in 19518 instructions, 13328 of them in 10
+stretches without unwind tables that its symbols say are code (its input --
+Multitouch, InputDeviceMapper, the input mappings -- OpenSSL, cohtml, leveldb,
+FreeType): all 19518 pieces and its 11118 runs come out as the file's code
+does, as do libfmod.so's 547 and libc++_shared.so's 45 (two minutes). Its
+FreeType's two switches with the table's address in x18 trapped at every turn
+until the form above was recognised.
+
+**Under qemu-aarch64** (`core/tests/guest/t_x18.c`; `core/tests/mg_tests.c`,
+test_virtual_x18): code that uses x18 in every form above, loaded with x18
+made virtual (libt_x18.so: 215 sites, 2 exclusive sequences, a jump table, 2
+traps, 140 runs) and without (libt_x18_plain.so, never run on Windows), while
+the tests' host gives x18 junk at a timer's signal (SIGPROF every 100 us of the
+process's time: `mg_tests_x18_clobber`, `MG_TESTS_X18_CLOBBER=<us>` for any
+mode of mg_tests), as Windows' interrupts put the TEB there. The rewritten copy
+gives every word the plain one gives untouched (the forms' 128, every
+register of a function that has no other but x18 to work with, a jump
+table's targets, the traps, blr x18 and ret x18, a branch into the middle, a
+signal's handler that writes x18 inside a system call, compare and swap and
+four threads adding by an exclusive sequence -- whose island holds no store
+between the exclusive load and store) and the core called by blr x18 finds
+x18 as it was -- 280 calls and a spin of 30 million turns with x18 clobbered
+some 120 times, none wrong; the plain copy's spin, clobbered 7 or 8 times,
+goes wrong, as it must. Muv-Luv Girls Garden X
+in the Java driver, x18 made virtual and clobbered every 200 us: as far as
+untouched in five minutes (docs/STATUS.md); not rewritten and clobbered it got
+as far too, as qemu gives a signal only between its blocks of translated code
+and the core never reads x18 here -- on Windows a call into the core with
+FMOD's value in x18 ends the thread.
+
+**The cost.** At the game's menu, under qemu, the process took 1.240 cores
+rewritten and clobbered, 1.243 untouched: FMOD's audio thread stays under a
+hundredth of a core either way. FMOD's walk through a table by x18 (three sites
+in a loop of seven instructions, the worst case: t_x18_walk) took 22 ms for
+1.28 million entries rewritten, 2 ms not -- under qemu every branch between the
+code's page and the island's is a lookup of translated code, which a processor
+has no counterpart of; llvm-mca's model of a Cortex-A57 gives the loop 3 cycles
+a turn as it was, 7 to 16 with the run's piece (the bound depends on whether
+the load of the slot waits for the store before it) and 16 to 31 with a piece
+for each instruction. The walk that finds the sites is the loader's own, one
+more test of four fields a word: libunity.so's took 124 ms under qemu, its
+rewriting included.
 
 ### arm64's libcrypto.so and libssl.so, built
 
@@ -427,7 +718,8 @@ caller; on x86_64 it is Microsoft's x64 convention. Guest code and the core
 call with Android's. So on those two every function of ANGLE's is given as an
 **adapter** (`ndk/mg_gl_adapters.c`): a function of the guest's convention
 that calls ANGLE's, typed `MG_GLAPI`. `tools/gl-adapters.py` writes one for
-each of the 1177 entry points of the NDK's headers (`mg_gl_adapters.inc`);
+each of the 1177 entry points of the NDK's headers and the 180 more of ANGLE's
+own, those of its own extensions among them (`mg_gl_adapters.inc`);
 `mg_egl.c`'s `angle()`, where every ANGLE function is found -- for guest
 imports and `dlsym`, `eglGetProcAddress`, the core's own calls and the Java
 natives -- gives the adapter, so nothing gets ANGLE's own. The seven functions
@@ -762,10 +1054,7 @@ folder the package's access.
 
 ## What is left
 
-1. **OpenGL ES**: ARM64's ANGLE is built and not run. On x86_64 and x86 a
-   function of ANGLE's that none of the NDK's headers declares (an extension
-   of ANGLE's own) has no adapter and is "no such function", where the phone
-   gives it.
+1. **OpenGL ES**: ARM64's ANGLE is built and not run.
 2. **Go on x86_64**: its g, its system calls, its clock and its goroutines'
    stacks on pages its scavenger gave back are the core's now, and a
    library's exports run (above). A fault in Go's code is not given to its
@@ -791,7 +1080,21 @@ folder the package's access.
    sources now and writes it nowhere ("arm64's libcrypto.so and libssl.so,
    built", above), which a device has yet to confirm. An app's library made
    by a compiler of before Android 10 may write it still (the loader says
-   which), and an app's own library cannot be rebuilt.
+   which), and an app's own library cannot be rebuilt. Unity 6's libunity.so
+   does, in 2486 places ("The guest's thread pointer in TPIDR_EL0", above):
+   the thread pointer's reads no longer go through x18 (TPIDR_EL0 holds it),
+   and no instruction of such a library touches the real x18 any more ("A
+   virtual x18", above) -- under qemu-aarch64 with x18 clobbered behind the
+   code's back, not on a device yet. What it leaves: x18 written into sp, the
+   forms it does not know (pointer authentication's, casp, memory tags), an
+   exclusive access of x18 outside a sequence it recognises, and code made at
+   run time (a JIT's) are left as they are and said; a br x18 or ret x18 that
+   is not a jump table's dispatch it recognises is a fault each time it runs;
+   and the pieces cost time -- FMOD's walk through a table by x18 (three sites
+   in a loop of seven instructions) takes 7 to 16 cycles a turn where it took
+   3 on a Cortex-A57 by llvm-mca's model of it, and an x18 of code compiled for
+   Android 10's shadow call stack (bionic sets it to the thread's stack of
+   return addresses) would start at zero.
 6. **Ping in a desktop app container**: Windows gives an app container no
    ICMP echo at all -- IcmpCreateFile fails with ERROR_ACCESS_DENIED whatever
    the package's capabilities (the NSI service turns away the echo's
@@ -815,3 +1118,26 @@ folder the package's access.
    ARM64's keeps them on its frame. Go's runtime, whose signals' handlers do
    make such calls, has its preemption's signal dropped here (tgkill by
    number does nothing), which keeps it from happening there so far.
+9. **Code unpacked on ARM and ARM64**: only x86's patcher leaves enciphered
+   pages at load and walks them once they are unpacked. Clash of Clans'
+   armeabi-v7a and arm64-v8a libsupercell_clashofclans.so are packed the
+   same way (a .text section of noise, the init function past it), so the
+   32-bit ARM and ARM64 patchers still read that noise at load and never see
+   the deciphered code's thread-pointer reads.
+10. **What Clash of Clans' protection asks of the process** (its
+   libsupercell_clashofclans.so, x86_64, under `mg_tests --load` with its APK
+   as base.apk, the system's libc.so and MG_TESTS_LOAD_JNI): its init function
+   looks up execl, syscall, prctl, eventfd, dlopen, dl_iterate_phdr, fork,
+   inotify_init, dladdr, inotify_add_watch, __system_property_get and killpg
+   by dlsym, reads /proc/self/maps line by line, ended itself with exit(101)
+   while maps had no /system/lib64/libc.so and exit(102) while that file was
+   no ELF; with the system's libc.so (docs/ARCHITECTURE.md, "The system's
+   libc.so") it opens the file, reads /proc/self/status, deciphers two regions
+   of its own (282 KB before its .text, 100 KB after it) and returns. Its
+   JNI_OnLoad then starts a thread, calls fork() -- which Megler answers
+   ENOSYS, where Android forks (the child of a protection like this one
+   attaches to its parent with ptrace) --, prctl(PR_SET_DUMPABLE, 1) and
+   prctl(PR_SET_PTRACER, -1), and goes on into its .text, which is still
+   enciphered: an illegal instruction at +0x584276. Not looked into further:
+   where .text is deciphered (the thread, the forked child that is not, or a
+   signal handler for its faults, which a guest does not get here).

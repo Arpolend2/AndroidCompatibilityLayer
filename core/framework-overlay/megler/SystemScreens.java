@@ -7,7 +7,25 @@
 //  - the app's info (android.settings.APPLICATION_DETAILS_SETTINGS for the app's own package): its name, version and
 //    package, Clear storage -- the core clears its data when it next starts (megler_ask_clear_data), and the app ends now,
 //    as Android stops an app whose data it clears --, Clear cache -- the core clears what is in its cache folders when it
-//    next starts (megler_ask_clear_cache), the app going on meanwhile -- and Force stop.
+//    next starts (megler_ask_clear_cache), the app going on meanwhile -- Force stop, and Open by default.
+//  - the app's links (android.settings.APP_OPEN_BY_DEFAULT_SETTINGS for its own package, Android's "Open by default"): which
+//    web links it opens (megler.Defaults, links.<package>): those verified for it, every one its filters name, or none; its
+//    sites, each verified or not as last found (megler.AssetLinks); and Clear defaults, its "Always" answers gone. An app
+//    whose links are not verified sends the user there to allow them.
+//  - the default apps (android.settings.MANAGE_DEFAULT_APPS_SETTINGS): the browser web links open in -- Windows' own, or a
+//    browser app -- and every "Always" answer of "Open with", each to be forgotten (megler.Resolver, megler.Defaults).
+//  - Android's own Settings' search (com.android.settings.action.SETTINGS_SEARCH, Settings Intelligence's on Android 9), for
+//    Settings itself: megler.SettingsSearch, over Settings' own index.
+//  - a browser's request to be the default (android.app.role.action.REQUEST_ROLE for the browser's role, RoleManager's
+//    createRequestRoleIntent; Android 10's permission controller asks it): "Set as default" makes the app the browser web
+//    links open in (megler.Defaults), RESULT_OK; Cancel or Back, RESULT_CANCELED. Any other role's request is answered
+//    RESULT_CANCELED at once (megler.AppRunner: a screen of the system's that Megler has not got).
+//  - the certificate installer (android.credentials.INSTALL, KeyChain.createInstallIntent's; Android's Settings' Install from
+//    storage): the certificates of KeyChain.EXTRA_CERTIFICATE, or of the intent's data, or of a file the user picks where it
+//    has neither; each certificate authority's shown -- subject, issuer, until when, SHA-256 -- with what trusting it means,
+//    and Install puts them among the user's authorities (megler.UserCerts), RESULT_OK; Cancel or Back, RESULT_CANCELED. A
+//    certificate that is not an authority's, and a key with its certificate (KeyChain.EXTRA_PKCS12: Megler keeps no user
+//    credentials), are said not to be installed (issue #103).
 // They are made from their classes, not by the app's component factory: on Android they are the Settings app's.
 package megler;
 
@@ -36,7 +54,9 @@ import java.util.Arrays;
 public final class SystemScreens {
     private SystemScreens() {}
 
-    static final String ACCOUNTS = Accounts.class.getName(), APP_INFO = AppInfo.class.getName();
+    static final String ACCOUNTS = Accounts.class.getName(), APP_INFO = AppInfo.class.getName(), OPEN_BY_DEFAULT = OpenByDefault.class.getName(),
+                        DEFAULT_APPS = DefaultApps.class.getName(), SETTINGS_SEARCH = SettingsSearch.class.getName(),
+                        REQUEST_ROLE = RequestRole.class.getName(), INSTALL_CERTIFICATE = InstallCertificate.class.getName();
 
     /** The screen of these that `i` asks for, by class, or null. */
     static String screenFor(Intent i) {
@@ -48,21 +68,39 @@ public final class SystemScreens {
             case "android.settings.ADD_ACCOUNT_SETTINGS":
                 return ACCOUNTS;
             case "android.settings.APPLICATION_DETAILS_SETTINGS":
-                android.net.Uri u = i.getData();
-                return u != null && "package".equals(u.getScheme()) && Native.packageName().equals(u.getSchemeSpecificPart()) ? APP_INFO : null;
+                return own(i) ? APP_INFO : null;
+            case "android.settings.APP_OPEN_BY_DEFAULT_SETTINGS":
+                return own(i) ? OPEN_BY_DEFAULT : null;
+            case "android.settings.MANAGE_DEFAULT_APPS_SETTINGS":
+                return DEFAULT_APPS;
+            case SettingsSearch.ACTION:
+                return SettingsSearch.asks(i) ? SETTINGS_SEARCH : null;
+            case android.app.role.RoleManager.ACTION_REQUEST_ROLE:
+                return RequestRole.asks(i) ? REQUEST_ROLE : null;
+            case InstallCertificate.ACTION:
+                return INSTALL_CERTIFICATE;
             default:
                 return null;
         }
     }
 
-    static boolean isScreen(String cls) { return ACCOUNTS.equals(cls) || APP_INFO.equals(cls); }
+    /* An intent for the app's own package (package:<it>). */
+    private static boolean own(Intent i) {
+        android.net.Uri u = i.getData();
+        return u != null && "package".equals(u.getScheme()) && Native.packageName().equals(u.getSchemeSpecificPart());
+    }
 
-    /** What the manifest would say of such an activity: the platform's theme, no more. */
+    static boolean isScreen(String cls) {
+        return ACCOUNTS.equals(cls) || APP_INFO.equals(cls) || OPEN_BY_DEFAULT.equals(cls) || DEFAULT_APPS.equals(cls) || SETTINGS_SEARCH.equals(cls)
+            || REQUEST_ROLE.equals(cls) || INSTALL_CERTIFICATE.equals(cls);
+    }
+
+    /** What the manifest would say of such an activity: the platform's theme (Settings' own for its search), no more. */
     static Manifest.Component component(String cls) {
         Manifest.Component c = new Manifest.Component();
         c.name = cls;
         c.kind = "activity";
-        c.theme = android.R.style.Theme_DeviceDefault;
+        c.theme = SETTINGS_SEARCH.equals(cls) ? android.R.style.Theme_DeviceDefault_Settings : android.R.style.Theme_DeviceDefault;
         return c;
     }
 
@@ -242,6 +280,8 @@ public final class SystemScreens {
                     .setNegativeButton("Cancel", null)
                     .show()), 8);
             add(this, column, button(this, "Clear cache", v -> clearCache()), 8);
+            add(this, column, button(this, "Open by default", v -> startActivity(new Intent("android.settings.APP_OPEN_BY_DEFAULT_SETTINGS",
+                    android.net.Uri.fromParts("package", getPackageName(), null)))), 8);
             add(this, column, text(this, "Clear storage deletes the app's private files and its Android/data folder; "
                     + "its Android/obb files stay, as on Android. Clear cache deletes what is in its cache folders when it next "
                     + "starts; its files, settings and accounts stay.", 13, false, 0.7f), 16);
@@ -261,6 +301,259 @@ public final class SystemScreens {
             }
             android.util.Log.i("Megler", "app info: clear storage asked; the app ends now");
             AppRunner.finishAll();
+        }
+    }
+
+    // ---- the app's links
+
+    public static final class OpenByDefault extends Activity {
+        private LinearLayout column;
+
+        @Override
+        protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            column = page(this, "Open by default");
+            fill();
+        }
+
+        private void fill() {
+            column.removeAllViews();
+            String pkg = getPackageName(), mode = Defaults.get(Defaults.LINKS + pkg);
+            add(this, column, text(this, "Open supported links", 20, true, 1f), 0);
+            android.widget.RadioGroup group = new android.widget.RadioGroup(this);
+            String[][] choices = { { null, "Verified links", "Links of the sites that say this app is theirs" },
+                                   { "all", "All supported links", "Every link of the sites this app names, verified or not" },
+                                   { "off", "Don't open links", "Its links open in the browser" } };
+            for (String[] c : choices) {
+                android.widget.RadioButton b = new android.widget.RadioButton(this);
+                b.setText(c[1] + "\n" + c[2]);
+                b.setChecked(c[0] == null ? mode == null : c[0].equals(mode));
+                b.setOnClickListener(v -> {
+                    Defaults.set(Defaults.LINKS + pkg, c[0]);
+                    android.util.Log.i("Megler", "open by default: " + pkg + ": " + c[1]);
+                    fill();
+                });
+                group.addView(b);
+            }
+            add(this, column, group, 8);
+            java.util.LinkedHashMap<String, Boolean> domains = Resolver.domains(Resolver.ownFilters());
+            add(this, column, text(this, "Supported links", 20, true, 1f), 24);
+            if (domains.isEmpty()) add(this, column, text(this, "This app names no site's links.", 15, false, 0.7f), 8);
+            for (java.util.Map.Entry<String, Boolean> d : domains.entrySet()) {
+                Boolean verified = d.getValue() ? Resolver.verified(pkg, d.getKey()) : Boolean.FALSE;
+                add(this, column, text(this, d.getKey(), 16, false, 1f), 12);
+                add(this, column, text(this, !d.getValue() ? "Not verified: the app does not ask to be"
+                                           : verified == null ? "Not checked yet: it is when one of its links is opened"
+                                           : verified ? "Verified" : "Not verified: the site does not name this app", 13, false, 0.7f), 2);
+            }
+            int always = 0;
+            for (java.util.Map.Entry<String, String> e : Defaults.all().entrySet())
+                if (e.getKey().startsWith(Defaults.ALWAYS) && e.getValue().startsWith(pkg + "/")) always++;
+            add(this, column, text(this, "Defaults", 20, true, 1f), 24);
+            add(this, column, text(this, always == 0 ? "No defaults set." : "Opens " + always + " kind(s) of link or file by default (\"Always\").", 15, false, 0.7f), 8);
+            Button clear = button(this, "Clear defaults", v -> {
+                int n = Defaults.remove(Defaults.ALWAYS, pkg);
+                android.util.Log.i("Megler", "open by default: " + n + " \"Always\" answer(s) for " + pkg + " cleared");
+                fill();
+            });
+            clear.setEnabled(always > 0);
+            add(this, column, clear, 8);
+        }
+    }
+
+    // ---- the default apps
+
+    public static final class RequestRole extends Activity {
+        /** The browser's role asked for by an app that is a browser (one of Resolver.browsers). */
+        static boolean asks(Intent i) {
+            if (!android.app.role.RoleManager.ROLE_BROWSER.equals(i.getStringExtra(Intent.EXTRA_ROLE_NAME))) return false;
+            String pkg = Native.packageName();
+            for (Resolver.Target t : Resolver.browsers()) if (pkg.equals(t.pkg)) return true;
+            return false;
+        }
+
+        @Override
+        protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            final String pkg = getPackageName();
+            if (pkg.equals(Resolver.defaultBrowserPackage())) {
+                setResult(RESULT_OK);
+                finish();
+                return;
+            }
+            CharSequence label = pkg;
+            try { label = getPackageManager().getApplicationLabel(getApplicationInfo()); } catch (RuntimeException e) {}
+            final CharSequence name = label;
+            LinearLayout column = page(this, "Default browser app");
+            add(this, column, text(this, "Set " + name + " as your default browser app?", 20, true, 1f), 0);
+            add(this, column, text(this, "Web links open in it. Megler's Settings and Android's Default apps change it again.", 15, false, 0.7f), 8);
+            add(this, column, button(this, "Set as default", v -> {
+                boolean ok = Resolver.setDefaultBrowserPackage(pkg);
+                android.util.Log.i("Megler", "default apps: " + pkg + (ok ? " is the browser now, as it asked" : " asked to be the browser and could not be"));
+                setResult(ok ? RESULT_OK : RESULT_CANCELED);
+                finish();
+            }), 24);
+            add(this, column, button(this, "Cancel", v -> {
+                setResult(RESULT_CANCELED);
+                finish();
+            }), 8);
+        }
+    }
+
+    public static final class DefaultApps extends Activity {
+        private LinearLayout column;
+
+        @Override
+        protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            column = page(this, "Default apps");
+            fill();
+        }
+
+        private void fill() {
+            column.removeAllViews();
+            add(this, column, text(this, "Browser app", 20, true, 1f), 0);
+            String chosen = Defaults.get(Defaults.BROWSER);
+            android.widget.RadioGroup group = new android.widget.RadioGroup(this);
+            for (Resolver.Target t : Resolver.browsers()) {
+                android.widget.RadioButton b = new android.widget.RadioButton(this);
+                b.setText(t.windows() ? "Windows' browser" : String.valueOf(t.label()));
+                b.setChecked(t.windows() ? chosen == null || chosen.isEmpty() || Defaults.WINDOWS.equals(chosen) : t.id().equals(chosen));
+                b.setOnClickListener(v -> {
+                    Defaults.set(Defaults.BROWSER, t.windows() ? null : t.id());
+                    android.util.Log.i("Megler", "default apps: the browser is " + t);
+                    fill();
+                });
+                group.addView(b);
+            }
+            add(this, column, group, 8);
+            add(this, column, text(this, "Opened with \"Always\"", 20, true, 1f), 24);
+            int n = 0;
+            for (java.util.Map.Entry<String, String> e : Defaults.all().entrySet()) {
+                if (!e.getKey().startsWith(Defaults.ALWAYS)) continue;
+                n++;
+                String key = e.getKey();
+                add(this, column, text(this, Resolver.kindInWords(key.substring(Defaults.ALWAYS.length())), 16, false, 1f), 12);
+                add(this, column, text(this, Resolver.labelOf(e.getValue()), 13, false, 0.7f), 2);
+                add(this, column, button(this, "Forget", v -> {
+                    Defaults.set(key, null);
+                    fill();
+                }), 4);
+            }
+            if (n == 0) add(this, column, text(this, "None: \"Open with\" asks each time several apps can open something.", 15, false, 0.7f), 8);
+        }
+    }
+
+    // ---- the certificate installer
+
+    public static final class InstallCertificate extends Activity {
+        static final String ACTION = "android.credentials.INSTALL";
+        private static final int PICK = 1;
+
+        @Override
+        protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            Intent i = getIntent();
+            byte[] bytes = i.getByteArrayExtra(android.security.KeyChain.EXTRA_CERTIFICATE);
+            if (bytes == null && i.getByteArrayExtra(android.security.KeyChain.EXTRA_PKCS12) != null) {
+                say("A key with its certificate (PKCS#12) is not installed here: Megler keeps no user credentials, only certificate authorities.");
+                return;
+            }
+            if (bytes == null && i.getData() != null) bytes = read(i.getData());
+            if (bytes != null) {
+                show(bytes);
+                return;
+            }
+            // (nothing given: the user picks the file, as Android's installer lets them)
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            try {
+                startActivityForResult(pick, PICK);
+            } catch (RuntimeException e) {
+                say("No file could be picked: " + e.getMessage());
+            }
+        }
+
+        @Override
+        protected void onActivityResult(int request, int result, Intent data) {
+            if (request != PICK) return;
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                setResult(RESULT_CANCELED);
+                finish();
+                return;
+            }
+            byte[] bytes = read(data.getData());
+            if (bytes == null) say("The file could not be read.");
+            else show(bytes);
+        }
+
+        private byte[] read(android.net.Uri uri) {
+            try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) return null;
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) > 0;) {
+                    out.write(buf, 0, n);
+                    if (out.size() > (1 << 20)) return null; /* (no certificate file is a megabyte) */
+                }
+                return out.toByteArray();
+            } catch (Exception e) {
+                android.util.Log.w("Megler", "certificates: " + uri + " could not be read: " + e);
+                return null;
+            }
+        }
+
+        /* A page that says why nothing is installed, with OK. */
+        private void say(String why) {
+            LinearLayout column = page(this, "Install a certificate");
+            add(this, column, text(this, why, 16, false, 1f), 0);
+            add(this, column, button(this, "OK", v -> {
+                setResult(RESULT_CANCELED);
+                finish();
+            }), 24);
+        }
+
+        private static String sha256(java.security.cert.X509Certificate c) {
+            try {
+                byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(c.getEncoded());
+                StringBuilder s = new StringBuilder();
+                for (int k = 0; k < d.length; k++) s.append(k > 0 ? ":" : "").append(String.format("%02X", d[k] & 0xff));
+                return s.toString();
+            } catch (Exception e) {
+                return "?";
+            }
+        }
+
+        private void show(byte[] bytes) {
+            java.util.List<java.security.cert.X509Certificate> all = UserCerts.parse(bytes);
+            final ArrayList<java.security.cert.X509Certificate> authorities = new ArrayList<>();
+            for (java.security.cert.X509Certificate c : all) if (UserCerts.isAuthority(c)) authorities.add(c);
+            if (authorities.isEmpty()) {
+                say(all.isEmpty() ? "There is no certificate in it that can be read."
+                    : "It is not a certificate authority's certificate: only those are installed as trusted credentials, as on Android.");
+                return;
+            }
+            LinearLayout column = page(this, "Install a certificate");
+            add(this, column, text(this, authorities.size() == 1 ? "Install this certificate authority?" : "Install these " + authorities.size() + " certificate authorities?", 20, true, 1f), 0);
+            java.text.DateFormat date = java.text.DateFormat.getDateInstance();
+            for (java.security.cert.X509Certificate c : authorities) {
+                add(this, column, text(this, c.getSubjectX500Principal().getName(), 16, true, 1f), 16);
+                add(this, column, text(this, "Issued by " + c.getIssuerX500Principal().getName() + "\nValid until " + date.format(c.getNotAfter())
+                    + "\nSHA-256 " + sha256(c), 13, false, 0.7f), 4);
+            }
+            add(this, column, text(this, "Apps that trust the user's certificates will trust connections it vouches for: whoever holds its key "
+                + "could see and change those apps' secure traffic. Install it only if you know where it comes from. Apps made for "
+                + "Android 7 and later trust it only where they say so themselves.", 14, false, 0.85f), 16);
+            add(this, column, button(this, "Install", v -> {
+                int done = 0;
+                for (java.security.cert.X509Certificate c : authorities) if (UserCerts.install(c) != null) done++;
+                Toast.makeText(this, done == authorities.size() ? "Certificate installed" : "Not every certificate could be installed", Toast.LENGTH_SHORT).show();
+                setResult(done == authorities.size() ? RESULT_OK : RESULT_CANCELED);
+                finish();
+            }), 24);
+            add(this, column, button(this, "Cancel", v -> {
+                setResult(RESULT_CANCELED);
+                finish();
+            }), 8);
         }
     }
 }

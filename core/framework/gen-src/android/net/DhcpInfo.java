@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class DhcpInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.DhcpInfo.class);
     public int dns1;
     public int dns2;
     public int gateway;
@@ -15,5 +15,5 @@ public class DhcpInfo implements android.os.Parcelable {
     public DhcpInfo() {}
     public DhcpInfo(android.net.DhcpInfo p0) {}
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

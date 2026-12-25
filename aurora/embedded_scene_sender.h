@@ -42,6 +42,7 @@ private:
     bool m_failed = false;
     bool m_stopping = false;
     bool m_exportFailureLogged = false;
+    bool m_gbmExportLogged = false;
     // Used only by the encoder thread; mirrors the receiver's bitmap cache.
     PreviewSceneWire::EncoderImages m_images;
     std::thread m_thread;

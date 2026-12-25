@@ -6,7 +6,7 @@ public final class AccessibilityWindowInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final int ACTIVE_WINDOW_ID = 2147483647;
     public static final int ANY_WINDOW_ID = -2;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.accessibility.AccessibilityWindowInfo.class);
     public static final int PICTURE_IN_PICTURE_ACTION_REPLACER_WINDOW_ID = -3;
     public static final int TYPE_ACCESSIBILITY_OVERLAY = 4;
     public static final int TYPE_APPLICATION = 1;
@@ -64,12 +64,12 @@ public final class AccessibilityWindowInfo implements android.os.Parcelable {
     public void setTitle(java.lang.CharSequence p0) { meglerProps.put("Title", p0); }
     public void setTransitionTimeMillis(long p0) { meglerProps.put("TransitionTimeMillis", Long.valueOf(p0)); }
     public void setType(int p0) { meglerProps.put("Type", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class WindowListSparseArray extends android.util.SparseArray implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.accessibility.AccessibilityWindowInfo.WindowListSparseArray.class);
         public WindowListSparseArray() { super(); }
         public int describeContents() { return 0; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
 }

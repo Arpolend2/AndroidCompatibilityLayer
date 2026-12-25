@@ -72,7 +72,7 @@ part() {
     [ "$try" = 4 ] && { echo "cannot fetch $url" >&2; exit 1; }
   done
   # A symbolic link in an archive (expat's NOTICE is one, to its LICENSE) cannot always be made on Windows; nothing here needs one.
-  if ! tar -xzf "$tmp" -C "$dest" 2> "$OUT/.tar.err"; then
+  if ! tar -m -xzf "$tmp" -C "$dest" 2> "$OUT/.tar.err"; then
     if grep -v -e "Cannot create symlink" -e "Exiting with failure status" "$OUT/.tar.err" | grep -q .; then cat "$OUT/.tar.err" >&2; exit 1; fi
   fi
   rm -f "$OUT/.tar.err"

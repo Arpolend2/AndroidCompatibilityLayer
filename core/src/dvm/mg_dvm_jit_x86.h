@@ -4,8 +4,9 @@
  * Windows, which are Android's (docs/DESKTOP.md), not Windows' -- with SSE2 for floating point, never x87. Included by
  * mg_dvm_jit.c alone, after its emitter and before its compiler.
  *
- * Registers: rbx (ebx) the frame's registers, r12 (esi) the context, r13 (edi) the slow flag's address, rbp the frame
- * pointer: callee-saved, and so kept by the calls the code makes. rax, rcx, rdx (and r11, and the arguments' registers
+ * Registers: rbx (ebx) the frame's registers, r12 (esi) the context, r13 (edi) the slow flag's address, r14 the code's table
+ * on x86-64 (ctx->table: mg_dvm_jit.c, "the table"; x86 has no register left for it and reads it from the context each
+ * time), rbp the frame pointer: callee-saved, and so kept by the calls the code makes. rax, rcx, rdx (and r11, and the arguments' registers
  * of a call) for values, xmm0 and xmm1 for floating point. Nothing is kept in them from one instruction to the next, and a
  * reference only ever in a general register, which the collector reads of a thread it stops (rax..r15, eax..edi), never in
  * an xmm. Neither fs nor gs is ever named: they are Windows' TEB (gs on x64, fs on x86); the guest's own reads of fs are
@@ -23,31 +24,35 @@
 
 #if MG_ARCH_X86_64
 #define JIT_ISA "x86-64"
+#define JIT_ISA_ID 3u
 #define X64 1
 #define SLOT 8
-enum { JIT_CTX_REGS = 0, JIT_CTX_SLOW = 8, JIT_CTX_PC = 16, JIT_CTX_T = 24, JIT_CTX_F = 32, JIT_CTX_RESULT = 48 };
+enum { JIT_CTX_REGS = 0, JIT_CTX_SLOW = 8, JIT_CTX_PC = 16, JIT_CTX_T = 24, JIT_CTX_F = 32, JIT_CTX_TABLE = 40, JIT_CTX_RESULT = 48 };
 #else
 #define JIT_ISA "x86"
+#define JIT_ISA_ID 4u
 #define X64 0
 #define SLOT 4
-enum { JIT_CTX_REGS = 0, JIT_CTX_SLOW = 4, JIT_CTX_PC = 8, JIT_CTX_T = 12, JIT_CTX_F = 16, JIT_CTX_RESULT = 24 };
+enum { JIT_CTX_REGS = 0, JIT_CTX_SLOW = 4, JIT_CTX_PC = 8, JIT_CTX_T = 12, JIT_CTX_F = 16, JIT_CTX_TABLE = 20, JIT_CTX_RESULT = 24 };
 #endif
 #define JIT_CODE_BIT 0
 
 typedef char jit_register_size[sizeof(mg_dvm_reg) == SLOT ? 1 : -1];
 typedef char jit_ctx_layout[offsetof(mg_dvm_jit_ctx, regs) == JIT_CTX_REGS && offsetof(mg_dvm_jit_ctx, slow) == JIT_CTX_SLOW &&
                                     offsetof(mg_dvm_jit_ctx, pc) == JIT_CTX_PC && offsetof(mg_dvm_jit_ctx, t) == JIT_CTX_T &&
-                                    offsetof(mg_dvm_jit_ctx, f) == JIT_CTX_F && offsetof(mg_dvm_jit_ctx, result) == JIT_CTX_RESULT
+                                    offsetof(mg_dvm_jit_ctx, f) == JIT_CTX_F && offsetof(mg_dvm_jit_ctx, table) == JIT_CTX_TABLE &&
+                                    offsetof(mg_dvm_jit_ctx, result) == JIT_CTX_RESULT
                                 ? 1
                                 : -1];
 
 /* (SSE2 and CMOV are every x86-64's and every processor's Windows 10 runs on: nothing to look at.) */
 static const char *jit_processor(void) { return ""; }
+static u32 jit_features(void) { return 0; }
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 enum { XMM0, XMM1, XMM2, XMM3 };
 #if X64
-enum { XREGS = RBX, XCTX = R12, XSLOW = R13, XTMP = R11 };
+enum { XREGS = RBX, XCTX = R12, XSLOW = R13, XTMP = R11, XTAB = R14 };
 #else
 enum { XREGS = RBX, XCTX = RSI, XSLOW = RDI };
 #endif
@@ -151,24 +156,6 @@ static void mov_i32(emitter *e, int r, u32 v)
     b4(e, v);
 }
 
-/* r = a pointer: MOV r64, imm64 on x86-64 where it is past 32 bits. */
-static void mov_ptr(emitter *e, int r, const void *p)
-{
-#if X64
-    u64 v = (u64)(mg_addr)p;
-    if (v <= 0xFFFFFFFFu) {
-        mov_i32(e, r, (u32)v);
-        return;
-    }
-    b1(e, 0x48 | (r >= R8 ? 1u : 0u));
-    b1(e, 0xB8 | (u32)(r & 7));
-    b4(e, (u32)v);
-    b4(e, (u32)(v >> 32));
-#else
-    mov_i32(e, r, (u32)(mg_addr)p);
-#endif
-}
-
 /* The ALU's group-1 operations with a register (op as the opcode of "r/m, r") or an immediate (`ext` its extension). */
 enum { G_ADD = 0, G_OR = 1, G_AND = 4, G_SUB = 5, G_XOR = 6, G_CMP = 7 };
 static void alu_rr(emitter *e, bool w, int ext, int rd, int rs) { op_rr(e, 0, w, (u32)(ext << 3 | 1), rs, rd); }
@@ -196,9 +183,21 @@ static void cmp_mi(emitter *e, int size, int base, i32 disp, i32 imm)
 static void test_rr(emitter *e, bool w, int a, int b) { op_rr(e, 0, w, 0x85, b, a); }
 static void mov_rr(emitter *e, bool w, int rd, int rs) { op_rr(e, 0, w, 0x89, rs, rd); }
 
-static void call_c(emitter *e, mg_addr fn)
+/* r = the table's entry k: from r14 on x86-64; on x86 the table's address from the context first, into r itself. */
+static void load_ref(emitter *e, int r, u32 k)
 {
-    mov_ptr(e, RAX, (const void *)fn);
+#if X64
+    op_rm(e, 0, true, 0x8B, r, XTAB, (i32)(k * 8));
+#else
+    op_rm(e, 0, false, 0x8B, r, XCTX, JIT_CTX_TABLE);
+    op_rm(e, 0, false, 0x8B, r, r, (i32)(k * 4));
+#endif
+}
+
+/* A call of the runtime's function FN_* through the table. */
+static void call_c(emitter *e, u32 fn)
+{
+    load_ref(e, RAX, table_ref(e, JIT_REF_FN, 0, fn, 0));
     op_rr(e, 0, false, 0xFF, 2, RAX);                            /* call rax */
 }
 
@@ -411,10 +410,12 @@ static void emit_const_wide(emitter *e, u32 vd, u64 v)
     st_word(e, RCX, vd + 1);
 }
 
-/* A reference the code holds as a constant: a string already made (interned, never freed). */
-static void emit_const_object(emitter *e, u32 vd, const void *p)
+/* const-string: the table's string `k` (interned, never freed), 0 where it is not made yet: the frame handed back at `pc`. */
+static void emit_const_object(emitter *e, u32 pc, u32 vd, u32 k)
 {
-    mov_ptr(e, RAX, p);
+    load_ref(e, RAX, k);
+    test_rr(e, X64, RAX, RAX);
+    fix(e, FIX_EXIT, pc, C_EQ);
     st_word(e, RAX, vd);
 }
 
@@ -575,23 +576,43 @@ static void field_value(emitter *e, bool store, int type, u32 vr, u32 off)
 /*
  * iget and iput of a field resolved by now, at `off` in the object: the object checked for null and for having the slot
  * (an object the runtime keeps its fields for by name does not: the interpreter's slotless_field), each failure an exit.
+ * The slot compared is the table's entry `k` (~0 where a later run's field is not that slot: the frame handed back).
  */
-static void emit_instance_field(emitter *e, u32 pc, bool store, int type, u32 vr, u32 vo, u32 slot, u32 off)
+static void emit_instance_field(emitter *e, u32 pc, bool store, int type, u32 vr, u32 vo, u32 k, u32 off)
 {
     ld_word(e, RAX, vo);
     test_rr(e, X64, RAX, RAX);
     fix(e, FIX_EXIT, pc, C_EQ);
     op_rm(e, 0, X64, 0x8B, RCX, RAX, (i32)offsetof(mg_dvm_obj, cls));
-    op_rm(e, 0, false, 0x81, G_CMP, RCX, (i32)offsetof(mg_dvm_class, nslots));       /* cmp dword [rcx + nslots], slot */
-    b4(e, slot);
+    load_ref(e, RDX, k);
+    op_rm(e, 0, false, 0x39, RDX, RCX, (i32)offsetof(mg_dvm_class, nslots));     /* cmp dword [rcx + nslots], edx */
     fix(e, FIX_EXIT, pc, X86_CC(CC_BE));                                         /* nslots <= slot: none */
     field_value(e, store, type, vr, off);
 }
 
-/* sget and sput of a class initialised by now: its slot's address is the code's own constant. */
-static void emit_static_field(emitter *e, bool store, int type, u32 vr, mg_jvalue *slot)
+/*
+ * iget and iput of a field not resolved as the code was compiled: its slot the table's entry `k` (~0 until it is had: the
+ * check fails and the frame is handed back), the field at the object + its slot * 8 + the header.
+ */
+static void emit_instance_field_any(emitter *e, u32 pc, bool store, int type, u32 vr, u32 vo, u32 k)
 {
-    mov_ptr(e, RAX, slot);
+    ld_word(e, RAX, vo);
+    test_rr(e, X64, RAX, RAX);
+    fix(e, FIX_EXIT, pc, C_EQ);
+    op_rm(e, 0, X64, 0x8B, RCX, RAX, (i32)offsetof(mg_dvm_obj, cls));
+    load_ref(e, RDX, k);
+    op_rm(e, 0, false, 0x39, RDX, RCX, (i32)offsetof(mg_dvm_class, nslots));     /* cmp dword [rcx + nslots], edx */
+    fix(e, FIX_EXIT, pc, X86_CC(CC_BE));                                         /* nslots <= slot: none */
+    op_rx(e, 0, X64, 0x8D, RAX, RAX, RDX, 3);                                    /* lea rax, [rax + rdx * 8] */
+    field_value(e, store, type, vr, (u32)MG_DVM_HEADER);
+}
+
+/* sget and sput: the slot's address the table's entry `k`, 0 where its class is not initialised yet (the frame handed back at `pc`). */
+static void emit_static_field(emitter *e, u32 pc, bool store, int type, u32 vr, u32 k)
+{
+    load_ref(e, RAX, k);
+    test_rr(e, X64, RAX, RAX);
+    fix(e, FIX_EXIT, pc, C_EQ);
     field_value(e, store, type, vr, 0);
 }
 
@@ -720,7 +741,7 @@ static void emit_long_divide(emitter *e, u32 pc, bool rem, u32 vd, u32 va, u32 v
     ld_pair(e, vb);
     op_rm(e, 0, false, 0x89, RAX, RSP, 8);
     op_rm(e, 0, false, 0x89, RDX, RSP, 12);
-    call_c(e, rem ? (mg_addr)jit_rem_long : (mg_addr)jit_div_long);
+    call_c(e, rem ? FN_REM_LONG : FN_DIV_LONG);
     st_pair(e, vd);
 }
 
@@ -960,12 +981,12 @@ static void emit_fp_remainder(emitter *e, bool dbl, u32 vd, u32 va, u32 vb)
     if (dbl) {
         ld_double(e, XMM0, va);
         ld_double(e, XMM1, vb);
-        call_c(e, (mg_addr)jit_rem_double);
+        call_c(e, FN_REM_DOUBLE);
         st_double(e, XMM0, vd);
     } else {
         ld_float(e, XMM0, va);
         ld_float(e, XMM1, vb);
-        call_c(e, (mg_addr)jit_rem_float);
+        call_c(e, FN_REM_FLOAT);
         st_float(e, XMM0, vd);
     }
 }
@@ -992,7 +1013,7 @@ static void jit_fp_remainder(mg_dvm_reg *regs, u32 dbl, u32 vd, u32 va, u32 vb)
 }
 
 /* A call of it: its arguments at [esp], the frame's registers first. */
-static void call_regs(emitter *e, mg_addr fn, u32 a, u32 b, u32 c, u32 d)
+static void call_regs(emitter *e, u32 fn, u32 a, u32 b, u32 c, u32 d)
 {
     op_rm(e, 0, false, 0x89, XREGS, RSP, 0);                     /* mov [esp], ebx */
     op_rm(e, 0, false, 0xC7, 0, RSP, 4);
@@ -1191,9 +1212,29 @@ static void emit_long_convert(emitter *e, u32 op, u32 va, u32 vb)
 
 static void emit_fp_remainder(emitter *e, bool dbl, u32 vd, u32 va, u32 vb)
 {
-    call_regs(e, (mg_addr)jit_fp_remainder, dbl ? 1u : 0u, vd, va, vb);
+    call_regs(e, FN_FP_REMAINDER, dbl ? 1u : 0u, vd, va, vb);
 }
 #endif
+
+/* The functions the code calls, by FN_* (mg_dvm_jit.c, "the table"). */
+static mg_addr jit_fn(u32 id)
+{
+    switch (id) {
+    case FN_INVOKE: return (mg_addr)mg_dvm_jit_invoke;
+    case FN_OP: return (mg_addr)mg_dvm_jit_op;
+    case FN_FAST: return (mg_addr)mg_dvm_jit_fast;
+    case FN_DIRECT: return (mg_addr)mg_dvm_jit_direct;
+#if X64
+    case FN_REM_FLOAT: return (mg_addr)jit_rem_float;
+    case FN_REM_DOUBLE: return (mg_addr)jit_rem_double;
+#else
+    case FN_DIV_LONG: return (mg_addr)jit_div_long;
+    case FN_REM_LONG: return (mg_addr)jit_rem_long;
+    case FN_FP_REMAINDER: return (mg_addr)jit_fp_remainder;
+#endif
+    default: return 0;
+    }
+}
 
 /* ------------------------------------------------------------------ calls */
 
@@ -1228,7 +1269,7 @@ static void emit_invoke(emitter *e, u32 pc)
     op_rm(e, 0, false, 0x8D, RAX, XCTX, JIT_CTX_RESULT);
     op_rm(e, 0, false, 0x89, RAX, RSP, 12);
 #endif
-    call_c(e, (mg_addr)mg_dvm_jit_invoke);
+    call_c(e, FN_INVOKE);
     alu_ri(e, false, G_CMP, RAX, 1);
     fix(e, FIX_THROW, pc, C_EQ);
     alu_ri(e, false, G_CMP, RAX, 2);
@@ -1236,15 +1277,17 @@ static void emit_invoke(emitter *e, u32 pc)
 }
 
 /*
- * The quick way (the front end's fast_invoke): mg_dvm_jit_fast(ctx, m, desc, pc); 1 back is an exception pending, 3 a call
- * it did not make, which goes the general way. `known`: the method is the one called, and whether its code has a start
- * for such calls is asked in the code first, with no call when not.
+ * The quick way (the front end's fast_invoke): mg_dvm_jit_fast(ctx, m, desc, pc), m the table's entry `k` (0: the general
+ * way); 1 back is an exception pending, 3 a call it did not make, which goes the general way. `known`: the method is the
+ * one called, and whether its code has a start for such calls is asked in the code first, with no call when not.
  */
-static void emit_fast_invoke(emitter *e, u32 pc, const mg_dvm_method *ref, u32 desc, bool known)
+static void emit_fast_invoke(emitter *e, u32 pc, u32 fn, u32 k, u32 desc, bool known)
 {
-    u32 done, slow[2], nslow = 0, i;
+    u32 done, slow[3], nslow = 0, i;
 #if X64
-    mov_ptr(e, RSI, ref);
+    load_ref(e, RSI, k);
+    test_rr(e, true, RSI, RSI);
+    slow[nslow++] = local_branch(e, C_EQ);
     if (known) {
         op_rm(e, 0, true, 0x8B, RAX, RSI, (i32)offsetof(mg_dvm_method, jit));
         test_rr(e, true, RAX, RAX);
@@ -1257,7 +1300,9 @@ static void emit_fast_invoke(emitter *e, u32 pc, const mg_dvm_method *ref, u32 d
     mov_i32(e, RDX, desc);
     mov_i32(e, RCX, pc);
 #else
-    mov_ptr(e, RCX, ref);
+    load_ref(e, RCX, k);
+    test_rr(e, false, RCX, RCX);
+    slow[nslow++] = local_branch(e, C_EQ);
     if (known) {
         op_rm(e, 0, false, 0x8B, RAX, RCX, (i32)offsetof(mg_dvm_method, jit));
         test_rr(e, false, RAX, RAX);
@@ -1273,7 +1318,7 @@ static void emit_fast_invoke(emitter *e, u32 pc, const mg_dvm_method *ref, u32 d
     op_rm(e, 0, false, 0xC7, 0, RSP, 12);
     b4(e, pc);
 #endif
-    call_c(e, (mg_addr)mg_dvm_jit_fast);
+    call_c(e, fn);
     alu_ri(e, false, G_CMP, RAX, 1);
     fix(e, FIX_THROW, pc, C_EQ);
     alu_ri(e, false, G_CMP, RAX, 3);
@@ -1352,14 +1397,23 @@ static void intrinsic_in_code(emitter *e, u8 id, u32 a0, u32 a1, u32 *fails, u8 
     }
 }
 
-/* A call of a trivial method or an intrinsic done in the code, as the front end's inline_call found it may be. */
+/*
+ * A call of a trivial method or an intrinsic done in the code, as the front end's inline_call found it may be. Where the
+ * plan no longer holds in a later run, the table's method is 0, its slot ~0 and its static address 0: one of the checks
+ * below sends the call the general way (inline_plan's `guard`: the method's entry looked at first where none would).
+ */
 static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
 {
-    u32 fails[6], i, nfails = 0, done;
-    u8 conds[6];
+    u32 fails[8], i, nfails = 0, done;
+    u8 conds[8];
+    if (p->hooks || p->guard) {
+        load_ref(e, RCX, p->t_method);
+        test_rr(e, X64, RCX, RCX);
+        conds[nfails] = C_EQ;
+        fails[nfails++] = local_branch(e, C_EQ);
+    }
     if (p->hooks) {
         /* The method hooked since (mg_dvm_hook.c): by mg_dvm_jit_invoke, which calls the hook. */
-        mov_ptr(e, RCX, p->target);
         cmp_mi(e, 1, RCX, (i32)offsetof(mg_dvm_method, hooked), 0);
         conds[nfails] = C_NE;
         fails[nfails++] = local_branch(e, C_NE);
@@ -1376,15 +1430,15 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
             conds[nfails] = X86_CC(CC_BE);
             fails[nfails++] = local_branch(e, X86_CC(CC_BE));
             op_rm(e, 0, X64, 0x8B, RCX, RCX, (i32)offsetof(mg_dvm_class, vtab));
-            mov_ptr(e, RDX, p->target);
+            load_ref(e, RDX, p->t_method);
             op_rm(e, 0, X64, 0x3B, RDX, RCX, (i32)((u32)p->target->vidx * sizeof(void *)));   /* cmp rdx, [vtab + vidx] */
             conds[nfails] = C_NE;
             fails[nfails++] = local_branch(e, C_NE);
         }
         if (p->slots) {
             op_rm(e, 0, X64, 0x8B, RCX, RAX, (i32)offsetof(mg_dvm_obj, cls));
-            op_rm(e, 0, false, 0x81, G_CMP, RCX, (i32)offsetof(mg_dvm_class, nslots));
-            b4(e, p->fld->slot);
+            load_ref(e, RDX, p->t_slot);
+            op_rm(e, 0, false, 0x39, RDX, RCX, (i32)offsetof(mg_dvm_class, nslots));     /* cmp dword [rcx + nslots], edx */
             conds[nfails] = X86_CC(CC_BE);
             fails[nfails++] = local_branch(e, X86_CC(CC_BE));
         }
@@ -1397,7 +1451,10 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
         result_from_rcx(e);
         break;
     case SHAPE_STATIC_GETTER:
-        mov_ptr(e, RAX, &p->fld->cls->statics[p->fld->slot]);
+        load_ref(e, RAX, p->t_static);
+        test_rr(e, X64, RAX, RAX);
+        conds[nfails] = C_EQ;
+        fails[nfails++] = local_branch(e, C_EQ);
         /* fall through - read as a getter's field, at offset 0 */
     case SHAPE_GETTER:
 #if !X64
@@ -1427,28 +1484,31 @@ static void emit_inline_call(emitter *e, u32 pc, const inline_plan *p)
 }
 
 /*
- * const-class, the monitors, check-cast, instance-of, new-instance, new-array, aput-object, sput-object: mg_dvm_jit_op(t, f, pc), which
+ * const-class, the monitors, check-cast, instance-of, new-instance, new-array, aput-object, iput-object, sput-object: mg_dvm_jit_op(t, f, pc), which
  * does it on the frame's registers as the interpreter does; 1 back is an exception pending, 2 one it leaves to the interpreter.
  */
 static void emit_runtime(emitter *e, u32 pc)
 {
     args_t_f_pc(e, pc);
-    call_c(e, (mg_addr)mg_dvm_jit_op);
+    call_c(e, FN_OP);
     alu_ri(e, false, G_CMP, RAX, 1);
     fix(e, FIX_THROW, pc, C_EQ);
     alu_ri(e, false, G_CMP, RAX, 2);
     fix(e, FIX_EXIT, pc, C_EQ);
 }
 
-/* check-cast and instance-of of class `c`, resolved: the code's own answer for null and for the very class, the runtime's for the rest. */
-static void emit_type_test(emitter *e, u32 pc, bool instance_of, u32 vo, u32 vd, const mg_dvm_class *c)
+/*
+ * check-cast and instance-of of the table's class `k`, resolved (0 where not: no object's class): the code's own answer for
+ * null and for the very class, the runtime's for the rest.
+ */
+static void emit_type_test(emitter *e, u32 pc, bool instance_of, u32 vo, u32 vd, u32 k)
 {
     u32 null_done, same_done, slow_done;
     ld_word(e, RAX, vo);
     test_rr(e, X64, RAX, RAX);
     null_done = local_branch(e, C_EQ);
     op_rm(e, 0, X64, 0x8B, RCX, RAX, (i32)offsetof(mg_dvm_obj, cls));
-    mov_ptr(e, RDX, c);
+    load_ref(e, RDX, k);
     alu_rr(e, X64, G_CMP, RCX, RDX);
     same_done = local_branch(e, C_EQ);
     emit_runtime(e, pc);
@@ -1469,8 +1529,8 @@ static void emit_type_test(emitter *e, u32 pc, bool instance_of, u32 vo, u32 vd,
 /* ------------------------------------------------------------------ the way in and out */
 
 /*
- * x86-64: push rbp; mov rbp, rsp; push rbx, r12, r13, r14 (r14 for rsp's 16-byte alignment at the calls); r12 = ctx,
- * rbx = ctx->regs, r13 = ctx->slow; jmp rsi (the entry). x86: push ebp; mov ebp, esp; push ebx, esi, edi; sub esp, 28
+ * x86-64: push rbp; mov rbp, rsp; push rbx, r12, r13, r14 (and rsp 16-byte aligned so at the calls); r12 = ctx,
+ * rbx = ctx->regs, r13 = ctx->slow, r14 = ctx->table; jmp rsi (the entry). x86: push ebp; mov ebp, esp; push ebx, esi, edi; sub esp, 28
  * (the calls' arguments, and esp 16-byte aligned at them, as Android's i386 code wants it); esi = ctx, ebx = ctx->regs,
  * edi = ctx->slow; jmp to the entry.
  */
@@ -1478,7 +1538,7 @@ static void emit_prologue(emitter *e)
 {
 #if X64
     static const u8 code[] = { 0x55, 0x48, 0x89, 0xE5, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x49, 0x89, 0xFC, 0x48, 0x8B, 0x1F,
-                               0x4C, 0x8B, 0x6F, 0x08, 0xFF, 0xE6 };
+                               0x4C, 0x8B, 0x6F, 0x08, 0x4C, 0x8B, 0x77, 0x28, 0xFF, 0xE6 };
 #else
     static const u8 code[] = { 0x55, 0x89, 0xE5, 0x53, 0x56, 0x57, 0x83, 0xEC, 0x1C, 0x8B, 0x75, 0x08, 0x8B, 0x45, 0x0C, 0x8B, 0x1E,
                                0x8B, 0x7E, 0x04, 0xFF, 0xE0 };

@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class IccOpenLogicalChannelResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.IccOpenLogicalChannelResponse.class);
     public static final int INVALID_CHANNEL = -1;
     public static final int STATUS_MISSING_RESOURCE = 2;
     public static final int STATUS_NO_ERROR = 1;
@@ -15,6 +15,6 @@ public class IccOpenLogicalChannelResponse implements android.os.Parcelable {
     public int getChannel() { return (meglerProps.get("Channel") instanceof Integer ? (Integer) meglerProps.get("Channel") : 0); }
     public byte[] getSelectResponse() { return (byte[]) meglerProps.get("SelectResponse"); }
     public int getStatus() { return (meglerProps.get("Status") instanceof Integer ? (Integer) meglerProps.get("Status") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     IccOpenLogicalChannelResponse() { this((int) 0, (int) 0, (byte[]) null); }
 }

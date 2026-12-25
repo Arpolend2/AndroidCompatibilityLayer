@@ -1,4 +1,5 @@
 #include "embedded_gpu_transport.h"
+#include "gbm_plane_fd.h"
 
 #include <QAtomicInteger>
 #include <QDir>
@@ -949,12 +950,14 @@ static QString processGbmRenderTarget(int width, int height, GLuint source,
     ACL_RESOLVE_GBM(gbm_bo_get_modifier);
     ACL_RESOLVE_GBM(gbm_bo_get_plane_count);
     ACL_RESOLVE_GBM(gbm_bo_get_fd_for_plane);
+    ACL_RESOLVE_GBM(gbm_bo_get_fd);
     ACL_RESOLVE_GBM(gbm_bo_get_stride_for_plane);
     ACL_RESOLVE_GBM(gbm_bo_get_offset);
 #undef ACL_RESOLVE_GBM
     if (!gbm_create_device || !gbm_device_destroy || !gbm_bo_create || !gbm_bo_destroy ||
         !gbm_bo_get_format || !gbm_bo_get_modifier || !gbm_bo_get_plane_count ||
-        !gbm_bo_get_fd_for_plane || !gbm_bo_get_stride_for_plane || !gbm_bo_get_offset)
+        (!gbm_bo_get_fd_for_plane && !gbm_bo_get_fd) ||
+        !gbm_bo_get_stride_for_plane || !gbm_bo_get_offset)
         return QStringLiteral("unavailable: libgbm lacks allocation or plane-metadata entry points");
 
     const QDir dri(QStringLiteral("/dev/dri"));
@@ -999,6 +1002,10 @@ static QString processGbmRenderTarget(int width, int height, GLuint source,
                 frame.fourcc = int(gbm_bo_get_format(buffer.get()));
                 frame.modifier = gbm_bo_get_modifier(buffer.get());
                 frame.planeCount = gbm_bo_get_plane_count(buffer.get());
+                if (frame.planeCount > 1 && !gbm_bo_get_fd_for_plane) {
+                    lastError = QStringLiteral("GBM cannot export multi-plane buffers");
+                    continue;
+                }
                 bool valid = frame.planeCount > 0 && frame.planeCount <= maxPlanes;
                 for (int plane = 0; valid && plane < frame.planeCount; ++plane) {
                     const auto stride = gbm_bo_get_stride_for_plane(buffer.get(), plane);
@@ -1010,7 +1017,8 @@ static QString processGbmRenderTarget(int width, int height, GLuint source,
                     }
                     frame.strides[plane] = int(stride);
                     frame.offsets[plane] = int(offset);
-                    frame.fds[plane] = gbm_bo_get_fd_for_plane(buffer.get(), plane);
+                    frame.fds[plane] = auroraGbmPlaneFd(buffer.get(), plane, frame.planeCount,
+                                                         gbm_bo_get_fd_for_plane, gbm_bo_get_fd);
                     valid = frame.fds[plane] >= 0 &&
                         fcntl(frame.fds[plane], F_SETFD, FD_CLOEXEC) == 0;
                 }
@@ -1080,6 +1088,40 @@ QString EmbeddedGpuTransport::probeGbmRenderTarget(int width, int height,
     const std::function<bool(const AuroraDmaBufFrame &, QString *)> &verifyParent, bool *available)
 {
     return processGbmRenderTarget(width, height, 0, verifyParent, available);
+}
+
+bool EmbeddedGpuTransport::copySceneTextureToGbm(GLuint texture, int width, int height,
+                                                  AuroraDmaBufFrame *frame, QString *error)
+{
+    if (!texture || !frame) {
+        setError(error, tr("The native scene GPU texture or output is invalid."));
+        return false;
+    }
+    bool success = false;
+    const QString result = processGbmRenderTarget(width, height, texture,
+        [frame](const AuroraDmaBufFrame &source, QString *reason) {
+            AuroraDmaBufFrame copy;
+            copy.id = source.id;
+            copy.sceneResource = true;
+            copy.width = source.width;
+            copy.height = source.height;
+            copy.fourcc = source.fourcc;
+            copy.planeCount = source.planeCount;
+            copy.modifier = source.modifier;
+            for (int i = 0; i < source.planeCount; ++i) {
+                copy.fds[i] = fcntl(source.fds[i], F_DUPFD_CLOEXEC, 0);
+                if (copy.fds[i] < 0) {
+                    setError(reason, tr("Could not duplicate a native scene DMA-BUF descriptor."));
+                    return false;
+                }
+                copy.strides[i] = source.strides[i];
+                copy.offsets[i] = source.offsets[i];
+            }
+            *frame = std::move(copy);
+            return true;
+        }, &success);
+    if (!success) setError(error, result);
+    return success;
 }
 
 bool EmbeddedGpuTransport::presentGbmTexture(GLuint texture, int width, int height, QString *error,

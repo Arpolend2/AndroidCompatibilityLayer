@@ -4,7 +4,7 @@ package android.net.wifi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class MloLink implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.MloLink.class);
     public static final int INVALID_MLO_LINK_ID = -1;
     public static final int MAX_MLO_LINK_ID = 15;
     public static final int MIN_MLO_LINK_ID = 0;
@@ -48,5 +48,5 @@ public final class MloLink implements android.os.Parcelable {
     public void setSuccessfulRxPacketsPerSecond(double p0) { meglerProps.put("SuccessfulRxPacketsPerSecond", Double.valueOf(p0)); }
     public void setSuccessfulTxPacketsPerSecond(double p0) { meglerProps.put("SuccessfulTxPacketsPerSecond", Double.valueOf(p0)); }
     public void setTxLinkSpeedMbps(int p0) { meglerProps.put("TxLinkSpeedMbps", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

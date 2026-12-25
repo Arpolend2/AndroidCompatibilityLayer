@@ -15,6 +15,10 @@ public final class Gfx {
     public static void bmErase(long bitmap, int color) { bitmapVersion++; }
     public static long cvNew(long bitmap) { return 1; }
     public static void cvFree(long canvas) {}
+    public static boolean cvNativeControl(long canvas, int kind, float x, float y, float width,
+                                          float height, float value, float secondary, int flags, int color) {
+        return true;
+    }
     public static int cvSave(long canvas) { return 1; }
     public static int cvSaveLayerMode(long canvas, float l, float t, float r, float b, int alpha, int mode) { return 1; }
     public static void cvRestoreTo(long canvas, int count) {}

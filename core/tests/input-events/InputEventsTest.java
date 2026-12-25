@@ -58,6 +58,10 @@ public final class InputEventsTest {
         require(available[0] && !available[1] && !devices.deviceHasKeys(1, codes)[0] &&
                 devices.getInputDeviceByDescriptor(generated.getDevice().getDescriptor()).getId() == generated.getDeviceId(),
                 "virtual key device is not queryable independently of touch");
+        require(java.util.Arrays.equals(available, devices.deviceHasKeys(-1, codes)) &&
+                !devices.deviceHasKeys(Integer.MAX_VALUE, codes)[0] &&
+                devices.deviceHasKeys(-1, new int[0]).length == 0,
+                "aggregate key query mishandles the virtual keyboard or an unknown device");
         KeyCharacterMap map = generated.getKeyCharacterMap();
         KeyEvent[] events = map.getEvents("a!?+*# ".toCharArray());
         StringBuilder text = new StringBuilder();

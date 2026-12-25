@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TvInputInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.TvInputInfo.class);
     public static final java.lang.String EXTRA_INPUT_ID = "android.media.tv.extra.INPUT_ID";
     public static final int TYPE_COMPONENT = 1004;
     public static final int TYPE_COMPOSITE = 1001;
@@ -42,7 +42,7 @@ public final class TvInputInfo implements android.os.Parcelable {
     public android.graphics.drawable.Drawable loadIcon(android.content.Context p0) { return null; }
     public android.graphics.drawable.Drawable loadIcon(android.content.Context p0, int p1) { return null; }
     public java.lang.CharSequence loadLabel(android.content.Context p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TvInputInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

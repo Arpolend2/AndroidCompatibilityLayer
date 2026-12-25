@@ -39,6 +39,8 @@ public final class MediaSession {
 
     /** The active sessions, the one made active last at the end: it is the one the phone hears from and sends keys to. */
     private static final java.util.ArrayList<MediaSession> sActive = new java.util.ArrayList<>();
+    /** Every session of the process not released, active or not (meglerVolumeChanged): its own lock. */
+    private static final java.util.WeakHashMap<MediaSession, Boolean> sAll = new java.util.WeakHashMap<>();
     private final String mTag, mPackageName;
     private final android.os.Bundle mSessionInfo;
     private final Token mToken;
@@ -81,6 +83,7 @@ public final class MediaSession {
         mSessionInfo = sessionInfo == null ? null : new android.os.Bundle(sessionInfo);
         mToken = new Token(android.os.Process.myUid(), new ControllerBinder(this));
         mController = new MediaController(context, mToken);
+        synchronized (sAll) { sAll.put(this, Boolean.TRUE); }
     }
     protected void finalize() {}
     /** The package of the controller whose call the callback is in, null outside of one. */
@@ -104,6 +107,24 @@ public final class MediaSession {
     }
     public android.media.session.MediaSession.Token getSessionToken() { return mToken; }
     public boolean isActive() { return mActive; }
+    /**
+     * The phone's volume of a stream moved (android.media.AudioManager: Windows' volume, which the media streams' is, or an
+     * app that set it): the controllers of each local session that plays on that volume, active or not, hear where it stands
+     * now, through onAudioInfoChanged, so that a player's own volume bar follows the phone's keys.
+     */
+    public static void meglerVolumeChanged(int stream) {
+        java.util.ArrayList<MediaSession> sessions;
+        synchronized (sAll) { sessions = new java.util.ArrayList<>(sAll.keySet()); }
+        for (MediaSession s : sessions) {
+            if (s.mVolumeProvider != null || s.mReleased) continue;
+            int own = s.volumeStream();
+            boolean media = stream == android.media.AudioManager.STREAM_MUSIC || stream == android.media.AudioManager.STREAM_TTS
+                    || stream == android.media.AudioManager.STREAM_ACCESSIBILITY;
+            boolean ownMedia = own == android.media.AudioManager.STREAM_MUSIC || own == android.media.AudioManager.STREAM_TTS
+                    || own == android.media.AudioManager.STREAM_ACCESSIBILITY;
+            if (own == stream || (media && ownMedia)) s.tellControllers(MediaController.MSG_UPDATE_VOLUME, s.playbackInfo(), null);
+        }
+    }
     /** A remote session's volume changed (its VolumeProvider says so itself, too): the controllers hear the new one. */
     public void notifyRemoteVolumeChanged(android.media.VolumeProvider provider) {
         if (provider == null || provider != mVolumeProvider) return;
@@ -115,6 +136,7 @@ public final class MediaSession {
         setCallback(null);
         if (mReleased) return;
         mReleased = true;
+        synchronized (sAll) { sAll.remove(this); }
         tellControllers(MediaController.MSG_DESTROYED, null, null);
     }
     public void sendSessionEvent(java.lang.String event, android.os.Bundle extras) {
@@ -135,7 +157,10 @@ public final class MediaSession {
             MediaSession next;
             synchronized (sActive) { next = sActive.isEmpty() ? null : sActive.get(sActive.size() - 1); }
             if (next != null) { next.tellState(); next.tellMetadata(); }
-            else megler.Native.mediaSessionState(PlaybackState.STATE_NONE, 0);
+            else {
+                synchronized (sActive) { sToldSession = null; sToldState = -1; }
+                megler.Native.mediaSessionState(PlaybackState.STATE_NONE, 0);
+            }
         }
     }
     public void setCallback(android.media.session.MediaSession.Callback callback) { setCallback(callback, null); }
@@ -164,9 +189,25 @@ public final class MediaSession {
         tellControllers(MediaController.MSG_UPDATE_METADATA, metadata, null);
         if (isTop()) tellMetadata();
     }
+    /**
+     * As Android's MediaSessionStack: an active session that starts playing goes to the top, and the phone hears from it
+     * (its media controls, the lock screen) and sends it the keys. The top was only the session made active last: with more
+     * than one active, a later one that played was not heard, and the phone kept "paused" while music played. On an Elite
+     * x3 (894) Spotify's session said paused at its start, its music then played for four minutes, and the media controls
+     * were never told so: nothing on the lock screen. The log line of tellState says which session the phone hears.
+     */
     public void setPlaybackState(android.media.session.PlaybackState state) {
+        PlaybackState old = mPlaybackState;
         mPlaybackState = state;
         tellControllers(MediaController.MSG_UPDATE_PLAYBACK_STATE, state, null);
+        if (state != null && state.isActive() && (old == null || !old.isActive())) {
+            boolean moved;
+            synchronized (sActive) {
+                moved = mActive && !sActive.isEmpty() && sActive.get(sActive.size() - 1) != this;
+                if (moved) { sActive.remove(this); sActive.add(this); }
+            }
+            if (moved) { tellState(); tellMetadata(); return; }
+        }
         if (isTop()) tellState();
     }
     /** The session plays on the phone (as it does until told otherwise): its volume is the stream's of these attributes. */
@@ -261,8 +302,21 @@ public final class MediaSession {
     private boolean isTop() {
         synchronized (sActive) { return mActive && !sActive.isEmpty() && sActive.get(sActive.size() - 1) == this; }
     }
+    /** The session and state the phone was told last: a change is written to the log (which of an app's sessions it hears). */
+    private static MediaSession sToldSession;
+    private static int sToldState = -1;
     private void tellState() {
         PlaybackState s = mPlaybackState;
+        int state = s != null ? s.getState() : PlaybackState.STATE_NONE;
+        boolean changed;
+        int active;
+        synchronized (sActive) {
+            changed = sToldSession != this || sToldState != state;
+            sToldSession = this;
+            sToldState = state;
+            active = sActive.size();
+        }
+        if (changed) android.util.Log.i("MeglerMedia", "the phone hears the session \"" + mTag + "\": state " + state + " (" + active + " active)");
         megler.Native.mediaSessionState(s != null ? s.getState() : PlaybackState.STATE_NONE, s != null ? s.getActions() : 0);
     }
     /*

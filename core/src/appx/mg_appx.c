@@ -28,6 +28,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -292,6 +293,56 @@ static void der_name(buf *b, const char *cn)
     der_wrap(b, 0x30, &name);
 }
 
+/* CertStrToNameW, for a publisher of several parts alone (Microsoft's, in a build with MEGLER_XBOX_EDGE_IDENTITY:
+   docs/XBOX.md): crypt32.dll loaded by name from system32 when one is met, as host/mg_tpm_probe.c loads it. A Megler.exe
+   that imported it would have to find it on every Windows it starts on, Windows 10 Mobile's and RT's among them, and
+   Megler's own publisher, one CN=, never needs it. */
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+#if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+WINBASEAPI HMODULE WINAPI LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags);
+#endif
+typedef BOOL(WINAPI *cert_str_to_name_fn)(DWORD encoding, LPCWSTR text, DWORD type, void *reserved, BYTE *out, DWORD *size,
+                                         LPCWSTR *error);
+
+static cert_str_to_name_fn cert_str_to_name(void)
+{
+    HMODULE m = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return m ? (cert_str_to_name_fn)(void *)GetProcAddress(m, "CertStrToNameW") : NULL;
+}
+
+/* The manifest has the display order of an X.500 name. Match Windows'
+   X500DistinguishedName encoding, including quoted commas and reversed RDNs.
+   Preserve the original UTF8String encoding for existing single-CN keys. */
+static bool publisher_name(buf *out, const char *publisher)
+{
+    DWORD flags = CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG | CERT_NAME_STR_COMMA_FLAG;
+    DWORD bytes = 0;
+    int count;
+    wchar_t *wide;
+    bool ok = false;
+    if (!publisher || !*publisher) return false;
+    if (!strncmp(publisher, "CN=", 3) && !strpbrk(publisher + 3, ",+;\"\r\n")) {
+        if (!publisher[3]) return false;
+        der_name(out, publisher + 3);
+        return !out->bad;
+    }
+    const cert_str_to_name_fn to_name = cert_str_to_name();
+    if (!to_name) return false;
+    count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, publisher, -1, NULL, 0);
+    if (!count || !(wide = (wchar_t *)calloc(count, sizeof(*wide)))) return false;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, publisher, -1, wide, count) &&
+        to_name(X509_ASN_ENCODING, wide, flags, NULL, NULL, &bytes, NULL) && bytes > 2 &&
+        (out->p = (u8 *)malloc(bytes)) != NULL) {
+        out->cap = bytes;
+        ok = to_name(X509_ASN_ENCODING, wide, flags, NULL, out->p, &bytes, NULL) != 0;
+        if (ok) out->n = bytes;
+    }
+    free(wide);
+    return ok;
+}
+
 static void der_utc(buf *b, time_t t)
 {
     struct tm tm;
@@ -312,8 +363,8 @@ static void der_ext(buf *b, const char *oid, bool critical, buf *value)
     der_wrap(b, 0x30, &c);
 }
 
-/* The certificate for `key`, subject and issuer CN=cn, valid from a day ago for twenty years. */
-static bool make_cert(BCRYPT_KEY_HANDLE key, const char *cn, buf *out)
+/* The certificate for `key`, subject and issuer from the manifest, valid from a day ago for twenty years. */
+static bool make_cert(BCRYPT_KEY_HANDLE key, const buf *name, buf *out)
 {
     u8 blob[1024], serial[16], ski[32];
     ULONG n = 0;
@@ -340,11 +391,11 @@ static bool make_cert(BCRYPT_KEY_HANDLE key, const char *cn, buf *out)
     der_wrap(&tbs, 0xA0, &ver);
     der_uint(&tbs, serial, sizeof(serial));
     der_alg(&tbs, OID_SHA256_RSA);
-    der_name(&tbs, cn);
+    put(&tbs, name->p, name->n);
     der_utc(&validity, now - 86400);
     der_utc(&validity, now + (time_t)20 * 365 * 86400);
     der_wrap(&tbs, 0x30, &validity);
-    der_name(&tbs, cn);
+    put(&tbs, name->p, name->n);
     der_wrap(&tbs, 0x30, &spki);
     /* keyUsage digitalSignature (critical), extKeyUsage codeSigning, basicConstraints end entity (critical), and a
        subject key identifier: as signtool's certificates for packages have them. */
@@ -409,18 +460,17 @@ mg_appx_key *mg_appx_key_open(const char *key_path, const char *cert_path, const
 {
     mg_appx_key *k;
     buf blob = { 0 };
-    const char *cn = publisher;
+    buf name = { 0 };
     if (!cng()) {
         set_err(err, errlen, "CNG's SHA-256 or RSA is not there");
         return NULL;
     }
-    if (strncmp(cn, "CN=", 3) || strchr(cn + 3, ',')) {
-        set_err(err, errlen, "the publisher is to be one CN=..., not \"%s\"", publisher);
-        return NULL;
-    }
-    cn += 3;
     k = (mg_appx_key *)calloc(1, sizeof(*k));
     if (!k) return NULL;
+    if (!publisher_name(&name, publisher)) {
+        set_err(err, errlen, "invalid X.500 publisher: %s", publisher ? publisher : "");
+        goto fail;
+    }
     if (read_all(key_path, &blob) && read_all(cert_path, &k->cert)) {
         if (BCryptImportKeyPair(g_rsa, NULL, BCRYPT_RSAFULLPRIVATE_BLOB, &k->key, blob.p, (ULONG)blob.n, 0) != 0) {
             set_err(err, errlen, "the key in %s cannot be read", key_path);
@@ -438,7 +488,7 @@ mg_appx_key *mg_appx_key_open(const char *key_path, const char *cert_path, const
         blob.p = (u8 *)malloc(n);
         blob.n = blob.cap = n;
         if (!blob.p || BCryptExportKey(k->key, NULL, BCRYPT_RSAFULLPRIVATE_BLOB, blob.p, n, &n, 0) != 0) goto fail;
-        if (!make_cert(k->key, cn, &k->cert)) {
+        if (!make_cert(k->key, &name, &k->cert)) {
             set_err(err, errlen, "the certificate cannot be made");
             goto fail;
         }
@@ -451,11 +501,17 @@ mg_appx_key *mg_appx_key_open(const char *key_path, const char *cert_path, const
     buf_free(&blob);
     if (!cert_parts(k)) {
         set_err(err, errlen, "the certificate in %s cannot be read", cert_path);
-        mg_appx_key_close(k);
-        return NULL;
+        goto fail;
     }
+    /* Our self-signed certificates have identical issuer and subject. */
+    if (name.n != k->issuer_len || memcmp(name.p, k->issuer, name.n)) {
+        set_err(err, errlen, "the cached certificate does not match the package publisher");
+        goto fail;
+    }
+    buf_free(&name);
     return k;
 fail:
+    buf_free(&name);
     if (blob.p) SecureZeroMemory(blob.p, blob.n);
     buf_free(&blob);
     mg_appx_key_close(k);

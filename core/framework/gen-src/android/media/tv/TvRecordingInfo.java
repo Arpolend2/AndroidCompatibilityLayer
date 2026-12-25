@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TvRecordingInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.TvRecordingInfo.class);
     public static final int FRIDAY = 32;
     public static final int MONDAY = 2;
     public static final int RECORDING_ALL = 3;
@@ -33,6 +33,6 @@ public final class TvRecordingInfo implements android.os.Parcelable {
     public long getStartPaddingMillis() { return (meglerProps.get("StartPaddingMillis") instanceof Long ? (Long) meglerProps.get("StartPaddingMillis") : 0L); }
     public void setDescription(java.lang.String p0) { meglerProps.put("Description", p0); }
     public void setName(java.lang.String p0) { meglerProps.put("Name", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TvRecordingInfo() { this((java.lang.String) null, (long) 0L, (long) 0L, (int) 0, (java.lang.String) null, (java.lang.String) null, (long) 0L, (long) 0L, (android.net.Uri) null, (android.net.Uri) null, (java.util.List) null, (android.net.Uri) null, (long) 0L, (long) 0L); }
 }

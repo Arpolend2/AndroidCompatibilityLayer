@@ -56,5 +56,12 @@ std::wstring appFamilyName(const std::string& package);
 /// UI thread: Megler's own package opened on its link `what` ("library"), in that package alone: every app's own package
 /// declares the links' protocol too, and a link opened with no package named had Windows ask which of them should open it.
 void openMegler(const std::wstring& what);
+/// The app (Android package `package`) has ended to be started again (megler_restart_asked, session's on_exit; any thread
+/// but the UI thread, which this waits for, five seconds at most): Windows asked to restart this package
+/// (CoreApplication.RequestRestartAsync, 1709 on) -- in Megler's own package with the app named in the launch's arguments
+/// ("megler-restart:<package>", App.cpp) --, else, in an app's own package, Megler asked to start it again once this
+/// process has ended (megler:relaunch, which this process's held file tells it of: shell/Relaunch.h). Empty when one of them
+/// took it; why not, in a sentence, otherwise.
+std::string startAgain(const std::string& package);
 
 } // namespace megler::app::systemHost

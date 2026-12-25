@@ -18,6 +18,15 @@ void mg_bluetooth_end(void);
 
 /* MEGLER_BT_RADIO_*, and its name into `name` (may be NULL). The shell is asked once; changes come as events. */
 int mg_bluetooth_state(char *name, size_t size);
+/*
+ * MEGLER_BT_RADIO_* as it is known now, or -1 while the shell has not said yet: what Android's queries of the radio answer
+ * from (BluetoothAdapter.getState, PackageManager's features), which Android answers at once. The shell's first answer
+ * waits for Windows to say what radio there is -- 15 seconds and more where its Bluetooth is slow to answer, and every app
+ * that asked in onCreate stood still meanwhile (GitHub issue 61) -- so it is asked once, on a thread of its own, and a
+ * query waits for it only until half a second after the first query; then the answer comes to the framework as a STATE
+ * event, as a change of the radio comes (BluetoothAdapter's ACTION_STATE_CHANGED).
+ */
+int mg_bluetooth_state_soon(void);
 /* MEGLER_BT_SCAN_*: the radio's scan as the app's scans want it. False when there is no radio. */
 bool mg_bluetooth_scan(int mode);
 /*
@@ -37,6 +46,8 @@ bool mg_bluetooth_bond(u64 address, int address_type, bool create);
 void mg_bluetooth_pairing_reply(u64 address, int answer, const char *pin);
 /* The phone's Bluetooth settings, for the user to turn the radio on. False with no shell to show them. */
 bool mg_bluetooth_settings(void);
+/* The radio turned on or off (BluetoothAdapter.enable, disable): true when the shell was asked; its STATE event says when it is. */
+bool mg_bluetooth_power(bool on);
 
 /* What is known of a device: its bond state (MEGLER_BT_BOND_*), its address's kind (MEGLER_BT_ADDRESS_UNKNOWN when it was never heard), its name. */
 int mg_bluetooth_bond_state(u64 address);

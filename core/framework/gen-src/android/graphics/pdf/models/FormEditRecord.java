@@ -4,7 +4,7 @@ package android.graphics.pdf.models;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class FormEditRecord implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.pdf.models.FormEditRecord.class);
     public static final int EDIT_TYPE_CLICK = 0;
     public static final int EDIT_TYPE_SET_INDICES = 1;
     public static final int EDIT_TYPE_SET_TEXT = 2;
@@ -15,7 +15,7 @@ public final class FormEditRecord implements android.os.Parcelable {
     public java.lang.String getText() { return (java.lang.String) meglerProps.get("Text"); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public int getWidgetIndex() { return (meglerProps.get("WidgetIndex") instanceof Integer ? (Integer) meglerProps.get("WidgetIndex") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected FormEditRecord() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

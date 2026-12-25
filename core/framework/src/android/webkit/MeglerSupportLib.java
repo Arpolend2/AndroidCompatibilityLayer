@@ -69,7 +69,7 @@ public final class MeglerSupportLib {
     private static final InvocationHandler STATICS = new Boundary() {
         Object call(String n, Object[] a) {
             switch (n) {
-            case "isMultiProcessEnabled": return false;
+            case "isMultiProcessEnabled": return megler.WebViewFlags.multiProcess();
             case "getVariationsHeader": return "";
             case "getSafeBrowsingPrivacyPolicyUrl": return Uri.parse("https://www.google.com/chrome/privacy/");
             case "initSafeBrowsing": answer(a.length > 1 ? a[1] : null, Boolean.FALSE); return null;

@@ -4,11 +4,11 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AuthenticationRequiredException extends java.lang.SecurityException implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AuthenticationRequiredException.class);
     public AuthenticationRequiredException(android.os.Parcel p0) { super(); }
     public AuthenticationRequiredException(java.lang.Throwable p0, android.app.PendingIntent p1) { super(); }
     public int describeContents() { return 0; }
     public android.app.PendingIntent getUserAction() { return (android.app.PendingIntent) meglerProps.get("UserAction"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AuthenticationRequiredException() { this((android.os.Parcel) null); }
 }

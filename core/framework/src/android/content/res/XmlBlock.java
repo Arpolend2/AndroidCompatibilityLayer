@@ -58,6 +58,26 @@ public final class XmlBlock {
         private boolean pendingEndAfterEmpty;
         public Resources mRes;
         int mMeglerResourceId;
+        /**
+         * Megler: an XML of the platform's own resources (Android 9's framework-res), whose references to colours of
+         * Android 12's system colours' numbers name Android 9's resources under them; set by Resources.meglerXml. Any other
+         * XML is an app's or a library's, written against the platform an app is told of (Resources.obtainStyledAttributes).
+         */
+        public boolean meglerPlatform;
+        /**
+         * Megler: the package id the resources of this XML's own package were given (Resources.meglerXml: its resource's), or
+         * 0. A shared library's XML (Android's WebView APK, package id 0 in its file and 0x02 here) names its own resources
+         * with package 0, and those are given this id as they are read -- its references and dynamic references, its
+         * attributes' names -- as Android's DynamicRefTable does for an XML (ResXMLParser's getAttributeValue and
+         * getAttributeNameResID). They were left at package 0: Chromium's menu for a mouse's selection found no ListView
+         * by its id in the layout it inflated from the WebView's resources, and the app ended (issue #98).
+         */
+        public int meglerPackageId;
+        /* A reference of this XML's to its own package (package 0), with that package's id; any other as it is. */
+        private int own(int id) { return meglerPackageId != 0 && id != 0 && (id >>> 24) == 0 ? id | (meglerPackageId << 24) : id; }
+        private boolean isRef(int t) {
+            return t == TypedValue.TYPE_REFERENCE || t == TypedValue.TYPE_ATTRIBUTE || t == ResTable.TYPE_DYNAMIC_REFERENCE || t == ResTable.TYPE_DYNAMIC_ATTRIBUTE;
+        }
 
         private String str(int i) { return i < 0 ? null : strings.get(i); }
         public int next() throws XmlPullParserException {
@@ -140,9 +160,9 @@ public final class XmlBlock {
         public String getAttributePrefix(int i) { return null; }
         public String getAttributeType(int i) { return "CDATA"; }
         public boolean isAttributeDefault(int i) { return false; }
-        public int getAttributeNameResource(int i) { int n = b.getInt(at(i) + 4); return n >= 0 && n < resMap.length ? resMap[n] : 0; }
+        public int getAttributeNameResource(int i) { int n = b.getInt(at(i) + 4); return n >= 0 && n < resMap.length ? own(resMap[n]) : 0; }
         public int getAttributeDataType(int i) { return b.get(at(i) + 15) & 255; }
-        public int getAttributeData(int i) { return b.getInt(at(i) + 16); }
+        public int getAttributeData(int i) { int d = b.getInt(at(i) + 16); return isRef(getAttributeDataType(i)) ? own(d) : d; }
         /** The attribute's compiled value into v. */
         public void getAttributeTypedValue(int i, TypedValue v) {
             v.type = getAttributeDataType(i); v.data = getAttributeData(i); v.resourceId = 0;

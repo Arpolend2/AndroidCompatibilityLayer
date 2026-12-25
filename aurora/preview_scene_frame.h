@@ -19,19 +19,21 @@ struct PreviewSceneLinearGradient
     QColor first;
     QColor last;
     qreal paintAlpha = 1;
+    int tile = 0;
 
     bool operator==(const PreviewSceneLinearGradient &other) const
     {
         return enabled == other.enabled && (!enabled ||
                (equation == other.equation && first == other.first &&
-                last == other.last && paintAlpha == other.paintAlpha));
+                last == other.last && paintAlpha == other.paintAlpha && tile == other.tile));
     }
     bool operator!=(const PreviewSceneLinearGradient &other) const { return !(*this == other); }
 };
 
 struct PreviewSceneCommand
 {
-    enum Type { Rectangle, RoundRectangle, Ellipse, Path, Bitmap, EglTexture, Text, Control, FallbackEnd };
+    enum Type { Rectangle, RoundRectangle, Ellipse, Path, Bitmap, EglTexture, Text, Control, FallbackEnd, Clear };
+    enum EglFilter { NoEglFilter = 0, EglSrcIn = 1, EglSrcAtop = 2 };
 
     Type type = Rectangle;
     QVector<quint64> identity;
@@ -43,7 +45,7 @@ struct PreviewSceneCommand
     qreal opacity = 1;
     QColor color;
     PreviewSceneLinearGradient linearGradient;
-    int style = 0;
+    int style = 0; // For EglTexture, an EglFilter; color holds its filter color.
     qreal strokeWidth = 0;
     qreal radiusX = 0;
     qreal radiusY = 0;

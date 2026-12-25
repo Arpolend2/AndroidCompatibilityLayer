@@ -18,7 +18,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def identity(root, jdk, d8, android):
+def identity(root, jdk, d8, android, *final_inputs):
     h = hashlib.sha256()
     paths = []
     for label, directory in (
@@ -34,7 +34,8 @@ def identity(root, jdk, d8, android):
                      for p in directory.rglob("*") if p.is_file())
     paths.extend((str(p.relative_to(root)), p) for p in (
         root / "tools/build-framework.sh", root / "tools/framework-sources.py",
-        root / "tools/framework-cache.py", root / "tools/list-stubs.py"))
+        root / "tools/framework-cache.py", root / "tools/list-stubs.py",
+        root / "tools/framework-finals.py"))
     python_exe = Path(sys.executable)
     if os.name == "nt" and (Path(sys.prefix) / "python.exe").is_file():
         python_exe = Path(sys.prefix) / "python.exe"
@@ -42,8 +43,11 @@ def identity(root, jdk, d8, android):
     for name, path in sorted(paths, key=lambda item: item[0]):
         h.update(name.encode("utf-8") + b"\0")
         h.update(digest(path).encode("ascii") + b"\0")
+    for index, path in enumerate(final_inputs):
+        h.update(("final-input-%d" % index).encode("ascii") + b"\0")
+        h.update((digest(path) if path.is_file() else "missing").encode("ascii") + b"\0")
     for name in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS",
-                 "_JAVA_OPTIONS", "CLASSPATH", "PYTHONPATH", "PYTHONHOME"):
+                 "_JAVA_OPTIONS", "CLASSPATH", "PYTHONPATH", "PYTHONHOME", "MEGLER_PYTHON"):
         h.update(name.encode("ascii") + b"=" + os.environ.get(name, "").encode("utf-8") + b"\0")
     h.update(sys.version.encode("utf-8"))
     return h.hexdigest()
@@ -115,7 +119,7 @@ def publish(cache, key, work):
 def main():
     command = sys.argv[1]
     if command == "key":
-        print(identity(*(Path(p) for p in sys.argv[2:6])))
+        print(identity(*(Path(p) for p in sys.argv[2:])))
     elif command == "restore":
         cache, key, output = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
         entry = cache / key
@@ -129,6 +133,8 @@ def main():
     elif command == "publish":
         cache, key, work, output = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5])
         install(publish(cache, key, work), output)
+    elif command == "install":
+        install(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
         raise ValueError("Unknown framework cache command")
     return 0

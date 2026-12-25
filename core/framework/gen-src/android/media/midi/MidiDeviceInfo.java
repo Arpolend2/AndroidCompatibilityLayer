@@ -4,7 +4,7 @@ package android.media.midi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class MidiDeviceInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.midi.MidiDeviceInfo.class);
     public static final java.lang.String PROPERTY_ALSA_CARD = "alsa_card";
     public static final java.lang.String PROPERTY_ALSA_DEVICE = "alsa_device";
     public static final java.lang.String PROPERTY_BLUETOOTH_DEVICE = "bluetooth_device";
@@ -36,7 +36,7 @@ public final class MidiDeviceInfo implements android.os.Parcelable {
     public android.os.Bundle getProperties() { return (android.os.Bundle) meglerProps.get("Properties"); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public boolean isPrivate() { return (meglerProps.get("Private") instanceof Boolean ? (Boolean) meglerProps.get("Private") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     MidiDeviceInfo() { this((int) 0, (int) 0, (int) 0, (int) 0, (java.lang.String[]) null, (java.lang.String[]) null, (android.os.Bundle) null, (boolean) false, (int) 0); }
     public static final class PortInfo {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

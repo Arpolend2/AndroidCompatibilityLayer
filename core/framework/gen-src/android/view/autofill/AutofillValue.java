@@ -4,7 +4,7 @@ package android.view.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AutofillValue implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.autofill.AutofillValue.class);
     public static android.view.autofill.AutofillValue forDate(long p0) { return new AutofillValue(); }
     public static android.view.autofill.AutofillValue forList(int p0) { return new AutofillValue(); }
     public static android.view.autofill.AutofillValue forText(java.lang.CharSequence p0) { return new AutofillValue(); }
@@ -19,6 +19,6 @@ public final class AutofillValue implements android.os.Parcelable {
     public boolean isList() { return (meglerProps.get("List") instanceof Boolean ? (Boolean) meglerProps.get("List") : false); }
     public boolean isText() { return (meglerProps.get("Text") instanceof Boolean ? (Boolean) meglerProps.get("Text") : false); }
     public boolean isToggle() { return (meglerProps.get("Toggle") instanceof Boolean ? (Boolean) meglerProps.get("Toggle") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AutofillValue() {}
 }

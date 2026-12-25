@@ -8,7 +8,7 @@ public final class DeviceProductInfo implements android.os.Parcelable {
     public static final int CONNECTION_TO_SINK_DIRECT = 2;
     public static final int CONNECTION_TO_SINK_TRANSITIVE = 3;
     public static final int CONNECTION_TO_SINK_UNKNOWN = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.display.DeviceProductInfo.class);
     public static final int VIDEO_INPUT_TYPE_ANALOG = 0;
     public static final int VIDEO_INPUT_TYPE_DIGITAL = 1;
     public static final int VIDEO_INPUT_TYPE_UNKNOWN = -1;
@@ -25,7 +25,7 @@ public final class DeviceProductInfo implements android.os.Parcelable {
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public java.lang.String getProductId() { return (java.lang.String) meglerProps.get("ProductId"); }
     public int getVideoInputType() { return (meglerProps.get("VideoInputType") instanceof Integer ? (Integer) meglerProps.get("VideoInputType") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DeviceProductInfo() { this((java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (int) 0, (int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -43,23 +43,23 @@ public final class DeviceProductInfo implements android.os.Parcelable {
     }
     public static final class EdidStructureMetadata implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.display.DeviceProductInfo.EdidStructureMetadata.class);
         public EdidStructureMetadata(int p0, int p1) {}
         public int describeContents() { return 0; }
         public int getRevision() { return (meglerProps.get("Revision") instanceof Integer ? (Integer) meglerProps.get("Revision") : 0); }
         public int getVersion() { return (meglerProps.get("Version") instanceof Integer ? (Integer) meglerProps.get("Version") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         EdidStructureMetadata() { this((int) 0, (int) 0); }
     }
     public static class ManufactureDate implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.display.DeviceProductInfo.ManufactureDate.class);
         protected ManufactureDate(android.os.Parcel p0) {}
         public ManufactureDate(java.lang.Integer p0, java.lang.Integer p1) {}
         public int describeContents() { return 0; }
         public java.lang.Integer getWeek() { return (java.lang.Integer) meglerProps.get("Week"); }
         public java.lang.Integer getYear() { return (java.lang.Integer) meglerProps.get("Year"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         ManufactureDate() { this((android.os.Parcel) null); }
     }
 }

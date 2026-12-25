@@ -30,6 +30,7 @@
 #include "apk_store.h"
 #include "apk_bundle_install.h"
 #include "external_apk_install.h"
+#include "external_apk_path.h"
 #include "microg_install.h"
 #include "shared_microg_module.h"
 #include "google_services_runtime.h"
@@ -58,6 +59,7 @@ class Probe : public QObject
     Q_PROPERTY(QString appResult READ appResult NOTIFY appResultChanged)
     Q_PROPERTY(bool previewRunning READ previewRunning NOTIFY previewRunningChanged)
     Q_PROPERTY(bool externalInstallBusy READ externalInstallBusy NOTIFY externalInstallBusyChanged)
+    Q_PROPERTY(bool libraryImportActive READ libraryImportActive NOTIFY externalInstallBusyChanged)
     Q_PROPERTY(QVariantList installedApps READ installedApps NOTIFY installedAppsChanged)
     Q_PROPERTY(QString deviceOperatingSystem READ deviceOperatingSystem CONSTANT)
     Q_PROPERTY(QString deviceCpuArchitecture READ deviceCpuArchitecture CONSTANT)
@@ -70,7 +72,7 @@ class Probe : public QObject
     Q_PROPERTY(QString androidLocale READ androidLocale NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString systemAndroidLocale READ systemAndroidLocale CONSTANT)
     Q_PROPERTY(QString androidTheme READ androidTheme NOTIFY runtimeSettingsChanged)
-    Q_PROPERTY(bool androidUiOnly READ androidUiOnly NOTIFY runtimeSettingsChanged)
+    Q_PROPERTY(bool nativeUiEnabled READ nativeUiEnabled NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString androidLocation READ androidLocation NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesProvider READ googleServicesProvider NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesGmsApkPath READ googleServicesGmsApkPath NOTIFY runtimeSettingsChanged)
@@ -304,6 +306,7 @@ public:
                         m_microgStatus = tr("microG was downloaded, but could not be enabled.");
                 }
                 emit runtimeSettingsChanged();
+                emit googleServicesConfigurationChanged();
             }
             if (m_microgOnline) {
                 m_microgOnline = false;
@@ -424,6 +427,7 @@ public:
                 (package == QLatin1String("com.aurora.store") && m_embeddedStoreRunning);
     }
     bool externalInstallBusy() const { return m_externalInstall.busy() || m_bundleInstall.busy(); }
+    bool libraryImportActive() const { return externalInstallBusy() && !m_officialStoreActive; }
     QVariantList installedApps() const {
         if (!m_installedAppsValid) {
             m_cachedInstalledApps = m_store.apps();
@@ -530,9 +534,16 @@ public:
     QString androidLocale() const { return RuntimeSettings::selectedLocale(); }
     QString systemAndroidLocale() const { return RuntimeSettings::systemLocaleTag(QLocale::system()); }
     QString androidTheme() const { return RuntimeSettings::theme(); }
-    bool androidUiOnly() const { return RuntimeSettings::androidUiOnly(); }
+    bool nativeUiEnabled() const { return RuntimeSettings::nativeUi(); }
     QString androidLocation() const { return RuntimeSettings::location(); }
-    QString googleServicesProvider() const { return QSettings().value(QStringLiteral("googleServices/provider"), QStringLiteral("none")).toString(); }
+    QString googleServicesProvider() const
+    {
+        QSettings settings;
+        QString provider, error;
+        if (GoogleServicesProvider::read(settings, &provider, &error, m_androidRoot)) return provider;
+        qWarning("Cannot read Google services provider: %s", qPrintable(error));
+        return QStringLiteral("none");
+    }
     QString googleServicesGmsApkPath() const { return QSettings().value(QStringLiteral("googleServices/gmsApkPath")).toString(); }
     QString googleServicesCompanionApkPath() const
     {
@@ -737,12 +748,12 @@ public:
         }
         emit runtimeSettingsChanged();
     }
-    Q_INVOKABLE void setAndroidUiOnly(bool enabled)
+    Q_INVOKABLE void setNativeUiEnabled(bool enabled)
     {
-        if (RuntimeSettings::save(RuntimeSettings::androidUiOnlyKey(), enabled))
+        if (RuntimeSettings::saveNativeUi(enabled))
             m_runtimeSettingsError.clear();
         else
-            m_runtimeSettingsError = tr("Could not save the Android elements setting.");
+            m_runtimeSettingsError = tr("Could not save the native elements setting.");
         emit runtimeSettingsChanged();
     }
     Q_INVOKABLE void setAndroidTheme(const QString &value)
@@ -777,8 +788,7 @@ public:
             emit runtimeSettingsChanged();
             return;
         }
-        if (value == QLatin1String("none")) m_microgOpenAfter = false;
-        saveGoogleSetting(QStringLiteral("googleServices/provider"), value);
+        saveGoogleSetting(QStringLiteral("googleServices/provider"), QStringLiteral("microg"));
     }
     Q_INVOKABLE void setGoogleServicesGmsApkPath(const QString &value)
     {
@@ -800,6 +810,7 @@ public:
                 m_runtimeSettingsError = tr("Could not import microG Companion: %1").arg(error);
         }
         emit runtimeSettingsChanged();
+        emit googleServicesConfigurationChanged();
     }
     Q_INVOKABLE void openMicrog()
     {
@@ -829,9 +840,40 @@ public:
             launchMicrog(path);
         }
         emit runtimeSettingsChanged();
+        emit googleServicesConfigurationChanged();
         emit microgChanged();
     }
     Q_INVOKABLE void updateMicrog(const QString &path) { startMicrogUpdate(path, false); }
+    Q_INVOKABLE void installGoogleServicesApk(const QString &path)
+    {
+        if (microgBusy()) {
+            m_microgStatus = tr("Wait for the current microG operation to finish.");
+        } else {
+            QString error, localPath;
+            if (!externalApkPath(path, &localPath, &error)) {
+                m_microgStatus = tr("Could not import the selected APK: %1").arg(error);
+                emit microgChanged();
+                return;
+            }
+            const auto kind = GoogleServicesRuntime::selectedApk(localPath, &error);
+            if (kind == GoogleServicesRuntime::SelectedApk::Microg) {
+                qInfo("Google services APK import: microG");
+                startMicrogUpdate(localPath, false);
+                return;
+            }
+            if (kind == GoogleServicesRuntime::SelectedApk::Companion) {
+                qInfo("Google services APK import: Companion");
+                setGoogleServicesCompanionApkPath(localPath);
+                m_microgStatus = m_runtimeSettingsError.isEmpty()
+                    ? tr("microG Companion imported. It will be available when apps next start.")
+                    : m_runtimeSettingsError;
+            } else {
+                qWarning("Google services APK import: unsupported APK");
+                m_microgStatus = tr("Could not import the selected APK: %1").arg(error);
+            }
+        }
+        emit microgChanged();
+    }
     Q_INVOKABLE void openOfficialStore()
     {
         if (officialStoreBusy()) return;
@@ -1019,6 +1061,7 @@ signals:
     void standaloneInstallOffered(const QString &appPackage, const QString &message);
     void signatureReminder();
     void runtimeSettingsChanged();
+    void googleServicesConfigurationChanged();
     void coreLogChanged();
     void detailedLogChanged();
     void resultChanged();
@@ -1186,7 +1229,7 @@ private:
         m_officialStoreStatus = message;
         if (open) launchOfficialStore();
         m_result = message;
-        if (online) emit officialStoreDownloadNotification(m_officialStoreStatus, -1, true);
+        if (online) emit officialStoreDownloadNotification(message, -1, true);
         emit resultChanged();
         emit officialStoreChanged();
     }
@@ -1234,7 +1277,7 @@ private:
                 emit officialStoreLaunchFailed(m_officialStoreStatus);
                 return;
             }
-            m_officialStoreStatus = tr("Starting Aurora Store...");
+            m_officialStoreStatus.clear();
             emit previewRunningChanged();
             emit officialStorePreviewRequested();
             return;
@@ -1257,7 +1300,7 @@ private:
             emit officialStoreLaunchFailed(m_officialStoreStatus);
             return;
         }
-        m_officialStoreStatus = tr("Starting Aurora Store...");
+        m_officialStoreStatus.clear();
     }
     void recordPreviewLog(const QString &instance, const QString &key, const QString &text)
     {
@@ -1375,9 +1418,11 @@ private:
     }
     void saveGoogleSetting(const QString &key, const QString &value)
     {
-        if (RuntimeSettings::save(key, value)) m_runtimeSettingsError.clear();
+        const bool saved = RuntimeSettings::save(key, value);
+        if (saved) m_runtimeSettingsError.clear();
         else m_runtimeSettingsError = tr("Could not save Google services settings.");
         emit runtimeSettingsChanged();
+        if (saved) emit googleServicesConfigurationChanged();
     }
     QString m_runtimeSettingsError;
     QString m_sharedMicrogModuleRoot;

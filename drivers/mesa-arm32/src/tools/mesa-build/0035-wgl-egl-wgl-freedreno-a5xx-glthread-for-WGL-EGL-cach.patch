@@ -1,0 +1,579 @@
+From 87a4da5ca40b7aa3977ee190ef126b42b129aa02 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 23:16:23 +0700
+Subject: [PATCH] wgl, egl/wgl, freedreno/a5xx: glthread for WGL/EGL, cache
+ program emit
+
+glthread: stw_create_context_attribs() now calls _mesa_glthread_init()
+(default on with >= 4 CPUs, mesa_glthread=false disables), so GL state
+validation and draw emission run on a worker thread instead of the app's.
+Every frontend path that uses st/pipe from the app thread drains it
+first via the new exported stw_context_glthread_finish(): context
+destroy and make-current (old and new context), stw_st_flush(), swap
+paths in stw_framebuffer.c, wglBindTexImage, and the EGL wgl driver's
+surface destroy/create, BindTexImage, SwapBuffers, WaitClient, image,
+sync and interop entry points.  _mesa_glthread_finish() is a no-op on
+the worker itself.
+
+a5xx: fd5_program_emit() recomputed the whole program state on every
+program change and topped the draw-time profile.  fd5_program_emit_cached()
+records its output once per (program state, binning, rasterflat,
+sprite_coord, pvtmem size) into a CPU buffer and replays it with memcpy,
+re-attaching the shader BOs (a5xx has only two IB levels and the draw
+ring is already IB2, so a stateobj can't be called).  Variants using
+streamout or private memory are not cached.  FD_D3DKMT_PROG_CACHE=0
+disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/egl/drivers/wgl/egl_wgl.c                 |  30 ++++
+ src/gallium/drivers/freedreno/a5xx/fd5_emit.c |   2 +-
+ .../drivers/freedreno/a5xx/fd5_program.c      | 141 ++++++++++++++++++
+ .../drivers/freedreno/a5xx/fd5_program.h      |  19 +++
+ src/gallium/frontends/wgl/stw_context.c       |  28 ++++
+ src/gallium/frontends/wgl/stw_context.h       |   4 +
+ .../frontends/wgl/stw_ext_rendertexture.c     |   1 +
+ src/gallium/frontends/wgl/stw_framebuffer.c   |   3 +
+ src/gallium/frontends/wgl/stw_st.c            |   7 +
+ src/gallium/targets/wgl/gallium_wgl.def.in    |   1 +
+ .../targets/wgl/gallium_wgl_corewindow.def.in |   1 +
+ 11 files changed, 236 insertions(+), 1 deletion(-)
+
+diff --git a/src/egl/drivers/wgl/egl_wgl.c b/src/egl/drivers/wgl/egl_wgl.c
+index d021ff5..b1453f8 100644
+--- a/src/egl/drivers/wgl/egl_wgl.c
++++ b/src/egl/drivers/wgl/egl_wgl.c
+@@ -512,6 +512,8 @@ wgl_destroy_context(_EGLDisplay *disp, _EGLContext *ctx)
+ static EGLBoolean
+ wgl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_surface *wgl_surf = wgl_egl_surface(surf);
+ 
+    if (!_eglPutSurface(surf))
+@@ -683,6 +685,8 @@ static _EGLSurface *
+ wgl_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
+                            const EGLint *attrib_list)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_display *wgl_dpy = wgl_egl_display(disp);
+    struct wgl_egl_config *wgl_conf = wgl_egl_config(conf);
+ 
+@@ -758,6 +762,8 @@ wgl_create_pbuffer_from_client_buffer(_EGLDisplay *disp, EGLenum buftype,
+                                       EGLClientBuffer buffer, _EGLConfig *conf,
+                                       const EGLint *attrib_list)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_display *wgl_dpy = wgl_egl_display(disp);
+    struct wgl_egl_config *wgl_conf = wgl_egl_config(conf);
+    HANDLE share = (HANDLE)buffer;
+@@ -866,6 +872,8 @@ wgl_query_surface(_EGLDisplay *disp, _EGLSurface *surf, EGLint attribute,
+ static EGLBoolean
+ wgl_bind_tex_image(_EGLDisplay *disp, _EGLSurface *surf, EGLint buffer)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_surface *wgl_surf = wgl_egl_surface(surf);
+ 
+    _EGLContext *ctx = _eglGetCurrentContext();
+@@ -929,6 +937,8 @@ wgl_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
+ static EGLBoolean
+ wgl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_surface *wgl_surf = wgl_egl_surface(draw);
+ 
+    if (draw->Type != EGL_WINDOW_BIT) {
+@@ -954,6 +964,8 @@ wgl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
+ static EGLBoolean
+ wgl_wait_client(_EGLDisplay *disp, _EGLContext *ctx)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    struct pipe_fence_handle *fence = NULL;
+    st_context_flush(wgl_ctx->ctx->st, ST_FLUSH_END_OF_FRAME | ST_FLUSH_WAIT,
+@@ -998,6 +1010,8 @@ wgl_create_image_khr_texture(_EGLDisplay *disp, _EGLContext *ctx,
+                              EGLenum target, EGLClientBuffer buffer,
+                              const EGLint *attr_list)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    struct wgl_egl_image *wgl_img;
+    GLuint texture = (GLuint)(uintptr_t)buffer;
+@@ -1062,6 +1076,8 @@ wgl_create_image_khr_renderbuffer(_EGLDisplay *disp, _EGLContext *ctx,
+                                   EGLClientBuffer buffer,
+                                   const EGLint *attr_list)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    struct wgl_egl_image *wgl_img;
+    GLuint renderbuffer = (GLuint)(uintptr_t)buffer;
+@@ -1128,6 +1144,8 @@ static _EGLSync *
+ wgl_create_sync_khr(_EGLDisplay *disp, EGLenum type,
+                     const EGLAttrib *attrib_list)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+ 
+    _EGLContext *ctx = _eglGetCurrentContext();
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+@@ -1196,6 +1214,8 @@ static EGLint
+ wgl_client_wait_sync_khr(_EGLDisplay *disp, _EGLSync *sync, EGLint flags,
+                          EGLTime timeout)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    _EGLContext *ctx = _eglGetCurrentContext();
+    struct wgl_egl_display *wgl_dpy = wgl_egl_display(disp);
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+@@ -1249,6 +1269,8 @@ wgl_client_wait_sync_khr(_EGLDisplay *disp, _EGLSync *sync, EGLint flags,
+ static EGLint
+ wgl_wait_sync_khr(_EGLDisplay *disp, _EGLSync *sync)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    _EGLContext *ctx = _eglGetCurrentContext();
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    struct wgl_egl_sync *wgl_sync = wgl_egl_sync(sync);
+@@ -1266,6 +1288,8 @@ wgl_wait_sync_khr(_EGLDisplay *disp, _EGLSync *sync)
+ static EGLBoolean
+ wgl_signal_sync_khr(_EGLDisplay *disp, _EGLSync *sync, EGLenum mode)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_sync *wgl_sync = wgl_egl_sync(sync);
+ 
+    if (sync->Type != EGL_SYNC_REUSABLE_KHR)
+@@ -1303,6 +1327,8 @@ static int
+ wgl_interop_query_device_info(_EGLDisplay *disp, _EGLContext *ctx,
+                               struct mesa_glinterop_device_info *out)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    return stw_interop_query_device_info(wgl_ctx->ctx, out);
+ }
+@@ -1312,6 +1338,8 @@ wgl_interop_export_object(_EGLDisplay *disp, _EGLContext *ctx,
+                           struct mesa_glinterop_export_in *in,
+                           struct mesa_glinterop_export_out *out)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    return stw_interop_export_object(wgl_ctx->ctx, in, out);
+ }
+@@ -1321,6 +1349,8 @@ wgl_interop_flush_objects(_EGLDisplay *disp, _EGLContext *ctx, unsigned count,
+                           struct mesa_glinterop_export_in *objects,
+                           struct mesa_glinterop_flush_out *out)
+ {
++   /* glthread: drain before touching st/pipe on this thread. */
++   stw_context_glthread_finish(stw_current_context());
+    struct wgl_egl_context *wgl_ctx = wgl_egl_context(ctx);
+    return stw_interop_flush_objects(wgl_ctx->ctx, count, objects, out);
+ }
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 083515a..af0cee6 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -645,7 +645,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    }
+ 
+    if (dirty & FD_DIRTY_PROG)
+-      fd5_program_emit(ctx, ring, emit);
++      fd5_program_emit_cached(ctx, ring, emit);
+ 
+    if (dirty & FD_DIRTY_RASTERIZER) {
+       struct fd5_rasterizer_stateobj *rasterizer =
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_program.c b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+index 0c96880..d36b9a2 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_program.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+@@ -779,6 +779,146 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    OUT_RING(ring, 0x00000000); /* VFD_CONTROL_5 */
+ }
+ 
++/* ---- Ring ghi tam (CPU) cho cache program ---- */
++
++struct capture_ring {
++   struct fd_ringbuffer base;
++   struct fd_bo *bos[4];
++   unsigned nr_bos;
++   bool overflow;   /* qua nhieu BO: khong cache */
++};
++
++static void
++capture_grow(struct fd_ringbuffer *ring, uint32_t size)
++{
++   unsigned used = ring->cur - ring->start;
++   unsigned n = MAX2(ring->size * 2, 256);
++   uint32_t *p = realloc(ring->start, n * 4);
++   if (!p)
++      abort();
++   ring->start = p;
++   ring->cur = p + used;
++   ring->end = p + n;
++   ring->size = n;
++}
++
++static void
++capture_attach_bo(struct fd_ringbuffer *ring, struct fd_bo *bo)
++{
++   struct capture_ring *c = (struct capture_ring *)ring;
++   for (unsigned i = 0; i < c->nr_bos; i++)
++      if (c->bos[i] == bo)
++         return;
++   if (c->nr_bos < ARRAY_SIZE(c->bos))
++      c->bos[c->nr_bos++] = bo;
++   else
++      c->overflow = true;
++}
++
++static void
++capture_emit_reloc(struct fd_ringbuffer *ring, const struct fd_reloc *reloc)
++{
++   /* a5xx: reloc 64 bit, iova on dinh suot doi BO */
++   BEGIN_RING(ring, 2);
++   *ring->cur++ = (uint32_t)reloc->iova;
++   *ring->cur++ = (uint32_t)(reloc->iova >> 32);
++   capture_attach_bo(ring, reloc->bo);
++}
++
++static const struct fd_ringbuffer_funcs capture_funcs = {
++   .grow = capture_grow,
++   .attach_bo = capture_attach_bo,
++   .emit_reloc = capture_emit_reloc,
++};
++
++static void
++prog_cache_free(struct fd5_program_state *so)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(so->cache); i++) {
++      free(so->cache[i].dw);
++      so->cache[i].dw = NULL;
++      so->cache[i].ndw = 0;
++   }
++}
++
++/* fd5_program_emit() voi cache: ket qua chi phu thuoc vao bien the (co dinh
++ * cho moi program state), binning_pass, rasterflat, sprite_coord_* va kich
++ * thuoc pvtmem cua screen. Bien the dung streamout hoac private memory (BO
++ * pvtmem cua screen co the bi thay) luon emit truc tiep.
++ * FD_D3DKMT_PROG_CACHE=0 tat (de so sanh / tim loi).
++ */
++void
++fd5_program_emit_cached(struct fd_context *ctx, struct fd_ringbuffer *ring,
++                        struct fd5_emit *emit)
++{
++   static int enabled = -1;
++   if (enabled < 0)
++      enabled = debug_get_bool_option("FD_D3DKMT_PROG_CACHE", true);
++
++   struct fd5_program_state *so = (struct fd5_program_state *)emit->prog;
++   if (!enabled || so->no_cache) {
++      fd5_program_emit(ctx, ring, emit);
++      return;
++   }
++
++   const struct ir3_shader_variant *vp = fd5_emit_get_vp(emit);
++   const struct ir3_shader_variant *fp = fd5_emit_get_fp(emit);
++   if (vp->stream_output.num_outputs || vp->pvtmem_size || fp->pvtmem_size) {
++      so->no_cache = true;
++      fd5_program_emit(ctx, ring, emit);
++      return;
++   }
++
++   struct fd_screen *screen = ctx->screen;
++   uint64_t key = (uint64_t)emit->sprite_coord_enable << 32 |
++                  (uint64_t)(screen->pvtmem[0].per_fiber_size & 0xfff) << 16 |
++                  (uint64_t)(screen->pvtmem[1].per_fiber_size & 0xfff) << 4 |
++                  (emit->sprite_coord_mode ? 4 : 0) |
++                  (emit->rasterflat ? 2 : 0) |
++                  (emit->binning_pass ? 1 : 0);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(so->cache); i++) {
++      struct fd5_prog_cache_entry *e = &so->cache[i];
++      if (e->dw && e->key == key) {
++         BEGIN_RING(ring, e->ndw);
++         memcpy(ring->cur, e->dw, e->ndw * 4);
++         ring->cur += e->ndw;
++         for (unsigned b = 0; b < e->nr_bos; b++)
++            fd_ringbuffer_attach_bo(ring, e->bos[b]);
++         return;
++      }
++   }
++
++   /* Chua co: ghi vao ring tam, luu, roi chep. */
++   struct capture_ring c = { 0 };
++   c.base.funcs = &capture_funcs;
++   c.base.refcnt = 1;
++   capture_grow(&c.base, 0);
++   fd5_program_emit(ctx, &c.base, emit);
++
++   uint32_t ndw = c.base.cur - c.base.start;
++   BEGIN_RING(ring, ndw);
++   memcpy(ring->cur, c.base.start, ndw * 4);
++   ring->cur += ndw;
++   for (unsigned b = 0; b < c.nr_bos; b++)
++      fd_ringbuffer_attach_bo(ring, c.bos[b]);
++
++   if (c.overflow) {
++      free(c.base.start);
++      so->no_cache = true;
++      return;
++   }
++
++   struct fd5_prog_cache_entry *e = &so->cache[so->cache_next];
++   so->cache_next = (so->cache_next + 1) % ARRAY_SIZE(so->cache);
++   free(e->dw);
++   e->key = key;
++   e->ndw = ndw;
++   e->dw = c.base.start;   /* giu bo dem */
++   e->nr_bos = c.nr_bos;
++   memcpy(e->bos, c.bos, sizeof(c.bos));
++}
++
+ static struct ir3_program_state *
+ fd5_program_create(void *data, const struct ir3_shader_variant *bs,
+                    const struct ir3_shader_variant *vs,
+@@ -804,6 +944,7 @@ static void
+ fd5_program_destroy(void *data, struct ir3_program_state *state)
+ {
+    struct fd5_program_state *so = fd5_program_state(state);
++   prog_cache_free(so);
+    free(so);
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_program.h b/src/gallium/drivers/freedreno/a5xx/fd5_program.h
+index 0ad0707..fd3eb27 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_program.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_program.h
+@@ -17,11 +17,28 @@
+ 
+ struct fd5_emit;
+ 
++/* Lenh fd5_program_emit() da ghi san cho mot to hop trang thai dong
++ * (xem fd5_program_emit_cached()). a5xx chi co 2 cap IB va ring draw da la
++ * IB2, nen khong goi duoc stateobj: chep dword vao ring + gan lai BO.
++ */
++#define FD5_PROG_CACHE_SIZE 4
++struct fd5_prog_cache_entry {
++   uint64_t key;
++   uint32_t ndw;
++   uint32_t *dw;
++   struct fd_bo *bos[4];
++   unsigned nr_bos;
++};
++
+ struct fd5_program_state {
+    struct ir3_program_state base;
+    const struct ir3_shader_variant *bs; /* VS for when emit->binning */
+    const struct ir3_shader_variant *vs;
+    const struct ir3_shader_variant *fs; /* FS for when !emit->binning */
++
++   struct fd5_prog_cache_entry cache[FD5_PROG_CACHE_SIZE];
++   unsigned cache_next;   /* thay vong tron khi day */
++   bool no_cache;         /* streamout / pvtmem: luon emit truc tiep */
+ };
+ 
+ static inline struct fd5_program_state *
+@@ -39,6 +56,8 @@ void fd5_emit_shader_obj(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+ void fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
+                       struct fd5_emit *emit) assert_dt;
++void fd5_program_emit_cached(struct fd_context *ctx, struct fd_ringbuffer *ring,
++                             struct fd5_emit *emit) assert_dt;
+ 
+ void fd5_prog_init(struct pipe_context *pctx);
+ 
+diff --git a/src/gallium/frontends/wgl/stw_context.c b/src/gallium/frontends/wgl/stw_context.c
+index f0f543c..2a280d0 100644
+--- a/src/gallium/frontends/wgl/stw_context.c
++++ b/src/gallium/frontends/wgl/stw_context.c
+@@ -25,6 +25,8 @@
+  *
+  **************************************************************************/
+ 
++#include "main/glthread.h"
++#include "util/u_cpu_detect.h"
+ #include "state_tracker/st_context.h"
+ 
+ #include <windows.h>
+@@ -257,6 +259,17 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
+                             st_context_invalidate_state);
+    }
+ 
++   /* glthread: GL calls are marshalled to a worker thread, so state
++    * validation and draw emission leave the app's thread.  Mesa's DRI
++    * frontend enables it the same way; on by default here when the CPU has
++    * at least 4 cores (W10M Snapdragon 8xx), mesa_glthread=false disables.
++    * Every frontend path that touches st/pipe from the app thread must call
++    * stw_context_glthread_finish() first.  Do this last.
++    */
++   if (debug_get_bool_option("mesa_glthread",
++                             util_get_cpu_caps()->nr_cpus >= 4))
++      _mesa_glthread_init(ctx->st->ctx);
++
+    return ctx;
+ 
+ no_st_ctx:
+@@ -296,9 +309,19 @@ stw_create_context_handle(struct stw_context *ctx, DHGLRC handle)
+    return ctx->dhglrc;
+ }
+ 
++void
++stw_context_glthread_finish(struct stw_context *ctx)
++{
++   if (ctx && ctx->st)
++      _mesa_glthread_finish(ctx->st->ctx);
++}
++
+ void
+ stw_destroy_context(struct stw_context *ctx)
+ {
++   /* Wait for glthread: pipe_context can't be used from two threads. */
++   stw_context_glthread_finish(ctx);
++
+    if (ctx->hud) {
+       hud_destroy(ctx->hud, NULL);
+    }
+@@ -442,7 +465,10 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
+             /* Return if already current. */
+             return true;
+          }
++         stw_context_glthread_finish(old_ctx);
+       } else {
++         /* Flush below runs on this thread: drain glthread first. */
++         stw_context_glthread_finish(old_ctx);
+          if (old_ctx->shared ||
+             /* Using a winsys framebuffer effectively means that there's sharing since another
+              * context might end up using the same resources. */
+@@ -467,6 +493,8 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
+    }
+ 
+    if (ctx) {
++      /* May have been current on another thread with glthread. */
++      stw_context_glthread_finish(ctx);
+       if (ctx->pfi && fb && fb->pfi != ctx->pfi) {
+          SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+          goto fail;
+diff --git a/src/gallium/frontends/wgl/stw_context.h b/src/gallium/frontends/wgl/stw_context.h
+index ab4bbd0..8f0ffb4 100644
+--- a/src/gallium/frontends/wgl/stw_context.h
++++ b/src/gallium/frontends/wgl/stw_context.h
+@@ -65,6 +65,10 @@ DHGLRC stw_create_context_handle(struct stw_context *context, DHGLRC handle);
+ 
+ void stw_destroy_context(struct stw_context *);
+ 
++/* Cho glthread xong truoc khi dung st/pipe tu thread cua app. */
++void
++stw_context_glthread_finish(struct stw_context *ctx);
++
+ BOOL stw_unbind_context(struct stw_context *);
+ 
+ DHGLRC stw_get_current_context( void );
+diff --git a/src/gallium/frontends/wgl/stw_ext_rendertexture.c b/src/gallium/frontends/wgl/stw_ext_rendertexture.c
+index 73aeeb0..e0d1e4c 100644
+--- a/src/gallium/frontends/wgl/stw_ext_rendertexture.c
++++ b/src/gallium/frontends/wgl/stw_ext_rendertexture.c
+@@ -105,6 +105,7 @@ BOOL WINAPI
+ wglBindTexImageARB(HPBUFFERARB hPbuffer, int iBuffer)
+ {
+    struct stw_context *curctx = stw_current_context();
++   stw_context_glthread_finish(curctx);
+    struct stw_framebuffer *fb, *old_fb, *old_fbRead;
+    GLenum texFormat, srcBuffer, target;
+    bool retVal;
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index 1dc998c..5af13eb 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -601,6 +601,7 @@ DrvPresentBuffers(HDC hdc, LPPRESENTBUFFERS data)
+ 
+    screen = stw_dev->screen;
+    ctx = stw_current_context();
++   stw_context_glthread_finish(ctx);
+    pipe = ctx ? ctx->st->pipe : NULL;
+ 
+    res = (struct pipe_resource *)data->pPrivData;
+@@ -685,6 +686,7 @@ stw_framebuffer_present_locked(HDC hdc,
+    else {
+       struct pipe_screen *screen = stw_dev->screen;
+       struct stw_context *ctx = stw_current_context();
++      stw_context_glthread_finish(ctx);
+       struct pipe_context *pipe = ctx ? ctx->st->pipe : NULL;
+ 
+       stw_dev->stw_winsys->present( screen, pipe, res, hdc );
+@@ -736,6 +738,7 @@ BOOL
+ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+ {
+    struct stw_context *ctx = stw_current_context();
++   stw_context_glthread_finish(ctx);
+    if (!(fb->pfi->pfd.dwFlags & PFD_DOUBLEBUFFER)) {
+       stw_framebuffer_unlock(fb);
+       if (ctx)
+diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
+index c5e9242..0bb2c6a 100644
+--- a/src/gallium/frontends/wgl/stw_st.c
++++ b/src/gallium/frontends/wgl/stw_st.c
+@@ -25,6 +25,7 @@
+  *    Chia-I Wu <olv@lunarg.com>
+  */
+ 
++#include "main/glthread.h"
+ #include "util/u_memory.h"
+ #include "util/u_inlines.h"
+ #include "util/u_atomic.h"
+@@ -424,6 +425,9 @@ stw_st_flush(struct st_context *st,
+    struct pipe_fence_handle **pfence = NULL;
+    struct pipe_fence_handle *fence = NULL;
+ 
++   /* No-op when called from the glthread worker itself. */
++   _mesa_glthread_finish(st->ctx);
++
+    args.st = st;
+    args.stwfb = stwfb;
+    args.flags = flags;
+@@ -582,6 +586,9 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
+                                HDC hdc,
+                                struct pipe_frontend_drawable *drawable)
+ {
++   if (st)
++      _mesa_glthread_finish(st->ctx);
++
+    struct stw_st_framebuffer *stwfb = stw_st_framebuffer(drawable);
+    unsigned front = ST_ATTACHMENT_FRONT_LEFT, back = ST_ATTACHMENT_BACK_LEFT;
+    struct pipe_resource *ptex;
+diff --git a/src/gallium/targets/wgl/gallium_wgl.def.in b/src/gallium/targets/wgl/gallium_wgl.def.in
+index 412225f..071e115 100644
+--- a/src/gallium/targets/wgl/gallium_wgl.def.in
++++ b/src/gallium/targets/wgl/gallium_wgl.def.in
+@@ -33,6 +33,7 @@ stw_pixelformat_get_info
+ stw_override_opengl32_entry_points
+ stw_create_context_attribs
+ stw_destroy_context
++stw_context_glthread_finish
+ stw_unbind_context
+ stw_current_context
+ stw_make_current
+diff --git a/src/gallium/targets/wgl/gallium_wgl_corewindow.def.in b/src/gallium/targets/wgl/gallium_wgl_corewindow.def.in
+index 0d368d0..03ff175 100644
+--- a/src/gallium/targets/wgl/gallium_wgl_corewindow.def.in
++++ b/src/gallium/targets/wgl/gallium_wgl_corewindow.def.in
+@@ -33,6 +33,7 @@ stw_pixelformat_get_info
+ stw_override_opengl32_entry_points
+ stw_create_context_attribs
+ stw_destroy_context
++stw_context_glthread_finish
+ stw_unbind_context
+ stw_current_context
+ stw_make_current
+-- 
+2.35.1.windows.2
+

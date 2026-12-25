@@ -51,14 +51,14 @@ public final class VoiceInteractor {
     }
     public static class Prompt implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.VoiceInteractor.Prompt.class);
         public Prompt(java.lang.CharSequence p0) {}
         public Prompt(java.lang.CharSequence[] p0, java.lang.CharSequence p1) {}
         public int countVoicePrompts() { return 0; }
         public int describeContents() { return 0; }
         public java.lang.CharSequence getVisualPrompt() { return (java.lang.CharSequence) meglerProps.get("VisualPrompt"); }
         public java.lang.CharSequence getVoicePromptAt(int p0) { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         Prompt() { this((java.lang.CharSequence) null); }
     }
     public static abstract class Request {

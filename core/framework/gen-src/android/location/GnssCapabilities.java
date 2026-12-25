@@ -7,7 +7,7 @@ public final class GnssCapabilities implements android.os.Parcelable {
     public static final int CAPABILITY_SUPPORTED = 1;
     public static final int CAPABILITY_UNKNOWN = 0;
     public static final int CAPABILITY_UNSUPPORTED = 2;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssCapabilities.class);
     public static final int SUB_HAL_MEASUREMENT_CORRECTIONS_CAPABILITY_EXCESS_PATH_LENGTH = 2;
     public static final int SUB_HAL_MEASUREMENT_CORRECTIONS_CAPABILITY_LOS_SATS = 1;
     public static final int SUB_HAL_MEASUREMENT_CORRECTIONS_CAPABILITY_REFLECTING_PLANE = 4;
@@ -69,7 +69,7 @@ public final class GnssCapabilities implements android.os.Parcelable {
     public android.location.GnssCapabilities withSubHalMeasurementCorrectionsFlags(int p0) { return this; }
     public android.location.GnssCapabilities withSubHalPowerFlags(int p0) { return this; }
     public android.location.GnssCapabilities withTopHalFlags(int p0, boolean p1) { return this; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GnssCapabilities() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

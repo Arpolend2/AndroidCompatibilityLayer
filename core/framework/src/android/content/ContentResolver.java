@@ -64,18 +64,19 @@ public class ContentResolver {
             if (shared != null || megler.Services.sharedMicrogRequired()) return shared;
         }
         ContentProvider p; synchronized (sProviders) { p = sProviders.get(a); }
-        if (p != null) return p;
+        /* A provider of the app's: as it is, or for Google Play services' hosted code one that names them as the caller (megler.Callers). */
+        if (p != null) return megler.Callers.through(p);
         if ("settings".equals(a)) return megler.SettingsProvider.INSTANCE;
         if ("downloads".equals(a)) return megler.Downloads.INSTANCE;
+        /* the phone's shared storage as Android's documents provider of it (megler.ExternalStorage: the trees of folders picked) */
+        if (megler.ExternalStorage.AUTHORITY.equals(a)) return megler.ExternalStorage.provider();
         /* the photos, videos and sounds of the shared storage, MediaStore's (megler.MediaProvider) */
         if ("media".equals(a)) return megler.MediaProvider.INSTANCE;
         /* the phone's text messages and calls that came while the app ran (megler.Phone) */
         if ("sms".equals(a)) return megler.Phone.SMS;
         if ("call_log".equals(a)) return megler.Phone.CALL_LOG;
+        /* the phone's contacts, as ContactsProvider2 keeps them for an app (megler.ContactsProvider) */
         if (megler.ContactsProvider.AUTHORITY.equals(a)) return megler.ContactsProvider.INSTANCE;
-        /* the WebView's developer-mode flags, which the WebView DevTools app would provide (megler.WebViewFlags) */
-        ContentProvider web = megler.WebViewFlags.provider(a);
-        if (web != null) return web;
         return megler.GmsProviders.forAuthority(a);
     }
     public final ContentProviderClient acquireContentProviderClient(Uri u) { ContentProvider p = provider(u); return p == null ? null : new ContentProviderClient(p); }
@@ -107,7 +108,8 @@ public class ContentResolver {
     public String[] getStreamTypes(Uri u, String filter) { return null; }
     public final Uri insert(Uri u, ContentValues v) { ContentProvider p = provider(u); return p == null ? null : p.insert(u, v); }
     public final Uri insert(Uri u, ContentValues v, Bundle extras) {
-        return megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u).insert(u, v, extras) : insert(u, v);
+        ContentProvider p = megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u) : provider(u);
+        return p == null ? null : p.insert(u, v, extras);
     }
     public final int update(Uri u, ContentValues v, String sel, String[] args) { ContentProvider p = provider(u); return p == null ? 0 : p.update(u, v, sel, args); }
     public final int delete(Uri u, String sel, String[] args) { ContentProvider p = provider(u); return p == null ? 0 : p.delete(u, sel, args); }
@@ -154,6 +156,7 @@ public class ContentResolver {
             p = byAuthority(authority);
         } else {
             synchronized (sProviders) { p = sProviders.get(authority); }
+            p = megler.Callers.through(p);
         }
         return p == null ? null : p.call(method, arg, extras);
     }
@@ -246,6 +249,7 @@ public class ContentResolver {
     public final void meglerRegisterLocalObserver(Uri u, boolean descendants, ContentObserver o) {
         ObserverRegistration registration = new ObserverRegistration(u, descendants, Objects.requireNonNull(o, "ContentObserver"));
         synchronized (sObservers) { sObservers.add(registration); }
+        android.provider.Settings.meglerObserving(u, descendants);
     }
     public final void unregisterContentObserver(ContentObserver o) {
         megler.Services.unregisterSharedMicrogObserver(o);
@@ -334,10 +338,9 @@ public class ContentResolver {
         if (user != 0 && user != UserHandle.USER_CURRENT && user != UserHandle.USER_CURRENT_OR_SELF)
             throw new IllegalArgumentException("Only the guest owner supports content notifications: " + user);
     }
-    public void takePersistableUriPermission(Uri u, int flags) {}
-    public void releasePersistableUriPermission(Uri u, int flags) {}
-    public java.util.List<UriPermission> getPersistedUriPermissions() { return new ArrayList<>(); }
-    public static final class UriPermission {}
+    public void takePersistableUriPermission(Uri u, int flags) { megler.UriGrants.take(u, flags); }
+    public void releasePersistableUriPermission(Uri u, int flags) { megler.UriGrants.release(u, flags); }
+    public java.util.List<android.content.UriPermission> getPersistedUriPermissions() { return megler.UriGrants.list(); }
     // Syncs: the app's own sync adapters, run by megler.Syncs (the stubs said sync was off and could not be turned on: Gmail).
     public static void requestSync(android.accounts.Account a, String authority, Bundle extras) { megler.Syncs.request(a, authority, extras); }
     public static void requestSyncAsUser(android.accounts.Account a, String authority, int user, Bundle extras) { megler.Syncs.request(a, authority, extras); }
@@ -374,7 +377,7 @@ public class ContentResolver {
      * ratios, as Android's), and an IOException where there is none. The whole file decoded at its full size was what it was: a gallery of thumbnails of
      * 13-megapixel photos, each 52 MB.
      */
-    public final android.graphics.Bitmap loadThumbnail(Uri u, android.util.Size s, android.os.CancellationSignal c) throws java.io.IOException {
+    public android.graphics.Bitmap loadThumbnail(Uri u, android.util.Size s, android.os.CancellationSignal c) throws java.io.IOException {
         java.util.Objects.requireNonNull(u);
         java.util.Objects.requireNonNull(s);
         Bundle opts = new Bundle();
@@ -399,6 +402,9 @@ public class ContentResolver {
         if (bitmap == null) throw new java.io.IOException("Failed to decode the thumbnail of " + u);
         return bitmap;
     }
+    /* Its context's attribution source and tag, as Android's resolver has them from the context that made it. */
+    public android.content.AttributionSource getAttributionSource() { return (mContext != null ? mContext : megler.ContextImpl.app()).getAttributionSource(); }
+    public java.lang.String getAttributionTag() { return mContext != null ? mContext.getAttributionTag() : null; }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static android.content.Intent ACTION_SYNC_CONN_STATUS_CHANGED;
     public static final int CONTENT_PROVIDER_PUBLISH_TIMEOUT_MILLIS = 0;
@@ -488,10 +494,9 @@ public class ContentResolver {
     public android.net.Uri canonicalizeOrElse(android.net.Uri p0) { return null; }
     public int checkUriPermission(android.net.Uri p0, int p1, int p2) { return 0; }
     public int delete(Uri u, Bundle extras) {
-        return megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u).delete(u, extras) : 0;
+        ContentProvider p = megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u) : provider(u);
+        return p == null ? 0 : p.delete(u, extras);
     }
-    public android.content.AttributionSource getAttributionSource() { return null; }
-    public java.lang.String getAttributionTag() { return null; }
     public android.os.Bundle getCache(android.net.Uri p0) { return null; }
     public java.util.List getOutgoingPersistedUriPermissions() { return new java.util.ArrayList(); }
     public java.util.List getOutgoingUriPermissions() { return new java.util.ArrayList(); }
@@ -516,7 +521,8 @@ public class ContentResolver {
     public int resolveUserId(android.net.Uri p0) { return 0; }
     public void takePersistableUriPermission(java.lang.String p0, android.net.Uri p1, int p2) {}
     public int update(Uri u, ContentValues values, Bundle extras) {
-        return megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u).update(u, values, extras) : 0;
+        ContentProvider p = megler.Services.isSharedMicrogAuthority(u) ? requireSharedProvider(u) : provider(u);
+        return p == null ? 0 : p.update(u, values, extras);
     }
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write

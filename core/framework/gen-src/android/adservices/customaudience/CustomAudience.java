@@ -4,7 +4,7 @@ package android.adservices.customaudience;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CustomAudience implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.customaudience.CustomAudience.class);
     public static final int FLAG_AUCTION_SERVER_REQUEST_DEFAULT = 0;
     public static final int FLAG_AUCTION_SERVER_REQUEST_OMIT_ADS = 1;
     public static double PRIORITY_DEFAULT;
@@ -21,7 +21,7 @@ public final class CustomAudience implements android.os.Parcelable {
     public double getPriority() { return (meglerProps.get("Priority") instanceof Double ? (Double) meglerProps.get("Priority") : 0d); }
     public android.adservices.customaudience.TrustedBiddingData getTrustedBiddingData() { return (android.adservices.customaudience.TrustedBiddingData) meglerProps.get("TrustedBiddingData"); }
     public android.adservices.common.AdSelectionSignals getUserBiddingSignals() { return (android.adservices.common.AdSelectionSignals) meglerProps.get("UserBiddingSignals"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected CustomAudience() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -30,6 +30,7 @@
 // either. The Wi-Fi's own permissions (ACCESS_WIFI_STATE, CHANGE_WIFI_STATE) are not asked of the app: Google Play services
 // in it calls these, and an app that asks it for the location needs none of its own (Transit names neither). A phone whose
 // Wi-Fi is off, or has none, or which Windows does not let Megler have: startScan false, and the broadcast with no update.
+// Android's own Settings (an app of the platform's own holding NETWORK_SETTINGS) may have them always, as Android 9 lets it.
 //
 // The connection. getConnectionInfo's network has its SSID, BSSID, signal and channel where the app may have the location,
 // as on Android 8.1 and later, else as before ("<unknown ssid>", 02:00:00:00:00:00); the shell is asked at most every two
@@ -118,6 +119,9 @@ public final class Wifi {
 
     /** Why the app may not have a scan's results now (WifiServiceImpl's rule), or null when it may. */
     public static String refusal() {
+        /* An app of the platform's own that holds NETWORK_SETTINGS -- Android's own Settings -- has them whatever the location
+           and its permissions, as Android 9's WifiPermissionsUtil lets it: its Wi-Fi list and the name of the network it is on. */
+        if (Native.platformApp() && Permissions.check("android.permission.NETWORK_SETTINGS") == Permissions.GRANTED) return null;
         if (!LocationService.enabled()) return "the phone's location is switched off";
         if (Permissions.check("android.permission.ACCESS_FINE_LOCATION") == Permissions.GRANTED) return null;
         if (Manifest.targetSdk < 29 && Permissions.check("android.permission.ACCESS_COARSE_LOCATION") == Permissions.GRANTED) return null;

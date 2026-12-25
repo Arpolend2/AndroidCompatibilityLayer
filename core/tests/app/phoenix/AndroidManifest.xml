@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The test app of an app that restarts its own process as Jake Wharton's ProcessPhoenix (1.x) does, as Viber does
+     (tools/build-test-app.sh). Run three times over one data folder (core/tests/mg_java_tests.c, run_phoenix): from its
+     launcher, Main starts Rebirth, an activity of the process ":phoenix", from the Application's context with the intent to
+     start again among its extras, and ends the process with Runtime.exit(0) right after, as triggerRebirth does; the app is
+     started again for Rebirth, and runs as ":phoenix", whose Rebirth starts the intents it was given (Main, marked as
+     reborn), finishes and ends that process the same way; the app is started again for Main, in its main process, which
+     says what it was given and ends with nothing to come: the app ends, and is not started again. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.phoenix" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <application android:name=".App" android:label="@string/app_name">
+        <activity android:name=".Main" android:label="@string/app_name" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- As ProcessPhoenix declares its activity: in a process of its own, not exported. -->
+        <activity android:name=".Rebirth" android:process=":phoenix" android:exported="false" />
+    </application>
+</manifest>

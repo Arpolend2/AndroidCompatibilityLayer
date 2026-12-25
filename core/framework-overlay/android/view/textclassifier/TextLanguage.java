@@ -6,7 +6,7 @@ import android.os.Parcelable;
 import java.util.Objects;
 
 public final class TextLanguage implements Parcelable {
-    public static Parcelable.Creator<TextLanguage> CREATOR;
+    public static final Parcelable.Creator<TextLanguage> CREATOR = megler.Parcels.kept(TextLanguage.class);
     private final String id;
     private final Bundle extras;
 
@@ -15,7 +15,7 @@ public final class TextLanguage implements Parcelable {
     public Bundle getExtras() { return extras; }
     public String getId() { return id; }
     public int getLocaleHypothesisCount() { return 0; }
-    public void writeToParcel(Parcel out, int flags) {}
+    public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
 
     public static final class Builder {
         private Bundle extras;
@@ -28,7 +28,7 @@ public final class TextLanguage implements Parcelable {
     }
 
     public static final class Request implements Parcelable {
-        public static Parcelable.Creator<Request> CREATOR;
+        public static final Parcelable.Creator<Request> CREATOR = megler.Parcels.kept(Request.class);
         private final String text;
         private final Bundle extras;
         private SystemTextClassifierMetadata metadata;
@@ -40,7 +40,7 @@ public final class TextLanguage implements Parcelable {
         public SystemTextClassifierMetadata getSystemTextClassifierMetadata() { return metadata; }
         public CharSequence getText() { return text; }
         public void setSystemTextClassifierMetadata(SystemTextClassifierMetadata metadata) { this.metadata = metadata; }
-        public void writeToParcel(Parcel out, int flags) {}
+        public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
 
         public static final class Builder {
             private final String text;

@@ -1,0 +1,124 @@
+From 8003c96ed8474c2ab37075e367ea85c53e3c3d33 Mon Sep 17 00:00:00 2001
+From: Ilya Vysotsky <il.mohoff2016@yandex.ru>
+Date: Mon, 30 Nov 2026 01:38:02 +0400
+Subject: [PATCH 2/2] freedreno/d3dkmt: a lost device is a reset Mesa reports,
+ and a refused submit lets go of what it used
+
+Megler's patch on top of OpenGLES-For-Windows-Phone's 63, megler-0025
+to 0028 and 0030, with the D3DKMT core's side in Megler's fd_kmt.c. On a Lumia 950
+XL (Adreno 430, Megler 0.1.0.826) Royal Revolt 2's first frame hung the
+GPU; 2.6 s later the kernel had reset the device (execution state 3,
+hung) and every submit after was refused with 0xc01e0200. The game drew
+on at 55 frames a second, and the process grew 100 MB every 10 s -- 240
+of the BO heap's 4 MiB blocks at the end -- until it had no addresses
+left: a refused submit never runs, so the CP never wrote its fence into
+pipe->control, and every BO it used (its rings, its heap ranges, what
+went back to the BO cache) stayed busy for ever; each frame's took new
+memory. And glGetGraphicsResetStatus said nothing: the backend reported
+no faults.
+
+- flush_submit_list: a refused submit's fence is written into
+  pipe->control by the CPU, so its BOs are idle. Its kfence stays 0; a BO
+  an earlier submit still uses also waits on that one's kernel fence
+  (fence_signaled, patch 0031), so nothing is taken early.
+- FD_GLOBAL_FAULTS is the core's fd_kmt_faults: 1 once the device is lost
+  (a submit refused with the device no longer active). The core has one
+  D3DKMT context for every GL context, so none is the guilty one: each
+  context made before says GL_INNOCENT_CONTEXT_RESET once, and one made to
+  be lost on a reset is lost. FD_CTX_FAULTS stays 0.
+- fd_kmt.h, fd_kmt_stub.c: fd_kmt_faults. The core (Megler's fd_kmt.c)
+  refuses every submit of a lost device at once (-EIO), without the
+  kernel, and says the loss once as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/d3dkmt/d3dkmt_pipe.c          | 10 +++++++++-
+ src/freedreno/drm/d3dkmt/d3dkmt_ringbuffer_sp.c | 12 ++++++++++++
+ src/freedreno/drm/d3dkmt/fd_kmt.h               |  7 +++++++
+ src/freedreno/drm/d3dkmt/fd_kmt_stub.c          |  7 +++++++
+ 4 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c b/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
+index 18beb65..e4abac5 100644
+--- a/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
++++ b/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
+@@ -42,8 +42,16 @@ d3dkmt_pipe_get_param(struct fd_pipe *pipe, enum fd_param_id param,
+       return fd_kmt_get_timestamp(d->kmt, value);
+    case FD_UCHE_TRAP_BASE:
+       return -1; /* khong ho tro: screen dung mac dinh theo gen (a5xx = 0) */
+-   case FD_CTX_FAULTS:
+    case FD_GLOBAL_FAULTS:
++      /* Megler: the device lost (fd_kmt_faults), which every context draws
++       * through -- the core has one D3DKMT context for all of them, so none is
++       * told it was the guilty one: glGetGraphicsResetStatus says
++       * GL_INNOCENT_CONTEXT_RESET, and a context made to be lost on a reset
++       * is lost. It said no reset at all, the device gone.
++       */
++      *value = fd_kmt_faults(d->kmt);
++      return 0;
++   case FD_CTX_FAULTS:
+    case FD_SUSPEND_COUNT:
+       *value = 0;
+       return 0;
+diff --git a/src/freedreno/drm/d3dkmt/d3dkmt_ringbuffer_sp.c b/src/freedreno/drm/d3dkmt/d3dkmt_ringbuffer_sp.c
+index f5f906c..8419f05 100644
+--- a/src/freedreno/drm/d3dkmt/d3dkmt_ringbuffer_sp.c
++++ b/src/freedreno/drm/d3dkmt/d3dkmt_ringbuffer_sp.c
+@@ -71,6 +71,18 @@ flush_submit_list(struct list_head *submit_list)
+    if (ret) {
+       ERROR_MSG("fd_kmt_submit failed: %d (nr_cmds=%u nr_bos=%u)", ret,
+                 nr_cmds, fd_submit->nr_bos);
++      /* Megler: a submit the kernel refused never runs, so the CP never
++       * writes its fence into pipe->control, and every BO it used -- its
++       * rings, its heap ranges, what goes back to the BO cache -- stayed busy
++       * for ever: with the device lost, every frame's, new heap blocks at
++       * every one (Royal Revolt 2 on an Adreno 430: 100 MB every 10 s, until
++       * the process had no addresses left). Its fence is written here. Its
++       * kfence stays 0; a BO an earlier submit still uses waits on that one's
++       * kernel fence too (fence_signaled), so it is not taken early.
++       */
++      uint32_t done = fd_submit->out_fence->ufence;
++      if (fd_fence_after(done, pipe->control->fence))
++         pipe->control->fence = done;
+    } else {
+       fd_submit->out_fence->kfence = fence;
+       fd_submit->out_fence->fence_fd = -1;
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt.h b/src/freedreno/drm/d3dkmt/fd_kmt.h
+index 3cc8b39..4153376 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt.h
++++ b/src/freedreno/drm/d3dkmt/fd_kmt.h
+@@ -154,6 +154,13 @@ int fd_kmt_fence_wait(struct fd_kmt *kmt, uint32_t fence, uint64_t timeout_ns);
+ /* Kiem tra nhanh (khong cho, khong khoa): fence da xong chua. */
+ bool fd_kmt_fence_signaled(struct fd_kmt *kmt, uint32_t fence);
+ 
++/* Megler: how many times the device was found lost -- a submit refused and
++ * the kernel saying the device is no longer active (hung, reset, a fault).
++ * 0 or 1: the core makes no other device, and refuses every submit after
++ * one is lost (-EIO) without asking the kernel. Mesa's FD_GLOBAL_FAULTS.
++ */
++uint32_t fd_kmt_faults(struct fd_kmt *kmt);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+index 7a082ab..936359c 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
++++ b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+@@ -84,6 +84,13 @@ fd_kmt_fence_signaled(struct fd_kmt *kmt, uint32_t fence)
+    return true;
+ }
+ 
++uint32_t
++fd_kmt_faults(struct fd_kmt *kmt)
++{
++   (void)kmt;
++   return 0;
++}
++
+ void
+ fd_kmt_add_stats_cb(fd_kmt_stats_cb cb, void *data)
+ {
+-- 
+2.53.0.windows.2
+

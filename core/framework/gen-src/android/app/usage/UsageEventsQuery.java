@@ -4,14 +4,14 @@ package android.app.usage;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UsageEventsQuery implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.usage.UsageEventsQuery.class);
     public int describeContents() { return 0; }
     public long getBeginTimeMillis() { return (meglerProps.get("BeginTimeMillis") instanceof Long ? (Long) meglerProps.get("BeginTimeMillis") : 0L); }
     public long getEndTimeMillis() { return (meglerProps.get("EndTimeMillis") instanceof Long ? (Long) meglerProps.get("EndTimeMillis") : 0L); }
     public int[] getEventTypes() { return (int[]) meglerProps.get("EventTypes"); }
     public java.util.Set getPackageNames() { return (meglerProps.get("PackageNames") != null ? (java.util.Set) meglerProps.get("PackageNames") : new java.util.HashSet()); }
     public int getUserId() { return (meglerProps.get("UserId") instanceof Integer ? (Integer) meglerProps.get("UserId") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected UsageEventsQuery() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

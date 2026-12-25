@@ -109,7 +109,7 @@ public final class UiActions {
     private static int openRequest(int operation, int closeOperation, String payload, Listener listener,
                                    Activity owner, Runnable ownerStopped) {
         if (payload == null || listener == null) throw new IllegalArgumentException("UI request requires payload and listener");
-        if (!NativeUi.enabled()) return 0;
+        if (operation != WEBVIEW_OPEN && !NativeUi.enabled()) return 0;
         int first = nextId;
         int id;
         do {

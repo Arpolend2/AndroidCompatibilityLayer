@@ -18,11 +18,38 @@ typedef void (MEGLER_CB *mg_test_sink)(const char *line, void *user);
 int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, void *user);
 
 /*
+ * Whether mg_tests_run also runs the Probe's TPM step (host/mg_tpm_probe.c: keys made in this machine's TPM, attested and
+ * deleted, some seconds): the test program asks for it on its first run; the phone's Self-test does not.
+ */
+void mg_tests_set_tpm(int on);
+
+/*
+ * ARM64 under qemu (the POSIX host): x18 given junk behind the code's back at a signal every `us` microseconds of the
+ * process's time (ITIMER_PROF), as Windows puts the TEB there at every interrupt -- what code whose x18 is made virtual
+ * (arm64/mg_x18_arm64.c) must not notice; 0 stops it. How many times x18 was clobbered so far. Nothing elsewhere.
+ * mg_tests_main starts it for any mode where MG_TESTS_X18_CLOBBER says how often.
+ */
+unsigned mg_tests_x18_clobber(unsigned us);
+
+/*
  * The other process of the SQLite tests (mg_tests --sqlite-hold, started by the tests on Windows): the database `db`
  * opened, a write begun in it and held, with its journal, the file `flag` made, and the write rolled back once `flag` is
  * gone (a minute at most). 0 when all of it went as it should.
  */
 int mg_tests_sqlite_hold(const char *db, const char *flag);
+/* The server's end of a channel (run/mg_ipc.h) in a process of its own, until it is ended: mg_tests --ipc-serve <file>. */
+int mg_tests_ipc_serve(const char *path);
+
+/*
+ * SQLite as guest code, as an app carries it (guest/t_sqlite.c), with the process that writes ended over and over
+ * (mg_tests --guest-sqlite): `kills` times in each journal mode, at moments that follow from `seed` (0: from the clock),
+ * the database checked by a new process each time; where no process can be forked, only the tests in one process.
+ * Returns the number of failures. mg_tests_guest_sqlite_step is one step of it in this process, after megler_init (mg_tests
+ * --guest-sqlite-step): "setup", "work" (which never ends by itself), "check", or "all"; not 0 when it failed. And "two",
+ * which is no part of that and fails as things are: one database written by two copies of the library at once.
+ */
+int mg_tests_guest_sqlite(const char *libdir, const char *scratch, int kills, unsigned seed);
+int mg_tests_guest_sqlite_step(const char *libdir, const char *scratch, const char *step, int wal, unsigned seed, void (*started)(void *), void *user);
 
 /*
  * The Dalvik runtime's part of the tests (mg_dvm_tests.c), which mg_tests_run
@@ -56,11 +83,11 @@ void mg_tests_malloc_bench(int ms, int max_threads);
 void mg_dvm_tests_bench(const char *fixtures, const char *android_root, int ms);
 
 /*
- * Runs an APK for `milliseconds` with a stand-in for OpenGL ES, touches it and
- * presses Back, printing what happened. Only where guest code can run
+ * Runs an APK for `milliseconds` with a stand-in for OpenGL ES (`gl`: NULL the one that records, "drawing" or
+ * "complete" the one that draws), touches it and presses Back, printing what happened. Only where guest code can run
  * (MG_GUEST_CODE); megler_init first. Returns 0 if the app started and ended cleanly.
  */
-int mg_tests_smoke_run(const char *apk, int milliseconds);
+int mg_tests_smoke_run(const char *apk, int milliseconds, const char *gl);
 int mg_tests_unity_run(const char *apk, bool portrait);
 
 /*

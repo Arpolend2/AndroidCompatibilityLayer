@@ -1,6 +1,7 @@
 package android.widget;
 
 import android.content.Context;
+import android.content.res.TypedArray;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewGroup;
@@ -11,7 +12,24 @@ public abstract class AbsSpinner extends AdapterView<SpinnerAdapter> {
     public AbsSpinner(Context c) { this(c, null); }
     public AbsSpinner(Context c, AttributeSet a) { this(c, a, 0); }
     public AbsSpinner(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
-    public AbsSpinner(Context c, AttributeSet a, int s, int r) { super(c, a, s, r); setFocusable(true); setWillNotDraw(false); }
+    public AbsSpinner(Context c, AttributeSet a, int s, int r) {
+        super(c, a, s, r);
+        setFocusable(true);
+        setWillNotDraw(false);
+        /*
+         * android:entries, as Android's AbsSpinner reads it: an adapter of those texts in the platform's spinner items, the
+         * first selected. A spinner a layout gave its items so had none and nothing selected: the type of Android's Settings'
+         * VPN dialog was blank, and its Save, which asks the type's position, could not be pressed.
+         */
+        TypedArray t = c.obtainStyledAttributes(a, new int[] { android.R.attr.entries }, s, r);
+        CharSequence[] entries = t.getTextArray(0);
+        t.recycle();
+        if (entries != null) {
+            ArrayAdapter<CharSequence> adapter = new ArrayAdapter<>(c, android.R.layout.simple_spinner_item, entries);
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            setAdapter(adapter);
+        }
+    }
     @Override public SpinnerAdapter getAdapter() { return mAdapter; }
     @Override public void setAdapter(SpinnerAdapter adapter) {
         if (mAdapter != null && mObserver != null) mAdapter.unregisterDataSetObserver(mObserver);

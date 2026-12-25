@@ -4,11 +4,11 @@ package android.adservices.ondevicepersonalization;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AppInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.ondevicepersonalization.AppInfo.class);
     public AppInfo(boolean p0) {}
     public int describeContents() { return 0; }
     public boolean isInstalled() { return (meglerProps.get("Installed") instanceof Boolean ? (Boolean) meglerProps.get("Installed") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AppInfo() { this((boolean) false); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

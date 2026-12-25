@@ -70,7 +70,8 @@ bool sameImage(const PreviewSceneCommand &a, const PreviewSceneCommand &b)
     return a.type == b.type && a.image.cacheKey() == b.image.cacheKey() &&
            a.eglFrame == b.eglFrame && a.rect == b.rect && a.sourceRect == b.sourceRect &&
            a.bitmapId == b.bitmapId && a.bitmapVersion == b.bitmapVersion &&
-           a.smooth == b.smooth;
+           a.smooth == b.smooth && (a.type != PreviewSceneCommand::EglTexture ||
+                                    (a.style == b.style && a.color == b.color));
 }
 
 bool sameText(const PreviewSceneCommand &a, const PreviewSceneCommand &b)
@@ -341,7 +342,13 @@ QImage textImage(const PreviewSceneCommand &command, const QString &family,
         requestedWidth <= 0 || requestedHeight <= 0 ||
         requestedWidth > 8192 || requestedHeight > 8192 ||
         requestedWidth * requestedHeight > 16777216) {
-        qWarning("Native scene text run is too large to rasterize");
+        static std::atomic<int> oversizedTextWarnings{0};
+        if (oversizedTextWarnings.fetch_add(1, std::memory_order_relaxed) < 8) {
+            qWarning("Native scene text run omitted: chars=%d font=%.2f spacing=%.2f "
+                     "advance=%.2f raster=%.2fx%.2f",
+                     command.text.size(), double(command.fontSize), double(command.letterSpacing),
+                     double(advance), double(requestedWidth), double(requestedHeight));
+        }
         return QImage();
     }
     const int width = qMax(1, qCeil(requestedWidth));
@@ -508,6 +515,10 @@ void updateCommand(SegmentNode *root, CommandNode *node, const PreviewSceneComma
             data.bitmapId = command.bitmapId;
             data.bitmapVersion = command.bitmapVersion;
             data.smooth = command.smooth;
+            if (command.type == PreviewSceneCommand::EglTexture) {
+                data.filter = command.style;
+                data.filterColor = command.color;
+            }
             QSGNode *old = node->content;
             if (old)
                 node->opacity->removeChildNode(old);

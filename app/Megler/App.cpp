@@ -15,21 +15,33 @@
 
 #include "auto/AutoRun.h"
 #include "library/Library.h"
+#include "player/AudioHost.h"
+#include "player/MediaControls.h"
+#include "player/NetworkState.h"
 #include "player/PhoneEvents.h"
 #include "player/PhoneState.h"
+#include "player/NfcHost.h"
+#include "player/PlayService.h"
 #include "player/Session.h"
 #include "shell/AppPackage.h"
+#include "shell/CardProbe.h"
+#include "shell/ExtendedExecution.h"
 #include "shell/Files.h"
 #include "shell/LogMirror.h"
 #include "shell/PicturesDiag.h"
 #include "shell/Platform.h"
+#include "shell/Report.h"
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Startup.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
 #include "ui/Theme.h"
 
+#include <winrt/Windows.ApplicationModel.Background.h>
+
+#include <chrono>
 #include <exception>
 
 using namespace winrt;
@@ -67,14 +79,25 @@ std::string describe(std::exception_ptr exception) {
     abort();
 }
 
+/// What plays a running app's sound and what the system media controls show, said as Windows moves the app: whether Windows
+/// suspends an app whose player plays, and with which controls, is then in the log (an HP Elite x3's Spotify, 894: suspended
+/// five seconds after the screen was locked, its player playing).
+void soundSaid(const char* when) {
+    const auto audio = session::audio();
+    if (!audio) return;
+    shellLog::write(std::string("audio: ") + when + ": " + audio->describe() + "; the media controls: " + mediaControls::describe());
+}
+
 } // namespace
 
 struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
     std::shared_ptr<ui::AppShell> shell_;
     bool contentMade_ = false;
+    /// The core and the library, made once: by the window's content, or without a window for another app's request
+    /// (player/PlayService.h), whichever comes first.
+    std::once_flag coreMade_;
     std::string startFailure_;
     winrt::Windows::System::Display::DisplayRequest autoRunDisplayRequest_{nullptr};
-    winrt::Windows::ApplicationModel::ExtendedExecution::ExtendedExecutionSession extendedExecution_{nullptr};
 
     App() {
         // The log first, before anything that could throw.
@@ -96,6 +119,10 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         // The logs' copies in the shared folder, where Save All Logs finds every package's: the runs before, which the log has
         // just put aside, and this run's as it goes (shell/LogMirror.h).
         logMirror::start();
+        // Compatibility reports that wait to go (shell/Report.h): tried a little after the start, and whenever due.
+        report::startSender();
+        // A package started out of sight for another app's request makes the core without a window (player/PlayService.h).
+        playService::setCoreStarter([this] { ensureCore(); });
 
         UnhandledException([](auto&&, UnhandledExceptionEventArgs const& e) {
             /*
@@ -123,15 +150,34 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         } catch (const hresult_error&) {
         }
 
-        Suspending([this](auto&&, SuspendingEventArgs const&) {
+        Suspending([this](auto&&, SuspendingEventArgs const& e) {
             shellLog::write("app: suspending");
+            // (From now until it resumes Megler's waits do not count the time: shell/ExtendedExecution.h, Stopwatch.)
+            extendedExecution::setSuspended(true);
+            soundSaid("as the app is suspended");
             session::setSuspended(true);
             if (shell_) shell_->suspending();
             // Windows freezes the app as it is: a database lock it held would keep the other apps' Play services waiting
-            // until it came back. A second at most for its transactions to end.
-            if (!megler_settle_databases(1000)) shellLog::write("app: suspended with a database still locked");
+            // until it came back (YouTube, suspended 16 s after its start with one, had every other app told "database is
+            // locked" for three hours: a user's Lumia 950, 696). From here until the app resumes none of its threads begins
+            // to read or write a database, and those in the middle of it are waited for. Windows says when this handler is
+            // to be done (some five seconds from now on a phone), and may end an app that is not: the databases get what is
+            // left of that once three seconds are kept for the rest of the handler (the files' second and the logs), no
+            // less than the second they had before and no more than two, and half of it where Windows gives under two.
+            long long leftMs = 5000;
+            try {
+                leftMs = std::chrono::duration_cast<std::chrono::milliseconds>(e.SuspendingOperation().Deadline() - winrt::clock::now()).count();
+            } catch (const hresult_error&) {
+            }
+            long long databasesMs = leftMs - 3000;
+            if (databasesMs > 2000) databasesMs = 2000;
+            if (databasesMs < 1000) databasesMs = leftMs >= 2000 ? 1000 : leftMs / 2;
+            if (databasesMs < 0) databasesMs = 0;
+            shellLog::write(format("app: Windows gives %lld ms to suspend in, %d of them for the databases' locks", leftMs, int(databasesMs)));
+            if (!megler_settle_databases(int(databasesMs))) shellLog::write("app: suspended with a database still locked");
             // And what the app wrote into its files' shared mappings, to the files: Windows may end it while it is suspended.
             megler_settle_files();
+            session::trimGraphicsForSuspend();
             shellLog::flush();
             // (And the log's copy in the shared folder, for Save All Logs: Windows may end the app while it is suspended.)
             logMirror::now();
@@ -140,11 +186,16 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         });
         Resuming([this](auto&&, auto&&) {
             shellLog::write("app: resuming");
+            // (First of all: the app's threads that waited to read a database since it was suspended go on.)
+            megler_resume_databases();
+            extendedExecution::setSuspended(false);
             appPackage::probeDeployment("resumed");
             if (shell_) shell_->resuming();
             session::setSuspended(false);
             // A call takes the screen, and may have come and gone while Megler was suspended under it.
             phoneEvents::check();
+            // And the network may have come or gone meanwhile, with no NetworkStatusChanged to a suspended app: said again if so.
+            networkState::tell();
         });
         try {
             CoreApplication::Exiting([](auto&&, auto&&) {
@@ -158,10 +209,21 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
          * The app's place in the background, and the memory Windows allows it there, said: Spotify's music stopped when the
          * phone's screen went off, as a rule, and when it was minimized, now and then (a Lumia 650, 652), and nothing in the
          * log said whether Windows suspended it for its memory, as it does with an app over its background limit.
+         *
+         * The app's sound host is told too: an app that is silent there has its sound output let go of, which Windows takes
+         * for an app playing and does not suspend (player/AudioHost.h: Twitter, Telegram and Facebook Lite ran on in the
+         * background for hours, 695 and 696).
          */
         try {
-            EnteredBackground([](auto&&, auto&&) { shellLog::write("app: in the background; memory: " + platform::memorySummary()); });
-            LeavingBackground([](auto&&, auto&&) { shellLog::write("app: leaving the background; memory: " + platform::memorySummary()); });
+            EnteredBackground([](auto&&, auto&&) {
+                shellLog::write("app: in the background; memory: " + platform::memorySummary());
+                soundSaid("as the app goes to the background");
+                session::setBackground(true);
+            });
+            LeavingBackground([](auto&&, auto&&) {
+                shellLog::write("app: leaving the background; memory: " + platform::memorySummary());
+                session::setBackground(false);
+            });
             winrt::Windows::System::MemoryManager::AppMemoryUsageLimitChanging(
                 [](auto&&, winrt::Windows::System::AppMemoryUsageLimitChangingEventArgs const& e) {
                     shellLog::write("memory: Windows changes the app's limit from " + formattedByteCount(e.OldLimit()) + " to " +
@@ -185,12 +247,28 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
 
     void OnLaunched(LaunchActivatedEventArgs const& args) {
         shellLog::write("app: launched (previous state " + std::to_string(int(args.PreviousExecutionState())) + ")");
+        // The UI thread above normal: an app's threads at nice 0 run at normal (bionic/mg_bionic.c, mg_app_threads_give_way),
+        // and the touches, keys and the window's events this thread takes go before them, as Android's input goes before an
+        // app's threads.
+        if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
+            shellLog::write("app: the UI thread could not be set above normal (error " + std::to_string(GetLastError()) + ")");
+        if (busyInBackground()) return;
         appPackage::probeDeployment("launched");
         // A diagnosis asked for over USB: its flags in place before an app runs, the log copied out (shell/PicturesDiag.h).
         startStep("looking for a diagnosis asked for over USB", [] { picturesDiag::start(); });
+        // The flag probe-card: what a memory card lets Megler and the apps do, links to it included (shell/CardProbe.h).
+        cardProbe::start();
         copySystemDlls();
         ensureContent();
         activate();
+        /*
+         * Restarted by Windows for an app that ended to be started again (megler_restart_asked; player/SystemHost.h, startAgain):
+         * an app's own package opens its app as at any start; Megler's own is told which app of its library it ran.
+         */
+        const std::wstring arguments = std::wstring(args.Arguments());
+        if (arguments.rfind(L"megler-restart", 0) == 0) shellLog::write("app: restarted by Windows for the app that ended to be started again");
+        if (arguments.rfind(L"megler-restart:", 0) == 0 && shell_ && !appPackage::isSingleApp())
+            shell_->openLink(winrt::Windows::Foundation::Uri(appPackage::linkScheme() + L":run?package=" + arguments.substr(15)));
         // A newer Megler copied to the phone's Pictures\Megler: installed by Windows's deployment engine.
         appPackage::installCopiedUpdate();
     }
@@ -199,10 +277,40 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
     /// package hands over to install, an app a launcher starts.
     void OnActivated(IActivatedEventArgs const& args) {
         shellLog::write(format("app: activated (kind %d)", int(args.Kind())));
+        if (busyInBackground()) return;
         appPackage::probeDeployment("activated");
         ensureContent();
         activate();
         if (args.Kind() == ActivationKind::Protocol && shell_) shell_->openLink(args.as<ProtocolActivatedEventArgs>().Uri());
+    }
+
+    /// A background task of the package's, run in this process (Windows 10 1607's single-process model): an Android app's
+    /// card emulation, a reader's APDUs (player/NfcHost.h, docs/NFC.md). No window is made for it.
+    /// And another package of Megler's that starts this one out of sight for a request of its app's (player/PlayService.h): the
+    /// Play Store for an app's licence check.
+    void OnBackgroundActivated(winrt::Windows::ApplicationModel::Activation::BackgroundActivatedEventArgs const& args) {
+        if (playService::backgroundActivated(args.TaskInstance())) return;
+        if (!NfcHost::backgroundActivated(args.TaskInstance())) shellLog::write("app: a background task of no kind known here");
+    }
+
+    /// Opened by its user while its app runs here with no window for another app's request (player/PlayService.h): a line says
+    /// so, and the app is started again, shown, once that is over (its run here has no screen to give). True then.
+    bool busyInBackground() {
+        if (!playService::headless()) return false;
+        try {
+            using namespace winrt::Windows::UI::Xaml::Controls;
+            TextBlock text;
+            text.Text(hs(i18n::t("app.busyInBackground")));
+            text.TextWrapping(TextWrapping::Wrap);
+            text.Margin(ThicknessHelper::FromUniformLength(24));
+            text.VerticalAlignment(VerticalAlignment::Center);
+            Window::Current().Content(text);
+            Window::Current().Activate();
+        } catch (...) {
+            shellLog::writeNow("app: the window could not say the app is busy: " + describe(std::current_exception()));
+        }
+        playService::launchedWhileHeadless();
+        return true;
     }
 
     /// An APK (or a bundle) opened in Megler from the phone's file manager or another app (Package.appxmanifest, the
@@ -257,7 +365,7 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         try {
             using namespace winrt::Windows::UI::Xaml::Controls;
             TextBlock text;
-            text.Text(hs("Megler could not start: " + startFailure_ + "\n\nIts log, megler.log in Megler's LocalState folder, says more."));
+            text.Text(hs(i18n::t("app.startFailed", {{"why", startFailure_}})));
             text.TextWrapping(TextWrapping::Wrap);
             text.Margin(ThicknessHelper::FromUniformLength(24));
             text.VerticalAlignment(VerticalAlignment::Center);
@@ -280,12 +388,23 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         }
     }
 
-    void ensureContent() {
-        if (contentMade_) return;
-        contentMade_ = true;
+    /// The settings, Megler's language, the core and the library: what the screens and a run need, and a run without a window
+    /// too (player/PlayService.h). Once.
+    void ensureCore() {
+        std::call_once(coreMade_, [this] { makeCore(); });
+    }
+
+    void makeCore() {
         // The folder of the flag files (core: mg_flag; ui/UiShots.h): the Device Portal puts files into a folder, but makes none.
         files::makeDirectories(platform::localStateDirectory() + L"\\flags");
         startStep("reading the settings", [] { settings::load(platform::localStateDirectory(), appPackage::sharedFolder(), appPackage::single().package); });
+        // Megler's own language, as Settings choose it (shell/Text.h): before any screen is made.
+        i18n::choose(settings::get(settings::uiLanguage, ""));
+        shellLog::write("ui: Megler's texts in " + i18n::language() + " (Windows' languages: " + [] {
+            std::string all;
+            for (const std::string& tag : i18n::windowsLanguages()) all += (all.empty() ? "" : ", ") + tag;
+            return all.empty() ? std::string("none said") : all;
+        }() + (settings::get(settings::uiLanguage, "").empty() ? ")" : "; Settings: " + settings::get(settings::uiLanguage, "") + ")"));
         // The core, before any screen asks it anything. Its answer -- can
         // Android code run here -- is in the log and on the screens.
         startStep("starting the core", [] { platform::initializeCore(); });
@@ -293,6 +412,12 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         // (Apps' names are read in the phone's language.)
         startStep("telling the core the phone's language", [] { phoneState::tellLocale(); });
         startStep("reading the library", [] { Library::instance().load(); });
+    }
+
+    void ensureContent() {
+        if (contentMade_) return;
+        contentMade_ = true;
+        ensureCore();
 
         startStep("setting the window's bounds", [] {
             using winrt::Windows::UI::ViewManagement::ApplicationView;
@@ -328,6 +453,8 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         // What a running app hears of the window (player/Session.h).
         window.VisibilityChanged([](auto&&, winrt::Windows::UI::Core::VisibilityChangedEventArgs const& e) {
             shellLog::write(e.Visible() ? "app: visible" : "app: no longer visible");
+            // (Shown again: an extended execution session Windows took back is asked for again, for whoever still wants one.)
+            extendedExecution::setVisible(e.Visible());
             session::setVisible(e.Visible());
         });
         window.Activated([](auto&&, winrt::Windows::UI::Core::WindowActivatedEventArgs const& e) {
@@ -360,22 +487,11 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         requestExtendedExecution();
     }
 
-    winrt::fire_and_forget requestExtendedExecution() {
-        using namespace winrt::Windows::ApplicationModel::ExtendedExecution;
-        try {
-            extendedExecution_ = ExtendedExecutionSession();
-            extendedExecution_.Reason(ExtendedExecutionReason::Unspecified);
-            extendedExecution_.Description(L"Megler device checks");
-            extendedExecution_.Revoked([](auto&&, ExtendedExecutionRevokedEventArgs const& e) {
-                shellLog::write(std::string("auto run: background execution revoked (") +
-                                (e.Reason() == ExtendedExecutionRevokedReason::Resumed ? "resumed" : "system policy") + ")");
-            });
-            ExtendedExecutionResult result = co_await extendedExecution_.RequestExtensionAsync();
-            shellLog::write(std::string("auto run: background execution ") +
-                            (result == ExtendedExecutionResult::Allowed ? "allowed" : "denied"));
-        } catch (const hresult_error& e) {
-            shellLog::write("auto run: background execution unavailable: " + narrow(e.message()));
-        }
+    void requestExtendedExecution() {
+        // (The process's one session, which Megler's own work and a Java app's Keeps Running may want too: shell/ExtendedExecution.h.)
+        extendedExecution::want(extendedExecution::Holder::checks, "the auto run's checks", [](bool resumed) {
+            shellLog::write(std::string("auto run: background execution revoked (") + (resumed ? "resumed" : "system policy") + ")");
+        });
     }
 
     // IXamlMetadataProvider: no custom XAML types.

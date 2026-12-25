@@ -4,12 +4,12 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PictureInPictureUiState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.PictureInPictureUiState.class);
     public PictureInPictureUiState(boolean p0) {}
     public int describeContents() { return 0; }
     public boolean isStashed() { return (meglerProps.get("Stashed") instanceof Boolean ? (Boolean) meglerProps.get("Stashed") : false); }
     public boolean isTransitioningToPip() { return (meglerProps.get("TransitioningToPip") instanceof Boolean ? (Boolean) meglerProps.get("TransitioningToPip") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PictureInPictureUiState() { this((boolean) false); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

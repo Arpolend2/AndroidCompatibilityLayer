@@ -1,0 +1,56 @@
+From 6a3d988d65fac4459e0025674d6dbca94d6c490b Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 15:56:21 +0700
+Subject: [PATCH] freedreno/a5xx: enable the autotune clear prediction by
+ default again
+
+The Asphalt 9 out-of-memory crash at 1280x720 that 0056 attributed to
+the prediction was a GPU hang from non-binning GMEM passes (fixed in
+0057; it also happened with the prediction off).  Default it back on;
+FD5_CLEAR_PREDICT=0 or %TEMP%\fd5_clear_predict_off.on disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_draw.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index 8253b19..05da85c 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -229,24 +229,24 @@ fd5_clear_lrz(struct fd_batch *batch, struct fd_resource *zsbuf, double depth)
+    fd5_emit_blit(batch, ring);
+ }
+ 
+-/* Du doan clear theo autotune (0055): MAC DINH TAT - Asphalt 9 o 1280x720
+- * het bo nho GPU (heap 188 -> 968 MB trong ~10 s, 26k suballoc) voi ban co
+- * du doan, chua ro co che. Bat: FD5_CLEAR_PREDICT=1 hoac file
+- * %TEMP%\fd5_clear_predict.on.
++/* Du doan clear theo autotune (0055): MAC DINH BAT lai (0058). Lan "het bo
++ * nho" o 1280 truoc day la do GPU treo (0057), khong phai do du doan.
++ * Tat: FD5_CLEAR_PREDICT=0 hoac file %TEMP%\fd5_clear_predict_off.on.
+  */
+ static bool
+ clear_predict_enabled(void)
+ {
+    static int v = -1;
+    if (v < 0) {
+-      v = debug_get_bool_option("FD5_CLEAR_PREDICT", false);
++      v = debug_get_bool_option("FD5_CLEAR_PREDICT", true);
+ #ifdef _WIN32
+-      if (!v && !getenv("FD5_CLEAR_PREDICT")) {
++      if (v && !getenv("FD5_CLEAR_PREDICT")) {
+          char p[MAX_PATH];
+          DWORD n = GetTempPathA(MAX_PATH, p);
+          if (n && n + 24 < MAX_PATH) {
+-            strcat(p, "fd5_clear_predict.on");
+-            v = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++            strcat(p, "fd5_clear_predict_off.on");
++            if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
++               v = 0;
+          }
+       }
+ #endif
+-- 
+2.35.1.windows.2
+

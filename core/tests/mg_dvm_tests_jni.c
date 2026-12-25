@@ -61,7 +61,7 @@ static MG_HOSTCB void read_thread_env(void *arg)
     *env = result->initial;
 }
 
-static void test_env_per_thread(void)
+static void test_env_per_thread_aurora(void)
 {
     void ***env = (void ***)mg_jni_env();
     void **original = *env;
@@ -77,6 +77,19 @@ static void test_env_per_thread(void)
     CHECK(result.initial == original && result.stable);
     CHECK(mg_jni_env() == env && *env == temporary);
     *env = original;
+}
+
+/* Another thread's notify of the object the test thread waits on: once the wait has let go of its monitor (mg_dvm_tests_jni's monitors). */
+static mg_jobj *volatile g_notify_on;
+static volatile u32 g_notifier_id;     /* its id as the host gives it to the thread itself (mg_thread_id has none on POSIX) */
+static MG_HOSTCB void notifier_main(void *arg)
+{
+    (void)arg;
+    g_notifier_id = mg_thread_self_id();
+    mg_sleep_ns(50000000ull);
+    mg_dvm_monitor_enter(g_notify_on);
+    mg_dvm_monitor_notify(g_notify_on, true);
+    mg_dvm_monitor_exit(g_notify_on);
 }
 
 static void test_env(void)
@@ -243,6 +256,24 @@ static void test_env(void)
 
     /* monitors */
     CHECK_INT(J(217, i32 (*)(ENV, mg_jobj *))(E, rect), 0);
+    /*
+     * A wait() says, for the main thread's profile, the class of what it waits on, and whose notify ended it: none when its
+     * time ran out, the notifying thread's when one woke it (mg_java.c, hot_waits_say).
+     */
+    {
+        mg_dvm_thread *self = mg_dvm_self();
+        mg_thread *th;
+        CHECK(mg_dvm_monitor_wait(rect, 1));
+        CHECK(self->waiting_cls == mg_dvm_class_of(rect) && self->woken_by == 0);
+        g_notify_on = rect;
+        th = mg_thread_start(notifier_main, NULL, (size_t)64 << 10, "notifier");
+        CHECK(th != NULL);
+        if (th) {
+            CHECK(mg_dvm_monitor_wait(rect, 5000));
+            CHECK_INT(self->woken_by, g_notifier_id);
+            mg_thread_join(th);
+        }
+    }
     CHECK(mg_dvm_monitor_notify(rect, false));                                                 /* only the owner may */
     CHECK_INT(J(218, i32 (*)(ENV, mg_jobj *))(E, rect), 0);
     CHECK_INT(J(218, i32 (*)(ENV, mg_jobj *))(E, rect), -1);
@@ -349,6 +380,78 @@ static void test_guarded_call(void)
 
 /* Wherever guest code runs: the library is the build's own ABI's (tools/build-guest.sh <abi>). */
 #if MG_GUEST_CODE
+/*
+ * What JNI costs native code, call by call (guest/t_jni.c, g_bench): each kind run in a loop of the guest library's long
+ * enough to take 20 ms or more, less the loop's own time, as nanoseconds a call; and a native method called from bytecode,
+ * less a static method of bytecode called the same way. Printed, not checked (the numbers are the machine's; under qemu
+ * only their proportions say anything), but every kind must come back with its sum: no kind fails.
+ */
+static const char *const k_bench_kinds[] = {
+    "the loop", "GetObjectClass+DeleteLocalRef", "FindClass+DeleteLocalRef", "GetMethodID", "GetStaticMethodID", "GetFieldID",
+    "CallIntMethod", "CallStaticIntMethod", "CallVoidMethod", "NewObject+DeleteLocalRef", "AllocObject+DeleteLocalRef",
+    "Get+SetIntField", "Set+GetObjectField+DeleteLocalRef", "NewIntArray+DeleteLocalRef", "Set+GetIntArrayRegion",
+    "Get+ReleasePrimitiveArrayCritical", "New+DeleteGlobalRef", "New+DeleteWeakGlobalRef", "New+DeleteLocalRef",
+    "Push+PopLocalFrame", "NewStringUTF+DeleteLocalRef", "Get+ReleaseStringUTFChars", "GetStringLength+GetStringRegion",
+    "ExceptionCheck", "IsInstanceOf", "IsSameObject", "MonitorEnter+Exit", "malloc(48)+free", "malloc(1000)+free",
+};
+
+/* The ns one run of `n` takes, n made larger until a run takes 20 ms; *n_out the n run. */
+static u64 bench_run(const char *cls, const char *name, const char *sig, int kind, bool with_kind, int *n_out, i64 *result)
+{
+    int n = 64;
+    for (;;) {
+        u64 t0, dt;
+        mg_jvalue r;
+        A[0].i = with_kind ? kind : n;
+        A[1].i = n;
+        t0 = mg_time_monotonic_ns();
+        r = call(cls, name, sig);
+        dt = mg_time_monotonic_ns() - t0;
+        *result = with_kind ? r.j : r.i;
+        if (dt >= 20000000ull || n >= (1 << 22) || (with_kind && *result < 0)) {
+            *n_out = n;
+            return dt;
+        }
+        n *= dt < 2000000ull ? 8 : 2;
+    }
+}
+
+static void bench_jni(void)
+{
+    char line[1600];
+    size_t at = 0;
+    double base = 0, per;
+    int kind, n, failed = 0;
+    i64 r;
+    u64 dt, dt2;
+    say("what JNI costs native code, ns a call (the loop's own time taken away)");
+    for (kind = 0; kind < (int)MG_COUNT(k_bench_kinds); kind++) {
+        dt = bench_run("t/Guest", "bench", "(II)J", kind, true, &n, &r);
+        if (r < 0 || *thrown()) {
+            say("  %s: failed (%lld, %s)", k_bench_kinds[kind], (long long)r, thrown());
+            mg_dvm_clear_pending();
+            failed++;
+            continue;
+        }
+        per = (double)dt / n;
+        if (!kind) {
+            base = per;
+            continue;
+        }
+        at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%s %.0f", at ? ", " : "", k_bench_kinds[kind], per > base ? per - base : 0.0);
+        if (at > 1200) {
+            say("  %s", line);
+            at = 0;
+        }
+    }
+    if (at) say("  %s", line);
+    CHECK_INT(failed, 0);
+    dt = bench_run("t/Guest", "nativeLoop", "(I)I", 0, false, &n, &r);
+    per = (double)dt / n;
+    dt2 = bench_run("t/Guest", "javaLoop", "(I)I", 0, false, &n, &r);
+    say("  a static native method called from bytecode: %.0f ns a call, a static method of bytecode %.0f", per, (double)dt2 / n);
+}
+
 static void test_guest_natives(const char *guest_dir)
 {
     mg_lib *lib;
@@ -365,7 +468,7 @@ static void test_guest_natives(const char *guest_dir)
     onload = mg_ld_sym(lib, "JNI_OnLoad");
     CHECK(onload != NULL);
     if (!onload) return;
-    /* It registers eleven methods and a twelfth the class does not have, which is said and not fatal. */
+    /* It registers twelve methods and a thirteenth the class does not have, which is said and not fatal. */
     CHECK_INT(MG_GFN(i32 (*)(void *, void *), onload)(mg_jni_vm(), NULL), 0x10006);
     CHECK_STR(thrown(), "");
 
@@ -421,6 +524,64 @@ static void test_guest_natives(const char *guest_dir)
     CHECK_STR(thrown(), "");
     CHECK_INT(vcall(g, "locked", "()I").i, 0);
     CHECK_STR(thrown(), "");
+
+    /*
+     * The main thread's census of its native methods (mg_java.c, hot_native): the calling thread counts the JNI calls its
+     * native code makes, by kind, and its mallocs and frees, and is in none of them once the method has returned.
+     */
+    {
+        mg_dvm_thread *self = mg_dvm_self();
+        u32 objects = self->jni_calls[DVM_JNI_NEW_OBJECT], ids = self->jni_calls[DVM_JNI_IDS], refs = self->jni_calls[DVM_JNI_REF];
+        u32 mallocs = self->mallocs, frees = self->frees;
+        A[0].i = 9;                    /* B_NEW_OBJECT */
+        A[1].i = 10;
+        CHECK(call("t/Guest", "bench", "(II)J").j == 10);
+        /* (Its own NewObject before the loop, and the loop's ten; GetMethodID and GetFieldID before it; a DeleteLocalRef each.) */
+        CHECK_INT(self->jni_calls[DVM_JNI_NEW_OBJECT] - objects, 11);
+        CHECK_INT(self->jni_calls[DVM_JNI_IDS] - ids, 6);
+        CHECK(self->jni_calls[DVM_JNI_REF] - refs >= 13);
+        A[0].i = 27;                   /* B_MALLOC_SMALL */
+        A[1].i = 5;
+        CHECK(call("t/Guest", "bench", "(II)J").j == 5);
+        CHECK(self->mallocs - mallocs >= 5 && self->frees - frees >= 5);
+        CHECK_INT(self->jni_kind, DVM_JNI_NONE);
+        CHECK_INT(self->in_malloc, 0);
+    }
+    bench_jni();
+}
+
+/*
+ * A library loaded by Java whose JNI_OnLoad is in a library it needs: Microsoft OneDrive's libcore.so has none, and the
+ * libQt.so it needs has the one that keeps the JavaVM, which libcore.so then reads. ART finds JNI_OnLoad with
+ * dlsym(handle), which looks in the library and then in what it needs; while only a library's own was run here, OneDrive
+ * ended at every start ("JavaVM can't be null for XpJniEnv"). libt_onload.so needs libt_onload_dep.so (guest/t_onload.c).
+ */
+static void test_onload_of_needed(void)
+{
+    mg_lib *lib, *dep;
+    void *vm_of, *calls_of;
+    say("JNI_OnLoad of a library that the one Java loads needs");
+    CHECK(mg_dvm_load_library("libt_onload.so"));
+    CHECK_STR(thrown(), "");
+    lib = mg_ld_find_lib("libt_onload.so");
+    dep = mg_ld_find_lib("libt_onload_dep.so");
+    CHECK(lib && dep && lib != dep);
+    if (!lib || !dep) return;
+    CHECK(mg_ld_sym(lib, "JNI_OnLoad") == NULL && mg_ld_sym(dep, "JNI_OnLoad") != NULL);
+    vm_of = mg_ld_sym(lib, "t_onload_vm");
+    calls_of = mg_ld_sym(lib, "t_onload_calls");
+    CHECK(vm_of && calls_of);
+    if (!vm_of || !calls_of) return;
+    /* The needed library's JNI_OnLoad has run, once, with the JavaVM. */
+    CHECK(MG_GFN(void *(*)(void), vm_of)() == mg_jni_vm());
+    CHECK_INT(MG_GFN(int (*)(void), calls_of)(), 1);
+    /* Loaded by Java already: nothing is run again. */
+    CHECK(mg_dvm_load_library("libt_onload.so"));
+    CHECK_INT(MG_GFN(int (*)(void), calls_of)(), 1);
+    /* The needed one, which Java has not loaded itself yet: its JNI_OnLoad runs for it too, as ART's does. */
+    CHECK(mg_dvm_load_library("libt_onload_dep.so"));
+    CHECK_INT(MG_GFN(int (*)(void), calls_of)(), 2);
+    CHECK_STR(thrown(), "");
 }
 #endif
 
@@ -431,7 +592,7 @@ static void test_guest_natives(const char *guest_dir)
  * The d8 program's DEX file (mg_dvm_tests_d8.c) in a scope of its own, while the app's has none of its classes: its
  * exception Main$Oops is then of that scope alone, as GmsCore's is.
  */
-static mg_dvm_class *g_scoped;
+static mg_dvm_class *g_scoped;        /* d8t/Main$Oops of scope 13, once test_scoped_throw has found it */
 
 static void test_scoped_throw(const char *fixtures)
 {
@@ -533,18 +694,183 @@ static void test_known_lookups_without_lock(void)
     for (i = 0; i < 4; i++) CHECK(names[i] && names[i] == names[0]);
 }
 
+/*
+ * What native code asks again and again, while another thread holds the runtime's lock as a thread loading a class holds it:
+ * a class found before, method and field IDs asked for before, an int[] and an array of a class made before -- none waits
+ * for the lock (mg_jni.c: known_class, known_method, known_field, g_prim_arrays, mg_dvm_class.array_of). Each took the lock
+ * once or twice, and Facebook's main thread makes 15000 native calls a frame as its feed scrolls (0.1.0.878), beside a
+ * hundred threads that load classes.
+ */
+static volatile i32 g_lock_held, g_lock_hold_ms;
+static MG_HOSTCB void runtime_lock_holder(void *arg)
+{
+    (void)arg;
+    mg_dvm_lock();
+    mg_atomic_xchg(&g_lock_held, 1);
+    mg_sleep_ns((u64)g_lock_hold_ms * 1000000ull);
+    mg_dvm_unlock();
+    mg_atomic_xchg(&g_lock_held, 2);
+}
+
+static void test_lookups_beside_runtime_lock(void)
+{
+    mg_jobj *rect_c = find("t/Rect"), *arr, *objs;
+    mg_dvm_class *ints, *rects;
+    void *area, *w;
+    mg_thread *t;
+    u64 t0, waited;
+    int i, wrong = 0;
+    say("JNI lookups made before do not wait for the runtime's lock");
+    area = method(rect_c, "area", "()I");
+    w = field(rect_c, "w", "I");
+    CHECK(rect_c && area && w);
+    if (!rect_c || !area || !w) return;
+    arr = J(179, mg_jobj *(*)(ENV, i32))(E, 2);                                                      /* NewIntArray, once */
+    objs = J(172, mg_jobj *(*)(ENV, i32, mg_jobj *, mg_jobj *))(E, 2, rect_c, NULL);                 /* NewObjectArray, once */
+    CHECK(arr && objs);
+    if (!arr || !objs) return;
+    ints = mg_dvm_class_of(arr);
+    rects = mg_dvm_class_of(objs);
+    CHECK(rects->component == mg_dvm_mirror_class(rect_c));
+    /* (A collection, which takes the lock, not due during the rounds: one now.) */
+    mg_dvm_gc("the JNI lookups' test", NULL);
+    g_lock_held = 0;
+    g_lock_hold_ms = 600;
+    t = mg_thread_start(runtime_lock_holder, NULL, 128 * 1024, "lock-holder");
+    CHECK(t != NULL);
+    if (!t) return;
+    while (!g_lock_held) mg_sleep_ns(1000000ull);
+    t0 = mg_time_monotonic_ns();
+    for (i = 0; i < 100; i++) {
+        wrong += method(rect_c, "area", "()I") != area;
+        wrong += field(rect_c, "w", "I") != w;
+        wrong += find("t/Rect") != rect_c;
+        arr = J(179, mg_jobj *(*)(ENV, i32))(E, 4);
+        objs = J(172, mg_jobj *(*)(ENV, i32, mg_jobj *, mg_jobj *))(E, 3, rect_c, NULL);
+        wrong += !arr || mg_dvm_class_of(arr) != ints || mg_dvm_array_length(arr) != 4;
+        wrong += !objs || mg_dvm_class_of(objs) != rects || mg_dvm_array_length(objs) != 3;
+    }
+    waited = mg_time_monotonic_ns() - t0;
+    /* (Still held when they were done: none of them waited for it.) */
+    CHECK_INT(g_lock_held, 1);
+    CHECK_INT(wrong, 0);
+    say("  100 rounds of five while the lock was held: %.2f ms", (double)waited / 1e6);
+    mg_thread_join(t);
+    CHECK(!check());
+}
+
+/*
+ * And the runtime's own lookups the layer's natives make, by name: an array class (pollInput's int[], String.toCharArray's
+ * char[], CharsetUtils.toUtf8Bytes's byte[]), a class and a descriptor linked before, a name interned before (a field by its
+ * name: Reference.clearReferent), a class of a service's scope found before (ServiceClassLoader.findClassNative) -- none
+ * waits for the runtime's lock (mg_dvm_class.c: known_class, intern_known). Each took it every time, and Facebook's main
+ * thread waited there while its pool threads linked classes (0.1.0.881).
+ */
+static void test_runtime_lookups_beside_lock(void)
+{
+    mg_jobj *rect_c = find("t/Rect"), *o, *a;
+    mg_dvm_class *rect, *ints, *chars, *object;
+    const char *referent = mg_dvm_intern("referent"), *w = mg_dvm_intern("w");
+    mg_jvalue v;
+    mg_thread *t;
+    u64 t0, waited;
+    int i, wrong = 0;
+    say("the runtime's lookups by name of what was found before do not wait for its lock");
+    CHECK(rect_c != NULL);
+    if (!rect_c) return;
+    rect = mg_dvm_mirror_class(rect_c);
+    ints = mg_dvm_find_class("[I");
+    chars = mg_dvm_find_class_desc("[C");
+    object = mg_dvm_find_class_desc("Ljava/lang/Object;");
+    o = mg_dvm_alloc_object(rect);
+    CHECK(rect && ints && chars && object && o);
+    if (!rect || !ints || !chars || !object || !o) return;
+    if (g_scoped) CHECK(mg_dvm_find_class_scope("d8t/Main$Oops", 13) == g_scoped && mg_dvm_class_exists_scope("d8t/Main$Oops", 13));
+    mg_dvm_gc("the runtime lookups' test", NULL);
+    g_lock_held = 0;
+    g_lock_hold_ms = 600;
+    t = mg_thread_start(runtime_lock_holder, NULL, 128 * 1024, "lock-holder");
+    CHECK(t != NULL);
+    if (!t) return;
+    while (!g_lock_held) mg_sleep_ns(1000000ull);
+    t0 = mg_time_monotonic_ns();
+    for (i = 0; i < 100; i++) {
+        wrong += mg_dvm_find_class("[I") != ints;
+        wrong += mg_dvm_find_class("t/Rect") != rect;
+        wrong += mg_dvm_find_class_desc("[C") != chars;
+        wrong += mg_dvm_find_class_desc("Ljava/lang/Object;") != object;
+        wrong += !mg_dvm_class_exists("t/Rect");
+        wrong += mg_dvm_intern("referent") != referent || mg_dvm_intern("w") != w;
+        v.j = 0;
+        v.i = i;
+        wrong += !mg_dvm_set_field(o, "w", v);
+        v.i = -1;
+        wrong += !mg_dvm_get_field(o, "w", &v) || v.i != i;
+        a = mg_dvm_new_array("[C", 5);
+        wrong += !a || mg_dvm_class_of(a) != chars || mg_dvm_array_length(a) != 5;
+        if (g_scoped) {
+            wrong += mg_dvm_find_class_scope("d8t/Main$Oops", 13) != g_scoped;
+            wrong += !mg_dvm_class_exists_scope("d8t/Main$Oops", 13);
+        }
+    }
+    waited = mg_time_monotonic_ns() - t0;
+    CHECK_INT(g_lock_held, 1);
+    CHECK_INT(wrong, 0);
+    say("  100 rounds of %d while the lock was held: %.2f ms", g_scoped ? 12 : 10, (double)waited / 1e6);
+    mg_thread_join(t);
+    CHECK(!mg_dvm_pending());
+}
+
+/*
+ * Each thread its own JNIEnv, as ART's: a table native code puts in its thread's JNIEnv is that thread's alone. Chrome 158
+ * puts one in with its own FindClass, which then calls the FindClass of the table it replaced, kept for its thread; with
+ * one JNIEnv for the process, Google Play services' threads in Chrome's process had its table too and ended Chrome.
+ */
+typedef struct other_env {
+    void *env, *table;
+} other_env;
+static MG_HOSTCB void env_of_other_thread(void *arg)
+{
+    other_env *o = (other_env *)arg;
+    o->env = mg_jni_env();
+    o->table = *(void **)o->env;
+}
+static void test_env_per_thread(void)
+{
+    static void *replaced[240];
+    void *env = mg_jni_env(), *table = *(void **)env;
+    other_env o;
+    mg_thread *t;
+    say("each thread its own JNIEnv: a table put in one is that thread's alone");
+    CHECK(env == mg_jni_env() && table != NULL);
+    memcpy(replaced, table, sizeof(replaced));
+    *(void **)env = replaced;
+    o.env = o.table = NULL;
+    t = mg_thread_start(env_of_other_thread, &o, 256 * 1024, "jni-env");
+    CHECK(t != NULL);
+    if (t) mg_thread_join(t);
+    CHECK(o.env != NULL && o.env != env && o.table == table);
+    CHECK(*(void **)mg_jni_env() == (void *)replaced);
+    *(void **)env = table;
+}
+
 void test_jni(const char *guest_dir, const char *fixtures)
 {
-    test_env_per_thread();
+    test_env_per_thread_aurora();
     test_env();
+    test_lookups_beside_runtime_lock();
+    test_env_per_thread();
     if (fixtures) test_scoped_throw(fixtures);
     test_known_lookups_without_lock();
+    test_runtime_lookups_beside_lock();
 #if MG_HOST_ARM32
     test_guarded_call();
 #endif
 #if MG_GUEST_CODE
-    if (guest_dir) test_guest_natives(guest_dir);
-    else say("(no guest libraries were named: native methods in a guest library are not tested)");
+    if (guest_dir) {
+        test_guest_natives(guest_dir);
+        test_onload_of_needed();
+    } else say("(no guest libraries were named: native methods in a guest library are not tested)");
 #else
     (void)guest_dir;
 #endif

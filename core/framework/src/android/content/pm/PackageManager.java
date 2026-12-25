@@ -108,7 +108,8 @@ public class PackageManager {
         if (name == null) return false;
         if (name.startsWith("android.hardware.touchscreen") || name.equals(FEATURE_FAKETOUCH) || name.equals(FEATURE_SCREEN_PORTRAIT) || name.equals(FEATURE_SCREEN_LANDSCAPE)) return true;
         if (name.equals(FEATURE_WIFI) || name.equals(FEATURE_AUDIO_OUTPUT) || name.equals(FEATURE_OPENGLES_EXTENSION_PACK) || name.equals(FEATURE_SENSOR_ACCELEROMETER)) return true;
-        if (name.equals(FEATURE_INPUT_METHODS) || name.equals(FEATURE_GAMEPAD)) return true;
+        if (name.equals(FEATURE_GAMEPAD)) return megler.Native.requestGamepad();
+        if (name.equals(FEATURE_INPUT_METHODS)) return true;
         return false;
     }
     public FeatureInfo[] getSystemAvailableFeatures() { return new FeatureInfo[0]; }

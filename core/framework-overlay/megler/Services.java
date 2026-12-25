@@ -4,10 +4,24 @@
 // a component back until the code it loads after the start is there. And a service stopped from another thread is destroyed
 // on the main thread, as on Android, and a start has its id when it is asked for (postStart). And a service the manifest puts in
 // another process (android:process) is made in that process's class scope, with its Application (megler.Processes). And the
-// services running can be listed (running), for a configuration change they hear (megler.Screen). Destruction uses the
-// system-owned foreground cleanup even when a service omits super.onDestroy(). Everything else is the original's,
-// unchanged unless SharedMicrogClientSession explicitly installs shared bind routing.
-// An installed but disconnected router fails closed; there is no implicit shared startup.
+// services running can be listed (running), for a configuration change they hear (megler.Screen). And a service that is
+// none of the app's own nor Google's is asked of megler.HostedApps, which runs another app's service inside this one (Total
+// Commander's plug-ins): one call where each of bind, unbind, start, stop and stopSelf finds none. And a service an isolated
+// split declares is made by the split's class loader, on the split's context (megler.Splits). And an isolated service bound
+// with an instance name (Context.bindIsolatedService: Chrome's renderers) is made in a process of its own for that name
+// (megler.Processes.instance), its connection told on the executor it was bound with; its last binding going ends that
+// process, as Android kills an isolated process with no service left, and a process that ends tells its connections
+// onServiceDisconnected (died); the WebView package's renderer service (isolated and external: Chromium's renderer in
+// multiprocess mode) is bound so too, in a process of the app's over the WebView's APK (megler.Processes.webView), with or
+// without an instance name. And the services of a process that called exit go with it, their clients told
+// (ended). And Megler's text-to-speech engine, the service of a package of the system's that every app's TextToSpeech binds,
+// is bound first (megler.Speech). And the Play Store's licensing service, which an app binds for Google Play's licence
+// check, is the stand-in megler.PlayLicensing passes the app's checks through to the Play Store the phone has, its
+// connection told once that Play Store has its own service bound (or the bind refused as Android refuses it). And an app's
+// service lives as on Android while it is started or bound: a stop (stopService, stopSelf) ends only its started state, and
+// it is destroyed once nothing is bound to it either; the last client's unbind tells it onUnbind and destroys it when it is
+// not started (destroyIfUnused). And a browser's Custom Tabs connection is Megler's (megler.CustomTabs), never a browser's own
+// service hosted here. Everything else is the original's, unchanged.
 package megler;
 
 import android.app.Service;
@@ -20,7 +34,13 @@ import java.util.HashMap;
 /** The app's own services (started and bound in this process, as on Android) and the system services Megler answers for. */
 public final class Services {
     private static final HashMap<String, Service> sRunning = new HashMap<>();
-    private static final HashMap<ServiceConnection, String> sBound = new HashMap<>();
+    private static final class Bound {
+        final String name;
+        Intent with;
+        boolean called;
+        Bound(String name) { this.name = name; }
+    }
+    private static final HashMap<ServiceConnection, HashMap<String, Bound>> sBound = new HashMap<>();
     private static final java.util.HashSet<String> sStarted = new java.util.HashSet<>();
     private static int sPendingStarts;
     private static volatile SharedMicrogClientRouter sSharedMicrogRouter;
@@ -137,8 +157,8 @@ public final class Services {
     }
     /** Started services and app-owned bindings; excludes services created only to run a job. */
     public static boolean hasBackgroundWork() {
-        synchronized (sStarted) { if (!sStarted.isEmpty() || sPendingStarts != 0) return true; }
-        synchronized (sBound) { if (!sBound.isEmpty()) return true; }
+        synchronized (sRunning) { if (!sStarted.isEmpty() || sPendingStarts != 0 || !sBound.isEmpty()) return true; }
+        synchronized (sIsolated) { if (!sIsolated.isEmpty() || !sPendingIsolated.isEmpty()) return true; }
         return HostedApps.hasBackgroundWork();
     }
     private static Manifest.Component find(Intent i) {
@@ -153,8 +173,14 @@ public final class Services {
         if (s == null) {
             Processes.Scope process = Processes.of(c);
             if (process != null) {
-                s = (Service) process.classLoader().loadClass(c.name).getDeclaredConstructor().newInstance();
-                s.meglerAttach(process.application());
+                // (made and created with its process's loader the thread's context class loader: Processes.InScope)
+                try (Processes.InScope in = new Processes.InScope(process.classLoader())) {
+                    s = (Service) process.classLoader().loadClass(c.name).getDeclaredConstructor().newInstance();
+                    s.meglerAttach(process.application());
+                    synchronized (sRunning) { sRunning.put(c.name, s); }
+                    s.onCreate();
+                }
+                return s;
             } else {
                 ClassLoader loader = Splits.loaderOf(c);
                 s = AppRunner.componentFactory().instantiateService(loader, c.name, null);
@@ -194,33 +220,39 @@ public final class Services {
             if (completion != null) completion.finished(false);
             return completion == null ? HostedApps.start(from, i) : null;
         }
-        synchronized (sStarted) { sPendingStarts++; }
+        synchronized (sRunning) { sPendingStarts++; }
         AppRunner.backgroundWorkChanged();
         try {
             postStart(sLastStart, c.name, id -> {
-                synchronized (sStarted) { sStarted.add(c.name); }
+                synchronized (sRunning) { sStarted.add(c.name); }
                 boolean success = false;
                 try {
                     Service s = create(c);
-                    s.onStartCommand(Processes.forLoader(i, s.getClass().getClassLoader()), 0, id);
+                    try (Processes.InScope in = new Processes.InScope(s.getClass().getClassLoader())) {
+                        s.onStartCommand(Processes.forLoader(i, s.getClass().getClassLoader()), 0, id);
+                    }
                     success = true;
                 }
                 catch (Processes.Exited e) {
-                    synchronized (sStarted) { sStarted.remove(c.name); }
+                    synchronized (sRunning) { sStarted.remove(c.name); }
                     throw e;
                 }
+                catch (Processes.Ended e) {
+                    synchronized (sRunning) { sStarted.remove(c.name); }
+                    android.util.Log.w("Megler", "service " + c.name + " not started: " + e.getMessage());
+                }
                 catch (Throwable t) {
-                    synchronized (sStarted) { sStarted.remove(c.name); }
+                    synchronized (sRunning) { sStarted.remove(c.name); }
                     android.util.Log.e("Megler", "service " + c.name + " failed", t);
                 }
                 finally {
-                    synchronized (sStarted) { sPendingStarts--; }
+                    synchronized (sRunning) { sPendingStarts--; }
                     AppRunner.backgroundWorkChanged();
                     if (completion != null) completion.finished(success);
                 }
             });
         } catch (RuntimeException | Error failure) {
-            synchronized (sStarted) { sPendingStarts--; }
+            synchronized (sRunning) { sPendingStarts--; }
             AppRunner.backgroundWorkChanged();
             throw failure;
         }
@@ -260,18 +292,46 @@ public final class Services {
         if (MicroG.stop(i)) return true;
         Manifest.Component c = find(i);
         if (c == null) return HostedApps.stop(i);
-        if (!sRunning.containsKey(c.name)) return false;
-        MicroG.onMain(() -> {
-            Service s;
-            synchronized (sRunning) { s = sRunning.remove(c.name); }
-            synchronized (sStarted) { sStarted.remove(c.name); }
-            if (s != null) s.meglerDestroy();
-            AppRunner.backgroundWorkChanged();
-        });
+        synchronized (sRunning) { if (!sRunning.containsKey(c.name)) return false; }
+        MicroG.onMain(() -> { synchronized (sRunning) { sStarted.remove(c.name); } destroyIfUnused(c.name); });
         return true;
+    }
+    /*
+     * The service of that name destroyed when it is neither started nor bound, as Android's activity manager decides it (main
+     * thread). Fennec's Gecko child service calls stopSelf in its own onBind, to go as soon as the browser lets go of it:
+     * destroyed at once, it ended its process (System.exit in onDestroy) right after the browser had bound it (issue #32).
+     */
+    /* A binding that never connected: it keeps nothing alive. */
+    private static boolean bound(String name) {
+        for (HashMap<String, Bound> bindings : sBound.values()) if (bindings.containsKey(name)) return true;
+        return false;
+    }
+    private static boolean current(ServiceConnection conn, Bound binding) {
+        HashMap<String, Bound> bindings = sBound.get(conn);
+        return bindings != null && bindings.get(binding.name) == binding;
+    }
+    private static void forget(ServiceConnection conn, Bound binding) {
+        synchronized (sRunning) {
+            if (current(conn, binding)) {
+                HashMap<String, Bound> bindings = sBound.get(conn);
+                bindings.remove(binding.name);
+                if (bindings.isEmpty()) sBound.remove(conn);
+            }
+        }
+        AppRunner.backgroundWorkChanged();
+    }
+    private static void destroyIfUnused(String name) {
+        Service s;
+        synchronized (sRunning) {
+            if (sStarted.contains(name) || bound(name)) return;
+            s = sRunning.remove(name);
+        }
+        try { if (s != null) s.meglerDestroy(); }
+        finally { AppRunner.backgroundWorkChanged(); }
     }
     /** Service.stopSelfResult: true when the service stops, false when a later start keeps it or it is not running. */
     public static boolean stopSelf(Service s, int id) {
+        // (Another app's service hosted here is asked first: MicroG.stopSelf reads Google Play services to answer.)
         int hosted = HostedApps.stopSelf(s, id);
         if (hosted < 0) hosted = MicroG.stopSelf(s, id);
         if (hosted >= 0) return hosted > 0;
@@ -281,18 +341,21 @@ public final class Services {
         final String name = k;
         return postStop(sLastStart, name, id, () -> {
             boolean still;
-            synchronized (sRunning) { still = sRunning.get(name) == s; if (still) sRunning.remove(name); }
-            if (still) synchronized (sStarted) { sStarted.remove(name); }
-            if (still) s.meglerDestroy();
-            AppRunner.backgroundWorkChanged();
+            synchronized (sRunning) { still = sRunning.get(name) == s; if (still) sStarted.remove(name); }
+            if (still) destroyIfUnused(name);
         });
     }
     public static boolean bind(Context from, Intent i, ServiceConnection conn) {
         SharedMicrogClientRouter shared = sharedRouter(i);
         if (shared != null) return shared.bind(i, conn);
-        // (the text-to-speech engine, a system package's service made in this process: megler.Speech, upstream 5367b12d)
+        // (Megler's text-to-speech engine, a system package's service made in this process: megler.Speech)
         if (Speech.bind(from, i, conn)) return true;
+        // (a service of another app's process, over a channel to it: megler.Ipc, the flag ipc-bind-<its package>)
+        if (Ipc.routes(i)) return Ipc.bind(from, i, conn);
         if (MicroG.bind(from, i, conn)) return true;
+        // (the Play Store's licensing service, whose checks go to the Play Store the phone has: megler.PlayLicensing)
+        Boolean licensing = PlayLicensing.bind(from, i, conn);
+        if (licensing != null) return licensing;
         final IBinder play = PlayStore.bind(i);
         if (play != null) {
             final ComponentName cn = new ComponentName(GooglePackages.VENDING, i.getAction());
@@ -300,31 +363,282 @@ public final class Services {
             return true;
         }
         Manifest.Component c = find(i);
+        // (a browser's Custom Tabs connection, Megler's: megler.CustomTabs)
+        if (c == null && CustomTabs.bind(from, i, conn)) return true;
         if (c == null) return HostedApps.bind(from, i, conn);
-        new Handler(Looper.getMainLooper()).post(() -> {
+        final Bound binding = new Bound(c.name);
+        synchronized (sRunning) {
+            HashMap<String, Bound> bindings = sBound.get(conn);
+            if (bindings == null) { bindings = new HashMap<>(); sBound.put(conn, bindings); }
+            if (bindings.containsKey(c.name)) return true;
+            bindings.put(c.name, binding);
+        }
+        AppRunner.backgroundWorkChanged();
+        boolean posted = new Handler(Looper.getMainLooper()).post(() -> {
             try {
+                synchronized (sRunning) { if (!current(conn, binding)) return; }
                 Service s = create(c);
-                IBinder b = s.onBind(Processes.forLoader(i, s.getClass().getClassLoader()));
-                synchronized (sBound) { sBound.put(conn, c.name); }
+                Intent with = Processes.forLoader(i, s.getClass().getClassLoader());
+                boolean cancelled;
+                synchronized (sRunning) {
+                    cancelled = !current(conn, binding);
+                    if (!cancelled) binding.with = with;
+                }
+                if (cancelled) { destroyIfUnused(c.name); return; }
+                IBinder b;
+                try (Processes.InScope in = new Processes.InScope(s.getClass().getClassLoader())) { b = s.onBind(with); }
+                synchronized (sRunning) {
+                    binding.called = true;
+                    if (!current(conn, binding)) return;
+                }
                 AppRunner.backgroundWorkChanged();
                 ComponentName cn = new ComponentName(Native.packageName(), c.name);
                 if (b != null) conn.onServiceConnected(cn, b); else conn.onNullBinding(cn);
             }
             // (its process called exit: megler.Processes.exiting, which the main thread's Looper goes on past)
             catch (Processes.Exited e) { throw e; }
-            catch (Throwable t) { android.util.Log.e("Megler", "binding " + c.name + " failed", t); }
+            // (its process ended as its Application was made, megler.Processes: on Android the binding never connects)
+            catch (Processes.Ended e) {
+                forget(conn, binding); destroyIfUnused(c.name);
+                android.util.Log.w("Megler", "binding " + c.name + " failed: " + e.getMessage());
+            }
+            catch (Throwable t) {
+                forget(conn, binding); destroyIfUnused(c.name);
+                android.util.Log.e("Megler", "binding " + c.name + " failed", t);
+            }
         });
+        if (!posted) {
+            forget(conn, binding);
+            throw new java.util.concurrent.RejectedExecutionException("Service handler rejected bind");
+        }
         return true;
     }
     public static void unbind(ServiceConnection conn) {
         SharedMicrogClientRouter shared = sSharedMicrogRouter;
         if (shared != null && shared.hasBinding(conn)) {
             shared.unbind(conn);
-            return;
         }
-        if (!Speech.unbind(conn) && !MicroG.unbind(conn) && !HostedApps.unbind(conn)) {
-            synchronized (sBound) { sBound.remove(conn); }
+        unbindIsolated(conn);
+        Speech.unbind(conn);
+        Ipc.unbind(conn);
+        MicroG.unbind(conn);
+        PlayLicensing.unbind(conn);
+        CustomTabs.unbind(conn);
+        HostedApps.unbind(conn);
+        final HashMap<String, Bound> removed;
+        synchronized (sRunning) {
+            removed = sBound.remove(conn);
+        }
+        if (removed == null) { AppRunner.backgroundWorkChanged(); return; }
+        MicroG.onMain(() -> {
+            for (Bound binding : removed.values()) {
+                Service s;
+                synchronized (sRunning) { s = bound(binding.name) ? null : sRunning.get(binding.name); }
+                if (s == null) continue;
+                if (binding.called) {
+                    try { s.onUnbind(binding.with != null ? binding.with : new Intent().setComponent(new ComponentName(Native.packageName(), binding.name))); }
+                    catch (Throwable t) { android.util.Log.e("Megler", "onUnbind of " + binding.name + " failed", t); }
+                }
+                destroyIfUnused(binding.name);
+            }
             AppRunner.backgroundWorkChanged();
+        });
+    }
+
+    /* A binding of an isolated service's instance: its process, its service's name, and where its connection is told. */
+    private static final class Isolated {
+        final Processes.Scope process;
+        final ComponentName cn;
+        final java.util.concurrent.Executor executor;
+        /* The service and instance it binds (pendingKey). */
+        final String key;
+        Isolated(Processes.Scope process, ComponentName cn, java.util.concurrent.Executor executor, String key) {
+            this.process = process;
+            this.cn = cn;
+            this.executor = executor;
+            this.key = key;
+        }
+    }
+    private static final HashMap<ServiceConnection, HashMap<String, Isolated>> sIsolated = new HashMap<>();
+    private static final class PendingIsolated {
+        final String key;
+        PendingIsolated(String key) { this.key = key; }
+    }
+    /* The bindings of isolated services asked for and not made yet (bindIsolated makes each on the main thread), by the service
+       and instance each binds; under sIsolated's lock. */
+    private static final HashMap<ServiceConnection, HashMap<String, PendingIsolated>> sPendingIsolated = new HashMap<>();
+
+    private static <T> T isolatedBinding(HashMap<ServiceConnection, HashMap<String, T>> bindings,
+                                         ServiceConnection conn, String key) {
+        HashMap<String, T> byKey = bindings.get(conn);
+        return byKey != null ? byKey.get(key) : null;
+    }
+
+    private static <T> void addIsolatedBinding(HashMap<ServiceConnection, HashMap<String, T>> bindings,
+                                               ServiceConnection conn, String key, T binding) {
+        HashMap<String, T> byKey = bindings.get(conn);
+        if (byKey == null) {
+            byKey = new HashMap<>();
+            bindings.put(conn, byKey);
+        }
+        byKey.put(key, binding);
+    }
+
+    private static <T> void removeIsolatedBinding(HashMap<ServiceConnection, HashMap<String, T>> bindings,
+                                                  ServiceConnection conn, String key, T expected) {
+        HashMap<String, T> byKey = bindings.get(conn);
+        if (byKey == null || byKey.get(key) != expected) return;
+        byKey.remove(key);
+        if (byKey.isEmpty()) bindings.remove(conn);
+    }
+
+    /* Instance creation and this check run on the main thread; teardown must not hold the binding lock. */
+    private static void endIsolatedIfUnused(String key) {
+        synchronized (sIsolated) {
+            for (HashMap<String, PendingIsolated> pending : sPendingIsolated.values()) if (pending.containsKey(key)) return;
+            for (HashMap<String, Isolated> bindings : sIsolated.values()) {
+                Isolated binding = bindings.get(key);
+                if (binding != null && !binding.process.dead) return;
+            }
+        }
+        Processes.Scope process = Processes.existingInstance(key);
+        if (process != null) Processes.end(process, "its last binding went (" + key + ")");
+    }
+
+    private static boolean unbindIsolated(ServiceConnection conn) {
+        final java.util.HashSet<String> keys = new java.util.HashSet<>();
+        synchronized (sIsolated) {
+            HashMap<String, PendingIsolated> pending = sPendingIsolated.remove(conn);
+            HashMap<String, Isolated> bindings = sIsolated.remove(conn);
+            if (pending == null && bindings == null) return false;
+            if (pending != null) keys.addAll(pending.keySet());
+            if (bindings != null) keys.addAll(bindings.keySet());
+        }
+        MicroG.onMain(() -> {
+            try { for (String key : keys) endIsolatedIfUnused(key); }
+            finally { AppRunner.backgroundWorkChanged(); }
+        });
+        return true;
+    }
+
+    /**
+     * Context.bindIsolatedService: the service, isolated (android:isolatedProcess), made in the process of its own for `instance`
+     * (megler.Processes.instance) on the main thread, and bound there; `conn` hears it on `executor` (the main thread's when
+     * null). A service that is not isolated, or another package's, is bound as bindService binds it. False when the app has
+     * no such service.
+     */
+    public static boolean bindIsolated(Context from, Intent i, String instance, java.util.concurrent.Executor executor, ServiceConnection conn) {
+        if (instance == null) throw new NullPointerException("instanceName must not be null");
+        Manifest.Component c = find(i);
+        if (c == null || !c.isolatedProcess) return bind(from, i, conn);
+        return bindIsolated(i, c, instance, executor, conn);
+    }
+
+    /*
+     * An app's isolated service bound as `instance`.
+     */
+    private static boolean bindIsolated(Intent i, Manifest.Component c, String instance,
+                                        java.util.concurrent.Executor executor, ServiceConnection conn) {
+        final java.util.concurrent.Executor run = executor != null ? executor : r -> {
+            if (!new Handler(Looper.getMainLooper()).post(r))
+                throw new java.util.concurrent.RejectedExecutionException("main looper rejected isolated service callback");
+        };
+        final String name = c.name;
+        final ComponentName cn = new ComponentName(Native.packageName(), name);
+        final String key = name + ":" + instance;
+        final PendingIsolated pending = new PendingIsolated(key);
+        synchronized (sIsolated) {
+            Isolated existing = isolatedBinding(sIsolated, conn, key);
+            if (isolatedBinding(sPendingIsolated, conn, key) != null || (existing != null && !existing.process.dead))
+                return true;
+            addIsolatedBinding(sPendingIsolated, conn, key, pending);
+        }
+        AppRunner.backgroundWorkChanged();
+        MicroG.onMain(() -> {
+            try {
+                synchronized (sIsolated) { if (isolatedBinding(sPendingIsolated, conn, key) != pending) return; }
+                Processes.Scope p = Processes.instance(c, instance);
+                if (p == null) return;
+                IBinder b;
+                synchronized (p.services) {
+                  try (Processes.InScope in = new Processes.InScope(p.classLoader())) {
+                    android.app.Service s = p.services.get(name);
+                    if (s == null) {
+                        s = (android.app.Service) p.classLoader().loadClass(name).getDeclaredConstructor().newInstance();
+                        s.meglerAttach(p.application());
+                        p.services.put(name, s);
+                        Processes.keepDefaultHandler(p, s::onCreate);
+                    }
+                    // (onBind once for a service, as Android asks it once and gives every binding that binder.)
+                    if (!p.binders.containsKey(name)) p.binders.put(name, s.onBind(Processes.forLoader(i, p.classLoader())));
+                    b = p.binders.get(name);
+                  }
+                }
+                final Isolated binding = new Isolated(p, cn, run, key);
+                synchronized (sIsolated) {
+                    // (let go of while it was made: nothing to tell)
+                    if (isolatedBinding(sPendingIsolated, conn, key) != pending) return;
+                    removeIsolatedBinding(sPendingIsolated, conn, key, pending);
+                    addIsolatedBinding(sIsolated, conn, key, binding);
+                }
+                AppRunner.backgroundWorkChanged();
+                java.util.concurrent.atomic.AtomicBoolean callbackStarted = new java.util.concurrent.atomic.AtomicBoolean();
+                try {
+                    run.execute(() -> {
+                        callbackStarted.set(true);
+                        synchronized (sIsolated) { if (isolatedBinding(sIsolated, conn, key) != binding) return; }
+                        if (b != null) conn.onServiceConnected(cn, b); else conn.onNullBinding(cn);
+                    });
+                } catch (java.util.concurrent.RejectedExecutionException e) {
+                    if (!callbackStarted.get()) {
+                        synchronized (sIsolated) {
+                            removeIsolatedBinding(sIsolated, conn, key, binding);
+                        }
+                        AppRunner.backgroundWorkChanged();
+                    }
+                    throw e;
+                }
+            }
+            catch (Processes.Ended e) {
+                android.util.Log.w("Megler", "binding " + name + " (" + instance + ") failed: " + e.getMessage());
+            }
+            catch (Throwable t) {
+                android.util.Log.e("Megler", "binding " + name + " (" + instance + ") failed", t);
+            }
+            finally {
+                synchronized (sIsolated) {
+                    removeIsolatedBinding(sPendingIsolated, conn, key, pending);
+                }
+                try { endIsolatedIfUnused(key); }
+                finally { AppRunner.backgroundWorkChanged(); }
+            }
+        });
+        return true;
+    }
+
+    /** An isolated process ended (megler.Processes.end): each connection bound to a service of it hears onServiceDisconnected. */
+    static void died(Processes.Scope process) {
+        java.util.ArrayList<java.util.Map.Entry<ServiceConnection, Isolated>> told = new java.util.ArrayList<>();
+        synchronized (sIsolated) {
+            for (java.util.Map.Entry<ServiceConnection, HashMap<String, Isolated>> e : sIsolated.entrySet())
+                for (Isolated binding : e.getValue().values())
+                    if (binding.process == process)
+                        told.add(new java.util.AbstractMap.SimpleImmutableEntry<>(e.getKey(), binding));
+        }
+        for (java.util.Map.Entry<ServiceConnection, Isolated> e : told) {
+            final ServiceConnection conn = e.getKey();
+            final Isolated b = e.getValue();
+            try {
+                b.executor.execute(() -> {
+                    synchronized (sIsolated) { if (isolatedBinding(sIsolated, conn, b.key) != b) return; }
+                    try { conn.onServiceDisconnected(b.cn); }
+                    catch (Throwable failure) {
+                        android.util.Log.e("Megler", "isolated service disconnection callback failed", failure);
+                    }
+                });
+            } catch (RuntimeException failure) {
+                android.util.Log.e("Megler", "notifying isolated service disconnection failed", failure);
+            }
         }
     }
 
@@ -343,21 +657,28 @@ public final class Services {
             }
         }
         if (gone.isEmpty()) return;
-        synchronized (sStarted) { sStarted.removeAll(gone); }
+        synchronized (sRunning) { sStarted.removeAll(gone); }
         java.util.ArrayList<java.util.Map.Entry<ServiceConnection, String>> told = new java.util.ArrayList<>();
-        synchronized (sBound) {
-            java.util.Iterator<java.util.Map.Entry<ServiceConnection, String>> it = sBound.entrySet().iterator();
+        synchronized (sRunning) {
+            java.util.Iterator<java.util.Map.Entry<ServiceConnection, HashMap<String, Bound>>> it = sBound.entrySet().iterator();
             while (it.hasNext()) {
-                java.util.Map.Entry<ServiceConnection, String> e = it.next();
-                if (!gone.contains(e.getValue())) continue;
-                it.remove();
-                if (!Processes.isOf(e.getKey().getClass().getClassLoader(), p.classLoader())) told.add(e);
+                java.util.Map.Entry<ServiceConnection, HashMap<String, Bound>> e = it.next();
+                for (String name : gone) {
+                    if (e.getValue().remove(name) != null &&
+                            !Processes.isOf(e.getKey().getClass().getClassLoader(), p.classLoader()))
+                        told.add(new java.util.AbstractMap.SimpleImmutableEntry<>(e.getKey(), name));
+                }
+                if (e.getValue().isEmpty()) it.remove();
             }
         }
         for (java.util.Map.Entry<ServiceConnection, String> e : told) {
             ServiceConnection conn = e.getKey();
             ComponentName cn = new ComponentName(Native.packageName(), e.getValue());
             MicroG.onMain(() -> {
+                synchronized (sRunning) {
+                    HashMap<String, Bound> bindings = sBound.get(conn);
+                    if (bindings != null && bindings.containsKey(e.getValue())) return;
+                }
                 try { conn.onServiceDisconnected(cn); }
                 catch (Throwable t) { android.util.Log.e("Megler", "onServiceDisconnected of " + cn.getClassName() + " failed", t); }
             });

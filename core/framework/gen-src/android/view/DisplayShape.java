@@ -4,7 +4,7 @@ package android.view;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DisplayShape implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.DisplayShape.class);
     public static android.view.DisplayShape NONE;
     public java.lang.String mDisplayShapeSpec;
     public static android.view.DisplayShape createDefaultDisplayShape(int p0, int p1, boolean p2) { return new DisplayShape(); }
@@ -16,6 +16,6 @@ public final class DisplayShape implements android.os.Parcelable {
     public android.view.DisplayShape setOffset(int p0, int p1) { return this; }
     public android.view.DisplayShape setRotation(int p0) { meglerProps.put("Rotation", Integer.valueOf(p0)); return this; }
     public android.view.DisplayShape setScale(float p0) { meglerProps.put("Scale", Float.valueOf(p0)); return this; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected DisplayShape() {}
 }

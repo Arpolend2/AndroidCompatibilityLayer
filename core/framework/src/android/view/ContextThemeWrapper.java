@@ -20,8 +20,12 @@ public class ContextThemeWrapper extends android.content.ContextWrapper {
         mOverrideConfiguration = new Configuration(c);
     }
     public Configuration getOverrideConfiguration() { return mOverrideConfiguration; }
-    @Override public android.content.res.AssetManager getAssets() { return getResources().getAssets(); }
-    @Override public Resources getResources() {
+    // The assets of this wrapper's own resources, as Android's getAssets takes them: not through getResources, which a
+    // subclass may override to call getAssets in turn. Opera Mini's context (s710) does, and went round until its stack
+    // was full (StackOverflowError at its start).
+    @Override public android.content.res.AssetManager getAssets() { return getResourcesInternal().getAssets(); }
+    @Override public Resources getResources() { return getResourcesInternal(); }
+    private Resources getResourcesInternal() {
         if (mResources == null) {
             if (mOverrideConfiguration == null) mResources = super.getResources();
             else mResources = createConfigurationContext(mOverrideConfiguration).getResources();

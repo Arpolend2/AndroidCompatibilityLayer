@@ -7,7 +7,7 @@
  * here, every other type the C type of its width: what a calling convention looks at.
  */
 /*
- * Declared in: EGL/egl.h (44), EGL/eglext.h (100), EGL/eglext_angle.h (8), GLES3/gl32.h (358), GLES3/gl31.h (314), GLES3/gl3.h (246), GLES2/gl2.h (142), GLES2/gl2ext.h (494), GLES/gl.h (145), GLES/glext.h (150).
+ * Declared in: EGL/egl.h (44), EGL/eglext.h (100), EGL/eglext_angle.h (8), GLES3/gl32.h (358), GLES3/gl31.h (314), GLES3/gl3.h (246), GLES2/gl2.h (142), GLES2/gl2ext.h (494), GLES/gl.h (145), GLES/glext.h (150), ANGLE's EGL/egl.h (44), ANGLE's EGL/eglext.h (113), ANGLE's EGL/eglext_angle.h (25), ANGLE's GLES3/gl32.h (358), ANGLE's GLES3/gl31.h (314), ANGLE's GLES3/gl3.h (246), ANGLE's GLES2/gl2.h (142), ANGLE's GLES2/gl2ext.h (554), ANGLE's GLES/gl.h (145), ANGLE's GLES/glext.h (153), ANGLE's GLES2/gl2ext_angle.h (103).
  * Written by hand in mg_gl_adapters.c:
  *   eglDebugMessageControlKHR, which takes an EGLDEBUGPROCKHR
  *   eglQueryDebugKHR, which gives back the EGLDEBUGPROCKHR it was given (EGL_DEBUG_CALLBACK_KHR)
@@ -18,8 +18,13 @@
  *   glGetPointervKHR, which gives back the GLDEBUGPROCKHR it was given (GL_DEBUG_CALLBACK_FUNCTION).
  * Left out, with no adapter (asked for, "no such function"):
  *   eglGetProcAddress: the core answers it itself (mg_egl_resolve), with adapters
+ *   glBlobCacheCallbacksANGLE: takes ANGLE's own blob cache callbacks (GL_ANGLE_blob_cache), which no Android app knows of
  *   glGetVkProcAddrNV: gives a function of the driver's (GL_NV_draw_vulkan_image, which ANGLE has not).
  */
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglAcquireExternalContextANGLE)(void *, void *);
+static void a_eglAcquireExternalContextANGLE(void *dpy, void *drawAndRead) { h_eglAcquireExternalContextANGLE(dpy, drawAndRead); }
 
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglBindAPI)(u32);
@@ -28,6 +33,10 @@ static u32 a_eglBindAPI(u32 api) { return h_eglBindAPI(api); }
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglBindTexImage)(void *, void *, i32);
 static u32 a_eglBindTexImage(void *dpy, void *surface, i32 buffer) { return h_eglBindTexImage(dpy, surface, buffer); }
+
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglBindWaylandDisplayWL)(void *, void *);
+static u32 a_eglBindWaylandDisplayWL(void *dpy, void *display) { return h_eglBindWaylandDisplayWL(dpy, display); }
 
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglChooseConfig)(void *, const void *, void *, i32, void *);
@@ -98,6 +107,10 @@ static u32 a_eglCompositorSwapPolicyEXT(i32 external_win_id, i32 policy) { retur
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglCopyBuffers)(void *, void *, void *);
 static u32 a_eglCopyBuffers(void *dpy, void *surface, void *target) { return h_eglCopyBuffers(dpy, surface, target); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void *(MG_GLAPI *h_eglCopyMetalSharedEventANGLE)(void *, void *);
+static void *a_eglCopyMetalSharedEventANGLE(void *dpy, void *sync) { return h_eglCopyMetalSharedEventANGLE(dpy, sync); }
 
 /* EGL/egl.h */
 static void *(MG_GLAPI *h_eglCreateContext)(void *, void *, void *, const void *);
@@ -243,6 +256,10 @@ static void *a_eglCreateSync64KHR(void *dpy, u32 type, const void *attrib_list) 
 static void *(MG_GLAPI *h_eglCreateSyncKHR)(void *, u32, const void *);
 static void *a_eglCreateSyncKHR(void *dpy, u32 type, const void *attrib_list) { return h_eglCreateSyncKHR(dpy, type, attrib_list); }
 
+/* ANGLE's EGL/eglext.h */
+static void *(MG_GLAPI *h_eglCreateWaylandBufferFromImageWL)(void *, void *);
+static void *a_eglCreateWaylandBufferFromImageWL(void *dpy, void *image) { return h_eglCreateWaylandBufferFromImageWL(dpy, image); }
+
 /* EGL/egl.h */
 static void *(MG_GLAPI *h_eglCreateWindowSurface)(void *, void *, void *, const void *);
 static void *a_eglCreateWindowSurface(void *dpy, void *config, void *win, const void *attrib_list)
@@ -311,9 +328,20 @@ static u32 a_eglExportDRMImageMESA(void *dpy, void *image, void *name, void *han
     return h_eglExportDRMImageMESA(dpy, image, name, handle, stride);
 }
 
+/* ANGLE's EGL/eglext_angle.h */
+static u32 (MG_GLAPI *h_eglExportVkImageANGLE)(void *, void *, void *, void *);
+static u32 a_eglExportVkImageANGLE(void *dpy, void *image, void *vk_image, void *vk_image_create_info)
+{
+    return h_eglExportVkImageANGLE(dpy, image, vk_image, vk_image_create_info);
+}
+
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglFenceNV)(void *);
 static u32 a_eglFenceNV(void *sync) { return h_eglFenceNV(sync); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglForceGPUSwitchANGLE)(void *, i32, i32);
+static void a_eglForceGPUSwitchANGLE(void *dpy, i32 gpuIDHigh, i32 gpuIDLow) { h_eglForceGPUSwitchANGLE(dpy, gpuIDHigh, gpuIDLow); }
 
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglGetCompositorTimingANDROID)(void *, void *, i32, const void *, void *);
@@ -359,6 +387,14 @@ static void *a_eglGetCurrentSurface(i32 readdraw) { return h_eglGetCurrentSurfac
 static void *(MG_GLAPI *h_eglGetDisplay)(void *);
 static void *a_eglGetDisplay(void *display_id) { return h_eglGetDisplay(display_id); }
 
+/* ANGLE's EGL/eglext.h */
+static void *(MG_GLAPI *h_eglGetDisplayDriverConfig)(void *);
+static void *a_eglGetDisplayDriverConfig(void *dpy) { return h_eglGetDisplayDriverConfig(dpy); }
+
+/* ANGLE's EGL/eglext.h */
+static const void *(MG_GLAPI *h_eglGetDisplayDriverName)(void *);
+static const void *a_eglGetDisplayDriverName(void *dpy) { return h_eglGetDisplayDriverName(dpy); }
+
 /* EGL/egl.h */
 static i32 (MG_GLAPI *h_eglGetError)(void);
 static i32 a_eglGetError(void) { return h_eglGetError(); }
@@ -375,6 +411,13 @@ static u32 (MG_GLAPI *h_eglGetFrameTimestampsANDROID)(void *, void *, u64, i32, 
 static u32 a_eglGetFrameTimestampsANDROID(void *dpy, void *surface, u64 frameId, i32 numTimestamps, const void *timestamps, void *values)
 {
     return h_eglGetFrameTimestampsANDROID(dpy, surface, frameId, numTimestamps, timestamps, values);
+}
+
+/* ANGLE's EGL/eglext.h, ANGLE's EGL/eglext_angle.h */
+static u32 (MG_GLAPI *h_eglGetMscRateANGLE)(void *, void *, void *, void *);
+static u32 a_eglGetMscRateANGLE(void *dpy, void *surface, void *numerator, void *denominator)
+{
+    return h_eglGetMscRateANGLE(dpy, surface, numerator, denominator);
 }
 
 /* EGL/eglext.h */
@@ -432,6 +475,13 @@ static u32 a_eglGetSyncAttribKHR(void *dpy, void *sync, i32 attribute, void *val
 static u32 (MG_GLAPI *h_eglGetSyncAttribNV)(void *, i32, void *);
 static u32 a_eglGetSyncAttribNV(void *sync, i32 attribute, void *value) { return h_eglGetSyncAttribNV(sync, attribute, value); }
 
+/* ANGLE's EGL/eglext_angle.h */
+static u32 (MG_GLAPI *h_eglGetSyncValuesCHROMIUM)(void *, void *, void *, void *, void *);
+static u32 a_eglGetSyncValuesCHROMIUM(void *dpy, void *surface, void *ust, void *msc, void *sbc)
+{
+    return h_eglGetSyncValuesCHROMIUM(dpy, surface, ust, msc, sbc);
+}
+
 /* EGL/eglext.h */
 static u64 (MG_GLAPI *h_eglGetSystemTimeFrequencyNV)(void);
 static u64 a_eglGetSystemTimeFrequencyNV(void) { return h_eglGetSystemTimeFrequencyNV(); }
@@ -439,6 +489,10 @@ static u64 a_eglGetSystemTimeFrequencyNV(void) { return h_eglGetSystemTimeFreque
 /* EGL/eglext.h */
 static u64 (MG_GLAPI *h_eglGetSystemTimeNV)(void);
 static u64 a_eglGetSystemTimeNV(void) { return h_eglGetSystemTimeNV(); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglHandleGPUSwitchANGLE)(void *);
+static void a_eglHandleGPUSwitchANGLE(void *dpy) { h_eglHandleGPUSwitchANGLE(dpy); }
 
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglInitialize)(void *, void *, void *);
@@ -454,6 +508,10 @@ static i32 a_eglLabelObjectKHR(void *display, u32 objectType, void *object, void
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglLockSurfaceKHR)(void *, void *, const void *);
 static u32 a_eglLockSurfaceKHR(void *dpy, void *surface, const void *attrib_list) { return h_eglLockSurfaceKHR(dpy, surface, attrib_list); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglLockVulkanQueueANGLE)(void *);
+static void a_eglLockVulkanQueueANGLE(void *dpy) { h_eglLockVulkanQueueANGLE(dpy); }
 
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglMakeCurrent)(void *, void *, void *, void *);
@@ -479,6 +537,10 @@ static u32 a_eglPostSubBufferNV(void *dpy, void *surface, i32 x, i32 y, i32 widt
 {
     return h_eglPostSubBufferNV(dpy, surface, x, y, width, height);
 }
+
+/* ANGLE's EGL/eglext_angle.h */
+static u32 (MG_GLAPI *h_eglPrepareSwapBuffersANGLE)(void *, void *);
+static u32 a_eglPrepareSwapBuffersANGLE(void *dpy, void *surface) { return h_eglPrepareSwapBuffersANGLE(dpy, surface); }
 
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglPresentationTimeANDROID)(void *, void *, i64);
@@ -522,6 +584,13 @@ static u32 a_eglQueryDebugKHR(i32 attribute, void *value);
 static u32 (MG_GLAPI *h_eglQueryDeviceAttribEXT)(void *, i32, void *);
 static u32 a_eglQueryDeviceAttribEXT(void *device, i32 attribute, void *value) { return h_eglQueryDeviceAttribEXT(device, attribute, value); }
 
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglQueryDeviceBinaryEXT)(void *, i32, i32, void *, void *);
+static u32 a_eglQueryDeviceBinaryEXT(void *device, i32 name, i32 max_size, void *value, void *size)
+{
+    return h_eglQueryDeviceBinaryEXT(device, name, max_size, value, size);
+}
+
 /* EGL/eglext.h */
 static const void *(MG_GLAPI *h_eglQueryDeviceStringEXT)(void *, i32);
 static const void *a_eglQueryDeviceStringEXT(void *device, i32 name) { return h_eglQueryDeviceStringEXT(device, name); }
@@ -532,6 +601,10 @@ static u32 a_eglQueryDevicesEXT(i32 max_devices, void *devices, void *num_device
 {
     return h_eglQueryDevicesEXT(max_devices, devices, num_devices);
 }
+
+/* ANGLE's EGL/eglext_angle.h */
+static u32 (MG_GLAPI *h_eglQueryDisplayAttribANGLE)(void *, i32, void *);
+static u32 a_eglQueryDisplayAttribANGLE(void *dpy, i32 attribute, void *value) { return h_eglQueryDisplayAttribANGLE(dpy, attribute, value); }
 
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglQueryDisplayAttribEXT)(void *, i32, void *);
@@ -600,6 +673,13 @@ static u32 a_eglQueryStreamAttribKHR(void *dpy, void *stream, u32 attribute, voi
     return h_eglQueryStreamAttribKHR(dpy, stream, attribute, value);
 }
 
+/* ANGLE's EGL/eglext.h */
+static i32 (MG_GLAPI *h_eglQueryStreamConsumerEventNV)(void *, void *, u64, void *, void *);
+static i32 a_eglQueryStreamConsumerEventNV(void *dpy, void *stream, u64 timeout, void *event, void *aux)
+{
+    return h_eglQueryStreamConsumerEventNV(dpy, stream, timeout, event, aux);
+}
+
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglQueryStreamKHR)(void *, void *, u32, void *);
 static u32 a_eglQueryStreamKHR(void *dpy, void *stream, u32 attribute, void *value)
@@ -632,6 +712,17 @@ static u32 a_eglQueryStreamu64KHR(void *dpy, void *stream, u32 attribute, void *
 static const void *(MG_GLAPI *h_eglQueryString)(void *, i32);
 static const void *a_eglQueryString(void *dpy, i32 name) { return h_eglQueryString(dpy, name); }
 
+/* ANGLE's EGL/eglext_angle.h */
+static const void *(MG_GLAPI *h_eglQueryStringiANGLE)(void *, i32, i32);
+static const void *a_eglQueryStringiANGLE(void *dpy, i32 name, i32 index) { return h_eglQueryStringiANGLE(dpy, name, index); }
+
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglQuerySupportedCompressionRatesEXT)(void *, void *, const void *, void *, i32, void *);
+static u32 a_eglQuerySupportedCompressionRatesEXT(void *dpy, void *config, const void *attrib_list, void *rates, i32 rate_size, void *num_rates)
+{
+    return h_eglQuerySupportedCompressionRatesEXT(dpy, config, attrib_list, rates, rate_size, num_rates);
+}
+
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglQuerySurface)(void *, void *, i32, void *);
 static u32 a_eglQuerySurface(void *dpy, void *surface, i32 attribute, void *value) { return h_eglQuerySurface(dpy, surface, attribute, value); }
@@ -650,9 +741,28 @@ static u32 a_eglQuerySurfacePointerANGLE(void *dpy, void *surface, i32 attribute
     return h_eglQuerySurfacePointerANGLE(dpy, surface, attribute, value);
 }
 
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglQueryWaylandBufferWL)(void *, void *, i32, void *);
+static u32 a_eglQueryWaylandBufferWL(void *dpy, void *buffer, i32 attribute, void *value)
+{
+    return h_eglQueryWaylandBufferWL(dpy, buffer, attribute, value);
+}
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglReacquireHighPowerGPUANGLE)(void *, void *);
+static void a_eglReacquireHighPowerGPUANGLE(void *dpy, void *ctx) { h_eglReacquireHighPowerGPUANGLE(dpy, ctx); }
+
 /* EGL/eglext_angle.h */
 static u32 (MG_GLAPI *h_eglReleaseDeviceANGLE)(void *);
 static u32 a_eglReleaseDeviceANGLE(void *device) { return h_eglReleaseDeviceANGLE(device); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglReleaseExternalContextANGLE)(void *);
+static void a_eglReleaseExternalContextANGLE(void *dpy) { h_eglReleaseExternalContextANGLE(dpy); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglReleaseHighPowerGPUANGLE)(void *, void *);
+static void a_eglReleaseHighPowerGPUANGLE(void *dpy, void *ctx) { h_eglReleaseHighPowerGPUANGLE(dpy, ctx); }
 
 /* EGL/egl.h */
 static u32 (MG_GLAPI *h_eglReleaseTexImage)(void *, void *, i32);
@@ -691,6 +801,10 @@ static u32 a_eglSetStreamMetadataNV(void *dpy, void *stream, i32 n, i32 offset, 
     return h_eglSetStreamMetadataNV(dpy, stream, n, offset, size, data);
 }
 
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglSetValidationEnabledANGLE)(u32);
+static void a_eglSetValidationEnabledANGLE(u32 validationState) { h_eglSetValidationEnabledANGLE(validationState); }
+
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglSignalSyncKHR)(void *, void *, u32);
 static u32 a_eglSignalSyncKHR(void *dpy, void *sync, u32 mode) { return h_eglSignalSyncKHR(dpy, sync, mode); }
@@ -698,6 +812,13 @@ static u32 a_eglSignalSyncKHR(void *dpy, void *sync, u32 mode) { return h_eglSig
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglSignalSyncNV)(void *, u32);
 static u32 a_eglSignalSyncNV(void *sync, u32 mode) { return h_eglSignalSyncNV(sync, mode); }
+
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglStreamAcquireImageNV)(void *, void *, void *, void *);
+static u32 a_eglStreamAcquireImageNV(void *dpy, void *stream, void *pImage, void *sync)
+{
+    return h_eglStreamAcquireImageNV(dpy, stream, pImage, sync);
+}
 
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglStreamAttribKHR)(void *, void *, u32, i32);
@@ -747,11 +868,25 @@ static u32 a_eglStreamConsumerReleaseKHR(void *dpy, void *stream) { return h_egl
 static u32 (MG_GLAPI *h_eglStreamFlushNV)(void *, void *);
 static u32 a_eglStreamFlushNV(void *dpy, void *stream) { return h_eglStreamFlushNV(dpy, stream); }
 
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglStreamImageConsumerConnectNV)(void *, void *, i32, const void *, const void *);
+static u32 a_eglStreamImageConsumerConnectNV(void *dpy, void *stream, i32 num_modifiers, const void *modifiers, const void *attrib_list)
+{
+    return h_eglStreamImageConsumerConnectNV(dpy, stream, num_modifiers, modifiers, attrib_list);
+}
+
 /* EGL/eglext_angle.h */
 static u32 (MG_GLAPI *h_eglStreamPostD3DTextureANGLE)(void *, void *, void *, const void *);
 static u32 a_eglStreamPostD3DTextureANGLE(void *dpy, void *stream, void *texture, const void *attrib_list)
 {
     return h_eglStreamPostD3DTextureANGLE(dpy, stream, texture, attrib_list);
+}
+
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglStreamReleaseImageNV)(void *, void *, void *, void *);
+static u32 a_eglStreamReleaseImageNV(void *dpy, void *stream, void *image, void *sync)
+{
+    return h_eglStreamReleaseImageNV(dpy, stream, image, sync);
 }
 
 /* EGL/egl.h */
@@ -798,9 +933,17 @@ static u32 a_eglSwapInterval(void *dpy, i32 interval) { return h_eglSwapInterval
 static u32 (MG_GLAPI *h_eglTerminate)(void *);
 static u32 a_eglTerminate(void *dpy) { return h_eglTerminate(dpy); }
 
+/* ANGLE's EGL/eglext.h */
+static u32 (MG_GLAPI *h_eglUnbindWaylandDisplayWL)(void *, void *);
+static u32 a_eglUnbindWaylandDisplayWL(void *dpy, void *display) { return h_eglUnbindWaylandDisplayWL(dpy, display); }
+
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglUnlockSurfaceKHR)(void *, void *);
 static u32 a_eglUnlockSurfaceKHR(void *dpy, void *surface) { return h_eglUnlockSurfaceKHR(dpy, surface); }
+
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglUnlockVulkanQueueANGLE)(void *);
+static void a_eglUnlockVulkanQueueANGLE(void *dpy) { h_eglUnlockVulkanQueueANGLE(dpy); }
 
 /* EGL/eglext.h */
 static u32 (MG_GLAPI *h_eglUnsignalSyncEXT)(void *, void *, const void *);
@@ -826,9 +969,20 @@ static u32 a_eglWaitSync(void *dpy, void *sync, i32 flags) { return h_eglWaitSyn
 static i32 (MG_GLAPI *h_eglWaitSyncKHR)(void *, void *, i32);
 static i32 a_eglWaitSyncKHR(void *dpy, void *sync, i32 flags) { return h_eglWaitSyncKHR(dpy, sync, flags); }
 
+/* ANGLE's EGL/eglext_angle.h */
+static void (MG_GLAPI *h_eglWaitUntilWorkScheduledANGLE)(void *);
+static void a_eglWaitUntilWorkScheduledANGLE(void *dpy) { h_eglWaitUntilWorkScheduledANGLE(dpy); }
+
 /* GLES2/gl2ext.h */
 static u8 (MG_GLAPI *h_glAcquireKeyedMutexWin32EXT)(u32, u64, u32);
 static u8 a_glAcquireKeyedMutexWin32EXT(u32 memory, u64 key, u32 timeout) { return h_glAcquireKeyedMutexWin32EXT(memory, key, timeout); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glAcquireTexturesANGLE)(u32, const void *, const void *);
+static void a_glAcquireTexturesANGLE(u32 numTexture, const void *textures, const void *layouts)
+{
+    h_glAcquireTexturesANGLE(numTexture, textures, layouts);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h */
 static void (MG_GLAPI *h_glActiveShaderProgram)(u32, u32);
@@ -877,6 +1031,10 @@ static void a_glBeginPerfMonitorAMD(u32 monitor) { h_glBeginPerfMonitorAMD(monit
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glBeginPerfQueryINTEL)(u32);
 static void a_glBeginPerfQueryINTEL(u32 queryHandle) { h_glBeginPerfQueryINTEL(queryHandle); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glBeginPixelLocalStorageANGLE)(i32, const void *);
+static void a_glBeginPixelLocalStorageANGLE(i32 n, const void *loadops) { h_glBeginPixelLocalStorageANGLE(n, loadops); }
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glBeginQuery)(u32, u32);
@@ -955,6 +1113,10 @@ static void a_glBindRenderbufferOES(u32 target, u32 renderbuffer) { h_glBindRend
 static void (MG_GLAPI *h_glBindSampler)(u32, u32);
 static void a_glBindSampler(u32 unit, u32 sampler) { h_glBindSampler(unit, sampler); }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glBindShadingRateImageNV)(u32);
+static void a_glBindShadingRateImageNV(u32 texture) { h_glBindShadingRateImageNV(texture); }
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glBindTexture)(u32, u32);
 static void a_glBindTexture(u32 target, u32 texture) { h_glBindTexture(target, texture); }
@@ -962,6 +1124,13 @@ static void a_glBindTexture(u32 target, u32 texture) { h_glBindTexture(target, t
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glBindTransformFeedback)(u32, u32);
 static void a_glBindTransformFeedback(u32 target, u32 id) { h_glBindTransformFeedback(target, id); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glBindUniformLocationCHROMIUM)(u32, i32, const void *);
+static void a_glBindUniformLocationCHROMIUM(u32 program, i32 location, const void *name)
+{
+    h_glBindUniformLocationCHROMIUM(program, location, name);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glBindVertexArray)(u32);
@@ -1103,6 +1272,20 @@ static void a_glBlitFramebufferANGLE(i32 srcX0, i32 srcY0, i32 srcX1, i32 srcY1,
     h_glBlitFramebufferANGLE(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
 }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glBlitFramebufferLayerEXT)(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+static void a_glBlitFramebufferLayerEXT(i32 srcX0, i32 srcY0, i32 srcX1, i32 srcY1, i32 srcLayer, i32 dstX0, i32 dstY0, i32 dstX1, i32 dstY1, i32 dstLayer, u32 mask, u32 filter)
+{
+    h_glBlitFramebufferLayerEXT(srcX0, srcY0, srcX1, srcY1, srcLayer, dstX0, dstY0, dstX1, dstY1, dstLayer, mask, filter);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glBlitFramebufferLayersEXT)(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+static void a_glBlitFramebufferLayersEXT(i32 srcX0, i32 srcY0, i32 srcX1, i32 srcY1, i32 dstX0, i32 dstY0, i32 dstX1, i32 dstY1, u32 mask, u32 filter)
+{
+    h_glBlitFramebufferLayersEXT(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glBlitFramebufferNV)(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
 static void a_glBlitFramebufferNV(i32 srcX0, i32 srcY0, i32 srcX1, i32 srcY1, i32 dstX0, i32 dstY0, i32 dstX1, i32 dstY1, u32 mask, u32 filter)
@@ -1110,9 +1293,20 @@ static void a_glBlitFramebufferNV(i32 srcX0, i32 srcY0, i32 srcX1, i32 srcY1, i3
     h_glBlitFramebufferNV(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
 }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glBufferAttachMemoryNV)(u32, u32, u64);
+static void a_glBufferAttachMemoryNV(u32 target, u32 memory, u64 offset) { h_glBufferAttachMemoryNV(target, memory, offset); }
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glBufferData)(u32, intptr_t, const void *, u32);
 static void a_glBufferData(u32 target, intptr_t size, const void *data, u32 usage) { h_glBufferData(target, size, data, usage); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glBufferPageCommitmentMemNV)(u32, intptr_t, intptr_t, u32, u64, u8);
+static void a_glBufferPageCommitmentMemNV(u32 target, intptr_t offset, intptr_t size, u32 memory, u64 memOffset, u8 commit)
+{
+    h_glBufferPageCommitmentMemNV(target, offset, size, memory, memOffset, commit);
+}
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glBufferStorageEXT)(u32, intptr_t, const void *, u32);
@@ -1291,6 +1485,10 @@ static void a_glColorPointer(i32 size, u32 type, i32 stride, const void *pointer
 static void (MG_GLAPI *h_glCompileShader)(u32);
 static void a_glCompileShader(u32 shader) { h_glCompileShader(shader); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glCompressedCopyTextureCHROMIUM)(u32, u32);
+static void a_glCompressedCopyTextureCHROMIUM(u32 sourceId, u32 destId) { h_glCompressedCopyTextureCHROMIUM(sourceId, destId); }
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glCompressedTexImage2D)(u32, i32, u32, i32, i32, i32, i32, const void *);
 static void a_glCompressedTexImage2D(u32 target, i32 level, u32 internalformat, i32 width, i32 height, i32 border, i32 imageSize, const void *data)
@@ -1376,6 +1574,20 @@ static void a_glCopyImageSubDataOES(u32 srcName, u32 srcTarget, i32 srcLevel, i3
 static void (MG_GLAPI *h_glCopyPathNV)(u32, u32);
 static void a_glCopyPathNV(u32 resultPath, u32 srcPath) { h_glCopyPathNV(resultPath, srcPath); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glCopySubTexture3DANGLE)(u32, i32, u32, u32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, u8, u8, u8);
+static void a_glCopySubTexture3DANGLE(u32 sourceId, i32 sourceLevel, u32 destTarget, u32 destId, i32 destLevel, i32 xoffset, i32 yoffset, i32 zoffset, i32 x, i32 y, i32 z, i32 width, i32 height, i32 depth, u8 unpackFlipY, u8 unpackPremultiplyAlpha, u8 unpackUnmultiplyAlpha)
+{
+    h_glCopySubTexture3DANGLE(sourceId, sourceLevel, destTarget, destId, destLevel, xoffset, yoffset, zoffset, x, y, z, width, height, depth, unpackFlipY, unpackPremultiplyAlpha, unpackUnmultiplyAlpha);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glCopySubTextureCHROMIUM)(u32, i32, u32, u32, i32, i32, i32, i32, i32, i32, i32, u8, u8, u8);
+static void a_glCopySubTextureCHROMIUM(u32 sourceId, i32 sourceLevel, u32 destTarget, u32 destId, i32 destLevel, i32 xoffset, i32 yoffset, i32 x, i32 y, i32 width, i32 height, u8 unpackFlipY, u8 unpackPremultiplyAlpha, u8 unpackUnmultiplyAlpha)
+{
+    h_glCopySubTextureCHROMIUM(sourceId, sourceLevel, destTarget, destId, destLevel, xoffset, yoffset, x, y, width, height, unpackFlipY, unpackPremultiplyAlpha, unpackUnmultiplyAlpha);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glCopyTexImage2D)(u32, i32, u32, i32, i32, i32, i32, i32);
 static void a_glCopyTexImage2D(u32 target, i32 level, u32 internalformat, i32 x, i32 y, i32 width, i32 height, i32 border)
@@ -1402,6 +1614,20 @@ static void (MG_GLAPI *h_glCopyTexSubImage3DOES)(u32, i32, i32, i32, i32, i32, i
 static void a_glCopyTexSubImage3DOES(u32 target, i32 level, i32 xoffset, i32 yoffset, i32 zoffset, i32 x, i32 y, i32 width, i32 height)
 {
     h_glCopyTexSubImage3DOES(target, level, xoffset, yoffset, zoffset, x, y, width, height);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glCopyTexture3DANGLE)(u32, i32, u32, u32, i32, i32, u32, u8, u8, u8);
+static void a_glCopyTexture3DANGLE(u32 sourceId, i32 sourceLevel, u32 destTarget, u32 destId, i32 destLevel, i32 internalFormat, u32 destType, u8 unpackFlipY, u8 unpackPremultiplyAlpha, u8 unpackUnmultiplyAlpha)
+{
+    h_glCopyTexture3DANGLE(sourceId, sourceLevel, destTarget, destId, destLevel, internalFormat, destType, unpackFlipY, unpackPremultiplyAlpha, unpackUnmultiplyAlpha);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glCopyTextureCHROMIUM)(u32, i32, u32, u32, i32, i32, u32, u8, u8, u8);
+static void a_glCopyTextureCHROMIUM(u32 sourceId, i32 sourceLevel, u32 destTarget, u32 destId, i32 destLevel, i32 internalFormat, u32 destType, u8 unpackFlipY, u8 unpackPremultiplyAlpha, u8 unpackUnmultiplyAlpha)
+{
+    h_glCopyTextureCHROMIUM(sourceId, sourceLevel, destTarget, destId, destLevel, internalFormat, destType, unpackFlipY, unpackPremultiplyAlpha, unpackUnmultiplyAlpha);
 }
 
 /* GLES2/gl2ext.h, GLES/glext.h */
@@ -1437,6 +1663,10 @@ static void a_glCoverStrokePathNV(u32 path, u32 coverMode) { h_glCoverStrokePath
 static void (MG_GLAPI *h_glCoverageMaskNV)(u8);
 static void a_glCoverageMaskNV(u8 mask) { h_glCoverageMaskNV(mask); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glCoverageModulationCHROMIUM)(u32);
+static void a_glCoverageModulationCHROMIUM(u32 components) { h_glCoverageModulationCHROMIUM(components); }
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glCoverageModulationNV)(u32);
 static void a_glCoverageModulationNV(u32 components) { h_glCoverageModulationNV(components); }
@@ -1460,6 +1690,10 @@ static void a_glCreatePerfQueryINTEL(u32 queryId, void *queryHandle) { h_glCreat
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static u32 (MG_GLAPI *h_glCreateProgram)(void);
 static u32 a_glCreateProgram(void) { return h_glCreateProgram(); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glCreateSemaphoresNV)(i32, void *);
+static void a_glCreateSemaphoresNV(i32 n, void *semaphores) { h_glCreateSemaphoresNV(n, semaphores); }
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static u32 (MG_GLAPI *h_glCreateShader)(u32);
@@ -1729,6 +1963,13 @@ static void a_glDrawArraysInstancedANGLE(u32 mode, i32 first, i32 count, i32 pri
     h_glDrawArraysInstancedANGLE(mode, first, count, primcount);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glDrawArraysInstancedBaseInstanceANGLE)(u32, i32, i32, i32, u32);
+static void a_glDrawArraysInstancedBaseInstanceANGLE(u32 mode, i32 first, i32 count, i32 instanceCount, u32 baseInstance)
+{
+    h_glDrawArraysInstancedBaseInstanceANGLE(mode, first, count, instanceCount, baseInstance);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glDrawArraysInstancedBaseInstanceEXT)(u32, i32, i32, i32, u32);
 static void a_glDrawArraysInstancedBaseInstanceEXT(u32 mode, i32 first, i32 count, i32 instancecount, u32 baseinstance)
@@ -1823,6 +2064,13 @@ static void a_glDrawElementsInstancedBaseVertex(u32 mode, i32 count, u32 type, c
     h_glDrawElementsInstancedBaseVertex(mode, count, type, indices, instancecount, basevertex);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glDrawElementsInstancedBaseVertexBaseInstanceANGLE)(u32, i32, u32, const void *, i32, i32, u32);
+static void a_glDrawElementsInstancedBaseVertexBaseInstanceANGLE(u32 mode, i32 count, u32 type, const void *indices, i32 instanceCount, i32 baseVertex, u32 baseInstance)
+{
+    h_glDrawElementsInstancedBaseVertexBaseInstanceANGLE(mode, count, type, indices, instanceCount, baseVertex, baseInstance);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glDrawElementsInstancedBaseVertexBaseInstanceEXT)(u32, i32, u32, const void *, i32, i32, u32);
 static void a_glDrawElementsInstancedBaseVertexBaseInstanceEXT(u32 mode, i32 count, u32 type, const void *indices, i32 instancecount, i32 basevertex, u32 baseinstance)
@@ -1857,6 +2105,25 @@ static void a_glDrawElementsInstancedNV(u32 mode, i32 count, u32 type, const voi
 {
     h_glDrawElementsInstancedNV(mode, count, type, indices, primcount);
 }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glDrawMeshTasksEXT)(u32, u32, u32);
+static void a_glDrawMeshTasksEXT(u32 num_groups_x, u32 num_groups_y, u32 num_groups_z)
+{
+    h_glDrawMeshTasksEXT(num_groups_x, num_groups_y, num_groups_z);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glDrawMeshTasksIndirectEXT)(intptr_t);
+static void a_glDrawMeshTasksIndirectEXT(intptr_t indirect) { h_glDrawMeshTasksIndirectEXT(indirect); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glDrawMeshTasksIndirectNV)(intptr_t);
+static void a_glDrawMeshTasksIndirectNV(intptr_t indirect) { h_glDrawMeshTasksIndirectNV(indirect); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glDrawMeshTasksNV)(u32, u32);
+static void a_glDrawMeshTasksNV(u32 first, u32 count) { h_glDrawMeshTasksNV(first, count); }
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glDrawRangeElements)(u32, u32, u32, i32, u32, const void *);
@@ -2002,6 +2269,14 @@ static void a_glEndPerfMonitorAMD(u32 monitor) { h_glEndPerfMonitorAMD(monitor);
 static void (MG_GLAPI *h_glEndPerfQueryINTEL)(u32);
 static void a_glEndPerfQueryINTEL(u32 queryHandle) { h_glEndPerfQueryINTEL(queryHandle); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glEndPixelLocalStorageANGLE)(i32, const void *);
+static void a_glEndPixelLocalStorageANGLE(i32 n, const void *storeops) { h_glEndPixelLocalStorageANGLE(n, storeops); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glEndPixelLocalStorageImplicitANGLE)(void);
+static void a_glEndPixelLocalStorageImplicitANGLE(void) { h_glEndPixelLocalStorageImplicitANGLE(); }
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glEndQuery)(u32);
 static void a_glEndQuery(u32 target) { h_glEndQuery(target); }
@@ -2087,6 +2362,13 @@ static u8 a_glExtIsProgramBinaryQCOM(u32 program) { return h_glExtIsProgramBinar
 static void (MG_GLAPI *h_glExtTexObjectStateOverrideiQCOM)(u32, u32, i32);
 static void a_glExtTexObjectStateOverrideiQCOM(u32 target, u32 pname, i32 param) { h_glExtTexObjectStateOverrideiQCOM(target, pname, param); }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glExtrapolateTex2DQCOM)(u32, u32, u32, float);
+static void a_glExtrapolateTex2DQCOM(u32 src1, u32 src2, u32 output, float scaleFactor)
+{
+    h_glExtrapolateTex2DQCOM(src1, src2, output, scaleFactor);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void *(MG_GLAPI *h_glFenceSync)(u32, u32);
 static void *a_glFenceSync(u32 condition, u32 flags) { return h_glFenceSync(condition, flags); }
@@ -2168,9 +2450,49 @@ static void a_glFramebufferFoveationParametersQCOM(u32 framebuffer, u32 layer, u
     h_glFramebufferFoveationParametersQCOM(framebuffer, layer, focalPoint, focalX, focalY, gainX, gainY, foveaArea);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferMemorylessPixelLocalStorageANGLE)(i32, u32, u32);
+static void a_glFramebufferMemorylessPixelLocalStorageANGLE(i32 plane, u32 internalformat, u32 usage)
+{
+    h_glFramebufferMemorylessPixelLocalStorageANGLE(plane, internalformat, usage);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h */
 static void (MG_GLAPI *h_glFramebufferParameteri)(u32, u32, i32);
 static void a_glFramebufferParameteri(u32 target, u32 pname, i32 param) { h_glFramebufferParameteri(target, pname, param); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glFramebufferParameteriMESA)(u32, u32, i32);
+static void a_glFramebufferParameteriMESA(u32 target, u32 pname, i32 param) { h_glFramebufferParameteriMESA(target, pname, param); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferPixelLocalClearValuefvANGLE)(i32, const void *);
+static void a_glFramebufferPixelLocalClearValuefvANGLE(i32 plane, const void *value)
+{
+    h_glFramebufferPixelLocalClearValuefvANGLE(plane, value);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferPixelLocalClearValueivANGLE)(i32, const void *);
+static void a_glFramebufferPixelLocalClearValueivANGLE(i32 plane, const void *value)
+{
+    h_glFramebufferPixelLocalClearValueivANGLE(plane, value);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferPixelLocalClearValueuivANGLE)(i32, const void *);
+static void a_glFramebufferPixelLocalClearValueuivANGLE(i32 plane, const void *value)
+{
+    h_glFramebufferPixelLocalClearValueuivANGLE(plane, value);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferPixelLocalStorageInterruptANGLE)(void);
+static void a_glFramebufferPixelLocalStorageInterruptANGLE(void) { h_glFramebufferPixelLocalStorageInterruptANGLE(); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferPixelLocalStorageRestoreANGLE)(void);
+static void a_glFramebufferPixelLocalStorageRestoreANGLE(void) { h_glFramebufferPixelLocalStorageRestoreANGLE(); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glFramebufferPixelLocalStorageSizeEXT)(u32, i32);
@@ -2195,6 +2517,13 @@ static void (MG_GLAPI *h_glFramebufferSampleLocationsfvNV)(u32, u32, i32, const 
 static void a_glFramebufferSampleLocationsfvNV(u32 target, u32 start, i32 count, const void *v)
 {
     h_glFramebufferSampleLocationsfvNV(target, start, count, v);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glFramebufferShadingRateEXT)(u32, u32, u32, i32, i32, i32, i32);
+static void a_glFramebufferShadingRateEXT(u32 target, u32 attachment, u32 texture, i32 baseLayer, i32 numLayers, i32 texelWidth, i32 texelHeight)
+{
+    h_glFramebufferShadingRateEXT(target, attachment, texture, baseLayer, numLayers, texelWidth, texelHeight);
 }
 
 /* GLES3/gl32.h */
@@ -2286,6 +2615,13 @@ static void (MG_GLAPI *h_glFramebufferTextureOES)(u32, u32, u32, i32);
 static void a_glFramebufferTextureOES(u32 target, u32 attachment, u32 texture, i32 level)
 {
     h_glFramebufferTextureOES(target, attachment, texture, level);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glFramebufferTexturePixelLocalStorageANGLE)(i32, u32, i32, i32, u32);
+static void a_glFramebufferTexturePixelLocalStorageANGLE(i32 plane, u32 backingtexture, i32 level, i32 layer, u32 usage)
+{
+    h_glFramebufferTexturePixelLocalStorageANGLE(plane, backingtexture, level, layer, usage);
 }
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
@@ -2416,6 +2752,13 @@ static void a_glGetActiveUniformBlockiv(u32 program, u32 uniformBlockIndex, u32 
     h_glGetActiveUniformBlockiv(program, uniformBlockIndex, pname, params);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetActiveUniformBlockivRobustANGLE)(u32, u32, u32, i32, void *, void *);
+static void a_glGetActiveUniformBlockivRobustANGLE(u32 program, u32 uniformBlockIndex, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetActiveUniformBlockivRobustANGLE(program, uniformBlockIndex, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetActiveUniformsiv)(u32, i32, const void *, u32, void *);
 static void a_glGetActiveUniformsiv(u32 program, i32 uniformCount, const void *uniformIndices, u32 pname, void *params)
@@ -2442,13 +2785,34 @@ static void a_glGetBooleani_v(u32 target, u32 index, void *data) { h_glGetBoolea
 static void (MG_GLAPI *h_glGetBooleanv)(u32, void *);
 static void a_glGetBooleanv(u32 pname, void *data) { h_glGetBooleanv(pname, data); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetBooleanvRobustANGLE)(u32, i32, void *, void *);
+static void a_glGetBooleanvRobustANGLE(u32 pname, i32 paramCount, void *length, void *data)
+{
+    h_glGetBooleanvRobustANGLE(pname, paramCount, length, data);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetBufferParameteri64v)(u32, u32, void *);
 static void a_glGetBufferParameteri64v(u32 target, u32 pname, void *params) { h_glGetBufferParameteri64v(target, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetBufferParameteri64vRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetBufferParameteri64vRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetBufferParameteri64vRobustANGLE(target, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glGetBufferParameteriv)(u32, u32, void *);
 static void a_glGetBufferParameteriv(u32 target, u32 pname, void *params) { h_glGetBufferParameteriv(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetBufferParameterivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetBufferParameterivRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetBufferParameterivRobustANGLE(target, pname, paramCount, length, params);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetBufferPointerv)(u32, u32, void *);
@@ -2457,6 +2821,13 @@ static void a_glGetBufferPointerv(u32 target, u32 pname, void *params) { h_glGet
 /* GLES2/gl2ext.h, GLES/glext.h */
 static void (MG_GLAPI *h_glGetBufferPointervOES)(u32, u32, void *);
 static void a_glGetBufferPointervOES(u32 target, u32 pname, void *params) { h_glGetBufferPointervOES(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetBufferPointervRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetBufferPointervRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetBufferPointervRobustANGLE(target, pname, paramCount, length, params);
+}
 
 /* GLES/gl.h */
 static void (MG_GLAPI *h_glGetClipPlanef)(u32, void *);
@@ -2473,6 +2844,10 @@ static void a_glGetClipPlanex(u32 plane, void *equation) { h_glGetClipPlanex(pla
 /* GLES/glext.h */
 static void (MG_GLAPI *h_glGetClipPlanexOES)(u32, void *);
 static void a_glGetClipPlanexOES(u32 plane, void *equation) { h_glGetClipPlanexOES(plane, equation); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetCompressedTexImageANGLE)(u32, i32, void *);
+static void a_glGetCompressedTexImageANGLE(u32 target, i32 level, void *pixels) { h_glGetCompressedTexImageANGLE(target, level, pixels); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetCoverageModulationTableNV)(i32, void *);
@@ -2535,6 +2910,13 @@ static void a_glGetFloati_vOES(u32 target, u32 index, void *data) { h_glGetFloat
 static void (MG_GLAPI *h_glGetFloatv)(u32, void *);
 static void a_glGetFloatv(u32 pname, void *data) { h_glGetFloatv(pname, data); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFloatvRobustANGLE)(u32, i32, void *, void *);
+static void a_glGetFloatvRobustANGLE(u32 pname, i32 paramCount, void *length, void *data)
+{
+    h_glGetFloatvRobustANGLE(pname, paramCount, length, data);
+}
+
 /* GLES2/gl2ext.h */
 static i32 (MG_GLAPI *h_glGetFragDataIndexEXT)(u32, const void *);
 static i32 a_glGetFragDataIndexEXT(u32 program, const void *name) { return h_glGetFragDataIndexEXT(program, name); }
@@ -2542,6 +2924,13 @@ static i32 a_glGetFragDataIndexEXT(u32 program, const void *name) { return h_glG
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static i32 (MG_GLAPI *h_glGetFragDataLocation)(u32, const void *);
 static i32 a_glGetFragDataLocation(u32 program, const void *name) { return h_glGetFragDataLocation(program, name); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetFragmentShadingRatesEXT)(i32, i32, void *, void *);
+static void a_glGetFragmentShadingRatesEXT(i32 samples, i32 maxCount, void *count, void *shadingRates)
+{
+    h_glGetFragmentShadingRatesEXT(samples, maxCount, count, shadingRates);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glGetFramebufferAttachmentParameteriv)(u32, u32, u32, void *);
@@ -2557,9 +2946,62 @@ static void a_glGetFramebufferAttachmentParameterivOES(u32 target, u32 attachmen
     h_glGetFramebufferAttachmentParameterivOES(target, attachment, pname, params);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferAttachmentParameterivRobustANGLE)(u32, u32, u32, i32, void *, void *);
+static void a_glGetFramebufferAttachmentParameterivRobustANGLE(u32 target, u32 attachment, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetFramebufferAttachmentParameterivRobustANGLE(target, attachment, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h */
 static void (MG_GLAPI *h_glGetFramebufferParameteriv)(u32, u32, void *);
 static void a_glGetFramebufferParameteriv(u32 target, u32 pname, void *params) { h_glGetFramebufferParameteriv(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetFramebufferParameterivMESA)(u32, u32, void *);
+static void a_glGetFramebufferParameterivMESA(u32 target, u32 pname, void *params) { h_glGetFramebufferParameterivMESA(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferPixelLocalStorageParameterfvANGLE)(i32, u32, void *);
+static void a_glGetFramebufferPixelLocalStorageParameterfvANGLE(i32 plane, u32 pname, void *params)
+{
+    h_glGetFramebufferPixelLocalStorageParameterfvANGLE(plane, pname, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferPixelLocalStorageParameterfvRobustANGLE)(i32, u32, i32, void *, void *);
+static void a_glGetFramebufferPixelLocalStorageParameterfvRobustANGLE(i32 plane, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetFramebufferPixelLocalStorageParameterfvRobustANGLE(plane, pname, paramCount, length, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferPixelLocalStorageParameterivANGLE)(i32, u32, void *);
+static void a_glGetFramebufferPixelLocalStorageParameterivANGLE(i32 plane, u32 pname, void *params)
+{
+    h_glGetFramebufferPixelLocalStorageParameterivANGLE(plane, pname, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferPixelLocalStorageParameterivRobustANGLE)(i32, u32, i32, void *, void *);
+static void a_glGetFramebufferPixelLocalStorageParameterivRobustANGLE(i32 plane, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetFramebufferPixelLocalStorageParameterivRobustANGLE(plane, pname, paramCount, length, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferPixelLocalStorageParameteruivANGLE)(i32, u32, void *);
+static void a_glGetFramebufferPixelLocalStorageParameteruivANGLE(i32 plane, u32 pname, void *params)
+{
+    h_glGetFramebufferPixelLocalStorageParameteruivANGLE(plane, pname, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetFramebufferPixelLocalStorageParameteruivRobustANGLE)(i32, u32, i32, void *, void *);
+static void a_glGetFramebufferPixelLocalStorageParameteruivRobustANGLE(i32 plane, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetFramebufferPixelLocalStorageParameteruivRobustANGLE(plane, pname, paramCount, length, params);
+}
 
 /* GLES2/gl2ext.h */
 static i32 (MG_GLAPI *h_glGetFramebufferPixelLocalStorageSizeEXT)(u32);
@@ -2588,6 +3030,13 @@ static u64 a_glGetImageHandleNV(u32 texture, i32 level, u8 layered, i32 layer, u
 static void (MG_GLAPI *h_glGetInteger64i_v)(u32, u32, void *);
 static void a_glGetInteger64i_v(u32 target, u32 index, void *data) { h_glGetInteger64i_v(target, index, data); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetInteger64i_vRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetInteger64i_vRobustANGLE(u32 target, u32 index, i32 paramCount, void *length, void *data)
+{
+    h_glGetInteger64i_vRobustANGLE(target, index, paramCount, length, data);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetInteger64v)(u32, void *);
 static void a_glGetInteger64v(u32 pname, void *data) { h_glGetInteger64v(pname, data); }
@@ -2595,6 +3044,17 @@ static void a_glGetInteger64v(u32 pname, void *data) { h_glGetInteger64v(pname, 
 /* GLES2/gl2ext.h, GLES/glext.h */
 static void (MG_GLAPI *h_glGetInteger64vAPPLE)(u32, void *);
 static void a_glGetInteger64vAPPLE(u32 pname, void *params) { h_glGetInteger64vAPPLE(pname, params); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetInteger64vEXT)(u32, void *);
+static void a_glGetInteger64vEXT(u32 pname, void *data) { h_glGetInteger64vEXT(pname, data); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetInteger64vRobustANGLE)(u32, i32, void *, void *);
+static void a_glGetInteger64vRobustANGLE(u32 pname, i32 paramCount, void *length, void *data)
+{
+    h_glGetInteger64vRobustANGLE(pname, paramCount, length, data);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetIntegeri_v)(u32, u32, void *);
@@ -2604,9 +3064,23 @@ static void a_glGetIntegeri_v(u32 target, u32 index, void *data) { h_glGetIntege
 static void (MG_GLAPI *h_glGetIntegeri_vEXT)(u32, u32, void *);
 static void a_glGetIntegeri_vEXT(u32 target, u32 index, void *data) { h_glGetIntegeri_vEXT(target, index, data); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetIntegeri_vRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetIntegeri_vRobustANGLE(u32 target, u32 index, i32 paramCount, void *length, void *data)
+{
+    h_glGetIntegeri_vRobustANGLE(target, index, paramCount, length, data);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glGetIntegerv)(u32, void *);
 static void a_glGetIntegerv(u32 pname, void *data) { h_glGetIntegerv(pname, data); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetIntegervRobustANGLE)(u32, i32, void *, void *);
+static void a_glGetIntegervRobustANGLE(u32 pname, i32 paramCount, void *length, void *data)
+{
+    h_glGetIntegervRobustANGLE(pname, paramCount, length, data);
+}
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetInternalformatSampleivNV)(u32, u32, i32, u32, i32, void *);
@@ -2620,6 +3094,13 @@ static void (MG_GLAPI *h_glGetInternalformativ)(u32, u32, u32, i32, void *);
 static void a_glGetInternalformativ(u32 target, u32 internalformat, u32 pname, i32 bufSize, void *params)
 {
     h_glGetInternalformativ(target, internalformat, pname, bufSize, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetInternalformativRobustANGLE)(u32, u32, u32, i32, void *, void *);
+static void a_glGetInternalformativRobustANGLE(u32 target, u32 internalformat, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetInternalformativRobustANGLE(target, internalformat, pname, paramCount, length, params);
 }
 
 /* GLES/gl.h */
@@ -2646,6 +3127,13 @@ static void a_glGetMaterialxv(u32 face, u32 pname, void *params) { h_glGetMateri
 static void (MG_GLAPI *h_glGetMaterialxvOES)(u32, u32, void *);
 static void a_glGetMaterialxvOES(u32 face, u32 pname, void *params) { h_glGetMaterialxvOES(face, pname, params); }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetMemoryObjectDetachedResourcesuivNV)(u32, u32, i32, i32, void *);
+static void a_glGetMemoryObjectDetachedResourcesuivNV(u32 memory, u32 pname, i32 first, i32 count, void *params)
+{
+    h_glGetMemoryObjectDetachedResourcesuivNV(memory, pname, first, count, params);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetMemoryObjectParameterivEXT)(u32, u32, void *);
 static void a_glGetMemoryObjectParameterivEXT(u32 memoryObject, u32 pname, void *params)
@@ -2656,6 +3144,17 @@ static void a_glGetMemoryObjectParameterivEXT(u32 memoryObject, u32 pname, void 
 /* GLES3/gl32.h, GLES3/gl31.h */
 static void (MG_GLAPI *h_glGetMultisamplefv)(u32, u32, void *);
 static void a_glGetMultisamplefv(u32 pname, u32 index, void *val) { h_glGetMultisamplefv(pname, index, val); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetMultisamplefvANGLE)(u32, u32, void *);
+static void a_glGetMultisamplefvANGLE(u32 pname, u32 index, void *val) { h_glGetMultisamplefvANGLE(pname, index, val); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetMultisamplefvRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetMultisamplefvRobustANGLE(u32 pname, u32 index, i32 paramCount, void *length, void *val)
+{
+    h_glGetMultisamplefvRobustANGLE(pname, index, paramCount, length, val);
+}
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetNextPerfQueryIdINTEL)(u32, void *);
@@ -2812,6 +3311,10 @@ static void a_glGetPerfQueryInfoINTEL(u32 queryId, u32 queryNameLength, void *qu
 static void (MG_GLAPI *h_glGetPointerv)(u32, void *);
 static void a_glGetPointerv(u32 pname, void *params);
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetPointervANGLE)(u32, void *);
+static void a_glGetPointervANGLE(u32 pname, void *params) { h_glGetPointervANGLE(pname, params); }
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetPointervKHR)(u32, void *);
 static void a_glGetPointervKHR(u32 pname, void *params);
@@ -2912,17 +3415,45 @@ static void a_glGetProgramResourceiv(u32 program, u32 programInterface, u32 inde
 static void (MG_GLAPI *h_glGetProgramiv)(u32, u32, void *);
 static void a_glGetProgramiv(u32 program, u32 pname, void *params) { h_glGetProgramiv(program, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetProgramivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetProgramivRobustANGLE(u32 program, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetProgramivRobustANGLE(program, pname, paramCount, length, params);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetQueryObjecti64vEXT)(u32, u32, void *);
 static void a_glGetQueryObjecti64vEXT(u32 id, u32 pname, void *params) { h_glGetQueryObjecti64vEXT(id, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetQueryObjecti64vRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetQueryObjecti64vRobustANGLE(u32 id, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetQueryObjecti64vRobustANGLE(id, pname, paramCount, length, params);
+}
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetQueryObjectivEXT)(u32, u32, void *);
 static void a_glGetQueryObjectivEXT(u32 id, u32 pname, void *params) { h_glGetQueryObjectivEXT(id, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetQueryObjectivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetQueryObjectivRobustANGLE(u32 id, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetQueryObjectivRobustANGLE(id, pname, paramCount, length, params);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetQueryObjectui64vEXT)(u32, u32, void *);
 static void a_glGetQueryObjectui64vEXT(u32 id, u32 pname, void *params) { h_glGetQueryObjectui64vEXT(id, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetQueryObjectui64vRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetQueryObjectui64vRobustANGLE(u32 id, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetQueryObjectui64vRobustANGLE(id, pname, paramCount, length, params);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetQueryObjectuiv)(u32, u32, void *);
@@ -2932,6 +3463,13 @@ static void a_glGetQueryObjectuiv(u32 id, u32 pname, void *params) { h_glGetQuer
 static void (MG_GLAPI *h_glGetQueryObjectuivEXT)(u32, u32, void *);
 static void a_glGetQueryObjectuivEXT(u32 id, u32 pname, void *params) { h_glGetQueryObjectuivEXT(id, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetQueryObjectuivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetQueryObjectuivRobustANGLE(u32 id, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetQueryObjectuivRobustANGLE(id, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetQueryiv)(u32, u32, void *);
 static void a_glGetQueryiv(u32 target, u32 pname, void *params) { h_glGetQueryiv(target, pname, params); }
@@ -2940,6 +3478,20 @@ static void a_glGetQueryiv(u32 target, u32 pname, void *params) { h_glGetQueryiv
 static void (MG_GLAPI *h_glGetQueryivEXT)(u32, u32, void *);
 static void a_glGetQueryivEXT(u32 target, u32 pname, void *params) { h_glGetQueryivEXT(target, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetQueryivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetQueryivRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetQueryivRobustANGLE(target, pname, paramCount, length, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetRenderbufferImageANGLE)(u32, u32, u32, void *);
+static void a_glGetRenderbufferImageANGLE(u32 target, u32 format, u32 type, void *pixels)
+{
+    h_glGetRenderbufferImageANGLE(target, format, type, pixels);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glGetRenderbufferParameteriv)(u32, u32, void *);
 static void a_glGetRenderbufferParameteriv(u32 target, u32 pname, void *params) { h_glGetRenderbufferParameteriv(target, pname, params); }
@@ -2947,6 +3499,13 @@ static void a_glGetRenderbufferParameteriv(u32 target, u32 pname, void *params) 
 /* GLES/glext.h */
 static void (MG_GLAPI *h_glGetRenderbufferParameterivOES)(u32, u32, void *);
 static void a_glGetRenderbufferParameterivOES(u32 target, u32 pname, void *params) { h_glGetRenderbufferParameterivOES(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetRenderbufferParameterivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetRenderbufferParameterivRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetRenderbufferParameterivRobustANGLE(target, pname, paramCount, length, params);
+}
 
 /* GLES3/gl32.h */
 static void (MG_GLAPI *h_glGetSamplerParameterIiv)(u32, u32, void *);
@@ -2976,9 +3535,27 @@ static void a_glGetSamplerParameterIuivOES(u32 sampler, u32 pname, void *params)
 static void (MG_GLAPI *h_glGetSamplerParameterfv)(u32, u32, void *);
 static void a_glGetSamplerParameterfv(u32 sampler, u32 pname, void *params) { h_glGetSamplerParameterfv(sampler, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetSamplerParameterfvRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetSamplerParameterfvRobustANGLE(u32 sampler, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetSamplerParameterfvRobustANGLE(sampler, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetSamplerParameteriv)(u32, u32, void *);
 static void a_glGetSamplerParameteriv(u32 sampler, u32 pname, void *params) { h_glGetSamplerParameteriv(sampler, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetSamplerParameterivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetSamplerParameterivRobustANGLE(u32 sampler, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetSamplerParameterivRobustANGLE(sampler, pname, paramCount, length, params);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetSemaphoreParameterivNV)(u32, u32, void *);
+static void a_glGetSemaphoreParameterivNV(u32 semaphore, u32 pname, void *params) { h_glGetSemaphoreParameterivNV(semaphore, pname, params); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetSemaphoreParameterui64vEXT)(u32, u32, void *);
@@ -3008,6 +3585,24 @@ static void a_glGetShaderSource(u32 shader, i32 bufSize, void *length, void *sou
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glGetShaderiv)(u32, u32, void *);
 static void a_glGetShaderiv(u32 shader, u32 pname, void *params) { h_glGetShaderiv(shader, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetShaderivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetShaderivRobustANGLE(u32 shader, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetShaderivRobustANGLE(shader, pname, paramCount, length, params);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetShadingRateImagePaletteNV)(u32, u32, void *);
+static void a_glGetShadingRateImagePaletteNV(u32 viewport, u32 entry, void *rate) { h_glGetShadingRateImagePaletteNV(viewport, entry, rate); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glGetShadingRateSampleLocationivNV)(u32, u32, u32, void *);
+static void a_glGetShadingRateSampleLocationivNV(u32 rate, u32 samples, u32 index, void *location)
+{
+    h_glGetShadingRateSampleLocationivNV(rate, samples, index, location);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static const void *(MG_GLAPI *h_glGetString)(u32);
@@ -3059,6 +3654,13 @@ static void a_glGetTexGenivOES(u32 coord, u32 pname, void *params) { h_glGetTexG
 static void (MG_GLAPI *h_glGetTexGenxvOES)(u32, u32, void *);
 static void a_glGetTexGenxvOES(u32 coord, u32 pname, void *params) { h_glGetTexGenxvOES(coord, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexImageANGLE)(u32, i32, u32, u32, void *);
+static void a_glGetTexImageANGLE(u32 target, i32 level, u32 format, u32 type, void *pixels)
+{
+    h_glGetTexImageANGLE(target, level, format, type, pixels);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h */
 static void (MG_GLAPI *h_glGetTexLevelParameterfv)(u32, i32, u32, void *);
 static void a_glGetTexLevelParameterfv(u32 target, i32 level, u32 pname, void *params)
@@ -3066,11 +3668,39 @@ static void a_glGetTexLevelParameterfv(u32 target, i32 level, u32 pname, void *p
     h_glGetTexLevelParameterfv(target, level, pname, params);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexLevelParameterfvANGLE)(u32, i32, u32, void *);
+static void a_glGetTexLevelParameterfvANGLE(u32 target, i32 level, u32 pname, void *params)
+{
+    h_glGetTexLevelParameterfvANGLE(target, level, pname, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexLevelParameterfvRobustANGLE)(u32, i32, u32, i32, void *, void *);
+static void a_glGetTexLevelParameterfvRobustANGLE(u32 target, i32 level, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetTexLevelParameterfvRobustANGLE(target, level, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h */
 static void (MG_GLAPI *h_glGetTexLevelParameteriv)(u32, i32, u32, void *);
 static void a_glGetTexLevelParameteriv(u32 target, i32 level, u32 pname, void *params)
 {
     h_glGetTexLevelParameteriv(target, level, pname, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexLevelParameterivANGLE)(u32, i32, u32, void *);
+static void a_glGetTexLevelParameterivANGLE(u32 target, i32 level, u32 pname, void *params)
+{
+    h_glGetTexLevelParameterivANGLE(target, level, pname, params);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexLevelParameterivRobustANGLE)(u32, i32, u32, i32, void *, void *);
+static void a_glGetTexLevelParameterivRobustANGLE(u32 target, i32 level, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetTexLevelParameterivRobustANGLE(target, level, pname, paramCount, length, params);
 }
 
 /* GLES3/gl32.h */
@@ -3101,9 +3731,23 @@ static void a_glGetTexParameterIuivOES(u32 target, u32 pname, void *params) { h_
 static void (MG_GLAPI *h_glGetTexParameterfv)(u32, u32, void *);
 static void a_glGetTexParameterfv(u32 target, u32 pname, void *params) { h_glGetTexParameterfv(target, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexParameterfvRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetTexParameterfvRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetTexParameterfvRobustANGLE(target, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glGetTexParameteriv)(u32, u32, void *);
 static void a_glGetTexParameteriv(u32 target, u32 pname, void *params) { h_glGetTexParameteriv(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetTexParameterivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetTexParameterivRobustANGLE(u32 target, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetTexParameterivRobustANGLE(target, pname, paramCount, length, params);
+}
 
 /* GLES/gl.h */
 static void (MG_GLAPI *h_glGetTexParameterxv)(u32, u32, void *);
@@ -3162,6 +3806,13 @@ static i32 a_glGetUniformLocation(u32 program, const void *name) { return h_glGe
 static void (MG_GLAPI *h_glGetUniformfv)(u32, i32, void *);
 static void a_glGetUniformfv(u32 program, i32 location, void *params) { h_glGetUniformfv(program, location, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetUniformfvRobustANGLE)(u32, i32, i32, void *, void *);
+static void a_glGetUniformfvRobustANGLE(u32 program, i32 location, i32 bufSize, void *length, void *params)
+{
+    h_glGetUniformfvRobustANGLE(program, location, bufSize, length, params);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetUniformi64vNV)(u32, i32, void *);
 static void a_glGetUniformi64vNV(u32 program, i32 location, void *params) { h_glGetUniformi64vNV(program, location, params); }
@@ -3170,9 +3821,23 @@ static void a_glGetUniformi64vNV(u32 program, i32 location, void *params) { h_gl
 static void (MG_GLAPI *h_glGetUniformiv)(u32, i32, void *);
 static void a_glGetUniformiv(u32 program, i32 location, void *params) { h_glGetUniformiv(program, location, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetUniformivRobustANGLE)(u32, i32, i32, void *, void *);
+static void a_glGetUniformivRobustANGLE(u32 program, i32 location, i32 bufSize, void *length, void *params)
+{
+    h_glGetUniformivRobustANGLE(program, location, bufSize, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetUniformuiv)(u32, i32, void *);
 static void a_glGetUniformuiv(u32 program, i32 location, void *params) { h_glGetUniformuiv(program, location, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetUniformuivRobustANGLE)(u32, i32, i32, void *, void *);
+static void a_glGetUniformuivRobustANGLE(u32 program, i32 location, i32 bufSize, void *length, void *params)
+{
+    h_glGetUniformuivRobustANGLE(program, location, bufSize, length, params);
+}
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glGetUnsignedBytei_vEXT)(u32, u32, void *);
@@ -3186,21 +3851,56 @@ static void a_glGetUnsignedBytevEXT(u32 pname, void *data) { h_glGetUnsignedByte
 static void (MG_GLAPI *h_glGetVertexAttribIiv)(u32, u32, void *);
 static void a_glGetVertexAttribIiv(u32 index, u32 pname, void *params) { h_glGetVertexAttribIiv(index, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetVertexAttribIivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetVertexAttribIivRobustANGLE(u32 index, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetVertexAttribIivRobustANGLE(index, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glGetVertexAttribIuiv)(u32, u32, void *);
 static void a_glGetVertexAttribIuiv(u32 index, u32 pname, void *params) { h_glGetVertexAttribIuiv(index, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetVertexAttribIuivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetVertexAttribIuivRobustANGLE(u32 index, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetVertexAttribIuivRobustANGLE(index, pname, paramCount, length, params);
+}
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glGetVertexAttribPointerv)(u32, u32, void *);
 static void a_glGetVertexAttribPointerv(u32 index, u32 pname, void *pointer) { h_glGetVertexAttribPointerv(index, pname, pointer); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetVertexAttribPointervRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetVertexAttribPointervRobustANGLE(u32 index, u32 pname, i32 paramCount, void *length, void *pointer)
+{
+    h_glGetVertexAttribPointervRobustANGLE(index, pname, paramCount, length, pointer);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glGetVertexAttribfv)(u32, u32, void *);
 static void a_glGetVertexAttribfv(u32 index, u32 pname, void *params) { h_glGetVertexAttribfv(index, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetVertexAttribfvRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetVertexAttribfvRobustANGLE(u32 index, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetVertexAttribfvRobustANGLE(index, pname, paramCount, length, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glGetVertexAttribiv)(u32, u32, void *);
 static void a_glGetVertexAttribiv(u32 index, u32 pname, void *params) { h_glGetVertexAttribiv(index, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glGetVertexAttribivRobustANGLE)(u32, u32, i32, void *, void *);
+static void a_glGetVertexAttribivRobustANGLE(u32 index, u32 pname, i32 paramCount, void *length, void *params)
+{
+    h_glGetVertexAttribivRobustANGLE(index, pname, paramCount, length, params);
+}
 
 /* GLES3/gl32.h */
 static void (MG_GLAPI *h_glGetnUniformfv)(u32, i32, i32, void *);
@@ -3271,6 +3971,13 @@ static void a_glImportMemoryWin32NameEXT(u32 memory, u64 size, u32 handleType, c
     h_glImportMemoryWin32NameEXT(memory, size, handleType, name);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glImportMemoryZirconHandleANGLE)(u32, u64, u32, u32);
+static void a_glImportMemoryZirconHandleANGLE(u32 memory, u64 size, u32 handleType, u32 handle)
+{
+    h_glImportMemoryZirconHandleANGLE(memory, size, handleType, handle);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glImportSemaphoreFdEXT)(u32, u32, i32);
 static void a_glImportSemaphoreFdEXT(u32 semaphore, u32 handleType, i32 fd) { h_glImportSemaphoreFdEXT(semaphore, handleType, fd); }
@@ -3287,6 +3994,13 @@ static void (MG_GLAPI *h_glImportSemaphoreWin32NameEXT)(u32, u32, const void *);
 static void a_glImportSemaphoreWin32NameEXT(u32 semaphore, u32 handleType, const void *name)
 {
     h_glImportSemaphoreWin32NameEXT(semaphore, handleType, name);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glImportSemaphoreZirconHandleANGLE)(u32, u32, u32);
+static void a_glImportSemaphoreZirconHandleANGLE(u32 memory, u32 handleType, u32 handle)
+{
+    h_glImportSemaphoreZirconHandleANGLE(memory, handleType, handle);
 }
 
 /* GLES2/gl2ext.h */
@@ -3313,6 +4027,10 @@ static void a_glInvalidateSubFramebuffer(u32 target, i32 numAttachments, const v
 {
     h_glInvalidateSubFramebuffer(target, numAttachments, attachments, x, y, width, height);
 }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glInvalidateTextureANGLE)(u32);
+static void a_glInvalidateTextureANGLE(u32 target) { h_glInvalidateTextureANGLE(target); }
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static u8 (MG_GLAPI *h_glIsBuffer)(u32);
@@ -3530,6 +4248,14 @@ static void a_glLoadPaletteFromModelViewMatrixOES(void) { h_glLoadPaletteFromMod
 static void (MG_GLAPI *h_glLogicOp)(u32);
 static void a_glLogicOp(u32 opcode) { h_glLogicOp(opcode); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glLogicOpANGLE)(u32);
+static void a_glLogicOpANGLE(u32 a0) { h_glLogicOpANGLE(a0); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glLoseContextCHROMIUM)(u32, u32);
+static void a_glLoseContextCHROMIUM(u32 current, u32 other) { h_glLoseContextCHROMIUM(current, other); }
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glMakeImageHandleNonResidentNV)(u64);
 static void a_glMakeImageHandleNonResidentNV(u64 handle) { h_glMakeImageHandleNonResidentNV(handle); }
@@ -3705,6 +4431,10 @@ static void a_glMatrixTranslatedEXT(u32 mode, double x, double y, double z) { h_
 static void (MG_GLAPI *h_glMatrixTranslatefEXT)(u32, float, float, float);
 static void a_glMatrixTranslatefEXT(u32 mode, float x, float y, float z) { h_glMatrixTranslatefEXT(mode, x, y, z); }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glMaxActiveShaderCoresARM)(u32);
+static void a_glMaxActiveShaderCoresARM(u32 count) { h_glMaxActiveShaderCoresARM(count); }
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glMaxShaderCompilerThreadsKHR)(u32);
 static void a_glMaxShaderCompilerThreadsKHR(u32 count) { h_glMaxShaderCompilerThreadsKHR(count); }
@@ -3744,6 +4474,13 @@ static void a_glMultMatrixx(const void *m) { h_glMultMatrixx(m); }
 static void (MG_GLAPI *h_glMultMatrixxOES)(const void *);
 static void a_glMultMatrixxOES(const void *m) { h_glMultMatrixxOES(m); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glMultiDrawArraysANGLE)(u32, const void *, const void *, i32);
+static void a_glMultiDrawArraysANGLE(u32 mode, const void *firsts, const void *counts, i32 drawcount)
+{
+    h_glMultiDrawArraysANGLE(mode, firsts, counts, drawcount);
+}
+
 /* GLES2/gl2ext.h, GLES/glext.h */
 static void (MG_GLAPI *h_glMultiDrawArraysEXT)(u32, const void *, const void *, i32);
 static void a_glMultiDrawArraysEXT(u32 mode, const void *first, const void *count, i32 primcount)
@@ -3756,6 +4493,27 @@ static void (MG_GLAPI *h_glMultiDrawArraysIndirectEXT)(u32, const void *, i32, i
 static void a_glMultiDrawArraysIndirectEXT(u32 mode, const void *indirect, i32 drawcount, i32 stride)
 {
     h_glMultiDrawArraysIndirectEXT(mode, indirect, drawcount, stride);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glMultiDrawArraysInstancedANGLE)(u32, const void *, const void *, const void *, i32);
+static void a_glMultiDrawArraysInstancedANGLE(u32 mode, const void *firsts, const void *counts, const void *instanceCounts, i32 drawcount)
+{
+    h_glMultiDrawArraysInstancedANGLE(mode, firsts, counts, instanceCounts, drawcount);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glMultiDrawArraysInstancedBaseInstanceANGLE)(u32, const void *, const void *, const void *, const void *, i32);
+static void a_glMultiDrawArraysInstancedBaseInstanceANGLE(u32 mode, const void *firsts, const void *counts, const void *instanceCounts, const void *baseInstances, i32 drawCount)
+{
+    h_glMultiDrawArraysInstancedBaseInstanceANGLE(mode, firsts, counts, instanceCounts, baseInstances, drawCount);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glMultiDrawElementsANGLE)(u32, const void *, u32, const void *, i32);
+static void a_glMultiDrawElementsANGLE(u32 mode, const void *counts, u32 type, const void *indices, i32 drawcount)
+{
+    h_glMultiDrawElementsANGLE(mode, counts, type, indices, drawcount);
 }
 
 /* GLES2/gl2ext.h */
@@ -3779,6 +4537,48 @@ static void a_glMultiDrawElementsIndirectEXT(u32 mode, u32 type, const void *ind
     h_glMultiDrawElementsIndirectEXT(mode, type, indirect, drawcount, stride);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glMultiDrawElementsInstancedANGLE)(u32, const void *, u32, const void *, const void *, i32);
+static void a_glMultiDrawElementsInstancedANGLE(u32 mode, const void *counts, u32 type, const void *indices, const void *instanceCounts, i32 drawcount)
+{
+    h_glMultiDrawElementsInstancedANGLE(mode, counts, type, indices, instanceCounts, drawcount);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glMultiDrawElementsInstancedBaseVertexBaseInstanceANGLE)(u32, const void *, u32, const void *, const void *, const void *, const void *, i32);
+static void a_glMultiDrawElementsInstancedBaseVertexBaseInstanceANGLE(u32 mode, const void *counts, u32 type, const void *indices, const void *instanceCounts, const void *baseVertices, const void *baseInstances, i32 drawCount)
+{
+    h_glMultiDrawElementsInstancedBaseVertexBaseInstanceANGLE(mode, counts, type, indices, instanceCounts, baseVertices, baseInstances, drawCount);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glMultiDrawMeshTasksIndirectCountEXT)(intptr_t, intptr_t, i32, i32);
+static void a_glMultiDrawMeshTasksIndirectCountEXT(intptr_t indirect, intptr_t drawcount, i32 maxdrawcount, i32 stride)
+{
+    h_glMultiDrawMeshTasksIndirectCountEXT(indirect, drawcount, maxdrawcount, stride);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glMultiDrawMeshTasksIndirectCountNV)(intptr_t, intptr_t, i32, i32);
+static void a_glMultiDrawMeshTasksIndirectCountNV(intptr_t indirect, intptr_t drawcount, i32 maxdrawcount, i32 stride)
+{
+    h_glMultiDrawMeshTasksIndirectCountNV(indirect, drawcount, maxdrawcount, stride);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glMultiDrawMeshTasksIndirectEXT)(intptr_t, i32, i32);
+static void a_glMultiDrawMeshTasksIndirectEXT(intptr_t indirect, i32 drawcount, i32 stride)
+{
+    h_glMultiDrawMeshTasksIndirectEXT(indirect, drawcount, stride);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glMultiDrawMeshTasksIndirectNV)(intptr_t, i32, i32);
+static void a_glMultiDrawMeshTasksIndirectNV(intptr_t indirect, i32 drawcount, i32 stride)
+{
+    h_glMultiDrawMeshTasksIndirectNV(indirect, drawcount, stride);
+}
+
 /* GLES/gl.h */
 static void (MG_GLAPI *h_glMultiTexCoord4f)(u32, float, float, float, float);
 static void a_glMultiTexCoord4f(u32 target, float s, float t, float r, float q) { h_glMultiTexCoord4f(target, s, t, r, q); }
@@ -3790,6 +4590,17 @@ static void a_glMultiTexCoord4x(u32 texture, i32 s, i32 t, i32 r, i32 q) { h_glM
 /* GLES/glext.h */
 static void (MG_GLAPI *h_glMultiTexCoord4xOES)(u32, i32, i32, i32, i32);
 static void a_glMultiTexCoord4xOES(u32 texture, i32 s, i32 t, i32 r, i32 q) { h_glMultiTexCoord4xOES(texture, s, t, r, q); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glNamedBufferAttachMemoryNV)(u32, u32, u64);
+static void a_glNamedBufferAttachMemoryNV(u32 buffer, u32 memory, u64 offset) { h_glNamedBufferAttachMemoryNV(buffer, memory, offset); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glNamedBufferPageCommitmentMemNV)(u32, intptr_t, intptr_t, u32, u64, u8);
+static void a_glNamedBufferPageCommitmentMemNV(u32 buffer, intptr_t offset, intptr_t size, u32 memory, u64 memOffset, u8 commit)
+{
+    h_glNamedBufferPageCommitmentMemNV(buffer, offset, size, memory, memOffset, commit);
+}
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glNamedBufferStorageExternalEXT)(u32, intptr_t, intptr_t, void *, u32);
@@ -3810,6 +4621,20 @@ static void (MG_GLAPI *h_glNamedFramebufferSampleLocationsfvNV)(u32, u32, i32, c
 static void a_glNamedFramebufferSampleLocationsfvNV(u32 framebuffer, u32 start, i32 count, const void *v)
 {
     h_glNamedFramebufferSampleLocationsfvNV(framebuffer, start, count, v);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glNamedFramebufferTextureMultiviewOVR)(u32, u32, u32, i32, i32, i32);
+static void a_glNamedFramebufferTextureMultiviewOVR(u32 framebuffer, u32 attachment, u32 texture, i32 level, i32 baseViewIndex, i32 numViews)
+{
+    h_glNamedFramebufferTextureMultiviewOVR(framebuffer, attachment, texture, level, baseViewIndex, numViews);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glNamedRenderbufferStorageMultisampleAdvancedAMD)(u32, i32, i32, u32, i32, i32);
+static void a_glNamedRenderbufferStorageMultisampleAdvancedAMD(u32 renderbuffer, i32 samples, i32 storageSamples, u32 internalformat, i32 width, i32 height)
+{
+    h_glNamedRenderbufferStorageMultisampleAdvancedAMD(renderbuffer, samples, storageSamples, internalformat, width, height);
 }
 
 /* GLES/gl.h */
@@ -3975,6 +4800,10 @@ static void a_glPathSubCoordsNV(u32 path, i32 coordStart, i32 numCoords, u32 coo
 static void (MG_GLAPI *h_glPauseTransformFeedback)(void);
 static void a_glPauseTransformFeedback(void) { h_glPauseTransformFeedback(); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glPixelLocalStorageBarrierANGLE)(void);
+static void a_glPixelLocalStorageBarrierANGLE(void) { h_glPixelLocalStorageBarrierANGLE(); }
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glPixelStorei)(u32, i32);
 static void a_glPixelStorei(u32 pname, i32 param) { h_glPixelStorei(pname, param); }
@@ -4025,6 +4854,10 @@ static void a_glPointSizex(i32 size) { h_glPointSizex(size); }
 /* GLES/glext.h */
 static void (MG_GLAPI *h_glPointSizexOES)(i32);
 static void a_glPointSizexOES(i32 size) { h_glPointSizexOES(size); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glPolygonModeANGLE)(u32, u32);
+static void a_glPolygonModeANGLE(u32 face, u32 mode) { h_glPolygonModeANGLE(face, mode); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glPolygonModeNV)(u32, u32);
@@ -4648,6 +5481,10 @@ static void a_glProgramUniformMatrix4x3fvEXT(u32 program, i32 location, i32 coun
     h_glProgramUniformMatrix4x3fvEXT(program, location, count, transpose, value);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glProvokingVertexANGLE)(u32);
+static void a_glProvokingVertexANGLE(u32 provokeMode) { h_glProvokingVertexANGLE(provokeMode); }
+
 /* GLES3/gl32.h */
 static void (MG_GLAPI *h_glPushDebugGroup)(u32, u32, i32, const void *);
 static void a_glPushDebugGroup(u32 source, u32 id, i32 length, const void *message) { h_glPushDebugGroup(source, id, length, message); }
@@ -4695,6 +5532,13 @@ static void a_glReadPixels(i32 x, i32 y, i32 width, i32 height, u32 format, u32 
     h_glReadPixels(x, y, width, height, format, type, pixels);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glReadPixelsRobustANGLE)(i32, i32, i32, i32, u32, u32, i32, void *, void *, void *, void *);
+static void a_glReadPixelsRobustANGLE(i32 x, i32 y, i32 width, i32 height, u32 format, u32 type, i32 bufSize, void *length, void *columns, void *rows, void *pixels)
+{
+    h_glReadPixelsRobustANGLE(x, y, width, height, format, type, bufSize, length, columns, rows, pixels);
+}
+
 /* GLES3/gl32.h */
 static void (MG_GLAPI *h_glReadnPixels)(i32, i32, i32, i32, u32, u32, i32, void *);
 static void a_glReadnPixels(i32 x, i32 y, i32 width, i32 height, u32 format, u32 type, i32 bufSize, void *data)
@@ -4724,6 +5568,13 @@ static u8 a_glReleaseKeyedMutexWin32EXT(u32 memory, u64 key) { return h_glReleas
 static void (MG_GLAPI *h_glReleaseShaderCompiler)(void);
 static void a_glReleaseShaderCompiler(void) { h_glReleaseShaderCompiler(); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glReleaseTexturesANGLE)(u32, const void *, void *);
+static void a_glReleaseTexturesANGLE(u32 numTexture, const void *textures, void *layouts)
+{
+    h_glReleaseTexturesANGLE(numTexture, textures, layouts);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glRenderbufferStorage)(u32, u32, i32, i32);
 static void a_glRenderbufferStorage(u32 target, u32 internalformat, i32 width, i32 height)
@@ -4750,6 +5601,13 @@ static void (MG_GLAPI *h_glRenderbufferStorageMultisampleAPPLE)(u32, i32, u32, i
 static void a_glRenderbufferStorageMultisampleAPPLE(u32 target, i32 samples, u32 internalformat, i32 width, i32 height)
 {
     h_glRenderbufferStorageMultisampleAPPLE(target, samples, internalformat, width, height);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glRenderbufferStorageMultisampleAdvancedAMD)(u32, i32, i32, u32, i32, i32);
+static void a_glRenderbufferStorageMultisampleAdvancedAMD(u32 target, i32 samples, i32 storageSamples, u32 internalformat, i32 width, i32 height)
+{
+    h_glRenderbufferStorageMultisampleAdvancedAMD(target, samples, storageSamples, internalformat, width, height);
 }
 
 /* GLES2/gl2ext.h, GLES/glext.h */
@@ -4779,6 +5637,14 @@ static void a_glRenderbufferStorageOES(u32 target, u32 internalformat, i32 width
 {
     h_glRenderbufferStorageOES(target, internalformat, width, height);
 }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glRequestExtensionANGLE)(const void *);
+static void a_glRequestExtensionANGLE(const void *name) { h_glRequestExtensionANGLE(name); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glResetMemoryObjectParameterNV)(u32, u32);
+static void a_glResetMemoryObjectParameterNV(u32 memory, u32 pname) { h_glResetMemoryObjectParameterNV(memory, pname); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glResolveDepthValuesNV)(void);
@@ -4820,6 +5686,10 @@ static void a_glSampleCoveragexOES(i32 value, u8 invert) { h_glSampleCoveragexOE
 static void (MG_GLAPI *h_glSampleMaski)(u32, u32);
 static void a_glSampleMaski(u32 maskNumber, u32 mask) { h_glSampleMaski(maskNumber, mask); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glSampleMaskiANGLE)(u32, u32);
+static void a_glSampleMaskiANGLE(u32 maskNumber, u32 mask) { h_glSampleMaskiANGLE(maskNumber, mask); }
+
 /* GLES3/gl32.h */
 static void (MG_GLAPI *h_glSamplerParameterIiv)(u32, u32, const void *);
 static void a_glSamplerParameterIiv(u32 sampler, u32 pname, const void *param) { h_glSamplerParameterIiv(sampler, pname, param); }
@@ -4852,6 +5722,13 @@ static void a_glSamplerParameterf(u32 sampler, u32 pname, float param) { h_glSam
 static void (MG_GLAPI *h_glSamplerParameterfv)(u32, u32, const void *);
 static void a_glSamplerParameterfv(u32 sampler, u32 pname, const void *param) { h_glSamplerParameterfv(sampler, pname, param); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glSamplerParameterfvRobustANGLE)(u32, u32, i32, const void *);
+static void a_glSamplerParameterfvRobustANGLE(u32 sampler, u32 pname, i32 paramCount, const void *param)
+{
+    h_glSamplerParameterfvRobustANGLE(sampler, pname, paramCount, param);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glSamplerParameteri)(u32, u32, i32);
 static void a_glSamplerParameteri(u32 sampler, u32 pname, i32 param) { h_glSamplerParameteri(sampler, pname, param); }
@@ -4859,6 +5736,13 @@ static void a_glSamplerParameteri(u32 sampler, u32 pname, i32 param) { h_glSampl
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glSamplerParameteriv)(u32, u32, const void *);
 static void a_glSamplerParameteriv(u32 sampler, u32 pname, const void *param) { h_glSamplerParameteriv(sampler, pname, param); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glSamplerParameterivRobustANGLE)(u32, u32, i32, const void *);
+static void a_glSamplerParameterivRobustANGLE(u32 sampler, u32 pname, i32 paramCount, const void *param)
+{
+    h_glSamplerParameterivRobustANGLE(sampler, pname, paramCount, param);
+}
 
 /* GLES/gl.h */
 static void (MG_GLAPI *h_glScalef)(float, float, float);
@@ -4883,6 +5767,14 @@ static void a_glScissorArrayvNV(u32 first, i32 count, const void *v) { h_glSciss
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glScissorArrayvOES)(u32, i32, const void *);
 static void a_glScissorArrayvOES(u32 first, i32 count, const void *v) { h_glScissorArrayvOES(first, count, v); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glScissorExclusiveArrayvNV)(u32, i32, const void *);
+static void a_glScissorExclusiveArrayvNV(u32 first, i32 count, const void *v) { h_glScissorExclusiveArrayvNV(first, count, v); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glScissorExclusiveNV)(i32, i32, i32, i32);
+static void a_glScissorExclusiveNV(i32 x, i32 y, i32 width, i32 height) { h_glScissorExclusiveNV(x, y, width, height); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glScissorIndexedNV)(u32, i32, i32, i32, i32);
@@ -4913,6 +5805,10 @@ static void a_glSelectPerfMonitorCountersAMD(u32 monitor, u8 enable, u32 group, 
     h_glSelectPerfMonitorCountersAMD(monitor, enable, group, numCounters, counterList);
 }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glSemaphoreParameterivNV)(u32, u32, const void *);
+static void a_glSemaphoreParameterivNV(u32 semaphore, u32 pname, const void *params) { h_glSemaphoreParameterivNV(semaphore, pname, params); }
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glSemaphoreParameterui64vEXT)(u32, u32, const void *);
 static void a_glSemaphoreParameterui64vEXT(u32 semaphore, u32 pname, const void *params)
@@ -4938,6 +5834,40 @@ static void a_glShaderBinary(i32 count, const void *shaders, u32 binaryformat, c
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h */
 static void (MG_GLAPI *h_glShaderSource)(u32, i32, const void *, const void *);
 static void a_glShaderSource(u32 shader, i32 count, const void *string, const void *length) { h_glShaderSource(shader, count, string, length); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateCombinerOpsEXT)(u32, u32);
+static void a_glShadingRateCombinerOpsEXT(u32 combinerOp0, u32 combinerOp1) { h_glShadingRateCombinerOpsEXT(combinerOp0, combinerOp1); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateEXT)(u32);
+static void a_glShadingRateEXT(u32 rate) { h_glShadingRateEXT(rate); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateImageBarrierNV)(u8);
+static void a_glShadingRateImageBarrierNV(u8 synchronize) { h_glShadingRateImageBarrierNV(synchronize); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateImagePaletteNV)(u32, u32, i32, const void *);
+static void a_glShadingRateImagePaletteNV(u32 viewport, u32 first, i32 count, const void *rates)
+{
+    h_glShadingRateImagePaletteNV(viewport, first, count, rates);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateQCOM)(u32);
+static void a_glShadingRateQCOM(u32 rate) { h_glShadingRateQCOM(rate); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateSampleOrderCustomNV)(u32, u32, const void *);
+static void a_glShadingRateSampleOrderCustomNV(u32 rate, u32 samples, const void *locations)
+{
+    h_glShadingRateSampleOrderCustomNV(rate, samples, locations);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glShadingRateSampleOrderNV)(u32);
+static void a_glShadingRateSampleOrderNV(u32 order) { h_glShadingRateSampleOrderNV(order); }
 
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glSignalSemaphoreEXT)(u32, u32, const void *, u32, const void *, const void *);
@@ -5043,6 +5973,10 @@ static void a_glSubpixelPrecisionBiasNV(u32 xbits, u32 ybits) { h_glSubpixelPrec
 static u8 (MG_GLAPI *h_glTestFenceNV)(u32);
 static u8 a_glTestFenceNV(u32 fence) { return h_glTestFenceNV(fence); }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexAttachMemoryNV)(u32, u32, u64);
+static void a_glTexAttachMemoryNV(u32 target, u32 memory, u64 offset) { h_glTexAttachMemoryNV(target, memory, offset); }
+
 /* GLES3/gl32.h */
 static void (MG_GLAPI *h_glTexBuffer)(u32, u32, u32);
 static void a_glTexBuffer(u32 target, u32 internalformat, u32 buffer) { h_glTexBuffer(target, internalformat, buffer); }
@@ -5112,6 +6046,17 @@ static void a_glTexEnvxv(u32 target, u32 pname, const void *params) { h_glTexEnv
 static void (MG_GLAPI *h_glTexEnvxvOES)(u32, u32, const void *);
 static void a_glTexEnvxvOES(u32 target, u32 pname, const void *params) { h_glTexEnvxvOES(target, pname, params); }
 
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexEstimateMotionQCOM)(u32, u32, u32);
+static void a_glTexEstimateMotionQCOM(u32 ref, u32 target, u32 output) { h_glTexEstimateMotionQCOM(ref, target, output); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexEstimateMotionRegionsQCOM)(u32, u32, u32, u32);
+static void a_glTexEstimateMotionRegionsQCOM(u32 ref, u32 target, u32 output, u32 mask)
+{
+    h_glTexEstimateMotionRegionsQCOM(ref, target, output, mask);
+}
+
 /* GLES/glext.h */
 static void (MG_GLAPI *h_glTexGenfOES)(u32, u32, float);
 static void a_glTexGenfOES(u32 coord, u32 pname, float param) { h_glTexGenfOES(coord, pname, param); }
@@ -5143,6 +6088,20 @@ static void a_glTexImage2D(u32 target, i32 level, i32 internalformat, i32 width,
     h_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexImage2DExternalANGLE)(u32, i32, i32, i32, i32, i32, u32, u32);
+static void a_glTexImage2DExternalANGLE(u32 target, i32 level, i32 internalformat, i32 width, i32 height, i32 border, u32 format, u32 type)
+{
+    h_glTexImage2DExternalANGLE(target, level, internalformat, width, height, border, format, type);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexImage2DRobustANGLE)(u32, i32, i32, i32, i32, i32, u32, u32, i32, const void *);
+static void a_glTexImage2DRobustANGLE(u32 target, i32 level, i32 internalformat, i32 width, i32 height, i32 border, u32 format, u32 type, i32 bufSize, const void *pixels)
+{
+    h_glTexImage2DRobustANGLE(target, level, internalformat, width, height, border, format, type, bufSize, pixels);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glTexImage3D)(u32, i32, i32, i32, i32, i32, i32, u32, u32, const void *);
 static void a_glTexImage3D(u32 target, i32 level, i32 internalformat, i32 width, i32 height, i32 depth, i32 border, u32 format, u32 type, const void *pixels)
@@ -5157,11 +6116,25 @@ static void a_glTexImage3DOES(u32 target, i32 level, u32 internalformat, i32 wid
     h_glTexImage3DOES(target, level, internalformat, width, height, depth, border, format, type, pixels);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexImage3DRobustANGLE)(u32, i32, i32, i32, i32, i32, i32, u32, u32, i32, const void *);
+static void a_glTexImage3DRobustANGLE(u32 target, i32 level, i32 internalformat, i32 width, i32 height, i32 depth, i32 border, u32 format, u32 type, i32 bufSize, const void *pixels)
+{
+    h_glTexImage3DRobustANGLE(target, level, internalformat, width, height, depth, border, format, type, bufSize, pixels);
+}
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glTexPageCommitmentEXT)(u32, i32, i32, i32, i32, i32, i32, i32, u8);
 static void a_glTexPageCommitmentEXT(u32 target, i32 level, i32 xoffset, i32 yoffset, i32 zoffset, i32 width, i32 height, i32 depth, u8 commit)
 {
     h_glTexPageCommitmentEXT(target, level, xoffset, yoffset, zoffset, width, height, depth, commit);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexPageCommitmentMemNV)(u32, i32, i32, i32, i32, i32, i32, i32, i32, u32, u64, u8);
+static void a_glTexPageCommitmentMemNV(u32 target, i32 layer, i32 level, i32 xoffset, i32 yoffset, i32 zoffset, i32 width, i32 height, i32 depth, u32 memory, u64 offset, u8 commit)
+{
+    h_glTexPageCommitmentMemNV(target, layer, level, xoffset, yoffset, zoffset, width, height, depth, memory, offset, commit);
 }
 
 /* GLES3/gl32.h */
@@ -5196,6 +6169,13 @@ static void a_glTexParameterf(u32 target, u32 pname, float param) { h_glTexParam
 static void (MG_GLAPI *h_glTexParameterfv)(u32, u32, const void *);
 static void a_glTexParameterfv(u32 target, u32 pname, const void *params) { h_glTexParameterfv(target, pname, params); }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexParameterfvRobustANGLE)(u32, u32, i32, const void *);
+static void a_glTexParameterfvRobustANGLE(u32 target, u32 pname, i32 paramCount, const void *params)
+{
+    h_glTexParameterfvRobustANGLE(target, pname, paramCount, params);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glTexParameteri)(u32, u32, i32);
 static void a_glTexParameteri(u32 target, u32 pname, i32 param) { h_glTexParameteri(target, pname, param); }
@@ -5203,6 +6183,13 @@ static void a_glTexParameteri(u32 target, u32 pname, i32 param) { h_glTexParamet
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glTexParameteriv)(u32, u32, const void *);
 static void a_glTexParameteriv(u32 target, u32 pname, const void *params) { h_glTexParameteriv(target, pname, params); }
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexParameterivRobustANGLE)(u32, u32, i32, const void *);
+static void a_glTexParameterivRobustANGLE(u32 target, u32 pname, i32 paramCount, const void *params)
+{
+    h_glTexParameterivRobustANGLE(target, pname, paramCount, params);
+}
 
 /* GLES/gl.h */
 static void (MG_GLAPI *h_glTexParameterx)(u32, u32, i32);
@@ -5248,6 +6235,13 @@ static void a_glTexStorage2DMultisample(u32 target, i32 samples, u32 internalfor
     h_glTexStorage2DMultisample(target, samples, internalformat, width, height, fixedsamplelocations);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexStorage2DMultisampleANGLE)(u32, i32, u32, i32, i32, u8);
+static void a_glTexStorage2DMultisampleANGLE(u32 target, i32 samples, u32 internalformat, i32 width, i32 height, u8 fixedsamplelocations)
+{
+    h_glTexStorage2DMultisampleANGLE(target, samples, internalformat, width, height, fixedsamplelocations);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
 static void (MG_GLAPI *h_glTexStorage3D)(u32, i32, u32, i32, i32, i32);
 static void a_glTexStorage3D(u32 target, i32 levels, u32 internalformat, i32 width, i32 height, i32 depth)
@@ -5274,6 +6268,20 @@ static void (MG_GLAPI *h_glTexStorage3DMultisampleOES)(u32, i32, u32, i32, i32, 
 static void a_glTexStorage3DMultisampleOES(u32 target, i32 samples, u32 internalformat, i32 width, i32 height, i32 depth, u8 fixedsamplelocations)
 {
     h_glTexStorage3DMultisampleOES(target, samples, internalformat, width, height, depth, fixedsamplelocations);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexStorageAttribs2DEXT)(u32, i32, u32, i32, i32, const void *);
+static void a_glTexStorageAttribs2DEXT(u32 target, i32 levels, u32 internalformat, i32 width, i32 height, const void *attrib_list)
+{
+    h_glTexStorageAttribs2DEXT(target, levels, internalformat, width, height, attrib_list);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexStorageAttribs3DEXT)(u32, i32, u32, i32, i32, i32, const void *);
+static void a_glTexStorageAttribs3DEXT(u32 target, i32 levels, u32 internalformat, i32 width, i32 height, i32 depth, const void *attrib_list)
+{
+    h_glTexStorageAttribs3DEXT(target, levels, internalformat, width, height, depth, attrib_list);
 }
 
 /* GLES2/gl2ext.h */
@@ -5304,11 +6312,46 @@ static void a_glTexStorageMem3DMultisampleEXT(u32 target, i32 samples, u32 inter
     h_glTexStorageMem3DMultisampleEXT(target, samples, internalFormat, width, height, depth, fixedSampleLocations, memory, offset);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexStorageMemFlags2DANGLE)(u32, i32, u32, i32, i32, u32, u64, u32, u32, const void *);
+static void a_glTexStorageMemFlags2DANGLE(u32 target, i32 levels, u32 internalFormat, i32 width, i32 height, u32 memory, u64 offset, u32 createFlags, u32 usageFlags, const void *imageCreateInfoPNext)
+{
+    h_glTexStorageMemFlags2DANGLE(target, levels, internalFormat, width, height, memory, offset, createFlags, usageFlags, imageCreateInfoPNext);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexStorageMemFlags2DMultisampleANGLE)(u32, i32, u32, i32, i32, u8, u32, u64, u32, u32, const void *);
+static void a_glTexStorageMemFlags2DMultisampleANGLE(u32 target, i32 samples, u32 internalFormat, i32 width, i32 height, u8 fixedSampleLocations, u32 memory, u64 offset, u32 createFlags, u32 usageFlags, const void *imageCreateInfoPNext)
+{
+    h_glTexStorageMemFlags2DMultisampleANGLE(target, samples, internalFormat, width, height, fixedSampleLocations, memory, offset, createFlags, usageFlags, imageCreateInfoPNext);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexStorageMemFlags3DANGLE)(u32, i32, u32, i32, i32, i32, u32, u64, u32, u32, const void *);
+static void a_glTexStorageMemFlags3DANGLE(u32 target, i32 levels, u32 internalFormat, i32 width, i32 height, i32 depth, u32 memory, u64 offset, u32 createFlags, u32 usageFlags, const void *imageCreateInfoPNext)
+{
+    h_glTexStorageMemFlags3DANGLE(target, levels, internalFormat, width, height, depth, memory, offset, createFlags, usageFlags, imageCreateInfoPNext);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexStorageMemFlags3DMultisampleANGLE)(u32, i32, u32, i32, i32, i32, u8, u32, u64, u32, u32, const void *);
+static void a_glTexStorageMemFlags3DMultisampleANGLE(u32 target, i32 samples, u32 internalFormat, i32 width, i32 height, i32 depth, u8 fixedSampleLocations, u32 memory, u64 offset, u32 createFlags, u32 usageFlags, const void *imageCreateInfoPNext)
+{
+    h_glTexStorageMemFlags3DMultisampleANGLE(target, samples, internalFormat, width, height, depth, fixedSampleLocations, memory, offset, createFlags, usageFlags, imageCreateInfoPNext);
+}
+
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h, GLES2/gl2.h, GLES/gl.h */
 static void (MG_GLAPI *h_glTexSubImage2D)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
 static void a_glTexSubImage2D(u32 target, i32 level, i32 xoffset, i32 yoffset, i32 width, i32 height, u32 format, u32 type, const void *pixels)
 {
     h_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+}
+
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexSubImage2DRobustANGLE)(u32, i32, i32, i32, i32, i32, u32, u32, i32, const void *);
+static void a_glTexSubImage2DRobustANGLE(u32 target, i32 level, i32 xoffset, i32 yoffset, i32 width, i32 height, u32 format, u32 type, i32 bufSize, const void *pixels)
+{
+    h_glTexSubImage2DRobustANGLE(target, level, xoffset, yoffset, width, height, format, type, bufSize, pixels);
 }
 
 /* GLES3/gl32.h, GLES3/gl31.h, GLES3/gl3.h */
@@ -5325,11 +6368,33 @@ static void a_glTexSubImage3DOES(u32 target, i32 level, i32 xoffset, i32 yoffset
     h_glTexSubImage3DOES(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels);
 }
 
+/* ANGLE's GLES2/gl2ext_angle.h */
+static void (MG_GLAPI *h_glTexSubImage3DRobustANGLE)(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, i32, const void *);
+static void a_glTexSubImage3DRobustANGLE(u32 target, i32 level, i32 xoffset, i32 yoffset, i32 zoffset, i32 width, i32 height, i32 depth, u32 format, u32 type, i32 bufSize, const void *pixels)
+{
+    h_glTexSubImage3DRobustANGLE(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, bufSize, pixels);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTextureAttachMemoryNV)(u32, u32, u64);
+static void a_glTextureAttachMemoryNV(u32 texture, u32 memory, u64 offset) { h_glTextureAttachMemoryNV(texture, memory, offset); }
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTextureBarrierNV)(void);
+static void a_glTextureBarrierNV(void) { h_glTextureBarrierNV(); }
+
 /* GLES2/gl2ext.h */
 static void (MG_GLAPI *h_glTextureFoveationParametersQCOM)(u32, u32, u32, float, float, float, float, float);
 static void a_glTextureFoveationParametersQCOM(u32 texture, u32 layer, u32 focalPoint, float focalX, float focalY, float gainX, float gainY, float foveaArea)
 {
     h_glTextureFoveationParametersQCOM(texture, layer, focalPoint, focalX, focalY, gainX, gainY, foveaArea);
+}
+
+/* ANGLE's GLES2/gl2ext.h */
+static void (MG_GLAPI *h_glTexturePageCommitmentMemNV)(u32, i32, i32, i32, i32, i32, i32, i32, i32, u32, u64, u8);
+static void a_glTexturePageCommitmentMemNV(u32 texture, i32 layer, i32 level, i32 xoffset, i32 yoffset, i32 zoffset, i32 width, i32 height, i32 depth, u32 memory, u64 offset, u8 commit)
+{
+    h_glTexturePageCommitmentMemNV(texture, layer, level, xoffset, yoffset, zoffset, width, height, depth, memory, offset, commit);
 }
 
 /* GLES2/gl2ext.h, GLES/glext.h */
@@ -5920,8 +6985,10 @@ static void a_glWindowRectanglesEXT(u32 mode, i32 count, const void *box) { h_gl
 
 /* By name, as strcmp orders them (mg_gl_adapter's binary search). */
 static const mg_gl_entry k_gl_entries[] = {
+    { "eglAcquireExternalContextANGLE", (void *)a_eglAcquireExternalContextANGLE, (void **)&h_eglAcquireExternalContextANGLE, 8 },
     { "eglBindAPI", (void *)a_eglBindAPI, (void **)&h_eglBindAPI, 4 },
     { "eglBindTexImage", (void *)a_eglBindTexImage, (void **)&h_eglBindTexImage, 12 },
+    { "eglBindWaylandDisplayWL", (void *)a_eglBindWaylandDisplayWL, (void **)&h_eglBindWaylandDisplayWL, 8 },
     { "eglChooseConfig", (void *)a_eglChooseConfig, (void **)&h_eglChooseConfig, 20 },
     { "eglClientSignalSyncEXT", (void *)a_eglClientSignalSyncEXT, (void **)&h_eglClientSignalSyncEXT, 12 },
     { "eglClientWaitSync", (void *)a_eglClientWaitSync, (void **)&h_eglClientWaitSync, 20 },
@@ -5935,6 +7002,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglCompositorSetWindowListEXT", (void *)a_eglCompositorSetWindowListEXT, (void **)&h_eglCompositorSetWindowListEXT, 12 },
     { "eglCompositorSwapPolicyEXT", (void *)a_eglCompositorSwapPolicyEXT, (void **)&h_eglCompositorSwapPolicyEXT, 8 },
     { "eglCopyBuffers", (void *)a_eglCopyBuffers, (void **)&h_eglCopyBuffers, 12 },
+    { "eglCopyMetalSharedEventANGLE", (void *)a_eglCopyMetalSharedEventANGLE, (void **)&h_eglCopyMetalSharedEventANGLE, 8 },
     { "eglCreateContext", (void *)a_eglCreateContext, (void **)&h_eglCreateContext, 16 },
     { "eglCreateDRMImageMESA", (void *)a_eglCreateDRMImageMESA, (void **)&h_eglCreateDRMImageMESA, 8 },
     { "eglCreateDeviceANGLE", (void *)a_eglCreateDeviceANGLE, (void **)&h_eglCreateDeviceANGLE, 12 },
@@ -5959,6 +7027,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglCreateSync", (void *)a_eglCreateSync, (void **)&h_eglCreateSync, 12 },
     { "eglCreateSync64KHR", (void *)a_eglCreateSync64KHR, (void **)&h_eglCreateSync64KHR, 12 },
     { "eglCreateSyncKHR", (void *)a_eglCreateSyncKHR, (void **)&h_eglCreateSyncKHR, 12 },
+    { "eglCreateWaylandBufferFromImageWL", (void *)a_eglCreateWaylandBufferFromImageWL, (void **)&h_eglCreateWaylandBufferFromImageWL, 8 },
     { "eglCreateWindowSurface", (void *)a_eglCreateWindowSurface, (void **)&h_eglCreateWindowSurface, 16 },
     { "eglDebugMessageControlKHR", (void *)a_eglDebugMessageControlKHR, (void **)&h_eglDebugMessageControlKHR, 8 },
     { "eglDestroyContext", (void *)a_eglDestroyContext, (void **)&h_eglDestroyContext, 8 },
@@ -5973,7 +7042,9 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglExportDMABUFImageMESA", (void *)a_eglExportDMABUFImageMESA, (void **)&h_eglExportDMABUFImageMESA, 20 },
     { "eglExportDMABUFImageQueryMESA", (void *)a_eglExportDMABUFImageQueryMESA, (void **)&h_eglExportDMABUFImageQueryMESA, 20 },
     { "eglExportDRMImageMESA", (void *)a_eglExportDRMImageMESA, (void **)&h_eglExportDRMImageMESA, 20 },
+    { "eglExportVkImageANGLE", (void *)a_eglExportVkImageANGLE, (void **)&h_eglExportVkImageANGLE, 16 },
     { "eglFenceNV", (void *)a_eglFenceNV, (void **)&h_eglFenceNV, 4 },
+    { "eglForceGPUSwitchANGLE", (void *)a_eglForceGPUSwitchANGLE, (void **)&h_eglForceGPUSwitchANGLE, 12 },
     { "eglGetCompositorTimingANDROID", (void *)a_eglGetCompositorTimingANDROID, (void **)&h_eglGetCompositorTimingANDROID, 20 },
     { "eglGetCompositorTimingSupportedANDROID", (void *)a_eglGetCompositorTimingSupportedANDROID, (void **)&h_eglGetCompositorTimingSupportedANDROID, 12 },
     { "eglGetConfigAttrib", (void *)a_eglGetConfigAttrib, (void **)&h_eglGetConfigAttrib, 16 },
@@ -5982,9 +7053,12 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglGetCurrentDisplay", (void *)a_eglGetCurrentDisplay, (void **)&h_eglGetCurrentDisplay, 0 },
     { "eglGetCurrentSurface", (void *)a_eglGetCurrentSurface, (void **)&h_eglGetCurrentSurface, 4 },
     { "eglGetDisplay", (void *)a_eglGetDisplay, (void **)&h_eglGetDisplay, 4 },
+    { "eglGetDisplayDriverConfig", (void *)a_eglGetDisplayDriverConfig, (void **)&h_eglGetDisplayDriverConfig, 4 },
+    { "eglGetDisplayDriverName", (void *)a_eglGetDisplayDriverName, (void **)&h_eglGetDisplayDriverName, 4 },
     { "eglGetError", (void *)a_eglGetError, (void **)&h_eglGetError, 0 },
     { "eglGetFrameTimestampSupportedANDROID", (void *)a_eglGetFrameTimestampSupportedANDROID, (void **)&h_eglGetFrameTimestampSupportedANDROID, 12 },
     { "eglGetFrameTimestampsANDROID", (void *)a_eglGetFrameTimestampsANDROID, (void **)&h_eglGetFrameTimestampsANDROID, 28 },
+    { "eglGetMscRateANGLE", (void *)a_eglGetMscRateANGLE, (void **)&h_eglGetMscRateANGLE, 16 },
     { "eglGetNativeClientBufferANDROID", (void *)a_eglGetNativeClientBufferANDROID, (void **)&h_eglGetNativeClientBufferANDROID, 4 },
     { "eglGetNextFrameIdANDROID", (void *)a_eglGetNextFrameIdANDROID, (void **)&h_eglGetNextFrameIdANDROID, 12 },
     { "eglGetOutputLayersEXT", (void *)a_eglGetOutputLayersEXT, (void **)&h_eglGetOutputLayersEXT, 20 },
@@ -5995,15 +7069,19 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglGetSyncAttrib", (void *)a_eglGetSyncAttrib, (void **)&h_eglGetSyncAttrib, 16 },
     { "eglGetSyncAttribKHR", (void *)a_eglGetSyncAttribKHR, (void **)&h_eglGetSyncAttribKHR, 16 },
     { "eglGetSyncAttribNV", (void *)a_eglGetSyncAttribNV, (void **)&h_eglGetSyncAttribNV, 12 },
+    { "eglGetSyncValuesCHROMIUM", (void *)a_eglGetSyncValuesCHROMIUM, (void **)&h_eglGetSyncValuesCHROMIUM, 20 },
     { "eglGetSystemTimeFrequencyNV", (void *)a_eglGetSystemTimeFrequencyNV, (void **)&h_eglGetSystemTimeFrequencyNV, 0 },
     { "eglGetSystemTimeNV", (void *)a_eglGetSystemTimeNV, (void **)&h_eglGetSystemTimeNV, 0 },
+    { "eglHandleGPUSwitchANGLE", (void *)a_eglHandleGPUSwitchANGLE, (void **)&h_eglHandleGPUSwitchANGLE, 4 },
     { "eglInitialize", (void *)a_eglInitialize, (void **)&h_eglInitialize, 12 },
     { "eglLabelObjectKHR", (void *)a_eglLabelObjectKHR, (void **)&h_eglLabelObjectKHR, 16 },
     { "eglLockSurfaceKHR", (void *)a_eglLockSurfaceKHR, (void **)&h_eglLockSurfaceKHR, 12 },
+    { "eglLockVulkanQueueANGLE", (void *)a_eglLockVulkanQueueANGLE, (void **)&h_eglLockVulkanQueueANGLE, 4 },
     { "eglMakeCurrent", (void *)a_eglMakeCurrent, (void **)&h_eglMakeCurrent, 16 },
     { "eglOutputLayerAttribEXT", (void *)a_eglOutputLayerAttribEXT, (void **)&h_eglOutputLayerAttribEXT, 16 },
     { "eglOutputPortAttribEXT", (void *)a_eglOutputPortAttribEXT, (void **)&h_eglOutputPortAttribEXT, 16 },
     { "eglPostSubBufferNV", (void *)a_eglPostSubBufferNV, (void **)&h_eglPostSubBufferNV, 24 },
+    { "eglPrepareSwapBuffersANGLE", (void *)a_eglPrepareSwapBuffersANGLE, (void **)&h_eglPrepareSwapBuffersANGLE, 8 },
     { "eglPresentationTimeANDROID", (void *)a_eglPresentationTimeANDROID, (void **)&h_eglPresentationTimeANDROID, 16 },
     { "eglProgramCacheGetAttribANGLE", (void *)a_eglProgramCacheGetAttribANGLE, (void **)&h_eglProgramCacheGetAttribANGLE, 8 },
     { "eglProgramCachePopulateANGLE", (void *)a_eglProgramCachePopulateANGLE, (void **)&h_eglProgramCachePopulateANGLE, 20 },
@@ -6013,8 +7091,10 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglQueryContext", (void *)a_eglQueryContext, (void **)&h_eglQueryContext, 16 },
     { "eglQueryDebugKHR", (void *)a_eglQueryDebugKHR, (void **)&h_eglQueryDebugKHR, 8 },
     { "eglQueryDeviceAttribEXT", (void *)a_eglQueryDeviceAttribEXT, (void **)&h_eglQueryDeviceAttribEXT, 12 },
+    { "eglQueryDeviceBinaryEXT", (void *)a_eglQueryDeviceBinaryEXT, (void **)&h_eglQueryDeviceBinaryEXT, 20 },
     { "eglQueryDeviceStringEXT", (void *)a_eglQueryDeviceStringEXT, (void **)&h_eglQueryDeviceStringEXT, 8 },
     { "eglQueryDevicesEXT", (void *)a_eglQueryDevicesEXT, (void **)&h_eglQueryDevicesEXT, 12 },
+    { "eglQueryDisplayAttribANGLE", (void *)a_eglQueryDisplayAttribANGLE, (void **)&h_eglQueryDisplayAttribANGLE, 12 },
     { "eglQueryDisplayAttribEXT", (void *)a_eglQueryDisplayAttribEXT, (void **)&h_eglQueryDisplayAttribEXT, 12 },
     { "eglQueryDisplayAttribKHR", (void *)a_eglQueryDisplayAttribKHR, (void **)&h_eglQueryDisplayAttribKHR, 12 },
     { "eglQueryDisplayAttribNV", (void *)a_eglQueryDisplayAttribNV, (void **)&h_eglQueryDisplayAttribNV, 12 },
@@ -6028,15 +7108,22 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglQueryOutputPortAttribEXT", (void *)a_eglQueryOutputPortAttribEXT, (void **)&h_eglQueryOutputPortAttribEXT, 16 },
     { "eglQueryOutputPortStringEXT", (void *)a_eglQueryOutputPortStringEXT, (void **)&h_eglQueryOutputPortStringEXT, 12 },
     { "eglQueryStreamAttribKHR", (void *)a_eglQueryStreamAttribKHR, (void **)&h_eglQueryStreamAttribKHR, 16 },
+    { "eglQueryStreamConsumerEventNV", (void *)a_eglQueryStreamConsumerEventNV, (void **)&h_eglQueryStreamConsumerEventNV, 24 },
     { "eglQueryStreamKHR", (void *)a_eglQueryStreamKHR, (void **)&h_eglQueryStreamKHR, 16 },
     { "eglQueryStreamMetadataNV", (void *)a_eglQueryStreamMetadataNV, (void **)&h_eglQueryStreamMetadataNV, 28 },
     { "eglQueryStreamTimeKHR", (void *)a_eglQueryStreamTimeKHR, (void **)&h_eglQueryStreamTimeKHR, 16 },
     { "eglQueryStreamu64KHR", (void *)a_eglQueryStreamu64KHR, (void **)&h_eglQueryStreamu64KHR, 16 },
     { "eglQueryString", (void *)a_eglQueryString, (void **)&h_eglQueryString, 8 },
+    { "eglQueryStringiANGLE", (void *)a_eglQueryStringiANGLE, (void **)&h_eglQueryStringiANGLE, 12 },
+    { "eglQuerySupportedCompressionRatesEXT", (void *)a_eglQuerySupportedCompressionRatesEXT, (void **)&h_eglQuerySupportedCompressionRatesEXT, 24 },
     { "eglQuerySurface", (void *)a_eglQuerySurface, (void **)&h_eglQuerySurface, 16 },
     { "eglQuerySurface64KHR", (void *)a_eglQuerySurface64KHR, (void **)&h_eglQuerySurface64KHR, 16 },
     { "eglQuerySurfacePointerANGLE", (void *)a_eglQuerySurfacePointerANGLE, (void **)&h_eglQuerySurfacePointerANGLE, 16 },
+    { "eglQueryWaylandBufferWL", (void *)a_eglQueryWaylandBufferWL, (void **)&h_eglQueryWaylandBufferWL, 16 },
+    { "eglReacquireHighPowerGPUANGLE", (void *)a_eglReacquireHighPowerGPUANGLE, (void **)&h_eglReacquireHighPowerGPUANGLE, 8 },
     { "eglReleaseDeviceANGLE", (void *)a_eglReleaseDeviceANGLE, (void **)&h_eglReleaseDeviceANGLE, 4 },
+    { "eglReleaseExternalContextANGLE", (void *)a_eglReleaseExternalContextANGLE, (void **)&h_eglReleaseExternalContextANGLE, 4 },
+    { "eglReleaseHighPowerGPUANGLE", (void *)a_eglReleaseHighPowerGPUANGLE, (void **)&h_eglReleaseHighPowerGPUANGLE, 8 },
     { "eglReleaseTexImage", (void *)a_eglReleaseTexImage, (void **)&h_eglReleaseTexImage, 12 },
     { "eglReleaseThread", (void *)a_eglReleaseThread, (void **)&h_eglReleaseThread, 0 },
     { "eglResetStreamNV", (void *)a_eglResetStreamNV, (void **)&h_eglResetStreamNV, 8 },
@@ -6044,8 +7131,10 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglSetDamageRegionKHR", (void *)a_eglSetDamageRegionKHR, (void **)&h_eglSetDamageRegionKHR, 16 },
     { "eglSetStreamAttribKHR", (void *)a_eglSetStreamAttribKHR, (void **)&h_eglSetStreamAttribKHR, 16 },
     { "eglSetStreamMetadataNV", (void *)a_eglSetStreamMetadataNV, (void **)&h_eglSetStreamMetadataNV, 24 },
+    { "eglSetValidationEnabledANGLE", (void *)a_eglSetValidationEnabledANGLE, (void **)&h_eglSetValidationEnabledANGLE, 4 },
     { "eglSignalSyncKHR", (void *)a_eglSignalSyncKHR, (void **)&h_eglSignalSyncKHR, 12 },
     { "eglSignalSyncNV", (void *)a_eglSignalSyncNV, (void **)&h_eglSignalSyncNV, 8 },
+    { "eglStreamAcquireImageNV", (void *)a_eglStreamAcquireImageNV, (void **)&h_eglStreamAcquireImageNV, 16 },
     { "eglStreamAttribKHR", (void *)a_eglStreamAttribKHR, (void **)&h_eglStreamAttribKHR, 16 },
     { "eglStreamConsumerAcquireAttribKHR", (void *)a_eglStreamConsumerAcquireAttribKHR, (void **)&h_eglStreamConsumerAcquireAttribKHR, 12 },
     { "eglStreamConsumerAcquireKHR", (void *)a_eglStreamConsumerAcquireKHR, (void **)&h_eglStreamConsumerAcquireKHR, 8 },
@@ -6055,7 +7144,9 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglStreamConsumerReleaseAttribKHR", (void *)a_eglStreamConsumerReleaseAttribKHR, (void **)&h_eglStreamConsumerReleaseAttribKHR, 12 },
     { "eglStreamConsumerReleaseKHR", (void *)a_eglStreamConsumerReleaseKHR, (void **)&h_eglStreamConsumerReleaseKHR, 8 },
     { "eglStreamFlushNV", (void *)a_eglStreamFlushNV, (void **)&h_eglStreamFlushNV, 8 },
+    { "eglStreamImageConsumerConnectNV", (void *)a_eglStreamImageConsumerConnectNV, (void **)&h_eglStreamImageConsumerConnectNV, 20 },
     { "eglStreamPostD3DTextureANGLE", (void *)a_eglStreamPostD3DTextureANGLE, (void **)&h_eglStreamPostD3DTextureANGLE, 16 },
+    { "eglStreamReleaseImageNV", (void *)a_eglStreamReleaseImageNV, (void **)&h_eglStreamReleaseImageNV, 16 },
     { "eglSurfaceAttrib", (void *)a_eglSurfaceAttrib, (void **)&h_eglSurfaceAttrib, 16 },
     { "eglSwapBuffers", (void *)a_eglSwapBuffers, (void **)&h_eglSwapBuffers, 8 },
     { "eglSwapBuffersRegion2NOK", (void *)a_eglSwapBuffersRegion2NOK, (void **)&h_eglSwapBuffersRegion2NOK, 16 },
@@ -6064,14 +7155,18 @@ static const mg_gl_entry k_gl_entries[] = {
     { "eglSwapBuffersWithDamageKHR", (void *)a_eglSwapBuffersWithDamageKHR, (void **)&h_eglSwapBuffersWithDamageKHR, 16 },
     { "eglSwapInterval", (void *)a_eglSwapInterval, (void **)&h_eglSwapInterval, 8 },
     { "eglTerminate", (void *)a_eglTerminate, (void **)&h_eglTerminate, 4 },
+    { "eglUnbindWaylandDisplayWL", (void *)a_eglUnbindWaylandDisplayWL, (void **)&h_eglUnbindWaylandDisplayWL, 8 },
     { "eglUnlockSurfaceKHR", (void *)a_eglUnlockSurfaceKHR, (void **)&h_eglUnlockSurfaceKHR, 8 },
+    { "eglUnlockVulkanQueueANGLE", (void *)a_eglUnlockVulkanQueueANGLE, (void **)&h_eglUnlockVulkanQueueANGLE, 4 },
     { "eglUnsignalSyncEXT", (void *)a_eglUnsignalSyncEXT, (void **)&h_eglUnsignalSyncEXT, 12 },
     { "eglWaitClient", (void *)a_eglWaitClient, (void **)&h_eglWaitClient, 0 },
     { "eglWaitGL", (void *)a_eglWaitGL, (void **)&h_eglWaitGL, 0 },
     { "eglWaitNative", (void *)a_eglWaitNative, (void **)&h_eglWaitNative, 4 },
     { "eglWaitSync", (void *)a_eglWaitSync, (void **)&h_eglWaitSync, 12 },
     { "eglWaitSyncKHR", (void *)a_eglWaitSyncKHR, (void **)&h_eglWaitSyncKHR, 12 },
+    { "eglWaitUntilWorkScheduledANGLE", (void *)a_eglWaitUntilWorkScheduledANGLE, (void **)&h_eglWaitUntilWorkScheduledANGLE, 4 },
     { "glAcquireKeyedMutexWin32EXT", (void *)a_glAcquireKeyedMutexWin32EXT, (void **)&h_glAcquireKeyedMutexWin32EXT, 16 },
+    { "glAcquireTexturesANGLE", (void *)a_glAcquireTexturesANGLE, (void **)&h_glAcquireTexturesANGLE, 12 },
     { "glActiveShaderProgram", (void *)a_glActiveShaderProgram, (void **)&h_glActiveShaderProgram, 8 },
     { "glActiveShaderProgramEXT", (void *)a_glActiveShaderProgramEXT, (void **)&h_glActiveShaderProgramEXT, 8 },
     { "glActiveTexture", (void *)a_glActiveTexture, (void **)&h_glActiveTexture, 4 },
@@ -6084,6 +7179,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glBeginConditionalRenderNV", (void *)a_glBeginConditionalRenderNV, (void **)&h_glBeginConditionalRenderNV, 8 },
     { "glBeginPerfMonitorAMD", (void *)a_glBeginPerfMonitorAMD, (void **)&h_glBeginPerfMonitorAMD, 4 },
     { "glBeginPerfQueryINTEL", (void *)a_glBeginPerfQueryINTEL, (void **)&h_glBeginPerfQueryINTEL, 4 },
+    { "glBeginPixelLocalStorageANGLE", (void *)a_glBeginPixelLocalStorageANGLE, (void **)&h_glBeginPixelLocalStorageANGLE, 8 },
     { "glBeginQuery", (void *)a_glBeginQuery, (void **)&h_glBeginQuery, 8 },
     { "glBeginQueryEXT", (void *)a_glBeginQueryEXT, (void **)&h_glBeginQueryEXT, 8 },
     { "glBeginTransformFeedback", (void *)a_glBeginTransformFeedback, (void **)&h_glBeginTransformFeedback, 4 },
@@ -6101,8 +7197,10 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glBindRenderbuffer", (void *)a_glBindRenderbuffer, (void **)&h_glBindRenderbuffer, 8 },
     { "glBindRenderbufferOES", (void *)a_glBindRenderbufferOES, (void **)&h_glBindRenderbufferOES, 8 },
     { "glBindSampler", (void *)a_glBindSampler, (void **)&h_glBindSampler, 8 },
+    { "glBindShadingRateImageNV", (void *)a_glBindShadingRateImageNV, (void **)&h_glBindShadingRateImageNV, 4 },
     { "glBindTexture", (void *)a_glBindTexture, (void **)&h_glBindTexture, 8 },
     { "glBindTransformFeedback", (void *)a_glBindTransformFeedback, (void **)&h_glBindTransformFeedback, 8 },
+    { "glBindUniformLocationCHROMIUM", (void *)a_glBindUniformLocationCHROMIUM, (void **)&h_glBindUniformLocationCHROMIUM, 12 },
     { "glBindVertexArray", (void *)a_glBindVertexArray, (void **)&h_glBindVertexArray, 4 },
     { "glBindVertexArrayOES", (void *)a_glBindVertexArrayOES, (void **)&h_glBindVertexArrayOES, 4 },
     { "glBindVertexBuffer", (void *)a_glBindVertexBuffer, (void **)&h_glBindVertexBuffer, 16 },
@@ -6132,8 +7230,12 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glBlendParameteriNV", (void *)a_glBlendParameteriNV, (void **)&h_glBlendParameteriNV, 8 },
     { "glBlitFramebuffer", (void *)a_glBlitFramebuffer, (void **)&h_glBlitFramebuffer, 40 },
     { "glBlitFramebufferANGLE", (void *)a_glBlitFramebufferANGLE, (void **)&h_glBlitFramebufferANGLE, 40 },
+    { "glBlitFramebufferLayerEXT", (void *)a_glBlitFramebufferLayerEXT, (void **)&h_glBlitFramebufferLayerEXT, 48 },
+    { "glBlitFramebufferLayersEXT", (void *)a_glBlitFramebufferLayersEXT, (void **)&h_glBlitFramebufferLayersEXT, 40 },
     { "glBlitFramebufferNV", (void *)a_glBlitFramebufferNV, (void **)&h_glBlitFramebufferNV, 40 },
+    { "glBufferAttachMemoryNV", (void *)a_glBufferAttachMemoryNV, (void **)&h_glBufferAttachMemoryNV, 16 },
     { "glBufferData", (void *)a_glBufferData, (void **)&h_glBufferData, 16 },
+    { "glBufferPageCommitmentMemNV", (void *)a_glBufferPageCommitmentMemNV, (void **)&h_glBufferPageCommitmentMemNV, 28 },
     { "glBufferStorageEXT", (void *)a_glBufferStorageEXT, (void **)&h_glBufferStorageEXT, 16 },
     { "glBufferStorageExternalEXT", (void *)a_glBufferStorageExternalEXT, (void **)&h_glBufferStorageExternalEXT, 20 },
     { "glBufferStorageMemEXT", (void *)a_glBufferStorageMemEXT, (void **)&h_glBufferStorageMemEXT, 20 },
@@ -6176,6 +7278,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glColorMaskiOES", (void *)a_glColorMaskiOES, (void **)&h_glColorMaskiOES, 20 },
     { "glColorPointer", (void *)a_glColorPointer, (void **)&h_glColorPointer, 16 },
     { "glCompileShader", (void *)a_glCompileShader, (void **)&h_glCompileShader, 4 },
+    { "glCompressedCopyTextureCHROMIUM", (void *)a_glCompressedCopyTextureCHROMIUM, (void **)&h_glCompressedCopyTextureCHROMIUM, 8 },
     { "glCompressedTexImage2D", (void *)a_glCompressedTexImage2D, (void **)&h_glCompressedTexImage2D, 32 },
     { "glCompressedTexImage3D", (void *)a_glCompressedTexImage3D, (void **)&h_glCompressedTexImage3D, 36 },
     { "glCompressedTexImage3DOES", (void *)a_glCompressedTexImage3DOES, (void **)&h_glCompressedTexImage3DOES, 36 },
@@ -6189,22 +7292,28 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glCopyImageSubDataEXT", (void *)a_glCopyImageSubDataEXT, (void **)&h_glCopyImageSubDataEXT, 60 },
     { "glCopyImageSubDataOES", (void *)a_glCopyImageSubDataOES, (void **)&h_glCopyImageSubDataOES, 60 },
     { "glCopyPathNV", (void *)a_glCopyPathNV, (void **)&h_glCopyPathNV, 8 },
+    { "glCopySubTexture3DANGLE", (void *)a_glCopySubTexture3DANGLE, (void **)&h_glCopySubTexture3DANGLE, 68 },
+    { "glCopySubTextureCHROMIUM", (void *)a_glCopySubTextureCHROMIUM, (void **)&h_glCopySubTextureCHROMIUM, 56 },
     { "glCopyTexImage2D", (void *)a_glCopyTexImage2D, (void **)&h_glCopyTexImage2D, 32 },
     { "glCopyTexSubImage2D", (void *)a_glCopyTexSubImage2D, (void **)&h_glCopyTexSubImage2D, 32 },
     { "glCopyTexSubImage3D", (void *)a_glCopyTexSubImage3D, (void **)&h_glCopyTexSubImage3D, 36 },
     { "glCopyTexSubImage3DOES", (void *)a_glCopyTexSubImage3DOES, (void **)&h_glCopyTexSubImage3DOES, 36 },
+    { "glCopyTexture3DANGLE", (void *)a_glCopyTexture3DANGLE, (void **)&h_glCopyTexture3DANGLE, 40 },
+    { "glCopyTextureCHROMIUM", (void *)a_glCopyTextureCHROMIUM, (void **)&h_glCopyTextureCHROMIUM, 40 },
     { "glCopyTextureLevelsAPPLE", (void *)a_glCopyTextureLevelsAPPLE, (void **)&h_glCopyTextureLevelsAPPLE, 16 },
     { "glCoverFillPathInstancedNV", (void *)a_glCoverFillPathInstancedNV, (void **)&h_glCoverFillPathInstancedNV, 28 },
     { "glCoverFillPathNV", (void *)a_glCoverFillPathNV, (void **)&h_glCoverFillPathNV, 8 },
     { "glCoverStrokePathInstancedNV", (void *)a_glCoverStrokePathInstancedNV, (void **)&h_glCoverStrokePathInstancedNV, 28 },
     { "glCoverStrokePathNV", (void *)a_glCoverStrokePathNV, (void **)&h_glCoverStrokePathNV, 8 },
     { "glCoverageMaskNV", (void *)a_glCoverageMaskNV, (void **)&h_glCoverageMaskNV, 4 },
+    { "glCoverageModulationCHROMIUM", (void *)a_glCoverageModulationCHROMIUM, (void **)&h_glCoverageModulationCHROMIUM, 4 },
     { "glCoverageModulationNV", (void *)a_glCoverageModulationNV, (void **)&h_glCoverageModulationNV, 4 },
     { "glCoverageModulationTableNV", (void *)a_glCoverageModulationTableNV, (void **)&h_glCoverageModulationTableNV, 8 },
     { "glCoverageOperationNV", (void *)a_glCoverageOperationNV, (void **)&h_glCoverageOperationNV, 4 },
     { "glCreateMemoryObjectsEXT", (void *)a_glCreateMemoryObjectsEXT, (void **)&h_glCreateMemoryObjectsEXT, 8 },
     { "glCreatePerfQueryINTEL", (void *)a_glCreatePerfQueryINTEL, (void **)&h_glCreatePerfQueryINTEL, 8 },
     { "glCreateProgram", (void *)a_glCreateProgram, (void **)&h_glCreateProgram, 0 },
+    { "glCreateSemaphoresNV", (void *)a_glCreateSemaphoresNV, (void **)&h_glCreateSemaphoresNV, 8 },
     { "glCreateShader", (void *)a_glCreateShader, (void **)&h_glCreateShader, 4 },
     { "glCreateShaderProgramv", (void *)a_glCreateShaderProgramv, (void **)&h_glCreateShaderProgramv, 12 },
     { "glCreateShaderProgramvEXT", (void *)a_glCreateShaderProgramvEXT, (void **)&h_glCreateShaderProgramvEXT, 12 },
@@ -6266,6 +7375,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glDrawArraysIndirect", (void *)a_glDrawArraysIndirect, (void **)&h_glDrawArraysIndirect, 8 },
     { "glDrawArraysInstanced", (void *)a_glDrawArraysInstanced, (void **)&h_glDrawArraysInstanced, 16 },
     { "glDrawArraysInstancedANGLE", (void *)a_glDrawArraysInstancedANGLE, (void **)&h_glDrawArraysInstancedANGLE, 16 },
+    { "glDrawArraysInstancedBaseInstanceANGLE", (void *)a_glDrawArraysInstancedBaseInstanceANGLE, (void **)&h_glDrawArraysInstancedBaseInstanceANGLE, 20 },
     { "glDrawArraysInstancedBaseInstanceEXT", (void *)a_glDrawArraysInstancedBaseInstanceEXT, (void **)&h_glDrawArraysInstancedBaseInstanceEXT, 20 },
     { "glDrawArraysInstancedEXT", (void *)a_glDrawArraysInstancedEXT, (void **)&h_glDrawArraysInstancedEXT, 16 },
     { "glDrawArraysInstancedNV", (void *)a_glDrawArraysInstancedNV, (void **)&h_glDrawArraysInstancedNV, 16 },
@@ -6282,11 +7392,16 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glDrawElementsInstancedANGLE", (void *)a_glDrawElementsInstancedANGLE, (void **)&h_glDrawElementsInstancedANGLE, 20 },
     { "glDrawElementsInstancedBaseInstanceEXT", (void *)a_glDrawElementsInstancedBaseInstanceEXT, (void **)&h_glDrawElementsInstancedBaseInstanceEXT, 24 },
     { "glDrawElementsInstancedBaseVertex", (void *)a_glDrawElementsInstancedBaseVertex, (void **)&h_glDrawElementsInstancedBaseVertex, 24 },
+    { "glDrawElementsInstancedBaseVertexBaseInstanceANGLE", (void *)a_glDrawElementsInstancedBaseVertexBaseInstanceANGLE, (void **)&h_glDrawElementsInstancedBaseVertexBaseInstanceANGLE, 28 },
     { "glDrawElementsInstancedBaseVertexBaseInstanceEXT", (void *)a_glDrawElementsInstancedBaseVertexBaseInstanceEXT, (void **)&h_glDrawElementsInstancedBaseVertexBaseInstanceEXT, 28 },
     { "glDrawElementsInstancedBaseVertexEXT", (void *)a_glDrawElementsInstancedBaseVertexEXT, (void **)&h_glDrawElementsInstancedBaseVertexEXT, 24 },
     { "glDrawElementsInstancedBaseVertexOES", (void *)a_glDrawElementsInstancedBaseVertexOES, (void **)&h_glDrawElementsInstancedBaseVertexOES, 24 },
     { "glDrawElementsInstancedEXT", (void *)a_glDrawElementsInstancedEXT, (void **)&h_glDrawElementsInstancedEXT, 20 },
     { "glDrawElementsInstancedNV", (void *)a_glDrawElementsInstancedNV, (void **)&h_glDrawElementsInstancedNV, 20 },
+    { "glDrawMeshTasksEXT", (void *)a_glDrawMeshTasksEXT, (void **)&h_glDrawMeshTasksEXT, 12 },
+    { "glDrawMeshTasksIndirectEXT", (void *)a_glDrawMeshTasksIndirectEXT, (void **)&h_glDrawMeshTasksIndirectEXT, 4 },
+    { "glDrawMeshTasksIndirectNV", (void *)a_glDrawMeshTasksIndirectNV, (void **)&h_glDrawMeshTasksIndirectNV, 4 },
+    { "glDrawMeshTasksNV", (void *)a_glDrawMeshTasksNV, (void **)&h_glDrawMeshTasksNV, 8 },
     { "glDrawRangeElements", (void *)a_glDrawRangeElements, (void **)&h_glDrawRangeElements, 24 },
     { "glDrawRangeElementsBaseVertex", (void *)a_glDrawRangeElementsBaseVertex, (void **)&h_glDrawRangeElementsBaseVertex, 28 },
     { "glDrawRangeElementsBaseVertexEXT", (void *)a_glDrawRangeElementsBaseVertexEXT, (void **)&h_glDrawRangeElementsBaseVertexEXT, 28 },
@@ -6317,6 +7432,8 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glEndConditionalRenderNV", (void *)a_glEndConditionalRenderNV, (void **)&h_glEndConditionalRenderNV, 0 },
     { "glEndPerfMonitorAMD", (void *)a_glEndPerfMonitorAMD, (void **)&h_glEndPerfMonitorAMD, 4 },
     { "glEndPerfQueryINTEL", (void *)a_glEndPerfQueryINTEL, (void **)&h_glEndPerfQueryINTEL, 4 },
+    { "glEndPixelLocalStorageANGLE", (void *)a_glEndPixelLocalStorageANGLE, (void **)&h_glEndPixelLocalStorageANGLE, 8 },
+    { "glEndPixelLocalStorageImplicitANGLE", (void *)a_glEndPixelLocalStorageImplicitANGLE, (void **)&h_glEndPixelLocalStorageImplicitANGLE, 0 },
     { "glEndQuery", (void *)a_glEndQuery, (void **)&h_glEndQuery, 4 },
     { "glEndQueryEXT", (void *)a_glEndQueryEXT, (void **)&h_glEndQueryEXT, 4 },
     { "glEndTilingQCOM", (void *)a_glEndTilingQCOM, (void **)&h_glEndTilingQCOM, 4 },
@@ -6333,6 +7450,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glExtGetTexturesQCOM", (void *)a_glExtGetTexturesQCOM, (void **)&h_glExtGetTexturesQCOM, 12 },
     { "glExtIsProgramBinaryQCOM", (void *)a_glExtIsProgramBinaryQCOM, (void **)&h_glExtIsProgramBinaryQCOM, 4 },
     { "glExtTexObjectStateOverrideiQCOM", (void *)a_glExtTexObjectStateOverrideiQCOM, (void **)&h_glExtTexObjectStateOverrideiQCOM, 12 },
+    { "glExtrapolateTex2DQCOM", (void *)a_glExtrapolateTex2DQCOM, (void **)&h_glExtrapolateTex2DQCOM, 16 },
     { "glFenceSync", (void *)a_glFenceSync, (void **)&h_glFenceSync, 8 },
     { "glFenceSyncAPPLE", (void *)a_glFenceSyncAPPLE, (void **)&h_glFenceSyncAPPLE, 8 },
     { "glFinish", (void *)a_glFinish, (void **)&h_glFinish, 0 },
@@ -6351,11 +7469,19 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glFramebufferFetchBarrierQCOM", (void *)a_glFramebufferFetchBarrierQCOM, (void **)&h_glFramebufferFetchBarrierQCOM, 0 },
     { "glFramebufferFoveationConfigQCOM", (void *)a_glFramebufferFoveationConfigQCOM, (void **)&h_glFramebufferFoveationConfigQCOM, 20 },
     { "glFramebufferFoveationParametersQCOM", (void *)a_glFramebufferFoveationParametersQCOM, (void **)&h_glFramebufferFoveationParametersQCOM, 32 },
+    { "glFramebufferMemorylessPixelLocalStorageANGLE", (void *)a_glFramebufferMemorylessPixelLocalStorageANGLE, (void **)&h_glFramebufferMemorylessPixelLocalStorageANGLE, 12 },
     { "glFramebufferParameteri", (void *)a_glFramebufferParameteri, (void **)&h_glFramebufferParameteri, 12 },
+    { "glFramebufferParameteriMESA", (void *)a_glFramebufferParameteriMESA, (void **)&h_glFramebufferParameteriMESA, 12 },
+    { "glFramebufferPixelLocalClearValuefvANGLE", (void *)a_glFramebufferPixelLocalClearValuefvANGLE, (void **)&h_glFramebufferPixelLocalClearValuefvANGLE, 8 },
+    { "glFramebufferPixelLocalClearValueivANGLE", (void *)a_glFramebufferPixelLocalClearValueivANGLE, (void **)&h_glFramebufferPixelLocalClearValueivANGLE, 8 },
+    { "glFramebufferPixelLocalClearValueuivANGLE", (void *)a_glFramebufferPixelLocalClearValueuivANGLE, (void **)&h_glFramebufferPixelLocalClearValueuivANGLE, 8 },
+    { "glFramebufferPixelLocalStorageInterruptANGLE", (void *)a_glFramebufferPixelLocalStorageInterruptANGLE, (void **)&h_glFramebufferPixelLocalStorageInterruptANGLE, 0 },
+    { "glFramebufferPixelLocalStorageRestoreANGLE", (void *)a_glFramebufferPixelLocalStorageRestoreANGLE, (void **)&h_glFramebufferPixelLocalStorageRestoreANGLE, 0 },
     { "glFramebufferPixelLocalStorageSizeEXT", (void *)a_glFramebufferPixelLocalStorageSizeEXT, (void **)&h_glFramebufferPixelLocalStorageSizeEXT, 8 },
     { "glFramebufferRenderbuffer", (void *)a_glFramebufferRenderbuffer, (void **)&h_glFramebufferRenderbuffer, 16 },
     { "glFramebufferRenderbufferOES", (void *)a_glFramebufferRenderbufferOES, (void **)&h_glFramebufferRenderbufferOES, 16 },
     { "glFramebufferSampleLocationsfvNV", (void *)a_glFramebufferSampleLocationsfvNV, (void **)&h_glFramebufferSampleLocationsfvNV, 16 },
+    { "glFramebufferShadingRateEXT", (void *)a_glFramebufferShadingRateEXT, (void **)&h_glFramebufferShadingRateEXT, 28 },
     { "glFramebufferTexture", (void *)a_glFramebufferTexture, (void **)&h_glFramebufferTexture, 16 },
     { "glFramebufferTexture2D", (void *)a_glFramebufferTexture2D, (void **)&h_glFramebufferTexture2D, 20 },
     { "glFramebufferTexture2DDownsampleIMG", (void *)a_glFramebufferTexture2DDownsampleIMG, (void **)&h_glFramebufferTexture2DDownsampleIMG, 28 },
@@ -6369,6 +7495,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glFramebufferTextureMultisampleMultiviewOVR", (void *)a_glFramebufferTextureMultisampleMultiviewOVR, (void **)&h_glFramebufferTextureMultisampleMultiviewOVR, 28 },
     { "glFramebufferTextureMultiviewOVR", (void *)a_glFramebufferTextureMultiviewOVR, (void **)&h_glFramebufferTextureMultiviewOVR, 24 },
     { "glFramebufferTextureOES", (void *)a_glFramebufferTextureOES, (void **)&h_glFramebufferTextureOES, 16 },
+    { "glFramebufferTexturePixelLocalStorageANGLE", (void *)a_glFramebufferTexturePixelLocalStorageANGLE, (void **)&h_glFramebufferTexturePixelLocalStorageANGLE, 20 },
     { "glFrontFace", (void *)a_glFrontFace, (void **)&h_glFrontFace, 4 },
     { "glFrustumf", (void *)a_glFrustumf, (void **)&h_glFrustumf, 24 },
     { "glFrustumfOES", (void *)a_glFrustumfOES, (void **)&h_glFrustumfOES, 24 },
@@ -6398,19 +7525,25 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetActiveUniform", (void *)a_glGetActiveUniform, (void **)&h_glGetActiveUniform, 28 },
     { "glGetActiveUniformBlockName", (void *)a_glGetActiveUniformBlockName, (void **)&h_glGetActiveUniformBlockName, 20 },
     { "glGetActiveUniformBlockiv", (void *)a_glGetActiveUniformBlockiv, (void **)&h_glGetActiveUniformBlockiv, 16 },
+    { "glGetActiveUniformBlockivRobustANGLE", (void *)a_glGetActiveUniformBlockivRobustANGLE, (void **)&h_glGetActiveUniformBlockivRobustANGLE, 24 },
     { "glGetActiveUniformsiv", (void *)a_glGetActiveUniformsiv, (void **)&h_glGetActiveUniformsiv, 20 },
     { "glGetAttachedShaders", (void *)a_glGetAttachedShaders, (void **)&h_glGetAttachedShaders, 16 },
     { "glGetAttribLocation", (void *)a_glGetAttribLocation, (void **)&h_glGetAttribLocation, 8 },
     { "glGetBooleani_v", (void *)a_glGetBooleani_v, (void **)&h_glGetBooleani_v, 12 },
     { "glGetBooleanv", (void *)a_glGetBooleanv, (void **)&h_glGetBooleanv, 8 },
+    { "glGetBooleanvRobustANGLE", (void *)a_glGetBooleanvRobustANGLE, (void **)&h_glGetBooleanvRobustANGLE, 16 },
     { "glGetBufferParameteri64v", (void *)a_glGetBufferParameteri64v, (void **)&h_glGetBufferParameteri64v, 12 },
+    { "glGetBufferParameteri64vRobustANGLE", (void *)a_glGetBufferParameteri64vRobustANGLE, (void **)&h_glGetBufferParameteri64vRobustANGLE, 20 },
     { "glGetBufferParameteriv", (void *)a_glGetBufferParameteriv, (void **)&h_glGetBufferParameteriv, 12 },
+    { "glGetBufferParameterivRobustANGLE", (void *)a_glGetBufferParameterivRobustANGLE, (void **)&h_glGetBufferParameterivRobustANGLE, 20 },
     { "glGetBufferPointerv", (void *)a_glGetBufferPointerv, (void **)&h_glGetBufferPointerv, 12 },
     { "glGetBufferPointervOES", (void *)a_glGetBufferPointervOES, (void **)&h_glGetBufferPointervOES, 12 },
+    { "glGetBufferPointervRobustANGLE", (void *)a_glGetBufferPointervRobustANGLE, (void **)&h_glGetBufferPointervRobustANGLE, 20 },
     { "glGetClipPlanef", (void *)a_glGetClipPlanef, (void **)&h_glGetClipPlanef, 8 },
     { "glGetClipPlanefOES", (void *)a_glGetClipPlanefOES, (void **)&h_glGetClipPlanefOES, 8 },
     { "glGetClipPlanex", (void *)a_glGetClipPlanex, (void **)&h_glGetClipPlanex, 8 },
     { "glGetClipPlanexOES", (void *)a_glGetClipPlanexOES, (void **)&h_glGetClipPlanexOES, 8 },
+    { "glGetCompressedTexImageANGLE", (void *)a_glGetCompressedTexImageANGLE, (void **)&h_glGetCompressedTexImageANGLE, 12 },
     { "glGetCoverageModulationTableNV", (void *)a_glGetCoverageModulationTableNV, (void **)&h_glGetCoverageModulationTableNV, 8 },
     { "glGetDebugMessageLog", (void *)a_glGetDebugMessageLog, (void **)&h_glGetDebugMessageLog, 32 },
     { "glGetDebugMessageLogKHR", (void *)a_glGetDebugMessageLogKHR, (void **)&h_glGetDebugMessageLogKHR, 32 },
@@ -6424,32 +7557,51 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetFloati_vNV", (void *)a_glGetFloati_vNV, (void **)&h_glGetFloati_vNV, 12 },
     { "glGetFloati_vOES", (void *)a_glGetFloati_vOES, (void **)&h_glGetFloati_vOES, 12 },
     { "glGetFloatv", (void *)a_glGetFloatv, (void **)&h_glGetFloatv, 8 },
+    { "glGetFloatvRobustANGLE", (void *)a_glGetFloatvRobustANGLE, (void **)&h_glGetFloatvRobustANGLE, 16 },
     { "glGetFragDataIndexEXT", (void *)a_glGetFragDataIndexEXT, (void **)&h_glGetFragDataIndexEXT, 8 },
     { "glGetFragDataLocation", (void *)a_glGetFragDataLocation, (void **)&h_glGetFragDataLocation, 8 },
+    { "glGetFragmentShadingRatesEXT", (void *)a_glGetFragmentShadingRatesEXT, (void **)&h_glGetFragmentShadingRatesEXT, 16 },
     { "glGetFramebufferAttachmentParameteriv", (void *)a_glGetFramebufferAttachmentParameteriv, (void **)&h_glGetFramebufferAttachmentParameteriv, 16 },
     { "glGetFramebufferAttachmentParameterivOES", (void *)a_glGetFramebufferAttachmentParameterivOES, (void **)&h_glGetFramebufferAttachmentParameterivOES, 16 },
+    { "glGetFramebufferAttachmentParameterivRobustANGLE", (void *)a_glGetFramebufferAttachmentParameterivRobustANGLE, (void **)&h_glGetFramebufferAttachmentParameterivRobustANGLE, 24 },
     { "glGetFramebufferParameteriv", (void *)a_glGetFramebufferParameteriv, (void **)&h_glGetFramebufferParameteriv, 12 },
+    { "glGetFramebufferParameterivMESA", (void *)a_glGetFramebufferParameterivMESA, (void **)&h_glGetFramebufferParameterivMESA, 12 },
+    { "glGetFramebufferPixelLocalStorageParameterfvANGLE", (void *)a_glGetFramebufferPixelLocalStorageParameterfvANGLE, (void **)&h_glGetFramebufferPixelLocalStorageParameterfvANGLE, 12 },
+    { "glGetFramebufferPixelLocalStorageParameterfvRobustANGLE", (void *)a_glGetFramebufferPixelLocalStorageParameterfvRobustANGLE, (void **)&h_glGetFramebufferPixelLocalStorageParameterfvRobustANGLE, 20 },
+    { "glGetFramebufferPixelLocalStorageParameterivANGLE", (void *)a_glGetFramebufferPixelLocalStorageParameterivANGLE, (void **)&h_glGetFramebufferPixelLocalStorageParameterivANGLE, 12 },
+    { "glGetFramebufferPixelLocalStorageParameterivRobustANGLE", (void *)a_glGetFramebufferPixelLocalStorageParameterivRobustANGLE, (void **)&h_glGetFramebufferPixelLocalStorageParameterivRobustANGLE, 20 },
+    { "glGetFramebufferPixelLocalStorageParameteruivANGLE", (void *)a_glGetFramebufferPixelLocalStorageParameteruivANGLE, (void **)&h_glGetFramebufferPixelLocalStorageParameteruivANGLE, 12 },
+    { "glGetFramebufferPixelLocalStorageParameteruivRobustANGLE", (void *)a_glGetFramebufferPixelLocalStorageParameteruivRobustANGLE, (void **)&h_glGetFramebufferPixelLocalStorageParameteruivRobustANGLE, 20 },
     { "glGetFramebufferPixelLocalStorageSizeEXT", (void *)a_glGetFramebufferPixelLocalStorageSizeEXT, (void **)&h_glGetFramebufferPixelLocalStorageSizeEXT, 4 },
     { "glGetGraphicsResetStatus", (void *)a_glGetGraphicsResetStatus, (void **)&h_glGetGraphicsResetStatus, 0 },
     { "glGetGraphicsResetStatusEXT", (void *)a_glGetGraphicsResetStatusEXT, (void **)&h_glGetGraphicsResetStatusEXT, 0 },
     { "glGetGraphicsResetStatusKHR", (void *)a_glGetGraphicsResetStatusKHR, (void **)&h_glGetGraphicsResetStatusKHR, 0 },
     { "glGetImageHandleNV", (void *)a_glGetImageHandleNV, (void **)&h_glGetImageHandleNV, 20 },
     { "glGetInteger64i_v", (void *)a_glGetInteger64i_v, (void **)&h_glGetInteger64i_v, 12 },
+    { "glGetInteger64i_vRobustANGLE", (void *)a_glGetInteger64i_vRobustANGLE, (void **)&h_glGetInteger64i_vRobustANGLE, 20 },
     { "glGetInteger64v", (void *)a_glGetInteger64v, (void **)&h_glGetInteger64v, 8 },
     { "glGetInteger64vAPPLE", (void *)a_glGetInteger64vAPPLE, (void **)&h_glGetInteger64vAPPLE, 8 },
+    { "glGetInteger64vEXT", (void *)a_glGetInteger64vEXT, (void **)&h_glGetInteger64vEXT, 8 },
+    { "glGetInteger64vRobustANGLE", (void *)a_glGetInteger64vRobustANGLE, (void **)&h_glGetInteger64vRobustANGLE, 16 },
     { "glGetIntegeri_v", (void *)a_glGetIntegeri_v, (void **)&h_glGetIntegeri_v, 12 },
     { "glGetIntegeri_vEXT", (void *)a_glGetIntegeri_vEXT, (void **)&h_glGetIntegeri_vEXT, 12 },
+    { "glGetIntegeri_vRobustANGLE", (void *)a_glGetIntegeri_vRobustANGLE, (void **)&h_glGetIntegeri_vRobustANGLE, 20 },
     { "glGetIntegerv", (void *)a_glGetIntegerv, (void **)&h_glGetIntegerv, 8 },
+    { "glGetIntegervRobustANGLE", (void *)a_glGetIntegervRobustANGLE, (void **)&h_glGetIntegervRobustANGLE, 16 },
     { "glGetInternalformatSampleivNV", (void *)a_glGetInternalformatSampleivNV, (void **)&h_glGetInternalformatSampleivNV, 24 },
     { "glGetInternalformativ", (void *)a_glGetInternalformativ, (void **)&h_glGetInternalformativ, 20 },
+    { "glGetInternalformativRobustANGLE", (void *)a_glGetInternalformativRobustANGLE, (void **)&h_glGetInternalformativRobustANGLE, 24 },
     { "glGetLightfv", (void *)a_glGetLightfv, (void **)&h_glGetLightfv, 12 },
     { "glGetLightxv", (void *)a_glGetLightxv, (void **)&h_glGetLightxv, 12 },
     { "glGetLightxvOES", (void *)a_glGetLightxvOES, (void **)&h_glGetLightxvOES, 12 },
     { "glGetMaterialfv", (void *)a_glGetMaterialfv, (void **)&h_glGetMaterialfv, 12 },
     { "glGetMaterialxv", (void *)a_glGetMaterialxv, (void **)&h_glGetMaterialxv, 12 },
     { "glGetMaterialxvOES", (void *)a_glGetMaterialxvOES, (void **)&h_glGetMaterialxvOES, 12 },
+    { "glGetMemoryObjectDetachedResourcesuivNV", (void *)a_glGetMemoryObjectDetachedResourcesuivNV, (void **)&h_glGetMemoryObjectDetachedResourcesuivNV, 20 },
     { "glGetMemoryObjectParameterivEXT", (void *)a_glGetMemoryObjectParameterivEXT, (void **)&h_glGetMemoryObjectParameterivEXT, 12 },
     { "glGetMultisamplefv", (void *)a_glGetMultisamplefv, (void **)&h_glGetMultisamplefv, 12 },
+    { "glGetMultisamplefvANGLE", (void *)a_glGetMultisamplefvANGLE, (void **)&h_glGetMultisamplefvANGLE, 12 },
+    { "glGetMultisamplefvRobustANGLE", (void *)a_glGetMultisamplefvRobustANGLE, (void **)&h_glGetMultisamplefvRobustANGLE, 20 },
     { "glGetNextPerfQueryIdINTEL", (void *)a_glGetNextPerfQueryIdINTEL, (void **)&h_glGetNextPerfQueryIdINTEL, 8 },
     { "glGetObjectLabel", (void *)a_glGetObjectLabel, (void **)&h_glGetObjectLabel, 20 },
     { "glGetObjectLabelEXT", (void *)a_glGetObjectLabelEXT, (void **)&h_glGetObjectLabelEXT, 20 },
@@ -6476,6 +7628,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetPerfQueryIdByNameINTEL", (void *)a_glGetPerfQueryIdByNameINTEL, (void **)&h_glGetPerfQueryIdByNameINTEL, 8 },
     { "glGetPerfQueryInfoINTEL", (void *)a_glGetPerfQueryInfoINTEL, (void **)&h_glGetPerfQueryInfoINTEL, 28 },
     { "glGetPointerv", (void *)a_glGetPointerv, (void **)&h_glGetPointerv, 8 },
+    { "glGetPointervANGLE", (void *)a_glGetPointervANGLE, (void **)&h_glGetPointervANGLE, 8 },
     { "glGetPointervKHR", (void *)a_glGetPointervKHR, (void **)&h_glGetPointervKHR, 8 },
     { "glGetProgramBinary", (void *)a_glGetProgramBinary, (void **)&h_glGetProgramBinary, 20 },
     { "glGetProgramBinaryOES", (void *)a_glGetProgramBinaryOES, (void **)&h_glGetProgramBinaryOES, 20 },
@@ -6492,15 +7645,23 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetProgramResourcefvNV", (void *)a_glGetProgramResourcefvNV, (void **)&h_glGetProgramResourcefvNV, 32 },
     { "glGetProgramResourceiv", (void *)a_glGetProgramResourceiv, (void **)&h_glGetProgramResourceiv, 32 },
     { "glGetProgramiv", (void *)a_glGetProgramiv, (void **)&h_glGetProgramiv, 12 },
+    { "glGetProgramivRobustANGLE", (void *)a_glGetProgramivRobustANGLE, (void **)&h_glGetProgramivRobustANGLE, 20 },
     { "glGetQueryObjecti64vEXT", (void *)a_glGetQueryObjecti64vEXT, (void **)&h_glGetQueryObjecti64vEXT, 12 },
+    { "glGetQueryObjecti64vRobustANGLE", (void *)a_glGetQueryObjecti64vRobustANGLE, (void **)&h_glGetQueryObjecti64vRobustANGLE, 20 },
     { "glGetQueryObjectivEXT", (void *)a_glGetQueryObjectivEXT, (void **)&h_glGetQueryObjectivEXT, 12 },
+    { "glGetQueryObjectivRobustANGLE", (void *)a_glGetQueryObjectivRobustANGLE, (void **)&h_glGetQueryObjectivRobustANGLE, 20 },
     { "glGetQueryObjectui64vEXT", (void *)a_glGetQueryObjectui64vEXT, (void **)&h_glGetQueryObjectui64vEXT, 12 },
+    { "glGetQueryObjectui64vRobustANGLE", (void *)a_glGetQueryObjectui64vRobustANGLE, (void **)&h_glGetQueryObjectui64vRobustANGLE, 20 },
     { "glGetQueryObjectuiv", (void *)a_glGetQueryObjectuiv, (void **)&h_glGetQueryObjectuiv, 12 },
     { "glGetQueryObjectuivEXT", (void *)a_glGetQueryObjectuivEXT, (void **)&h_glGetQueryObjectuivEXT, 12 },
+    { "glGetQueryObjectuivRobustANGLE", (void *)a_glGetQueryObjectuivRobustANGLE, (void **)&h_glGetQueryObjectuivRobustANGLE, 20 },
     { "glGetQueryiv", (void *)a_glGetQueryiv, (void **)&h_glGetQueryiv, 12 },
     { "glGetQueryivEXT", (void *)a_glGetQueryivEXT, (void **)&h_glGetQueryivEXT, 12 },
+    { "glGetQueryivRobustANGLE", (void *)a_glGetQueryivRobustANGLE, (void **)&h_glGetQueryivRobustANGLE, 20 },
+    { "glGetRenderbufferImageANGLE", (void *)a_glGetRenderbufferImageANGLE, (void **)&h_glGetRenderbufferImageANGLE, 16 },
     { "glGetRenderbufferParameteriv", (void *)a_glGetRenderbufferParameteriv, (void **)&h_glGetRenderbufferParameteriv, 12 },
     { "glGetRenderbufferParameterivOES", (void *)a_glGetRenderbufferParameterivOES, (void **)&h_glGetRenderbufferParameterivOES, 12 },
+    { "glGetRenderbufferParameterivRobustANGLE", (void *)a_glGetRenderbufferParameterivRobustANGLE, (void **)&h_glGetRenderbufferParameterivRobustANGLE, 20 },
     { "glGetSamplerParameterIiv", (void *)a_glGetSamplerParameterIiv, (void **)&h_glGetSamplerParameterIiv, 12 },
     { "glGetSamplerParameterIivEXT", (void *)a_glGetSamplerParameterIivEXT, (void **)&h_glGetSamplerParameterIivEXT, 12 },
     { "glGetSamplerParameterIivOES", (void *)a_glGetSamplerParameterIivOES, (void **)&h_glGetSamplerParameterIivOES, 12 },
@@ -6508,12 +7669,18 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetSamplerParameterIuivEXT", (void *)a_glGetSamplerParameterIuivEXT, (void **)&h_glGetSamplerParameterIuivEXT, 12 },
     { "glGetSamplerParameterIuivOES", (void *)a_glGetSamplerParameterIuivOES, (void **)&h_glGetSamplerParameterIuivOES, 12 },
     { "glGetSamplerParameterfv", (void *)a_glGetSamplerParameterfv, (void **)&h_glGetSamplerParameterfv, 12 },
+    { "glGetSamplerParameterfvRobustANGLE", (void *)a_glGetSamplerParameterfvRobustANGLE, (void **)&h_glGetSamplerParameterfvRobustANGLE, 20 },
     { "glGetSamplerParameteriv", (void *)a_glGetSamplerParameteriv, (void **)&h_glGetSamplerParameteriv, 12 },
+    { "glGetSamplerParameterivRobustANGLE", (void *)a_glGetSamplerParameterivRobustANGLE, (void **)&h_glGetSamplerParameterivRobustANGLE, 20 },
+    { "glGetSemaphoreParameterivNV", (void *)a_glGetSemaphoreParameterivNV, (void **)&h_glGetSemaphoreParameterivNV, 12 },
     { "glGetSemaphoreParameterui64vEXT", (void *)a_glGetSemaphoreParameterui64vEXT, (void **)&h_glGetSemaphoreParameterui64vEXT, 12 },
     { "glGetShaderInfoLog", (void *)a_glGetShaderInfoLog, (void **)&h_glGetShaderInfoLog, 16 },
     { "glGetShaderPrecisionFormat", (void *)a_glGetShaderPrecisionFormat, (void **)&h_glGetShaderPrecisionFormat, 16 },
     { "glGetShaderSource", (void *)a_glGetShaderSource, (void **)&h_glGetShaderSource, 16 },
     { "glGetShaderiv", (void *)a_glGetShaderiv, (void **)&h_glGetShaderiv, 12 },
+    { "glGetShaderivRobustANGLE", (void *)a_glGetShaderivRobustANGLE, (void **)&h_glGetShaderivRobustANGLE, 20 },
+    { "glGetShadingRateImagePaletteNV", (void *)a_glGetShadingRateImagePaletteNV, (void **)&h_glGetShadingRateImagePaletteNV, 12 },
+    { "glGetShadingRateSampleLocationivNV", (void *)a_glGetShadingRateSampleLocationivNV, (void **)&h_glGetShadingRateSampleLocationivNV, 16 },
     { "glGetString", (void *)a_glGetString, (void **)&h_glGetString, 4 },
     { "glGetStringi", (void *)a_glGetStringi, (void **)&h_glGetStringi, 8 },
     { "glGetSynciv", (void *)a_glGetSynciv, (void **)&h_glGetSynciv, 20 },
@@ -6525,8 +7692,13 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetTexGenfvOES", (void *)a_glGetTexGenfvOES, (void **)&h_glGetTexGenfvOES, 12 },
     { "glGetTexGenivOES", (void *)a_glGetTexGenivOES, (void **)&h_glGetTexGenivOES, 12 },
     { "glGetTexGenxvOES", (void *)a_glGetTexGenxvOES, (void **)&h_glGetTexGenxvOES, 12 },
+    { "glGetTexImageANGLE", (void *)a_glGetTexImageANGLE, (void **)&h_glGetTexImageANGLE, 20 },
     { "glGetTexLevelParameterfv", (void *)a_glGetTexLevelParameterfv, (void **)&h_glGetTexLevelParameterfv, 16 },
+    { "glGetTexLevelParameterfvANGLE", (void *)a_glGetTexLevelParameterfvANGLE, (void **)&h_glGetTexLevelParameterfvANGLE, 16 },
+    { "glGetTexLevelParameterfvRobustANGLE", (void *)a_glGetTexLevelParameterfvRobustANGLE, (void **)&h_glGetTexLevelParameterfvRobustANGLE, 24 },
     { "glGetTexLevelParameteriv", (void *)a_glGetTexLevelParameteriv, (void **)&h_glGetTexLevelParameteriv, 16 },
+    { "glGetTexLevelParameterivANGLE", (void *)a_glGetTexLevelParameterivANGLE, (void **)&h_glGetTexLevelParameterivANGLE, 16 },
+    { "glGetTexLevelParameterivRobustANGLE", (void *)a_glGetTexLevelParameterivRobustANGLE, (void **)&h_glGetTexLevelParameterivRobustANGLE, 24 },
     { "glGetTexParameterIiv", (void *)a_glGetTexParameterIiv, (void **)&h_glGetTexParameterIiv, 12 },
     { "glGetTexParameterIivEXT", (void *)a_glGetTexParameterIivEXT, (void **)&h_glGetTexParameterIivEXT, 12 },
     { "glGetTexParameterIivOES", (void *)a_glGetTexParameterIivOES, (void **)&h_glGetTexParameterIivOES, 12 },
@@ -6534,7 +7706,9 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetTexParameterIuivEXT", (void *)a_glGetTexParameterIuivEXT, (void **)&h_glGetTexParameterIuivEXT, 12 },
     { "glGetTexParameterIuivOES", (void *)a_glGetTexParameterIuivOES, (void **)&h_glGetTexParameterIuivOES, 12 },
     { "glGetTexParameterfv", (void *)a_glGetTexParameterfv, (void **)&h_glGetTexParameterfv, 12 },
+    { "glGetTexParameterfvRobustANGLE", (void *)a_glGetTexParameterfvRobustANGLE, (void **)&h_glGetTexParameterfvRobustANGLE, 20 },
     { "glGetTexParameteriv", (void *)a_glGetTexParameteriv, (void **)&h_glGetTexParameteriv, 12 },
+    { "glGetTexParameterivRobustANGLE", (void *)a_glGetTexParameterivRobustANGLE, (void **)&h_glGetTexParameterivRobustANGLE, 20 },
     { "glGetTexParameterxv", (void *)a_glGetTexParameterxv, (void **)&h_glGetTexParameterxv, 12 },
     { "glGetTexParameterxvOES", (void *)a_glGetTexParameterxvOES, (void **)&h_glGetTexParameterxvOES, 12 },
     { "glGetTextureHandleIMG", (void *)a_glGetTextureHandleIMG, (void **)&h_glGetTextureHandleIMG, 4 },
@@ -6547,16 +7721,24 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glGetUniformIndices", (void *)a_glGetUniformIndices, (void **)&h_glGetUniformIndices, 16 },
     { "glGetUniformLocation", (void *)a_glGetUniformLocation, (void **)&h_glGetUniformLocation, 8 },
     { "glGetUniformfv", (void *)a_glGetUniformfv, (void **)&h_glGetUniformfv, 12 },
+    { "glGetUniformfvRobustANGLE", (void *)a_glGetUniformfvRobustANGLE, (void **)&h_glGetUniformfvRobustANGLE, 20 },
     { "glGetUniformi64vNV", (void *)a_glGetUniformi64vNV, (void **)&h_glGetUniformi64vNV, 12 },
     { "glGetUniformiv", (void *)a_glGetUniformiv, (void **)&h_glGetUniformiv, 12 },
+    { "glGetUniformivRobustANGLE", (void *)a_glGetUniformivRobustANGLE, (void **)&h_glGetUniformivRobustANGLE, 20 },
     { "glGetUniformuiv", (void *)a_glGetUniformuiv, (void **)&h_glGetUniformuiv, 12 },
+    { "glGetUniformuivRobustANGLE", (void *)a_glGetUniformuivRobustANGLE, (void **)&h_glGetUniformuivRobustANGLE, 20 },
     { "glGetUnsignedBytei_vEXT", (void *)a_glGetUnsignedBytei_vEXT, (void **)&h_glGetUnsignedBytei_vEXT, 12 },
     { "glGetUnsignedBytevEXT", (void *)a_glGetUnsignedBytevEXT, (void **)&h_glGetUnsignedBytevEXT, 8 },
     { "glGetVertexAttribIiv", (void *)a_glGetVertexAttribIiv, (void **)&h_glGetVertexAttribIiv, 12 },
+    { "glGetVertexAttribIivRobustANGLE", (void *)a_glGetVertexAttribIivRobustANGLE, (void **)&h_glGetVertexAttribIivRobustANGLE, 20 },
     { "glGetVertexAttribIuiv", (void *)a_glGetVertexAttribIuiv, (void **)&h_glGetVertexAttribIuiv, 12 },
+    { "glGetVertexAttribIuivRobustANGLE", (void *)a_glGetVertexAttribIuivRobustANGLE, (void **)&h_glGetVertexAttribIuivRobustANGLE, 20 },
     { "glGetVertexAttribPointerv", (void *)a_glGetVertexAttribPointerv, (void **)&h_glGetVertexAttribPointerv, 12 },
+    { "glGetVertexAttribPointervRobustANGLE", (void *)a_glGetVertexAttribPointervRobustANGLE, (void **)&h_glGetVertexAttribPointervRobustANGLE, 20 },
     { "glGetVertexAttribfv", (void *)a_glGetVertexAttribfv, (void **)&h_glGetVertexAttribfv, 12 },
+    { "glGetVertexAttribfvRobustANGLE", (void *)a_glGetVertexAttribfvRobustANGLE, (void **)&h_glGetVertexAttribfvRobustANGLE, 20 },
     { "glGetVertexAttribiv", (void *)a_glGetVertexAttribiv, (void **)&h_glGetVertexAttribiv, 12 },
+    { "glGetVertexAttribivRobustANGLE", (void *)a_glGetVertexAttribivRobustANGLE, (void **)&h_glGetVertexAttribivRobustANGLE, 20 },
     { "glGetnUniformfv", (void *)a_glGetnUniformfv, (void **)&h_glGetnUniformfv, 16 },
     { "glGetnUniformfvEXT", (void *)a_glGetnUniformfvEXT, (void **)&h_glGetnUniformfvEXT, 16 },
     { "glGetnUniformfvKHR", (void *)a_glGetnUniformfvKHR, (void **)&h_glGetnUniformfvKHR, 16 },
@@ -6569,13 +7751,16 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glImportMemoryFdEXT", (void *)a_glImportMemoryFdEXT, (void **)&h_glImportMemoryFdEXT, 20 },
     { "glImportMemoryWin32HandleEXT", (void *)a_glImportMemoryWin32HandleEXT, (void **)&h_glImportMemoryWin32HandleEXT, 20 },
     { "glImportMemoryWin32NameEXT", (void *)a_glImportMemoryWin32NameEXT, (void **)&h_glImportMemoryWin32NameEXT, 20 },
+    { "glImportMemoryZirconHandleANGLE", (void *)a_glImportMemoryZirconHandleANGLE, (void **)&h_glImportMemoryZirconHandleANGLE, 20 },
     { "glImportSemaphoreFdEXT", (void *)a_glImportSemaphoreFdEXT, (void **)&h_glImportSemaphoreFdEXT, 12 },
     { "glImportSemaphoreWin32HandleEXT", (void *)a_glImportSemaphoreWin32HandleEXT, (void **)&h_glImportSemaphoreWin32HandleEXT, 12 },
     { "glImportSemaphoreWin32NameEXT", (void *)a_glImportSemaphoreWin32NameEXT, (void **)&h_glImportSemaphoreWin32NameEXT, 12 },
+    { "glImportSemaphoreZirconHandleANGLE", (void *)a_glImportSemaphoreZirconHandleANGLE, (void **)&h_glImportSemaphoreZirconHandleANGLE, 12 },
     { "glInsertEventMarkerEXT", (void *)a_glInsertEventMarkerEXT, (void **)&h_glInsertEventMarkerEXT, 8 },
     { "glInterpolatePathsNV", (void *)a_glInterpolatePathsNV, (void **)&h_glInterpolatePathsNV, 16 },
     { "glInvalidateFramebuffer", (void *)a_glInvalidateFramebuffer, (void **)&h_glInvalidateFramebuffer, 12 },
     { "glInvalidateSubFramebuffer", (void *)a_glInvalidateSubFramebuffer, (void **)&h_glInvalidateSubFramebuffer, 28 },
+    { "glInvalidateTextureANGLE", (void *)a_glInvalidateTextureANGLE, (void **)&h_glInvalidateTextureANGLE, 4 },
     { "glIsBuffer", (void *)a_glIsBuffer, (void **)&h_glIsBuffer, 4 },
     { "glIsEnabled", (void *)a_glIsEnabled, (void **)&h_glIsEnabled, 4 },
     { "glIsEnabledi", (void *)a_glIsEnabledi, (void **)&h_glIsEnabledi, 8 },
@@ -6630,6 +7815,8 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glLoadMatrixxOES", (void *)a_glLoadMatrixxOES, (void **)&h_glLoadMatrixxOES, 4 },
     { "glLoadPaletteFromModelViewMatrixOES", (void *)a_glLoadPaletteFromModelViewMatrixOES, (void **)&h_glLoadPaletteFromModelViewMatrixOES, 0 },
     { "glLogicOp", (void *)a_glLogicOp, (void **)&h_glLogicOp, 4 },
+    { "glLogicOpANGLE", (void *)a_glLogicOpANGLE, (void **)&h_glLogicOpANGLE, 4 },
+    { "glLoseContextCHROMIUM", (void *)a_glLoseContextCHROMIUM, (void **)&h_glLoseContextCHROMIUM, 8 },
     { "glMakeImageHandleNonResidentNV", (void *)a_glMakeImageHandleNonResidentNV, (void **)&h_glMakeImageHandleNonResidentNV, 8 },
     { "glMakeImageHandleResidentNV", (void *)a_glMakeImageHandleResidentNV, (void **)&h_glMakeImageHandleResidentNV, 12 },
     { "glMakeTextureHandleNonResidentNV", (void *)a_glMakeTextureHandleNonResidentNV, (void **)&h_glMakeTextureHandleNonResidentNV, 8 },
@@ -6670,6 +7857,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glMatrixScalefEXT", (void *)a_glMatrixScalefEXT, (void **)&h_glMatrixScalefEXT, 16 },
     { "glMatrixTranslatedEXT", (void *)a_glMatrixTranslatedEXT, (void **)&h_glMatrixTranslatedEXT, 28 },
     { "glMatrixTranslatefEXT", (void *)a_glMatrixTranslatefEXT, (void **)&h_glMatrixTranslatefEXT, 16 },
+    { "glMaxActiveShaderCoresARM", (void *)a_glMaxActiveShaderCoresARM, (void **)&h_glMaxActiveShaderCoresARM, 4 },
     { "glMaxShaderCompilerThreadsKHR", (void *)a_glMaxShaderCompilerThreadsKHR, (void **)&h_glMaxShaderCompilerThreadsKHR, 4 },
     { "glMemoryBarrier", (void *)a_glMemoryBarrier, (void **)&h_glMemoryBarrier, 4 },
     { "glMemoryBarrierByRegion", (void *)a_glMemoryBarrierByRegion, (void **)&h_glMemoryBarrierByRegion, 4 },
@@ -6679,17 +7867,31 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glMultMatrixf", (void *)a_glMultMatrixf, (void **)&h_glMultMatrixf, 4 },
     { "glMultMatrixx", (void *)a_glMultMatrixx, (void **)&h_glMultMatrixx, 4 },
     { "glMultMatrixxOES", (void *)a_glMultMatrixxOES, (void **)&h_glMultMatrixxOES, 4 },
+    { "glMultiDrawArraysANGLE", (void *)a_glMultiDrawArraysANGLE, (void **)&h_glMultiDrawArraysANGLE, 16 },
     { "glMultiDrawArraysEXT", (void *)a_glMultiDrawArraysEXT, (void **)&h_glMultiDrawArraysEXT, 16 },
     { "glMultiDrawArraysIndirectEXT", (void *)a_glMultiDrawArraysIndirectEXT, (void **)&h_glMultiDrawArraysIndirectEXT, 16 },
+    { "glMultiDrawArraysInstancedANGLE", (void *)a_glMultiDrawArraysInstancedANGLE, (void **)&h_glMultiDrawArraysInstancedANGLE, 20 },
+    { "glMultiDrawArraysInstancedBaseInstanceANGLE", (void *)a_glMultiDrawArraysInstancedBaseInstanceANGLE, (void **)&h_glMultiDrawArraysInstancedBaseInstanceANGLE, 24 },
+    { "glMultiDrawElementsANGLE", (void *)a_glMultiDrawElementsANGLE, (void **)&h_glMultiDrawElementsANGLE, 20 },
     { "glMultiDrawElementsBaseVertexEXT", (void *)a_glMultiDrawElementsBaseVertexEXT, (void **)&h_glMultiDrawElementsBaseVertexEXT, 24 },
     { "glMultiDrawElementsEXT", (void *)a_glMultiDrawElementsEXT, (void **)&h_glMultiDrawElementsEXT, 20 },
     { "glMultiDrawElementsIndirectEXT", (void *)a_glMultiDrawElementsIndirectEXT, (void **)&h_glMultiDrawElementsIndirectEXT, 20 },
+    { "glMultiDrawElementsInstancedANGLE", (void *)a_glMultiDrawElementsInstancedANGLE, (void **)&h_glMultiDrawElementsInstancedANGLE, 24 },
+    { "glMultiDrawElementsInstancedBaseVertexBaseInstanceANGLE", (void *)a_glMultiDrawElementsInstancedBaseVertexBaseInstanceANGLE, (void **)&h_glMultiDrawElementsInstancedBaseVertexBaseInstanceANGLE, 32 },
+    { "glMultiDrawMeshTasksIndirectCountEXT", (void *)a_glMultiDrawMeshTasksIndirectCountEXT, (void **)&h_glMultiDrawMeshTasksIndirectCountEXT, 16 },
+    { "glMultiDrawMeshTasksIndirectCountNV", (void *)a_glMultiDrawMeshTasksIndirectCountNV, (void **)&h_glMultiDrawMeshTasksIndirectCountNV, 16 },
+    { "glMultiDrawMeshTasksIndirectEXT", (void *)a_glMultiDrawMeshTasksIndirectEXT, (void **)&h_glMultiDrawMeshTasksIndirectEXT, 12 },
+    { "glMultiDrawMeshTasksIndirectNV", (void *)a_glMultiDrawMeshTasksIndirectNV, (void **)&h_glMultiDrawMeshTasksIndirectNV, 12 },
     { "glMultiTexCoord4f", (void *)a_glMultiTexCoord4f, (void **)&h_glMultiTexCoord4f, 20 },
     { "glMultiTexCoord4x", (void *)a_glMultiTexCoord4x, (void **)&h_glMultiTexCoord4x, 20 },
     { "glMultiTexCoord4xOES", (void *)a_glMultiTexCoord4xOES, (void **)&h_glMultiTexCoord4xOES, 20 },
+    { "glNamedBufferAttachMemoryNV", (void *)a_glNamedBufferAttachMemoryNV, (void **)&h_glNamedBufferAttachMemoryNV, 16 },
+    { "glNamedBufferPageCommitmentMemNV", (void *)a_glNamedBufferPageCommitmentMemNV, (void **)&h_glNamedBufferPageCommitmentMemNV, 28 },
     { "glNamedBufferStorageExternalEXT", (void *)a_glNamedBufferStorageExternalEXT, (void **)&h_glNamedBufferStorageExternalEXT, 20 },
     { "glNamedBufferStorageMemEXT", (void *)a_glNamedBufferStorageMemEXT, (void **)&h_glNamedBufferStorageMemEXT, 20 },
     { "glNamedFramebufferSampleLocationsfvNV", (void *)a_glNamedFramebufferSampleLocationsfvNV, (void **)&h_glNamedFramebufferSampleLocationsfvNV, 16 },
+    { "glNamedFramebufferTextureMultiviewOVR", (void *)a_glNamedFramebufferTextureMultiviewOVR, (void **)&h_glNamedFramebufferTextureMultiviewOVR, 24 },
+    { "glNamedRenderbufferStorageMultisampleAdvancedAMD", (void *)a_glNamedRenderbufferStorageMultisampleAdvancedAMD, (void **)&h_glNamedRenderbufferStorageMultisampleAdvancedAMD, 24 },
     { "glNormal3f", (void *)a_glNormal3f, (void **)&h_glNormal3f, 12 },
     { "glNormal3x", (void *)a_glNormal3x, (void **)&h_glNormal3x, 12 },
     { "glNormal3xOES", (void *)a_glNormal3xOES, (void **)&h_glNormal3xOES, 12 },
@@ -6724,6 +7926,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glPathSubCommandsNV", (void *)a_glPathSubCommandsNV, (void **)&h_glPathSubCommandsNV, 32 },
     { "glPathSubCoordsNV", (void *)a_glPathSubCoordsNV, (void **)&h_glPathSubCoordsNV, 20 },
     { "glPauseTransformFeedback", (void *)a_glPauseTransformFeedback, (void **)&h_glPauseTransformFeedback, 0 },
+    { "glPixelLocalStorageBarrierANGLE", (void *)a_glPixelLocalStorageBarrierANGLE, (void **)&h_glPixelLocalStorageBarrierANGLE, 0 },
     { "glPixelStorei", (void *)a_glPixelStorei, (void **)&h_glPixelStorei, 8 },
     { "glPointAlongPathNV", (void *)a_glPointAlongPathNV, (void **)&h_glPointAlongPathNV, 32 },
     { "glPointParameterf", (void *)a_glPointParameterf, (void **)&h_glPointParameterf, 8 },
@@ -6736,6 +7939,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glPointSizePointerOES", (void *)a_glPointSizePointerOES, (void **)&h_glPointSizePointerOES, 12 },
     { "glPointSizex", (void *)a_glPointSizex, (void **)&h_glPointSizex, 4 },
     { "glPointSizexOES", (void *)a_glPointSizexOES, (void **)&h_glPointSizexOES, 4 },
+    { "glPolygonModeANGLE", (void *)a_glPolygonModeANGLE, (void **)&h_glPolygonModeANGLE, 8 },
     { "glPolygonModeNV", (void *)a_glPolygonModeNV, (void **)&h_glPolygonModeNV, 8 },
     { "glPolygonOffset", (void *)a_glPolygonOffset, (void **)&h_glPolygonOffset, 8 },
     { "glPolygonOffsetClampEXT", (void *)a_glPolygonOffsetClampEXT, (void **)&h_glPolygonOffsetClampEXT, 12 },
@@ -6839,6 +8043,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glProgramUniformMatrix4x2fvEXT", (void *)a_glProgramUniformMatrix4x2fvEXT, (void **)&h_glProgramUniformMatrix4x2fvEXT, 20 },
     { "glProgramUniformMatrix4x3fv", (void *)a_glProgramUniformMatrix4x3fv, (void **)&h_glProgramUniformMatrix4x3fv, 20 },
     { "glProgramUniformMatrix4x3fvEXT", (void *)a_glProgramUniformMatrix4x3fvEXT, (void **)&h_glProgramUniformMatrix4x3fvEXT, 20 },
+    { "glProvokingVertexANGLE", (void *)a_glProvokingVertexANGLE, (void **)&h_glProvokingVertexANGLE, 4 },
     { "glPushDebugGroup", (void *)a_glPushDebugGroup, (void **)&h_glPushDebugGroup, 16 },
     { "glPushDebugGroupKHR", (void *)a_glPushDebugGroupKHR, (void **)&h_glPushDebugGroupKHR, 16 },
     { "glPushGroupMarkerEXT", (void *)a_glPushGroupMarkerEXT, (void **)&h_glPushGroupMarkerEXT, 8 },
@@ -6850,19 +8055,24 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glReadBufferIndexedEXT", (void *)a_glReadBufferIndexedEXT, (void **)&h_glReadBufferIndexedEXT, 8 },
     { "glReadBufferNV", (void *)a_glReadBufferNV, (void **)&h_glReadBufferNV, 4 },
     { "glReadPixels", (void *)a_glReadPixels, (void **)&h_glReadPixels, 28 },
+    { "glReadPixelsRobustANGLE", (void *)a_glReadPixelsRobustANGLE, (void **)&h_glReadPixelsRobustANGLE, 44 },
     { "glReadnPixels", (void *)a_glReadnPixels, (void **)&h_glReadnPixels, 32 },
     { "glReadnPixelsEXT", (void *)a_glReadnPixelsEXT, (void **)&h_glReadnPixelsEXT, 32 },
     { "glReadnPixelsKHR", (void *)a_glReadnPixelsKHR, (void **)&h_glReadnPixelsKHR, 32 },
     { "glReleaseKeyedMutexWin32EXT", (void *)a_glReleaseKeyedMutexWin32EXT, (void **)&h_glReleaseKeyedMutexWin32EXT, 12 },
     { "glReleaseShaderCompiler", (void *)a_glReleaseShaderCompiler, (void **)&h_glReleaseShaderCompiler, 0 },
+    { "glReleaseTexturesANGLE", (void *)a_glReleaseTexturesANGLE, (void **)&h_glReleaseTexturesANGLE, 12 },
     { "glRenderbufferStorage", (void *)a_glRenderbufferStorage, (void **)&h_glRenderbufferStorage, 16 },
     { "glRenderbufferStorageMultisample", (void *)a_glRenderbufferStorageMultisample, (void **)&h_glRenderbufferStorageMultisample, 20 },
     { "glRenderbufferStorageMultisampleANGLE", (void *)a_glRenderbufferStorageMultisampleANGLE, (void **)&h_glRenderbufferStorageMultisampleANGLE, 20 },
     { "glRenderbufferStorageMultisampleAPPLE", (void *)a_glRenderbufferStorageMultisampleAPPLE, (void **)&h_glRenderbufferStorageMultisampleAPPLE, 20 },
+    { "glRenderbufferStorageMultisampleAdvancedAMD", (void *)a_glRenderbufferStorageMultisampleAdvancedAMD, (void **)&h_glRenderbufferStorageMultisampleAdvancedAMD, 24 },
     { "glRenderbufferStorageMultisampleEXT", (void *)a_glRenderbufferStorageMultisampleEXT, (void **)&h_glRenderbufferStorageMultisampleEXT, 20 },
     { "glRenderbufferStorageMultisampleIMG", (void *)a_glRenderbufferStorageMultisampleIMG, (void **)&h_glRenderbufferStorageMultisampleIMG, 20 },
     { "glRenderbufferStorageMultisampleNV", (void *)a_glRenderbufferStorageMultisampleNV, (void **)&h_glRenderbufferStorageMultisampleNV, 20 },
     { "glRenderbufferStorageOES", (void *)a_glRenderbufferStorageOES, (void **)&h_glRenderbufferStorageOES, 16 },
+    { "glRequestExtensionANGLE", (void *)a_glRequestExtensionANGLE, (void **)&h_glRequestExtensionANGLE, 4 },
+    { "glResetMemoryObjectParameterNV", (void *)a_glResetMemoryObjectParameterNV, (void **)&h_glResetMemoryObjectParameterNV, 8 },
     { "glResolveDepthValuesNV", (void *)a_glResolveDepthValuesNV, (void **)&h_glResolveDepthValuesNV, 0 },
     { "glResolveMultisampleFramebufferAPPLE", (void *)a_glResolveMultisampleFramebufferAPPLE, (void **)&h_glResolveMultisampleFramebufferAPPLE, 0 },
     { "glResumeTransformFeedback", (void *)a_glResumeTransformFeedback, (void **)&h_glResumeTransformFeedback, 0 },
@@ -6873,6 +8083,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glSampleCoveragex", (void *)a_glSampleCoveragex, (void **)&h_glSampleCoveragex, 8 },
     { "glSampleCoveragexOES", (void *)a_glSampleCoveragexOES, (void **)&h_glSampleCoveragexOES, 8 },
     { "glSampleMaski", (void *)a_glSampleMaski, (void **)&h_glSampleMaski, 8 },
+    { "glSampleMaskiANGLE", (void *)a_glSampleMaskiANGLE, (void **)&h_glSampleMaskiANGLE, 8 },
     { "glSamplerParameterIiv", (void *)a_glSamplerParameterIiv, (void **)&h_glSamplerParameterIiv, 12 },
     { "glSamplerParameterIivEXT", (void *)a_glSamplerParameterIivEXT, (void **)&h_glSamplerParameterIivEXT, 12 },
     { "glSamplerParameterIivOES", (void *)a_glSamplerParameterIivOES, (void **)&h_glSamplerParameterIivOES, 12 },
@@ -6881,24 +8092,36 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glSamplerParameterIuivOES", (void *)a_glSamplerParameterIuivOES, (void **)&h_glSamplerParameterIuivOES, 12 },
     { "glSamplerParameterf", (void *)a_glSamplerParameterf, (void **)&h_glSamplerParameterf, 12 },
     { "glSamplerParameterfv", (void *)a_glSamplerParameterfv, (void **)&h_glSamplerParameterfv, 12 },
+    { "glSamplerParameterfvRobustANGLE", (void *)a_glSamplerParameterfvRobustANGLE, (void **)&h_glSamplerParameterfvRobustANGLE, 16 },
     { "glSamplerParameteri", (void *)a_glSamplerParameteri, (void **)&h_glSamplerParameteri, 12 },
     { "glSamplerParameteriv", (void *)a_glSamplerParameteriv, (void **)&h_glSamplerParameteriv, 12 },
+    { "glSamplerParameterivRobustANGLE", (void *)a_glSamplerParameterivRobustANGLE, (void **)&h_glSamplerParameterivRobustANGLE, 16 },
     { "glScalef", (void *)a_glScalef, (void **)&h_glScalef, 12 },
     { "glScalex", (void *)a_glScalex, (void **)&h_glScalex, 12 },
     { "glScalexOES", (void *)a_glScalexOES, (void **)&h_glScalexOES, 12 },
     { "glScissor", (void *)a_glScissor, (void **)&h_glScissor, 16 },
     { "glScissorArrayvNV", (void *)a_glScissorArrayvNV, (void **)&h_glScissorArrayvNV, 12 },
     { "glScissorArrayvOES", (void *)a_glScissorArrayvOES, (void **)&h_glScissorArrayvOES, 12 },
+    { "glScissorExclusiveArrayvNV", (void *)a_glScissorExclusiveArrayvNV, (void **)&h_glScissorExclusiveArrayvNV, 12 },
+    { "glScissorExclusiveNV", (void *)a_glScissorExclusiveNV, (void **)&h_glScissorExclusiveNV, 16 },
     { "glScissorIndexedNV", (void *)a_glScissorIndexedNV, (void **)&h_glScissorIndexedNV, 20 },
     { "glScissorIndexedOES", (void *)a_glScissorIndexedOES, (void **)&h_glScissorIndexedOES, 20 },
     { "glScissorIndexedvNV", (void *)a_glScissorIndexedvNV, (void **)&h_glScissorIndexedvNV, 8 },
     { "glScissorIndexedvOES", (void *)a_glScissorIndexedvOES, (void **)&h_glScissorIndexedvOES, 8 },
     { "glSelectPerfMonitorCountersAMD", (void *)a_glSelectPerfMonitorCountersAMD, (void **)&h_glSelectPerfMonitorCountersAMD, 20 },
+    { "glSemaphoreParameterivNV", (void *)a_glSemaphoreParameterivNV, (void **)&h_glSemaphoreParameterivNV, 12 },
     { "glSemaphoreParameterui64vEXT", (void *)a_glSemaphoreParameterui64vEXT, (void **)&h_glSemaphoreParameterui64vEXT, 12 },
     { "glSetFenceNV", (void *)a_glSetFenceNV, (void **)&h_glSetFenceNV, 8 },
     { "glShadeModel", (void *)a_glShadeModel, (void **)&h_glShadeModel, 4 },
     { "glShaderBinary", (void *)a_glShaderBinary, (void **)&h_glShaderBinary, 20 },
     { "glShaderSource", (void *)a_glShaderSource, (void **)&h_glShaderSource, 16 },
+    { "glShadingRateCombinerOpsEXT", (void *)a_glShadingRateCombinerOpsEXT, (void **)&h_glShadingRateCombinerOpsEXT, 8 },
+    { "glShadingRateEXT", (void *)a_glShadingRateEXT, (void **)&h_glShadingRateEXT, 4 },
+    { "glShadingRateImageBarrierNV", (void *)a_glShadingRateImageBarrierNV, (void **)&h_glShadingRateImageBarrierNV, 4 },
+    { "glShadingRateImagePaletteNV", (void *)a_glShadingRateImagePaletteNV, (void **)&h_glShadingRateImagePaletteNV, 16 },
+    { "glShadingRateQCOM", (void *)a_glShadingRateQCOM, (void **)&h_glShadingRateQCOM, 4 },
+    { "glShadingRateSampleOrderCustomNV", (void *)a_glShadingRateSampleOrderCustomNV, (void **)&h_glShadingRateSampleOrderCustomNV, 12 },
+    { "glShadingRateSampleOrderNV", (void *)a_glShadingRateSampleOrderNV, (void **)&h_glShadingRateSampleOrderNV, 4 },
     { "glSignalSemaphoreEXT", (void *)a_glSignalSemaphoreEXT, (void **)&h_glSignalSemaphoreEXT, 24 },
     { "glSignalVkFenceNV", (void *)a_glSignalVkFenceNV, (void **)&h_glSignalVkFenceNV, 8 },
     { "glSignalVkSemaphoreNV", (void *)a_glSignalVkSemaphoreNV, (void **)&h_glSignalVkSemaphoreNV, 8 },
@@ -6919,6 +8142,7 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glStencilThenCoverStrokePathNV", (void *)a_glStencilThenCoverStrokePathNV, (void **)&h_glStencilThenCoverStrokePathNV, 16 },
     { "glSubpixelPrecisionBiasNV", (void *)a_glSubpixelPrecisionBiasNV, (void **)&h_glSubpixelPrecisionBiasNV, 8 },
     { "glTestFenceNV", (void *)a_glTestFenceNV, (void **)&h_glTestFenceNV, 4 },
+    { "glTexAttachMemoryNV", (void *)a_glTexAttachMemoryNV, (void **)&h_glTexAttachMemoryNV, 16 },
     { "glTexBuffer", (void *)a_glTexBuffer, (void **)&h_glTexBuffer, 12 },
     { "glTexBufferEXT", (void *)a_glTexBufferEXT, (void **)&h_glTexBufferEXT, 12 },
     { "glTexBufferOES", (void *)a_glTexBufferOES, (void **)&h_glTexBufferOES, 12 },
@@ -6934,6 +8158,8 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glTexEnvxOES", (void *)a_glTexEnvxOES, (void **)&h_glTexEnvxOES, 12 },
     { "glTexEnvxv", (void *)a_glTexEnvxv, (void **)&h_glTexEnvxv, 12 },
     { "glTexEnvxvOES", (void *)a_glTexEnvxvOES, (void **)&h_glTexEnvxvOES, 12 },
+    { "glTexEstimateMotionQCOM", (void *)a_glTexEstimateMotionQCOM, (void **)&h_glTexEstimateMotionQCOM, 12 },
+    { "glTexEstimateMotionRegionsQCOM", (void *)a_glTexEstimateMotionRegionsQCOM, (void **)&h_glTexEstimateMotionRegionsQCOM, 16 },
     { "glTexGenfOES", (void *)a_glTexGenfOES, (void **)&h_glTexGenfOES, 12 },
     { "glTexGenfvOES", (void *)a_glTexGenfvOES, (void **)&h_glTexGenfvOES, 12 },
     { "glTexGeniOES", (void *)a_glTexGeniOES, (void **)&h_glTexGeniOES, 12 },
@@ -6941,9 +8167,13 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glTexGenxOES", (void *)a_glTexGenxOES, (void **)&h_glTexGenxOES, 12 },
     { "glTexGenxvOES", (void *)a_glTexGenxvOES, (void **)&h_glTexGenxvOES, 12 },
     { "glTexImage2D", (void *)a_glTexImage2D, (void **)&h_glTexImage2D, 36 },
+    { "glTexImage2DExternalANGLE", (void *)a_glTexImage2DExternalANGLE, (void **)&h_glTexImage2DExternalANGLE, 32 },
+    { "glTexImage2DRobustANGLE", (void *)a_glTexImage2DRobustANGLE, (void **)&h_glTexImage2DRobustANGLE, 40 },
     { "glTexImage3D", (void *)a_glTexImage3D, (void **)&h_glTexImage3D, 40 },
     { "glTexImage3DOES", (void *)a_glTexImage3DOES, (void **)&h_glTexImage3DOES, 40 },
+    { "glTexImage3DRobustANGLE", (void *)a_glTexImage3DRobustANGLE, (void **)&h_glTexImage3DRobustANGLE, 44 },
     { "glTexPageCommitmentEXT", (void *)a_glTexPageCommitmentEXT, (void **)&h_glTexPageCommitmentEXT, 36 },
+    { "glTexPageCommitmentMemNV", (void *)a_glTexPageCommitmentMemNV, (void **)&h_glTexPageCommitmentMemNV, 52 },
     { "glTexParameterIiv", (void *)a_glTexParameterIiv, (void **)&h_glTexParameterIiv, 12 },
     { "glTexParameterIivEXT", (void *)a_glTexParameterIivEXT, (void **)&h_glTexParameterIivEXT, 12 },
     { "glTexParameterIivOES", (void *)a_glTexParameterIivOES, (void **)&h_glTexParameterIivOES, 12 },
@@ -6952,8 +8182,10 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glTexParameterIuivOES", (void *)a_glTexParameterIuivOES, (void **)&h_glTexParameterIuivOES, 12 },
     { "glTexParameterf", (void *)a_glTexParameterf, (void **)&h_glTexParameterf, 12 },
     { "glTexParameterfv", (void *)a_glTexParameterfv, (void **)&h_glTexParameterfv, 12 },
+    { "glTexParameterfvRobustANGLE", (void *)a_glTexParameterfvRobustANGLE, (void **)&h_glTexParameterfvRobustANGLE, 16 },
     { "glTexParameteri", (void *)a_glTexParameteri, (void **)&h_glTexParameteri, 12 },
     { "glTexParameteriv", (void *)a_glTexParameteriv, (void **)&h_glTexParameteriv, 12 },
+    { "glTexParameterivRobustANGLE", (void *)a_glTexParameterivRobustANGLE, (void **)&h_glTexParameterivRobustANGLE, 16 },
     { "glTexParameterx", (void *)a_glTexParameterx, (void **)&h_glTexParameterx, 12 },
     { "glTexParameterxOES", (void *)a_glTexParameterxOES, (void **)&h_glTexParameterxOES, 12 },
     { "glTexParameterxv", (void *)a_glTexParameterxv, (void **)&h_glTexParameterxv, 12 },
@@ -6962,18 +8194,30 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glTexStorage2D", (void *)a_glTexStorage2D, (void **)&h_glTexStorage2D, 20 },
     { "glTexStorage2DEXT", (void *)a_glTexStorage2DEXT, (void **)&h_glTexStorage2DEXT, 20 },
     { "glTexStorage2DMultisample", (void *)a_glTexStorage2DMultisample, (void **)&h_glTexStorage2DMultisample, 24 },
+    { "glTexStorage2DMultisampleANGLE", (void *)a_glTexStorage2DMultisampleANGLE, (void **)&h_glTexStorage2DMultisampleANGLE, 24 },
     { "glTexStorage3D", (void *)a_glTexStorage3D, (void **)&h_glTexStorage3D, 24 },
     { "glTexStorage3DEXT", (void *)a_glTexStorage3DEXT, (void **)&h_glTexStorage3DEXT, 24 },
     { "glTexStorage3DMultisample", (void *)a_glTexStorage3DMultisample, (void **)&h_glTexStorage3DMultisample, 28 },
     { "glTexStorage3DMultisampleOES", (void *)a_glTexStorage3DMultisampleOES, (void **)&h_glTexStorage3DMultisampleOES, 28 },
+    { "glTexStorageAttribs2DEXT", (void *)a_glTexStorageAttribs2DEXT, (void **)&h_glTexStorageAttribs2DEXT, 24 },
+    { "glTexStorageAttribs3DEXT", (void *)a_glTexStorageAttribs3DEXT, (void **)&h_glTexStorageAttribs3DEXT, 28 },
     { "glTexStorageMem2DEXT", (void *)a_glTexStorageMem2DEXT, (void **)&h_glTexStorageMem2DEXT, 32 },
     { "glTexStorageMem2DMultisampleEXT", (void *)a_glTexStorageMem2DMultisampleEXT, (void **)&h_glTexStorageMem2DMultisampleEXT, 36 },
     { "glTexStorageMem3DEXT", (void *)a_glTexStorageMem3DEXT, (void **)&h_glTexStorageMem3DEXT, 36 },
     { "glTexStorageMem3DMultisampleEXT", (void *)a_glTexStorageMem3DMultisampleEXT, (void **)&h_glTexStorageMem3DMultisampleEXT, 40 },
+    { "glTexStorageMemFlags2DANGLE", (void *)a_glTexStorageMemFlags2DANGLE, (void **)&h_glTexStorageMemFlags2DANGLE, 44 },
+    { "glTexStorageMemFlags2DMultisampleANGLE", (void *)a_glTexStorageMemFlags2DMultisampleANGLE, (void **)&h_glTexStorageMemFlags2DMultisampleANGLE, 48 },
+    { "glTexStorageMemFlags3DANGLE", (void *)a_glTexStorageMemFlags3DANGLE, (void **)&h_glTexStorageMemFlags3DANGLE, 48 },
+    { "glTexStorageMemFlags3DMultisampleANGLE", (void *)a_glTexStorageMemFlags3DMultisampleANGLE, (void **)&h_glTexStorageMemFlags3DMultisampleANGLE, 52 },
     { "glTexSubImage2D", (void *)a_glTexSubImage2D, (void **)&h_glTexSubImage2D, 36 },
+    { "glTexSubImage2DRobustANGLE", (void *)a_glTexSubImage2DRobustANGLE, (void **)&h_glTexSubImage2DRobustANGLE, 40 },
     { "glTexSubImage3D", (void *)a_glTexSubImage3D, (void **)&h_glTexSubImage3D, 44 },
     { "glTexSubImage3DOES", (void *)a_glTexSubImage3DOES, (void **)&h_glTexSubImage3DOES, 44 },
+    { "glTexSubImage3DRobustANGLE", (void *)a_glTexSubImage3DRobustANGLE, (void **)&h_glTexSubImage3DRobustANGLE, 48 },
+    { "glTextureAttachMemoryNV", (void *)a_glTextureAttachMemoryNV, (void **)&h_glTextureAttachMemoryNV, 16 },
+    { "glTextureBarrierNV", (void *)a_glTextureBarrierNV, (void **)&h_glTextureBarrierNV, 0 },
     { "glTextureFoveationParametersQCOM", (void *)a_glTextureFoveationParametersQCOM, (void **)&h_glTextureFoveationParametersQCOM, 32 },
+    { "glTexturePageCommitmentMemNV", (void *)a_glTexturePageCommitmentMemNV, (void **)&h_glTexturePageCommitmentMemNV, 52 },
     { "glTextureStorage1DEXT", (void *)a_glTextureStorage1DEXT, (void **)&h_glTextureStorage1DEXT, 20 },
     { "glTextureStorage2DEXT", (void *)a_glTextureStorage2DEXT, (void **)&h_glTextureStorage2DEXT, 24 },
     { "glTextureStorage3DEXT", (void *)a_glTextureStorage3DEXT, (void **)&h_glTextureStorage3DEXT, 28 },
@@ -7097,4 +8341,4 @@ static const mg_gl_entry k_gl_entries[] = {
     { "glWindowRectanglesEXT", (void *)a_glWindowRectanglesEXT, (void **)&h_glWindowRectanglesEXT, 12 },
 };
 /* The most bytes any of them takes on x86's stack. */
-#define MG_GL_MOST_ARG_BYTES 60
+#define MG_GL_MOST_ARG_BYTES 68

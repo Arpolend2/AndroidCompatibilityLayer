@@ -4,11 +4,11 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SignalingDataResponse extends android.media.tv.BroadcastInfoResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.SignalingDataResponse.class);
     public SignalingDataResponse(int p0, int p1, int p2, java.util.List p3, java.util.List p4) { super(); }
     public int describeContents() { return 0; }
     public java.util.List getSignalingDataInfoList() { return (meglerProps.get("SignalingDataInfoList") != null ? (java.util.List) meglerProps.get("SignalingDataInfoList") : new java.util.ArrayList()); }
     public java.util.List getSignalingDataTypes() { return (meglerProps.get("SignalingDataTypes") != null ? (java.util.List) meglerProps.get("SignalingDataTypes") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SignalingDataResponse() { this((int) 0, (int) 0, (int) 0, (java.util.List) null, (java.util.List) null); }
 }

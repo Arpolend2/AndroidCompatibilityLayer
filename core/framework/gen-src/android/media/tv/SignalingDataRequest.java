@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SignalingDataRequest extends android.media.tv.BroadcastInfoRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.SignalingDataRequest.class);
     public static final int SIGNALING_DATA_NO_GROUP_ID = -1;
     public static final java.lang.String SIGNALING_METADATA_AEAT = "AEAT";
     public static final java.lang.String SIGNALING_METADATA_AEI = "AEI";
@@ -40,6 +40,6 @@ public final class SignalingDataRequest extends android.media.tv.BroadcastInfoRe
     public int describeContents() { return 0; }
     public int getGroup() { return (meglerProps.get("Group") instanceof Integer ? (Integer) meglerProps.get("Group") : 0); }
     public java.util.List getSignalingDataTypes() { return (meglerProps.get("SignalingDataTypes") != null ? (java.util.List) meglerProps.get("SignalingDataTypes") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SignalingDataRequest() { this((int) 0, (int) 0, (int) 0, (java.util.List) null); }
 }

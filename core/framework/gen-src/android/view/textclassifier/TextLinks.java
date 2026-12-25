@@ -6,7 +6,7 @@ public final class TextLinks implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final int APPLY_STRATEGY_IGNORE = 0;
     public static final int APPLY_STRATEGY_REPLACE = 1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextLinks.class);
     public static final int STATUS_DIFFERENT_TEXT = 3;
     public static final int STATUS_LINKS_APPLIED = 0;
     public static final int STATUS_NO_LINKS_APPLIED = 2;
@@ -17,7 +17,7 @@ public final class TextLinks implements android.os.Parcelable {
     public android.os.Bundle getExtras() { return (android.os.Bundle) meglerProps.get("Extras"); }
     public java.util.Collection getLinks() { return (meglerProps.get("Links") != null ? (java.util.Collection) meglerProps.get("Links") : new java.util.ArrayList()); }
     public java.lang.CharSequence getText() { return (java.lang.CharSequence) meglerProps.get("Text"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextLinks() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -31,7 +31,7 @@ public final class TextLinks implements android.os.Parcelable {
     }
     public static final class Request implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextLinks.Request.class);
         public int describeContents() { return 0; }
         public java.lang.String getCallingPackageName() { return (java.lang.String) meglerProps.get("CallingPackageName"); }
         public android.os.LocaleList getDefaultLocales() { return (android.os.LocaleList) meglerProps.get("DefaultLocales"); }
@@ -42,7 +42,7 @@ public final class TextLinks implements android.os.Parcelable {
         public java.lang.CharSequence getText() { return (java.lang.CharSequence) meglerProps.get("Text"); }
         public boolean isLegacyFallback() { return (meglerProps.get("LegacyFallback") instanceof Boolean ? (Boolean) meglerProps.get("LegacyFallback") : false); }
         public void setSystemTextClassifierMetadata(android.view.textclassifier.SystemTextClassifierMetadata p0) { meglerProps.put("SystemTextClassifierMetadata", p0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Request() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -58,7 +58,7 @@ public final class TextLinks implements android.os.Parcelable {
     }
     public static final class TextLink implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextLinks.TextLink.class);
         public int describeContents() { return 0; }
         public float getConfidenceScore(java.lang.String p0) { return 0f; }
         public int getEnd() { return (meglerProps.get("End") instanceof Integer ? (Integer) meglerProps.get("End") : 0); }
@@ -66,7 +66,7 @@ public final class TextLinks implements android.os.Parcelable {
         public int getEntityCount() { return (meglerProps.get("EntityCount") instanceof Integer ? (Integer) meglerProps.get("EntityCount") : 0); }
         public android.os.Bundle getExtras() { return (android.os.Bundle) meglerProps.get("Extras"); }
         public int getStart() { return (meglerProps.get("Start") instanceof Integer ? (Integer) meglerProps.get("Start") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected TextLink() {}
     }
     public static class TextLinkSpan extends android.text.style.ClickableSpan {

@@ -4,7 +4,7 @@ package android.content;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class SyncInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.SyncInfo.class);
     public android.accounts.Account account;
     public java.lang.String authority;
     public int authorityId;
@@ -13,6 +13,6 @@ public class SyncInfo implements android.os.Parcelable {
     public SyncInfo(android.content.SyncInfo p0) {}
     public static android.content.SyncInfo createAccountRedacted(int p0, java.lang.String p1, long p2) { return new SyncInfo(); }
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SyncInfo() { this((android.content.SyncInfo) null); }
 }

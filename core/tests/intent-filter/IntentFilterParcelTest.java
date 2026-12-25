@@ -1,5 +1,6 @@
 import android.content.IntentFilter;
 import android.os.BadParcelableException;
+import android.os.Bundle;
 import android.os.Parcel;
 import android.os.PatternMatcher;
 import android.os.PersistableBundle;
@@ -63,8 +64,64 @@ public final class IntentFilterParcelTest {
                 IntentFilter.CREATOR.createFromParcel(p);
                 throw new AssertionError("invalid snapshot accepted");
             } catch (BadParcelableException expected) {}
+            p.setDataPosition(0);
+            p.writeValue(new Bundle());
+            p.setDataPosition(0);
+            try {
+                IntentFilter.CREATOR.createFromParcel(p);
+                throw new AssertionError("incomplete snapshot accepted");
+            } catch (BadParcelableException expected) {}
+            p.setDataPosition(0);
+            p.writeValue(new IntentFilter(filter));
+            p.setDataPosition(0);
+            require(IntentFilter.CREATOR.createFromParcel(p).hasAction("later"), "legacy snapshot lost");
         } finally {
             p.recycle();
         }
+        IntentFilter wireFilter = new IntentFilter("wire.action");
+        wireFilter.addCategory("wire.category");
+        wireFilter.addDataScheme("https");
+        wireFilter.addDataType("text/plain");
+        wireFilter.addDataType("text/plain");
+        wireFilter.addDataAuthority("example.org", "443");
+        wireFilter.addDataAuthority("other.example.org", "-2");
+        wireFilter.addDataPath("/docs", PatternMatcher.PATTERN_PREFIX);
+        wireFilter.addDataSchemeSpecificPart("item", PatternMatcher.PATTERN_LITERAL);
+        wireFilter.setPriority(17);
+        wireFilter.setOrder(9);
+        wireFilter.setAutoVerify(true);
+        wireFilter.setVerified(true);
+        wireFilter.setVisibilityToInstantApp(2);
+        PersistableBundle wireExtras = new PersistableBundle();
+        PersistableBundle wireNested = new PersistableBundle();
+        wireNested.putIntArray("array", new int[] { 4, 5 });
+        wireExtras.putPersistableBundle("nested", wireNested);
+        wireFilter.setExtras(wireExtras);
+        Parcel request = Parcel.obtain();
+        try {
+            request.writeParcelable(wireFilter, 0);
+            byte[] wire = request.meglerMarshallBinders(binder -> 1);
+            Parcel restored = Parcel.meglerUnmarshallBinders(wire, handle -> null);
+            try {
+                IntentFilter copy = restored.readParcelable(IntentFilter.class.getClassLoader());
+                require(copy.hasAction("wire.action") && copy.hasCategory("wire.category") &&
+                    copy.hasDataScheme("https") && copy.hasDataType("text/plain"), "wire basic fields lost");
+                require(copy.countDataTypes() == 2 && copy.countDataAuthorities() == 2 &&
+                    copy.getDataAuthority(1).getPort() == -2 && copy.hasDataPath("/docs/one") &&
+                    copy.hasDataSchemeSpecificPart("item") && copy.meglerHasComplexDataConstraints() &&
+                    copy.getPriority() == 17 && copy.getOrder() == 9 && copy.getAutoVerify() &&
+                    copy.isVerified() && copy.getVisibilityToInstantApp() == 2 &&
+                    copy.getExtras().getPersistableBundle("nested").getIntArray("array")[0] == 4,
+                    "wire constraints or metadata lost");
+            } finally { restored.recycle(); }
+        } finally { request.recycle(); }
+        Parcel cyclic = Parcel.obtain();
+        try {
+            cyclic.writeParcelable(filter, 0);
+            try {
+                cyclic.meglerMarshallBinders(binder -> 1);
+                throw new AssertionError("cyclic wire extras accepted");
+            } catch (IllegalArgumentException expected) {}
+        } finally { cyclic.recycle(); }
     }
 }

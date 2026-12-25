@@ -1,0 +1,147 @@
+From 8302048535fcc9460199d00af76788f0df72380a Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Thu, 26 Nov 2026 00:18:23 +0700
+Subject: [PATCH] freedreno/a5xx, d3dkmt: GMEM by default, always use HW
+ binning on Windows
+
+On the Qualcomm KMD (Windows/d3dkmt) a GMEM pass without hardware binning
+hangs the GPU at random (dEQP-GLES2 color_clear: 7/16 runs), while the same
+pass with HW binning is clean (0/16), even with a single bin.
+
+- fd5: FD5_HW_BIN_MIN (minimum bin count for HW binning), default 1 on
+  Windows, 3 (upstream behaviour) elsewhere.
+- Windows: batches using transform feedback are rendered in sysmem, the
+  forced binning pass breaks stream-out (dEQP-GLES3 transform_feedback
+  1212 fails -> 0).
+- d3dkmt: GMEM is now the default; FD_D3DKMT_GMEM=0 forces sysmem.
+
+dEQP GLES2/GLES3 (color_clear, depth_stencil_clear, read_pixels, fbo,
+fragment_ops, buffer, texture, shaders, rasterization, transform_feedback):
+no hangs, no new failures vs sysmem.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_gmem.c    | 16 +++++++++++++++-
+ src/gallium/drivers/freedreno/freedreno_batch.h  |  1 +
+ src/gallium/drivers/freedreno/freedreno_draw.c   |  2 ++
+ src/gallium/drivers/freedreno/freedreno_gmem.c   | 11 +++++++++++
+ src/gallium/drivers/freedreno/freedreno_screen.c |  6 +++---
+ .../winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c   |  8 ++++----
+ 6 files changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index cdece22..df1cb8b 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -259,7 +259,21 @@ use_hw_binning(struct fd_batch *batch)
+    if ((gmem->maxpw > 15) || (gmem->maxph > 15))
+       return false;
+ 
+-   return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) > 2) &&
++   /* FD5_HW_BIN_MIN: so bin toi thieu de dung HW binning (upstream: 3).
++    * Tren KMD Qualcomm (Windows/d3dkmt) pass GMEM khong binning lam GPU treo
++    * ngau nhien (color_clear 7/16), luon binning thi sach (0/16) -> mac dinh 1.
++    */
++   static int min_bins = -1;
++   if (min_bins < 0) {
++#ifdef _WIN32
++      min_bins = debug_get_num_option("FD5_HW_BIN_MIN", 1);
++#else
++      min_bins = debug_get_num_option("FD5_HW_BIN_MIN", 3);
++#endif
++   }
++
++   return fd_binning_enabled &&
++          ((int)(gmem->nbins_x * gmem->nbins_y) >= min_bins) &&
+           (batch->num_draws > 0);
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index d2caec5..3a5acb9 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -114,6 +114,7 @@ struct fd_batch {
+    bool needs_flush : 1;
+    bool flushed : 1;
+    bool tessellation : 1; /* tessellation used in batch */
++   bool streamout : 1;    /* transform feedback used in batch */
+ 
+    /* Keep track if WAIT_FOR_IDLE is needed for registers we need
+     * to update via RMW:
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+index 837f03d..078c532 100644
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -358,6 +358,8 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+    }
+ 
+    batch->num_draws++;
++   if (ctx->streamout.num_targets > 0)
++      batch->streamout = true;
+    batch->subpass->num_draws++;
+ 
+    fd_print_dirty_state(ctx->dirty);
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index e19a489..de32532 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -761,6 +761,17 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       sysmem = true;
+    }
+ 
++   /* Transform feedback: in GMEM mode each VS output must be streamed out
++    * exactly once, which only works with the binning pass doing it.  On the
++    * d3dkmt path HW binning is forced even for 1-2 bins (to avoid a GPU hang
++    * in the non-binning GMEM path) and SO through that path is broken, so
++    * render batches with streamout in sysmem.
++    */
++#ifdef _WIN32
++   if (batch->streamout && ctx->emit_sysmem_prep)
++      sysmem = true;
++#endif
++
+    fd_reset_wfi(batch);
+ 
+    ctx->stats.batch_total++;
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index eb56814..910c615 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -996,11 +996,11 @@ __debug_init(void)
+    fd_mesa_debug = debug_get_option_fd_mesa_debug();
+ 
+ #ifdef _WIN32
+-   /* d3dkmt: GMEM (tiled) tren KMD Qualcomm/Windows lam GPU treo ngau nhien;
+-    * mac dinh sysmem, FD_D3DKMT_GMEM=1 de bat lai. Dat o day (truoc
++   /* d3dkmt: GMEM mac dinh (pass GMEM luon co HW binning, xem fd5_gmem.c
++    * use_hw_binning); FD_D3DKMT_GMEM=0 de ep sysmem. Dat o day (truoc
+     * ir3_screen_init) de compiler biet khong can bien the binning.
+     */
+-   if (!debug_get_bool_option("FD_D3DKMT_GMEM", false))
++   if (!debug_get_bool_option("FD_D3DKMT_GMEM", true))
+       fd_mesa_debug |= FD_DBG_SYSMEM;
+ #endif
+ 
+diff --git a/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c b/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c
+index fac096b..b5e6fd5 100644
+--- a/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c
++++ b/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c
+@@ -65,11 +65,11 @@ fd_d3dkmt_screen_create(const struct pipe_screen_config *config)
+ 
+    struct pipe_screen *screen = fd_screen_create_dev(dev, config, NULL);
+ 
+-   /* GMEM (tiled) tren KMD Qualcomm/Windows lam GPU treo ngau nhien (dEQP
+-    * color_clear, 2026-11-18/19); bypass (sysmem) on dinh. Mac dinh sysmem,
+-    * FD_D3DKMT_GMEM=1 de bat lai GMEM.
++   /* GMEM mac dinh. Pass GMEM khong HW binning lam GPU treo ngau nhien tren
++    * KMD Qualcomm (dEQP color_clear 7/16) -> fd5 luon bat HW binning tren
++    * Windows (0/16). FD_D3DKMT_GMEM=0 de ep sysmem.
+     */
+-   if (screen && !debug_get_bool_option("FD_D3DKMT_GMEM", false))
++   if (screen && !debug_get_bool_option("FD_D3DKMT_GMEM", true))
+       fd_mesa_debug |= FD_DBG_SYSMEM;
+ 
+    return screen;
+-- 
+2.35.1.windows.2
+

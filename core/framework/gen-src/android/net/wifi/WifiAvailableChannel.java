@@ -4,7 +4,7 @@ package android.net.wifi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiAvailableChannel implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.WifiAvailableChannel.class);
     public static final int FILTER_CELLULAR_COEXISTENCE = 1;
     public static final int FILTER_CONCURRENCY = 2;
     public static final int FILTER_NAN_INSTANT_MODE = 4;
@@ -22,6 +22,6 @@ public final class WifiAvailableChannel implements android.os.Parcelable {
     public int getChannelWidth() { return (meglerProps.get("ChannelWidth") instanceof Integer ? (Integer) meglerProps.get("ChannelWidth") : 0); }
     public int getFrequencyMhz() { return (meglerProps.get("FrequencyMhz") instanceof Integer ? (Integer) meglerProps.get("FrequencyMhz") : 0); }
     public int getOperationalModes() { return (meglerProps.get("OperationalModes") instanceof Integer ? (Integer) meglerProps.get("OperationalModes") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     WifiAvailableChannel() { this((int) 0, (int) 0); }
 }

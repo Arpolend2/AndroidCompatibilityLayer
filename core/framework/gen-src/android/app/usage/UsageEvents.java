@@ -4,7 +4,7 @@ package android.app.usage;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UsageEvents implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.usage.UsageEvents.class);
     public static final int HIDE_LOCUS_EVENTS = 8;
     public static final int HIDE_SHORTCUT_EVENTS = 2;
     public static final java.lang.String INSTANT_APP_CLASS_NAME = "android.instant_class";
@@ -20,7 +20,7 @@ public final class UsageEvents implements android.os.Parcelable {
     public boolean getNextEvent(android.app.usage.UsageEvents.Event p0) { return false; }
     public boolean hasNextEvent() { return false; }
     public void resetToStart() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     UsageEvents() { this((android.os.Parcel) null); }
     public static final class Event {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

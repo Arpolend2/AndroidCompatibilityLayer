@@ -4,13 +4,13 @@ package android.hardware.biometrics;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PromptVerticalListContentView implements android.hardware.biometrics.PromptContentViewParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.biometrics.PromptVerticalListContentView.class);
     public static int getMaxEachItemCharacterNumber() { return 0; }
     public static int getMaxItemCount() { return 0; }
     public int describeContents() { return 0; }
     public java.lang.String getDescription() { return (java.lang.String) meglerProps.get("Description"); }
     public java.util.List getListItems() { return (meglerProps.get("ListItems") != null ? (java.util.List) meglerProps.get("ListItems") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PromptVerticalListContentView() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,7 +4,7 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextBoundsInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.TextBoundsInfo.class);
     public static final int FLAG_CHARACTER_LINEFEED = 2;
     public static final int FLAG_CHARACTER_PUNCTUATION = 4;
     public static final int FLAG_CHARACTER_WHITESPACE = 1;
@@ -23,7 +23,7 @@ public final class TextBoundsInfo implements android.os.Parcelable {
     public int getStartIndex() { return (meglerProps.get("StartIndex") instanceof Integer ? (Integer) meglerProps.get("StartIndex") : 0); }
     public android.text.SegmentFinder getWordSegmentFinder() { return (android.text.SegmentFinder) meglerProps.get("WordSegmentFinder"); }
     public android.os.Bundle toBundle() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextBoundsInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

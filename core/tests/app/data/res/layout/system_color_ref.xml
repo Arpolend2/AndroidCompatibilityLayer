@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Main's step "system-colors": a view whose background is a colour of the platform's by its number. The step changes the
+     number to that of system_accent1_100, as an app built for Android 12 names it (this app's SDK has not the name). -->
+<View xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="10px"
+    android:layout_height="10px"
+    android:background="@android:color/holo_purple" />

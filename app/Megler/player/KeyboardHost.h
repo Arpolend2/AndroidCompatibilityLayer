@@ -1,5 +1,5 @@
 // The touch keyboard for a Java app's text fields: megler_keyboard_host
-// (core/include/megler.h), whose two calls arrive on the app's own main thread
+// (core/include/megler.h), whose show and hide calls arrive on the app's own main thread
 // and must return at once, handed over to the UI thread, where the player's
 // screen has the means to bring Windows' keyboard up (ui/PlayerScreen.cpp:
 // a text box nobody sees, which is what Windows gives a keyboard to).
@@ -37,6 +37,8 @@ private:
 
     static void showThunk(void* user, int kind, int flags, int enter);
     static void hideThunk(void* user);
+    static void writeClipboard(void* user, const uint16_t* text, int length);
+    static void readClipboard(void* user, megler_clipboard_result result, void* context);
     void post(std::function<void()> work);
 
     std::mutex mutex_; // everything below

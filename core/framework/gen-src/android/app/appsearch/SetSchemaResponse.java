@@ -4,12 +4,12 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class SetSchemaResponse extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SetSchemaResponse.class);
     public java.util.Set getDeletedTypes() { return (meglerProps.get("DeletedTypes") != null ? (java.util.Set) meglerProps.get("DeletedTypes") : new java.util.HashSet()); }
     public java.util.Set getIncompatibleTypes() { return (meglerProps.get("IncompatibleTypes") != null ? (java.util.Set) meglerProps.get("IncompatibleTypes") : new java.util.HashSet()); }
     public java.util.Set getMigratedTypes() { return (meglerProps.get("MigratedTypes") != null ? (java.util.Set) meglerProps.get("MigratedTypes") : new java.util.HashSet()); }
     public java.util.List getMigrationFailures() { return (meglerProps.get("MigrationFailures") != null ? (java.util.List) meglerProps.get("MigrationFailures") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SetSchemaResponse() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -27,13 +27,13 @@ public abstract class SetSchemaResponse extends android.app.appsearch.safeparcel
     }
     public static abstract class MigrationFailure extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SetSchemaResponse.MigrationFailure.class);
         public MigrationFailure(java.lang.String p0, java.lang.String p1, java.lang.String p2, android.app.appsearch.AppSearchResult p3) { super(); }
         public android.app.appsearch.AppSearchResult getAppSearchResult() { return (android.app.appsearch.AppSearchResult) meglerProps.get("AppSearchResult"); }
         public java.lang.String getDocumentId() { return (java.lang.String) meglerProps.get("DocumentId"); }
         public java.lang.String getNamespace() { return (java.lang.String) meglerProps.get("Namespace"); }
         public java.lang.String getSchemaType() { return (java.lang.String) meglerProps.get("SchemaType"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         MigrationFailure() { this((java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (android.app.appsearch.AppSearchResult) null); }
     }
 }

@@ -92,8 +92,18 @@
 #include "megler.h"
 #include "player/GfxHost.h"
 
+#if MG_MOBILE_GRAPHICS
 #include <atomic>
 #include <functional>
+#else
+#include <d2d1_1.h>
+#include <d3d11_1.h>
+#include <dxgi1_3.h>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#endif
 #include <mutex>
 #include <string>
 #include <vector>
@@ -126,6 +136,25 @@ public:
 
     /// UI thread: the panel's size in DIPs, at first and whenever it changes.
     void setPanelSize(float width, float height);
+#if MG_MOBILE_GRAPHICS
+    // Xbox lifecycle calls are inert on the phone.
+    void retryPanelPresent() {}
+    void setPresentationPaused(bool) {}
+    void trimOwnDevice() {}
+    void detachPanel() {}
+    void logXboxStartupStats() {}
+#else
+    /// UI thread: retry a resize that raced with the app's last frame.
+    void retryPanelPresent();
+    /// Pause swap-chain presentation during Xbox visibility and suspension transitions.
+    void setPresentationPaused(bool paused);
+    /// Release temporary driver allocations for the shell-owned device during suspension.
+    void trimOwnDevice();
+    /// Stop presentation and release the panel's swap chain on its UI thread. Callable from any thread.
+    void detachPanel();
+    /// Delayed startup diagnostics for views drawn on GfxHost's device.
+    void logXboxStartupStats();
+#endif
 
     /// The surface the app draws to, in pixels: megler_run_config's until the
     /// app has made its window surface, then that one's.
@@ -189,10 +218,24 @@ private:
     // All on the app's render thread.
     bool attach(ID3D11Device* device);
     bool createSwapChain(unsigned width, unsigned height);
+#if MG_MOBILE_GRAPHICS
     ID3D11Texture2D* acquire(int width, int height);
     /// The target to the back buffer, and Present. What Present said; S_FALSE when there was nothing to present with, and
     /// then why in `notPresented`.
     HRESULT presentFrame(const char** notPresented = nullptr);
+#else
+    HRESULT bindSwapChainToPanel(const winrt::com_ptr<IDXGISwapChain1>& chain, std::string* onPanel = nullptr);
+    ID3D11Texture2D* acquire(int width, int height);
+    /// The target to the back buffer, and Present. What Present said; S_FALSE when there was nothing to present with, and
+    /// then why in `notPresented`.
+    HRESULT presentFrame(const char** notPresented = nullptr);
+    HRESULT copyToBackBuffer();
+    bool noteDeviceLoss(HRESULT hr, const char* operation);
+    HRESULT submitFrame(UINT interval, UINT flags = 0);
+    HRESULT prepareXboxCopy();
+    void resetXboxCopy();
+    HRESULT copyXboxFrame();
+#endif
     /// A picture came the way `way` says (counted: pictures()); the first is kept (firstPicture).
     void came(Way way, int width, int height);
     /// The window tried to show the picture that came last, and Present said `result` (S_FALSE: not presented, `why`):
@@ -204,13 +247,19 @@ private:
     /// After a Present that went: the counts, the frame sample, and every five seconds a line in the log. `direct`: the
     /// picture was drawn straight into the back buffer; else copied there, taking `copyTicks`.
     void afterPresent(bool direct, uint64_t copyTicks, uint64_t presentTicks);
-    /// Before a Present: whether the graphics processor has finished the picture before (counted), and after it the marker
-    /// for the next one to ask about (markShown).
+    /// Before a Present: whether the graphics processor has finished the picture before (counted), and then the marker
+    /// for the next one to ask about (markShown), which the Present hands over with the picture.
     void checkGpu();
+    /// A Present failed with `hr`: where that says the device is lost, GfxHost is told of its own device, and this class's
+    /// own is made again for the next picture (checkDevice).
+    void deviceFailed(HRESULT hr);
     void markShown();
     /// From `from`, or the target when null.
     void writeScreenshot(const std::wstring& path, ID3D11Texture2D* from = nullptr);
     void applyTransform();
+#if !MG_MOBILE_GRAPHICS
+    void replayResizeAfterFrame();
+#endif
     void describe();
 
     // A Java app's pictures (present_pixels): on the app's main thread, or
@@ -224,6 +273,7 @@ private:
     void writePixelsShot(const std::wstring& path);
     // ... and those GfxHost draws on the graphics processor (gfxWindow), on the thread that draws them.
     static ID3D11Texture2D* gfxTarget(void* user, int width, int height);
+#if MG_MOBILE_GRAPHICS
     static void gfxShow(void* user);
     static ID3D11Texture2D* gfxBack(void* user, int width, int height, int* age);
     static void gfxShowBack(void* user);
@@ -231,8 +281,12 @@ private:
     void showTarget();
     ID3D11Texture2D* backTarget(int width, int height, int* age);
     void showBackBuffer();
-    /// The device was GfxHost's and is lost: everything made on it goes, and the next picture makes a device of this class's own.
-    void leaveLostDevice();
+    /// Before a Java app's picture: the device its swap chain is on let go of where it is gone -- GfxHost's lost, or replaced by
+    /// a new one (GfxHost::deviceGeneration), or this class's own lost (a Present said so) -- for the picture to make one again.
+    void checkDevice();
+    /// Everything made on the device goes (`line` says why, in the log), and the next picture makes a device again
+    /// (makeOwnDevice): GfxHost's where it draws on the graphics processor, else one of this class's own.
+    void leaveDevice(const char* line);
     struct DeviceLock;
 
     winrt::Windows::UI::Xaml::Controls::SwapChainPanel panel_{nullptr};
@@ -251,6 +305,55 @@ private:
     // Written on the UI thread, read on the render thread.
     std::atomic<float> panelWidth_{0}, panelHeight_{0};
     std::atomic<bool> transformDirty_{true};
+#else
+    static void gfxShow(void* user, ID3D11Texture2D* texture);
+    static ID3D11Texture2D* gfxBack(void* user, int width, int height, int* age);
+    static void gfxShowBack(void* user);
+    ID3D11Texture2D* pictureTarget(int width, int height);
+    void showTarget(ID3D11Texture2D* texture);
+    ID3D11Texture2D* backTarget(int width, int height, int* age);
+    void showBackBuffer();
+    /// The device was GfxHost's and is lost (or GfxHost's was made again after a loss), or this class's own is lost: everything
+    /// made on it goes, and the next picture makes a device again. `backToDrawing`: also when GfxHost draws on the graphics
+    /// processor again while the pictures are on a device of this class's own.
+    void recoverWindowDevice(bool backToDrawing = false);
+    void setOwnTrimDevice(winrt::com_ptr<IDXGIDevice3> device);
+    struct DeviceLock;
+
+    winrt::Windows::UI::Xaml::Controls::SwapChainPanel panel_{nullptr};
+    winrt::Windows::UI::Core::CoreDispatcher dispatcher_{nullptr};
+    struct PanelLifetime {
+        std::atomic<bool> closing{false};
+        bool detached = false; // panel UI thread only
+    };
+    // Dispatcher callbacks may outlive the host.
+    std::shared_ptr<PanelLifetime> panelLifetime_ = std::make_shared<PanelLifetime>();
+
+    // Suspension can take this snapshot without waiting for a resize or a panel callback.
+    std::mutex trimDeviceMutex_;
+    winrt::com_ptr<IDXGIDevice3> ownTrimDevice_;
+    winrt::com_ptr<ID3D11Device> device_;
+    winrt::com_ptr<ID3D11DeviceContext> context_;
+    winrt::com_ptr<IDXGISwapChain1> swapChain_;
+    winrt::com_ptr<IDXGISwapChain2> swapChain2_;
+    winrt::com_ptr<ID3D11Texture2D> backBuffer_;
+    winrt::com_ptr<ID3D11Texture2D> target_;
+    winrt::com_ptr<ID3D11Texture2D> angleTarget_; // Keeps the borrowed acquire_target result alive until release_target or replacement.
+    winrt::com_ptr<ID2D1DeviceContext> xboxCopyContext_;
+    winrt::com_ptr<ID3DDeviceContextState> xboxCopyState_;
+    winrt::com_ptr<ID2D1Bitmap1> xboxCopyInput_;
+    winrt::com_ptr<ID2D1Bitmap1> xboxCopyOutput_;
+    HRESULT lastCopyError_ = S_OK;
+    D3D_FEATURE_LEVEL featureLevel_ = D3D_FEATURE_LEVEL_9_1;
+    unsigned bufferWidth_ = 0, bufferHeight_ = 0;
+    HRESULT lastPresentError_ = S_OK;
+    HRESULT deviceRemoved_ = S_OK;   // guarded by pixelsMutex_
+
+    // Written together on the UI thread and read under descriptionMutex_.
+    float panelWidth_ = 0, panelHeight_ = 0;
+    std::atomic<bool> transformDirty_{true};
+    std::atomic<bool> presentationPaused_{false};
+#endif
 
     std::atomic<int> surfaceWidth_, surfaceHeight_;
     std::atomic<uint32_t> presented_{0};
@@ -282,15 +385,23 @@ private:
 
     /// Whose device it is, for the log: ANGLE's, or this class's own. (Read by state(), on the UI thread.)
     std::atomic<const char*> deviceOwner_{"ANGLE's"};
+#if MG_MOBILE_GRAPHICS
     // A Java app's pictures. pixelsMutex_ guards the device context while
     // pictures are shown through it; a game never takes it.
     std::mutex pixelsMutex_;
+#else
+    // Serializes host callbacks and panel replay. Producers can draw into the target outside this lock.
+    std::mutex pixelsMutex_;
+    bool targetReadyForReplay_ = false;    // only a completed compositor frame or pixel upload can be replayed
+#endif
     std::atomic<bool> showsPixels_{false}; // the device is this class's own and a picture has been shown
     int ownDeviceState_ = 0;                // 0 not tried, 1 made, -1 cannot be
     std::vector<uint8_t> flipped_;          // the picture, bottom row first: what goes into the target texture
     int flippedWidth_ = 0, flippedHeight_ = 0;
     bool flippedStale_ = false;             // GfxHost drew into the texture since: flipped_ is not the picture any more
     bool sharedDevice_ = false;             // the device is GfxHost's: its context is used under Direct2D's lock
+    unsigned gfxGeneration_ = 0;            // ... and which of GfxHost's (GfxHost::deviceGeneration)
+    std::atomic<bool> deviceGone_{false};   // a Present on this class's own device said the device was lost
     uint64_t picturesDropped_ = 0;
 
     // GfxHost's pictures straight into the back buffer (backTarget).

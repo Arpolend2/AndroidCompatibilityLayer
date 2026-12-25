@@ -4,7 +4,7 @@ package android.health.connect.changelog;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ChangeLogsResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.health.connect.changelog.ChangeLogsResponse.class);
     public ChangeLogsResponse(android.health.connect.aidl.RecordsParcel p0, java.util.List p1, java.lang.String p2, boolean p3) {}
     public ChangeLogsResponse(java.util.List p0, java.util.List p1, java.util.List p2, java.util.List p3, java.lang.String p4, boolean p5) {}
     public int describeContents() { return 0; }
@@ -14,7 +14,7 @@ public final class ChangeLogsResponse implements android.os.Parcelable {
     public java.util.List getUpsertedMedicalResources() { return (meglerProps.get("UpsertedMedicalResources") != null ? (java.util.List) meglerProps.get("UpsertedMedicalResources") : new java.util.ArrayList()); }
     public java.util.List getUpsertedRecords() { return (meglerProps.get("UpsertedRecords") != null ? (java.util.List) meglerProps.get("UpsertedRecords") : new java.util.ArrayList()); }
     public boolean hasMorePages() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ChangeLogsResponse() { this((android.health.connect.aidl.RecordsParcel) null, (java.util.List) null, (java.lang.String) null, (boolean) false); }
     public static final class DeletedLog {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

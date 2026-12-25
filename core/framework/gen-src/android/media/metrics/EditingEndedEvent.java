@@ -4,7 +4,7 @@ package android.media.metrics;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class EditingEndedEvent extends android.media.metrics.Event implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.metrics.EditingEndedEvent.class);
     public static final int ERROR_CODE_AUDIO_PROCESSING_FAILED = 18;
     public static final int ERROR_CODE_DECODER_INIT_FAILED = 11;
     public static final int ERROR_CODE_DECODING_FAILED = 12;
@@ -48,7 +48,7 @@ public final class EditingEndedEvent extends android.media.metrics.Event impleme
     public long getOperationTypes() { return (meglerProps.get("OperationTypes") instanceof Long ? (Long) meglerProps.get("OperationTypes") : 0L); }
     public android.media.metrics.MediaItemInfo getOutputMediaItemInfo() { return (android.media.metrics.MediaItemInfo) meglerProps.get("OutputMediaItemInfo"); }
     public long getTimeSinceCreatedMillis() { return (meglerProps.get("TimeSinceCreatedMillis") instanceof Long ? (Long) meglerProps.get("TimeSinceCreatedMillis") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected EditingEndedEvent() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

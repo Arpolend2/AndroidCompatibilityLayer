@@ -4,7 +4,7 @@ package android.net.wifi.p2p;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WifiP2pConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.p2p.WifiP2pConfig.class);
     public static final int GROUP_CLIENT_IP_PROVISIONING_MODE_IPV4_DHCP = 0;
     public static final int GROUP_CLIENT_IP_PROVISIONING_MODE_IPV6_LINK_LOCAL = 1;
     public static final int GROUP_OWNER_BAND_2GHZ = 1;
@@ -46,7 +46,7 @@ public class WifiP2pConfig implements android.os.Parcelable {
     public boolean isJoinExistingGroup() { return (meglerProps.get("JoinExistingGroup") instanceof Boolean ? (Boolean) meglerProps.get("JoinExistingGroup") : false); }
     public void setGroupOwnerVersion(int p0) { meglerProps.put("GroupOwnerVersion", Integer.valueOf(p0)); }
     public void setVendorData(java.util.List p0) { meglerProps.put("VendorData", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

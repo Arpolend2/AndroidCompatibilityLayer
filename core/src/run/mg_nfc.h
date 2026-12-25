@@ -11,11 +11,10 @@
 #include "../../include/megler.h"
 #include "../mg_base.h"
 
-/* The run's controller (mg_run.c), or NULL for none: what was there before is forgotten. */
-void mg_nfc_set_host(const megler_nfc_host *host);
+/* Start with the run's controller and manifest permission. */
+void mg_nfc_start(const megler_nfc_host *host, bool allowed);
 /* The app has ended: tags no longer read, what waits dropped, every transceive waiting failed. */
 void mg_nfc_end(void);
-void mg_nfc_set_allowed(bool allowed);
 bool mg_nfc_allowed(void);
 bool mg_nfc_alive(void);
 

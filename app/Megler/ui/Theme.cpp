@@ -413,6 +413,52 @@ StackPanel hstack(double spacing) {
     return s;
 }
 
+namespace {
+
+/// A row that goes on to a next line where its children are wider than it has room for (flow).
+struct FlowPanel : PanelT<FlowPanel> {
+    double spacing = 0;
+
+    winrt::Windows::Foundation::Size MeasureOverride(winrt::Windows::Foundation::Size const& available) {
+        float x = 0, y = 0, line = 0, widest = 0;
+        for (auto const& child : Children()) {
+            child.Measure(available);
+            const auto d = child.DesiredSize();
+            if (x > 0 && x + d.Width > available.Width) {
+                y += line;
+                x = line = 0;
+            }
+            widest = std::max(widest, x + d.Width);
+            x += d.Width + float(spacing);
+            line = std::max(line, d.Height);
+        }
+        return {widest, y + line};
+    }
+
+    winrt::Windows::Foundation::Size ArrangeOverride(winrt::Windows::Foundation::Size const& size) {
+        float x = 0, y = 0, line = 0;
+        for (auto const& child : Children()) {
+            const auto d = child.DesiredSize();
+            if (x > 0 && x + d.Width > size.Width) {
+                y += line;
+                x = line = 0;
+            }
+            child.Arrange({x, y, d.Width, d.Height});
+            x += d.Width + float(spacing);
+            line = std::max(line, d.Height);
+        }
+        return size;
+    }
+};
+
+} // namespace
+
+Panel flow(double spacing) {
+    auto panel = winrt::make_self<FlowPanel>();
+    panel->spacing = spacing;
+    return panel.as<Panel>();
+}
+
 Border card(UIElement const& content, double cornerRadius, double padding) {
     Border b;
     b.Child(content);
@@ -763,6 +809,8 @@ void add(StackPanel const& stack, UIElement const& child) {
     }
     stack.Children().Append(child);
 }
+
+void add(Panel const& panel, UIElement const& child) { panel.Children().Append(child); }
 
 void setVisible(UIElement const& element, bool visible) {
     if (element) element.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);

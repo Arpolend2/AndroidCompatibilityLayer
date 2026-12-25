@@ -4,7 +4,7 @@ package android.adservices.common;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdSelectionSignals implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.common.AdSelectionSignals.class);
     public static android.adservices.common.AdSelectionSignals EMPTY;
     public static android.adservices.common.AdSelectionSignals fromString(java.lang.String p0) { return new AdSelectionSignals(); }
     public static android.adservices.common.AdSelectionSignals fromString(java.lang.String p0, boolean p1) { return new AdSelectionSignals(); }
@@ -12,6 +12,6 @@ public final class AdSelectionSignals implements android.os.Parcelable {
     public boolean containsDataVersion() { return false; }
     public int describeContents() { return 0; }
     public int getSizeInBytes() { return (meglerProps.get("SizeInBytes") instanceof Integer ? (Integer) meglerProps.get("SizeInBytes") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdSelectionSignals() {}
 }

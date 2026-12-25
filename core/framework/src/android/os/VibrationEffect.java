@@ -69,7 +69,7 @@ public abstract class VibrationEffect implements Parcelable {
     }
     public static final class Composed extends android.os.VibrationEffect {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.VibrationEffect.Composed.class);
         public Composed(java.util.List p0, int p1) { super(); }
         public android.os.VibrationEffect.Composed applyAdaptiveScale(float p0) { return this; }
         public android.os.VibrationEffect applyEffectStrength(int p0) { return null; }
@@ -88,7 +88,7 @@ public abstract class VibrationEffect implements Parcelable {
         public android.os.VibrationEffect.Composed scaleLinearly(float p0) { return this; }
         public java.lang.String toDebugString() { return null; }
         public void validate() {}
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         Composed() { this((java.util.List) null, (int) 0); }
     }
     public interface Transformation {
@@ -96,7 +96,7 @@ public abstract class VibrationEffect implements Parcelable {
     }
     public static final class VendorEffect extends android.os.VibrationEffect {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.VibrationEffect.VendorEffect.class);
         public static final float DEFAULT_SCALE = 1.0f;
         public static final int DEFAULT_STRENGTH = 1;
         public VendorEffect(android.os.PersistableBundle p0, int p1, float p2, float p3) { super(); }
@@ -118,7 +118,7 @@ public abstract class VibrationEffect implements Parcelable {
         public android.os.VibrationEffect scaleLinearly(float p0) { return null; }
         public java.lang.String toDebugString() { return null; }
         public void validate() {}
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         VendorEffect() { this((android.os.PersistableBundle) null, (int) 0, (float) 0f, (float) 0f); }
     }
     public static class VibrationParameter {

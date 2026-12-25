@@ -4,12 +4,12 @@ package android.security;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AppUriAuthenticationPolicy implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.security.AppUriAuthenticationPolicy.class);
     public static android.security.AppUriAuthenticationPolicy readFromXml(org.xmlpull.v1.XmlPullParser p0) { return new AppUriAuthenticationPolicy(); }
     public int describeContents() { return 0; }
     public java.util.Set getAliases() { return (meglerProps.get("Aliases") != null ? (java.util.Set) meglerProps.get("Aliases") : new java.util.HashSet()); }
     public java.util.Map getAppAndUriMappings() { return (meglerProps.get("AppAndUriMappings") != null ? (java.util.Map) meglerProps.get("AppAndUriMappings") : new java.util.HashMap()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public void writeToXml(org.xmlpull.v1.XmlSerializer p0) {}
     protected AppUriAuthenticationPolicy() {}
     public static final class Builder {

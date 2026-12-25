@@ -4,7 +4,7 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TranslationResponseValue implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.TranslationResponseValue.class);
     public static final java.lang.String EXTRA_DEFINITIONS = "android.view.translation.extra.DEFINITIONS";
     public static final int STATUS_ERROR = 1;
     public static int STATUS_SUCCESS;
@@ -15,7 +15,7 @@ public final class TranslationResponseValue implements android.os.Parcelable {
     public int getStatusCode() { return (meglerProps.get("StatusCode") instanceof Integer ? (Integer) meglerProps.get("StatusCode") : 0); }
     public java.lang.CharSequence getText() { return (java.lang.CharSequence) meglerProps.get("Text"); }
     public java.lang.CharSequence getTransliteration() { return (java.lang.CharSequence) meglerProps.get("Transliteration"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TranslationResponseValue() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

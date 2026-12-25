@@ -3,12 +3,16 @@
 #include "ui/Ota.h"
 
 #include "shell/AppPackage.h"
+#include "shell/ExtendedExecution.h"
 #include "shell/Files.h"
+#include "shell/HttpRange.h"
+#include "shell/OwnDelta.h"
 #include "shell/OwnUpdate.h"
 #include "shell/Platform.h"
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
 
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
@@ -21,6 +25,7 @@
 
 namespace megler::app::ui::ota {
 
+using i18n::t;
 using namespace winrt;
 using namespace winrt::Windows::Data::Json;
 using namespace winrt::Windows::Foundation;
@@ -30,8 +35,9 @@ using namespace winrt::Windows::Web::Http;
 namespace {
 
 constexpr const wchar_t* releasesUrl = L"https://api.github.com/repos/Computershik73/megler-w10m/releases?per_page=30";
-/// GitHub is asked at most this often at start (its API answers 60 asks an hour from one address without a sign-in).
-constexpr int64_t askEverySeconds = 6 * 3600;
+/// GitHub is asked at most this often, at start and while Megler is open (its API answers 60 asks an hour from one address
+/// without a sign-in). Six hours kept a release from most people for half a day.
+constexpr int64_t askEverySeconds = 3600;
 /// Room for Windows to install the package once it is here, besides the package itself.
 constexpr uint64_t installRoom = uint64_t(1200) << 20;
 /// A newer Megler fetched with the browser: Pictures\Megler is looked in for its file this long from Download or Copy
@@ -57,6 +63,7 @@ bool gAskNow = false;           // Check Now: ask at the next poll, and offer ev
 bool gForced = false;           // ... the ask under way is one of those
 bool gTidied = false;
 std::atomic<uint64_t> gGot{0}, gTotal{0};
+std::atomic<uint64_t> gFull{0}, gWritten{0}; // a partial download (shell/OwnDelta.h): the package's size, and how much of it is written
 std::atomic<bool> gStop{false}; // the dialog's Stop: the download under way ends at its worker's next look
 bool gGaveWay = false;          // ... ended so for the browser's download of it (awaitFile), not by Stop
 std::mutex gSpeedMutex;
@@ -142,7 +149,7 @@ std::string versionOf(const std::string& tag) {
 bool browserRoute() { return !platform::isXbox(); }
 
 /// Settings' line while a file fetched with the browser is waited for.
-std::string waitingLine(const std::string& version) { return "Megler " + version + ": waiting for its file in Pictures\\Megler"; }
+std::string waitingLine(const std::string& version) { return t("ota.waiting", {{"version", version}}); }
 
 /// LocalState\update-browser.txt: the Megler fetched with the browser -- its version, its package's name, size and direct
 /// link, a line each --, and when Download or Copy Link was pressed (seconds since 1970; 0 not yet). It outlives this
@@ -304,19 +311,19 @@ void ask() {
     std::lock_guard<std::mutex> lock(gMutex);
     if (!error.empty()) {
         shellLog::write("ota: " + error);
-        gSummary = error + ", at " + clock();
+        gSummary = t("ota.summary.failed", {{"why", error}, {"time", clock()}});
         gStep = Step::idle;
         return;
     }
     if (!newer && !again) {
         shellLog::write("ota: the newest Megler on GitHub for " + suffix + " is " + (found ? found->version : std::string("none")) + "; this is " + current);
-        gSummary = "Megler " + current + " is the newest for " + suffix + ", asked GitHub at " + clock();
+        gSummary = t("ota.summary.newest", {{"version", current}, {"suffix", suffix}, {"time", clock()}});
         gStep = Step::idle;
         return;
     }
     shellLog::write(format("ota: Megler %s is on GitHub for %s (%s, %s%s); this is %s", found->version.c_str(), suffix.c_str(), found->file.c_str(),
                            formattedByteCount(found->size).c_str(), found->sha256.empty() ? ", no SHA-256 said" : "", current.c_str()));
-    gSummary = "Megler " + found->version + " is on GitHub, " + formattedByteCount(found->size) + " for " + suffix;
+    gSummary = t("ota.summary.found", {{"version", found->version}, {"size", formattedByteCount(found->size)}, {"suffix", suffix}});
     gFound = found;
     gStep = Step::found;
 }
@@ -345,66 +352,59 @@ void came(uint64_t got) {
     gSpeed.add(GetTickCount64(), got);
 }
 
+/// One GET of `url`'s bytes `from` to `last` (inclusive; UINT64_MAX: to the end), one range a request (GitHub's CDN refuses
+/// several, and a suffix range), each piece to `sink` (false from it stops): true once the range came whole and was the one
+/// asked (shell/HttpRange.h, httpRange::get). False with no `error` where Stop was said or `sink` stopped it. No retries and no
+/// waits of its own: a caller that wants them makes them. `total` is the file's size where the answer says it, else 0.
+bool getRange(const std::string& url, uint64_t from, uint64_t last, const std::function<bool(const uint8_t*, uint32_t)>& sink,
+              uint64_t& total, std::string& error) {
+    httpRange::Client client{userAgent(), [] { return gStop.load(); }};
+    int status = 0;
+    return httpRange::get(client, url, from, last, sink, total, status, error) == httpRange::Got::ok;
+}
+
 /// A file downloaded into `path` (a worker thread), as it comes: its size and SHA-256 checked against GitHub's. `counted`:
 /// the package itself, whose bytes the screens count (not Megler.cer after it, which set the count back to its 800 bytes).
-/// False with no `error` where Stop was said. What had come of a download that failed or was stopped is not kept.
+/// False with no `error` where Stop was said. What had come is kept in `path`.part, and the download goes on from there with
+/// a Range (shell/HttpRange.h): after a connection that broke off (asked again five times in a row where nothing comes), and
+/// at a later start or check (tidy keeps the .part of a Megler newer than this one), instead of all of it again (issue #105).
+/// A file that is whole but not GitHub's SHA-256 after going on from a .part is fetched once more from its start.
 bool fetch(const std::string& url, const std::wstring& path, uint64_t size, const std::string& sha256, bool counted, std::string& error) {
     const std::wstring part = path + L".part";
-    struct Leftover {
-        std::wstring path;
-        bool keep = false;
-        ~Leftover() {
-            if (!keep) files::remove(path);
+    httpRange::Client client{userAgent(), [] { return gStop.load(); }};
+    auto progress = [counted](uint64_t got) {
+        if (!counted) return;
+        // (Started over: the speed is measured anew, not from what had been counted.)
+        if (got < gGot) {
+            std::lock_guard<std::mutex> lock(gSpeedMutex);
+            gSpeed.reset();
         }
-    } leftover{part};
-    try {
-        HttpClient client = uncachedClient();
-        client.DefaultRequestHeaders().UserAgent().TryParseAdd(widen(userAgent()));
-        auto asked = client.GetAsync(Uri(widen(url)), HttpCompletionOption::ResponseHeadersRead);
-        if (!waitFor(asked)) return false;
-        HttpResponseMessage response = asked.GetResults();
-        if (!response.IsSuccessStatusCode()) {
-            error = format("GitHub answered %d for the file", int(response.StatusCode()));
+        came(got);
+    };
+    for (int pass = 0;; pass++) {
+        const httpRange::Download d = httpRange::download(client, url, part, size, 5, progress);
+        if (d.outcome == httpRange::Got::stopped) {
+            shellLog::write(format("ota: %s stopped at %s, kept for later", narrow(part).c_str(), formattedByteCount(d.got).c_str()));
             return false;
         }
-        auto opening = response.Content().ReadAsInputStreamAsync();
-        if (!waitFor(opening)) return false;
-        IInputStream input = opening.GetResults();
-        auto hash = winrt::Windows::Security::Cryptography::Core::HashAlgorithmProvider::OpenAlgorithm(
-                        winrt::Windows::Security::Cryptography::Core::HashAlgorithmNames::Sha256())
-                        .CreateHash();
-        uint64_t got = 0;
-        if (counted) came(0);
-        {
-            file_handle out{CreateFile2(part.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr)};
-            if (!out) {
-                error = format("%s could not be made (error %lu)", narrow(part).c_str(), GetLastError());
-                return false;
-            }
-            Buffer buffer(1u << 20);
-            for (;;) {
-                auto reading = input.ReadAsync(buffer, buffer.Capacity(), InputStreamOptions::Partial);
-                if (!waitFor(reading)) return false;
-                IBuffer chunk = reading.GetResults();
-                const uint32_t n = chunk.Length();
-                if (!n) break;
-                DWORD written = 0;
-                if (!WriteFile(out.get(), chunk.data(), n, &written, nullptr) || written != n) {
-                    error = format("the file could not be written (error %lu: is the %s full?)", GetLastError(), device());
-                    return false;
-                }
-                hash.Append(chunk);
-                got += n;
-                if (counted) came(got);
-            }
-        }
-        if (size && got != size) {
-            error = format("the file came short: %s of %s", formattedByteCount(got).c_str(), formattedByteCount(size).c_str());
+        if (d.outcome != httpRange::Got::ok) {
+            error = d.error;
+            if (d.got) shellLog::write(format("ota: %s keeps %s for the next try", narrow(part).c_str(), formattedByteCount(d.got).c_str()));
             return false;
         }
-        const std::string sum = narrow(winrt::Windows::Security::Cryptography::CryptographicBuffer::EncodeToHexString(hash.GetValueAndReset()));
-        if (!sha256.empty() && _stricmp(sum.c_str(), sha256.c_str()) != 0) {
-            error = "the file's SHA-256 is " + sum + ", not GitHub's " + sha256;
+        if (size && d.got != size) {
+            error = format("the file came short: %s of %s", formattedByteCount(d.got).c_str(), formattedByteCount(size).c_str());
+            files::remove(part);
+            return false;
+        }
+        if (!sha256.empty() && _stricmp(d.sha256.c_str(), sha256.c_str()) != 0) {
+            files::remove(part);
+            if (d.resumedAt && pass == 0) {
+                shellLog::write(format("ota: %s went on from %s, and its SHA-256 is %s, not GitHub's: fetched again from its start",
+                                       narrow(part).c_str(), formattedByteCount(d.resumedAt).c_str(), d.sha256.c_str()));
+                continue;
+            }
+            error = "the file's SHA-256 is " + d.sha256 + ", not GitHub's " + sha256;
             return false;
         }
         files::remove(path);
@@ -412,67 +412,269 @@ bool fetch(const std::string& url, const std::wstring& path, uint64_t size, cons
             error = "the file could not be put in its place";
             return false;
         }
-        leftover.keep = true;
-        shellLog::write(format("ota: %s downloaded, %s, SHA-256 %s%s", narrow(path).c_str(), formattedByteCount(got).c_str(), sum.c_str(),
-                               sha256.empty() ? " (GitHub said none)" : ", as GitHub says"));
+        shellLog::write(format("ota: %s downloaded, %s, SHA-256 %s%s%s", narrow(path).c_str(), formattedByteCount(d.got).c_str(),
+                               d.sha256.c_str(), sha256.empty() ? " (GitHub said none)" : ", as GitHub says",
+                               d.resumedAt ? format(" (went on from %s; %d requests)", formattedByteCount(d.resumedAt).c_str(), d.requests).c_str()
+                                           : d.requests > 1 ? format(" (%d requests)", d.requests).c_str() : ""));
         return true;
-    } catch (hresult_error const& e) {
-        error = format("the download broke off (0x%08x %s)", unsigned(e.code()), said(e).c_str());
+    }
+}
+
+/// The folder of the package this Megler was installed from, kept as the base of the next update's partial download
+/// (shell/OwnDelta.h): LocalState\update\base, one package in it.
+std::wstring baseFolder() { return updateFolder() + L"\\base"; }
+/// What a partial download needs of free room besides the package: kept, the base is not kept where less is left.
+constexpr uint64_t baseRoom = uint64_t(1024) << 20;
+
+/// A package of Megler to download the newer one in part from (a worker thread): of LocalState\update\base, or the one in
+/// Pictures\Megler this Megler was installed from (copied there over USB, or fetched with the browser), this Megler's own
+/// version first, else the newest (one newer than the release serves as well: flags\ota-again offers an older release). Empty
+/// where there is none.
+struct Base {
+    std::wstring path;
+    std::string version, name;
+    uint64_t size = 0;
+};
+std::optional<Base> findBase() {
+    const std::string suffix = packageSuffix(), current = appPackage::meglerVersion();
+    std::optional<Base> best;
+    const auto consider = [&](const std::wstring& folder, const std::string& name, uint64_t size) {
+        const std::string v = ownUpdate::versionInName(name, suffix);
+        if (v.empty() || !size) return;
+        const std::wstring path = folder + L"\\" + widen(name);
+        // This Megler's own first; else the newest.
+        const bool better = !best || (v == current && best->version != current) ||
+                            (best->version != current && appPackage::olderVersion(best->version, v));
+        if (better) best = Base{path, v, name, size};
+    };
+    for (const auto& name : files::list(baseFolder(), L"*.appx")) consider(baseFolder(), narrow(name), files::size(baseFolder() + L"\\" + name));
+    if (const std::optional<appPackage::CopiedUpdate> copied = appPackage::copiedUpdate(current); copied && copied->whole)
+        consider(copied->folder, copied->name, copied->size);
+    return best;
+}
+
+/// The base's bytes, read as the file it is: through Windows's storage for Pictures\Megler, which the plain file functions
+/// may not reach from an app.
+class BaseReader {
+public:
+    explicit BaseReader(const Base& base) {
+        using namespace winrt::Windows::Storage;
+        stream_ = StorageFile::GetFileFromPathAsync(base.path).get().OpenReadAsync().get();
+        buffer_ = Buffer(1u << 20);
+    }
+    bool read(uint64_t offset, void* to, size_t size) {
+        try {
+            uint8_t* out = static_cast<uint8_t*>(to);
+            stream_.Seek(offset);
+            while (size) {
+                const uint32_t want = uint32_t(std::min<size_t>(size, buffer_.Capacity()));
+                IBuffer got = stream_.ReadAsync(buffer_, want, InputStreamOptions::None).get();
+                const uint32_t n = got.Length();
+                if (!n) return false;
+                memcpy(out, got.data(), n);
+                out += n;
+                size -= n;
+            }
+            return true;
+        } catch (hresult_error const&) {
+            return false;
+        }
+    }
+
+private:
+    IRandomAccessStream stream_{nullptr};
+    Buffer buffer_{nullptr};
+};
+
+/// The newer package downloaded in part into `path` (a worker thread; shell/OwnDelta.h): what differs from a package of
+/// Megler kept here (findBase), the rest copied from that one, the whole checked against GitHub's SHA-256 as it is written.
+/// False where it could not be, said in the log: the whole package is downloaded then (not after Stop).
+bool fetchInPart(const Found& f, const std::wstring& path) {
+    if (f.sha256.empty()) {
+        shellLog::write("ota: GitHub says no SHA-256 of " + f.file + ": downloaded whole, not in part");
         return false;
     }
+    const std::optional<Base> base = findBase();
+    if (!base) {
+        shellLog::write("ota: no package of Megler is kept here to download " + f.file + " in part from: downloaded whole");
+        return false;
+    }
+    const std::wstring part = path + L".delta";
+    std::string error;
+    ownDelta::Stats stats;
+    auto hash = winrt::Windows::Security::Cryptography::Core::HashAlgorithmProvider::OpenAlgorithm(
+                    winrt::Windows::Security::Cryptography::Core::HashAlgorithmNames::Sha256())
+                    .CreateHash();
+    bool ok = false;
+    try {
+        BaseReader reader(*base);
+        came(0);
+        gWritten = 0;
+        ok = ownDelta::build(
+            [&reader](uint64_t offset, void* to, size_t size) { return reader.read(offset, to, size); }, base->size,
+            [&f](uint64_t from, uint64_t last, const ownDelta::Sink& sink, std::string& why) {
+                uint64_t total = 0;
+                if (!getRange(f.url, from, last, sink, total, why)) return false;
+                if (total && f.size && total != f.size) {
+                    why = format("GitHub's file is %llu bytes, not %llu", static_cast<unsigned long long>(total), static_cast<unsigned long long>(f.size));
+                    return false;
+                }
+                return true;
+            },
+            f.size, part,
+            [&](const ownDelta::Stats& planned) {
+                // Not worth it where most of it is to be downloaded anyway.
+                if (gStop || planned.download > f.size / 10 * 7) return false;
+                gTotal = planned.download;
+                gFull = f.size;
+                shellLog::write("ota: Megler " + f.version + " downloaded in part, from " + base->name + ": " + planned.line());
+                return true;
+            },
+            [](uint64_t got) { came(got); },
+            [&hash](const uint8_t* p, size_t n) {
+                hash.Append(winrt::Windows::Security::Cryptography::CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(p, p + n)));
+                gWritten += n;
+            },
+            stats, error);
+    } catch (hresult_error const& e) {
+        error = format("%s could not be read (0x%08x %s)", base->name.c_str(), unsigned(e.code()), said(e).c_str());
+        ok = false;
+    }
+    gFull = 0;
+    if (gStop) {
+        files::remove(part);
+        return false;
+    }
+    if (!ok) {
+        if (stats.download && stats.download > f.size / 10 * 7)
+            error = "not worth it: " + stats.line();
+        shellLog::write("ota: Megler " + f.version + " could not be downloaded in part from " + base->name + " (" + error + "): downloaded whole");
+        files::remove(part);
+        return false;
+    }
+    const std::string sum = narrow(winrt::Windows::Security::Cryptography::CryptographicBuffer::EncodeToHexString(hash.GetValueAndReset()));
+    if (_stricmp(sum.c_str(), f.sha256.c_str()) != 0) {
+        shellLog::write("ota: Megler " + f.version + " put together from " + base->name + " has the SHA-256 " + sum + ", not GitHub's " + f.sha256 +
+                        ": downloaded whole");
+        files::remove(part);
+        return false;
+    }
+    files::remove(path);
+    if (!files::move(part, path)) {
+        shellLog::write("ota: " + narrow(part) + " could not be put in its place: downloaded whole");
+        files::remove(part);
+        return false;
+    }
+    shellLog::write(format("ota: %s downloaded in part, %s of %s, SHA-256 %s, as GitHub says", narrow(path).c_str(), formattedByteCount(stats.download).c_str(),
+                           formattedByteCount(f.size).c_str(), sum.c_str()));
+    return true;
+}
+
+/// Where Megler has been installed from the package downloaded into LocalState\update, or fetched with the browser into
+/// Pictures\Megler: that package kept as the base of the next update's partial download, in LocalState\update\base, in place
+/// of the one there -- not where less than baseRoom would be left of the disk. Whether it was kept.
+bool keepBase(const std::wstring& path, const std::string& name, uint64_t size) {
+    const std::wstring folder = baseFolder();
+    ULARGE_INTEGER free = {};
+    files::makeDirectories(folder);
+    if (GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) && free.QuadPart < baseRoom) {
+        shellLog::write("ota: " + name + " is not kept for the next update's partial download: " + formattedByteCount(free.QuadPart) + " free");
+        for (const auto& old : files::list(folder, L"*")) files::remove(folder + L"\\" + old);
+        return false;
+    }
+    bool kept = false;
+    if (path.compare(0, updateFolder().size(), updateFolder()) == 0) {
+        kept = files::move(path, folder + L"\\" + widen(name));
+    } else {
+        try {
+            using namespace winrt::Windows::Storage;
+            StorageFile::GetFileFromPathAsync(path).get().MoveAsync(StorageFolder::GetFolderFromPathAsync(folder).get(), widen(name),
+                                                                   NameCollisionOption::ReplaceExisting).get();
+            kept = true;
+        } catch (hresult_error const& e) {
+            shellLog::write(format("ota: %s could not be moved to %s: 0x%08x %s", narrow(path).c_str(), narrow(folder).c_str(), unsigned(e.code()), said(e).c_str()));
+        }
+    }
+    if (!kept) return false;
+    for (const auto& old : files::list(folder, L"*"))
+        if (narrow(old) != name) files::remove(folder + L"\\" + old);
+    shellLog::write("ota: " + name + " (" + formattedByteCount(size) + ") kept in LocalState\\update\\base: the next update downloads what differs from it");
+    return true;
+}
+
+/// The whole package downloaded, after a partial download that could not be: counted from nothing again.
+bool fetchWhole(const Found& f, const std::wstring& path, std::string& error) {
+    gTotal = f.size;
+    {
+        std::lock_guard<std::mutex> lock(gSpeedMutex);
+        gSpeed.reset();
+    }
+    return fetch(f.url, path, f.size, f.sha256, true, error);
 }
 
 /// The newer Megler downloaded, checked and installed (a worker thread). Windows's deployment engine closes this Megler.
 void downloadAndInstall(Found f) {
     const std::wstring folder = updateFolder(), appx = folder + L"\\" + widen(f.file), certificate = folder + L"\\Megler.cer";
+    // (What went wrong is made by `failed`, in the language for the screens and in English for the log; the download's own
+    // reasons are as fetch says them.)
     std::string error;
+    std::function<std::string()> failed;
     ULARGE_INTEGER free = {};
     files::makeDirectories(folder);
     if (GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) && free.QuadPart < f.size + installRoom) {
-        error = format("The %s has %s free: %s are needed for the file and for Windows to install it", device(),
-                       formattedByteCount(free.QuadPart).c_str(), formattedByteCount(f.size + installRoom).c_str());
-    } else if (!fetch(f.url, appx, f.size, f.sha256, true, error)) {
-        error = "Megler " + f.version + " was not downloaded: " + error;
-    } else if (!f.certificateUrl.empty() && !fetch(f.certificateUrl, certificate, 0, {}, false, error)) {
-        error = "Megler.cer was not downloaded: " + error;
+        const std::string have = formattedByteCount(free.QuadPart), need = formattedByteCount(f.size + installRoom);
+        const std::string key = std::string("ota.noRoom.") + device();
+        failed = [key, have, need] { return t(key, {{"free", have}, {"needed", need}}); };
+    } else if (!fetchInPart(f, appx) && !gStop && !fetchWhole(f, appx, error)) {
+        failed = [version = f.version, error] { return t("ota.notDownloaded", {{"version", version}, {"why", error}}); };
+    } else if (!gStop && !f.certificateUrl.empty() && !fetch(f.certificateUrl, certificate, 0, {}, false, error)) {
+        failed = [error] { return t("ota.certNotDownloaded", {{"why", error}}); };
     }
+    if (failed) error = i18n::english(failed);
     {
         std::lock_guard<std::mutex> lock(gMutex);
         if (gStop) {
-            // Stop, or the browser asked for it instead: nothing of it is kept, and it is not offered again by itself this
-            // start (Check Now offers it).
+            // Stop, or the browser asked for it instead: it is not offered again by itself this start (Check Now offers it).
+            // What had come stays in its .part after a Stop, for Check Now or a later start to go on from (fetch); not where
+            // the browser fetches it instead.
             const bool awaited = gGaveWay;
             gGaveWay = false;
             files::remove(appx);
+            if (awaited) files::remove(appx + L".part");
             shellLog::write(format("ota: Megler %s: its download stopped %s, at %s of %s", f.version.c_str(),
                                    awaited ? "for the browser's" : "by the user", formattedByteCount(gGot).c_str(),
                                    formattedByteCount(f.size).c_str()));
-            gSummary = awaited ? waitingLine(f.version) : "Megler " + f.version + ": its download was stopped";
+            gSummary = awaited ? waitingLine(f.version) : t("ota.summary.stopped", {{"version", f.version}});
             gDeclined = f.version;
             gStep = Step::idle;
             return;
         }
         if (!error.empty()) {
             shellLog::write("ota: " + error);
-            gSummary = error;
-            gFailure = Failure{"Megler " + f.version + " Was Not Downloaded", error + ". This Megler stays as it is.", true, f};
+            gSummary = failed();
+            gFailure = Failure{t("ota.notDownloaded.title", {{"version", f.version}}), t("ota.staysAsItIs", {{"why", gSummary}}), true, f};
             gStep = Step::idle;
             return;
         }
         gStep = Step::installing;
-        gSummary = "Megler " + f.version + " is being installed";
+        gSummary = t("ota.summary.installing", {{"version", f.version}});
     }
     const appPackage::InstallResult result = appPackage::installOwnUpdate(appx, certificate, f.version, "downloaded from GitHub (" + f.tag + ")");
     // Refused for access (Megler has not got packageManagement): the package goes to Pictures\Megler, where the file manager
     // opens it with Windows's own installer and Megler tries it again at each start, and the Library says why and what to do.
     // Left in LocalState\update, it was out of the user's reach, and the next offer would have downloaded it again.
     if (!result.ok && result.accessDenied) appPackage::keepRefusedUpdate(appx, certificate, f.version);
+    // Not begun, the battery low and the phone not charging (appPackage::ownUpdateWaitsForPower): kept in Pictures\Megler as
+    // well, where the next start with power enough installs it, not downloaded again.
+    if (!result.ok && result.waitsForPower) appPackage::keepRefusedUpdate(appx, certificate, f.version, result.said);
     std::lock_guard<std::mutex> lock(gMutex);
     // (Installed, this Megler is closed by Windows before it gets here, as a rule.)
-    gSummary = result.ok             ? "Megler " + f.version + " installed: open Megler again"
+    gSummary = result.ok             ? t("ota.summary.installed", {{"version", f.version}})
                : result.accessDenied ? appPackage::selfUpdateFailure()
-                                     : "Megler " + f.version + " was not installed: " + result.said;
-    if (!result.ok) gFailure = Failure{"Megler " + f.version + " Was Not Installed", gSummary, false, f};
+               : result.waitsForPower ? result.said
+                                     : t("ota.summary.notInstalled", {{"version", f.version}, {"why", result.said}});
+    if (!result.ok)
+        gFailure = Failure{t(result.waitsForPower ? "ota.waitsForPower.title" : "ota.notInstalled.title", {{"version", f.version}}), gSummary, false, f};
     gStep = Step::idle;
 }
 
@@ -509,8 +711,15 @@ void tidy() {
         const std::string n = narrow(name);
         const size_t under = n.find('_', 7);
         const std::string version = n.rfind("Megler_", 0) == 0 && under != std::string::npos ? n.substr(7, under - 7) : std::string();
-        if (n.size() > 5 && n.compare(n.size() - 5, 5, ".part") == 0) {
+        // (A .part of a Megler newer than this one stays: its download goes on from it, fetch. Others go.)
+        if (n.size() > 5 && n.compare(n.size() - 5, 5, ".part") == 0 && version.empty()) {
             files::remove(folder + L"\\" + name);
+        } else if (n.size() > 6 && n.compare(n.size() - 6, 6, ".delta") == 0) {
+            // (A partial download that did not end: begun anew.)
+            files::remove(folder + L"\\" + name);
+        } else if (version == current && ownUpdate::versionInName(n, packageSuffix()) == current &&
+                   keepBase(folder + L"\\" + name, n, files::size(folder + L"\\" + name))) {
+            // The package this Megler was installed from: the base of the next update's partial download.
         } else if (!version.empty() && !appPackage::olderVersion(current, version)) {
             files::remove(folder + L"\\" + name);
             shellLog::write("ota: " + n + " removed: this Megler is " + current);
@@ -569,9 +778,9 @@ void showBrowser(AppShell& shell, std::string did = {}) {
     if (shell.dialogShown()) return;
     const bool phone = platform::isMobile();
     AppShell::DialogSpec spec;
-    spec.title = "Megler " + f.version + " with the Browser";
+    spec.title = t("ota.browser.title", {{"version", f.version}});
     spec.message = ownUpdate::browserText(f.file, f.url, f.size, ownUpdate::folderPlace(narrow(folder), phone), phone);
-    spec.buttons = {"Close", "Copy Link", "Download"};
+    spec.buttons = {t("common.close"), t("ota.copyLink"), t("ota.download")};
     spec.live = [version = f.version, did](AppShell::DialogSpec::Live& live) {
         live.bar = false;
         bool asked = false, downloading = false;
@@ -586,10 +795,9 @@ void showBrowser(AppShell& shell, std::string did = {}) {
         }
         if (downloading) {
             const Progress now = progress();
-            live.text = "Megler's own download goes on meanwhile (" + ownUpdate::progressLine(now.got, now.total, now.bytesPerSecond) +
-                        "): Download and Copy Link stop it.";
+            live.text = t("ota.browser.ownGoesOn", {{"progress", ownUpdate::progressLine(now.got, now.total, now.bytesPerSecond)}});
         } else if (appPackage::selfUpdating()) {
-            live.text = "Windows is installing it. Megler is closed when Windows takes it: open it again after that.";
+            live.text = t("ota.browser.installing");
         } else {
             live.text = did;
             if (asked && !state.empty()) live.text += (live.text.empty() ? "" : " ") + state + ".";
@@ -611,14 +819,16 @@ void showBrowser(AppShell& shell, std::string did = {}) {
             if (gAwaited && gAwaited->f.version == f.version && !gAwaited->asked) gAwaited.reset();
             return;
         }
-        std::string did;
+        // (What the press did, in the language for the dialog and in English for the log.)
+        std::function<std::string()> did;
         if (button == 2) {
             // Download: the link opened as the browser's own, which saves what it gives as a file.
             try {
                 winrt::Windows::System::Launcher::LaunchUriAsync(Uri(widen(f.url)));
-                did = "The browser was asked for the file.";
+                did = [] { return t("ota.browser.asked"); };
             } catch (hresult_error const& e) {
-                did = format("The browser could not be asked (0x%08x %s): copy the link.", unsigned(e.code()), said(e).c_str());
+                const std::string why = format("0x%08x %s", unsigned(e.code()), said(e).c_str());
+                did = [why] { return t("ota.browser.notAsked", {{"why", why}}); };
             }
         } else {
             try {
@@ -626,14 +836,15 @@ void showBrowser(AppShell& shell, std::string did = {}) {
                 DataPackage data;
                 data.SetText(hs(f.url));
                 Clipboard::SetContent(data);
-                did = "The link is copied.";
+                did = [] { return t("ota.browser.copied"); };
             } catch (hresult_error const& e) {
-                did = format("The link could not be copied (0x%08x %s).", unsigned(e.code()), said(e).c_str());
+                const std::string why = format("0x%08x %s", unsigned(e.code()), said(e).c_str());
+                did = [why] { return t("ota.browser.notCopied", {{"why", why}}); };
             }
         }
-        shellLog::write("ota: Megler " + f.version + " with the browser: " + did);
+        shellLog::write("ota: Megler " + f.version + " with the browser: " + i18n::english(did));
         awaitFile(*self, f);
-        showBrowser(*self, did);
+        showBrowser(*self, did());
     });
 }
 
@@ -688,31 +899,31 @@ void look(AppShell& shell, const Found& f, const std::string& handedBefore) {
         [f, state, handed] {
             const std::optional<appPackage::CopiedUpdate> at = appPackage::copiedUpdate(f.version);
             if (!at) {
-                *state = f.file + " is not in Pictures\\Megler yet";
+                *state = t("ota.look.notYet", {{"file", f.file}});
                 return;
             }
             const std::string identity = format("%s, %llu bytes, changed %llu", at->name.c_str(), static_cast<unsigned long long>(at->size),
                                                 static_cast<unsigned long long>(at->changed));
             if (identity == *handed) {
                 const std::string failed = appPackage::selfUpdateFailure();
-                *state = appPackage::selfUpdating() ? std::string("Windows is installing it")
+                *state = appPackage::selfUpdating() ? t("ota.installing")
                          : !failed.empty()          ? failed
-                                                    : at->name + " is there, and Windows was asked to install it";
+                                                    : t("ota.look.asked", {{"file", at->name}});
             } else if (f.size && at->size < f.size) {
-                *state = at->name + " is there, " + formattedByteCount(at->size) + " of " + formattedByteCount(f.size) + " so far";
+                *state = t("ota.look.soFar", {{"file", at->name}, {"size", formattedByteCount(at->size)}, {"total", formattedByteCount(f.size)}});
             } else if (f.size && at->size > f.size) {
                 // (Not a download of that asset, whatever it is: not handed to Windows by this look.)
-                *state = at->name + " there is not GitHub's file (its size is another): not taken";
+                *state = t("ota.look.notGithubs", {{"file", at->name}});
             } else if (!at->whole) {
-                *state = at->name + " is there, still being written";
+                *state = t("ota.look.writing", {{"file", at->name}});
             } else if (appPackage::installCopiedUpdate()) {
-                *state = at->name + " is there: Windows is asked to install it";
+                *state = t("ota.look.asking", {{"file", at->name}});
                 *handed = identity;
                 shellLog::write("ota: " + at->name + " has come to Pictures\\Megler (" + formattedByteCount(at->size) +
                                 "): Windows is asked to install it");
             } else {
                 // (A look there, or an install, is under way: asked at the next look.)
-                *state = at->name + " is there";
+                *state = t("ota.look.there", {{"file", at->name}});
             }
         },
         [f, state, handed] {
@@ -728,7 +939,7 @@ void look(AppShell& shell, const Found& f, const std::string& handedBefore) {
             gAwaited.reset();
             shellLog::write("ota: Megler " + f.version + ": its file is not looked for in Pictures\\Megler any more, two hours on");
             if (gStep == Step::idle && !was)
-                gSummary = "Megler " + f.version + " did not come to Pictures\\Megler in two hours: Megler looks there again when it starts";
+                gSummary = t("ota.summary.didNotCome", {{"version", f.version}});
         });
 }
 
@@ -742,6 +953,10 @@ void restoreAwaited() {
     }
     const std::string version = note->f.version, current = appPackage::meglerVersion();
     if (!appPackage::olderVersion(current, version)) {
+        // The file this Megler was installed from kept as the base of the next update's partial download first.
+        if (version == current)
+            if (const std::optional<appPackage::CopiedUpdate> copied = appPackage::copiedUpdate(version); copied && copied->whole)
+                keepBase(copied->folder + L"\\" + widen(copied->name), copied->name, copied->size);
         const int removed = appPackage::removeCopiedUpdates(version);
         files::remove(noteFile());
         shellLog::write(format("ota: Megler %s was fetched with the browser, and this is %s: %d of its files removed from Pictures\\Megler",
@@ -785,7 +1000,7 @@ void startDownload(AppShell& shell, const Found& f) {
         gFound = f;
         gFailure.reset();
         if (gAwaited && gAwaited->f.version != f.version) gAwaited.reset(); // (an older one's file is not waited for)
-        gSummary = "Megler " + f.version + " is being downloaded";
+        gSummary = t("ota.summary.downloading", {{"version", f.version}});
         gStop = false;
         gGaveWay = false;
         gGot = 0;
@@ -796,7 +1011,21 @@ void startDownload(AppShell& shell, const Found& f) {
         gSpeed.reset();
     }
     shellLog::write("ota: Megler " + f.version + " taken: downloading " + f.url);
-    shell.runInBackground([f] { downloadAndInstall(f); });
+    /*
+     * Megler's own work from the tap on Update to the end of its download and install (shell/ExtendedExecution.h): an extended
+     * execution session asked for now, while Megler is shown, so that minimized it downloads on -- suspended, it stopped, and
+     * the dialog's download went on from its .part only at the next start --, and let go of at the end, with a line that says
+     * how much of it Megler was out of sight and suspended.
+     */
+    auto work = std::make_shared<extendedExecution::Work>("Megler " + f.version + "'s download from GitHub", [] {
+        const Progress now = progress();
+        return now.kind == Progress::Kind::installing ? std::string("being installed")
+                                                      : formattedByteCount(now.got) + " of " + formattedByteCount(now.total) + " downloaded";
+    });
+    shell.runInBackground([f, work] {
+        downloadAndInstall(f);
+        work->end();
+    });
     showProgress(shell);
 }
 
@@ -805,18 +1034,18 @@ void offer(AppShell& shell, const Found& f) {
     AppShell::DialogSpec spec;
     spec.title = "Megler " + f.version;
     const std::string news = whatsNew(f.notes);
-    spec.message = format("A newer Megler is on GitHub: %s (this one is %s). Its package for this %s (%s) is %s%s: Megler downloads it, checks it and "
-                          "installs it. Megler closes while Windows installs it, a few minutes%s; then open Megler again.%s",
-                          f.version.c_str(), appPackage::meglerVersion().c_str(), device(), packageSuffix().c_str(),
-                          formattedByteCount(f.size).c_str(), metered() ? ", over a connection paid for by the byte" : "",
-                          phone ? " (leave the phone on)" : "",
-                          route ? " If its download here is too slow, In Browser tells how to get the file with the browser instead." : "") +
-                   (news.empty() ? std::string() : "\n\nWhat's new:\n" + news);
+    spec.message = t(std::string("ota.offer.") + device(), {{"version", f.version},
+                                                            {"current", appPackage::meglerVersion()},
+                                                            {"suffix", packageSuffix()},
+                                                            {"size", formattedByteCount(f.size)},
+                                                            {"metered", metered() ? t("ota.offer.metered") : std::string()}}) +
+                   (route ? " " + t("ota.offer.browser") : std::string()) +
+                   (news.empty() ? std::string() : "\n\n" + t("ota.offer.news") + "\n" + news);
     // (The confirming one last; In Browser between them where there is that way.)
     if (route)
-        spec.buttons = {"Later", "In Browser", "Update"};
+        spec.buttons = {t("ota.later"), t("ota.inBrowser"), t("app.update")};
     else
-        spec.buttons = {"Later", "Update"};
+        spec.buttons = {t("ota.later"), t("app.update")};
     std::weak_ptr<AppShell> weak = shell.weak_from_this();
     shell.dialog(std::move(spec), [weak, f, route](int button, std::string) {
         auto self = weak.lock();
@@ -842,15 +1071,15 @@ void say(AppShell& shell, const Failure& failure) {
     spec.title = failure.title;
     spec.message = failure.text;
     if (!failure.download) {
-        spec.buttons = {"OK"};
+        spec.buttons = {t("common.ok")};
         shell.dialog(std::move(spec), nullptr);
         return;
     }
     const bool route = browserRoute();
     if (route)
-        spec.buttons = {"Close", "In Browser", "Try Again"};
+        spec.buttons = {t("common.close"), t("ota.inBrowser"), t("common.tryAgain")};
     else
-        spec.buttons = {"Close", "Try Again"};
+        spec.buttons = {t("common.close"), t("common.tryAgain")};
     std::weak_ptr<AppShell> weak = shell.weak_from_this();
     const Found f = failure.f;
     shell.dialog(std::move(spec), [weak, f, route](int button, std::string) {
@@ -877,14 +1106,14 @@ void setAtStart(bool on) {
 void checkNow() {
     std::lock_guard<std::mutex> lock(gMutex);
     gAskNow = true;
-    if (gStep == Step::idle) gSummary = "Asking GitHub…";
+    if (gStep == Step::idle) gSummary = t("ota.summary.asking");
 }
 
 std::string summary() {
     std::lock_guard<std::mutex> lock(gMutex);
     if (!gSummary.empty()) return gSummary;
-    return packageSuffix().empty() ? "GitHub has no Megler for this Windows and processor"
-                                   : "Megler " + appPackage::meglerVersion() + " takes Megler_<version>_" + packageSuffix() + ".appx";
+    return packageSuffix().empty() ? t("ota.summary.none")
+                                   : t("ota.summary.takes", {{"version", appPackage::meglerVersion()}, {"file", "Megler_<version>_" + packageSuffix() + ".appx"}});
 }
 
 Progress progress() {
@@ -907,6 +1136,8 @@ Progress progress() {
     }
     now.got = gGot;
     now.total = gTotal;
+    now.full = gFull;
+    now.written = gWritten;
     std::lock_guard<std::mutex> lock(gSpeedMutex);
     now.bytesPerSecond = gSpeed.at(GetTickCount64());
     return now;
@@ -925,32 +1156,34 @@ void showProgress(AppShell& shell) {
     AppShell::DialogSpec spec;
     spec.title = "Megler " + at.version;
     if (installing) {
-        spec.message = format("%s is downloaded and checked, and Windows is installing it. Megler is closed when Windows takes it, %s: %sopen "
-                              "Megler again after that.",
-                              at.file.c_str(), platform::isXbox() ? "in a few minutes" : "as a rule within a minute",
-                              phone ? "leave the phone on, and " : "");
-        spec.buttons = {"Hide"};
+        spec.message = t(platform::isXbox() ? "ota.progress.installing.xbox" : phone ? "ota.progress.installing.phone" : "ota.progress.installing",
+                         {{"file", at.file}});
+        spec.buttons = {t("common.hide")};
     } else {
-        spec.message = format("%s is coming from GitHub. Megler then checks it and installs it, and is closed while Windows installs it: open "
-                              "Megler again after that. Keep Megler on the screen%s meanwhile: Windows may hold up an app that is not shown, "
-                              "and its download with it.%s",
-                              at.file.c_str(), phone ? " and the phone on" : "",
-                              route ? " If it comes too slowly, In Browser tells how to get the file with the browser instead." : "");
+        spec.message = t(phone ? "ota.progress.coming.phone" : "ota.progress.coming", {{"file", at.file}}) +
+                       (route ? " " + t("ota.progress.browser") : std::string());
         if (route)
-            spec.buttons = {"Stop", "In Browser", "Hide"};
+            spec.buttons = {t("ota.stop"), t("ota.inBrowser"), t("common.hide")};
         else
-            spec.buttons = {"Stop", "Hide"};
+            spec.buttons = {t("ota.stop"), t("common.hide")};
     }
     // The dialog is of one step: over, it closes by itself (-2), and the next step's is shown in its place.
     spec.live = [kind = at.kind, version = at.version](AppShell::DialogSpec::Live& live) {
         const Progress now = progress();
         if (now.kind != kind || now.version != version) return false;
         if (kind == Progress::Kind::installing) {
-            live.text = "Windows is installing it";
+            live.text = t("ota.installing");
+            return true;
+        }
+        if (now.full && now.got >= now.total) {
+            // Downloaded in part, all of it here: the package put together from it and the base.
+            live.fraction = double(now.written) / double(now.full);
+            live.text = t("ota.delta.assembling", {{"percent", std::to_string(unsigned(now.written * 100 / now.full))}});
             return true;
         }
         live.fraction = now.total ? double(now.got) / double(now.total) : -1;
         live.text = ownUpdate::progressLine(now.got, now.total, now.bytesPerSecond);
+        if (now.full) live.text += "\n" + t("ota.delta.part", {{"size", formattedByteCount(now.total)}, {"full", formattedByteCount(now.full)}});
         return true;
     };
     std::weak_ptr<AppShell> weak = shell.weak_from_this();
@@ -1037,7 +1270,8 @@ void tick(AppShell& shell) {
         }
         // Not downloaded again by itself where Windows refused its last try for access: its package waits in Pictures\Megler,
         // tried at each start (appPackage::keepRefusedUpdate). Check Now offers it all the same.
-        if (appPackage::updateRefusedForAccess(gFound->version) && !gForced) {
+        // Nor where it waits there for power (appPackage::ownUpdateWaitsForPower).
+        if ((appPackage::updateRefusedForAccess(gFound->version) || appPackage::updateWaitsForPower(gFound->version)) && !gForced) {
             // (What the Library says, where this start's try from Pictures\Megler said it; else the way round without it.)
             const std::string failed = appPackage::selfUpdateFailure();
             gSummary = !failed.empty() ? failed : appPackage::ownUpdateRefusedText(gFound->version, gFound->file, false);

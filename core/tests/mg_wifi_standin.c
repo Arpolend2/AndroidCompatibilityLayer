@@ -1,6 +1,7 @@
 /* The tests' stand-in for the shell's Wi-Fi: mg_wifi_standin.h. */
 #include "mg_wifi_standin.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "../src/mg_core.h"
@@ -61,6 +62,9 @@ static MEGLER_CB bool connection_fn(void *user, megler_wifi_network *out)
     (void)user;
     if (g_state != MEGLER_WIFI_ON || g_joined < 0) return false;
     fill(out, (int)g_joined, 0);
+    /* (and the link's rates, as Windows' WLAN service says them of the association) */
+    out->rx_mbps = 144;
+    out->tx_mbps = 130;
     return true;
 }
 
@@ -87,7 +91,14 @@ static MEGLER_CB bool power_fn(void *user, bool on)
     return true;
 }
 
-static const megler_wifi_host k_host = { NULL, state_fn, scan_fn, connection_fn, join_fn, power_fn };
+/* The networks Windows knows: the WPA2 one of the four and a home network not in range. */
+static MEGLER_CB int known_fn(void *user, char *out, int size)
+{
+    (void)user;
+    return snprintf(out, (size_t)size, "psk\tMegler Test\npsk\tHome\n") < size ? 2 : -1;
+}
+
+static const megler_wifi_host k_host = { NULL, state_fn, scan_fn, connection_fn, join_fn, power_fn, known_fn };
 
 const megler_wifi_host *mg_wifi_standin(void) { return &k_host; }
 

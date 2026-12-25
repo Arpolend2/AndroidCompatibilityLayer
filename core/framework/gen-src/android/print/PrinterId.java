@@ -4,11 +4,11 @@ package android.print;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PrinterId implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.print.PrinterId.class);
     public PrinterId(android.content.ComponentName p0, java.lang.String p1) {}
     public int describeContents() { return 0; }
     public java.lang.String getLocalId() { return (java.lang.String) meglerProps.get("LocalId"); }
     public android.content.ComponentName getServiceName() { return (android.content.ComponentName) meglerProps.get("ServiceName"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PrinterId() { this((android.content.ComponentName) null, (java.lang.String) null); }
 }

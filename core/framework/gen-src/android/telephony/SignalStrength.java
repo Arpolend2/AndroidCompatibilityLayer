@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class SignalStrength implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.SignalStrength.class);
     public static final int INVALID = 2147483647;
     public static final int NUM_SIGNAL_STRENGTH_BINS = 5;
     public static final int SIGNAL_STRENGTH_GOOD = 3;
@@ -56,5 +56,5 @@ public class SignalStrength implements android.os.Parcelable {
     public int getWcdmaRscp() { return (meglerProps.get("WcdmaRscp") instanceof Integer ? (Integer) meglerProps.get("WcdmaRscp") : 0); }
     public boolean isGsm() { return (meglerProps.get("Gsm") instanceof Boolean ? (Boolean) meglerProps.get("Gsm") : false); }
     public void updateLevel(android.os.PersistableBundle p0, android.telephony.ServiceState p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

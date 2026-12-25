@@ -1,5 +1,6 @@
 #include "preview_scene_image_item.h"
 #include "preview_scene_egl_texture.h"
+#include "preview_scene_frame.h"
 #include "native_scene_timings.h"
 
 #include <QHash>
@@ -9,13 +10,16 @@
 #include <QMutexLocker>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
+#include <QOpenGLShaderProgram>
 #include <QQuickWindow>
 #include <QSGGeometryNode>
 #include <QSGTextureMaterial>
 #include <QSGTexture>
+#include <QVector4D>
 #include <QSet>
 #include <QtAlgorithms>
 #include <EGL/egl.h>
+#include <functional>
 
 namespace {
 
@@ -210,6 +214,82 @@ QString eglTextureKey(const PreviewSceneEglFramePtr &frame)
         QString::number(reinterpret_cast<quintptr>(frame.get()), 16));
 }
 
+class FilteredTextureMaterial;
+
+class FilteredTextureShader : public QSGMaterialShader
+{
+public:
+    const char *const *attributeNames() const override
+    {
+        static const char *names[] = {"vertex", "texCoord", nullptr};
+        return names;
+    }
+    void updateState(const RenderState &state, QSGMaterial *material, QSGMaterial *) override;
+
+protected:
+    const char *vertexShader() const override
+    {
+        return "attribute highp vec2 vertex;\n"
+               "attribute highp vec2 texCoord;\n"
+               "uniform highp mat4 qt_Matrix;\n"
+               "varying highp vec2 uv;\n"
+               "void main() { uv = texCoord; gl_Position = qt_Matrix * vec4(vertex, 0.0, 1.0); }\n";
+    }
+    const char *fragmentShader() const override
+    {
+        return "#ifdef GL_ES\nprecision mediump float;\n#endif\n"
+               "varying highp vec2 uv;\n"
+               "uniform sampler2D source;\n"
+               "uniform vec4 tint;\n"
+               "uniform float opacity;\n"
+               "uniform float atop;\n"
+               "void main() {\n"
+               "  vec4 pixel = texture2D(source, uv);\n"
+               "  vec4 result = tint * pixel.a;\n"
+               "  result.rgb += pixel.rgb * (1.0 - tint.a) * atop;\n"
+               "  result.a += pixel.a * (1.0 - tint.a) * atop;\n"
+               "  gl_FragColor = result * opacity;\n"
+               "}\n";
+    }
+};
+
+class FilteredTextureMaterial : public QSGMaterial
+{
+public:
+    FilteredTextureMaterial() { setFlag(Blending); }
+    QSGMaterialType *type() const override
+    {
+        static QSGMaterialType materialType;
+        return &materialType;
+    }
+    QSGMaterialShader *createShader() const override { return new FilteredTextureShader; }
+    int compare(const QSGMaterial *other) const override
+    {
+        const std::less<const QSGMaterial *> less;
+        return less(this, other) ? -1 : less(other, this) ? 1 : 0;
+    }
+    QSGTexture *texture = nullptr;
+    QColor color;
+    int filter = PreviewSceneCommand::NoEglFilter;
+};
+
+void FilteredTextureShader::updateState(const RenderState &state, QSGMaterial *material, QSGMaterial *)
+{
+    const auto *filtered = static_cast<FilteredTextureMaterial *>(material);
+    if (state.isMatrixDirty())
+        program()->setUniformValue("qt_Matrix", state.combinedMatrix());
+    const QColor &color = filtered->color;
+    const float alpha = float(color.alphaF());
+    program()->setUniformValue("tint", QVector4D(float(color.redF()) * alpha,
+                                                 float(color.greenF()) * alpha,
+                                                 float(color.blueF()) * alpha, alpha));
+    program()->setUniformValue("opacity", float(state.opacity()));
+    program()->setUniformValue("atop", filtered->filter == PreviewSceneCommand::EglSrcAtop ? 1.0f : 0.0f);
+    program()->setUniformValue("source", 0);
+    QOpenGLContext::currentContext()->functions()->glActiveTexture(GL_TEXTURE0);
+    filtered->texture->bind();
+}
+
 class SharedTextureNode : public QSGGeometryNode
 {
 public:
@@ -234,16 +314,29 @@ public:
     {
         m_material.setTexture(texture);
         m_opaqueMaterial.setTexture(texture);
-        setOpaqueMaterial(texture->hasAlphaChannel() ? nullptr : &m_opaqueMaterial);
+        m_filteredMaterial.texture = texture;
+        setOpaqueMaterial(m_filteredMaterial.filter != PreviewSceneCommand::NoEglFilter ||
+                          texture->hasAlphaChannel() ? nullptr : &m_opaqueMaterial);
         markDirty(DirtyMaterial);
     }
 
     void setFiltering(QSGTexture::Filtering filtering)
     {
-        if (m_material.filtering() == filtering)
-            return;
         m_material.setFiltering(filtering);
         m_opaqueMaterial.setFiltering(filtering);
+        if (m_filteredMaterial.texture)
+            m_filteredMaterial.texture->setFiltering(filtering);
+        markDirty(DirtyMaterial);
+    }
+
+    void setFilter(int filter, const QColor &color)
+    {
+        m_filteredMaterial.filter = filter;
+        m_filteredMaterial.color = color;
+        setMaterial(filter == PreviewSceneCommand::NoEglFilter
+                        ? static_cast<QSGMaterial *>(&m_material) : &m_filteredMaterial);
+        setOpaqueMaterial(filter == PreviewSceneCommand::NoEglFilter && texture() &&
+                          !texture()->hasAlphaChannel() ? &m_opaqueMaterial : nullptr);
         markDirty(DirtyMaterial);
     }
 
@@ -262,8 +355,11 @@ public:
                   atlas.y() + m_source.y() * atlas.height() / size.height(),
                   m_source.width() * atlas.width() / size.width(),
                   m_source.height() * atlas.height() / size.height());
-        if (m_flip)
-            uv = QRectF(uv.x(), uv.y() + uv.height(), uv.width(), -uv.height());
+        if (m_flip) {
+            // Source rectangles are top-down, but EGL textures are bottom-up.
+            uv = QRectF(uv.x(), atlas.y() + atlas.height() - (uv.y() - atlas.y()),
+                        uv.width(), -uv.height());
+        }
         QSGGeometry::updateTexturedRectGeometry(&m_geometry, target, uv);
         markDirty(DirtyGeometry);
     }
@@ -277,6 +373,7 @@ private:
     QSGGeometry m_geometry;
     QSGTextureMaterial m_material;
     QSGOpaqueTextureMaterial m_opaqueMaterial;
+    FilteredTextureMaterial m_filteredMaterial;
     QRectF m_source;
     bool m_flip = false;
 };
@@ -369,6 +466,14 @@ QSGNode *previewSceneUpdateImageNode(QQuickWindow *window, QSGNode *oldNode,
         delete node;
         return nullptr;
     }
+    if (data.filter < PreviewSceneCommand::NoEglFilter ||
+        data.filter > PreviewSceneCommand::EglSrcAtop ||
+        (data.filter != PreviewSceneCommand::NoEglFilter &&
+         (!eglFrame || !data.filterColor.isValid()))) {
+        qWarning("Native scene bitmap has an invalid GPU filter");
+        delete node;
+        return nullptr;
+    }
 
     const QRectF source = data.sourceRect.isValid() && !data.sourceRect.isEmpty()
         ? data.sourceRect : QRectF(QPointF(0, 0), QSizeF(sourceSize));
@@ -413,6 +518,7 @@ QSGNode *previewSceneUpdateImageNode(QQuickWindow *window, QSGNode *oldNode,
     node->updateGeometry(data.targetRect, source, bool(eglFrame));
     node->nativeFrame = eglFrame;
     node->setFiltering(data.smooth ? QSGTexture::Linear : QSGTexture::Nearest);
+    node->setFilter(data.filter, data.filterColor);
     return node;
 }
 

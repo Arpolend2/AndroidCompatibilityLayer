@@ -47,6 +47,13 @@ int main()
     check(first.constData() == second.constData(), "repeated read reuses encoded image");
     QByteArray recolored = themeIconPng(path, other);
     check(recolored == uncached(path, other) && recolored != first, "changed theme color");
+    QByteArray resized = themeIconPng(path, color, 24, 32);
+    QImage resizedImage;
+    check(resizedImage.loadFromData(resized, "PNG") && resizedImage.size() == QSize(24, 32),
+          "resource reference retains Android dimensions");
+    check(themeIconPng(path, color) == first && themeIconPng(path, color, 24, 32) == resized,
+          "resized and original icons have separate cache entries");
+    QThread::msleep(10);
     image.fill(qRgba(255, 255, 255, 80));
     check(image.save(path, "PNG"), "replace source");
     QByteArray changed = themeIconPng(path, color);

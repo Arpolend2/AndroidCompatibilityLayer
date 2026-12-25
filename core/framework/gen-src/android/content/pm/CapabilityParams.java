@@ -4,12 +4,12 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CapabilityParams implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.CapabilityParams.class);
     public int describeContents() { return 0; }
     public java.util.List getAliases() { return (meglerProps.get("Aliases") != null ? (java.util.List) meglerProps.get("Aliases") : new java.util.ArrayList()); }
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public java.lang.String getValue() { return (java.lang.String) meglerProps.get("Value"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected CapabilityParams() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

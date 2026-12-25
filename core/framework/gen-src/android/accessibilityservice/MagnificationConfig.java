@@ -4,7 +4,7 @@ package android.accessibilityservice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class MagnificationConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.accessibilityservice.MagnificationConfig.class);
     public static final int MAGNIFICATION_MODE_DEFAULT = 0;
     public static final int MAGNIFICATION_MODE_FULLSCREEN = 1;
     public static final int MAGNIFICATION_MODE_WINDOW = 2;
@@ -14,7 +14,7 @@ public final class MagnificationConfig implements android.os.Parcelable {
     public int getMode() { return (meglerProps.get("Mode") instanceof Integer ? (Integer) meglerProps.get("Mode") : 0); }
     public float getScale() { return (meglerProps.get("Scale") instanceof Float ? (Float) meglerProps.get("Scale") : 0f); }
     public boolean isActivated() { return (meglerProps.get("Activated") instanceof Boolean ? (Boolean) meglerProps.get("Activated") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected MagnificationConfig() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

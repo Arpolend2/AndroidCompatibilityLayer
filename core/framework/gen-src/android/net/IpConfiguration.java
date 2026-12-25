@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class IpConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.IpConfiguration.class);
     public android.net.ProxyInfo httpProxy;
     public android.net.IpConfiguration.IpAssignment ipAssignment;
     public android.net.IpConfiguration.ProxySettings proxySettings;
@@ -21,7 +21,7 @@ public final class IpConfiguration implements android.os.Parcelable {
     public void setIpAssignment(android.net.IpConfiguration.IpAssignment p0) { meglerProps.put("IpAssignment", p0); }
     public void setProxySettings(android.net.IpConfiguration.ProxySettings p0) { meglerProps.put("ProxySettings", p0); }
     public void setStaticIpConfiguration(android.net.StaticIpConfiguration p0) { meglerProps.put("StaticIpConfiguration", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

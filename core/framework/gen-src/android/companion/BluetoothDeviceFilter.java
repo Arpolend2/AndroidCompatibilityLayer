@@ -4,7 +4,7 @@ package android.companion;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BluetoothDeviceFilter implements android.companion.DeviceFilter {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.companion.BluetoothDeviceFilter.class);
     public int describeContents() { return 0; }
     public java.lang.String getAddress() { return (java.lang.String) meglerProps.get("Address"); }
     public java.lang.String getDeviceDisplayName(android.bluetooth.BluetoothDevice p0) { return null; }
@@ -15,7 +15,7 @@ public final class BluetoothDeviceFilter implements android.companion.DeviceFilt
     public java.util.List getServiceUuids() { return (meglerProps.get("ServiceUuids") != null ? (java.util.List) meglerProps.get("ServiceUuids") : new java.util.ArrayList()); }
     public boolean matches(android.bluetooth.BluetoothDevice p0) { return false; }
     public boolean matches(android.os.Parcelable p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected BluetoothDeviceFilter() {}
     public static abstract class Builder extends android.provider.OneTimeUseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

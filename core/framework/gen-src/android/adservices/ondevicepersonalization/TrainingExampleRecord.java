@@ -4,11 +4,11 @@ package android.adservices.ondevicepersonalization;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TrainingExampleRecord implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.ondevicepersonalization.TrainingExampleRecord.class);
     public int describeContents() { return 0; }
     public byte[] getResumptionToken() { return (byte[]) meglerProps.get("ResumptionToken"); }
     public byte[] getTrainingExample() { return (byte[]) meglerProps.get("TrainingExample"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TrainingExampleRecord() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

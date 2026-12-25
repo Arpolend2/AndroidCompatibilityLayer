@@ -4,7 +4,7 @@ package android.service.controls;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Control implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.controls.Control.class);
     public static final int STATUS_DISABLED = 4;
     public static final int STATUS_ERROR = 3;
     public static final int STATUS_NOT_FOUND = 2;
@@ -24,7 +24,7 @@ public final class Control implements android.os.Parcelable {
     public java.lang.CharSequence getTitle() { return (java.lang.CharSequence) meglerProps.get("Title"); }
     public java.lang.CharSequence getZone() { return (java.lang.CharSequence) meglerProps.get("Zone"); }
     public boolean isAuthRequired() { return (meglerProps.get("AuthRequired") instanceof Boolean ? (Boolean) meglerProps.get("AuthRequired") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected Control() {}
     public static final class StatefulBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

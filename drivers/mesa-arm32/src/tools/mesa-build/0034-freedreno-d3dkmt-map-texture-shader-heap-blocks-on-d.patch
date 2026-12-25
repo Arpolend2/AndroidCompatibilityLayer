@@ -1,0 +1,365 @@
+From b5c8aa35fc44e8db7fcf52bd1e65d0c00b932b3a Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 23:09:05 +0700
+Subject: [PATCH] freedreno/d3dkmt: map texture/shader heap blocks on demand
+
+All fd_bo_heap blocks were mapped for their whole life because sub-BOs
+get a pre-set map pointer; in Asphalt 9 118 blocks held 488 MB of the
+2 GiB address space.  d3dkmt now gets a third heap, image_heap, for
+HINT_IMAGE and NOMAP (shader, z/s) BOs whose blocks are mapped by
+sa_map() only while a sub-BO is mapped (per-block refcount), and unmapped
+through the new sa_unmap() when the last one is.  Up to
+FD_D3DKMT_MAP_IDLE_MB (default 32) of idle blocks stay mapped in LRU
+order to avoid Lock2/Unlock2 churn.  FD_D3DKMT_IMAGE_HEAP=0 disables it.
+
+upload_shader_variant() unmaps after uploading, and the texture
+transfer_unmap hook now also runs after read transfers.  Heap stats
+report mapped blocks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/freedreno_bo.c              |   3 +
+ src/freedreno/drm/freedreno_bo_heap.c         | 126 +++++++++++++++++-
+ src/freedreno/drm/freedreno_device.c          |  16 +++
+ src/freedreno/drm/freedreno_drmif.h           |   2 +
+ src/freedreno/drm/freedreno_priv.h            |  19 +++
+ .../drivers/freedreno/freedreno_resource.c    |   1 -
+ .../drivers/freedreno/freedreno_screen.c      |   6 +-
+ .../drivers/freedreno/ir3/ir3_gallium.c       |   2 +
+ 8 files changed, 167 insertions(+), 8 deletions(-)
+
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index a2b862f..fae5996 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -129,6 +129,9 @@ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
+       uint32_t alloc_flags = flags & ~(_FD_BO_HINTS | dev->heap_ignore_flags);
+       if ((flags == RING_FLAGS) && dev->ring_heap)
+          bo = fd_bo_heap_alloc(dev->ring_heap, size, flags);
++      else if ((alloc_flags == 0) && dev->image_heap &&
++               (flags & (FD_BO_HINT_IMAGE | FD_BO_NOMAP)))
++         bo = fd_bo_heap_alloc(dev->image_heap, size, flags);
+       else if ((alloc_flags == 0) && dev->default_heap)
+          bo = fd_bo_heap_alloc(dev->default_heap, size, flags);
+       if (bo)
+diff --git a/src/freedreno/drm/freedreno_bo_heap.c b/src/freedreno/drm/freedreno_bo_heap.c
+index 6dc8e92..44e03cd 100644
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -17,6 +17,7 @@ FD_DEFINE_CAST(fd_bo, sa_bo);
+ #define HEAP_DEBUG 0
+ 
+ static void heap_clean(struct fd_bo_heap *heap, bool idle);
++static void block_map_put(struct fd_bo_heap *heap, unsigned idx);
+ static void heap_dump(struct fd_bo_heap *heap);
+ 
+ struct fd_bo_heap *
+@@ -116,6 +117,13 @@ sa_release(struct fd_bo *bo)
+    if (HEAP_DEBUG)
+       mesa_logi("release: %08x-%x idx=%d", s->offset, bo->size, block_idx(s));
+ 
++   if (s->heap->unmappable && bo->map) {
++      unsigned idx = block_idx(s);
++      if (s->heap->map_refs[idx] && --s->heap->map_refs[idx] == 0)
++         block_map_put(s->heap, idx);
++      bo->map = NULL;
++   }
++
+    util_vma_heap_free(&s->heap->heap, s->offset, bo->size);
+    s->heap->nr_sub--;
+    s->heap->used_bytes -= bo->size;
+@@ -164,10 +172,94 @@ sa_destroy(struct fd_bo *bo)
+    simple_mtx_unlock(&heap->lock);
+ }
+ 
++static void
++block_unmap(struct fd_bo_heap *heap, unsigned idx)
++{
++   struct fd_bo *blk = heap->blocks[idx];
++   if (!blk || !blk->map)
++      return;
++   fd_bo_unmap(blk);
++   if (!blk->map)
++      heap->nr_mapped_blocks--;
++}
++
++static void
++idle_remove(struct fd_bo_heap *heap, unsigned idx)
++{
++   for (unsigned i = 0; i < heap->nr_idle; i++) {
++      if (heap->idle[i] == idx) {
++         memmove(&heap->idle[i], &heap->idle[i + 1], heap->nr_idle - i - 1);
++         heap->nr_idle--;
++         return;
++      }
++   }
++}
++
++/* map_refs[idx] vua ve 0. Goi khi giu heap->lock. */
++static void
++block_map_put(struct fd_bo_heap *heap, unsigned idx)
++{
++   if (!heap->unmappable)
++      return;
++   if (!heap->max_idle) {
++      block_unmap(heap, idx);
++      return;
++   }
++   if (heap->nr_idle == heap->max_idle) {
++      block_unmap(heap, heap->idle[0]);
++      idle_remove(heap, heap->idle[0]);
++   }
++   heap->idle[heap->nr_idle++] = idx;
++}
++
++static void *
++sa_map(struct fd_bo *bo)
++{
++   struct sa_bo *s = to_sa_bo(bo);
++   struct fd_bo_heap *heap = s->heap;
++   unsigned idx = block_idx(s);
++   struct fd_bo *blk = heap->blocks[idx];
++
++   simple_mtx_lock(&heap->lock);
++   bool was_mapped = blk->map != NULL;
++   uint8_t *p = __fd_bo_map(blk);
++   if (!p) {
++      simple_mtx_unlock(&heap->lock);
++      return MAP_FAILED;
++   }
++   if (heap->unmappable) {
++      if (!was_mapped)
++         heap->nr_mapped_blocks++;
++      if (heap->map_refs[idx]++ == 0)
++         idle_remove(heap, idx);
++   }
++   simple_mtx_unlock(&heap->lock);
++
++   return p + block_offset(s);
++}
++
++static int
++sa_unmap(struct fd_bo *bo)
++{
++   struct sa_bo *s = to_sa_bo(bo);
++   struct fd_bo_heap *heap = s->heap;
++
++   if (!heap->unmappable)
++      return -1;   /* giu map (ring, buffer) */
++
++   unsigned idx = block_idx(s);
++   simple_mtx_lock(&heap->lock);
++   if (heap->map_refs[idx] && --heap->map_refs[idx] == 0)
++      block_map_put(heap, idx);
++   simple_mtx_unlock(&heap->lock);
++   return 0;
++}
++
+ static struct fd_bo_funcs heap_bo_funcs = {
+       .madvise = sa_madvise,
+       .iova = sa_iova,
+-      .map = fd_bo_map_os_mmap,
++      .map = sa_map,
++      .unmap = sa_unmap,
+       .set_name = sa_set_name,
+       .destroy = sa_destroy,
+ };
+@@ -261,8 +353,14 @@ fd_bo_heap_alloc(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
+    bo->handle = 1; /* dummy handle to make fd_bo_init_common() happy */
+    bo->alloc_flags = flags;
+ 
+-   /* Pre-initialize mmap ptr, to avoid trying to os_mmap() */
+-   bo->map = ((uint8_t *)fd_bo_map(heap->blocks[idx])) + block_offset(s);
++   /* Pre-initialize mmap ptr, to avoid trying to os_mmap().  Unmappable
++    * heaps map on demand (sa_map) so idle blocks don't hold address space.
++    */
++   if (!heap->unmappable) {
++      if (!heap->blocks[idx]->map)
++         heap->nr_mapped_blocks++;
++      bo->map = ((uint8_t *)fd_bo_map(heap->blocks[idx])) + block_offset(s);
++   }
+ 
+    fd_bo_init_common(bo, heap->dev);
+ 
+@@ -273,17 +371,35 @@ fd_bo_heap_alloc(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
+    return bo;
+ }
+ 
++struct fd_bo_heap *
++fd_bo_heap_new_unmappable(struct fd_device *dev, uint32_t flags,
++                          unsigned idle_blocks)
++{
++   struct fd_bo_heap *heap = fd_bo_heap_new(dev, flags);
++   if (heap) {
++      heap->unmappable = true;
++      heap->max_idle = MIN2(idle_blocks, ARRAY_SIZE(heap->idle));
++   }
++   return heap;
++}
++
+ void
+ fd_device_heap_stats(struct fd_device *dev, struct fd_heap_stats *st)
+ {
+    memset(st, 0, sizeof(*st));
+-   struct fd_bo_heap *heaps[2] = { dev->default_heap, dev->ring_heap };
+-   for (unsigned i = 0; i < 2; i++) {
++   struct fd_bo_heap *heaps[3] = { dev->default_heap, dev->ring_heap,
++                                   dev->image_heap };
++   for (unsigned i = 0; i < 3; i++) {
+       if (!heaps[i])
+          continue;
+       st->blocks += heaps[i]->nr_blocks;
+       st->subs += heaps[i]->nr_sub;
+       st->used_bytes += heaps[i]->used_bytes;
++      st->mapped_blocks += heaps[i]->nr_mapped_blocks;
++      if (heaps[i] == dev->image_heap) {
++         st->image_blocks = heaps[i]->nr_blocks;
++         st->image_mapped = heaps[i]->nr_mapped_blocks;
++      }
+    }
+    st->block_bytes = (uint64_t)st->blocks * FD_BO_HEAP_BLOCK_SIZE;
+ }
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index 91c6554..f276c9e 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -140,6 +140,14 @@ fd_device_init_common(struct fd_device *dev, int fd, bool use_heap)
+    if (use_heap) {
+       dev->ring_heap = fd_bo_heap_new(dev, RING_FLAGS);
+       dev->default_heap = fd_bo_heap_new(dev, 0);
++      if (dev->use_image_heap) {
++         /* So khoi 4 MiB rảnh van giu map (FD_D3DKMT_MAP_IDLE_MB, mac dinh
++          * 32 MiB) de tranh Lock2/Unlock2 lien tuc khi tai nhieu texture.
++          */
++         unsigned idle_mb = debug_get_num_option("FD_D3DKMT_MAP_IDLE_MB", 32);
++         dev->image_heap = fd_bo_heap_new_unmappable(
++            dev, 0, idle_mb / (FD_BO_HEAP_BLOCK_SIZE >> 20));
++      }
+    }
+ 
+    return dev;
+@@ -175,6 +183,11 @@ fd_device_new_d3dkmt(struct fd_kmt *kmt)
+     * (NOMAP, moi bien the mot BO) cung vao heap.
+     */
+    dev->heap_ignore_flags = FD_BO_NOMAP | FD_BO_GPUREADONLY | FD_BO_CACHED_COHERENT;
++   /* Khoi heap map suot doi chiem khong gian dia chi 2 GiB (Asphalt 9: 118
++    * khoi = 488 MB map). Texture/shader vao heap map theo yeu cau.
++    * FD_D3DKMT_IMAGE_HEAP=0 de tat.
++    */
++   dev->use_image_heap = debug_get_bool_option("FD_D3DKMT_IMAGE_HEAP", true);
+    return fd_device_init_common(dev, -1, heap);
+ }
+ #endif
+@@ -250,6 +263,9 @@ fd_device_del(struct fd_device *dev)
+    if (dev->default_heap)
+       fd_bo_heap_destroy(dev->default_heap);
+ 
++   if (dev->image_heap)
++      fd_bo_heap_destroy(dev->image_heap);
++
+    fd_bo_cache_cleanup(&dev->bo_cache, 0);
+    fd_bo_cache_cleanup(&dev->ring_cache, 0);
+ 
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index e3e0748..0dd8bea 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -296,6 +296,8 @@ struct fd_heap_stats {
+    uint32_t subs;         /* BO con dang song */
+    uint64_t block_bytes;
+    uint64_t used_bytes;   /* block_bytes - used_bytes = trong/lang phi */
++   uint32_t mapped_blocks;   /* khoi dang map CPU (moi heap) */
++   uint32_t image_blocks, image_mapped;   /* rieng image_heap (d3dkmt) */
+ };
+ void fd_device_heap_stats(struct fd_device *dev, struct fd_heap_stats *st);
+ 
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index cd34c9f..4cc8719 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -154,6 +154,16 @@ struct fd_bo_heap {
+    uint32_t nr_blocks;
+    uint32_t nr_sub;
+    uint64_t used_bytes;
++   uint32_t nr_mapped_blocks;
++
++   /* Heap "unmappable" (d3dkmt image_heap): khoi chi map CPU khi co BO con
++    * dang map (map_refs), unmap khi het; giu toi da max_idle khoi rảnh con
++    * map (LRU trong idle[]) de do map/unmap lien tuc. Doi bang lock.
++    */
++   bool unmappable;
++   uint16_t map_refs[256];
++   uint8_t idle[64];
++   unsigned nr_idle, max_idle;
+ 
+    /**
+     * Buffer allocation flags for buffers allocated from this heap.
+@@ -184,6 +194,9 @@ struct fd_bo_heap {
+ };
+ 
+ struct fd_bo_heap *fd_bo_heap_new(struct fd_device *dev, uint32_t flags);
++struct fd_bo_heap *fd_bo_heap_new_unmappable(struct fd_device *dev,
++                                             uint32_t flags,
++                                             unsigned idle_blocks);
+ void fd_bo_heap_destroy(struct fd_bo_heap *heap);
+ 
+ struct fd_bo *fd_bo_heap_block(struct fd_bo *bo);
+@@ -229,6 +242,12 @@ struct fd_device {
+     */
+    struct fd_bo_heap *default_heap;
+ 
++   /* d3dkmt: texture/shader (HINT_IMAGE / NOMAP) BOs, blocks mapped only
++    * while a sub-BO is mapped, to save 32-bit address space.
++    */
++   struct fd_bo_heap *image_heap;
++   bool use_image_heap;
++
+    bool has_cached_coherent;
+ 
+    /* Co BO ma backend khong phan biet: van cho vao default_heap (d3dkmt:
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 8dde33b..e182a71 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -741,7 +741,6 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+     * tu 2026-11-24 (Asphalt 9: 142 MB BO dang map); FD_D3DKMT_UNMAP_TEX=0 tat.
+     */
+    if (ptrans->resource->target != PIPE_BUFFER &&
+-       (ptrans->usage & PIPE_MAP_WRITE) &&
+        !(ptrans->usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))) {
+       static int unmap_tex = -1;
+       if (unmap_tex < 0)
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index d53f593..eb56814 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -179,9 +179,11 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+    size_t n = strlen(buf);
+    if (n + 1 < size) {
+       snprintf(buf + n, size - n,
+-               " | heap blk %u/%.0fMB sub %u used %.2fMB free %.2fMB",
++               " | heap blk %u/%.0fMB sub %u used %.2fMB free %.2fMB "
++               "mapped %u (img %u/%u)",
+                hs.blocks, hs.block_bytes * M, hs.subs, hs.used_bytes * M,
+-               (double)(hs.block_bytes - hs.used_bytes) * M);
++               (double)(hs.block_bytes - hs.used_bytes) * M,
++               hs.mapped_blocks, hs.image_mapped, hs.image_blocks);
+       n = strlen(buf);
+    }
+    if (n + 1 < size) {
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+index 147a342..1033e90 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -107,6 +107,8 @@ upload_shader_variant(struct ir3_shader_variant *v, void *arg)
+    fd_bo_mark_for_dump(v->bo);
+ 
+    fd_bo_upload(v->bo, v->bin, 0, v->info.size);
++   /* CPU khong doc lai ma may: tra map (d3dkmt image_heap / Lock2). */
++   fd_bo_unmap(v->bo);
+ 
+    if (v->shader->initial_variants_done && !v->binning_pass) {
+       perf_debug_message(debug, SHADER_INFO,
+-- 
+2.35.1.windows.2
+

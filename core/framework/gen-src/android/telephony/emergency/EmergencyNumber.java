@@ -4,7 +4,7 @@ package android.telephony.emergency;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class EmergencyNumber implements android.os.Parcelable, java.lang.Comparable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.emergency.EmergencyNumber.class);
     public static final int EMERGENCY_CALL_ROUTING_EMERGENCY = 1;
     public static final int EMERGENCY_CALL_ROUTING_NORMAL = 2;
     public static final int EMERGENCY_CALL_ROUTING_UNKNOWN = 0;
@@ -45,6 +45,6 @@ public final class EmergencyNumber implements android.os.Parcelable, java.lang.C
     public java.lang.String getNumber() { return (java.lang.String) meglerProps.get("Number"); }
     public boolean isFromSources(int p0) { return false; }
     public boolean isInEmergencyServiceCategories(int p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     EmergencyNumber() { this((android.os.Parcel) null); }
 }

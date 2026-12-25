@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TableRequest extends android.media.tv.BroadcastInfoRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.TableRequest.class);
     public static final int TABLE_NAME_BAT = 4;
     public static final int TABLE_NAME_CAT = 2;
     public static final int TABLE_NAME_EIT = 6;
@@ -20,6 +20,6 @@ public final class TableRequest extends android.media.tv.BroadcastInfoRequest im
     public int getTableId() { return (meglerProps.get("TableId") instanceof Integer ? (Integer) meglerProps.get("TableId") : 0); }
     public int getTableName() { return (meglerProps.get("TableName") instanceof Integer ? (Integer) meglerProps.get("TableName") : 0); }
     public int getVersion() { return (meglerProps.get("Version") instanceof Integer ? (Integer) meglerProps.get("Version") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TableRequest() { this((int) 0, (int) 0, (int) 0, (int) 0, (int) 0); }
 }

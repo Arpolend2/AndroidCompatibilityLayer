@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The test app of what the iOS shell gives a Java app of the device (MEGLER_TEST_APPS=tests/app tools/build-test-app.sh): the
+     microphone, the permissions' questions, the screen's orientation, brightness and staying on, the picker and an uninstall.
+     Each step is a line of the log, tagged HostsTest; tools/ios-play.sh's script steps answer what the user would. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.hosts" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <application android:label="@string/app_name">
+        <!-- (Its configuration changes its own: turned, it is not made again, and the picker's answer comes to the one that asked.) -->
+        <activity android:name=".Main" android:label="@string/app_name"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

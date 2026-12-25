@@ -15,9 +15,16 @@ ARM64 the two conventions are one for every call that is not variadic, and no EG
 32-bit ARM has its own adapters, for the floats of Android's softfp (ndk/mg_egl.c, GL_FLOAT_FUNCTIONS).
 
 The prototypes are Khronos' headers as the NDK ships them (MEGLER_NDK, r21e: sysroot/usr/include): EGL/egl.h, eglext.h,
-eglext_angle.h, GLES/gl.h, glext.h, GLES2/gl2.h, gl2ext.h, GLES3/gl3.h, gl31.h, gl32.h. Each type is put as the C type
-of its width and kind (GLenum u32, GLfloat float, GLint64 i64, EGLAttrib intptr_t, every handle and pointer a pointer),
-which is what a calling convention looks at; a function named in several headers must have the same in each.
+eglext_angle.h, GLES/gl.h, glext.h, GLES2/gl2.h, gl2ext.h, GLES3/gl3.h, gl31.h, gl32.h; and then ANGLE's own, those of the
+sources Megler's ANGLE is built from (gecko-w10m's third_party/angle/include, MEGLER_GECKO: tools/build-angle.py) -- the
+same headers in their later versions, and GLES2/gl2ext_angle.h, which declares the entry points of ANGLE's own extensions.
+ANGLE names those in GL_EXTENSIONS (GL_CHROMIUM_bind_uniform_location, GL_ANGLE_provoking_vertex, ...), and on x86_64
+and x86 a function with no adapter is "no such function": Flutter's Skia was given no glBindUniformLocationCHROMIUM for
+an extension the context said it had, refused the whole interface, and its apps drew nothing ("Failed to set up Skia Gr
+context", issue #27), where 32-bit ARM, which gives ANGLE's functions as they are, drew them. A function the NDK's headers
+declare keeps their prototype; one only ANGLE's declare is added with ANGLE's. Each type is put as the C type of its
+width and kind (GLenum u32, GLfloat float, GLint64 i64, EGLAttrib intptr_t, every handle and pointer a pointer), which is
+what a calling convention looks at; a function named in several headers must have the same in each.
 
 A function that takes a function of the caller's (a callback) cannot be passed on as it is: ANGLE would call guest code
 with Windows' convention. Those are written by hand in core/src/ndk/mg_gl_adapters.c (HAND below), and so are the two
@@ -49,6 +56,8 @@ HEADERS = [
     ('GLES3', 'gl32.h'), ('GLES3', 'gl31.h'), ('GLES3', 'gl3.h'), ('GLES2', 'gl2.h'), ('GLES2', 'gl2ext.h'),
     ('GLES', 'gl.h'), ('GLES', 'glext.h'),
 ]
+# ANGLE's own: the same, and the header of its own extensions.
+ANGLE_HEADERS = HEADERS + [('GLES2', 'gl2ext_angle.h')]
 
 # Written by hand in mg_gl_adapters.c: they take a callback, or give back what one was given as.
 HAND = {
@@ -64,6 +73,7 @@ HAND = {
 LEFT = {
     'eglGetProcAddress': 'the core answers it itself (mg_egl_resolve), with adapters',
     'glGetVkProcAddrNV': 'gives a function of the driver\'s (GL_NV_draw_vulkan_image, which ANGLE has not)',
+    'glBlobCacheCallbacksANGLE': 'takes ANGLE\'s own blob cache callbacks (GL_ANGLE_blob_cache), which no Android app knows of',
 }
 
 # Each type by its width and kind: what a calling convention sees of it.
@@ -86,7 +96,7 @@ HANDLES = {
 }
 CALLBACKS = {
     'GLDEBUGPROC', 'GLDEBUGPROCKHR', 'EGLDEBUGPROCKHR', 'EGLSetBlobFuncANDROID', 'EGLGetBlobFuncANDROID', 'GLVULKANPROCNV',
-    '__eglMustCastToProperFunctionPointerType',
+    '__eglMustCastToProperFunctionPointerType', 'GLGETBLOBPROCANGLE', 'GLSETBLOBPROCANGLE',
 }
 WIDE = {'i64', 'u64', 'double'}
 RESERVED = {
@@ -111,6 +121,26 @@ def ndk_include():
     if not os.path.isfile(os.path.join(inc, 'EGL', 'egl.h')):
         sys.exit('no %s/EGL/egl.h: Khronos\' headers come from the NDK (MEGLER_NDK)' % inc)
     return inc
+
+
+def angle_include():
+    """ANGLE's own headers: those of gecko-w10m's ANGLE, which tools/build-angle.py builds Megler's from (MEGLER_GECKO; else a
+    gecko-w10m beside this checkout, or beside a folder it is in, as a worktree under build/ is)."""
+    tried = []
+    gecko = msys_path(os.environ.get('MEGLER_GECKO', ''))
+    if gecko:
+        tried.append(gecko)
+    else:
+        at = ROOT
+        while os.path.dirname(at) != at:
+            at = os.path.dirname(at)
+            tried.append(os.path.join(at, 'gecko-w10m'))
+    for g in tried:
+        inc = os.path.join(g, 'engine', 'firefox', 'third_party', 'angle', 'include')
+        if os.path.isfile(os.path.join(inc, 'GLES2', 'gl2ext_angle.h')):
+            return inc
+    sys.exit('no GLES2/gl2ext_angle.h of ANGLE\'s in gecko-w10m\'s engine/firefox/third_party/angle/include (set MEGLER_GECKO); '
+             'looked in %s' % ', '.join(tried))
 
 
 def c_type(tokens, where):
@@ -158,29 +188,43 @@ def parse_params(text, where):
     return params
 
 
-def prototypes(inc):
+def convention(sig):
+    """A signature as a calling convention sees it: a pointer to const memory is a pointer, a 32- or 64-bit integer one of
+    that width whatever its sign."""
+    plain = lambda c: {'const void *': 'void *', 'u32': 'i32', 'u64': 'i64'}.get(c, c)
+    return (plain(sig[0]), tuple(plain(c) for c in sig[1]))
+
+
+def prototypes(inc, headers, label='', found=None):
+    """The prototypes of those headers under `inc`, added to `found`. A function there already (the NDK's headers are read
+    first) must have the same one there; only a header that adds a function is named with it."""
     proto = re.compile(r'\b(EGLAPI|GL_APICALL|GL_API)\s+([^;(){}#]+?)\s*\b(EGLAPIENTRY|GL_APIENTRY)\s+(\w+)\s*\(([^)]*)\)\s*;', re.S)
-    found = {}
+    found = {} if found is None else found
+    known = set(found)
     counts = []
-    for sub, name in HEADERS:
+    for sub, name in headers:
         path = os.path.join(inc, sub, name)
         text = io.open(path, encoding='utf-8', errors='replace').read()
         text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
         n = 0
         for m in proto.finditer(text):
             fname = m.group(4)
-            where = '%s/%s: %s' % (sub, name, fname)
+            where = '%s%s/%s: %s' % (label, sub, name, fname)
             ret = c_type(re.findall(r'\*|\w+', m.group(2)), where + ', its result')
             params = parse_params(m.group(5), where)
             n += 1
             sig = (ret['c'], tuple(p['c'] for p in params))
             if fname in found:
-                if found[fname]['sig'] != sig:
+                # (Of the NDK's and ANGLE's headers, one may say const where the other does not -- eglSwapBuffersWithDamageKHR's
+                # rectangles -- or EGLint where the other says EGLenum, as eglProgramCacheResizeANGLE's mode, which no calling
+                # convention sees: the NDK's is kept.)
+                if found[fname]['sig'] != sig and (fname not in known or convention(found[fname]['sig']) != convention(sig)):
                     sys.exit('%s differs from %s: %s against %s' % (where, found[fname]['where'], sig, found[fname]['sig']))
-                found[fname]['headers'].append('%s/%s' % (sub, name))
+                if fname not in known:
+                    found[fname]['headers'].append('%s%s/%s' % (label, sub, name))
                 continue
-            found[fname] = {'name': fname, 'ret': ret, 'params': params, 'sig': sig, 'where': where, 'headers': ['%s/%s' % (sub, name)]}
-        counts.append(('%s/%s' % (sub, name), n))
+            found[fname] = {'name': fname, 'ret': ret, 'params': params, 'sig': sig, 'where': where, 'headers': ['%s%s/%s' % (label, sub, name)]}
+        counts.append(('%s%s/%s' % (label, sub, name), n))
     return found, counts
 
 
@@ -207,7 +251,7 @@ def stack_bytes(fn):
 HEAD = '''/*
  * EGL's and OpenGL ES's entry points as guest code calls them, each an adapter to ANGLE's function of the same name as
  * Windows' convention has it (MG_GLAPI): x86_64 and x86 on desktop Windows (mg_gl_adapters.c, docs/DESKTOP.md).
- * GENERATED by tools/gl-adapters.py from Khronos' headers as the NDK ships them -- do not edit; run it again.
+ * GENERATED by tools/gl-adapters.py from Khronos' headers as the NDK ships them and ANGLE's own -- do not edit; run it again.
  *
  * h_<name> is ANGLE's function (a slot mg_gl_adapter fills), a_<name> the adapter. Every handle and pointer is a pointer
  * here, every other type the C type of its width: what a calling convention looks at.
@@ -257,7 +301,7 @@ def emit(found, counts):
 def asked_by_core(found):
     """EGL and OpenGL ES names the core asks ANGLE for by a string: in calls of A(), angle(), mg_egl_host(), FN() and
     mg_java_gl_fn(), and in mg_gltex.c's resolve()."""
-    files = ['core/src/ndk/mg_egl.c', 'core/src/ndk/mg_gltex.c', 'core/src/drivers/mg_java_gl.c', 'core/src/drivers/mg_java_webview.c',
+    files = ['core/src/ndk/mg_egl.c', 'core/src/ndk/mg_gltex.c', 'core/src/drivers/mg_java_gl.c',
              'core/src/drivers/mg_java_gles.c']
     calls = re.compile(r'\b(?:A\(\s*\w+\s*,|angle\(|mg_egl_host\(|FN\(\s*\w+\s*,\s*\w+\s*,|mg_java_gl_fn\(\s*&?[\w\[\]]+\s*,|resolve\()\s*"((?:egl|gl)[A-Z]\w*)"')
     asked = set()
@@ -269,10 +313,12 @@ def asked_by_core(found):
 
 def main():
     check = '--check' in sys.argv[1:]
-    found, counts = prototypes(ndk_include())
-    text, n, most = emit(found, counts)
-    print('%d entry points of EGL and OpenGL ES in the NDK\'s headers: %d adapters (%d written by hand), %d left out; '
-          'at most %d bytes of arguments on x86\'s stack' % (len(found), n, len(HAND), len(LEFT), most))
+    found, counts = prototypes(ndk_include(), HEADERS)
+    ndk = len(found)
+    found, more = prototypes(angle_include(), ANGLE_HEADERS, 'ANGLE\'s ', dict(found))
+    text, n, most = emit(found, counts + more)
+    print('%d entry points of EGL and OpenGL ES in the NDK\'s headers and %d more in ANGLE\'s: %d adapters (%d written by hand), %d '
+          'left out; at most %d bytes of arguments on x86\'s stack' % (ndk, len(found) - ndk, n, len(HAND), len(LEFT), most))
     unknown, asked = asked_by_core(found)
     print('the core asks ANGLE for %d of them by name%s' % (asked, (': these are in no header, and would be "no such function" on '
                                                                     'x86_64 and x86: ' + ', '.join(unknown)) if unknown else ', every one declared'))

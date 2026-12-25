@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.AdRequest.class);
     public static final java.lang.String KEY_AUDIO_METADATA = "key_audio_metadata";
     public static final java.lang.String KEY_VIDEO_METADATA = "key_video_metadata";
     public static final int REQUEST_TYPE_START = 1;
@@ -21,6 +21,6 @@ public final class AdRequest implements android.os.Parcelable {
     public long getStartTimeMillis() { return (meglerProps.get("StartTimeMillis") instanceof Long ? (Long) meglerProps.get("StartTimeMillis") : 0L); }
     public long getStopTimeMillis() { return (meglerProps.get("StopTimeMillis") instanceof Long ? (Long) meglerProps.get("StopTimeMillis") : 0L); }
     public android.net.Uri getUri() { return (android.net.Uri) meglerProps.get("Uri"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AdRequest() { this((int) 0, (int) 0, (android.net.Uri) null, (long) 0L, (long) 0L, (long) 0L, (android.os.Bundle) null); }
 }

@@ -3,6 +3,7 @@
 #include <QEventLoop>
 #include <QOpenGLContext>
 #include <QOffscreenSurface>
+#include <QPainter>
 #include <QQmlContext>
 #include <QQuickView>
 #include <QSurfaceFormat>
@@ -207,6 +208,7 @@ int main(int argc, char **argv)
     }
 
     view.rootObject()->setVisible(false);
+    view.setColor(Qt::blue);
     PreviewSceneSegment *segment = new PreviewSceneSegment(view.contentItem());
     segment->setSize(QSizeF(96, 32));
     {
@@ -328,6 +330,81 @@ int main(int argc, char **argv)
     if (!remoteVisible) {
         std::fprintf(stderr, "C++ segment did not render the imported remote texture\n");
         return 1;
+    }
+
+    PreviewSceneEglFramePtr filterFrame(new PreviewSceneEglFrame);
+    filterFrame->frame.width = 3;
+    filterFrame->frame.height = 1;
+    filterFrame->importTexture = [](QString *) {
+        const GLubyte pixels[] = {0, 0, 0, 0, 128, 0, 0, 128, 0, 255, 0, 255};
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 3, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return texture;
+    };
+    QImage input(3, 1, QImage::Format_ARGB32_Premultiplied);
+    input.setPixelColor(0, 0, Qt::transparent);
+    input.setPixelColor(1, 0, QColor(255, 0, 0, 128));
+    input.setPixelColor(2, 0, Qt::green);
+    command.eglFrame = filterFrame;
+    command.rect = QRectF(0, 0, 48, 16);
+    command.sourceRect = QRectF(0, 0, 3, 1);
+    command.clip = QRectF(8, 0, 32, 16);
+    command.matrix = QTransform().translate(4, 4);
+    command.opacity = 0.5;
+    struct FilterCase { int mode; QColor color; };
+    const FilterCase cases[] = {
+        {PreviewSceneCommand::EglSrcIn, QColor(64, 128, 192, 128)},
+        {PreviewSceneCommand::EglSrcIn, QColor(192, 24, 64, 200)},
+        {PreviewSceneCommand::EglSrcAtop, QColor(64, 128, 192, 128)},
+        {PreviewSceneCommand::NoEglFilter, QColor()}
+    };
+    for (const FilterCase &test : cases) {
+        const int filter = test.mode;
+        command.style = filter;
+        command.color = test.color;
+        commands[0] = command;
+        segment->setCommands(commands);
+        QImage expected(96, 32, QImage::Format_ARGB32_Premultiplied);
+        expected.fill(Qt::blue);
+        QImage tinted = input.copy();
+        if (filter != PreviewSceneCommand::NoEglFilter) {
+            QPainter tint(&tinted);
+            tint.setCompositionMode(filter == PreviewSceneCommand::EglSrcIn
+                ? QPainter::CompositionMode_SourceIn : QPainter::CompositionMode_SourceAtop);
+            tint.fillRect(tinted.rect(), command.color);
+        }
+        QPainter reference(&expected);
+        reference.translate(4, 4);
+        reference.setClipRect(command.clip);
+        reference.setOpacity(command.opacity);
+        reference.drawImage(command.rect, tinted, command.sourceRect);
+        reference.end();
+        timer.restart();
+        bool matches = false;
+        do {
+            app.processEvents(QEventLoop::AllEvents, 50);
+            frame = view.grabWindow();
+            matches = !frame.isNull();
+            for (const QPoint point : {QPoint(6, 8), QPoint(14, 8), QPoint(26, 8),
+                                       QPoint(42, 8), QPoint(48, 8)}) {
+                if (!matches)
+                    break;
+                const QColor actual = frame.pixelColor(point), wanted = expected.pixelColor(point);
+                matches = near(actual.red(), wanted.red()) && near(actual.green(), wanted.green()) &&
+                          near(actual.blue(), wanted.blue()) && near(actual.alpha(), wanted.alpha());
+            }
+            if (matches)
+                break;
+            QThread::msleep(10);
+        } while (timer.elapsed() < 5000);
+        if (!matches) {
+            std::fprintf(stderr, "GPU bitmap filter %d did not match the premultiplied reference\n", filter);
+            return 1;
+        }
     }
 
     typedef std::aligned_storage<sizeof(PreviewSceneEglFrame),

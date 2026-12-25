@@ -109,6 +109,9 @@ public abstract class Drawable {
     public boolean canApplyTheme() { return false; }
     public void applyTheme(Resources.Theme t) {}
     public Region getTransparentRegion() { return null; }
+    // As Android's: the one without a theme calls the one with, never the other way round. A drawable that overrides both
+    // and calls super from each (Material's FocusRingDrawable, in Google's Clock) went round between them until the stack
+    // ran out (StackOverflowError, 12157 frames).
     public void inflate(Resources r, org.xmlpull.v1.XmlPullParser p, android.util.AttributeSet a) throws org.xmlpull.v1.XmlPullParserException, java.io.IOException { inflate(r, p, a, null); }
     public void inflate(Resources r, org.xmlpull.v1.XmlPullParser p, android.util.AttributeSet a, Resources.Theme t) throws org.xmlpull.v1.XmlPullParserException, java.io.IOException {}
 

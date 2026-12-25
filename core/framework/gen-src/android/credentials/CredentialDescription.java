@@ -4,12 +4,12 @@ package android.credentials;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CredentialDescription implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.credentials.CredentialDescription.class);
     public CredentialDescription(java.lang.String p0, java.util.Set p1, java.util.List p2) {}
     public int describeContents() { return 0; }
     public java.util.List getCredentialEntries() { return (meglerProps.get("CredentialEntries") != null ? (java.util.List) meglerProps.get("CredentialEntries") : new java.util.ArrayList()); }
     public java.util.Set getSupportedElementKeys() { return (meglerProps.get("SupportedElementKeys") != null ? (java.util.Set) meglerProps.get("SupportedElementKeys") : new java.util.HashSet()); }
     public java.lang.String getType() { return (java.lang.String) meglerProps.get("Type"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CredentialDescription() { this((java.lang.String) null, (java.util.Set) null, (java.util.List) null); }
 }

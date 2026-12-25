@@ -45,6 +45,8 @@ void mg_gfx_natives_tests_set_scratch(const char *dir);
  * NULL): not while an app runs.
  */
 int mg_gl_natives_tests_run(mg_test_sink sink, void *user, int *checks);
+/* The folder of the guest test libraries (tools/build-guest.sh), where the build runs guest code: the tests above that draw from guest code load theirs from it. NULL: none. */
+void mg_gl_tests_set_guest_dir(const char *dir);
 
 #ifdef __cplusplus
 }

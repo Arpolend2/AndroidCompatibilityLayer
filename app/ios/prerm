@@ -1,0 +1,15 @@
+#!/bin/sh
+#
+# Before the package is taken away, on the device.
+#
+# The apps Megler made of APKs (/Applications/Megler-*.app) run Megler's own executable through a link: without Megler
+# their icons would stay and do nothing. They go with it; on an upgrade they stay, and run the new Megler.
+case "$1" in
+remove|purge)
+	rm -rf /Applications/Megler-*.app
+	if command -v uicache >/dev/null 2>&1; then
+		su mobile -c uicache 2>/dev/null || uicache 2>/dev/null || true
+	fi
+	;;
+esac
+exit 0

@@ -4,16 +4,16 @@ package android.health.connect.datatypes;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ExerciseRoute implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.health.connect.datatypes.ExerciseRoute.class);
     public ExerciseRoute(java.util.List p0) {}
     public int describeContents() { return 0; }
     public java.util.List getRouteLocations() { return (meglerProps.get("RouteLocations") != null ? (java.util.List) meglerProps.get("RouteLocations") : new java.util.ArrayList()); }
     public android.health.connect.internal.datatypes.ExerciseRouteInternal toRouteInternal() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ExerciseRoute() { this((java.util.List) null); }
     public static final class Location implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.health.connect.datatypes.ExerciseRoute.Location.class);
         public int describeContents() { return 0; }
         public android.health.connect.datatypes.units.Length getAltitude() { return (android.health.connect.datatypes.units.Length) meglerProps.get("Altitude"); }
         public android.health.connect.datatypes.units.Length getHorizontalAccuracy() { return (android.health.connect.datatypes.units.Length) meglerProps.get("HorizontalAccuracy"); }
@@ -22,7 +22,7 @@ public final class ExerciseRoute implements android.os.Parcelable {
         public java.time.Instant getTime() { return (java.time.Instant) meglerProps.get("Time"); }
         public android.health.connect.datatypes.units.Length getVerticalAccuracy() { return (android.health.connect.datatypes.units.Length) meglerProps.get("VerticalAccuracy"); }
         public android.health.connect.internal.datatypes.ExerciseRouteInternal.LocationInternal toExerciseRouteLocationInternal() { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Location() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

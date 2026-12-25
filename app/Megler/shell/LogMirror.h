@@ -34,7 +34,11 @@ namespace megler::app::logMirror {
 constexpr uint64_t capBytes = 16ull << 20;
 
 /// The files of a package's LocalState its logs are: megler.log and the two runs before it, megler-boot.txt, the checks'
-/// logs, the old settings.ini, flags-from-pictures.txt, storage-in-shared.txt, install-refusal.txt.
+/// logs, the old settings.ini, flags-from-pictures.txt, storage-in-shared.txt, install-refusal.txt, and Mesa's own logs
+/// under the flag mesa-diag (fdkmt.log, fd_egl_share.log: core/src/ndk/mg_egl.c, mesa_load), with the first two dumps of a
+/// hung GPU's command buffers under mesa-env-FDKMT_DUMP_HANG=1 too (fdkmt_hang_1.bin, fdkmt_hang_2.bin); and the D3DKMT
+/// core's bring-up journal of a GPU it was never verified on, this start's and the one before (fdkmt-steps.txt,
+/// fdkmt-steps.prev.txt), with its first submits' command buffers (fdkmt-submit-1.bin to -6.bin).
 const std::vector<std::wstring>& names();
 /// <shared>\logs, which has a folder for each package; empty where Windows gives no shared folder.
 std::wstring root();

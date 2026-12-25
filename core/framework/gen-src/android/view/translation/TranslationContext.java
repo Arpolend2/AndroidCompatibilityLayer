@@ -4,7 +4,7 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TranslationContext implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.TranslationContext.class);
     public static final int FLAG_DEFINITIONS = 4;
     public static final int FLAG_LOW_LATENCY = 1;
     public static final int FLAG_TRANSLITERATION = 2;
@@ -14,7 +14,7 @@ public final class TranslationContext implements android.os.Parcelable {
     public android.view.translation.TranslationSpec getSourceSpec() { return (android.view.translation.TranslationSpec) meglerProps.get("SourceSpec"); }
     public android.view.translation.TranslationSpec getTargetSpec() { return (android.view.translation.TranslationSpec) meglerProps.get("TargetSpec"); }
     public int getTranslationFlags() { return (meglerProps.get("TranslationFlags") instanceof Integer ? (Integer) meglerProps.get("TranslationFlags") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TranslationContext() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

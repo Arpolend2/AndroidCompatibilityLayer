@@ -31,6 +31,16 @@ public:
         update();
     }
 
+    void setTile(int tile)
+    {
+        m_data.linearGradient.first = QColor(255, 0, 0);
+        m_data.linearGradient.last = QColor(0, 0, 255);
+        m_data.linearGradient.paintAlpha = 1;
+        m_data.linearGradient.equation = QVector3D(1.0f / 16.0f, 0, -1.0f);
+        m_data.linearGradient.tile = tile;
+        update();
+    }
+
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) override
     {
@@ -109,6 +119,32 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "Gradient material update incorrect: %s\n",
                      qPrintable(updated.name(QColor::HexArgb)));
         return 1;
+    }
+    for (int tile : {1, 2}) {
+        item.setTile(tile);
+        timer.restart();
+        while (timer.elapsed() < 5000) {
+            app.processEvents(QEventLoop::AllEvents, 50);
+            frame = window.grabWindow();
+            const qreal position = (12.5 - 8) / 16.0 - 1;
+            const qreal t = tile == 1 ? position - std::floor(position) :
+                            1 - std::abs((position - 2 * std::floor(position / 2)) - 1);
+            if (!frame.isNull() && near(frame.pixelColor(12, 20).blue(), qRound(255 * t * 0.8)))
+                break;
+            QThread::msleep(10);
+        }
+        for (int x : {12, 24, 40, 54}) {
+            const qreal position = (x + 0.5 - 8) / 16.0 - 1;
+            const qreal t = tile == 1 ? position - std::floor(position) :
+                            1 - std::abs((position - 2 * std::floor(position / 2)) - 1);
+            const QColor pixel = frame.pixelColor(x, 20);
+            if (!near(pixel.red(), qRound(255 * (1 - t) * 0.8)) ||
+                !near(pixel.green(), 0) || !near(pixel.blue(), qRound(255 * t * 0.8))) {
+                std::fprintf(stderr, "Tiled gradient %d pixel %d incorrect: %s\n",
+                             tile, x, qPrintable(pixel.name(QColor::HexArgb)));
+                return 1;
+            }
+        }
     }
     return 0;
 }

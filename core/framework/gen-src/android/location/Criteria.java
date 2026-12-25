@@ -9,7 +9,7 @@ public class Criteria implements android.os.Parcelable {
     public static final int ACCURACY_HIGH = 3;
     public static final int ACCURACY_LOW = 1;
     public static final int ACCURACY_MEDIUM = 2;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.Criteria.class);
     public static final int NO_REQUIREMENT = 0;
     public static final int POWER_HIGH = 3;
     public static final int POWER_LOW = 1;
@@ -37,5 +37,5 @@ public class Criteria implements android.os.Parcelable {
     public void setSpeedAccuracy(int p0) { meglerProps.put("SpeedAccuracy", Integer.valueOf(p0)); }
     public void setSpeedRequired(boolean p0) { meglerProps.put("SpeedRequired", Boolean.valueOf(p0)); }
     public void setVerticalAccuracy(int p0) { meglerProps.put("VerticalAccuracy", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

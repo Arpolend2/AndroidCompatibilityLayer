@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Megler NFC</string>
+    <string name="service">Test card</string>
+    <string name="loyalty">Test loyalty card</string>
+    <string name="card">Test payment card</string>
+    <string name="aid_ppse">325041592E5359532E4444463031</string>
+</resources>

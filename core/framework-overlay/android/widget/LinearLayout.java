@@ -20,6 +20,12 @@
 // are what this layer mostly runs: a row of tabs with no limit on its width (a tab strip in a HorizontalScrollView) keeps
 // each tab as wide as its label under it, where the first rule gives every tab the same width, the average.
 // Everything else is the original's, unchanged.
+//
+// And its paddings are its fields (mPaddingTop...), as Android's layouts read them, not getPaddingTop() and the others, which
+// an app's subclass may override: VK's text field row (com.vk.core.view.components.formitem.VkInputSelect) hands its vertical
+// padding to the text field inside it and answers getPaddingTop() with the field's, so the padding was taken twice -- the
+// field 48 px high within the row's 104, its text below its own clip, and no text to be seen. FrameLayout, RelativeLayout, AbsoluteLayout,
+// TableLayout and TableRow read theirs the same way.
 package android.widget;
 
 import android.content.Context;
@@ -133,16 +139,16 @@ public class LinearLayout extends ViewGroup {
         if (mOrientation == VERTICAL) {
             int major = mGravity & Gravity.VERTICAL_GRAVITY_MASK;
             if (major != Gravity.TOP) {
-                if (major == Gravity.BOTTOM) childTop = getBottom() - getTop() - getPaddingBottom() - mTotalLength;
-                else if (major == Gravity.CENTER_VERTICAL) childTop += ((getBottom() - getTop() - getPaddingTop() - getPaddingBottom()) - mTotalLength) / 2;
+                if (major == Gravity.BOTTOM) childTop = getBottom() - getTop() - mPaddingBottom - mTotalLength;
+                else if (major == Gravity.CENTER_VERTICAL) childTop += ((getBottom() - getTop() - mPaddingTop - mPaddingBottom) - mTotalLength) / 2;
             }
         }
         return childTop + ((LayoutParams) child.getLayoutParams()).topMargin + b;
     }
     protected boolean hasDividerBeforeChildAt(int i) {
-        if (i == getChildCount()) return (mShowDividers & SHOW_DIVIDER_END) != 0;
+        if (i == getVirtualChildCount()) return (mShowDividers & SHOW_DIVIDER_END) != 0;
         boolean allGone = true;
-        for (int k = i - 1; k >= 0; k--) if (getChildAt(k).getVisibility() != GONE) { allGone = false; break; }
+        for (int k = i - 1; k >= 0; k--) { View c = getVirtualChildAt(k); if (c != null && c.getVisibility() != GONE) { allGone = false; break; } }
         return allGone ? (mShowDividers & SHOW_DIVIDER_BEGINNING) != 0 : (mShowDividers & SHOW_DIVIDER_MIDDLE) != 0;
     }
     @Override protected void onMeasure(int ws, int hs) { if (mOrientation == VERTICAL) measureVertical(ws, hs); else measureHorizontal(ws, hs); }
@@ -203,7 +209,7 @@ public class LinearLayout extends ViewGroup {
                 mTotalLength = Math.max(totalLength, totalLength + largestChildHeight + lp.topMargin + lp.bottomMargin);
             }
         }
-        mTotalLength += getPaddingTop() + getPaddingBottom();
+        mTotalLength += mPaddingTop + mPaddingBottom;
         int heightSize = Math.max(mTotalLength, getSuggestedMinimumHeight());
         int heightSizeAndState = resolveSizeAndState(heightSize, hs, 0);
         heightSize = heightSizeAndState & MEASURED_SIZE_MASK;
@@ -225,7 +231,7 @@ public class LinearLayout extends ViewGroup {
                     else if (lp.height == 0 && (!allowInconsistentMeasurement() || hm == MeasureSpec.EXACTLY)) childHeight = share;
                     else childHeight = child.getMeasuredHeight() + share;
                     int chs = MeasureSpec.makeMeasureSpec(Math.max(0, childHeight), MeasureSpec.EXACTLY);
-                    int cws = getChildMeasureSpec(ws, getPaddingLeft() + getPaddingRight() + lp.leftMargin + lp.rightMargin, lp.width);
+                    int cws = getChildMeasureSpec(ws, mPaddingLeft + mPaddingRight + lp.leftMargin + lp.rightMargin, lp.width);
                     child.measure(cws, chs);
                     childState = combineMeasuredStates(childState, child.getMeasuredState() & (MEASURED_STATE_MASK >> MEASURED_HEIGHT_STATE_SHIFT));
                 }
@@ -237,7 +243,7 @@ public class LinearLayout extends ViewGroup {
                 int totalLength = mTotalLength;
                 mTotalLength = Math.max(totalLength, totalLength + child.getMeasuredHeight() + lp.topMargin + lp.bottomMargin);
             }
-            mTotalLength += getPaddingTop() + getPaddingBottom();
+            mTotalLength += mPaddingTop + mPaddingBottom;
         } else {
             alternativeMaxWidth = Math.max(alternativeMaxWidth, weightedMaxWidth);
             if (mUseLargestChild && hm != MeasureSpec.EXACTLY) {
@@ -250,7 +256,7 @@ public class LinearLayout extends ViewGroup {
             }
         }
         if (!allFillParent && wm != MeasureSpec.EXACTLY) maxWidth = alternativeMaxWidth;
-        maxWidth += getPaddingLeft() + getPaddingRight();
+        maxWidth += mPaddingLeft + mPaddingRight;
         maxWidth = Math.max(maxWidth, getSuggestedMinimumWidth());
         setMeasuredDimension(resolveSizeAndState(maxWidth, ws, childState), heightSizeAndState);
         if (matchWidth) forceUniformWidth(count, hs);
@@ -269,12 +275,25 @@ public class LinearLayout extends ViewGroup {
             }
         }
     }
+    /*
+     * Android's hooks for TableRow, which is a horizontal LinearLayout whose children are the table's columns: a cell that
+     * spans columns is the child of each of them (getVirtualChildAt, getChildrenSkipCount), a column without a cell takes its
+     * width (measureNullChild), a cell is measured at its columns' width (measureChildBeforeLayout) and placed in them by its
+     * gravity (getLocationOffset, getNextLocationOffset). For a LinearLayout itself they change nothing.
+     */
+    View getVirtualChildAt(int i) { return getChildAt(i); }
+    int getVirtualChildCount() { return getChildCount(); }
+    int measureNullChild(int i) { return 0; }
+    void measureChildBeforeLayout(View child, int i, int ws, int totalWidth, int hs, int totalHeight) { measureChildWithMargins(child, ws, totalWidth, hs, totalHeight); }
+    int getChildrenSkipCount(View child, int i) { return 0; }
+    int getLocationOffset(View child) { return 0; }
+    int getNextLocationOffset(View child) { return 0; }
     void measureHorizontal(int ws, int hs) {
         mTotalLength = 0;
         int maxHeight = 0, childState = 0, alternativeMaxHeight = 0, weightedMaxHeight = 0, largestChildWidth = Integer.MIN_VALUE, usedExcessSpace = 0;
         boolean allFillParent = true, matchHeight = false, skippedMeasure = false;
         float totalWeight = 0;
-        int count = getChildCount();
+        int count = getVirtualChildCount();
         int wm = MeasureSpec.getMode(ws), hm = MeasureSpec.getMode(hs);
         if (mMaxAscent == null || mMaxDescent == null) { mMaxAscent = new int[4]; mMaxDescent = new int[4]; }
         int[] maxAscent = mMaxAscent, maxDescent = mMaxDescent;
@@ -282,8 +301,9 @@ public class LinearLayout extends ViewGroup {
         maxDescent[0] = maxDescent[1] = maxDescent[2] = maxDescent[3] = -1;
         boolean baselineAligned = mBaselineAligned, useLargestChild = mUseLargestChild, isExactly = wm == MeasureSpec.EXACTLY;
         for (int i = 0; i < count; ++i) {
-            View child = getChildAt(i);
-            if (child == null || child.getVisibility() == GONE) continue;
+            View child = getVirtualChildAt(i);
+            if (child == null) { mTotalLength += measureNullChild(i); continue; }
+            if (child.getVisibility() == GONE) { i += getChildrenSkipCount(child, i); continue; }
             if (hasDividerBeforeChildAt(i)) mTotalLength += mDividerWidth;
             LayoutParams lp = (LayoutParams) child.getLayoutParams();
             totalWeight += lp.weight;
@@ -296,11 +316,11 @@ public class LinearLayout extends ViewGroup {
             } else {
                 if (useExcessSpace) lp.width = LayoutParams.WRAP_CONTENT;
                 int usedWidth = totalWeight == 0 ? mTotalLength : 0;
-                measureChildWithMargins(child, ws, usedWidth, hs, 0);
+                measureChildBeforeLayout(child, i, ws, usedWidth, hs, 0);
                 int childWidth = child.getMeasuredWidth();
                 if (useExcessSpace) { lp.width = 0; usedExcessSpace += childWidth; }
-                if (isExactly) mTotalLength += childWidth + lp.leftMargin + lp.rightMargin;
-                else { int total = mTotalLength; mTotalLength = Math.max(total, total + childWidth + lp.leftMargin + lp.rightMargin); }
+                if (isExactly) mTotalLength += childWidth + lp.leftMargin + lp.rightMargin + getNextLocationOffset(child);
+                else { int total = mTotalLength; mTotalLength = Math.max(total, total + childWidth + lp.leftMargin + lp.rightMargin + getNextLocationOffset(child)); }
                 if (useLargestChild) largestChildWidth = Math.max(childWidth, largestChildWidth);
             }
             boolean matchHeightLocally = false;
@@ -320,6 +340,7 @@ public class LinearLayout extends ViewGroup {
             allFillParent = allFillParent && lp.height == LayoutParams.MATCH_PARENT;
             if (lp.weight > 0) weightedMaxHeight = Math.max(weightedMaxHeight, matchHeightLocally ? margin : childHeight);
             else alternativeMaxHeight = Math.max(alternativeMaxHeight, matchHeightLocally ? margin : childHeight);
+            i += getChildrenSkipCount(child, i);
         }
         if (mTotalLength > 0 && hasDividerBeforeChildAt(count)) mTotalLength += mDividerWidth;
         if (maxAscent[1] != -1 || maxAscent[0] != -1 || maxAscent[2] != -1 || maxAscent[3] != -1) {
@@ -330,14 +351,14 @@ public class LinearLayout extends ViewGroup {
         if (useLargestChild && (wm == MeasureSpec.AT_MOST || wm == MeasureSpec.UNSPECIFIED)) {
             mTotalLength = 0;
             for (int i = 0; i < count; ++i) {
-                View child = getChildAt(i);
+                View child = getVirtualChildAt(i);
                 if (child == null || child.getVisibility() == GONE) continue;
                 LayoutParams lp = (LayoutParams) child.getLayoutParams();
                 if (isExactly) mTotalLength += largestChildWidth + lp.leftMargin + lp.rightMargin;
                 else { int total = mTotalLength; mTotalLength = Math.max(total, total + largestChildWidth + lp.leftMargin + lp.rightMargin); }
             }
         }
-        mTotalLength += getPaddingLeft() + getPaddingRight();
+        mTotalLength += mPaddingLeft + mPaddingRight;
         int widthSize = Math.max(mTotalLength, getSuggestedMinimumWidth());
         int widthSizeAndState = resolveSizeAndState(widthSize, ws, 0);
         widthSize = widthSizeAndState & MEASURED_SIZE_MASK;
@@ -349,7 +370,7 @@ public class LinearLayout extends ViewGroup {
             maxHeight = -1;
             mTotalLength = 0;
             for (int i = 0; i < count; ++i) {
-                View child = getChildAt(i);
+                View child = getVirtualChildAt(i);
                 if (child == null || child.getVisibility() == GONE) continue;
                 LayoutParams lp = (LayoutParams) child.getLayoutParams();
                 float childWeight = lp.weight;
@@ -362,12 +383,12 @@ public class LinearLayout extends ViewGroup {
                     else if (lp.width == 0 && (!allowInconsistentMeasurement() || wm == MeasureSpec.EXACTLY)) childWidth = share;
                     else childWidth = child.getMeasuredWidth() + share;
                     int cws = MeasureSpec.makeMeasureSpec(Math.max(0, childWidth), MeasureSpec.EXACTLY);
-                    int chs = getChildMeasureSpec(hs, getPaddingTop() + getPaddingBottom() + lp.topMargin + lp.bottomMargin, lp.height);
+                    int chs = getChildMeasureSpec(hs, mPaddingTop + mPaddingBottom + lp.topMargin + lp.bottomMargin, lp.height);
                     child.measure(cws, chs);
                     childState = combineMeasuredStates(childState, child.getMeasuredState() & MEASURED_STATE_MASK);
                 }
-                if (isExactly) mTotalLength += child.getMeasuredWidth() + lp.leftMargin + lp.rightMargin;
-                else { int total = mTotalLength; mTotalLength = Math.max(total, total + child.getMeasuredWidth() + lp.leftMargin + lp.rightMargin); }
+                if (isExactly) mTotalLength += child.getMeasuredWidth() + lp.leftMargin + lp.rightMargin + getNextLocationOffset(child);
+                else { int total = mTotalLength; mTotalLength = Math.max(total, total + child.getMeasuredWidth() + lp.leftMargin + lp.rightMargin + getNextLocationOffset(child)); }
                 boolean matchHeightLocally = hm != MeasureSpec.EXACTLY && lp.height == LayoutParams.MATCH_PARENT;
                 int margin = lp.topMargin + lp.bottomMargin, childHeight = child.getMeasuredHeight() + margin;
                 maxHeight = Math.max(maxHeight, childHeight);
@@ -383,7 +404,7 @@ public class LinearLayout extends ViewGroup {
                     }
                 }
             }
-            mTotalLength += getPaddingLeft() + getPaddingRight();
+            mTotalLength += mPaddingLeft + mPaddingRight;
             if (maxAscent[1] != -1 || maxAscent[0] != -1 || maxAscent[2] != -1 || maxAscent[3] != -1) {
                 int ascent = Math.max(maxAscent[3], Math.max(maxAscent[0], Math.max(maxAscent[1], maxAscent[2])));
                 int descent = Math.max(maxDescent[3], Math.max(maxDescent[0], Math.max(maxDescent[1], maxDescent[2])));
@@ -393,7 +414,7 @@ public class LinearLayout extends ViewGroup {
             alternativeMaxHeight = Math.max(alternativeMaxHeight, weightedMaxHeight);
             if (useLargestChild && wm != MeasureSpec.EXACTLY) {
                 for (int i = 0; i < count; i++) {
-                    View child = getChildAt(i);
+                    View child = getVirtualChildAt(i);
                     if (child == null || child.getVisibility() == GONE) continue;
                     LayoutParams lp = (LayoutParams) child.getLayoutParams();
                     if (lp.weight > 0) child.measure(MeasureSpec.makeMeasureSpec(largestChildWidth, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(child.getMeasuredHeight(), MeasureSpec.EXACTLY));
@@ -401,7 +422,7 @@ public class LinearLayout extends ViewGroup {
             }
         }
         if (!allFillParent && hm != MeasureSpec.EXACTLY) maxHeight = alternativeMaxHeight;
-        maxHeight += getPaddingTop() + getPaddingBottom();
+        maxHeight += mPaddingTop + mPaddingBottom;
         maxHeight = Math.max(maxHeight, getSuggestedMinimumHeight());
         setMeasuredDimension(widthSizeAndState | (childState & MEASURED_STATE_MASK), resolveSizeAndState(maxHeight, hs, childState << MEASURED_HEIGHT_STATE_SHIFT));
         if (matchHeight) forceUniformHeight(count, ws);
@@ -409,7 +430,7 @@ public class LinearLayout extends ViewGroup {
     private void forceUniformHeight(int count, int ws) {
         int uniform = MeasureSpec.makeMeasureSpec(getMeasuredHeight(), MeasureSpec.EXACTLY);
         for (int i = 0; i < count; ++i) {
-            View child = getChildAt(i);
+            View child = getVirtualChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
             LayoutParams lp = (LayoutParams) child.getLayoutParams();
             if (lp.height == LayoutParams.MATCH_PARENT) {
@@ -422,14 +443,14 @@ public class LinearLayout extends ViewGroup {
     }
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) { if (mOrientation == VERTICAL) layoutVertical(l, t, r, b); else layoutHorizontal(l, t, r, b); }
     void layoutVertical(int left, int top, int right, int bottom) {
-        int paddingLeft = getPaddingLeft(), width = right - left, childRight = width - getPaddingRight(), childSpace = width - paddingLeft - getPaddingRight();
+        int paddingLeft = mPaddingLeft, width = right - left, childRight = width - mPaddingRight, childSpace = width - paddingLeft - mPaddingRight;
         int count = getChildCount();
         int majorGravity = mGravity & Gravity.VERTICAL_GRAVITY_MASK, minorGravity = mGravity & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK;
         int childTop;
         switch (majorGravity) {
-        case Gravity.BOTTOM: childTop = getPaddingTop() + bottom - top - mTotalLength; break;
-        case Gravity.CENTER_VERTICAL: childTop = getPaddingTop() + (bottom - top - mTotalLength) / 2; break;
-        default: childTop = getPaddingTop();
+        case Gravity.BOTTOM: childTop = mPaddingTop + bottom - top - mTotalLength; break;
+        case Gravity.CENTER_VERTICAL: childTop = mPaddingTop + (bottom - top - mTotalLength) / 2; break;
+        default: childTop = mPaddingTop;
         }
         for (int i = 0; i < count; i++) {
             View child = getChildAt(i);
@@ -451,20 +472,21 @@ public class LinearLayout extends ViewGroup {
         }
     }
     void layoutHorizontal(int left, int top, int right, int bottom) {
-        int paddingTop = getPaddingTop(), height = bottom - top, childBottom = height - getPaddingBottom(), childSpace = height - paddingTop - getPaddingBottom();
-        int count = getChildCount();
+        int paddingTop = mPaddingTop, height = bottom - top, childBottom = height - mPaddingBottom, childSpace = height - paddingTop - mPaddingBottom;
+        int count = getVirtualChildCount();
         int majorGravity = mGravity & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK, minorGravity = mGravity & Gravity.VERTICAL_GRAVITY_MASK;
         boolean baselineAligned = mBaselineAligned;
         int[] maxAscent = mMaxAscent, maxDescent = mMaxDescent;
         int childLeft;
         switch (Gravity.getAbsoluteGravity(majorGravity, getLayoutDirection())) {
-        case Gravity.RIGHT: childLeft = getPaddingLeft() + right - left - mTotalLength; break;
-        case Gravity.CENTER_HORIZONTAL: childLeft = getPaddingLeft() + (right - left - mTotalLength) / 2; break;
-        default: childLeft = getPaddingLeft();
+        case Gravity.RIGHT: childLeft = mPaddingLeft + right - left - mTotalLength; break;
+        case Gravity.CENTER_HORIZONTAL: childLeft = mPaddingLeft + (right - left - mTotalLength) / 2; break;
+        default: childLeft = mPaddingLeft;
         }
         for (int i = 0; i < count; i++) {
-            View child = getChildAt(i);
-            if (child == null || child.getVisibility() == GONE) continue;
+            View child = getVirtualChildAt(i);
+            if (child == null) { childLeft += measureNullChild(i); continue; }
+            if (child.getVisibility() == GONE) continue;
             int cw = child.getMeasuredWidth(), ch = child.getMeasuredHeight(), childBaseline = -1;
             LayoutParams lp = (LayoutParams) child.getLayoutParams();
             if (baselineAligned && lp.height != LayoutParams.MATCH_PARENT) childBaseline = child.getBaseline();
@@ -478,8 +500,9 @@ public class LinearLayout extends ViewGroup {
             }
             if (hasDividerBeforeChildAt(i)) childLeft += mDividerWidth;
             childLeft += lp.leftMargin;
-            child.layout(childLeft, childTop, childLeft + cw, childTop + ch);
-            childLeft += cw + lp.rightMargin;
+            child.layout(childLeft + getLocationOffset(child), childTop, childLeft + getLocationOffset(child) + cw, childTop + ch);
+            childLeft += cw + lp.rightMargin + getNextLocationOffset(child);
+            i += getChildrenSkipCount(child, i);
         }
     }
     @Override protected void onDraw(Canvas c) {
@@ -489,15 +512,15 @@ public class LinearLayout extends ViewGroup {
             View child = getChildAt(i);
             if (child != null && child.getVisibility() != GONE && hasDividerBeforeChildAt(i)) {
                 LayoutParams lp = (LayoutParams) child.getLayoutParams();
-                if (mOrientation == VERTICAL) { int top = child.getTop() - lp.topMargin - mDividerHeight; mDivider.setBounds(getPaddingLeft() + mDividerPadding, top, getWidth() - getPaddingRight() - mDividerPadding, top + mDividerHeight); }
-                else { int l = child.getLeft() - lp.leftMargin - mDividerWidth; mDivider.setBounds(l, getPaddingTop() + mDividerPadding, l + mDividerWidth, getHeight() - getPaddingBottom() - mDividerPadding); }
+                if (mOrientation == VERTICAL) { int top = child.getTop() - lp.topMargin - mDividerHeight; mDivider.setBounds(mPaddingLeft + mDividerPadding, top, getWidth() - mPaddingRight - mDividerPadding, top + mDividerHeight); }
+                else { int l = child.getLeft() - lp.leftMargin - mDividerWidth; mDivider.setBounds(l, mPaddingTop + mDividerPadding, l + mDividerWidth, getHeight() - mPaddingBottom - mDividerPadding); }
                 mDivider.draw(c);
             }
         }
         if (hasDividerBeforeChildAt(count)) {
             View last = null; for (int i = count - 1; i >= 0; i--) if (getChildAt(i).getVisibility() != GONE) { last = getChildAt(i); break; }
-            if (mOrientation == VERTICAL) { int bottom = last == null ? getHeight() - getPaddingBottom() - mDividerHeight : last.getBottom() + ((LayoutParams) last.getLayoutParams()).bottomMargin; mDivider.setBounds(getPaddingLeft() + mDividerPadding, bottom, getWidth() - getPaddingRight() - mDividerPadding, bottom + mDividerHeight); }
-            else { int r = last == null ? getWidth() - getPaddingRight() - mDividerWidth : last.getRight() + ((LayoutParams) last.getLayoutParams()).rightMargin; mDivider.setBounds(r, getPaddingTop() + mDividerPadding, r + mDividerWidth, getHeight() - getPaddingBottom() - mDividerPadding); }
+            if (mOrientation == VERTICAL) { int bottom = last == null ? getHeight() - mPaddingBottom - mDividerHeight : last.getBottom() + ((LayoutParams) last.getLayoutParams()).bottomMargin; mDivider.setBounds(mPaddingLeft + mDividerPadding, bottom, getWidth() - mPaddingRight - mDividerPadding, bottom + mDividerHeight); }
+            else { int r = last == null ? getWidth() - mPaddingRight - mDividerWidth : last.getRight() + ((LayoutParams) last.getLayoutParams()).rightMargin; mDivider.setBounds(r, mPaddingTop + mDividerPadding, r + mDividerWidth, getHeight() - mPaddingBottom - mDividerPadding); }
             mDivider.draw(c);
         }
     }

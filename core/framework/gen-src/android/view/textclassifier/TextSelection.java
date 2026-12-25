@@ -4,7 +4,7 @@ package android.view.textclassifier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextSelection implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextSelection.class);
     public int describeContents() { return 0; }
     public float getConfidenceScore(java.lang.String p0) { return 0f; }
     public java.lang.String getEntity(int p0) { return null; }
@@ -15,7 +15,7 @@ public final class TextSelection implements android.os.Parcelable {
     public int getSelectionStartIndex() { return (meglerProps.get("SelectionStartIndex") instanceof Integer ? (Integer) meglerProps.get("SelectionStartIndex") : 0); }
     public android.view.textclassifier.TextClassification getTextClassification() { return (android.view.textclassifier.TextClassification) meglerProps.get("TextClassification"); }
     public android.view.textclassifier.TextSelection.Builder toBuilder() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextSelection() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -29,7 +29,7 @@ public final class TextSelection implements android.os.Parcelable {
     }
     public static final class Request implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextSelection.Request.class);
         public int describeContents() { return 0; }
         public java.lang.String getCallingPackageName() { return (java.lang.String) meglerProps.get("CallingPackageName"); }
         public android.os.LocaleList getDefaultLocales() { return (android.os.LocaleList) meglerProps.get("DefaultLocales"); }
@@ -41,7 +41,7 @@ public final class TextSelection implements android.os.Parcelable {
         public boolean isDarkLaunchAllowed() { return (meglerProps.get("DarkLaunchAllowed") instanceof Boolean ? (Boolean) meglerProps.get("DarkLaunchAllowed") : false); }
         public void setSystemTextClassifierMetadata(android.view.textclassifier.SystemTextClassifierMetadata p0) { meglerProps.put("SystemTextClassifierMetadata", p0); }
         public boolean shouldIncludeTextClassification() { return false; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Request() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

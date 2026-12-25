@@ -286,12 +286,22 @@ typedef struct emutls_array {
 static DWORD g_emutls_slot = FLS_OUT_OF_INDEXES;
 static SRWLOCK g_emutls_lock = SRWLOCK_INIT;
 static uintptr_t g_emutls_next;
+/*
+ * The calling thread's array, kept where the executable's own thread-local storage is: read with a few loads from the
+ * thread's TEB, where FlsGetValue was a call into kernel32 and ntdll at every access of every variable. The fiber-local
+ * slot stays, for its callback, which frees the array when the thread ends. A game's GL thread made four such accesses at
+ * each call of OpenGL ES (the turns' thunks, ndk/mg_egl.c): 25 000 calls a frame of Minecraft's, a tenth of that thread
+ * on this PC's x64.
+ */
+static __declspec(thread) emutls_array *t_emutls;
 
 static void WINAPI emutls_free(void *p)
 {
     emutls_array *a = (emutls_array *)p;
     size_t i;
     if (!a) return;
+    /* (The ending thread's: what runs on it after this finds no array, and makes one, as before.) */
+    if (t_emutls == a) t_emutls = NULL;
     for (i = 0; i < a->count; i++)
         if (a->data[i]) _aligned_free(a->data[i]);
     free(a);
@@ -321,7 +331,9 @@ static MGC void *mgc___emutls_get_address(emutls_control *c)
         }
         ReleaseSRWLockExclusive(&g_emutls_lock);
     }
-    a = (emutls_array *)FlsGetValue(g_emutls_slot);
+    a = t_emutls;
+    if (a && a->count >= index && (p = a->data[index - 1]) != NULL) return p;
+    if (!a) a = (emutls_array *)FlsGetValue(g_emutls_slot);
     if (!a || a->count < index) {
         size_t n = index + 16, i, had = a ? a->count : 0;
         emutls_array *b = (emutls_array *)realloc(a, sizeof(emutls_array) + sizeof(void *) * n);
@@ -331,6 +343,7 @@ static MGC void *mgc___emutls_get_address(emutls_control *c)
         a = b;
         FlsSetValue(g_emutls_slot, a);
     }
+    t_emutls = a;
     p = a->data[index - 1];
     if (!p) {
         size_t align = c->align > sizeof(void *) ? c->align : sizeof(void *);

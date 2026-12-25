@@ -149,7 +149,30 @@ public final class MediaCodec {
         }
         for (Integer i : inputs) postInput(gen, i);
     }
-    private void requireRunning() { if (mState != ST_RUNNING) throw new IllegalStateException("not executing (state " + mState + ")"); }
+    private void requireRunning() {
+        if (mFailed != null) throw new CodecException(mFailed.getErrorCode(), mFailed.getMessage());
+        if (mState != ST_RUNNING) throw new IllegalStateException("not executing (state " + mState + ")");
+    }
+    /*
+     * The decoder failed for good (core/src/drivers/mg_java_media.c, mg_mcodec_failed: an AAC decoder that could not be made
+     * again at a flush, memory short): the error state Android's codec goes to -- onError in the async mode, a CodecException
+     * from the call in the synchronous one -- and every call but reset and release refused from then on.
+     */
+    private CodecException mFailed;
+    private void failed() {
+        CodecException e;
+        int gen;
+        synchronized (mLock) {
+            if (mFailed != null) throw new CodecException(mFailed.getErrorCode(), mFailed.getMessage());
+            mFailed = e = new CodecException(0x80001001, "the decoder failed: it could not be made again after a flush");
+            gen = mGeneration;
+            mLock.notifyAll();
+        }
+        if (mCallback == null) throw e;
+        final CodecException err = e;
+        Handler h = mCallbackHandler;
+        if (h != null) h.post(() -> { Callback cb = mCallback; if (cb != null) cb.onError(this, err); });
+    }
     public int dequeueInputBuffer(long timeoutUs) {
         synchronized (mLock) {
             requireRunning();
@@ -189,7 +212,7 @@ public final class MediaCodec {
     }
     public void queueSecureInputBuffers(int index, ArrayDeque infos, ArrayDeque cryptos) { throw new CryptoException(CryptoException.ERROR_UNSUPPORTED_OPERATION, "Megler cannot decrypt protected media"); }
     private void decode(byte[] data, int size, long pts, int flags) {
-        megler.MediaCodecNative.decode(mNative, data, size, pts, flags);
+        if (megler.MediaCodecNative.decode(mNative, data, size, pts, flags) < 0) { failed(); return; }
         collect();
         if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) { Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false); }
     }
@@ -235,7 +258,7 @@ public final class MediaCodec {
     private void postCallback(int gen, Runnable r) {
         Handler h = mCallbackHandler;
         if (h == null) return;
-        h.post(() -> { synchronized (mLock) { if (gen != mGeneration || mState != ST_RUNNING || mCallback == null) return; } r.run(); });
+        h.post(() -> { synchronized (mLock) { if (gen != mGeneration || mState != ST_RUNNING || mCallback == null || mFailed != null) return; } r.run(); });
     }
     public int dequeueOutputBuffer(BufferInfo info, long timeoutUs) {
         synchronized (mLock) {
@@ -322,6 +345,7 @@ public final class MediaCodec {
     }
     public void flush() {
         synchronized (mLock) {
+            if (mFailed != null) throw new CodecException(mFailed.getErrorCode(), mFailed.getMessage());
             if (mState != ST_RUNNING) throw new IllegalStateException("flush when not executing");
             mGeneration++;
         }
@@ -344,7 +368,7 @@ public final class MediaCodec {
         synchronized (mLock) {
             if (mNative != 0) megler.MediaCodecNative.destroy(mNative);
             mNative = megler.MediaCodecNative.create(mMime);
-            mState = ST_UNINITIALIZED; mCallback = null; mCallbackHandler = null; mFormatPending = false; mFormatPendingFirst = true;
+            mState = ST_UNINITIALIZED; mCallback = null; mCallbackHandler = null; mFormatPending = false; mFormatPendingFirst = true; mFailed = null;
         }
     }
     public void release() {

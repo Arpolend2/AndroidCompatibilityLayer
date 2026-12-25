@@ -20,12 +20,23 @@
 #include <stdio.h>
 
 #include "mg_core_loader.h"
+#include "../mg_host.h"
 
 static void (*volatile g_core_log)(int level, const char *line);
 
-void *mg_alloc(size_t n)
+/* As mg_base.c's: one of the reserves of addresses tried before the end (mg_host.h), and NULL from mg_try_alloc. */
+static bool reserve_for(size_t n) { return mg_host_reserve_free_for(n ? n : 1, "an allocation of the core's own that found no room"); }
+
+void *mg_try_alloc(size_t n)
 {
     void *p = calloc(1, n ? n : 1);
+    if (!p && reserve_for(n)) p = calloc(1, n ? n : 1);
+    return p;
+}
+
+void *mg_alloc(size_t n)
+{
+    void *p = mg_try_alloc(n);
     if (!p) mg_fatal("out of memory (%u bytes)", (unsigned)n);
     return p;
 }
@@ -33,6 +44,7 @@ void *mg_alloc(size_t n)
 void *mg_realloc(void *p, size_t n)
 {
     void *q = realloc(p, n ? n : 1);
+    if (!q && reserve_for(n)) q = realloc(p, n ? n : 1);
     if (!q) mg_fatal("out of memory (%u bytes)", (unsigned)n);
     return q;
 }

@@ -1,5 +1,6 @@
 #include "../embedded_preview.h"
 #include "../store_preview_supervisor.h"
+#include "../standalone_apk_export.h"
 #include "../audio_output.h"
 #include "../bluetooth_host.h"
 #include "../wifi_host.h"
@@ -41,6 +42,7 @@ extern "C" {
 #include <QElapsedTimer>
 #include <QTimer>
 #include <QEventLoop>
+#include <QJsonArray>
 #include <QThread>
 #include <cstdio>
 #include <cstring>
@@ -662,6 +664,11 @@ extern "C" bool mg_java_set_shared_microg_client(int, int, int, const char *) { 
 extern "C" void mg_java_close_shared_microg_client() {}
 extern "C" bool megler_apk_describe_activities(const char *, const char *, const char *) { return false; }
 extern "C" bool megler_background_work_active() { return false; }
+extern "C" uint64_t megler_store_idle_snapshot() { return 0; }
+extern "C" bool megler_store_idle_commit(uint64_t snapshot) { return snapshot == 0; }
+extern "C" void megler_store_enable_notification_tracking() {}
+extern "C" void megler_key_event(int, bool, int, int, int) {}
+bool StandaloneApkExport::hasPendingRequests() { return false; }
 extern "C" void megler_set_paused(bool paused)
 {
     if (gestureIpcMode) output(paused ? "window-paused" : "window-resumed");
@@ -692,6 +699,7 @@ int takeSharedMicrogStream(QDBusUnixFileDescriptor *, QString *error)
 }
 extern "C" void megler_set_locale(const char *) {}
 extern "C" void megler_set_native_ui(bool) {}
+extern "C" void megler_set_diagnostic_capture_query(megler_diagnostic_capture_fn) {}
 extern "C" void megler_set_theme(uint32_t, bool) {}
 extern "C" bool megler_run(const megler_run_config *run)
 {
@@ -937,6 +945,62 @@ int main(int argc, char **argv)
     QCoreApplication::setApplicationName(QStringLiteral("EmbeddedPreviewTest"));
     if (argc == 2 && QByteArray(argv[1]) == "--scene-channel-test")
         return testSharedFrames() && testSceneBackpressure() ? 0 : 1;
+    if (argc == 3 && QByteArray(argv[1]) == "--download-ipc-child") {
+        QLocalSocket socket;
+        socket.connectToServer(QString::fromLocal8Bit(argv[2]));
+        if (!socket.waitForConnected(5000)) return 1;
+        EmbeddedChannel channel;
+        channel.attach(&socket);
+        const QJsonObject entry{{QStringLiteral("title"), QStringLiteral("Example")},
+                                {QStringLiteral("text"), QStringLiteral("Downloading")},
+                                {QStringLiteral("max"), 100}, {QStringLiteral("progress"), 25},
+                                {QStringLiteral("indeterminate"), false}};
+        QTimer::singleShot(200, [&channel, entry]() {
+            channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("storeDownloads")},
+                                     {QStringLiteral("downloads"), QJsonArray{entry}}});
+        });
+        QTimer::singleShot(400, [&channel]() {
+            channel.send(QJsonObject{{QStringLiteral("type"), QStringLiteral("storeDownloads")},
+                                     {QStringLiteral("downloads"), QJsonArray{}}});
+        });
+        QTimer::singleShot(700, &app, &QCoreApplication::quit);
+        return app.exec();
+    }
+    if (argc == 2 && QByteArray(argv[1]) == "--download-ipc-test") {
+        QProcess process;
+        EmbeddedPreview preview;
+        preview.setCpuFrameTransportOnly();
+        preview.setBackLeaveToManager(true);
+        QString error;
+        if (!preview.listen(&process, &error)) return 1;
+        int states = 0;
+        bool valid = true;
+        QObject::connect(&preview, &EmbeddedPreview::storeDownloadsChanged, [&]() {
+            ++states;
+            const QVariantList downloads = preview.storeDownloads();
+            if (states == 1) {
+                valid = downloads.size() == 1 &&
+                        downloads.first().toMap().value(QStringLiteral("title")).toString() == QLatin1String("Example") &&
+                        downloads.first().toMap().value(QStringLiteral("progress")).toInt() == 25;
+            } else if (states == 2) {
+                valid = valid && downloads.isEmpty();
+            } else valid = false;
+        });
+        QEventLoop loop;
+        QObject::connect(&process, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
+                         &loop, &QEventLoop::quit);
+        process.start(QCoreApplication::applicationFilePath(),
+                      QStringList() << QStringLiteral("--download-ipc-child") << preview.endpoint());
+        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+        loop.exec();
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished();
+            return 2;
+        }
+        return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 &&
+                valid && states == 2 ? 0 : 1;
+    }
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     if (argc == 5 && QByteArray(argv[1]) == "--scene-back-ipc-child") {
         class SceneBackPlayer : public PreviewPlayer {

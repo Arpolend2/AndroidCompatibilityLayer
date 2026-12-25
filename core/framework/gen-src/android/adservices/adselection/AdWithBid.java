@@ -4,11 +4,11 @@ package android.adservices.adselection;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdWithBid implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.adselection.AdWithBid.class);
     public AdWithBid(android.adservices.common.AdData p0, double p1) {}
     public int describeContents() { return 0; }
     public android.adservices.common.AdData getAdData() { return (android.adservices.common.AdData) meglerProps.get("AdData"); }
     public double getBid() { return (meglerProps.get("Bid") instanceof Double ? (Double) meglerProps.get("Bid") : 0d); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AdWithBid() { this((android.adservices.common.AdData) null, (double) 0d); }
 }

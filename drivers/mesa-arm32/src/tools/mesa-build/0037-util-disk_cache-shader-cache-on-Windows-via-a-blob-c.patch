@@ -1,0 +1,444 @@
+From 6c304c6a9e543189277f3977f8a1a74f7fe75f40 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Thu, 26 Nov 2026 00:25:49 +0700
+Subject: [PATCH] util/disk_cache: shader cache on Windows via a blob-callback
+ file backend
+
+Mesa refused to build the shader cache on Windows.  Enable it with a small
+Win32 backend: disk_cache_create() installs put/get callbacks
+(disk_cache_set_callbacks) that store one file per key under
+%MESA_SHADER_CACHE_DIR% or %TEMP%\mesa_shader_cache (inside a UWP
+AppContainer TEMP is the package's AC\Temp).  Writes run on the disk_cache
+util_queue and go through a temp file + MoveFileEx.  The multi-file, foz and
+database backends are stubbed on Windows.
+
+- Without zlib/zstd the blob entries are stored uncompressed.
+- blob_get: retry with a bigger buffer when the callback reports an entry
+  larger than 64 KiB (EGL_ANDROID_blob_cache contract), instead of reading
+  a truncated entry.
+- MESA_SHADER_CACHE_DISABLE=1 turns it off.
+
+dEQP-GLES2.functional.shaders.operator on HP Pro x3: 216 s cold, 162 s with
+a warm cache, 2949/2949 pass both times.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ meson.build              |   4 +-
+ src/util/disk_cache.c    |  56 +++++++++-
+ src/util/disk_cache_os.c | 215 ++++++++++++++++++++++++++++++++++++++-
+ src/util/disk_cache_os.h |  24 +++--
+ 4 files changed, 284 insertions(+), 15 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index eef1eb3..eded8bb 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1173,8 +1173,8 @@ if with_split_debug.allowed() and get_option('debug')
+   add_project_link_arguments('-Wl,--gdb-index', language : ['c', 'cpp'])
+ endif
+ 
++# Windows: chi backend blob-callback (disk_cache_os.c, moi key mot file, khong nen).
+ with_shader_cache = get_option('shader-cache') \
+-  .require(host_machine.system() != 'windows', error_message : 'Shader Cache does not currently work on Windows') \
+   .allowed()
+ 
+ if with_shader_cache
+@@ -1817,7 +1817,7 @@ endif
+ with_compression = dep_zlib.found() or dep_zstd.found()
+ if with_compression
+   pre_args += '-DHAVE_COMPRESSION'
+-elif with_shader_cache
++elif with_shader_cache and host_machine.system() != 'windows'
+   error('Shader Cache requires compression')
+ endif
+ 
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8..471c8bb 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -24,18 +24,21 @@
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ #include <ctype.h>
+-#include <ftw.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <sys/file.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+-#include <sys/mman.h>
+ #include <fcntl.h>
+ #include <errno.h>
+-#include <dirent.h>
+ #include <inttypes.h>
++#include "util/detect_os.h"
++#if !DETECT_OS_WINDOWS
++#include <ftw.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <dirent.h>
++#endif
+ 
+ #include "util/compress.h"
+ #include "util/crc32.h"
+@@ -293,6 +296,14 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+    if (!cache)
+       return NULL;
+ 
++#if DETECT_OS_WINDOWS
++   /* Windows: only the blob-callback backend exists (disk_cache_os.c). */
++   if (disk_cache_enabled() && disk_cache_win32_init())
++      disk_cache_set_callbacks(cache, disk_cache_win32_put,
++                               disk_cache_win32_get);
++   return cache;
++#endif
++
+    /* If MESA_DISK_CACHE_SINGLE_FILE is unset and MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ
+     * is set, then enable additional Fossilize RO caches together with the RW
+     * cache.  At first we will check cache entry presence in the RO caches and
+@@ -493,17 +504,27 @@ blob_put_compressed(struct disk_cache *cache, const cache_key key,
+ {
+    MESA_TRACE_FUNC();
+ 
++#ifdef HAVE_COMPRESSION
+    size_t max_buf = util_compress_max_compressed_len(size);
++#else
++   size_t max_buf = size;
++#endif
+    struct blob_cache_entry *entry = malloc(max_buf + sizeof(*entry));
+    if (!entry)
+       goto out;
+ 
+    entry->uncompressed_size = size;
+ 
++#ifdef HAVE_COMPRESSION
+    size_t compressed_size =
+          util_compress_deflate(data, size, entry->compressed_data, max_buf);
+    if (!compressed_size)
+       goto out;
++#else
++   /* No zlib/zstd (Windows build): store the entry uncompressed. */
++   memcpy(entry->compressed_data, data, size);
++   size_t compressed_size = size;
++#endif
+ 
+    unsigned entry_size = compressed_size + sizeof(*entry);
+    // The curly brackets are here to only trace the blob_put_cb call
+@@ -542,6 +563,27 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+       return NULL;
+    }
+ 
++   /* Callbacks following the EGL_ANDROID_blob_cache contract return the size
++    * without copying when the entry is larger than the buffer: retry.
++    */
++   if (entry_size > max_blob_size) {
++      signed long need = entry_size;
++      free(entry);
++      entry = malloc(need);
++      if (!entry)
++         return NULL;
++      entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, need);
++      if (entry_size != need) {
++         free(entry);
++         return NULL;
++      }
++   }
++
++   if ((size_t)entry_size < sizeof(*entry)) {
++      free(entry);
++      return NULL;
++   }
++
+    void *data = malloc(entry->uncompressed_size);
+    if (!data) {
+       free(entry);
+@@ -549,8 +591,14 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+    }
+ 
+    unsigned compressed_size = entry_size - sizeof(*entry);
++#ifdef HAVE_COMPRESSION
+    bool ret = util_compress_inflate(entry->compressed_data, compressed_size,
+                                     data, entry->uncompressed_size);
++#else
++   bool ret = compressed_size == entry->uncompressed_size;
++   if (ret)
++      memcpy(data, entry->compressed_data, compressed_size);
++#endif
+    if (!ret) {
+       free(data);
+       free(entry);
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a81..bea7c08 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -82,7 +82,220 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ #if DETECT_OS_WINDOWS
+-/* TODO: implement disk cache support on windows */
++/* Windows: only the blob-callback backend is implemented.  disk_cache_create()
++ * installs disk_cache_win32_put/get (disk_cache_set_callbacks), which store
++ * one file per key under %MESA_SHADER_CACHE_DIR% or %TEMP%\mesa_shader_cache
++ * (also inside a UWP AppContainer, where TEMP is the package's AC\Temp).
++ * Writes run on the disk_cache util_queue and go through a temp file +
++ * MoveFileEx so readers never see a partial entry.  The multi-file / foz /
++ * database backends are stubbed out below.
++ */
++#include <direct.h>
++#include <errno.h>
++#include <stdio.h>
++#include "util/os_misc.h"
++
++static char win32_cache_dir[MAX_PATH];
++
++static bool
++win32_mkdir(const char *path)
++{
++   return _mkdir(path) == 0 || errno == EEXIST;
++}
++
++bool
++disk_cache_win32_init(void)
++{
++   if (win32_cache_dir[0])
++      return true;
++
++   char dir[MAX_PATH];
++   const char *env = os_get_option("MESA_SHADER_CACHE_DIR");
++   if (env && env[0]) {
++      snprintf(dir, sizeof(dir), "%s", env);
++   } else {
++      char tmp[MAX_PATH];
++      DWORD n = GetTempPathA(sizeof(tmp), tmp);
++      if (n == 0 || n >= sizeof(tmp))
++         return false;
++      snprintf(dir, sizeof(dir), "%smesa_shader_cache", tmp);
++   }
++   if (!win32_mkdir(dir))
++      return false;
++
++   memcpy(win32_cache_dir, dir, sizeof(dir));
++   return true;
++}
++
++/* <dir>\ab\cdef....bin  (key in hex, first byte as subdirectory) */
++static bool
++win32_key_path(const void *key, signed long key_size, char *path,
++               size_t path_size, bool mkdir)
++{
++   static const char hex[] = "0123456789abcdef";
++   const uint8_t *k = key;
++   char name[2 * 64 + 1];
++
++   if (key_size <= 0 || key_size > 64)
++      return false;
++   for (long i = 0; i < key_size; i++) {
++      name[2 * i] = hex[k[i] >> 4];
++      name[2 * i + 1] = hex[k[i] & 15];
++   }
++   name[2 * key_size] = 0;
++
++   int n = snprintf(path, path_size, "%s\\%.2s", win32_cache_dir, name);
++   if (n < 0 || (size_t)n >= path_size)
++      return false;
++   if (mkdir && !win32_mkdir(path))
++      return false;
++   n = snprintf(path, path_size, "%s\\%.2s\\%s.bin", win32_cache_dir, name,
++                name + 2);
++   return n > 0 && (size_t)n < path_size;
++}
++
++void
++disk_cache_win32_put(const void *key, signed long key_size,
++                     const void *value, signed long value_size)
++{
++   char path[MAX_PATH], tmp[MAX_PATH + 32];
++
++   if (!win32_key_path(key, key_size, path, sizeof(path), true))
++      return;
++   snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", path, GetCurrentThreadId());
++
++   FILE *f = fopen(tmp, "wb");
++   if (!f)
++      return;
++   bool ok = fwrite(value, 1, value_size, f) == (size_t)value_size;
++   ok = (fclose(f) == 0) && ok;
++   if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
++      DeleteFileA(tmp);
++}
++
++/* Returns the entry size; copies it only if it fits in max_value_size (same
++ * contract as EGL_ANDROID_blob_cache), 0 if missing.
++ */
++signed long
++disk_cache_win32_get(const void *key, signed long key_size,
++                     void *value, signed long max_value_size)
++{
++   char path[MAX_PATH];
++
++   if (!win32_key_path(key, key_size, path, sizeof(path), false))
++      return 0;
++
++   FILE *f = fopen(path, "rb");
++   if (!f)
++      return 0;
++
++   signed long size = 0;
++   if (fseek(f, 0, SEEK_END) == 0)
++      size = ftell(f);
++   if (size > 0 && size <= max_value_size) {
++      if (fseek(f, 0, SEEK_SET) != 0 ||
++          fread(value, 1, size, f) != (size_t)size)
++         size = 0;
++   }
++   fclose(f);
++   return size > 0 ? size : 0;
++}
++
++const char *
++disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
++                              const char *driver_id,
++                              const char *cache_dir_name_custom,
++                              enum disk_cache_type cache_type, bool mkdir)
++{
++   return NULL; /* -> disk_cache_type_create takes the path_fail route */
++}
++
++bool disk_cache_evict_lru_item(struct disk_cache *cache) { return false; }
++bool disk_cache_size_is_valid(struct disk_cache *cache) { return false; }
++void disk_cache_recompute_size(struct disk_cache *cache) {}
++void disk_cache_evict_item(struct disk_cache *cache, char *filename) {}
++
++void *
++disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key,
++                         size_t *size)
++{
++   return NULL;
++}
++
++void *
++disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size)
++{
++   return NULL;
++}
++
++char *
++disk_cache_get_cache_filename(struct disk_cache *cache, const cache_key key)
++{
++   return NULL;
++}
++
++bool
++disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
++{
++   return false;
++}
++
++void
++disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
++                              char *filename)
++{
++}
++
++bool
++disk_cache_enabled(void)
++{
++#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
++   bool disable_by_default = true;
++#else
++   bool disable_by_default = false;
++#endif
++   if (debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", disable_by_default) ||
++       debug_get_bool_option("MESA_GLSL_DISABLE_IO_OPT", false))
++      return false;
++   return true;
++}
++
++bool
++disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++
++void disk_cache_touch_cache_user_marker(char *path) {}
++
++bool
++disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++
++void disk_cache_destroy_mmap(struct disk_cache *cache) {}
++
++void *
++disk_cache_db_load_item(struct disk_cache *cache, const cache_key key,
++                        size_t *size)
++{
++   return NULL;
++}
++
++bool
++disk_cache_db_write_item_to_disk(struct disk_cache_put_job *dc_job)
++{
++   return false;
++}
++
++bool
++disk_cache_db_load_cache_index(void *mem_ctx, struct disk_cache *cache)
++{
++   return false;
++}
++
++void disk_cache_delete_old_cache(void) {}
+ 
+ #else
+ 
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 40251f3..d7b2e64 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -26,13 +26,10 @@
+ 
+ #include "util/u_queue.h"
+ #include "util/disk_cache.h"
++#include "util/detect_os.h"
+ 
+-#if DETECT_OS_WINDOWS
+-
+-/* TODO: implement disk cache support on windows */
+-
+-#else
+-
++/* Windows: same structures; only the blob-callback backend is implemented
++ * (disk_cache_os.c). */
+ #include "util/fossilize_db.h"
+ #include "util/mesa_cache_db.h"
+ #include "util/mesa_cache_db_multipart.h"
+@@ -193,10 +190,21 @@ disk_cache_db_load_cache_index(void *mem_ctx, struct disk_cache *cache);
+ void
+ disk_cache_delete_old_cache(void);
+ 
+-#ifdef __cplusplus
+-}
++#if DETECT_OS_WINDOWS
++bool
++disk_cache_win32_init(void);
++
++void
++disk_cache_win32_put(const void *key, signed long key_size,
++                     const void *value, signed long value_size);
++
++signed long
++disk_cache_win32_get(const void *key, signed long key_size,
++                     void *value, signed long max_value_size);
+ #endif
+ 
++#ifdef __cplusplus
++}
+ #endif
+ 
+ #endif /* DISK_CACHE_OS_H */
+-- 
+2.35.1.windows.2
+

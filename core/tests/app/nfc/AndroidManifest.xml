@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The test app for NFC (tools/build-test-app.sh), on the test's stand-in for the shell's controller
+     (core/tests/mg_nfc_standin.c): the adapter and the phone's features, NDEF records and messages, a card's emulation as
+     Mir Pay's is declared (a HostApduService with an AID group of the category other and a payment one), the reader's APDUs
+     answered by it, a tag read in reader mode (its NDEF message, ISO-DEP's APDUs, NFC-A's frames, its leaving) and by
+     foreground dispatch, the default payment service asked for, a preferred service, the NFC settings. Each step is a line of
+     the log, which the test (core/tests/mg_java_tests.c, run_nfc) reads. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.nfc" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="29" />
+    <uses-permission android:name="android.permission.NFC" />
+    <uses-feature android:name="android.hardware.nfc" android:required="true" />
+    <uses-feature android:name="android.hardware.nfc.hce" android:required="true" />
+    <application android:label="@string/app_name">
+        <activity android:name=".Main" android:label="@string/app_name" android:exported="true" android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".Card" android:exported="true" android:permission="android.permission.BIND_NFC_SERVICE">
+            <intent-filter>
+                <action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE" />
+            </intent-filter>
+            <meta-data android:name="android.nfc.cardemulation.host_apdu_service" android:resource="@xml/apduservice" />
+        </service>
+    </application>
+</manifest>

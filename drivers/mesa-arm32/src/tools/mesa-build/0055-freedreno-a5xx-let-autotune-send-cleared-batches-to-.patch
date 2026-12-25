@@ -1,0 +1,151 @@
+From 66171257f1e619b74ac67de722b5bc9f0f09517b Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 23:13:33 +0700
+Subject: [PATCH] freedreno/a5xx: let autotune send cleared batches to sysmem
+ again
+
+a5xx fast clears (RB_BLIT into GMEM, emitted into the draw ring) only work
+in GMEM, so 0051 kept every batch with a clear in GMEM, which undid most of
+autotune's benefit (Asphalt 9 ~15-20% slower).  Remember autotune's last
+decision per render target (fd_autotune_predict_bypass()); when a colour
+clear targets a render target that last went to bypass, fd5_clear()
+returns false so the blitter (draw) clear is used, which works in both
+modes.  Only batches that really got a fast clear (batch->fast_cleared)
+are kept out of sysmem.  Depth/stencil clears stay fast: z/s passes never
+go to sysmem on a5xx.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_draw.c | 12 +++++++
+ .../drivers/freedreno/freedreno_autotune.c    | 31 +++++++++++++++++++
+ .../drivers/freedreno/freedreno_autotune.h    |  2 ++
+ .../drivers/freedreno/freedreno_batch.h       |  5 +++
+ .../drivers/freedreno/freedreno_gmem.c        |  2 +-
+ 5 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index bd73157..25e0850 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -16,6 +16,7 @@
+ 
+ #include "fd5_context.h"
+ #include "fd5_draw.h"
++#include "freedreno_autotune.h"
+ #include "fd5_emit.h"
+ #include "fd5_format.h"
+ #include "fd5_program.h"
+@@ -241,6 +242,17 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+    if (FD_DBG(SYSMEM))
+       return false;
+ 
++   /* Autotune: neu lan truoc render target nay di sysmem thi clear mau bang
++    * blitter (ve) de batch van co the chay sysmem; clear nhanh chi dung trong
++    * GMEM (fd_gmem_render_tiles khong cho batch fast_cleared di sysmem).
++    * Clear z/s luon nhanh: pass dung z/s khong bao gio di sysmem tren a5xx.
++    */
++   if (!(buffers & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
++       fd_autotune_predict_bypass(&ctx->autotune, ctx->batch))
++      return false;
++
++   ctx->batch->fast_cleared = true;
++
+    fd5_emit_render_cntl(ctx, true, false);
+ 
+    if (buffers & FD_BUFFER_COLOR) {
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
+index aa8bf9a..551ee0f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.c
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
+@@ -20,6 +20,11 @@ struct fd_batch_history {
+ 
+    unsigned num_results;
+ 
++   /* Quyet dinh gan nhat cua fd_autotune_use_bypass() cho render target nay
++    * (fd_autotune_predict_bypass(): a5xx chon cach clear truoc khi biet).
++    */
++   bool last_bypass;
++
+    /**
+     * List of recent fd_batch_result's
+     */
+@@ -152,8 +157,34 @@ fallback_use_bypass(struct fd_batch *batch)
+  * A magic 8-ball that tells the gmem code whether we should do bypass mode
+  * for moar fps.
+  */
++static bool use_bypass_impl(struct fd_autotune *at, struct fd_batch *batch);
++
+ bool
+ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
++{
++   bool r = use_bypass_impl(at, batch);
++   if (batch->autotune_result && batch->autotune_result->history)
++      batch->autotune_result->history->last_bypass = r;
++   return r;
++}
++
++/* Du doan (truoc khi batch xong) render target nay se di sysmem hay khong,
++ * theo quyet dinh lan truoc. Khong tao lich su moi.
++ */
++bool
++fd_autotune_predict_bypass(struct fd_autotune *at, struct fd_batch *batch)
++{
++   if (!batch->ctx->screen->gmem_reason_mask || !batch->key || !at->ht)
++      return false;
++   struct hash_entry *e =
++      _mesa_hash_table_search_pre_hashed(at->ht, batch->hash, batch->key);
++   if (!e)
++      return false;
++   return ((struct fd_batch_history *)e->data)->last_bypass;
++}
++
++static bool
++use_bypass_impl(struct fd_autotune *at, struct fd_batch *batch)
+ {
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.h b/src/gallium/drivers/freedreno/freedreno_autotune.h
+index a667717..6c03ad3 100644
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.h
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.h
+@@ -154,6 +154,8 @@ void fd_autotune_init(struct fd_autotune *at, struct fd_device *dev);
+ void fd_autotune_fini(struct fd_autotune *at);
+ 
+ struct fd_batch;
++bool fd_autotune_predict_bypass(struct fd_autotune *at,
++                                struct fd_batch *batch) assert_dt;
+ bool fd_autotune_use_bypass(struct fd_autotune *at,
+                             struct fd_batch *batch) assert_dt;
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index 3a5acb9..4683225 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -109,6 +109,11 @@ struct fd_batch {
+     */
+    BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
+ 
++   /* a5xx: batch co clear nhanh (RB_BLIT trong GMEM, ghi vao ring draw) ->
++    * khong chay duoc o sysmem.
++    */
++   bool fast_cleared;
++
+    /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
+    bool nondraw : 1;
+    bool needs_flush : 1;
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index bbfe2d3..84fcb47 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -736,7 +736,7 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+        * clear phai o GMEM, autotune khong duoc dua sang sysmem (dEQP
+        * color_clear scissored 5/19 fail, A9 o den).
+        */
+-      bool can_bypass = !(ctx->screen->gen < 6 && batch->cleared);
++      bool can_bypass = !(ctx->screen->gen < 6 && batch->fast_cleared);
+       if (can_bypass && fd_autotune_use_bypass(&ctx->autotune, batch) &&
+           !FD_DBG(GMEM)) {
+          sysmem = true;
+-- 
+2.35.1.windows.2
+

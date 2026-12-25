@@ -4,6 +4,7 @@
 
 #include "shell/Files.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 
 namespace megler::app::placement {
 
@@ -114,11 +115,11 @@ std::string volumeTitle(const Volume& volume, bool mobile) {
     if (drive.size() != 2) drive = driveOf(volume.storePath);
     const std::string letter = drive.size() == 2 ? narrow(drive) : std::string();
     if (mobile) {
-        if (volume.system) return "The phone's memory";
-        return letter.empty() ? std::string("The memory card") : "The memory card (" + letter + ")";
+        if (volume.system) return i18n::t("volume.phoneMemory");
+        return letter.empty() ? i18n::t("volume.card") : i18n::t("volume.cardLetter", {{"letter", letter}});
     }
     if (letter.empty()) return narrow(volume.storePath.empty() ? volume.name : volume.storePath);
-    return "Drive " + letter + (volume.system ? " (Windows's)" : "");
+    return i18n::t(volume.system ? "volume.driveWindows" : "volume.drive", {{"letter", letter}});
 }
 
 std::wstring volumeOf(const std::wstring& folder) {
@@ -171,23 +172,19 @@ Missing missingFor(const std::wstring& shared, const std::wstring& apk, const st
 
 std::string missingText(Missing missing, const std::string& label, const std::wstring& shared, bool mobile) {
     // Where the app is installed has no part in it (Placement.h): said, for whoever moved the app and thinks of moving it back.
-    const std::string fromLibrary = "Open Megler and install the app again from its Library: Megler puts there anew what is missing. ";
-    const std::string rest = std::string("Moving the app changes nothing of this: the shared folder is one for Megler and all its apps, in the ") +
-                             (mobile ? "phone's memory, whether an app is there or on the memory card"
-                                     : "user's own folder, whichever drive an app is on") +
-                             ". If it stays so, save Megler's logs (Save All Logs, in Megler) and report it.";
+    // (In Megler's language: shell/Text.h.)
+    const std::string fromLibrary = i18n::t("placement.fromLibrary") + " ";
+    const std::string rest = i18n::t(mobile ? "placement.rest.phone" : "placement.rest.pc");
+    const i18n::Values values = {{"app", label}, {"folder", narrow(shared)}};
     switch (missing) {
     case Missing::nothing:
         return {};
     case Missing::sharedFolder:
-        return label + " can't start: Windows gave it no shared folder, which is where Megler keeps Android's files and the app's APK for "
-                       "it. " + fromLibrary + rest;
+        return i18n::t("placement.missing.sharedFolder", values) + " " + fromLibrary + rest;
     case Missing::apk:
-        return label + " can't start: its APK is not in Megler's shared folder, or can't be read there (" + narrow(shared) +
-               "). Install the app again with Megler -- its APK opened with Megler again, or the app from the store it came from. " + rest;
+        return i18n::t("placement.missing.apk", values) + " " + rest;
     case Missing::androidFiles:
-        return label + " can't start: Android's files, which Megler puts in the shared folder for its apps, are not there (" + narrow(shared) +
-               "). " + fromLibrary + rest;
+        return i18n::t("placement.missing.androidFiles", values) + " " + fromLibrary + rest;
     }
     return {};
 }
@@ -195,12 +192,7 @@ std::string missingText(Missing missing, const std::string& label, const std::ws
 std::string meglerOnCardText(bool onCard, bool noSharedFolder, bool mobile) {
     onCard = onCard && mobile;
     if (!noSharedFolder) return {};
-    return std::string(onCard ? "Megler is installed on the memory card, and " : "") + "Windows gave Megler no shared folder" +
-           (onCard ? " there" : "") + ", where its apps find Android's files and their APKs: no app can be installed as an app of its own" +
-           (onCard   ? " until Megler is in the phone's memory. Move it there in Settings › System › Storage (the memory card, Apps & games, "
-                       "Megler, Move)."
-            : mobile ? ". As a rule that is because Megler is on the memory card: move it to the phone's memory."
-                     : ". As a rule that is because Megler is installed on another drive than Windows's: install it on the system drive.");
+    return i18n::t(onCard ? "placement.noShared.card" : mobile ? "placement.noShared.phone" : "placement.noShared.pc");
 }
 
 } // namespace megler::app::placement

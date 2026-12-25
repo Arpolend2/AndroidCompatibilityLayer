@@ -135,7 +135,39 @@ public final class Gsf {
         Gservices(ContentProvider real) { this.real = real; }
         @Override public boolean onCreate() { return true; }
         /* A query by names (no path: a row for each name, its value or null) or by prefixes (the path "prefix"). */
+        /*
+         * How long the queries take (the first 20 that take 200 ms or more said with what they asked, and every 10 s their
+         * count and time, 12 times): Play Store's first frame waited on its flags, read from here on a thread that held
+         * the monitors its main thread's futures waited for (the BlackBerry Leap, 0.1.0.29).
+         */
+        private int slowSaid, sumsSaid, calls;
+        private long callsMs, sumFrom, slowest;
+        private String slowestWhat;
         @Override public android.database.Cursor query(android.net.Uri u, String[] proj, String sel, String[] args, String sort) {
+            long t0 = android.os.SystemClock.uptimeMillis();
+            android.database.Cursor c = timedQuery(u, proj, sel, args, sort);
+            long ms = android.os.SystemClock.uptimeMillis() - t0;
+            String what = null;
+            synchronized (this) {
+                if (sumFrom == 0) sumFrom = t0;
+                calls++;
+                callsMs += ms;
+                if (ms > slowest) { slowest = ms; slowestWhat = what = u.getLastPathSegment() + " " + java.util.Arrays.toString(args); }
+                if (ms >= 200 && slowSaid < 20) {
+                    slowSaid++;
+                    if (what == null) what = u.getLastPathSegment() + " " + java.util.Arrays.toString(args);
+                    android.util.Log.i("MeglerGservices", "a query took " + ms + " ms on " + Thread.currentThread().getName() + ": " + what);
+                }
+                if (t0 + ms - sumFrom >= 10000 && sumsSaid < 12) {
+                    sumsSaid++;
+                    android.util.Log.i("MeglerGservices", calls + " queries in " + (t0 + ms - sumFrom) + " ms, " + callsMs
+                        + " ms in all; the slowest " + slowest + " ms: " + slowestWhat);
+                    calls = 0; callsMs = 0; slowest = 0; slowestWhat = null; sumFrom = t0 + ms;
+                }
+            }
+            return c;
+        }
+        private android.database.Cursor timedQuery(android.net.Uri u, String[] proj, String sel, String[] args, String sort) {
             android.database.Cursor c = real.query(u, proj, sel, args, sort);
             String path = u.getLastPathSegment();
             boolean prefix = "prefix".equals(path);
@@ -174,6 +206,7 @@ public final class Gsf {
         PackageContext() { super(ContextImpl.app()); }
         @Override public String getPackageName() { return GooglePackages.GSF; }
         @Override public String getOpPackageName() { return getPackageName(); }
+        @Override public android.content.AttributionSource getAttributionSource() { return ContextImpl.attributionOf(this); }
         @Override public ApplicationInfo getApplicationInfo() { return info.applicationInfo; }
         @Override public String getPackageCodePath() { return APK; }
         @Override public String getPackageResourcePath() { return APK; }

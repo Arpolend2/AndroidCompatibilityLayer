@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Log;
@@ -81,7 +82,7 @@ public class Main extends Activity {
     @Override protected void onDestroy() { super.onDestroy(); Log.i(T, "onDestroy"); }
 
     private static final String[] STEPS = { "resolve", "get-content", "open-multiple", "pick-images", "pick-media", "cancel", "chooser",
-                                            "capture-output", "capture-inline", "video", "web-input", "orientation", "write-refused" };
+                                            "capture-output", "capture-inline", "video", "web-input", "orientation", "write-refused", "open-tree" };
 
     private void report(boolean good) {
         if (good) ok++;
@@ -154,6 +155,11 @@ public class Main extends Activity {
                 startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/jpeg"), 20);
                 return;
             case "write-refused": report(writeRefused()); next(); return;
+            case "open-tree":
+                // A folder, as Material Files' "Add storage > External storage" asks for one, opening in Documents.
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                                       DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Documents")), 21);
+                return;
             default: next();
             }
         } catch (Throwable e) {
@@ -264,9 +270,90 @@ public class Main extends Activity {
                 return c.getInt(0) == 90 && "image/jpeg".equals(c.getString(1)) || fail("orientation " + c.getInt(0) + " " + c.getString(1));
             }
         }
+        case 21:
+            if (code != RESULT_OK || data == null || data.getData() == null) return fail("no result");
+            return tree(data);
         default:
             return fail("request " + request);
         }
+    }
+
+    /*
+     * The folder picked (Documents/Picked, the stand-in's), as an app goes on with a tree: the grants Android's documents UI
+     * gives, kept (takePersistableUriPermission, getPersistedUriPermissions); the tree's own document; a file made in it,
+     * written and read back, a folder made, both listed; the file renamed and moved into the folder, where it is in the
+     * shared storage itself; the folder deleted with it; a document outside the tree refused; the grant let go.
+     */
+    private boolean tree(Intent data) throws Exception {
+        android.os.storage.StorageManager storage = getSystemService(android.os.storage.StorageManager.class);
+        Intent pick = storage.getPrimaryStorageVolume().createOpenDocumentTreeIntent();
+        Uri initial = pick.getParcelableExtra(DocumentsContract.EXTRA_INITIAL_URI);
+        if (!Intent.ACTION_OPEN_DOCUMENT_TREE.equals(pick.getAction())
+                || !DocumentsContract.buildRootUri("com.android.externalstorage.documents", "primary").equals(initial)
+                || !pick.getBooleanExtra("android.provider.extra.SHOW_ADVANCED", false)) return fail("volume picker " + initial);
+        ContentResolver r = getContentResolver();
+        Uri tree = data.getData();
+        int grants = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION;
+        if (!"content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FPicked".equals(tree.toString())) return fail("tree " + tree);
+        if ((data.getFlags() & grants) != grants) return fail("flags 0x" + Integer.toHexString(data.getFlags()));
+        int rw = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        r.takePersistableUriPermission(tree, rw);
+        boolean kept = false;
+        for (android.content.UriPermission p : r.getPersistedUriPermissions())
+            kept |= p.getUri().equals(tree) && p.isReadPermission() && p.isWritePermission() && p.getPersistedTime() > 0;
+        if (!kept) return fail("not kept: " + r.getPersistedUriPermissions());
+        String top = DocumentsContract.getTreeDocumentId(tree);
+        Uri folder = DocumentsContract.buildDocumentUriUsingTree(tree, top);
+        try (Cursor c = r.query(folder, null, null, null, null)) {
+            if (c == null || !c.moveToFirst()) return fail("no row of the tree's folder");
+            if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)))
+                || !"Picked".equals(c.getString(c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)))) return fail("the tree's folder's row");
+        }
+        // PPSSPP names generic binary streams itself and reopens them by the original document ID.
+        Uri testDir = DocumentsContract.createDocument(r, folder, DocumentsContract.Document.MIME_TYPE_DIR, "PSP test-1");
+        if (testDir == null) return fail("no test directory");
+        try {
+            Uri nested = DocumentsContract.createDocument(r, testDir, DocumentsContract.Document.MIME_TYPE_DIR, "SYSTEM");
+            if (nested == null) return fail("no nested directory");
+            for (String name : new String[] { ".nomedia", "ppsspp.ini", "trigwars_main.mod", "save" }) {
+                Uri file = DocumentsContract.createDocument(r, nested, "application/octet-stream", name);
+                Uri expected = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(nested) + "/" + name);
+                if (!expected.equals(file)) return fail("binary file " + file + " expected " + expected);
+                try (java.io.OutputStream o = r.openOutputStream(file)) { o.write(42); }
+                try (java.io.InputStream in = r.openInputStream(expected)) { if (in.read() != 42) return fail("read " + expected); }
+            }
+        } finally {
+            DocumentsContract.deleteDocument(r, testDir);
+        }
+        Uri note = DocumentsContract.createDocument(r, folder, "text/plain", "note");
+        if (note == null || !note.toString().endsWith("/document/primary%3ADocuments%2FPicked%2Fnote.txt")) return fail("made " + note);
+        try (java.io.OutputStream o = r.openOutputStream(note)) { o.write("tree!".getBytes("UTF-8")); }
+        String read;
+        try (java.io.InputStream in = r.openInputStream(note)) { read = new String(head(in, 16), "UTF-8"); }
+        Uri sub = DocumentsContract.createDocument(r, folder, DocumentsContract.Document.MIME_TYPE_DIR, "sub");
+        int listed;
+        try (Cursor c = r.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, top), null, null, null, null)) { listed = c == null ? -1 : c.getCount(); }
+        Uri renamed = DocumentsContract.renameDocument(r, note, "renamed.txt");
+        Uri moved = renamed == null ? null : DocumentsContract.moveDocument(r, renamed, folder, sub);
+        File there = new File(android.os.Environment.getExternalStorageDirectory(), "Documents/Picked/sub/renamed.txt");
+        String onDisk = there.isFile() ? new String(head(new FileInputStream(there), 16), "UTF-8") : "none";
+        boolean deleted = sub != null && DocumentsContract.deleteDocument(r, sub);
+        int left;
+        try (Cursor c = r.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, top), null, null, null, null)) { left = c == null ? -1 : c.getCount(); }
+        String outside;
+        try (Cursor c = r.query(DocumentsContract.buildDocumentUriUsingTree(tree, "primary:Download"), null, null, null, null)) {
+            outside = "answered";
+        } catch (SecurityException e) {
+            outside = "refused";
+        }
+        r.releasePersistableUriPermission(tree, rw);
+        boolean let = true;
+        for (android.content.UriPermission p : r.getPersistedUriPermissions()) let &= !p.getUri().equals(tree);
+        detail = "read=" + read + " sub=" + sub + " listed=" + listed + " renamed=" + renamed + " moved=" + moved + " onDisk=" + onDisk + " deleted="
+            + deleted + " left=" + left + " outside=" + outside + " let=" + let;
+        return "tree!".equals(read) && sub != null && listed == 2 && moved != null && moved.toString().endsWith("%2Fsub%2Frenamed.txt")
+            && "tree!".equals(onDisk) && deleted && !there.exists() && left == 0 && "refused".equals(outside) && let || fail(detail);
     }
 
     /* A picked picture: its name and size as OpenableColumns say, its type, and its bytes, which decode to 640 x 480. */

@@ -1,0 +1,1 @@
+# Functions of iOS that tools/ios-check-abi.py flags but that are called safely, each with why.

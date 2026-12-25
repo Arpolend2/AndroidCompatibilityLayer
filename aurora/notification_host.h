@@ -4,6 +4,8 @@
 #include "../core/include/megler.h"
 
 #include <QMap>
+#include <QAtomicInt>
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QObject>
 #include <QPair>
@@ -19,9 +21,13 @@ public:
     explicit NotificationHost(QObject *parent = nullptr);
     megler_notification_host host();
     Q_INVOKABLE QVariantList coverNotifications() const;
+    QVariantList activeTransfers() const;
+    bool hasActiveTransfers() const;
+    bool hasRecentTransfer() const;
 
 signals:
     void coverNotificationsChanged();
+    void activeTransfersChanged();
 
 private slots:
     void notificationClosed(uint id, uint reason, const QDBusMessage &message);
@@ -48,6 +54,9 @@ private:
     QString m_owner;
     QMap<QPair<QString, int>, uint> m_ids;
     QMap<QPair<QString, int>, QVariantMap> m_coverNotifications;
+    QMap<QPair<QString, int>, QVariantMap> m_activeTransfers;
+    QAtomicInt m_activeTransferCount = 0;
+    QElapsedTimer m_lastTransferFinished;
 };
 
 #endif

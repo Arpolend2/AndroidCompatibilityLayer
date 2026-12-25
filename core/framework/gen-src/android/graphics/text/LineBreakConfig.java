@@ -4,7 +4,7 @@ package android.graphics.text;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class LineBreakConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.text.LineBreakConfig.class);
     public static final int HYPHENATION_DISABLED = 0;
     public static final int HYPHENATION_ENABLED = 1;
     public static final int HYPHENATION_UNSPECIFIED = -1;
@@ -30,7 +30,7 @@ public final class LineBreakConfig implements android.os.Parcelable {
     public int getLineBreakStyle() { return (meglerProps.get("LineBreakStyle") instanceof Integer ? (Integer) meglerProps.get("LineBreakStyle") : 0); }
     public int getLineBreakWordStyle() { return (meglerProps.get("LineBreakWordStyle") instanceof Integer ? (Integer) meglerProps.get("LineBreakWordStyle") : 0); }
     public android.graphics.text.LineBreakConfig merge(android.graphics.text.LineBreakConfig p0) { return this; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     LineBreakConfig() { this((int) 0, (int) 0, (int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

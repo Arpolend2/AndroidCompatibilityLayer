@@ -132,8 +132,7 @@ Item {
                             sourceComponent: command.type !== "control" ? null
                                              : command.kind === 1 ? nativeButton
                                              : command.kind === 2 ? nativeSwitch
-                                             : command.kind === 3 ? nativeRadio
-                                             : command.kind === 4 ? nativeCheckBox
+                                             : command.kind === 3 || command.kind === 4 ? nativeChoice
                                              : command.kind === 5 ? nativeProgress
                                              : command.kind === 6 ? nativeSlider
                                              : command.kind === 7 ? nativeTextField
@@ -201,20 +200,7 @@ Item {
         }
     }
     Component {
-        id: nativeRadio
-        TextSwitch {
-            anchors.centerIn: parent
-            width: Theme.dp(52)
-            height: Theme.itemSizeSmall
-            leftMargin: 0
-            scale: parent ? Math.min(1, parent.width / width, parent.height / height) : 1
-            automaticCheck: false
-            checked: parent && (parent.itemCommand.flags & 4) !== 0
-            enabled: parent && (parent.itemCommand.flags & 1) !== 0
-        }
-    }
-    Component {
-        id: nativeCheckBox
+        id: nativeChoice
         TextSwitch {
             anchors.centerIn: parent
             width: Theme.dp(52)

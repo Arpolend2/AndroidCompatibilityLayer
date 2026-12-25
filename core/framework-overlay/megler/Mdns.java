@@ -11,6 +11,7 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.SystemClock;
 import android.util.Log;
+import megler.MdnsPacket.Record;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.Inet4Address;
@@ -68,6 +69,35 @@ public final class Mdns {
         if (s.endsWith(".local")) s = s.substring(0, s.length() - 6);
         if (!s.matches("_[a-z0-9_-]{1,61}[a-z0-9]\\._(tcp|udp)|_[a-z0-9]\\._(tcp|udp)")) return null;
         return s;
+    }
+
+    public static final class DiscoveryType {
+        private final String serviceType;
+        private final String subtype;
+        private DiscoveryType(String serviceType, String subtype) {
+            this.serviceType = serviceType;
+            this.subtype = subtype;
+        }
+    }
+
+    public static DiscoveryType discoveryType(String type, String subtype) {
+        if (type == null) return null;
+        String s = type.trim();
+        int comma = s.indexOf(',');
+        if (comma >= 0) {
+            if (subtype != null || s.indexOf(',', comma + 1) >= 0) return null;
+            subtype = s.substring(comma + 1);
+            s = s.substring(0, comma);
+        }
+        int sub = s.toLowerCase(Locale.ROOT).indexOf("._sub.");
+        if (sub >= 0) {
+            if (subtype != null) return null;
+            subtype = s.substring(0, sub);
+            s = s.substring(sub + 6);
+        }
+        String base = serviceType(s);
+        if (base == null || (subtype != null && !subtype.matches(NsdManager.SUBTYPE_LABEL_REGEX))) return null;
+        return new DiscoveryType(base, subtype == null ? null : subtype.toLowerCase(Locale.ROOT));
     }
 
     public static boolean validInstance(String name) {
@@ -319,7 +349,7 @@ public final class Mdns {
         if (!tryStop(listener, type)) throw new IllegalArgumentException("NSD listener not registered");
     }
 
-    public static void discover(String type, String asked, Network network, NetworkRequest request,
+    public static void discover(DiscoveryType type, String asked, Network network, NetworkRequest request,
             Executor executor, NsdManager.DiscoveryListener listener) {
         submit(new Discovery(type, asked, network, request, executor, listener));
     }
@@ -327,7 +357,7 @@ public final class Mdns {
 
     private static final class Discovery extends Operation {
         final String type, asked;
-        final List<String> labels;
+        final List<String> labels, serviceLabels;
         final NsdManager.DiscoveryListener target;
         final Map<String, Found> found = new HashMap<>();
         long next, interval = 1000;
@@ -338,12 +368,18 @@ public final class Mdns {
             Found(String name, long expires) { this.name = name; this.expires = expires; }
         }
 
-        Discovery(String type, String asked, Network network, NetworkRequest request, Executor executor, NsdManager.DiscoveryListener target) {
+        Discovery(DiscoveryType type, String asked, Network network, NetworkRequest request, Executor executor, NsdManager.DiscoveryListener target) {
             super(target, executor, network, request);
             this.target = target;
-            this.type = type;
+            this.type = type.serviceType;
             this.asked = asked;
-            labels = name(null, type + ".local");
+            serviceLabels = name(null, type.serviceType + ".local");
+            labels = new ArrayList<>();
+            if (type.subtype != null) {
+                labels.add(type.subtype);
+                labels.add("_sub");
+            }
+            labels.addAll(serviceLabels);
         }
 
         private void ask(long now) throws IOException {
@@ -382,8 +418,7 @@ public final class Mdns {
         @Override void receive(MdnsPacket packet, InetSocketAddress from, boolean onGroup) {
             if (!packet.response) return;
             for (Record r : packet.records) {
-                if (r.type != PTR || !sameName(r.name, labels) || r.target.size() != labels.size() + 1
-                        || !sameName(r.target.subList(1, r.target.size()), labels)) continue;
+                if (!matches(r)) continue;
                 String instance = r.target.get(0), key = instance.toLowerCase(Locale.ROOT);
                 Found old = found.get(key);
                 if (r.ttl == 0) {
@@ -400,6 +435,11 @@ public final class Mdns {
                     }
                 }
             }
+        }
+        private boolean matches(Record r) {
+            return r.type == PTR && sameName(r.name, labels) && r.target != null
+                    && r.target.size() == serviceLabels.size() + 1
+                    && sameName(r.target.subList(1, r.target.size()), serviceLabels);
         }
         @Override void fail(int code) {
             if (!finish(false)) return;

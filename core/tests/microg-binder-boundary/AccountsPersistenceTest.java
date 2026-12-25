@@ -241,10 +241,12 @@ public final class AccountsPersistenceTest {
         } finally {
             Files.deleteIfExists(new File(tokenAccounts, "accounts.json.new").toPath());
             Files.deleteIfExists(tokenFile.toPath());
+            Files.deleteIfExists(new File(tokenAccounts, "accounts.lock").toPath());
             Files.deleteIfExists(tokenAccounts.toPath());
             Files.deleteIfExists(tokenDirectory.toPath());
             Files.deleteIfExists(blockedWrite.toPath());
             Files.deleteIfExists(accountsFile.toPath());
+            Files.deleteIfExists(new File(accountsDirectory, "accounts.lock").toPath());
             Files.deleteIfExists(accountsDirectory.toPath());
             Files.deleteIfExists(directory.toPath());
         }

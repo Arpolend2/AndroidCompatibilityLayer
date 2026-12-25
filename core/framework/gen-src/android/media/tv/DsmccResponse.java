@@ -8,7 +8,7 @@ public final class DsmccResponse extends android.media.tv.BroadcastInfoResponse 
     public static final java.lang.String BIOP_MESSAGE_TYPE_FILE = "file";
     public static final java.lang.String BIOP_MESSAGE_TYPE_SERVICE_GATEWAY = "service_gateway";
     public static final java.lang.String BIOP_MESSAGE_TYPE_STREAM = "stream";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.DsmccResponse.class);
     public DsmccResponse(int p0, int p1, int p2, android.os.ParcelFileDescriptor p3) { super(); }
     public DsmccResponse(int p0, int p1, int p2, boolean p3, java.util.List p4) { super(); }
     public DsmccResponse(int p0, int p1, int p2, int[] p3, java.lang.String[] p4) { super(); }
@@ -18,6 +18,6 @@ public final class DsmccResponse extends android.media.tv.BroadcastInfoResponse 
     public android.os.ParcelFileDescriptor getFile() { return (android.os.ParcelFileDescriptor) meglerProps.get("File"); }
     public int[] getStreamEventIds() { return (int[]) meglerProps.get("StreamEventIds"); }
     public java.lang.String[] getStreamEventNames() { return (java.lang.String[]) meglerProps.get("StreamEventNames"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DsmccResponse() { this((int) 0, (int) 0, (int) 0, (android.os.ParcelFileDescriptor) null); }
 }

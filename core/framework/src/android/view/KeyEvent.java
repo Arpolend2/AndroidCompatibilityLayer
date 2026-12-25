@@ -4,6 +4,13 @@ import android.os.BadParcelableException;
 import android.os.Parcel;
 import android.os.Parcelable;
 
+/**
+ * A key: a hardware keyboard's, a game controller's button, the phone's Back and media keys, or one the app or an input method
+ * made. As Android's: the device it came from (the virtual keyboard's for one made without), its meta state as Android
+ * normalises and compares it (hasModifiers), its repeat count and flags, and what it types through the device's key map
+ * (KeyCharacterMap). copy() answered the event itself and obtain() null, and Ctrl held (META_CTRL_ON | META_CTRL_LEFT_ON) did
+ * not match hasModifiers(META_CTRL_ON).
+ */
 public class KeyEvent extends InputEvent {
     public interface Callback { boolean onKeyDown(int code, KeyEvent e); boolean onKeyUp(int code, KeyEvent e); boolean onKeyLongPress(int code, KeyEvent e); boolean onKeyMultiple(int code, int n, KeyEvent e); }
     public static final int ACTION_DOWN = 0, ACTION_UP = 1, ACTION_MULTIPLE = 2, FLAG_SOFT_KEYBOARD = 2, FLAG_KEEP_TOUCH_MODE = 4, FLAG_EDITOR_ACTION = 16;
@@ -38,6 +45,9 @@ public class KeyEvent extends InputEvent {
         FLAG_TRACKING = 512, FLAG_FALLBACK = 1024, META_ALT_LEFT_ON = 16, META_ALT_RIGHT_ON = 32, META_SYM_ON_ = 4, META_FUNCTION_ON = 8, META_CTRL_LEFT_ON = 0x2000,
         META_CTRL_RIGHT_ON = 0x4000, META_META_LEFT_ON = 0x20000, META_META_RIGHT_ON = 0x40000, META_CAPS_LOCK_ON = 0x100000, META_NUM_LOCK_ON = 0x200000,
         META_SCROLL_LOCK_ON = 0x400000, META_ALT_MASK = 50, META_CTRL_MASK = 0x7000, META_META_MASK = 0x70000, META_SHIFT_MASK = 193;
+    /* Android's masks of the meta state: the modifiers, the locks, both, and what no modifier may hold. */
+    private static final int META_MODIFIER_MASK = 0x770ff, META_LOCK_MASK = 0x700000, META_ALL_MASK = META_MODIFIER_MASK | META_LOCK_MASK,
+        META_SYNTHETIC_MASK = 0xf00, META_INVALID_MODIFIER_MASK = META_LOCK_MASK | META_SYNTHETIC_MASK;
     public static class DispatcherState {
         private int mDownKeyCode; private Object mDownTarget; private final android.util.SparseIntArray mActiveLongPresses = new android.util.SparseIntArray();
         public void reset() { mDownKeyCode = 0; mDownTarget = null; mActiveLongPresses.clear(); }
@@ -79,71 +89,117 @@ public class KeyEvent extends InputEvent {
     }
     private KeyEvent(long down, long time, int action, int code, int repeat, int meta, int source, String chars) {
         this.downTime = down; this.eventTime = time; this.action = action; this.code = code; this.repeat = repeat; this.meta = meta; this.source = source; this.chars = chars;
+        this.mDeviceId = KeyCharacterMap.VIRTUAL_KEYBOARD;
     }
+    /** Android's: a key event of every field given. */
+    public static KeyEvent obtain(long downTime, long eventTime, int action, int code, int repeat, int metaState, int deviceId, int scancode, int flags,
+            int source, int displayId, String characters) {
+        KeyEvent e = new KeyEvent(downTime, eventTime, action, code, repeat, metaState, source, characters);
+        e.mDeviceId = deviceId; e.mScanCode = scancode; e.mFlags = flags; e.mDisplayId = displayId;
+        return e;
+    }
+    public static KeyEvent obtain(long downTime, long eventTime, int action, int code, int repeat, int metaState, int deviceId, int scancode, int flags,
+            int source, String characters) {
+        return obtain(downTime, eventTime, action, code, repeat, metaState, deviceId, scancode, flags, source, 0, characters);
+    }
+    public static KeyEvent obtain(KeyEvent o) { return new KeyEvent(o); }
+    public KeyEvent copy() { return new KeyEvent(this); }
+    public void recycle() {}
+    public void recycleIfNeededAfterDispatch() {}
+
     public final int getAction() { return action; }
     public final int getKeyCode() { return code; }
     public final int getRepeatCount() { return repeat; }
     public final int getMetaState() { return meta; }
-    public final int getModifiers() { return normalizeMetaState(meta) & MODIFIER_MASK; }
+    /** The modifiers held (Shift, Alt, Ctrl, Meta, Sym, Function), the left and right ones said generally too, without the locks. */
+    public final int getModifiers() { return normalizeMetaState(meta) & META_MODIFIER_MASK; }
     public final long getDownTime() { return downTime; }
     public final long getEventTime() { return eventTime; }
+    public final long getEventTimeNanos() { return eventTime * 1000000L; }
     public final int getSource() { return source; }
+    public void setSource(int s) { source = s; }
     public final int getDeviceId() { return mDeviceId; }
     public final int getFlags() { return mFlags; }
+    public void setFlags(int f) { mFlags = f; }
+    /** Android's (hidden): the event's times. */
+    public void setTime(long downTime, long eventTime) { this.downTime = downTime; this.eventTime = eventTime; }
     public final int getScanCode() { return mScanCode; }
     public final InputDevice getDevice() { return InputDevice.getDevice(mDeviceId); }
     public final String getCharacters() { return chars; }
+    public int getDisplayId() { return mDisplayId; }
+    public void setDisplayId(int d) { mDisplayId = d; }
+    public final int getDisplayIdMegler() { return mDisplayId; }
+    public int getId() { return mId; }
+    @Deprecated public int getKeyboardDevice() { return mDeviceId; }
+    public boolean isDown() { return action == ACTION_DOWN; }
     public final boolean isShiftPressed() { return (getModifiers() & META_SHIFT_ON) != 0; }
     public final boolean isAltPressed() { return (getModifiers() & META_ALT_ON) != 0; }
     public final boolean isCtrlPressed() { return (getModifiers() & META_CTRL_ON) != 0; }
-    public final boolean isLongPress() { return (mFlags & FLAG_LONG_PRESS) != 0; }
-    public final boolean isCanceled() { return (mFlags & FLAG_CANCELED) != 0; }
-    public final boolean isTracking() { return (mFlags & FLAG_TRACKING) != 0; }
-    public final void startTracking() { mFlags |= FLAG_START_TRACKING; }
-    static final int FLAG_START_TRACKING = 0x40000000;
-    public final boolean hasModifiers(int m) { return metaStateHasModifiers(meta, m); }
-    public final boolean hasNoModifiers() { return metaStateHasNoModifiers(meta); }
     public final boolean isMetaPressed() { return (getModifiers() & META_META_ON) != 0; }
     public final boolean isFunctionPressed() { return (getModifiers() & META_FUNCTION_ON) != 0; }
     public final boolean isSymPressed() { return (getModifiers() & META_SYM_ON) != 0; }
     public final boolean isCapsLockOn() { return (normalizeMetaState(meta) & META_CAPS_LOCK_ON) != 0; }
     public final boolean isNumLockOn() { return (normalizeMetaState(meta) & META_NUM_LOCK_ON) != 0; }
-    public final boolean isPrintingKey() { return getKeyCharacterMap().isPrintingKey(code); }
-    public final long getEventTimeNanos() { return eventTime * 1000000L; }
-    public final int getDisplayIdMegler() { return mDisplayId; }
+    public boolean isScrollLockOn() { return (meta & META_SCROLL_LOCK_ON) != 0; }
+    public final boolean isLongPress() { return (mFlags & FLAG_LONG_PRESS) != 0; }
+    public final boolean isCanceled() { return (mFlags & FLAG_CANCELED) != 0; }
+    /** Android's (hidden): FLAG_CANCELED set. */
+    public void cancel() { mFlags |= FLAG_CANCELED; }
+    public final boolean isTracking() { return (mFlags & FLAG_TRACKING) != 0; }
+    public final void startTracking() { mFlags |= FLAG_START_TRACKING; }
+    static final int FLAG_START_TRACKING = 0x40000000;
+    public boolean isTainted() { return (mFlags & FLAG_TAINTED) != 0; }
+    public void setTainted(boolean t) { mFlags = t ? mFlags | FLAG_TAINTED : mFlags & ~FLAG_TAINTED; }
+    /** As Android's: exactly these modifiers held, a general one (META_SHIFT_ON) matching either side's, a side's only that side. */
+    public final boolean hasModifiers(int m) { return metaStateHasModifiers(meta, m); }
+    public final boolean hasNoModifiers() { return metaStateHasNoModifiers(meta); }
+    public boolean isPrintingKey() { return getKeyCharacterMap().isPrintingKey(code); }
+    public final boolean isSystem() { return isSystemKey(code); }
+    public boolean isWakeKey() { return isWakeKey(code); }
     public static boolean isConfirmKey(int c) { return c == KEYCODE_DPAD_CENTER || c == KEYCODE_ENTER || c == KEYCODE_SPACE || c == KEYCODE_NUMPAD_ENTER; }
-    public static boolean isMediaSessionKey(int c) { return c >= KEYCODE_MEDIA_PLAY_PAUSE && c <= KEYCODE_MEDIA_FAST_FORWARD || c == KEYCODE_MEDIA_PLAY || c == KEYCODE_MEDIA_PAUSE; }
-    private static final int MODIFIER_MASK = META_SHIFT_MASK | META_ALT_MASK | META_CTRL_MASK | META_META_MASK | META_SYM_ON | META_FUNCTION_ON;
-    private static final int LOCK_MASK = META_CAPS_LOCK_ON | META_NUM_LOCK_ON | META_SCROLL_LOCK_ON;
-    public static boolean metaStateHasNoModifiers(int m) { return (normalizeMetaState(m) & MODIFIER_MASK) == 0; }
-    public static boolean metaStateHasModifiers(int m, int mods) {
-        if ((mods & (LOCK_MASK | META_CAP_LOCKED | META_ALT_LOCKED | META_SYM_LOCKED | META_SELECTING)) != 0)
-            throw new IllegalArgumentException("Locks and selection are not modifiers");
-        m = normalizeMetaState(m) & MODIFIER_MASK;
-        m = filterModifier(m, mods, META_SHIFT_ON, META_SHIFT_LEFT_ON | META_SHIFT_RIGHT_ON);
-        m = filterModifier(m, mods, META_ALT_ON, META_ALT_LEFT_ON | META_ALT_RIGHT_ON);
-        m = filterModifier(m, mods, META_CTRL_ON, META_CTRL_LEFT_ON | META_CTRL_RIGHT_ON);
-        return filterModifier(m, mods, META_META_ON, META_META_LEFT_ON | META_META_RIGHT_ON) == mods;
-    }
-    private static int filterModifier(int state, int desired, int basic, int sides) {
-        if ((desired & basic) != 0) {
-            if ((desired & sides) != 0) throw new IllegalArgumentException("Cannot request both a modifier and its side");
-            return state & ~sides;
+    public static boolean isMediaSessionKey(int c) {
+        switch (c) {
+            case KEYCODE_MEDIA_PLAY: case KEYCODE_MEDIA_PAUSE: case KEYCODE_MEDIA_PLAY_PAUSE: case KEYCODE_MUTE: case KEYCODE_HEADSETHOOK: case KEYCODE_MEDIA_STOP:
+            case KEYCODE_MEDIA_NEXT: case KEYCODE_MEDIA_PREVIOUS: case KEYCODE_MEDIA_REWIND: case KEYCODE_MEDIA_RECORD: case KEYCODE_MEDIA_FAST_FORWARD: return true;
+            default: return false;
         }
-        return (desired & sides) != 0 ? state & ~basic : state;
     }
+    public static boolean metaStateHasNoModifiers(int m) { return (normalizeMetaState(m) & META_MODIFIER_MASK) == 0; }
+    public static boolean metaStateHasModifiers(int m, int modifiers) {
+        if ((modifiers & META_INVALID_MODIFIER_MASK) != 0)
+            throw new IllegalArgumentException("modifiers must not contain META_CAPS_LOCK_ON, META_NUM_LOCK_ON, META_SCROLL_LOCK_ON, META_CAP_LOCKED, META_ALT_LOCKED, META_SYM_LOCKED, or META_SELECTING");
+        m = normalizeMetaState(m) & META_MODIFIER_MASK;
+        m = filterSides(m, modifiers, META_SHIFT_ON, META_SHIFT_LEFT_ON, META_SHIFT_RIGHT_ON);
+        m = filterSides(m, modifiers, META_ALT_ON, META_ALT_LEFT_ON, META_ALT_RIGHT_ON);
+        m = filterSides(m, modifiers, META_CTRL_ON, META_CTRL_LEFT_ON, META_CTRL_RIGHT_ON);
+        m = filterSides(m, modifiers, META_META_ON, META_META_LEFT_ON, META_META_RIGHT_ON);
+        return m == modifiers;
+    }
+    private static int filterSides(int m, int modifiers, int basic, int left, int right) {
+        boolean wantBasic = (modifiers & basic) != 0, wantSide = (modifiers & (left | right)) != 0;
+        if (wantBasic) {
+            if (wantSide) throw new IllegalArgumentException("modifiers must not contain " + metaStateToString(basic) + " combined with " + metaStateToString(left) + " or " + metaStateToString(right));
+            return m & ~(left | right);
+        }
+        return wantSide ? m & ~basic : m;
+    }
+    /** As Android's: a side's modifier says the general one too, a lock its state, and nothing else is kept. */
     public static int normalizeMetaState(int m) {
         if ((m & (META_SHIFT_LEFT_ON | META_SHIFT_RIGHT_ON)) != 0) m |= META_SHIFT_ON;
-        if ((m & (META_ALT_LEFT_ON | META_ALT_RIGHT_ON | META_ALT_LOCKED)) != 0) m |= META_ALT_ON;
+        if ((m & (META_ALT_LEFT_ON | META_ALT_RIGHT_ON)) != 0) m |= META_ALT_ON;
         if ((m & (META_CTRL_LEFT_ON | META_CTRL_RIGHT_ON)) != 0) m |= META_CTRL_ON;
         if ((m & (META_META_LEFT_ON | META_META_RIGHT_ON)) != 0) m |= META_META_ON;
         if ((m & META_CAP_LOCKED) != 0) m |= META_CAPS_LOCK_ON;
+        if ((m & META_ALT_LOCKED) != 0) m |= META_ALT_ON;
         if ((m & META_SYM_LOCKED) != 0) m |= META_SYM_ON;
-        return m & (MODIFIER_MASK | LOCK_MASK);
+        return m & META_ALL_MASK;
     }
+    public static int getModifierMetaStateMask() { return META_MODIFIER_MASK; }
     public static KeyEvent changeAction(KeyEvent e, int action) { KeyEvent k = new KeyEvent(e); k.action = action; return k; }
-    public static KeyEvent changeTimeRepeat(KeyEvent e, long time, int repeat) { return new KeyEvent(e, time, repeat); }
-    public static KeyEvent changeFlags(KeyEvent e, int flags) { KeyEvent k = changeAction(e, e.action); k.mFlags = flags; return k; }
+    public static KeyEvent changeTimeRepeat(KeyEvent e, long time, int repeat) { KeyEvent k = new KeyEvent(e); k.eventTime = time; k.repeat = repeat; return k; }
+    public static KeyEvent changeTimeRepeat(KeyEvent e, long time, int repeat, int flags) { KeyEvent k = changeTimeRepeat(e, time, repeat); k.mFlags = flags; return k; }
+    public static KeyEvent changeFlags(KeyEvent e, int flags) { KeyEvent k = new KeyEvent(e); k.mFlags = flags; return k; }
+    @Deprecated public final boolean dispatch(Callback receiver) { return dispatch(receiver, null, null); }
     /** As KeyEvent.dispatch: to the receiver's onKeyDown/onKeyUp, keeping track of downs for long presses and canceled ups. */
     public final boolean dispatch(Callback receiver, DispatcherState state, Object target) {
         switch (action) {
@@ -159,40 +215,100 @@ public class KeyEvent extends InputEvent {
         case ACTION_UP:
             if (state != null) state.handleUpEvent(this);
             return receiver.onKeyUp(code, this);
-        case ACTION_MULTIPLE:
-            return receiver.onKeyMultiple(code, repeat, this);
+        case ACTION_MULTIPLE: {
+            int count = repeat;
+            if (receiver.onKeyMultiple(code, count, this)) return true;
+            if (code == KEYCODE_UNKNOWN) return false;
+            action = ACTION_DOWN; repeat = 0;
+            boolean handled = receiver.onKeyDown(code, this);
+            if (handled) { action = ACTION_UP; receiver.onKeyUp(code, this); }
+            action = ACTION_MULTIPLE; repeat = count;
+            return handled;
+        }
         }
         return false;
     }
-    public final boolean isSystem() { return code == KEYCODE_BACK || code == KEYCODE_HOME || code == KEYCODE_MENU || code == KEYCODE_VOLUME_UP || code == KEYCODE_VOLUME_DOWN; }
-    public static boolean isGamepadButton(int c) { return c >= KEYCODE_BUTTON_A && c <= KEYCODE_BUTTON_MODE; }
-    public static boolean isModifierKey(int c) { return c >= KEYCODE_ALT_LEFT && c <= KEYCODE_SHIFT_RIGHT || c == KEYCODE_CTRL_LEFT || c == KEYCODE_CTRL_RIGHT; }
-    public int getUnicodeChar() { return getUnicodeChar(meta); }
-    public int getUnicodeChar(int m) { return KeyCharacterMap.characterForKey(code, m); }
-    public char getDisplayLabel() { return getKeyCharacterMap().getDisplayLabel(code); }
-    public KeyCharacterMap getKeyCharacterMap() { return KeyCharacterMap.load(mDeviceId); }
-    private static final class CodeNames {
-        static final String[] NAMES = load();
-        private static String[] load() {
-            String[] names = new String[LAST_KEYCODE + 1];
-            for (java.lang.reflect.Field field : KeyEvent.class.getFields()) {
-                if (!field.getName().startsWith("KEYCODE_") || field.getType() != int.class) continue;
-                try {
-                    int code = field.getInt(null);
-                    if (code >= 0 && code < names.length) names[code] = field.getName();
-                } catch (IllegalAccessException e) {
-                    throw new AssertionError(e);
-                }
-            }
-            return names;
+    public static boolean isGamepadButton(int c) { return c >= KEYCODE_BUTTON_A && c <= KEYCODE_BUTTON_MODE || c >= KEYCODE_BUTTON_1 && c <= KEYCODE_BUTTON_16; }
+    public static boolean isModifierKey(int c) {
+        switch (c) {
+            case KEYCODE_SHIFT_LEFT: case KEYCODE_SHIFT_RIGHT: case KEYCODE_ALT_LEFT: case KEYCODE_ALT_RIGHT: case KEYCODE_CTRL_LEFT: case KEYCODE_CTRL_RIGHT:
+            case KEYCODE_META_LEFT: case KEYCODE_META_RIGHT: case KEYCODE_SYM: case KEYCODE_NUM: case KEYCODE_FUNCTION: return true;
+            default: return false;
         }
     }
-    public static String keyCodeToString(int c) {
-        String[] names = CodeNames.NAMES;
-        return c >= 0 && c < names.length && names[c] != null ? names[c] : Integer.toString(c);
+    public static boolean isAltKey(int k) { return k == KEYCODE_ALT_LEFT || k == KEYCODE_ALT_RIGHT; }
+    public static boolean isMetaKey(int k) { return k == KEYCODE_META_LEFT || k == KEYCODE_META_RIGHT; }
+    public static boolean isSystemKey(int k) {
+        switch (k) {
+        case 82: case 2: case 3: case 4: case 5: case 6: case 24: case 25: case 164: case 91: case 26: case 79: case 126: case 127: case 85: case 86:
+        case 87: case 88: case 89: case 130: case 90: case 27: case 80: case 84: case 220: case 221: case 222: case 280: case 281: case 282: case 283: return true;
+        default: return false;
+        }
     }
+    public static boolean isWakeKey(int k) { return k == 27 || k == 82 || k == 225 || k == 224 || (k >= 265 && k <= 267); }
+    // ---- what the key types: the device's key map (KeyCharacterMap)
+    public KeyCharacterMap getKeyCharacterMap() { return KeyCharacterMap.load(mDeviceId); }
+    public int getUnicodeChar() { return getUnicodeChar(meta); }
+    public int getUnicodeChar(int m) { return getKeyCharacterMap().get(code, m); }
+    public char getDisplayLabel() { return getKeyCharacterMap().getDisplayLabel(code); }
+    public char getNumber() { return getKeyCharacterMap().getNumber(code); }
+    public char getMatch(char[] chars) { return getMatch(chars, 0); }
+    public char getMatch(char[] chars, int m) { return getKeyCharacterMap().getMatch(code, chars, m); }
+    @Deprecated public boolean getKeyData(KeyCharacterMap.KeyData d) { return getKeyCharacterMap().getKeyData(code, d); }
+    public static int getDeadChar(int accent, int c) { return KeyCharacterMap.getDeadChar(accent, c); }
+    // ---- names
     public static int getMaxKeyCode() { return LAST_KEYCODE; }
-    // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
+    private static String[] sNames;
+    private static synchronized String[] names() {
+        if (sNames != null) return sNames;
+        String[] n = new String[LAST_KEYCODE + 1];
+        for (java.lang.reflect.Field f : KeyEvent.class.getFields()) {
+            if (!f.getName().startsWith("KEYCODE_") || f.getType() != int.class) continue;
+            try {
+                int v = f.getInt(null);
+                if (v >= 0 && v < n.length && n[v] == null) n[v] = f.getName();
+            } catch (IllegalAccessException e) {
+                throw new AssertionError(e);
+            }
+        }
+        return sNames = n;
+    }
+    public static String keyCodeToString(int c) {
+        String[] n = names();
+        return c >= 0 && c < n.length && n[c] != null ? n[c] : Integer.toString(c);
+    }
+    public static int keyCodeFromString(String s) {
+        if (s == null) return KEYCODE_UNKNOWN;
+        String name = s.startsWith("KEYCODE_") ? s : "KEYCODE_" + s;
+        String[] n = names();
+        for (int i = 0; i < n.length; i++) if (name.equals(n[i])) return i;
+        try { int v = Integer.parseInt(s); return v >= 0 && v <= getMaxKeyCode() ? v : KEYCODE_UNKNOWN; } catch (NumberFormatException e) { return KEYCODE_UNKNOWN; }
+    }
+    public static String actionToString(int a) {
+        switch (a) { case ACTION_DOWN: return "ACTION_DOWN"; case ACTION_UP: return "ACTION_UP"; case ACTION_MULTIPLE: return "ACTION_MULTIPLE"; default: return Integer.toString(a); }
+    }
+    private static final String[] META_NAMES = { "META_SHIFT_ON", "META_ALT_ON", "META_SYM_ON", "META_FUNCTION_ON", "META_ALT_LEFT_ON", "META_ALT_RIGHT_ON",
+        "META_SHIFT_LEFT_ON", "META_SHIFT_RIGHT_ON", "META_CAP_LOCKED", "META_ALT_LOCKED", "META_SYM_LOCKED", "0x00000800", "META_CTRL_ON",
+        "META_CTRL_LEFT_ON", "META_CTRL_RIGHT_ON", "0x00008000", "META_META_ON", "META_META_LEFT_ON", "META_META_RIGHT_ON", "0x00080000",
+        "META_CAPS_LOCK_ON", "META_NUM_LOCK_ON", "META_SCROLL_LOCK_ON" };
+    public static String metaStateToString(int m) {
+        if (m == 0) return "0";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; m != 0; i++) {
+            int bit = m & 1;
+            m >>>= 1;
+            if (bit == 0) continue;
+            if (b.length() > 0) b.append('|');
+            b.append(i < META_NAMES.length ? META_NAMES[i] : String.format("0x%08x", 1 << i));
+        }
+        return b.toString();
+    }
+    @Override public String toString() {
+        return "KeyEvent { action=" + actionToString(action) + ", keyCode=" + keyCodeToString(code) + ", scanCode=" + mScanCode
+            + (chars != null ? ", characters=\"" + chars + "\"" : "") + ", metaState=" + metaStateToString(meta) + ", flags=0x" + Integer.toHexString(mFlags)
+            + ", repeatCount=" + repeat + ", eventTime=" + eventTime + ", downTime=" + downTime + ", deviceId=" + mDeviceId + ", source=0x"
+            + Integer.toHexString(source) + ", displayId=" + mDisplayId + " }";
+    }
     public static final Parcelable.Creator<KeyEvent> CREATOR = new Parcelable.Creator<KeyEvent>() {
         @Override public KeyEvent createFromParcel(Parcel in) {
             if (in.readInt() != PARCEL_TOKEN_KEY_EVENT) throw new BadParcelableException("Expected a KeyEvent");
@@ -200,6 +316,7 @@ public class KeyEvent extends InputEvent {
         }
         @Override public KeyEvent[] newArray(int size) { return new KeyEvent[size]; }
     };
+
     public static final int FLAG_IS_ACCESSIBILITY_EVENT = 2048;
     public static final int FLAG_LONG_SWIPE = 2048;
     public static final int FLAG_PREDISPATCH = 536870912;
@@ -380,78 +497,14 @@ public class KeyEvent extends InputEvent {
     public static final int META_CAP_LOCKED = 256;
     public static final int META_SELECTING = 2048;
     public static final int META_SYM_LOCKED = 1024;
-    public static String actionToString(int action) {
-        switch (action) {
-            case ACTION_DOWN: return "ACTION_DOWN";
-            case ACTION_UP: return "ACTION_UP";
-            case ACTION_MULTIPLE: return "ACTION_MULTIPLE";
-            default: return Integer.toString(action);
-        }
-    }
-    public static KeyEvent changeTimeRepeat(KeyEvent e, long time, int repeat, int flags) {
-        KeyEvent copy = changeTimeRepeat(e, time, repeat);
-        copy.mFlags = flags;
-        return copy;
-    }
+    // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static KeyEvent createFromParcelBody(Parcel in) {
         Object value = in.readValue(null);
         if (!(value instanceof KeyEvent)) throw new BadParcelableException("Missing KeyEvent data");
         reportRestoredFromParcel();
         return new KeyEvent((KeyEvent) value);
     }
-    public static int getDeadChar(int p0, int p1) { return 0; }
-    public static int getModifierMetaStateMask() { return MODIFIER_MASK; }
-    public static boolean isAltKey(int k) { return k == 57 || k == 58; }
-    public static boolean isMetaKey(int k) { return k == 117 || k == 118; }
-    public static boolean isSystemKey(int k) {
-        switch (k) {
-        case 82: case 2: case 3: case 4: case 5: case 6: case 24: case 25: case 164: case 91: case 26: case 79: case 126: case 127: case 85: case 86:
-        case 87: case 88: case 89: case 130: case 90: case 27: case 80: case 84: case 220: case 221: case 222: case 280: case 281: case 282: case 283: return true;
-        default: return false;
-        }
-    }
     public static boolean isVisibleBackgroundUserAllowedKey(int p0) { return false; }
-    public static boolean isWakeKey(int k) { return k == 27 || k == 82 || k == 225 || k == 224 || (k >= 265 && k <= 267); }
-    public static int keyCodeFromString(String s) {
-        if (s == null) return 0;
-        String name = s.startsWith("KEYCODE_") ? s : "KEYCODE_" + s;
-        String[] names = CodeNames.NAMES;
-        for (int i = 0; i < names.length; i++) if (name.equals(names[i])) return i;
-        try { int v = Integer.parseInt(s); return v >= 0 && v <= getMaxKeyCode() ? v : 0; } catch (NumberFormatException e) { return 0; }
-    }
-    public static java.lang.String metaStateToString(int p0) { return null; }
-    public static KeyEvent obtain(long downTime, long eventTime, int action, int code, int repeat,
-            int meta, int device, int scanCode, int flags, int source, int display, String chars) {
-        KeyEvent event = new KeyEvent(downTime, eventTime, action, code, repeat, meta, source, chars);
-        event.mDeviceId = device; event.mScanCode = scanCode; event.mFlags = flags; event.mDisplayId = display;
-        return event;
-    }
-    public static KeyEvent obtain(long downTime, long eventTime, int action, int code, int repeat,
-            int meta, int device, int scanCode, int flags, int source, String chars) {
-        return obtain(downTime, eventTime, action, code, repeat, meta, device, scanCode, flags, source, 0, chars);
-    }
-    public static KeyEvent obtain(KeyEvent source) { return new KeyEvent(source); }
-    public void cancel() { mFlags |= FLAG_CANCELED; }
-    public KeyEvent copy() { return new KeyEvent(this); }
-    public boolean dispatch(Callback receiver) { return dispatch(receiver, null, null); }
-    public int getDisplayId() { return mDisplayId; }
-    public int getId() { return mId; }
-    public boolean getKeyData(KeyCharacterMap.KeyData data) { return getKeyCharacterMap().getKeyData(code, data); }
-    public int getKeyboardDevice() { return mDeviceId; }
-    public char getMatch(char[] chars) { return getKeyCharacterMap().getMatch(code, chars); }
-    public char getMatch(char[] chars, int meta) { return getKeyCharacterMap().getMatch(code, chars, meta); }
-    public char getNumber() { return getKeyCharacterMap().getNumber(code); }
-    public boolean isDown() { return action == ACTION_DOWN; }
-    public boolean isScrollLockOn() { return (meta & META_SCROLL_LOCK_ON) != 0; }
-    public boolean isTainted() { return (mFlags & FLAG_TAINTED) != 0; }
-    public boolean isWakeKey() { return false; }
-    public void recycle() {}
-    public void recycleIfNeededAfterDispatch() {}
-    public void setDisplayId(int display) { mDisplayId = display; }
-    public void setFlags(int flags) { mFlags = flags; }
-    public void setSource(int source) { this.source = source; }
-    public void setTainted(boolean tainted) { mFlags = tainted ? mFlags | FLAG_TAINTED : mFlags & ~FLAG_TAINTED; }
-    public void setTime(long down, long event) { downTime = down; eventTime = event; }
     @Override public void writeToParcel(Parcel out, int flags) {
         out.writeInt(PARCEL_TOKEN_KEY_EVENT);
         out.writeValue(new KeyEvent(this));

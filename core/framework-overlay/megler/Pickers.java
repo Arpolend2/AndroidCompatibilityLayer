@@ -27,6 +27,12 @@
 //    The authority is none of Android's providers', whose ids apps take apart (a media document's "image:1234" read as a
 //    MediaStore row, an external storage document's "primary:Download/x.pdf" as a path), which these files are not; nor
 //    MediaStore's "media". It names where the files come from in an app's log.
+//  - A folder (Intent.ACTION_OPEN_DOCUMENT_TREE, as Material Files' "Add storage > External storage" asks for one): Windows'
+//    FolderPicker, opening where the intent's EXTRA_INITIAL_URI points, and the shell answers with the folder's path in the
+//    app's shared storage (/sdcard, where the phone's folders are linked: megler_storage_host). The app is given a tree of
+//    Android's external storage provider over it (megler.ExternalStorage: content://com.android.externalstorage.documents/
+//    tree/primary%3A<path>), with read, write, prefix and persistable grants, as Android's documents UI gives it; it keeps
+//    it with takePersistableUriPermission (megler.UriGrants) and works in it through DocumentsContract. Nothing is copied.
 //  - A camera's photo goes where the app said (MediaStore.EXTRA_OUTPUT, its own FileProvider's URI as a rule), through the
 //    app's ContentResolver, copied on a thread of its own, and the copy here goes; RESULT_OK with no data, as Android's camera
 //    answers. Without EXTRA_OUTPUT the result has a small Bitmap in its "data" extra, of at most 50,000 pixels as Android's
@@ -81,7 +87,7 @@ public final class Pickers {
 
     /* What an intent asks for: files (Windows' picker), a photo or a video (its camera), or the camera app itself. The first
        three are Native.pick's kinds. */
-    static final int NONE = -1, FILES = 0, PHOTO = 1, VIDEO = 2, CAMERA_APP = 3, IMAGE_VIEW = 4;
+    static final int NONE = -1, FILES = 0, PHOTO = 1, VIDEO = 2, FOLDER = 3, CAMERA_APP = 4, IMAGE_VIEW = 5;
     /* The shell's answers (megler.h, MEGLER_PICK_*). */
     private static final int OK = 0, CANCELED = 1;
     static final String ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES",
@@ -112,6 +118,8 @@ public final class Pickers {
         }
         case Intent.ACTION_OPEN_DOCUMENT:
             return FILES;
+        case Intent.ACTION_OPEN_DOCUMENT_TREE:
+            return FOLDER;
         case Intent.ACTION_PICK:
             return mediaPick(i) ? FILES : NONE;
         case ACTION_PICK_IMAGES: case ACTION_PICK_IMAGES_ANDROIDX: case ACTION_PICK_IMAGES_GMS:
@@ -156,6 +164,7 @@ public final class Pickers {
      *  MediaStore URI's kind; the photo picker's pictures and videos alone; any file ("*" + "/*") when it says none. */
     static ArrayList<String> types(Intent i, int kind) {
         ArrayList<String> l = new ArrayList<>();
+        if (kind == FOLDER) return l;
         if (kind == PHOTO) { l.add("image/jpeg"); return l; }
         if (kind == VIDEO) { l.add("video/mp4"); return l; }
         if (kind == IMAGE_VIEW) {
@@ -224,11 +233,12 @@ public final class Pickers {
     public static ResolveInfo resolveInfo(Intent i) {
         int k = request(i);
         if (k == NONE) return null;
-        if (k != FILES && k != IMAGE_VIEW && (CameraNative.features() & CameraNative.FEATURE_ANY) == 0) return null;
-        String pkg = k == IMAGE_VIEW ? "com.android.gallery3d" : k == FILES ? "com.android.documentsui" : "com.android.camera2";
-        String cls = k == IMAGE_VIEW ? "com.android.gallery3d.app.GalleryActivity" : k == FILES ? "com.android.documentsui.picker.PickActivity" : k == PHOTO ? "com.android.camera.CaptureActivity"
+        boolean documents = k == FILES || k == FOLDER;
+        if (!documents && k != IMAGE_VIEW && (CameraNative.features() & CameraNative.FEATURE_ANY) == 0) return null;
+        String pkg = k == IMAGE_VIEW ? "com.android.gallery3d" : documents ? "com.android.documentsui" : "com.android.camera2";
+        String cls = k == IMAGE_VIEW ? "com.android.gallery3d.app.GalleryActivity" : documents ? "com.android.documentsui.picker.PickActivity" : k == PHOTO ? "com.android.camera.CaptureActivity"
             : k == VIDEO ? "com.android.camera.VideoCamera" : "com.android.camera.CameraActivity";
-        String label = k == IMAGE_VIEW ? "Gallery" : k == FILES ? "Files" : "Camera";
+        String label = k == IMAGE_VIEW ? "Gallery" : documents ? "Files" : "Camera";
         ApplicationInfo app = new ApplicationInfo();
         app.packageName = pkg;
         app.processName = pkg;
@@ -264,10 +274,14 @@ public final class Pickers {
         Uri output;
         Uri image;
         ValueCallback<Uri[]> web;
+        /* FOLDER: the folder in the shared storage the picker is to open in (EXTRA_INITIAL_URI), "" for none. */
+        String initial = "";
         File folder;
         int status = -1;
         String[] names = new String[0];
-        String what() { return "request " + id + " (" + (action != null ? action : "a WebView's file input") + " of " + String.join(" ", types) + ")"; }
+        String what() {
+            return "request " + id + " (" + (action != null ? action : "a WebView's file input") + " of " + (kind == FOLDER ? "a folder" : String.join(" ", types)) + ")";
+        }
     }
     /* Asked of the shell, by number; answered and waiting for the app to be in front. Main thread only. */
     private static final HashMap<Integer, Pending> sAsked = new HashMap<>();
@@ -305,6 +319,8 @@ public final class Pickers {
         p.types = types(i, kind);
         if (kind == IMAGE_VIEW) {
             p.image = i.getData();
+        } else if (kind == FOLDER) {
+            p.initial = initialFolder(i);
         } else if (kind == FILES) {
             int max = 0;
             try { max = i.getIntExtra(EXTRA_PICK_IMAGES_MAX, 0); } catch (RuntimeException e) {}
@@ -391,7 +407,7 @@ public final class Pickers {
         }
         StringBuilder types = new StringBuilder();
         for (String t : p.types) types.append(t).append('\n');
-        if (ok) ok = Native.pick(p.id, p.kind, types.toString(), p.multiple, p.max, p.folder.getPath(), p.durationS, p.quality, startIn(p.types));
+        if (ok) ok = Native.pick(p.id, p.kind, types.toString(), p.multiple, p.max, p.folder.getPath(), p.durationS, p.quality, startIn(p.types), p.initial);
         else Log.w(TAG, p.what() + ": its folder could not be made in " + root);
         if (!ok) {
             // As the user backing out, which is what an app hears when no app takes its intent after all.
@@ -477,6 +493,18 @@ public final class Pickers {
             result(p, Activity.RESULT_CANCELED, null, p.status == CANCELED ? "the user backed out" : "Windows could not");
             return;
         }
+        if (p.kind == FOLDER) {
+            // As Android's documents UI answers OPEN_DOCUMENT_TREE (PickActivity.onTaskFinished): the tree's URI, which the app
+            // may read and write, everything under it too, and keep (takePersistableUriPermission). The picker's answer is the
+            // folder's path in the shared storage; the request's own folder is not needed.
+            removeTree(p.folder);
+            String rel = p.names[0].equals(".") ? "" : p.names[0];
+            Uri tree = android.provider.DocumentsContract.buildTreeDocumentUri(ExternalStorage.AUTHORITY, ExternalStorage.idOf(rel));
+            Intent data = new Intent().setData(tree).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+            result(p, Activity.RESULT_OK, data, "a folder of the phone's storage, as a tree of " + ExternalStorage.AUTHORITY);
+            return;
+        }
         if (p.web != null) {
             Uri[] uris = uris(p).toArray(new Uri[0]);
             Log.i(TAG, p.what() + ": the page's file input has " + uris.length + " file" + (uris.length == 1 ? "" : "s") + " (" + extensions(p.names) + ")");
@@ -549,6 +577,27 @@ public final class Pickers {
         }
         Log.i(TAG, p.what() + ": " + (code == Activity.RESULT_OK ? "RESULT_OK, " : "RESULT_CANCELED, ") + what + ", to " + c.getClass().getName() + " (request code " + p.request + ")");
         c.meglerActivityResult(p.request, code, data);
+    }
+
+    /*
+     * Where a folder picker is to open (Intent's EXTRA_INITIAL_URI, DocumentsContract.EXTRA_INITIAL_URI): the folder of the shared
+     * storage that a document or tree URI of the external storage provider names -- Material Files names Android/data so --
+     * "" for any other, or none.
+     */
+    static String initialFolder(Intent i) {
+        Object o = null;
+        try { o = i.getParcelableExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI); } catch (RuntimeException e) {}
+        if (!(o instanceof Uri) || !ExternalStorage.AUTHORITY.equals(((Uri) o).getAuthority())) return "";
+        Uri u = (Uri) o;
+        String id = null;
+        try {
+            id = android.provider.DocumentsContract.isTreeUri(u) && u.getPathSegments().size() == 2 ? android.provider.DocumentsContract.getTreeDocumentId(u)
+                : android.provider.DocumentsContract.getDocumentId(u);
+        } catch (IllegalArgumentException e) {
+            return "";
+        }
+        String rel = ExternalStorage.relativeOf(id);
+        return rel == null ? "" : rel;
     }
 
     private static ArrayList<Uri> uris(Pending p) {

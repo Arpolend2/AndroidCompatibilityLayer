@@ -3,6 +3,9 @@
 #include "preview_keyboard.h"
 #include "preview_orientation.h"
 #include "preview_viewport.h"
+#include "cef_cookie_store.h"
+#include "native_webview_gpu.h"
+#include "native_webview_input.h"
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
 #include "preview_gpu.h"
 #endif
@@ -26,6 +29,8 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QQmlEngine>
+#include <cmath>
 
 namespace {
 const char ServiceName[] = "ru.androidcompatibilitylayer.appmanager";
@@ -182,6 +187,13 @@ ManagerLifecycle::ManagerLifecycle(const std::function<bool()> &showGui, QObject
         if (m_authUiChannel == channelId && m_authKeyboard)
             m_authKeyboard->hideKeyboard();
     });
+    connect(&m_worker, &SharedMicrogSupervisor::webViewRequest, this,
+            [this](quint64 channel, quint64 generation, int operation, int id,
+                   const QString &payload) {
+        if (channel != m_authUiChannel || id <= 0) return;
+        if (operation == 9) m_authWebViewIds.insert(id);
+        emit authenticationWebViewRequest(channel, generation, operation, id, payload);
+    });
     connect(&m_worker, &SharedMicrogSupervisor::workerDied, this, [this]() {
         closeAuthenticationUi(m_authUiChannel);
     });
@@ -242,6 +254,9 @@ ManagerLifecycle::~ManagerLifecycle()
 void ManagerLifecycle::closeAuthenticationUi(quint64 channelId)
 {
     if (!channelId || m_authUiChannel != channelId) return;
+    const QList<int> webViewIds = m_authWebViews.keys();
+    for (int id : webViewIds) setNativeWebViewItem(id, nullptr);
+    m_authWebViewIds.clear();
     m_authUiChannel = 0;
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     ++m_authFrameRevision;
@@ -383,6 +398,14 @@ void ManagerLifecycle::setAuthenticationSurface(QObject *surface, int pixelWidth
 {
     QQuickItem *item = qobject_cast<QQuickItem *>(surface);
     m_authSurface = item;
+    for (auto it = m_authWebViews.begin(); it != m_authWebViews.end(); ++it) {
+        if (it.value()) {
+            it.value()->setParentItem(item);
+            it.value()->setPosition(QPointF(0, 0));
+            it.value()->setSize(item ? QSizeF(item->width(), item->height()) : QSizeF());
+            it.value()->setVisible(item != nullptr);
+        }
+    }
     if (m_authKeyboard)
         m_authKeyboard->setSurface(item, authenticationFrameSize().isEmpty()
                                    ? QSize(qMax(0, pixelWidth), qMax(0, pixelHeight))
@@ -390,6 +413,172 @@ void ManagerLifecycle::setAuthenticationSurface(QObject *surface, int pixelWidth
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     submitPendingAuthenticationGpuFrame();
 #endif
+}
+
+bool ManagerLifecycle::nativeUiAction(int id, int action, int value)
+{
+    return m_authUiChannel && m_authWebViewIds.contains(id) &&
+            action >= 1 && action <= 7 && value >= 0 && value <= 0xffff &&
+            m_worker.sendWebViewAction(m_authUiChannel, id, action, value);
+}
+
+bool ManagerLifecycle::nativeUiTextAction(int id, const QString &payload)
+{
+    return m_authUiChannel && m_authWebViewIds.contains(id) &&
+            m_worker.sendWebViewText(m_authUiChannel, id, payload);
+}
+
+void ManagerLifecycle::nativeUiClosed(int id)
+{
+    setNativeWebViewItem(id, nullptr);
+    m_authWebViewIds.remove(id);
+}
+
+bool ManagerLifecycle::setNativeWebViewItem(int id, QObject *object)
+{
+    if (!m_authUiChannel || id <= 0 || (object && !m_authWebViewIds.contains(id))) return false;
+    QQuickItem *browser = qobject_cast<QQuickItem *>(object);
+    if (object && !browser) return false;
+    if (browser && (!nativeWebViewGpuCheck() || !nativeWebViewGpuCheck()(browser))) {
+        qWarning("Shared microG WebView: accelerated rendering unavailable");
+        return false;
+    }
+    if (!browser) {
+        QPointer<QQuickItem> previous = m_authWebViews.take(id);
+        delete m_authWebViewInputs.take(id).data();
+        if (previous) {
+            previous->setParentItem(nullptr);
+            previous->setVisible(false);
+        }
+        return true;
+    }
+    m_authWebViews.insert(id, browser);
+    if (!m_authWebViewInputs.value(id)) {
+        m_authWebViewInputs.insert(id, new NativeWebViewInput(browser, [this, id](const QJsonObject &state) {
+            if (!nativeUiTextAction(id,
+                    QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact))))
+                qWarning("Shared microG WebView: editor state could not be delivered");
+        }));
+    }
+    browser->setParentItem(m_authSurface);
+    browser->setPosition(QPointF(0, 0));
+    browser->setSize(m_authSurface ? QSizeF(m_authSurface->width(), m_authSurface->height())
+                                   : QSizeF());
+    browser->setVisible(true);
+    return true;
+}
+
+QObject *ManagerLifecycle::nativeWebViewInputSourceFor(int id)
+{
+    QQuickItem *browser = m_authWebViews.value(id);
+    QObject *source = browser && nativeWebViewInputSource()
+            ? nativeWebViewInputSource()(browser) : nullptr;
+    if (source) QQmlEngine::setObjectOwnership(source, QQmlEngine::CppOwnership);
+    return source;
+}
+
+bool ManagerLifecycle::nativeWebViewInput(int id, const QVariantMap &command)
+{
+    NativeWebViewInput *input = m_authWebViewInputs.value(id).data();
+    if (input && input->send(QJsonObject::fromVariantMap(command))) return true;
+    qWarning("Shared microG WebView: input rejected for an inactive or changed editor");
+    if (input) input->refresh();
+    return false;
+}
+
+bool ManagerLifecycle::nativeWebViewTouch(int id, const QString &phase, int pointer,
+                                          qreal x, qreal y)
+{
+    if (id <= 0 || pointer < 0 || pointer > 31 || !std::isfinite(double(x)) ||
+        !std::isfinite(double(y)))
+        return false;
+    NativeWebViewTouchPhase nativePhase;
+    if (phase == QStringLiteral("press")) nativePhase = NativeWebViewTouchPhase::Press;
+    else if (phase == QStringLiteral("move")) nativePhase = NativeWebViewTouchPhase::Move;
+    else if (phase == QStringLiteral("release")) nativePhase = NativeWebViewTouchPhase::Release;
+    else if (phase == QStringLiteral("cancel")) nativePhase = NativeWebViewTouchPhase::Cancelled;
+    else return false;
+    QQuickItem *browser = m_authWebViews.value(id);
+    NativeWebViewTouchSender sender = nativeWebViewTouchSender();
+    return browser && sender && sender(browser, nativePhase, pointer, double(x), double(y));
+}
+
+bool ManagerLifecycle::nativeWebViewWheel(int id, qreal x, qreal y,
+                                          qreal vertical, qreal horizontal)
+{
+    QQuickItem *browser = m_authWebViews.value(id);
+    NativeWebViewWheelSender sender = nativeWebViewWheelSender();
+    return browser && sender && browser->contains(QPointF(x, y)) &&
+            std::isfinite(double(vertical)) && std::isfinite(double(horizontal)) &&
+            qAbs(vertical) <= 100000 && qAbs(horizontal) <= 100000 &&
+            sender(browser, x, y, vertical, horizontal);
+}
+
+void ManagerLifecycle::nativeWebViewInputState(int id, bool visible)
+{
+    if (m_authWebViewInputs.value(id)) m_authWebViewInputs.value(id)->setVisible(visible);
+}
+
+void ManagerLifecycle::nativeWebViewInputRefresh(int id)
+{
+    if (m_authWebViewInputs.value(id)) m_authWebViewInputs.value(id)->refresh();
+}
+
+bool ManagerLifecycle::nativeWebViewProfileRequest(int id, const QString &request)
+{
+    const QByteArray bytes = request.toUtf8();
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(bytes, &parseError);
+    if (!m_authUiChannel || !m_authWebViewIds.contains(id) || bytes.size() > 128 * 1024 ||
+        parseError.error != QJsonParseError::NoError || !document.isObject())
+        return false;
+    NativeWebViewProfileHandler handler = nativeWebViewProfileHandler();
+    if (!handler) {
+        qWarning("Shared microG WebView: profile operation unavailable");
+        return false;
+    }
+    const quint64 channel = m_authUiChannel;
+    const quint64 generation = m_worker.authenticationGeneration(channel);
+    QPointer<ManagerLifecycle> self(this);
+    handler(document.object(), [self, channel, generation, id](const QJsonObject &result) {
+        QByteArray payload = QJsonDocument(result).toJson(QJsonDocument::Compact);
+        if (payload.size() > 128 * 1024) payload = "{\"ok\":false}";
+        if (!self || !QMetaObject::invokeMethod(self.data(),
+                "deliverAuthenticationWebViewProfileResult", Qt::QueuedConnection,
+                Q_ARG(int, id), Q_ARG(quint64, channel), Q_ARG(quint64, generation),
+                Q_ARG(QString, QString::fromUtf8(payload))))
+            qWarning("Shared microG WebView: profile result could not be queued");
+    });
+    return true;
+}
+
+void ManagerLifecycle::deliverAuthenticationWebViewProfileResult(int id, quint64 channel,
+                                                                  quint64 generation,
+                                                                  const QString &reply)
+{
+    if (m_authUiChannel != channel || m_worker.authenticationGeneration(channel) != generation ||
+        !m_authWebViewIds.contains(id))
+        return;
+    m_worker.sendWebViewProfileResult(channel, id, reply);
+}
+
+bool ManagerLifecycle::nativeWebViewProfileResult(int id, const QString &reply)
+{
+    return m_authUiChannel && m_authWebViewIds.contains(id) &&
+            m_worker.sendWebViewProfileResult(m_authUiChannel, id, reply);
+}
+
+QString ManagerLifecycle::nativeWebViewCall(int id, const QString &request)
+{
+    const QByteArray payload = request.toUtf8();
+    const QJsonDocument call = QJsonDocument::fromJson(payload);
+    if (!m_authUiChannel || !m_authWebViewIds.contains(id) ||
+        payload.size() > 128 * 1024 || !call.isObject() ||
+        call.object().value(QStringLiteral("sessionId")).toInt(-1) != id) {
+        qWarning("Shared microG WebView: bridge request rejected");
+        return QString();
+    }
+    return m_worker.webViewCall(m_authUiChannel, id, request);
 }
 
 void ManagerLifecycle::setAuthenticationViewport(const QSize &pixels, int density, int rotation)

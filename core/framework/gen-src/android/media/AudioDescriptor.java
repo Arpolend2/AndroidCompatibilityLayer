@@ -4,7 +4,7 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class AudioDescriptor implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.AudioDescriptor.class);
     public static final int STANDARD_EDID = 1;
     public static final int STANDARD_NONE = 0;
     public static final int STANDARD_SADB = 2;
@@ -14,6 +14,6 @@ public class AudioDescriptor implements android.os.Parcelable {
     public byte[] getDescriptor() { return (byte[]) meglerProps.get("Descriptor"); }
     public int getEncapsulationType() { return (meglerProps.get("EncapsulationType") instanceof Integer ? (Integer) meglerProps.get("EncapsulationType") : 0); }
     public int getStandard() { return (meglerProps.get("Standard") instanceof Integer ? (Integer) meglerProps.get("Standard") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AudioDescriptor() { this((int) 0, (int) 0, (byte[]) null); }
 }

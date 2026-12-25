@@ -4,7 +4,7 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class MediaSyncEvent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.MediaSyncEvent.class);
     public static final int SYNC_EVENT_NONE = 0;
     public static final int SYNC_EVENT_PRESENTATION_COMPLETE = 1;
     public static final int SYNC_EVENT_SHARE_AUDIO_HISTORY = 100;
@@ -14,6 +14,6 @@ public class MediaSyncEvent implements android.os.Parcelable {
     public int getAudioSessionId() { return (meglerProps.get("AudioSessionId") instanceof Integer ? (Integer) meglerProps.get("AudioSessionId") : 0); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public android.media.MediaSyncEvent setAudioSessionId(int p0) { meglerProps.put("AudioSessionId", Integer.valueOf(p0)); return this; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected MediaSyncEvent() {}
 }

@@ -54,6 +54,8 @@ rejected, not recursively deleted or merged with new files.
 - Separate CEF-free `<id>.runtime` payload, mode `0644`, in `/usr/share/<id>`.
 - Shared Android runtime in `/usr/share/common/ru.androidcompatibilitylayer/appmanager/android-runtime`,
   with the current `.standalone-abi` marker and ABI-matched native ELF files.
+  This is the staged RPM path; APM inserts the certificate ID after the organization
+  directory when installing it on a device.
 - Required ABI-matched Android WebView APK, installed by the pinned CMake recipe.
 
 There is no automatic RPM creation or signing step. Build/deploy through the
@@ -100,8 +102,6 @@ full ARMv7 cross build, and stock CMake installation:
 ```sh
 bash tools/aurora/armv7hl/build.sh check
 
-bash tools/webview-fetch.sh --aosp-chromium-128 armeabi-v7a
-
 WORKDIR=/path/to/fresh/armv7-build \
 bash tools/aurora/armv7hl/build.sh stage
 ```
@@ -111,8 +111,8 @@ Android libcore is ARM ELF32 soft-float, as expected for `armeabi-v7a`. The
 stage includes only the matching Android runtime and the current ABI marker.
 These recipes never fill missing files with ARM64 libraries.
 
-The ARMv7 stage includes the pinned `armeabi-v7a` provider from
-`build/webview/webview.apk`, not the ARM64 provider. The in-app standalone RPM
+The stage carries no Android Chromium WebView: Android apps use the native
+Aurora WebView. The in-app standalone RPM
 builder also supports `armv7hl` hosts and generates 32-bit RPM dependencies.
 Cross-building and staging do not verify WebView, RPM installation, or Android
 app execution on an ARMv7 device. QEMU user-mode can exercise ARM executables

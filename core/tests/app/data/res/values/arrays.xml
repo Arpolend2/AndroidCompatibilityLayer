@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Main's step "spinner-entries" (layout/spinner_entries.xml). -->
+    <string-array name="spinner_kinds">
+        <item>PPTP</item>
+        <item>L2TP/IPSec PSK</item>
+        <item>IPSec Xauth PSK</item>
+    </string-array>
+</resources>

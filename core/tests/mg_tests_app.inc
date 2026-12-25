@@ -112,12 +112,63 @@ struct t_native_state {
     char asset_text[32];
     int audio_ok, audio_callbacks;
     int audio_stack_kb, audio_frame;
+    int rec_done, rec_failed, rec_buffers, rec_first, rec_last, rec_silent, rec_bad, rec_callbacks, rec_late;
 };
 
 /* The shell's audio output, standing in: what was handed over, counted. */
 static struct {
     int rate, frames, loud, peak, mismatched;
 } G_AUDIO;
+
+/*
+ * The shell's microphone, standing in. The first time it is asked it hears a ramp, from 1 in steps of 3, which it gives
+ * ten milliseconds at a time until told to stop -- a second of it at the most, half of what the ring it is pushed into
+ * holds (mg_mic.c), so that none is lost however slowly an emulator has the recorder take it. Asked again it refuses, as
+ * Windows does for a user who said no.
+ */
+static struct {
+    volatile i32 asked, stops, on;
+    int rate[4], channels[4];
+} G_MIC;
+
+static MG_HOSTCB void app_mic_hears(void *arg)
+{
+    i16 chunk[960];
+    const int frames = G_MIC.rate[0] / 100, channels = G_MIC.channels[0];
+    int given = 0, i;
+    (void)arg;
+    if (frames * channels > (int)MG_COUNT(chunk)) return;
+    while (G_MIC.on && given < G_MIC.rate[0]) {
+        for (i = 0; i < frames * channels; i++) chunk[i] = (i16)(1 + 3 * (given * channels + i));
+        megler_microphone_push(chunk, frames);
+        given += frames;
+        mg_sleep_ns(1000000ull);
+    }
+}
+
+static MEGLER_CB bool app_mic_start(void *user, int rate, int channels)
+{
+    const i32 asked = mg_atomic_add(&G_MIC.asked, 1);
+    mg_thread *t;
+    (void)user;
+    if (asked <= (i32)MG_COUNT(G_MIC.rate)) {
+        G_MIC.rate[asked - 1] = rate;
+        G_MIC.channels[asked - 1] = channels;
+    }
+    if (asked != 1) return false;
+    mg_atomic_xchg(&G_MIC.on, 1);
+    t = mg_thread_start(app_mic_hears, NULL, (size_t)256 << 10, "test-microphone");
+    if (!t) return false;
+    mg_thread_detach(t);
+    return true;
+}
+
+static MEGLER_CB void app_mic_stop(void *user)
+{
+    (void)user;
+    mg_atomic_xchg(&G_MIC.on, 0);
+    mg_atomic_add(&G_MIC.stops, 1);
+}
 
 static MEGLER_CB bool audio_open(void *user, int rate)
 {
@@ -164,7 +215,7 @@ static void test_app(const char *libdir)
     volatile struct t_native_state *s;
     mg_lib *lib;
     mg_stat st;
-    int frames;
+    int frames, rec_callbacks;
     say("an app, start to end (NativeActivity)");
     if (!megler_data_dir()[0]) {
         say("  (skipped: no data directory -- megler_init was not called)");
@@ -198,7 +249,10 @@ static void test_app(const char *libdir)
     cfg.on_exit = app_exited;
     cfg.audio.open = audio_open;
     cfg.audio.write = audio_write;
+    cfg.microphone.start = app_mic_start;
+    cfg.microphone.stop = app_mic_stop;
     memset(&G_AUDIO, 0, sizeof(G_AUDIO));
+    memset(&G_MIC, 0, sizeof(G_MIC));
     CHECK(megler_run(&cfg));
     if (!megler_running()) {
         say("  not running: %s", megler_last_error());
@@ -257,6 +311,31 @@ static void test_app(const char *libdir)
     CHECK(s->audio_stack_kb >= 1000);
     CHECK_INT(s->audio_frame, 28);
 
+    /*
+     * The microphone, through OpenSL ES recorders driven as WebRTC drives its own (imo Lite's calls ended where the
+     * engine had no recorder to make). The first, at 16000 Hz mono: the shell's microphone was asked for just that, and
+     * what it gave reached the app's callback in the buffers the app had queued, whole and in order -- twelve buffers of
+     * ten milliseconds, from the ramp's first sample to its 1920th -- and it was told to stop, once, when the recorder
+     * was stopped. The second, at 48000 Hz stereo, which the shell's microphone refused: the app heard silence, three
+     * buffers of it. A third, of 8-bit sound, was not made: SL_RESULT_CONTENT_UNSUPPORTED, which is 9. Every call was
+     * answered as Android answers it (no step failed), no callback came after a Destroy had returned, and none comes now.
+     */
+    WAIT_FOR(s->rec_done);
+    say("  the recorders: %d buffers heard (samples %d to %d), %d of silence, %d samples wrong, %d callbacks, step %d failed", s->rec_buffers,
+        s->rec_first, s->rec_last, s->rec_silent, s->rec_bad, s->rec_callbacks, s->rec_failed);
+    CHECK_INT(s->rec_done, 1);
+    CHECK_INT(s->rec_failed, 0);
+    CHECK_INT(s->rec_buffers, 12);
+    CHECK(s->rec_first == 1 && s->rec_last == 1 + 3 * (12 * 160 - 1));
+    CHECK_INT(s->rec_silent, 3);
+    CHECK_INT(s->rec_bad, 0);
+    CHECK_INT(G_MIC.asked, 2);
+    CHECK(G_MIC.rate[0] == 16000 && G_MIC.channels[0] == 1 && G_MIC.rate[1] == 48000 && G_MIC.channels[1] == 2);
+    CHECK_INT(G_MIC.stops, 1);
+    rec_callbacks = s->rec_callbacks;
+    mg_sleep_ns(30000000ull);
+    CHECK(s->rec_callbacks == rec_callbacks && s->rec_late == 0);
+
     /* Touch, with a second finger; the event's floats go back to the guest as bits. */
     megler_touch(0, 7, 100.5f, 50.25f);
     WAIT_FOR(s->touches >= 1);
@@ -311,9 +390,21 @@ struct t_unity_state {
     int onload, init_jni, gfx, resumed, focused, paused, done, frames;
     int found_path, loaded, fb_onload_calls, fb_env, fb_vm_same, loaded_again, fb_calls_after, by_name, fb_calls_by_name;
     int missing_threw, relative_threw, player_false, player_clean, bad_threw, system_lib, steps_done, current_activity;
-    int bad_again_threw, slash_threw;
+    int bad_again_threw, slash_threw, wm_display;
 };
 
+/*
+ * unity-test.apk through megler_run, with the Unity driver (mg_tests --unity): Unity's loader's JNI_OnLoad, NativeLoader.load
+ * opening the engine, initJni, the surface, resume and focus, frames until the engine says to quit, then pause and done. And
+ * on its first frame what Firebase's C# side does in a Unity game: UnityPlayer's class loader's findLibrary for Firebase's
+ * library, System.load of that path through JNI -- whose JNI_OnLoad keeps the JavaVM -- and the library opened by dlopen
+ * and asked, through the JavaVM it kept, for the thread's JNIEnv. Temple Run 2 ended there (0.1.0.678): System.load did
+ * nothing, no JNI_OnLoad ran, and Firebase's GetThreadsafeJNIEnv read a null JavaVM. Then the rest of what Android does for
+ * System.load and System.loadLibrary: a library loaded already is not given its JNI_OnLoad again, by its path or its name;
+ * one the app does not have, a path that is not absolute and a JNI_OnLoad that answers a version there is none of are each
+ * an UnsatisfiedLinkError; UnityPlayer.loadLibrary answers false for one it cannot load and leaves no exception; a library
+ * of the system's is there already. Its own process: an app runs once in a process. 0 when every check passed.
+ */
 int mg_tests_unity_run(const char *apk, bool portrait)
 {
     megler_run_config cfg;
@@ -331,6 +422,7 @@ int mg_tests_unity_run(const char *apk, bool portrait)
         CHECK_INT(tcflush_(0, 0), -1);
         CHECK_INT(*errno_(), GE_NOTTY);
     }
+    say("a Unity game through the Unity driver, and Firebase's System.load through its JNI");
     report = megler_apk_report(apk);
     CHECK(report && strstr(report, "\"engine\":\"unity\"") && strstr(report, "\"runnable\":true"));
     megler_free(report);
@@ -342,9 +434,12 @@ int mg_tests_unity_run(const char *apk, bool portrait)
     cfg.density_dpi = 240;
     cfg.on_exit = app_exited;
     g_app_exited = 0;
+    /* (It may have ended by the time this returns: three frames are soon drawn.) */
     if (!megler_run(&cfg)) {
+        CHECK(!"megler_run");
         say("not running: %s", megler_last_error());
         mg_egl_set_provider(NULL);
+        say("%d checks, %d failed", g_checks, g_failed);
         return 1;
     }
     engine = mg_ld_find_lib("libunity.so");
@@ -353,14 +448,19 @@ int mg_tests_unity_run(const char *apk, bool portrait)
     if (s) {
         WAIT_FOR(g_app_exited && s->done);
         CHECK(g_app_exited && g_app_status == 0);
+        /* The driver's part, as UnityPlayer plays it. */
         CHECK_INT(s->onload, 1);
         CHECK_INT(s->init_jni, 1);
         CHECK_INT(s->gfx, 1);
         CHECK(s->resumed == 1 && s->focused == 1);
         CHECK_INT(s->frames, 3);
         CHECK(s->paused == 1 && s->done == 1);
-        CHECK_INT(s->steps_done, 1);
+        /* UnityPlayer.currentActivity is the activity, the Context initJni was given, as UnityPlayer's constructor leaves it. */
         CHECK_INT(s->current_activity, 1);
+        /* The activity's window manager has the default display (Unity 6's frame pacing asks it for the refresh rate). */
+        CHECK_INT(s->wm_display, 1);
+        /* Firebase's: found, loaded, its JNI_OnLoad run once with the driver's JavaVM, which gives the engine's thread its JNIEnv. */
+        CHECK_INT(s->steps_done, 1);
         CHECK_INT(s->found_path, 1);
         CHECK_INT(s->loaded, 1);
         CHECK_INT(s->fb_onload_calls, 1);
@@ -368,6 +468,7 @@ int mg_tests_unity_run(const char *apk, bool portrait)
         CHECK_INT(s->fb_env, 1);
         CHECK(s->loaded_again == 1 && s->fb_calls_after == 1);
         CHECK(s->by_name == 1 && s->fb_calls_by_name == 1);
+        /* What Android throws, and does not. */
         CHECK_INT(s->missing_threw, 1);
         CHECK_INT(s->relative_threw, 1);
         CHECK(s->player_false == 1 && s->player_clean == 1);
@@ -385,18 +486,38 @@ int mg_tests_unity_run(const char *apk, bool portrait)
 
 /*
  * An APK run for a while with the stand-in for OpenGL ES, two fingers put down
- * and moved, then Back.
+ * and moved, then Back: enough to see that an app starts, draws, takes input,
+ * makes sound and ends, before it is tried on a phone (mg_tests --run). `gl`
+ * "drawing" or "complete": the stand-in that draws (mg_gl_standin.c, OpenGL ES
+ * 3 contexts; "complete" its driver of every OpenGL ES 2.0 function) in place
+ * of the one that records, for an engine that asks more of OpenGL ES before it
+ * goes on (Unity's hardware check); "complete3" that driver of OpenGL ES 3.0,
+ * for an engine that wants 3.0 (Unity 6). "still": no fingers, the app left
+ * alone for the time given and then Back -- a start of an app whose screen a
+ * touch would change (a first-run page's buttons), to read what it does at start.
  */
-int mg_tests_smoke_run(const char *apk, int milliseconds)
+int mg_tests_smoke_run(const char *apk, int milliseconds, const char *gl)
 {
     megler_run_config cfg;
     int i;
+    char *splits = mg_sprintf("%s.splits", apk);
+    mg_stat st;
     g_sink = NULL;
     memset(&M, 0, sizeof(M));
     memset(&G_AUDIO, 0, sizeof(G_AUDIO));
     memset(&cfg, 0, sizeof(cfg));
-    mg_egl_set_provider(stand_in);
+    if (gl && (!strcmp(gl, "drawing") || !strcmp(gl, "complete") || !strcmp(gl, "complete3"))) {
+        mg_gl_standin_reset(true, false);
+        mg_gl_standin_set_complete(!strcmp(gl, "complete"));
+        mg_gl_standin_set_complete3(!strcmp(gl, "complete3"));
+        mg_egl_set_provider(mg_gl_standin);
+        say("OpenGL ES: the stand-in that draws%s", !strcmp(gl, "complete") ? ", complete (OpenGL ES 2.0)" : !strcmp(gl, "complete3") ? ", complete (OpenGL ES 3.0)" : "");
+    } else {
+        mg_egl_set_provider(stand_in);
+    }
     cfg.apk_path = apk;
+    /* An app of several APKs, as the shell keeps one: its splits in the folder beside the base, <base>.splits/split_<name>.apk. */
+    if (mg_path_stat(splits, &st, NULL) && st.is_dir) cfg.splits_dir = splits;
     cfg.width = 1280;
     cfg.height = 720;
     cfg.density_dpi = 320;
@@ -409,14 +530,18 @@ int mg_tests_smoke_run(const char *apk, int milliseconds)
     }
     WAIT_FOR(megler_frames() >= 5 || g_app_exited);
     say("%d frames after the start", (int)megler_frames());
-    megler_touch(0, 1, 200.0f, 100.0f);
-    megler_touch(0, 2, 900.0f, 500.0f);
-    for (i = 0; i < milliseconds / 20 && !g_app_exited; i++) {
-        megler_touch(1, 1, 200.0f + (float)i, 100.0f);
-        mg_sleep_ns(20000000ull);
+    if (gl && !strcmp(gl, "still")) {
+        for (i = 0; i < milliseconds / 20 && !g_app_exited; i++) mg_sleep_ns(20000000ull);
+    } else {
+        megler_touch(0, 1, 200.0f, 100.0f);
+        megler_touch(0, 2, 900.0f, 500.0f);
+        for (i = 0; i < milliseconds / 20 && !g_app_exited; i++) {
+            megler_touch(1, 1, 200.0f + (float)i, 100.0f);
+            mg_sleep_ns(20000000ull);
+        }
+        megler_touch(2, 2, 900.0f, 500.0f);
+        megler_touch(2, 1, 200.0f, 100.0f);
     }
-    megler_touch(2, 2, 900.0f, 500.0f);
-    megler_touch(2, 1, 200.0f, 100.0f);
     mg_sleep_ns(100000000ull);
     say("%d frames, %d draw calls (the last of %d vertices), %d clears", (int)megler_frames(), M.draws, M.draw_count, M.clears);
     say("sound: %d frames at %d Hz, %d of them not silent, peak %d", G_AUDIO.frames, G_AUDIO.rate, G_AUDIO.loud, G_AUDIO.peak);

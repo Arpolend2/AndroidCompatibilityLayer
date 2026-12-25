@@ -4,11 +4,11 @@ package android.adservices.measurement;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WebSourceParams implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.measurement.WebSourceParams.class);
     public int describeContents() { return 0; }
     public android.net.Uri getRegistrationUri() { return (android.net.Uri) meglerProps.get("RegistrationUri"); }
     public boolean isDebugKeyAllowed() { return (meglerProps.get("DebugKeyAllowed") instanceof Boolean ? (Boolean) meglerProps.get("DebugKeyAllowed") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected WebSourceParams() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -713,8 +713,8 @@ static bool step(rmatch *m, const rnode *n, int i, const rcont *k)
         m->stop = true;
         return true;
     }
-    /* (The stack grows down. A path deeper than this is given up, as one that does not match.) */
-    if (m->sp0 - (mg_addr)&here > RE_STACK) return false;
+    /* Inlining can place this local above regexec's local in the same stack frame. */
+    if (m->sp0 > (mg_addr)&here && m->sp0 - (mg_addr)&here > RE_STACK) return false;
     return step_in(m, n, i, k);
 }
 

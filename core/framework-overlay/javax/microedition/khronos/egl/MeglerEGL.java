@@ -12,6 +12,10 @@
 //    GLSurfaceView's, libGDX's) finds one. All of them are the same configuration underneath, 8888 with depth 24 and
 //    stencil 8.
 //  - eglSwapBuffers of no surface, or of one that was destroyed, is EGL_BAD_SURFACE, as on Android (it said true).
+//  - What the core refuses says why (EGLNative.error): EGL_CONTEXT_LOST for a context lost with the device under it, at
+//    eglSwapBuffers and eglMakeCurrent, as Android's EGL after a reset of the graphics processor; EGL_BAD_ALLOC for a
+//    context that could not be made.
+//  - eglQueryString's EGL_VENDOR is "Android", what Android's EGL says on every device, as native code is told it.
 package javax.microedition.khronos.egl;
 
 /**
@@ -45,6 +49,8 @@ final class MeglerEGL implements EGL11 {
     private static final ThreadLocal<Integer> sError = new ThreadLocal<>();
     private static boolean render() { return megler.EGLNative.isRenderThread(); }
     private static boolean err(int e) { sError.set(e); return false; }
+    /** The core's reason for the call it just refused (EGLNative.error), else `otherwise`. */
+    private static boolean refused(int otherwise) { int e = megler.EGLNative.error(); return err(e != 0 ? e : otherwise); }
 
     /** @hide The GL thread (mg_java_gl.c): its context and surface now (0: none), for what EGL answers on it. */
     static void meglerRenderThread(long ctx, long surf, int w, int h, int version, android.view.SurfaceView view) {
@@ -134,7 +140,7 @@ final class MeglerEGL implements EGL11 {
         sRequestedVersion = version;                 /* what GLSurfaceView asks the app's EGLContextFactory for, on any thread */
         if (render() && eglGetCurrentContext() instanceof Context) return eglGetCurrentContext();
         long h = megler.EGLNative.createContext(version, share instanceof Context ? ((Context) share).handle : 0);
-        if (h == 0) { err(EGL_BAD_ALLOC); return EGL_NO_CONTEXT; }
+        if (h == 0) { refused(EGL_BAD_ALLOC); return EGL_NO_CONTEXT; }
         Context ctx = new Context(); ctx.handle = h; ctx.version = version;
         return ctx;
     }
@@ -192,7 +198,7 @@ final class MeglerEGL implements EGL11 {
         if (c != null && c != EGL_NO_CONTEXT && ch == 0) return err(EGL_BAD_CONTEXT);
         boolean ok = megler.EGLNative.makeCurrent(sh, ch);
         if (ok) sCurrent.set(ch == 0 ? null : new Object[] { c, draw != null ? draw : EGL_NO_SURFACE });
-        else err(EGL_BAD_MATCH);
+        else refused(EGL_BAD_MATCH);
         return ok;
     }
     public boolean eglSwapBuffers(EGLDisplay d, EGLSurface s) {
@@ -209,10 +215,23 @@ final class MeglerEGL implements EGL11 {
             x = loc[0]; y = loc[1]; w = su.view.getWidth(); h = su.view.getHeight();
             if (w <= 0 || h <= 0) { w = su.w; h = su.h; }
         }
-        return megler.EGLNative.swap(su.handle, ch, x, y, w, h);
+        boolean shown = megler.EGLNative.swap(su.handle, ch, x, y, w, h);
+        /* (Not shown for a reason of EGL's -- the context lost with the device under it -- is that error; any other, as before, none.) */
+        if (!shown) { int e = megler.EGLNative.error(); if (e != 0) return err(e); }
+        if (su.view != null) {
+            /* A window surface's buffers follow its SurfaceView's size on Android (GTA: Vice City's, 1200 wide with the
+               navigation bar and 1280 without: its frames were drawn 1280 wide into 1200 and their right edge lost). As
+               there, the frame just drawn is shown at the size it was drawn at, and the next is drawn at the new one:
+               made again before the swap, the surface took the drawn frame with it and an empty one was shown. */
+            int[] size = su.view.meglerSurfaceSize();
+            if (size != null && size[0] > 0 && size[1] > 0 && (size[0] != su.w || size[1] != su.h)
+                    && megler.EGLNative.resizeSurface(su.handle, ch, size[0], size[1])) { su.w = size[0]; su.h = size[1]; }
+        }
+        return shown;
     }
     public int eglGetError() { Integer e = sError.get(); sError.set(EGL_SUCCESS); return e == null ? EGL_SUCCESS : e; }
-    public String eglQueryString(EGLDisplay d, int name) { return name == EGL_VENDOR ? "Megler" : name == EGL_VERSION ? "1.4 Megler" : name == EGL_EXTENSIONS ? "EGL_KHR_surfaceless_context EGL_KHR_create_context" : name == 0x308D /* CLIENT_APIS */ ? "OpenGL_ES" : ""; }
+    // EGL_VENDOR as Android's EGL says it on every device, "Android" (core/src/ndk/mg_gpuname.c: native code is told the same).
+    public String eglQueryString(EGLDisplay d, int name) { return name == EGL_VENDOR ? "Android" : name == EGL_VERSION ? "1.4 Megler" : name == EGL_EXTENSIONS ? "EGL_KHR_surfaceless_context EGL_KHR_create_context" : name == 0x308D /* CLIENT_APIS */ ? "OpenGL_ES" : ""; }
     public boolean eglQuerySurface(EGLDisplay d, EGLSurface s, int attr, int[] value) {
         int w = megler.Native.screenWidth(), h = megler.Native.screenHeight();
         if (s instanceof Surface && ((Surface) s).handle != 0) { w = ((Surface) s).w; h = ((Surface) s).h; }

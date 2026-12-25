@@ -7,7 +7,8 @@
 // getLastKnownLocation is the newest fix, requestLocationUpdates, requestSingleUpdate and getCurrentLocation in all their
 // forms (a listener on a Looper or an Executor, a PendingIntent) are delivered to, removeUpdates stops them. GNSS status
 // and NMEA listeners are taken and never called (there are no satellites to report). Every other member of the stub is
-// here as it was.
+// here as it was. And Android's own location switch is every app's (setLocationEnabledForUser, Android's Settings' Location:
+// megler.LocationService.switchedOn), which turns the providers off whatever Windows' switch says.
 package android.location;
 
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
@@ -149,7 +150,8 @@ public class LocationManager {
     public void setExtraLocationControllerPackageEnabled(boolean p0) { meglerProps.put("ExtraLocationControllerPackageEnabled", Boolean.valueOf(p0)); }
     public void setLocationControllerExtraPackage(java.lang.String p0) { meglerProps.put("LocationControllerExtraPackage", p0); }
     public void setLocationControllerExtraPackageEnabled(boolean p0) { meglerProps.put("LocationControllerExtraPackageEnabled", Boolean.valueOf(p0)); }
-    public void setLocationEnabledForUser(boolean p0, android.os.UserHandle p1) {}
+    /* Android's own location switch, every app's (megler.LocationService.switchedOn), for Android's Settings. */
+    public void setLocationEnabledForUser(boolean p0, android.os.UserHandle p1) { megler.LocationService.setSwitchedOn(p0); }
     public boolean setProviderEnabledForUser(java.lang.String p0, boolean p1, android.os.UserHandle p2) { return false; }
     public void setTestProviderEnabled(java.lang.String p0, boolean p1) {}
     public void setTestProviderLocation(java.lang.String p0, android.location.Location p1) {}

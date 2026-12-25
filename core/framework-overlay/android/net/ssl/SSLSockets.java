@@ -5,7 +5,7 @@ import javax.net.ssl.SSLSocket;
 
 /** Android 10 socket helpers backed by the platform Conscrypt provider.
  * Reflection keeps the framework build independent of the boot DEX files. */
-public final class SSLSockets {
+public class SSLSockets {
     private SSLSockets() {}
 
     public static boolean isSupportedSocket(SSLSocket socket) {

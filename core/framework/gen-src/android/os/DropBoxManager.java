@@ -19,7 +19,7 @@ public class DropBoxManager {
     public boolean isTagEnabled(java.lang.String p0) { return false; }
     public static class Entry implements android.os.Parcelable, java.io.Closeable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.DropBoxManager.Entry.class);
         public Entry(java.lang.String p0, long p1) {}
         public Entry(java.lang.String p0, long p1, android.os.ParcelFileDescriptor p2, int p3) {}
         public Entry(java.lang.String p0, long p1, java.io.File p2, int p3) {}
@@ -32,7 +32,7 @@ public class DropBoxManager {
         public java.lang.String getTag() { return (java.lang.String) meglerProps.get("Tag"); }
         public java.lang.String getText(int p0) { return null; }
         public long getTimeMillis() { return (meglerProps.get("TimeMillis") instanceof Long ? (Long) meglerProps.get("TimeMillis") : 0L); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         Entry() { this((java.lang.String) null, (long) 0L); }
     }
 }

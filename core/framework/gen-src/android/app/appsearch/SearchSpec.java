@@ -4,7 +4,7 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class SearchSpec extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchSpec.class);
     public static final int DEFAULT_NUM_PER_PAGE = 10;
     public static final int EMBEDDING_SEARCH_METRIC_TYPE_COSINE = 1;
     public static final int EMBEDDING_SEARCH_METRIC_TYPE_DEFAULT = 0;
@@ -62,7 +62,7 @@ public abstract class SearchSpec extends android.app.appsearch.safeparcel.Abstra
     public boolean isScorablePropertyRankingEnabled() { return (meglerProps.get("ScorablePropertyRankingEnabled") instanceof Boolean ? (Boolean) meglerProps.get("ScorablePropertyRankingEnabled") : false); }
     public boolean isVerbatimSearchEnabled() { return (meglerProps.get("VerbatimSearchEnabled") instanceof Boolean ? (Boolean) meglerProps.get("VerbatimSearchEnabled") : false); }
     public boolean shouldRetrieveEmbeddingMatchInfos() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SearchSpec() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

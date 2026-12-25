@@ -22,6 +22,8 @@
 #define MAX_ADS_WAITING 256
 /* The devices heard that the log names, the first of them. */
 #define DEVICES_SAID 32
+/* How long a query of the radio's state waits for the shell's first answer, from the first query on (mg_bluetooth_state_soon). */
+#define FIRST_ANSWER_MS 500
 
 typedef struct queued {
     megler_bluetooth_event e; /* first: an event handed out is its block */
@@ -56,6 +58,9 @@ static int g_ndevices, g_devices_said;
 static connection g_conns[MAX_CONNS];
 static int g_nconns, g_next_conn = 1;
 static int g_state = -1, g_scan;
+/* The shell is asked for its first answer on a thread of its own (ask_first); the queries wait for it until g_ask_until. */
+static bool g_asking;
+static u64 g_ask_until;
 static char g_name[128];
 
 void mg_bluetooth_address_text(u64 address, char *out)
@@ -364,6 +369,7 @@ void mg_bluetooth_set_host(const megler_bluetooth_host *host)
     g_ndevices = g_devices_said = g_nconns = 0;
     g_next_conn = 1;
     g_state = -1;
+    g_asking = false;
     g_scan = MEGLER_BT_SCAN_OFF;
     g_name[0] = 0;
     mg_lock_release(&g_lock);
@@ -447,6 +453,51 @@ int mg_bluetooth_state(char *name, size_t size)
         mg_lock_release(&g_lock);
     }
     return state;
+}
+
+/* On a thread of its own: the shell's first answer, which may wait for Windows, then queued for the framework as a STATE. */
+static MG_HOSTCB void ask_first(void *unused)
+{
+    megler_bluetooth_event e;
+    char name[128];
+    (void)unused;
+    memset(&e, 0, sizeof(e));
+    e.kind = MEGLER_BT_EVENT_STATE;
+    e.value = mg_bluetooth_state(name, sizeof(name));
+    e.name = name;
+    megler_bluetooth_push(&e);
+}
+
+int mg_bluetooth_state_soon(void)
+{
+    int state;
+    bool start = false;
+    u64 until;
+    mg_thread *t;
+    mg_lock_acquire(&g_lock);
+    state = g_has_host ? g_state : MEGLER_BT_RADIO_NONE;
+    if (state < 0 && !g_asking) {
+        g_asking = start = true;
+        g_ask_until = mg_time_monotonic_ns() + (u64)FIRST_ANSWER_MS * 1000000ull;
+    }
+    until = g_ask_until;
+    mg_lock_release(&g_lock);
+    if (state >= 0) return state;
+    if (start) {
+        /* (The shell's call may log and push events of the devices paired before: room for its C++.) */
+        t = mg_thread_start(ask_first, NULL, 256u * 1024u, "bluetooth-radio");
+        if (t) mg_thread_detach(t);
+        /* (No thread: asked here, as before.) */
+        else return mg_bluetooth_state(NULL, 0);
+    }
+    while (mg_time_monotonic_ns() < until) {
+        mg_sleep_ns(5000000ull);
+        mg_lock_acquire(&g_lock);
+        state = g_state;
+        mg_lock_release(&g_lock);
+        if (state >= 0) return state;
+    }
+    return -1;
 }
 
 bool mg_bluetooth_scan(int mode)
@@ -644,6 +695,18 @@ bool mg_bluetooth_settings(void)
     if (!g_has_host || g_ended || !host.settings) return false;
     mg_info("bluetooth: the phone's Bluetooth settings shown, for the user to turn the radio on");
     host.settings(host.user);
+    return true;
+}
+
+bool mg_bluetooth_power(bool on)
+{
+    megler_bluetooth_host host;
+    mg_lock_acquire(&g_lock);
+    host = g_host;
+    mg_lock_release(&g_lock);
+    if (!g_has_host || g_ended || !host.power) return false;
+    mg_info("bluetooth: the radio to be turned %s, as the app asks", on ? "on" : "off");
+    host.power(host.user, on);
     return true;
 }
 

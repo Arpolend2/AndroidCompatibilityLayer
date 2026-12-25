@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <memory>
 #include <thread>
 
 namespace megler::app::pickerHost {
@@ -29,9 +30,12 @@ using winrt::Windows::UI::Core::CoreDispatcherPriority;
 
 namespace {
 
-std::mutex gMutex; // the two below
+std::mutex gMutex; // the five below
 CoreDispatcher gDispatcher{nullptr};
 std::wstring gFlagSource;
+std::function<std::vector<LinkedFolder>()> gLinks;
+std::function<std::string(StorageFolder const&)> gAdd;
+std::function<void(std::function<void()>)> gFolderAdded;
 // A picker or the camera is up: Windows refuses a second one ("a picker is already showing", E_ILLEGAL_METHOD_CALL).
 std::atomic<bool> gBusy{false};
 
@@ -44,6 +48,7 @@ struct Request {
     int max = 0;
     std::wstring folder;
     int durationS = 0, quality = -1, start = MEGLER_PICK_START_DOCUMENTS;
+    std::string initial;
 };
 
 /// The extensions of names, for the log: never the names.
@@ -66,7 +71,9 @@ std::string typesOf(const std::string& types) {
     return out.empty() ? "any type" : out;
 }
 
-const char* what(int kind) { return kind == MEGLER_PICK_PHOTO ? "a photo" : kind == MEGLER_PICK_VIDEO ? "a video" : "files"; }
+const char* what(int kind) {
+    return kind == MEGLER_PICK_PHOTO ? "a photo" : kind == MEGLER_PICK_VIDEO ? "a video" : kind == MEGLER_PICK_FOLDER ? "a folder" : "files";
+}
 
 void answer(unsigned id, int status, const std::vector<std::string>& names) {
     std::vector<const char*> list;
@@ -257,6 +264,75 @@ fire_and_forget showCamera(Request r) {
     answer(r.id, MEGLER_PICK_OK, {narrow(copy)});
 }
 
+/// Where Windows' folder picker opens for a folder the app names under /sdcard: the library of its first part.
+PickerLocationId folderStart(const std::string& initial) {
+    std::string first = initial.substr(0, initial.find('/'));
+    std::transform(first.begin(), first.end(), first.begin(), [](char c) { return char(tolower((unsigned char)c)); });
+    if (first == "music" || first == "podcasts" || first == "ringtones" || first == "alarms" || first == "notifications") return PickerLocationId::MusicLibrary;
+    if (first == "pictures" || first == "dcim") return PickerLocationId::PicturesLibrary;
+    if (first == "movies") return PickerLocationId::VideosLibrary;
+    if (first == "download") return PickerLocationId::Downloads;
+    return PickerLocationId::DocumentsLibrary;
+}
+
+/// Windows' folder picker, on the UI thread; the folder found among the links (or added as one), off it.
+fire_and_forget showFolderPicker(Request r) {
+    StorageFolder picked{nullptr};
+    std::string error, path, added;
+    try {
+        FolderPicker picker;
+        picker.SuggestedStartLocation(folderStart(r.initial));
+        picker.FileTypeFilter().Append(L"*");
+        picked = co_await picker.PickSingleFolderAsync();
+        if (picked) {
+            std::function<std::vector<LinkedFolder>()> links;
+            std::function<std::string(StorageFolder const&)> add;
+            {
+                std::lock_guard<std::mutex> lock(gMutex);
+                links = gLinks;
+                add = gAdd;
+            }
+            path = pathInStorage(std::wstring(picked.Path()), links ? links() : std::vector<LinkedFolder>());
+            // (In none of the links: added as one -- on this, the UI thread, as StorageHost::add asks -- for the next start.)
+            if (path.empty() && add) added = add(picked);
+        }
+    } catch (const hresult_error& e) {
+        error = format("0x%08X %s", unsigned(e.code()), narrow(e.message()).c_str());
+    }
+    gBusy = false;
+    co_await resume_background();
+    if (!error.empty()) {
+        shellLog::write(format("picker: request %u: Windows' folder picker failed: %s", r.id, error.c_str()));
+        answer(r.id, MEGLER_PICK_FAILED, {});
+        co_return;
+    }
+    if (!picked) {
+        shellLog::write(format("picker: request %u: the user backed out", r.id));
+        answer(r.id, MEGLER_PICK_CANCELED, {});
+        co_return;
+    }
+    if (path.empty()) {
+        shellLog::write(format("picker: request %u: the folder picked is in none of the phone's folders linked into Android's storage: %s",
+                               r.id, added.empty() ? "it could not be added as one" : "added as one, which apps have from their next start"));
+        // (Added: the user is told so before the app's own error can hide why, and may restart -- setFolderAdded.)
+        std::function<void(std::function<void()>)> told;
+        {
+            std::lock_guard<std::mutex> lock(gMutex);
+            told = gFolderAdded;
+        }
+        const unsigned id = r.id;
+        auto answered = std::make_shared<std::atomic<bool>>(false);
+        const auto failed = [id, answered] {
+            if (!answered->exchange(true)) answer(id, MEGLER_PICK_FAILED, {});
+        };
+        if (!added.empty() && told) told(failed);
+        failed();
+        co_return;
+    }
+    shellLog::write(format("picker: request %u: a folder of the phone's storage picked by the user", r.id));
+    answer(r.id, MEGLER_PICK_OK, {path});
+}
+
 /// The Pictures library's folder Megler (where packages are copied over USB), or the tests' own.
 std::wstring flagSourcePath(bool& library) {
     std::lock_guard<std::mutex> lock(gMutex);
@@ -309,6 +385,55 @@ void attach(CoreDispatcher dispatcher) {
 void setFlagSource(const std::wstring& folder) {
     std::lock_guard<std::mutex> lock(gMutex);
     gFlagSource = folder;
+}
+
+void setStorage(std::function<std::vector<LinkedFolder>()> links, std::function<std::string(StorageFolder const&)> add) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    gLinks = std::move(links);
+    gAdd = std::move(add);
+}
+
+void setFolderAdded(std::function<void(std::function<void()> answer)> added) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    gFolderAdded = std::move(added);
+}
+
+std::string pathInStorage(const std::wstring& path, const std::vector<LinkedFolder>& links) {
+    const auto lowered = [](std::wstring s) {
+        std::replace(s.begin(), s.end(), L'/', L'\\');
+        while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return wchar_t(towlower(c)); });
+        return s;
+    };
+    const std::wstring p = lowered(path);
+    for (const LinkedFolder& l : links) {
+        if (l.path.empty() || l.name.empty()) continue;
+        const std::wstring base = lowered(l.path);
+        if (p == base) return l.name;
+        if (p.size() > base.size() + 1 && p.compare(0, base.size(), base) == 0 && p[base.size()] == L'\\') {
+            std::wstring rest = windowsPath(path).substr(windowsPath(l.path).size() + 1);
+            std::replace(rest.begin(), rest.end(), L'\\', L'/');
+            return l.name + "/" + narrow(rest);
+        }
+    }
+    return std::string();
+}
+
+std::string takeFolderFlag(const std::wstring& flagsFolder) {
+    if (files::exists(flagsFolder + L"\\pick-cancel")) {
+        files::remove(flagsFolder + L"\\pick-cancel");
+        return "-";
+    }
+    std::vector<std::wstring> flags = files::list(flagsFolder, L"pick-folder-*");
+    std::sort(flags.begin(), flags.end());
+    for (const std::wstring& flag : flags) {
+        if (flag.size() <= 12) continue;
+        std::wstring path = flag.substr(12);
+        std::replace(path.begin(), path.end(), L'~', L'/');
+        files::remove(flagsFolder + L"\\" + flag);
+        return narrow(path);
+    }
+    return std::string();
 }
 
 Filter filterFor(const std::string& types, int start) {
@@ -451,8 +576,22 @@ bool MEGLER_CB thunk(void*, const megler_pick_request* request) {
     r.durationS = request->duration_s;
     r.quality = request->quality;
     r.start = request->start;
+    r.initial = request->initial ? request->initial : "";
+    if (r.kind == MEGLER_PICK_FOLDER) {
+        // A run no one picks in: pick-folder-<path> (or pick-cancel) answers in place of the user, nothing shown.
+        const std::string flagged = takeFolderFlag(platform::localStateDirectory() + L"\\flags");
+        if (!flagged.empty()) {
+            const unsigned id = r.id;
+            std::thread([id, flagged] {
+                shellLog::write(format("picker: request %u (a folder) answered by the flag %s", id, flagged == "-" ? "pick-cancel" : "pick-folder-"));
+                if (flagged == "-") answer(id, MEGLER_PICK_CANCELED, {});
+                else answer(id, MEGLER_PICK_OK, {flagged});
+            }).detach();
+            return true;
+        }
+    }
     // A run no one picks in: the flags answer in place of the user, off the UI thread, nothing shown.
-    FlagAnswer flags = takeFlags(platform::localStateDirectory() + L"\\flags", r.multiple, r.max);
+    FlagAnswer flags = r.kind == MEGLER_PICK_FOLDER ? FlagAnswer() : takeFlags(platform::localStateDirectory() + L"\\flags", r.multiple, r.max);
     if (flags.found) {
         std::thread([r, flags] { answerFromFlags(r, flags); }).detach();
         return true;
@@ -470,7 +609,9 @@ bool MEGLER_CB thunk(void*, const megler_pick_request* request) {
         shellLog::write(format("picker: request %u (%s): a picker or the camera is up already, and Windows shows one at a time", r.id, what(r.kind)));
         return false;
     }
-    if (r.kind == MEGLER_PICK_FILES) {
+    if (r.kind == MEGLER_PICK_FOLDER) {
+        shellLog::write(format("picker: request %u: Windows' folder picker%s", r.id, r.initial.empty() ? "" : ", opening in the library the app names"));
+    } else if (r.kind == MEGLER_PICK_FILES) {
         const Filter f = filterFor(r.types, r.start);
         std::string extensions;
         for (const std::wstring& e : f.extensions) extensions += (extensions.empty() ? "" : " ") + narrow(e);
@@ -483,7 +624,8 @@ bool MEGLER_CB thunk(void*, const megler_pick_request* request) {
                                r.kind == MEGLER_PICK_VIDEO && r.durationS > 0 ? format(", at most %d s", r.durationS).c_str() : ""));
     }
     dispatcher.RunAsync(CoreDispatcherPriority::Normal, [r] {
-        if (r.kind == MEGLER_PICK_FILES) showPicker(r);
+        if (r.kind == MEGLER_PICK_FOLDER) showFolderPicker(r);
+        else if (r.kind == MEGLER_PICK_FILES) showPicker(r);
         else showCamera(r);
     });
     return true;

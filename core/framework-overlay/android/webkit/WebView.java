@@ -429,6 +429,8 @@ public class WebView extends AbsoluteLayout
         mProvider.setWebChromeClient(megler.Pickers.webDefault());
         // Post condition of creating a webview is the CookieSyncManager.getInstance() is allowed.
         CookieSyncManager.setGetInstanceIsAllowed();
+        // Megler: a provider that waits (megler.LazyWebView) is made from now on at whatever is asked of it but the user agent.
+        megler.LazyWebView.constructed(mProvider);
     }
 
     /**
@@ -2383,7 +2385,8 @@ public class WebView extends AbsoluteLayout
      * @hide WebViewProvider is not public API.
      */
     public WebViewProvider getWebViewProvider() {
-        return mProvider;
+        // Megler: the real one, made now where it waits (megler.LazyWebView): androidx.webkit casts it to Chromium's.
+        return megler.LazyWebView.real(mProvider);
     }
 
     /**
@@ -2564,7 +2567,13 @@ public class WebView extends AbsoluteLayout
         if (mProvider == null) {
             // As this can get called during the base class constructor chain, pass the minimum
             // number of dependencies here; the rest are deferred to init().
-            mProvider = getFactory().createWebView(this, new PrivateAccess());
+            // Megler: in a 32-bit process, while the WebView is loaded nowhere, a provider that waits until something is asked
+            // of the WebView but its user agent (megler.LazyWebView): Gameloft's games make one for that alone, and Chromium
+            // stayed loaded, 72 MB of addresses and its threads, in Asphalt 9's races.
+            if (megler.LazyWebView.wanted(WebViewFactory.meglerLoaded()))
+                mProvider = megler.LazyWebView.provider(this, () -> getFactory().createWebView(this, new PrivateAccess()));
+            else
+                mProvider = getFactory().createWebView(this, new PrivateAccess());
         }
     }
 
@@ -2885,142 +2894,29 @@ public class WebView extends AbsoluteLayout
         if (meglerUsesAuroraScene()) {
             megler.AuroraWebViewSession session = ((megler.AuroraWebViewSession.Owner) mProvider).auroraWebViewSession();
             int id = session != null ? session.id() : 0;
-            if (id > 0 && canvas.isHardwareAccelerated() && getWidth() > 0 && getHeight() > 0 &&
-                    !canvas.drawAuroraNativeControl(megler.Gfx.CONTROL_WEBVIEW, getScrollX(), getScrollY(),
-                            getWidth(), getHeight(), 0, getResources().getDisplayMetrics().density, id, 0)
-                    && !mMeglerMarkerRejected) {
-                mMeglerMarkerRejected = true;
-                Log.w("WebView", "Native WebView: GPU scene marker rejected");
+            if (id > 0 && getWidth() > 0 && getHeight() > 0) {
+                if (!canvas.isHardwareAccelerated()) {
+                    if (!mMeglerGpuUnavailableReported) {
+                        mMeglerGpuUnavailableReported = true;
+                        Log.w("WebView", "Native WebView GPU rendering unavailable");
+                    }
+                    return;
+                }
+                mMeglerGpuUnavailableReported = false;
+                if (!canvas.drawAuroraNativeControl(megler.Gfx.CONTROL_WEBVIEW, getScrollX(), getScrollY(),
+                        getWidth(), getHeight(), 0, getResources().getDisplayMetrics().density, id, 0)
+                        && !mMeglerMarkerRejected) {
+                    mMeglerMarkerRejected = true;
+                    Log.w("WebView", "Native WebView: GPU scene marker rejected");
+                }
             }
             return;
         }
-        // Megler: a canvas that says it is hardware-accelerated -- a view list's, the shell's on the graphics processor, the
-        // window's frame where the WebView is a child of the window's root (View.drawFromParent, megler.ViewRoot.ScreenCanvas,
-        // where megler.WebFunctors.on) -- is drawn by Chromium through the platform's draw functor
-        // (AwDrawFn, drivers/mg_java_webview.c): its page drawn with OpenGL ES on the WebView's render thread, a picture the
-        // shell keeps (meglerDrawFunctor). Any other is given what the WebView draws through one bitmap of what the window
-        // shows of the view, which Chromium draws into directly (the platform's software table). Drawn straight into the
-        // canvas it is given, Chromium drew each frame into a new Bitmap of the WebView's whole size of its own (12 to 15
-        // MB, ten a second), which only the collector took back: Google's sign-in page in Play Store filled the process with
-        // them and frames went undrawn.
-        if (canvas.isHardwareAccelerated() && megler.WebFunctors.on()) {
-            if (!meglerArea()) return;
-            sMeglerDrawing = this;
-            mMeglerFunctorFailed = false;
-            mMeglerFunctorAsked = false;
-            try {
-                mProvider.getViewDelegate().onDraw(canvas);
-            } finally {
-                sMeglerDrawing = null;
-            }
-            // (The flag trace-webview: whether Chromium had a frame to draw, for the first frames.)
-            if (sMeglerTrace < 0) sMeglerTrace = megler.Native.flag("trace-webview") ? 1 : 0;
-            if (sMeglerTrace > 0 && mMeglerTraced++ < 40)
-                android.util.Log.i("WebView", "onDraw on the graphics processor, part " + mMeglerVisible.toShortString() + ": "
-                        + (!mMeglerFunctorAsked ? "no functor asked for (Chromium had no frame)" : mMeglerFunctorFailed ? "the functor was not drawn" : "the functor drawn"));
-            if (!mMeglerFunctorFailed) {
-                // The bitmaps of software frames are not needed while the pages are drawn so.
-                if (mMeglerBitmap != null) { mMeglerBitmap.recycle(); mMeglerBitmap = null; mMeglerCanvas = null; }
-                if (mMeglerSpare != null) { mMeglerSpare.recycle(); mMeglerSpare = null; mMeglerSpareCanvas = null; }
-                return;
-            }
-            // Not drawn on the graphics processor: this frame in software, as before.
-        }
-        meglerDrawThroughBitmap(canvas);
+        throw new IllegalStateException("Unsupported WebView provider");
     }
 
-    // Megler: the bitmap the last software frame was drawn through (which a frame on the render thread may still be drawing),
-    // and the one the next is drawn through (meglerDrawThroughBitmap).
-    private Bitmap mMeglerBitmap, mMeglerSpare;
-    private Canvas mMeglerCanvas, mMeglerSpareCanvas;
-    private final Rect mMeglerVisible = new Rect();
-    // Megler: the WebView whose onDraw Chromium is in, on the UI thread (WebViewDelegate.drawWebViewFunctor), and whether its
-    // functor failed to be drawn.
-    private static WebView sMeglerDrawing;
-    private boolean mMeglerFunctorFailed, mMeglerFunctorAsked;
     private boolean mMeglerMarkerRejected;
-    private static int sMeglerTrace = -1;
-    private int mMeglerTraced;
-
-    // Megler: only the part of the view that can be seen in the window, as a draw functor draws it on Android. A
-    // RenderNode is the size of its view, and a WebView sized to its page is many screens tall: a bitmap of all of it
-    // was as big (1440 by 20000 is 115 MB). Where no window says what of the view it shows (a view not in one), at most
-    // a screen's worth from the scroll position is drawn. In mMeglerVisible, in the view's coordinates with its scroll;
-    // false when none of it is to be drawn.
-    private boolean meglerArea() {
-        int sx = getScrollX(), sy = getScrollY();
-        Rect area = mMeglerVisible;
-        if (getWidth() <= 0 || getHeight() <= 0) return false;
-        if (!isAttachedToWindow() || !getLocalVisibleRect(area)) {
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            area.set(sx, sy, sx + Math.min(getWidth(), dm.widthPixels), sy + Math.min(getHeight(), dm.heightPixels));
-        }
-        return area.intersect(sx, sy, sx + getWidth(), sy + getHeight());
-    }
-
-    /**
-     * Megler: WebViewDelegate.drawWebViewFunctor, Chromium's functor to be drawn on the hardware-accelerated canvas the
-     * WebView in onDraw gave it: drawn now, the part of the view the window shows, on the WebView's render thread
-     * (megler.WebFunctors.draw), and the shell's picture of it recorded where that part is. False: no WebView's onDraw is
-     * under way on this thread with such a canvas.
-     */
-    static boolean meglerDrawFunctor(Canvas canvas, int functor) {
-        WebView v = sMeglerDrawing;
-        if (v == null || !canvas.isHardwareAccelerated()) return false;
-        v.mMeglerFunctorAsked = true;
-        Rect a = v.mMeglerVisible;
-        long drawn = megler.WebFunctors.draw(functor, a.left, a.top, a.width(), a.height());
-        int id = (int) drawn;
-        megler.WebFunctors.drew(id != 0);
-        if (id == 0) {
-            v.mMeglerFunctorFailed = true;
-            return true;
-        }
-        int pw = (int) (drawn >>> 32) & 0xFFFF, ph = (int) (drawn >>> 48) & 0xFFFF;
-        // The part is at the surface's top left: the whole surface drawn from the part's corner, clipped to the part.
-        int save = canvas.save();
-        canvas.clipRect(a);
-        canvas.meglerDrawTexture(id, a.left, a.top, a.left + pw, a.top + ph, 255);
-        canvas.restoreToCount(save);
-        return true;
-    }
-
-    /*
-     * Megler: a frame drawn in software, through one of two bitmaps in turn. The canvas records the bitmap itself, whose pixels
-     * are drawn as they are when the frame is (megler.Gfx's lists), and the render thread draws a frame while this thread
-     * records the next: with one bitmap the next frame's page was erased and drawn again in place while the frame before could
-     * still be drawing it, and that frame showed it half written (the core's "a frame drew a bitmap ... whose pixels were
-     * written after the frame was recorded"). The bitmap the last frame was drawn through is left alone until the frame after.
-     */
-    private void meglerDrawThroughBitmap(Canvas canvas) {
-        if (!meglerArea()) return;
-        Rect area = mMeglerVisible;
-        int w = area.width(), h = area.height();
-        Bitmap b = mMeglerSpare;
-        Canvas c = mMeglerSpareCanvas;
-        if (b == null || b.getWidth() != w || b.getHeight() != h) {
-            if (mMeglerBitmap == null || mMeglerBitmap.getWidth() != w || mMeglerBitmap.getHeight() != h)
-                android.util.Log.i("WebView", "drawn through a bitmap of " + w + "x" + h + ", of a view of " + getWidth() + "x" + getHeight());
-            if (b != null) b.recycle();
-            b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            c = new Canvas(b);
-        } else {
-            // cleared in its memory, which Chromium draws into next: through the canvas the shell would clear it, and
-            // the clear would be read back before Chromium's draw
-            megler.Gfx.bmEraseMemory(b.meglerNative(), 0);
-        }
-        // What View.draw did to the canvas it was given -- the view's content scrolled by its scroll position -- with the
-        // visible part's corner at the bitmap's.
-        int save = c.save();
-        c.translate(-area.left, -area.top);
-        mProvider.getViewDelegate().onDraw(c);
-        c.restoreToCount(save);
-        canvas.drawBitmap(b, area.left, area.top, null);
-        mMeglerSpare = mMeglerBitmap;
-        mMeglerSpareCanvas = mMeglerCanvas;
-        mMeglerBitmap = b;
-        mMeglerCanvas = c;
-    }
+    private boolean mMeglerGpuUnavailableReported;
 
     @Override
     public boolean performLongClick() {

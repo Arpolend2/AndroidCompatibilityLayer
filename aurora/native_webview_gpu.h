@@ -32,4 +32,5 @@ inline NativeWebViewWheelSender &nativeWebViewWheelSender()
     return sender;
 }
 
-void installNativeWebViewGpuCheck();
+struct NativeWebViewHooks;
+void installNativeWebViewGpuCheck(NativeWebViewHooks *hooks);

@@ -25,21 +25,9 @@
 #include "../run/mg_run.h"
 #include "mg_driver.h"
 
-/* android/native_activity.h: the app's callbacks are guest code, called through MG_GFN. */
-typedef struct g_callbacks {
-    mg_addr onStart, onResume, onSaveInstanceState, onPause, onStop, onDestroy, onWindowFocusChanged, onNativeWindowCreated,
-        onNativeWindowResized, onNativeWindowRedrawNeeded, onNativeWindowDestroyed, onInputQueueCreated, onInputQueueDestroyed,
-        onContentRectChanged, onConfigurationChanged, onLowMemory;
-} g_callbacks;
-
-typedef struct g_activity {
-    g_callbacks *callbacks;
-    void *vm, *env, *clazz;
-    const char *internalDataPath, *externalDataPath;
-    i32 sdkVersion;
-    void *instance, *assetManager;
-    const char *obbPath;
-} g_activity;
+/* android/native_activity.h (mg_driver.h): the app's callbacks are guest code, called through MG_GFN. */
+typedef mg_na_callbacks g_callbacks;
+typedef mg_na_activity g_activity;
 
 enum { REQ_NONE = 0, REQ_PAUSE, REQ_RESUME, REQ_FOCUS, REQ_BLUR, REQ_STOP, REQ_RESIZE };
 
@@ -241,12 +229,12 @@ static void na_stop(void) { request(REQ_STOP); }
 static void na_resize(void) { request(REQ_RESIZE); }
 
 /*
- * A key of one of the shell's devices (megler_device_key), into the queue with its device, its source (a controller's from
- * MEGLER_DEVICE_ID_GAMEPADS on: SOURCE_GAMEPAD | SOURCE_KEYBOARD), its meta state and FLAG_FROM_SYSTEM, as Android's
- * InputReader makes one; a down while it is down its repeat (upstream Megler 071aca6b).
+ * A keyboard's or a game controller's key (megler_device_key, megler_key_meta), into the queue with its device, its source
+ * (a controller's from MEGLER_DEVICE_ID_GAMEPADS on: SOURCE_GAMEPAD | SOURCE_KEYBOARD), its meta state and FLAG_FROM_SYSTEM,
+ * as Android's InputReader makes one; a down while it is down its repeat.
  */
 static struct { int device, keycode, repeat; i64 down_ns; } g_na_held[16];
-static mg_lock g_na_held_lock = MG_LOCK_INIT;
+static mg_lock g_na_held_lock = MG_LOCK_INIT;   /* (the keyboard's keys come on the shell's UI thread, a controller's on its own) */
 static void na_device_key(int device_id, int keycode, bool down, int meta_state)
 {
     mg_input_desc d;
@@ -285,6 +273,7 @@ static void na_device_key(int device_id, int keycode, bool down, int meta_state)
     mg_lock_release(&g_na_held_lock);
     mg_input_queue_event(N.queue, &d);
 }
+static void na_key_meta(int keycode, bool down, int meta_state) { na_device_key(MEGLER_DEVICE_ID_KEYBOARD, keycode, down, meta_state); }
 
 /* A game controller's axes (megler_gamepad_axes): ACTION_MOVE of SOURCE_JOYSTICK, each trigger as LTRIGGER and BRAKE, RTRIGGER and GAS. */
 static void na_gamepad_axes(int device_id)
@@ -307,28 +296,41 @@ static void na_gamepad_axes(int device_id)
 
 const mg_driver mg_driver_native_activity = {
     "native-activity", na_start, na_touch, na_key, na_set_paused, na_set_focused, na_stop, NULL, na_resize, na_scroll, na_hover,
-    NULL, NULL, na_device_key, na_gamepad_axes, NULL,
+    NULL, NULL, na_key_meta, na_device_key, na_gamepad_axes, NULL,
 };
 
-/* ------------------------------------------- what the app calls back with */
+/* ------------------------------------------- what the app calls back with
+ *
+ * The same functions for both activities: this driver's, and the framework's NativeActivity under the Java driver, which
+ * does what is asked on its main thread as Android's does (mg_java_ndk.c).
+ */
 
 static void g_na_finish(g_activity *a)
 {
-    (void)a;
+    if (a != &N.activity && mg_java_native_activity_ask(a, MG_NA_FINISH, 0, 0)) return;
     if (!N.finishing) {
         N.finishing = true;
         mg_info("native-activity: the app asked to finish");
         request(REQ_STOP);
     }
 }
-static void g_na_set_window_format(g_activity *a, int format) { (void)a; (void)format; }
-static void g_na_set_window_flags(g_activity *a, u32 add, u32 remove) { (void)a; (void)add; (void)remove; }
+static void g_na_set_window_format(g_activity *a, int format)
+{
+    if (a != &N.activity) mg_java_native_activity_ask(a, MG_NA_WINDOW_FORMAT, format, 0);
+}
+static void g_na_set_window_flags(g_activity *a, u32 add, u32 remove)
+{
+    if (a != &N.activity) mg_java_native_activity_ask(a, MG_NA_WINDOW_FLAGS, (i32)add, (i32)remove);
+}
 static void g_na_show_soft_input(g_activity *a, u32 flags)
 {
-    (void)a; (void)flags;
+    if (a != &N.activity && mg_java_native_activity_ask(a, MG_NA_SHOW_IME, (i32)flags, 0)) return;
     mg_note_once("native-activity: the on-screen keyboard is not connected yet");
 }
-static void g_na_hide_soft_input(g_activity *a, u32 flags) { (void)a; (void)flags; }
+static void g_na_hide_soft_input(g_activity *a, u32 flags)
+{
+    if (a != &N.activity) mg_java_native_activity_ask(a, MG_NA_HIDE_IME, (i32)flags, 0);
+}
 
 const mg_sym mg_tab_native_activity[] = {
     MG_WRAP("ANativeActivity_finish", g_na_finish),

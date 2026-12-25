@@ -215,6 +215,32 @@ public class Main extends Activity {
                 return true;
             }
         });
+        // The radio not yet said (the stand-in says it two seconds after it is asked, as a Windows whose Bluetooth is slow):
+        // the feature and the adapter's state answer at once all the same -- Bluetooth there, the adapter off -- and the radio,
+        // once it is said, comes as ACTION_STATE_CHANGED, through TURNING_ON. Every app that asked in onCreate stood still
+        // until Windows answered, 15 seconds where it did not (GitHub issue 61).
+        step("radio-unknown", () -> {
+            final CountDownLatch on = new CountDownLatch(1);
+            final String[] said = new String[1];
+            BroadcastReceiver r = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) {
+                    int state = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+                    if (state != BluetoothAdapter.STATE_ON) return;
+                    said[0] = state + " " + i.getIntExtra(BluetoothAdapter.EXTRA_PREVIOUS_STATE, -1);
+                    on.countDown();
+                }
+            };
+            registerReceiver(r, filter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            long t0 = android.os.SystemClock.uptimeMillis();
+            boolean feature = getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH);
+            BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+            int before = a.getState();
+            long took = android.os.SystemClock.uptimeMillis() - t0;
+            boolean got = on.await(15, TimeUnit.SECONDS);
+            unregisterReceiver(r);
+            detail = "feature=" + feature + " state=" + before + " in " + took + " ms, then heard=" + got + " " + said[0] + " enabled=" + a.isEnabled();
+            return feature && before == BluetoothAdapter.STATE_OFF && took < 1500 && got && "12 11".equals(said[0]) && a.isEnabled();
+        });
         step("adapter", () -> {
             manager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
             adapter = manager.getAdapter();
@@ -242,8 +268,30 @@ public class Main extends Activity {
                     && "Old Radio".equals(old.getName()) && old.getBondState() == BluetoothDevice.BOND_BONDED;
         });
         registerReceiver(bonds, filter(BluetoothDevice.ACTION_BOND_STATE_CHANGED, BluetoothDevice.ACTION_PAIRING_REQUEST, BluetoothAdapter.ACTION_STATE_CHANGED));
+        // Android 9's hidden getAliasName, by which Android's Settings names a device: its alias, else its name; none for a
+        // device the radio has never heard of, as Android's.
+        step("alias-name", () -> {
+            java.lang.reflect.Method aliasName = BluetoothDevice.class.getMethod("getAliasName");
+            Object old = aliasName.invoke(adapter.getRemoteDevice(OLD)), unknown = aliasName.invoke(adapter.getRemoteDevice("12:34:56:78:9A:BC"));
+            detail = "old=" + old + " unknown=" + unknown;
+            return "Old Radio".equals(old) && unknown == null;
+        });
+        // Android 9's setAlias(String) returning boolean (megler.members: the runtime's), the alias every app reads then
+        // (getAlias, getAliasName), Windows' own name kept; none again after.
+        step("alias-set", () -> {
+            BluetoothDevice old = adapter.getRemoteDevice(OLD);
+            // (Android 9's setAlias(String), which returns boolean, as Android's Settings calls it: the stubs declare it, and the
+            // runtime takes it from megler.members.android.bluetooth.BluetoothDevice -- Megler's class has Android 12's, int)
+            boolean ok = old.setAlias("Kitchen Radio");
+            Object named = old.getAlias(), name = old.getName();
+            old.setAlias(null);
+            Object after = old.getAlias();
+            detail = "ok=" + ok + " alias=" + named + " name=" + name + " after=" + after;
+            return ok && "Kitchen Radio".equals(named) && "Old Radio".equals(name) && "Old Radio".equals(after);
+        });
         step("scan", this::scan);
         step("scan-legacy", this::scanLegacy);
+        step("discovery", this::discovery);
         final BluetoothDevice device = adapter.getRemoteDevice(MESHCORE);
         final BluetoothGatt[] gatt = new BluetoothGatt[1];
         step("connect", () -> {
@@ -378,7 +426,7 @@ public class Main extends Activity {
                     && device.connectGatt(this, false, callback) == null;
         });
         step("enable", () -> {
-            // Android's dialog that turns the radio on: the phone's settings shown, where (the stand-in's) user turns it on.
+            // Android's dialog that turns the radio on: the radio asked to turn on (Windows' Radio.SetStateAsync, the stand-in's here).
             runOnUiThread(() -> startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 9));
             String s1 = await("state "), s2 = await("state ");
             boolean answered = enabled.await(30, TimeUnit.SECONDS);
@@ -502,6 +550,48 @@ public class Main extends Activity {
         adapter.stopLeScan(cb);
         detail += " started=" + started + " meshcore=" + meshcore + " beacon=" + beacon;
         return started && meshcore && beacon;
+    }
+
+    /*
+     * Discovery, as Android's Settings' "Pair new device" makes it: ACTION_DISCOVERY_STARTED, ACTION_FOUND once for the MeshCore
+     * radio with its name and signal, and ACTION_DISCOVERY_FINISHED when it is cancelled; isDiscovering while it runs.
+     */
+    private boolean discovery() throws Exception {
+        final BlockingQueue<String> heard = new LinkedBlockingQueue<>();
+        BroadcastReceiver r = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) {
+                if (BluetoothDevice.ACTION_FOUND.equals(i.getAction())) {
+                    BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                    heard.add("found " + (d != null ? d.getAddress() : null) + " " + i.getStringExtra(BluetoothDevice.EXTRA_NAME) + " "
+                              + i.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE));
+                } else {
+                    heard.add(i.getAction());
+                }
+            }
+        };
+        registerReceiver(r, filter(BluetoothAdapter.ACTION_DISCOVERY_STARTED, BluetoothDevice.ACTION_FOUND, BluetoothAdapter.ACTION_DISCOVERY_FINISHED));
+        boolean started = adapter.startDiscovery(), discovering = adapter.isDiscovering(), began = false, found = false, twice = false;
+        long until = System.currentTimeMillis() + 30000;
+        while (System.currentTimeMillis() < until && !(began && found)) {
+            String s = heard.poll(until - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+            if (s == null) break;
+            if (s.equals(BluetoothAdapter.ACTION_DISCOVERY_STARTED)) began = true;
+            else if (s.equals("found " + MESHCORE + " MeshCore-Test -50")) found = true;
+            else if (!s.startsWith("found ")) detail += " [" + s + "]";
+        }
+        boolean cancelled = adapter.cancelDiscovery();
+        String last = null;
+        until = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < until) {
+            String s = heard.poll(until - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+            if (s == null) break;
+            if (s.equals("found " + MESHCORE + " MeshCore-Test -50")) twice = true;
+            if (s.equals(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)) { last = s; break; }
+        }
+        unregisterReceiver(r);
+        detail += " started=" + started + " discovering=" + discovering + " began=" + began + " found=" + found + " twice=" + twice + " cancelled=" + cancelled
+                  + " finished=" + (last != null) + " after=" + adapter.isDiscovering();
+        return started && discovering && began && found && !twice && cancelled && last != null && !adapter.isDiscovering();
     }
 
     /** The AD types the test reads by number (Android 13's ScanRecord.DATA_TYPE_*). */

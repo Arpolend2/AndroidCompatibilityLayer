@@ -14,7 +14,7 @@ public final class BluetoothCodecConfig implements android.os.Parcelable {
     public static final int CODEC_PRIORITY_DEFAULT = 0;
     public static final int CODEC_PRIORITY_DISABLED = -1;
     public static final int CODEC_PRIORITY_HIGHEST = 1000000;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothCodecConfig.class);
     public static final int SAMPLE_RATE_176400 = 16;
     public static final int SAMPLE_RATE_192000 = 32;
     public static final int SAMPLE_RATE_44100 = 1;
@@ -53,7 +53,7 @@ public final class BluetoothCodecConfig implements android.os.Parcelable {
     public boolean sameCodecSpecificParameters(android.bluetooth.BluetoothCodecConfig p0) { return false; }
     public void setCodecPriority(int p0) { meglerProps.put("CodecPriority", Integer.valueOf(p0)); }
     public boolean similarCodecFeedingParameters(android.bluetooth.BluetoothCodecConfig p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     BluetoothCodecConfig() { this((int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

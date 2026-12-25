@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AsyncNotedAppOp implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AsyncNotedAppOp.class);
     public AsyncNotedAppOp(int p0, int p1, java.lang.String p2, java.lang.String p3, long p4) {}
     public int describeContents() { return 0; }
     public java.lang.String getAttributionTag() { return (java.lang.String) meglerProps.get("AttributionTag"); }
@@ -12,6 +12,6 @@ public final class AsyncNotedAppOp implements android.os.Parcelable {
     public int getNotingUid() { return (meglerProps.get("NotingUid") instanceof Integer ? (Integer) meglerProps.get("NotingUid") : 0); }
     public java.lang.String getOp() { return (java.lang.String) meglerProps.get("Op"); }
     public long getTime() { return (meglerProps.get("Time") instanceof Long ? (Long) meglerProps.get("Time") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AsyncNotedAppOp() { this((int) 0, (int) 0, (java.lang.String) null, (java.lang.String) null, (long) 0L); }
 }

@@ -1,7 +1,11 @@
 // Overlay of core/framework/src/android/graphics/Canvas.java (tools/build-framework.sh).
-// It reports color preservation, and says, with the flag trace-readbacks, who made
-// a canvas on a large bitmap or drew one (Bitmap.meglerTraceRead): the core reads back what other canvases drew there
-// first (bm_settle); and with trace-colors, who fills with a translucent colour or with opaque black (meglerTraceColor).
+// It reports color preservation and says, with the flag trace-readbacks, who made a canvas on a large bitmap or drew one
+// (Bitmap.meglerTraceRead): the core reads back what other canvases drew there first (bm_settle); and with the flag
+// trace-colors, who fills with a translucent colour or with opaque black (meglerTraceColor); with the flag trace-text, who
+// is told by getClipBounds that nothing is left of the clip (meglerTraceNoClip); and in drawColor(long,
+// BlendMode), which draws, where the original's was a signature alone; and in drawMesh, which Android 14 has and the
+// original lacked (it draws nothing and says so); and in drawing an ALPHA_8 bitmap as a mask in the paint's colour
+// (meglerMaskPaint).
 package android.graphics;
 
 /** Drawing into a Bitmap through megler.Gfx. The view system draws the window through one of these each frame. */
@@ -28,8 +32,10 @@ public class Canvas {
     public long meglerNative() { return mNative; }
     public boolean drawAuroraNativeControl(int kind, float left, float top, float width, float height,
                                             float value, float secondary, int flags, int color) {
-        return mNative != 0 && megler.NativeUi.enabled() && megler.Gfx.cvNativeControl(mNative, kind, left, top, width, height,
-                                                           value, secondary, flags, color);
+        return mNative != 0
+                && (kind == megler.Gfx.CONTROL_WEBVIEW ? isHardwareAccelerated() : megler.NativeUi.enabled())
+                && megler.Gfx.cvNativeControl(mNative, kind, left, top, width, height,
+                                              value, secondary, flags, color);
     }
     public boolean beginAuroraNativeFallback(int kind, float left, float top, float width, float height,
                                               float value, float secondary, int flags, int color) {
@@ -129,7 +135,25 @@ public class Canvas {
     public boolean getClipBounds(Rect r) {
         boolean ok = mNative != 0 && megler.Gfx.cvClipBounds(mNative, mClip);
         if (r != null) r.set(mClip[0], mClip[1], mClip[2], mClip[3]);
+        if (!ok) meglerTraceNoClip();
         return ok;
+    }
+    /*
+     * trace-text (LocalState\flags): who was told the clip has nothing left in it -- each caller once, forty at most, with its
+     * stack, in the log (MeglerText). Compose draws a paragraph only where getClipBounds says there is a clip (its TextLayout's
+     * paint), and the core's own half of the flag (mg_java_gfx.c, trace_text) says what reached the shell.
+     */
+    private static volatile Boolean sTraceText;
+    private static final java.util.HashSet<String> sNoClipTraced = new java.util.HashSet<>();
+    private void meglerTraceNoClip() {
+        Boolean on = sTraceText;
+        if (on == null) { on = megler.Native.flag("trace-text"); sTraceText = on; }
+        if (!on) return;
+        Throwable t = new Throwable("getClipBounds: nothing left of the clip, on " + getClass().getName() + (mNative == 0 ? " without a canvas of the core's" : ""));
+        StackTraceElement[] st = t.getStackTrace();
+        String key = st.length > 2 ? st[2].toString() : "";
+        synchronized (sNoClipTraced) { if (sNoClipTraced.size() >= 40 || !sNoClipTraced.add(key)) return; }
+        android.util.Log.i("MeglerText", t.getMessage(), t);
     }
     public final Rect getClipBounds() { Rect r = new Rect(); getClipBounds(r); return r; }
     public boolean quickReject(RectF r, EdgeType t) { return quickReject(r.left, r.top, r.right, r.bottom); }
@@ -167,19 +191,21 @@ public class Canvas {
     public void drawColor(long c) { drawColor(Color.toArgb(c)); }
     public void drawColor(int c, PorterDuff.Mode m) { if (mNative != 0) { megler.Gfx.cvDrawColor(mNative, c, m.nativeInt); touched(); } }
     public void drawColor(int c, BlendMode m) { if (mNative != 0) { megler.Gfx.cvDrawColor(mNative, c, m.n); touched(); } }
+    /* (Generated as a signature that drew nothing, here and in BaseRecordingCanvas: a long colour of any space, by the int it is in sRGB.) */
+    public void drawColor(long c, BlendMode m) { drawColor(Color.toArgb(c), m); }
     public void drawRGB(int r, int g, int b) { drawColor(Color.rgb(r, g, b)); }
     public void drawARGB(int a, int r, int g, int b) { drawColor(Color.argb(a, r, g, b)); }
     public void drawPaint(Paint p) {
         meglerTraceColor(p.getColor(), p, "drawPaint");
         if (mNative == 0) return;
         megler.Gfx.cvClipBounds(mNative, mClip);
-        megler.Gfx.cvDrawRect(mNative, mClip[0], mClip[1], mClip[2], mClip[3], p.mP, p.meglerShader());
+        megler.Gfx.cvDrawRect(mNative, mClip[0], mClip[1], mClip[2], mClip[3], p.mP, p.meglerShader(this, mClip[0], mClip[1], mClip[2], mClip[3]));
         touched();
     }
-    public void drawRect(float l, float t, float r, float b, Paint p) { meglerTraceColor(p.getColor(), p, "drawRect"); if (mNative != 0) { megler.Gfx.cvDrawRect(mNative, l, t, r, b, p.mP, p.meglerShader()); touched(); } }
+    public void drawRect(float l, float t, float r, float b, Paint p) { meglerTraceColor(p.getColor(), p, "drawRect"); if (mNative != 0) { megler.Gfx.cvDrawRect(mNative, l, t, r, b, p.mP, p.meglerShader(this, l, t, r, b)); touched(); } }
     public void drawRect(RectF r, Paint p) { drawRect(r.left, r.top, r.right, r.bottom, p); }
     public void drawRect(Rect r, Paint p) { drawRect(r.left, r.top, r.right, r.bottom, p); }
-    public void drawRoundRect(float l, float t, float r, float b, float rx, float ry, Paint p) { meglerTraceColor(p.getColor(), p, "drawRoundRect"); if (mNative != 0) { megler.Gfx.cvDrawRRect(mNative, l, t, r, b, rx, ry, p.mP, p.meglerShader()); touched(); } }
+    public void drawRoundRect(float l, float t, float r, float b, float rx, float ry, Paint p) { meglerTraceColor(p.getColor(), p, "drawRoundRect"); if (mNative != 0) { megler.Gfx.cvDrawRRect(mNative, l, t, r, b, rx, ry, p.mP, p.meglerShader(this, l, t, r, b)); touched(); } }
     public void drawRoundRect(RectF r, float rx, float ry, Paint p) { drawRoundRect(r.left, r.top, r.right, r.bottom, rx, ry, p); }
     public void drawDoubleRoundRect(RectF outer, float orx, float ory, RectF inner, float irx, float iry, Paint p) {
         Path path = new Path();
@@ -188,29 +214,65 @@ public class Canvas {
         path.setFillType(Path.FillType.EVEN_ODD);
         drawPath(path, p);
     }
-    public void drawOval(float l, float t, float r, float b, Paint p) { meglerTraceColor(p.getColor(), p, "drawOval"); if (mNative != 0) { megler.Gfx.cvDrawOval(mNative, l, t, r, b, p.mP, p.meglerShader()); touched(); } }
+    public void drawOval(float l, float t, float r, float b, Paint p) { meglerTraceColor(p.getColor(), p, "drawOval"); if (mNative != 0) { megler.Gfx.cvDrawOval(mNative, l, t, r, b, p.mP, p.meglerShader(this, l, t, r, b)); touched(); } }
     public void drawOval(RectF r, Paint p) { drawOval(r.left, r.top, r.right, r.bottom, p); }
     public void drawCircle(float cx, float cy, float radius, Paint p) { drawOval(cx - radius, cy - radius, cx + radius, cy + radius, p); }
     public void drawArc(float l, float t, float r, float b, float start, float sweep, boolean useCenter, Paint p) {
-        if (mNative != 0) { megler.Gfx.cvDrawArc(mNative, l, t, r, b, start, sweep, useCenter, p.mP, p.meglerShader()); touched(); }
+        if (mNative != 0) { megler.Gfx.cvDrawArc(mNative, l, t, r, b, start, sweep, useCenter, p.mP, p.meglerShader(this, l, t, r, b)); touched(); }
     }
     public void drawArc(RectF o, float start, float sweep, boolean useCenter, Paint p) { drawArc(o.left, o.top, o.right, o.bottom, start, sweep, useCenter, p); }
-    public void drawPath(Path path, Paint p) { meglerTraceColor(p.getColor(), p, "drawPath"); if (mNative != 0 && path.n > 0) { megler.Gfx.cvDrawPath(mNative, path.ops, path.n, path.meglerFill(), p.mP, p.meglerShader()); touched(); } }
+    public void drawPath(Path path, Paint p) { meglerTraceColor(p.getColor(), p, "drawPath"); if (mNative != 0 && path.n > 0) { megler.Gfx.cvDrawPath(mNative, path.ops, path.n, path.meglerFill(), p.mP, meglerShaderOver(p, path)); touched(); } }
+    /* The paint's shader for a path or for lines: a RuntimeShader is run over their bounds (Paint.meglerShader). */
+    private long meglerShaderOver(Paint p, Path path) {
+        if (!p.meglerShaderWantsBounds()) return p.meglerShader();
+        float[] b = new float[4];
+        megler.Gfx.pathBounds(path.ops, path.n, b);
+        return p.meglerShader(this, b[0], b[1], b[2], b[3]);
+    }
+    private long meglerShaderOver(Paint p, float[] pts, int offset, int count) {
+        if (!p.meglerShaderWantsBounds()) return p.meglerShader();
+        float l = Float.MAX_VALUE, t = Float.MAX_VALUE, r = -Float.MAX_VALUE, b = -Float.MAX_VALUE;
+        for (int i = offset; i + 1 < offset + count && i + 1 < pts.length; i += 2) {
+            l = Math.min(l, pts[i]); r = Math.max(r, pts[i]); t = Math.min(t, pts[i + 1]); b = Math.max(b, pts[i + 1]);
+        }
+        return l <= r ? p.meglerShader(this, l, t, r, b) : p.meglerShader(this, Float.NaN, Float.NaN, Float.NaN, Float.NaN);
+    }
+    /* For a RuntimeShader: the clip's bounds in the canvas's coordinates, quietly (false: none known), and the matrix. */
+    boolean meglerClipBounds(int[] out) { return mNative != 0 && megler.Gfx.cvClipBounds(mNative, out); }
+    boolean meglerMatrix(float[] out) { if (mNative == 0) return false; megler.Gfx.cvGetMatrix(mNative, out); return true; }
     public void drawLine(float x0, float y0, float x1, float y1, Paint p) { drawLines(new float[] { x0, y0, x1, y1 }, 0, 4, p); }
-    public void drawLines(float[] pts, int offset, int count, Paint p) { if (mNative != 0) { megler.Gfx.cvDrawLines(mNative, pts, offset, count, p.mP, p.meglerShader(), false); touched(); } }
+    public void drawLines(float[] pts, int offset, int count, Paint p) { if (mNative != 0) { megler.Gfx.cvDrawLines(mNative, pts, offset, count, p.mP, meglerShaderOver(p, pts, offset, count), false); touched(); } }
     public void drawLines(float[] pts, Paint p) { drawLines(pts, 0, pts.length, p); }
     public void drawPoint(float x, float y, Paint p) { drawPoints(new float[] { x, y }, 0, 2, p); }
-    public void drawPoints(float[] pts, int offset, int count, Paint p) { if (mNative != 0) { megler.Gfx.cvDrawLines(mNative, pts, offset, count, p.mP, p.meglerShader(), true); touched(); } }
+    public void drawPoints(float[] pts, int offset, int count, Paint p) { if (mNative != 0) { megler.Gfx.cvDrawLines(mNative, pts, offset, count, p.mP, meglerShaderOver(p, pts, offset, count), true); touched(); } }
     public void drawPoints(float[] pts, Paint p) { drawPoints(pts, 0, pts.length, p); }
 
     // ---- bitmaps
     private static int[] paintOf(Paint p) { return p == null ? null : p.mP; }
+    /*
+     * The packet a bitmap is drawn with. An ALPHA_8 bitmap is a mask on Android: Skia draws its alpha in the paint's colour (opaque
+     * black for no paint), through the paint's colour filter. Every bitmap here keeps four bytes a pixel and the colours drawn into
+     * it, so such a bitmap drew the colours it was drawn with: Instagram Lite and Facebook Lite rasterise their icon font's glyphs
+     * into ALPHA_8 bitmaps with a black paint and draw them in the colour of the text, and on a dark theme they were black on black
+     * (the bottom bar's and the top bar's icons). A copy of the packet says so to the core (Paint.PF_ALPHA_MASK), which draws the
+     * bitmap's alpha in the paint's colour (mg_java_gfx.c, bitmap_paint).
+     */
+    private int[] mMaskPaint;
+    private static final Paint sMaskDefault = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private int[] meglerMaskPaint(Bitmap b, Paint p) {
+        if (b.getConfig() != Bitmap.Config.ALPHA_8) return paintOf(p);
+        int[] m = mMaskPaint;
+        if (m == null) mMaskPaint = m = new int[Paint.P_COUNT];
+        System.arraycopy((p == null ? sMaskDefault : p).mP, 0, m, 0, Paint.P_COUNT);
+        m[Paint.P_FLAGS] |= Paint.PF_ALPHA_MASK;
+        return m;
+    }
     public void drawBitmap(Bitmap b, float left, float top, Paint p) {
         if (mNative == 0 || b == null || b.isRecycled()) return;
         Bitmap.meglerTraceRead(b, "drawBitmap");
         float w = b.getWidth(), h = b.getHeight();
         if (mDensity != 0 && b.getDensity() != 0 && mDensity != b.getDensity()) { w = b.getScaledWidth(mDensity); h = b.getScaledHeight(mDensity); }
-        megler.Gfx.cvDrawBitmap(mNative, b.meglerNative(), 0, 0, b.getWidth(), b.getHeight(), left, top, left + w, top + h, paintOf(p));
+        megler.Gfx.cvDrawBitmap(mNative, b.meglerNative(), 0, 0, b.getWidth(), b.getHeight(), left, top, left + w, top + h, meglerMaskPaint(b, p));
         touched();
     }
     public void drawBitmap(Bitmap b, Rect src, RectF dst, Paint p) {
@@ -218,14 +280,14 @@ public class Canvas {
         Bitmap.meglerTraceRead(b, "drawBitmap");
         float sl = 0, st = 0, sr = b.getWidth(), sb = b.getHeight();
         if (src != null) { sl = src.left; st = src.top; sr = src.right; sb = src.bottom; }
-        megler.Gfx.cvDrawBitmap(mNative, b.meglerNative(), sl, st, sr, sb, dst.left, dst.top, dst.right, dst.bottom, paintOf(p));
+        megler.Gfx.cvDrawBitmap(mNative, b.meglerNative(), sl, st, sr, sb, dst.left, dst.top, dst.right, dst.bottom, meglerMaskPaint(b, p));
         touched();
     }
     public void drawBitmap(Bitmap b, Rect src, Rect dst, Paint p) { drawBitmap(b, src, new RectF(dst), p); }
     public void drawBitmap(Bitmap b, Matrix m, Paint p) {
         if (mNative == 0 || b == null || b.isRecycled()) return;
         Bitmap.meglerTraceRead(b, "drawBitmap");
-        megler.Gfx.cvDrawBitmapM(mNative, b.meglerNative(), (m == null ? new Matrix() : m).meglerAffine(), paintOf(p));
+        megler.Gfx.cvDrawBitmapM(mNative, b.meglerNative(), (m == null ? new Matrix() : m).meglerAffine(), meglerMaskPaint(b, p));
         touched();
     }
     public void drawBitmap(int[] colors, int offset, int stride, float x, float y, int w, int h, boolean alpha, Paint p) {
@@ -246,7 +308,7 @@ public class Canvas {
     public void drawText(String s, float x, float y, Paint p) { drawText(s, 0, s.length(), x, y, p); }
     public void drawText(String s, int start, int end, float x, float y, Paint p) {
         if (mNative == 0 || s == null || end <= start) return;
-        megler.Gfx.cvDrawText(mNative, s, start, end, x, y, p.mP, p.meglerFace(), p.meglerShader());
+        megler.Gfx.cvDrawText(mNative, s, start, end, x, y, p.mP, p.meglerFace(), p.meglerShader(this, Float.NaN, Float.NaN, Float.NaN, Float.NaN));
         touched();
     }
     public void drawText(CharSequence s, int start, int end, float x, float y, Paint p) { drawText(s.toString(), start, end, x, y, p); }
@@ -268,8 +330,16 @@ public class Canvas {
     public boolean clipRegion(android.graphics.Region p0, android.graphics.Region.Op p1) { return false; }
     public void clipShader(android.graphics.Shader p0) {}
     public void concat(android.graphics.Matrix44 p0) {}
-    public void drawColor(long p0, android.graphics.BlendMode p1) {}
     public void drawDoubleRoundRect(android.graphics.RectF p0, float[] p1, android.graphics.RectF p2, float[] p3, android.graphics.Paint p4) {}
+    /* Android 14's custom mesh, drawn by its AGSL program, which is not run here (as a RuntimeShader's): nothing is drawn, and
+       the log says so once. Cobo called it through Canvas and ended on a NoSuchMethodError (issue #63). */
+    private static boolean sMeshSaid;
+    public void drawMesh(android.graphics.Mesh mesh, android.graphics.BlendMode mode, android.graphics.Paint paint) {
+        if (!sMeshSaid) {
+            sMeshSaid = true;
+            android.util.Log.w("Canvas", "a android.graphics.Mesh is not drawn here (its AGSL program is not run): what it covers is left out (said once)");
+        }
+    }
     public void drawPatch(android.graphics.NinePatch p0, android.graphics.Rect p1, android.graphics.Paint p2) {}
     public void drawPatch(android.graphics.NinePatch p0, android.graphics.RectF p1, android.graphics.Paint p2) {}
     public void drawRegion(android.graphics.Region p0, android.graphics.Paint p1) {}

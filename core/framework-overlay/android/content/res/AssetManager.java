@@ -232,7 +232,11 @@ public final class AssetManager implements AutoCloseable {
         private static AssetFileDescriptor fdIn(int apk, String inApk) {
             long fdoff = megler.Native.apkFileFd(apk, inApk);
             if (fdoff == -1) return null;
-            return new AssetFileDescriptor(inApk, descriptor((int) (fdoff >>> 40)), fdoff & 0xFFFFFFFFFFL, megler.Native.apkFileLength(apk, inApk));
+            java.io.FileDescriptor fd = descriptor((int) (fdoff >>> 40));
+            long offset = fdoff & 0xFFFFFFFFFFL;
+            long length = offset == 0 ? megler.DescriptorStat.fileSize(fd) : -1;
+            if (length < 0) length = megler.Native.apkFileLength(apk, inApk);
+            return new AssetFileDescriptor(inApk, fd, offset, length);
         }
         java.util.List<String> list(String prefix) {
             String[] all = megler.Native.listApkFiles(apk, prefix);

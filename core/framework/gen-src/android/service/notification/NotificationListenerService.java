@@ -187,13 +187,13 @@ public abstract class NotificationListenerService extends android.app.Service {
     }
     public static class RankingMap implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.notification.NotificationListenerService.RankingMap.class);
         public RankingMap(android.service.notification.NotificationListenerService.Ranking[] p0) {}
         public int describeContents() { return 0; }
         public java.lang.String[] getOrderedKeys() { return (java.lang.String[]) meglerProps.get("OrderedKeys"); }
         public boolean getRanking(java.lang.String p0, android.service.notification.NotificationListenerService.Ranking p1) { return false; }
         public android.service.notification.NotificationListenerService.Ranking getRawRankingObject(java.lang.String p0) { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         RankingMap() { this((android.service.notification.NotificationListenerService.Ranking[]) null); }
     }
 }

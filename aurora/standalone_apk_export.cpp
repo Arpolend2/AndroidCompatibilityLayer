@@ -432,6 +432,26 @@ StandaloneApkExport::StandaloneApkExport(const QString &dataRoot, const QString 
 
 QString StandaloneApkExport::appsDir() const { return m_error.isEmpty() ? m_directory.path() : QString(); }
 
+bool StandaloneApkExport::hasPendingRequests()
+{
+    QMutexLocker lock(&m_mutex);
+    for (auto it = m_waitingForAcknowledgement.begin(); it != m_waitingForAcknowledgement.end();) {
+        const QString path = m_directory.path() + QStringLiteral("/installs/") + *it + QStringLiteral(".ack");
+        if (QFile::exists(path)) {
+            if (!QFile::remove(path)) {
+                qWarning("Could not remove APK handoff acknowledgement.");
+                ++it;
+                continue;
+            }
+            m_pendingRequests.remove(*it);
+            it = m_waitingForAcknowledgement.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return !m_pendingRequests.isEmpty();
+}
+
 void StandaloneApkExport::refreshLibrary()
 {
     if (m_libraryPending) return;
@@ -692,17 +712,14 @@ void StandaloneApkExport::processRequest(const QString &path, const QString &nam
         const QByteArray fingerprint = worker->fingerprint;
         worker->deleteLater();
         if (!error.isEmpty()) {
-            reportFailure(name, error);
+            finishRequest(name, false, error);
             QMutexLocker lock(&m_mutex);
             m_busy = false;
-            m_pendingRequests.remove(name);
             return;
         }
         const QString id = QFileInfo(output).fileName().mid(8, 32);
         new ResultWaiter(id, fingerprint, [this, name](bool success, const QString &message) {
-            reportResult(name, success, message);
-            QMutexLocker lock(&m_mutex);
-            m_pendingRequests.remove(name);
+            finishRequest(name, success, message);
         }, this);
         QMutexLocker lock(&m_mutex);
         m_busy = false;
@@ -710,12 +727,18 @@ void StandaloneApkExport::processRequest(const QString &path, const QString &nam
     worker->start();
 }
 
-void StandaloneApkExport::reportFailure(const QString &name, const QString &message)
+void StandaloneApkExport::finishRequest(const QString &name, bool success, const QString &message)
 {
-    reportResult(name, false, message);
+    const bool reported = reportResult(name, success, message);
+    QMutexLocker lock(&m_mutex);
+    if (m_launchMode == QueueLaunch) {
+        if (reported) m_waitingForAcknowledgement.insert(name);
+    } else {
+        m_pendingRequests.remove(name);
+    }
 }
 
-void StandaloneApkExport::reportResult(const QString &name, bool success, const QString &message)
+bool StandaloneApkExport::reportResult(const QString &name, bool success, const QString &message)
 {
     QString reason = message;
     reason.replace(QLatin1Char('\n'), QLatin1Char(' '));
@@ -723,6 +746,9 @@ void StandaloneApkExport::reportResult(const QString &name, bool success, const 
     reason.replace(QLatin1Char('\t'), QLatin1Char(' '));
     QSaveFile result(m_directory.path() + QStringLiteral("/installs/") + name + QStringLiteral(".txt"));
     const QByteArray contents = QByteArray(success ? "1\tinstalled\t" : "1\tfailed\t") + reason.toUtf8();
-    if (!result.open(QIODevice::WriteOnly) || result.write(contents) != contents.size() || !result.commit())
+    if (!result.open(QIODevice::WriteOnly) || result.write(contents) != contents.size() || !result.commit()) {
         qWarning("Could not report APK handoff failure: %s", qPrintable(result.errorString()));
+        return false;
+    }
+    return true;
 }

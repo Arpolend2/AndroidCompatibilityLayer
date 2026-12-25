@@ -28,13 +28,14 @@ static mg_jobj *addresses_of(const u64 *v, int n)
     return a;
 }
 
-/* state(): megler.h's MEGLER_BT_RADIO_* */
-N(Bt_state) { c->ret.i = mg_bluetooth_state(NULL, 0); }
-/* name(): the radio's name, the phone's */
+/* state(): megler.h's MEGLER_BT_RADIO_*, or -1 while the shell has not said (mg_bluetooth_state_soon) */
+N(Bt_state) { c->ret.i = mg_bluetooth_state_soon(); }
+/* name(): the radio's name, the phone's; null while the shell has not said what radio there is */
 N(Bt_name)
 {
     char name[128];
-    if (mg_bluetooth_state(name, sizeof(name)) == MEGLER_BT_RADIO_UNKNOWN) {
+    if (mg_bluetooth_state_soon() < 0 ||
+        mg_bluetooth_state(name, sizeof(name)) == MEGLER_BT_RADIO_UNKNOWN) {
         c->ret.l = NULL;
         return;
     }
@@ -67,6 +68,7 @@ N(Bt_pairingReply)
     mg_bluetooth_pairing_reply((u64)c->args[0].j, c->args[1].i, pin);
 }
 N(Bt_settings) { c->ret.z = mg_bluetooth_settings(); }
+N(Bt_power) { c->ret.z = mg_bluetooth_power(c->args[0].z != 0); }
 /* bondState(long address), addressType(long address), deviceName(long address) */
 N(Bt_bondState) { c->ret.i = mg_bluetooth_bond_state((u64)c->args[0].j); }
 N(Bt_addressType) { c->ret.i = mg_bluetooth_address_type((u64)c->args[0].j); }
@@ -149,6 +151,7 @@ static const mg_jhle k_bluetooth[] = {
     { "megler/Bluetooth", "bond", NULL, Bt_bond },
     { "megler/Bluetooth", "pairingReply", NULL, Bt_pairingReply },
     { "megler/Bluetooth", "settings", NULL, Bt_settings },
+    { "megler/Bluetooth", "power", NULL, Bt_power },
     { "megler/Bluetooth", "bondState", NULL, Bt_bondState },
     { "megler/Bluetooth", "addressType", NULL, Bt_addressType },
     { "megler/Bluetooth", "deviceName", NULL, Bt_deviceName },

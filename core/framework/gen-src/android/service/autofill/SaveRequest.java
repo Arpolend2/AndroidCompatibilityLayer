@@ -4,12 +4,12 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SaveRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.SaveRequest.class);
     public SaveRequest(java.util.ArrayList p0, android.os.Bundle p1, java.util.ArrayList p2) {}
     public int describeContents() { return 0; }
     public android.os.Bundle getClientState() { return (android.os.Bundle) meglerProps.get("ClientState"); }
     public java.util.List getDatasetIds() { return (meglerProps.get("DatasetIds") != null ? (java.util.List) meglerProps.get("DatasetIds") : new java.util.ArrayList()); }
     public java.util.List getFillContexts() { return (meglerProps.get("FillContexts") != null ? (java.util.List) meglerProps.get("FillContexts") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SaveRequest() { this((java.util.ArrayList) null, (android.os.Bundle) null, (java.util.ArrayList) null); }
 }

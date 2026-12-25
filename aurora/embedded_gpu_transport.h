@@ -61,6 +61,8 @@ public:
                         quint64 channel = 0, quint64 generation = 0);
     bool presentGbmTexture(GLuint texture, int width, int height, QString *error,
                            quint64 channel = 0, quint64 generation = 0);
+    static bool copySceneTextureToGbm(GLuint texture, int width, int height,
+                                      AuroraDmaBufFrame *frame, QString *error);
     static bool canExportDmaBuf(QString *error);
     static bool exportSceneFrame(const AuroraEglFrame &source, AuroraDmaBufFrame *frame, QString *error);
     static QStringList currentGpuCapabilities();

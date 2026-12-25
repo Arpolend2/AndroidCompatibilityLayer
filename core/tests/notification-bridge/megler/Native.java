@@ -7,9 +7,18 @@ public final class Native {
     public static String invalidatedTag;
     public static String tag, title, body;
     public static final java.util.Set<String> active = new java.util.HashSet<>();
+    public static final java.util.Set<String> tracked = new java.util.HashSet<>();
     public static final java.util.List<String> logMessages = new java.util.ArrayList<>();
     public static String packageName() { return "org.example.app"; }
     public static String dataDir() { return System.getProperty("java.io.tmpdir"); }
+    public static boolean installActivityBegin() { return true; }
+    public static boolean notificationTracked(String tag, int id, String title, String text,
+                                               int flags, int max, int progress, boolean indeterminate) {
+        String key = (tag == null ? "null:" : "tag:" + tag + ":") + id;
+        if ((flags & (2 | 32 | 64)) != 0 || max > 0 || indeterminate) tracked.add(key);
+        else tracked.remove(key);
+        return true;
+    }
     public static int[] battery() { return new int[8]; }
     public static String batteryTechnology() { return ""; }
     public static void log(int priority, String tag, String message) {
@@ -31,8 +40,8 @@ public final class Native {
         body = text;
         String key = (t == null ? "null:" : "tag:" + t + ":") + i;
         if (op == 1) active.add(key);
-        else if (op == 2) active.remove(key);
-        else if (op == 3) active.clear();
+        else if (op == 2) { active.remove(key); tracked.remove(key); }
+        else if (op == 3) { active.clear(); tracked.clear(); }
         return true;
     }
     public static boolean notificationClassified(String t, int i, String summary, String text,

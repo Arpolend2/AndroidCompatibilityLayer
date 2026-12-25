@@ -4,13 +4,13 @@ package android.adservices.adselection;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SignedContextualAds implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.adselection.SignedContextualAds.class);
     public int describeContents() { return 0; }
     public java.util.List getAdsWithBid() { return (meglerProps.get("AdsWithBid") != null ? (java.util.List) meglerProps.get("AdsWithBid") : new java.util.ArrayList()); }
     public android.adservices.common.AdTechIdentifier getBuyer() { return (android.adservices.common.AdTechIdentifier) meglerProps.get("Buyer"); }
     public android.net.Uri getDecisionLogicUri() { return (android.net.Uri) meglerProps.get("DecisionLogicUri"); }
     public byte[] getSignature() { return (byte[]) meglerProps.get("Signature"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SignedContextualAds() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

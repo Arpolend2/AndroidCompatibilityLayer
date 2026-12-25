@@ -4,7 +4,7 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class InlinePresentation implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.InlinePresentation.class);
     public InlinePresentation(android.app.slice.Slice p0, android.widget.inline.InlinePresentationSpec p1, boolean p2) {}
     public static android.service.autofill.InlinePresentation createTooltipPresentation(android.app.slice.Slice p0, android.widget.inline.InlinePresentationSpec p1) { return new InlinePresentation(); }
     public int describeContents() { return 0; }
@@ -12,6 +12,6 @@ public final class InlinePresentation implements android.os.Parcelable {
     public android.widget.inline.InlinePresentationSpec getInlinePresentationSpec() { return (android.widget.inline.InlinePresentationSpec) meglerProps.get("InlinePresentationSpec"); }
     public android.app.slice.Slice getSlice() { return (android.app.slice.Slice) meglerProps.get("Slice"); }
     public boolean isPinned() { return (meglerProps.get("Pinned") instanceof Boolean ? (Boolean) meglerProps.get("Pinned") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     InlinePresentation() { this((android.app.slice.Slice) null, (android.widget.inline.InlinePresentationSpec) null, (boolean) false); }
 }

@@ -4,7 +4,7 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class FillResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.FillResponse.class);
     public static final int FLAG_CREDENTIAL_MANAGER_RESPONSE = 8;
     public static final int FLAG_DELAY_FILL = 4;
     public static final int FLAG_DISABLE_ACTIVITY_ONLY = 2;
@@ -38,7 +38,7 @@ public final class FillResponse implements android.os.Parcelable {
     public android.service.autofill.UserData getUserData() { return (android.service.autofill.UserData) meglerProps.get("UserData"); }
     public void setRequestId(int p0) { meglerProps.put("RequestId", Integer.valueOf(p0)); }
     public boolean supportsInlineSuggestions() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected FillResponse() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

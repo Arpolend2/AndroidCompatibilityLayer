@@ -4,7 +4,7 @@ package android.app.usage;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UsageStats implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.usage.UsageStats.class);
     public android.util.SparseIntArray mActivities;
     public int mAppLaunchCount;
     public long mBeginTimeStamp;
@@ -41,7 +41,7 @@ public final class UsageStats implements android.os.Parcelable {
     public long getTotalTimeInForeground() { return (meglerProps.get("TotalTimeInForeground") instanceof Long ? (Long) meglerProps.get("TotalTimeInForeground") : 0L); }
     public long getTotalTimeVisible() { return (meglerProps.get("TotalTimeVisible") instanceof Long ? (Long) meglerProps.get("TotalTimeVisible") : 0L); }
     public void update(java.lang.String p0, long p1, int p2, int p3) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

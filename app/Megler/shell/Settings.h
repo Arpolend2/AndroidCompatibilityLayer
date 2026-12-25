@@ -55,6 +55,17 @@ constexpr const char* locationPlaceDefault = "55.751244,37.618423";
 /// as ru-RU or en-US; empty: the phone's, from Windows' settings.
 constexpr const char* localeTag = "megler.locale";
 
+/// The language of Megler's own screens (shell/Text.h, docs/I18N.md): a tag of one Megler's texts are in (en, ru, de, es,
+/// pt-BR, fr, vi, zh-CN); empty or "system": the first of Windows' preferred languages Megler has, else English. Read once a
+/// process, so a change counts from the next start. Not the language apps are told (localeTag).
+constexpr const char* uiLanguage = "megler.language";
+
+/// Graphics: which OpenGL ES an app draws with (shell/Graphics.h) -- "angle", ANGLE, OpenGL ES over Direct3D 11; "mesa",
+/// Mesa's freedreno, OpenGL ES on the phone's Adreno itself, experimental, which an app's own package carries only while the
+/// app goes by it (its package is made again when that changes). Empty: the package's default, ANGLE. Shown only where
+/// Megler's package carries Mesa (Windows 10 Mobile's).
+constexpr const char* gles = "megler.gles";
+
 /// Whether apps are told the phone is dark (Configuration.uiMode's night, player/PhoneState.h): "light", "dark", or
 /// empty: as Windows' theme is.
 constexpr const char* appTheme = "megler.appTheme";
@@ -66,6 +77,11 @@ constexpr const char* googleServices = "megler.googleServices";
 /// Megler's question at its first start (ui/GooglePlay.h): "yes", Google Play wanted -- Megler installs its Google Play
 /// services and Google Play Store, apps running with microG until then; "no", apps run with microG; empty: not asked.
 constexpr const char* googlePlay = "megler.googlePlay";
+
+/// Whether Megler has installed the Android Settings its package brings (ui/AndroidSettings.h): "installed" once it has, after
+/// which it is not installed again by itself (the user may have removed it); empty before.
+constexpr const char* androidSettings = "megler.androidSettings";
+
 
 /// The package volume Megler's apps' packages are kept on, one for them all (shell/AppPackage.h, appsStorage): its volume's
 /// name, "\\?\Volume{...}", as the user chose it before the first install where there is more than one -- a phone with a
@@ -89,6 +105,23 @@ constexpr const char* foldersNotNow = "megler.folders.notNow";
 /// Whether Megler asks GitHub for a newer Megler when it starts (ui/Ota.h): "off", only when asked (Settings' Check Now);
 /// anything else, at start, at most once in six hours.
 constexpr const char* otaAtStart = "megler.ota";
+
+/// Which apps Megler updates by itself at the first start of a new Megler (shell/AfterUpdate.h): "all", Update All; "listed",
+/// only those the testers' list Pictures\Megler\diag\update-after.txt names, the rest waiting for Update All. Empty: "listed"
+/// where the list is there, else "all".
+constexpr const char* afterUpdate = "megler.afterUpdate";
+
+/// What a Java app does while it is minimized, not closed, and unheard (player/AudioHost.h): "run", it keeps its sound
+/// output, which to Windows is an app playing, and so runs on there -- its messages arrive, its downloads go on, and the
+/// battery is used until the app is closed; "rest", the output is let go of once the app has been unheard for ten
+/// seconds, and Windows suspends the app until it is opened again. Empty: "run". An app that is heard, music playing,
+/// goes on with either, and an app that has ended runs on with neither.
+constexpr const char* background = "megler.background";
+
+/// After how many minutes without a touch Megler's own screens give way to its screen saver while Megler keeps the display
+/// on (ui/ScreenSaver.h): "1", "2", "5", "10", or "off". Empty: 2 (shell/ScreenSaver.h, minutesOf). Megler's alone; an
+/// app's own package goes by it too.
+constexpr const char* screenSaver = "megler.screenSaver";
 
 } // namespace megler::app::settings
 

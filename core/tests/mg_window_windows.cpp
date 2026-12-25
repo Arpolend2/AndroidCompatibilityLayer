@@ -111,8 +111,12 @@ int mg_window_windows_run(void (*line)(const char* text, void* user), int* check
             checkFirst(check, *window, WindowHost::Way::gpu, 64, 48, true, S_OK);
             check(told->times == 1 && told->thread == self, "the player was not told once, on the thread the picture came on");
             check(mg_shell_said("window: the app's first picture, 64x48, came ") == 1 &&
+#if MG_MOBILE_GRAPHICS
                       mg_shell_said("ms after Play: the views drawn on the graphics processor into the window's texture, copied to the swap chain; Present put it "
                                     "on the screen") == 1,
+#else
+                      mg_shell_said("ms after Play: the views drawn on the graphics processor into the window's texture, copied to the swap chain; Present accepted the frame") == 1,
+#endif
                   "the log does not say how the first picture came");
             // The next: straight into the swap chain's buffer, counted; the first kept as it was, the player not told again.
             h->draw_color(h->user, cv, 0xFF993366u, MEGLER_GFX_BLEND_SRC);
@@ -130,6 +134,56 @@ int mg_window_windows_run(void (*line)(const char* text, void* user), int* check
         }
         h->canvas_free(h->user, cv);
         gfx.setWindow(GfxHost::Window());
+    }
+
+    // The views' device lost under the window and made again (GfxHost.h, "A lost device"): once GfxHost draws on a new
+    // device, the swap chain goes on it and the views are shown from there; while it is lost, the pictures come through the
+    // memory onto a device of the window's own, and once a new one is made the swap chain goes back on GfxHost's -- not left
+    // on the window's own, every picture through the memory, as for the 30 minutes of TikTok Lite after its device was lost
+    // on an HP Elite x3 (0.1.0.933).
+    {
+        check.what = "the views' device lost and made again";
+        line("  a Java app's views drawn on the graphics processor, its device lost and made again, with no panel", nullptr);
+        if (!gfx.device()) {
+            line("  (no graphics processor here for Direct2D: a lost device is not tried)", nullptr);
+        } else {
+            auto window = std::make_unique<WindowHost>(nullptr, 64, 48);
+            gfx.setWindow(window->gfxWindow());
+            const megler_window_host cb = window->callbacks();
+            std::vector<uint32_t> memory(size_t(64) * 48, 0);
+            void* cv = h->canvas_new(h->user, memory.data(), 64, 48, 64 * 4);
+            // (A loss in a row after the first waits 300 ms here, the time the pictures take the memory's way below.)
+            gfx.setRecoveryDelays(300);
+            h->draw_color(h->user, cv, 0xFF336699u, MEGLER_GFX_BLEND_SRC);
+            check(h->present(h->user, cv, 0, 0, 64, 48), "the views were not shown from the canvas before the loss");
+            const unsigned first = gfx.deviceGeneration();
+            // Lost, and made again at once at the next call: the swap chain goes on the new device.
+            gfx.loseDevice();
+            h->draw_color(h->user, cv, 0xFF993366u, MEGLER_GFX_BLEND_SRC);
+            check(gfx.deviceGeneration() == first + 1 && gfx.device(), "no new device was made at the canvas's next call");
+            const uint32_t before = window->presented();
+            check(h->present(h->user, cv, 0, 0, 64, 48) && window->presented() == before + 1, "the views were not shown from the canvas on the new device");
+            check(mg_shell_said("window: the app's views are drawn on a new device of the graphics processor's") == 1,
+                  "the log does not say the swap chain went on the new device");
+            // Lost again soon after: a new one only after a wait, the pictures through the memory meanwhile, on the window's own device.
+            gfx.loseDevice();
+            h->draw_color(h->user, cv, 0xFF00C000u, MEGLER_GFX_BLEND_SRC);
+            check(!gfx.device() && !h->present(h->user, cv, 0, 0, 64, 48), "the canvas was shown from the graphics processor while its device was lost");
+            h->flush(h->user, cv);
+            cb.present_pixels(cb.user, memory.data(), 64, 48, 64 * 4);
+            check(window->presented() == before + 2 && mg_shell_said("window: a Java app's pictures: a Direct3D device of the shell's own") >= 1,
+                  "the picture through the memory was not shown on a device of the window's own");
+            // The wait over, the next call makes the device again: the swap chain goes back on it, the views shown from there.
+            Sleep(400);
+            h->draw_color(h->user, cv, 0xFF3366C0u, MEGLER_GFX_BLEND_SRC);
+            check(gfx.deviceGeneration() == first + 2 && gfx.device(), "no new device was made after the wait");
+            check(h->present(h->user, cv, 0, 0, 64, 48) && window->presented() == before + 3, "the views were not shown from the canvas on the third device");
+            check(mg_shell_said("window: the app's views are drawn on the graphics processor again: the swap chain goes back on that device") == 1,
+                  "the log does not say the swap chain went back on GfxHost's device");
+            h->canvas_free(h->user, cv);
+            gfx.setWindow(GfxHost::Window());
+            gfx.setRecoveryDelays(1000);
+        }
     }
 
     // The views drawn in memory: present_pixels, then a part of them (present_pixels_part).

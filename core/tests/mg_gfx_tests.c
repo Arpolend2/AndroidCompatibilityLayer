@@ -319,6 +319,27 @@ static void test_matrix_and_clip(void)
     CHECK_HEX(at(&b, 9, 2), 0u);
     CHECK_HEX(at(&b, 4, 4), 0xFFFF0000u);
     CHECK_HEX(at(&b, 5, 4), 0u);
+    {
+        float tri[] = { MEGLER_GFX_PATH_MOVE, 2, 2, MEGLER_GFX_PATH_LINE, 10, 2, MEGLER_GFX_PATH_LINE, 2, 6, MEGLER_GFX_PATH_CLOSE };
+        float src[] = { 0, 0, 1, 1 }, dst[] = { 0, 0, 16, 16 };
+        uint32_t pixel = 0xFFFF0000u;
+        megler_gfx_image image = { 0 };
+        int kind;
+        image.pixels = &pixel;
+        image.width = image.height = 1;
+        image.stride = 4;
+        for (kind = 0; kind < 2; kind++) {
+            erase(&b);
+            H->save(H->user, b.cv);
+            H->clip_path(H->user, b.cv, tri, (int)MG_COUNT(tri), MEGLER_GFX_WINDING, MEGLER_GFX_CLIP_INTERSECT);
+            if (kind == 0) H->draw_rect(H->user, b.cv, 0, 0, 16, 16, &red, NULL);
+            else H->draw_bitmap(H->user, b.cv, &image, src, dst, &red);
+            H->restore(H->user, b.cv);
+            CHECK_INT(covered(&b), 16);
+            CHECK_HEX(at(&b, 4, 4), 0xFFFF0000u);
+            CHECK_HEX(at(&b, 5, 4), 0u);
+        }
+    }
     bitmap_done(&b);
 }
 

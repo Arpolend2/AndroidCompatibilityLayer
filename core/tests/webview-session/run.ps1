@@ -44,10 +44,14 @@ try {
         'android\graphics\drawable\VectorDrawable') | ForEach-Object { Join-Path $src "$_.java" }
     & $javac -source 8 -target 8 -encoding UTF-8 -cp $FrameworkClasses -d $api @shared @sources `
         (Join-Path $root 'core\tests\aurora-widget-style\stubs\megler\Native.java') `
+        (Join-Path $PSScriptRoot 'scope-host\android\app\ActivityThread.java') `
         (Join-Path $PSScriptRoot 'org\chromium\support_lib_boundary\WebMessageListenerBoundaryInterface.java') `
-        (Join-Path $PSScriptRoot 'AuroraWebViewProviderTest.java')
+        (Join-Path $PSScriptRoot 'AuroraWebViewProviderTest.java') `
+        (Join-Path $PSScriptRoot 'WebViewSceneMarkerTest.java')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $javac -source 8 -target 8 -d $api (Join-Path $root 'core\tests\aurora-widget-style\stubs\megler\Gfx.java')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $java -cp "$api;$FrameworkClasses" android.graphics.WebViewSceneMarkerTest
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $java -cp "$api;$FrameworkClasses" android.webkit.AuroraWebViewProviderTest
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

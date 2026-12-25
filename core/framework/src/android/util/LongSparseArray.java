@@ -29,8 +29,13 @@ public class LongSparseArray<E> implements Cloneable {
         System.arraycopy(k, i, k, i + 1, n - i); System.arraycopy(v, i, v, i + 1, n - i);
         k[i] = key; v[i] = value; n++;
     }
-    public void append(long key, E value) { put(key, value); }
-    public void delete(long key) { int i = find(key); if (i >= 0) removeAt(i); }
+    public void append(long key, E value) {
+        if (n != 0 && key <= k[n - 1]) { put(key, value); return; }
+        if (garbage && n >= k.length) compact();
+        if (n == k.length) { k = java.util.Arrays.copyOf(k, n * 2); v = java.util.Arrays.copyOf(v, n * 2); }
+        k[n] = key; v[n] = value; n++;
+    }
+    public void delete(long key) { int i = find(key); if (i >= 0 && v[i] != DELETED) { v[i] = DELETED; garbage = true; } }
     public void remove(long key) { delete(key); }
     public void removeAt(int i) {
         checkIndex(i);

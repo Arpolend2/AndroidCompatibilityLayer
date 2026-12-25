@@ -14,8 +14,79 @@
 #include <QSet>
 #include <QTimer>
 #include <QVariantMap>
+#include <QSGFlatColorMaterial>
+#include <QSGGeometryNode>
+#include <QtGui/private/qtriangulator_p.h>
 #include <qqml.h>
 #include <cmath>
+
+PreviewSceneClipMask::PreviewSceneClipMask(QQuickItem *parent) : QQuickItem(parent)
+{
+    setFlag(ItemHasContents, true);
+}
+
+QVariant PreviewSceneClipMask::path() const
+{
+    return QVariant::fromValue(m_path);
+}
+
+void PreviewSceneClipMask::setPath(const QVariant &path)
+{
+    const QPainterPath next = path.value<QPainterPath>();
+    if (previewSceneSameClipPath(m_path, next)) return;
+    m_path = next;
+    update();
+    emit pathChanged();
+}
+
+void PreviewSceneClipMask::setDrawMask(bool draw)
+{
+    if (m_drawMask == draw) return;
+    m_drawMask = draw;
+    update();
+    emit drawMaskChanged();
+}
+
+bool PreviewSceneClipMask::contains(const QPointF &point) const
+{
+    return QQuickItem::contains(point) && (m_path.isEmpty() || m_path.contains(point));
+}
+
+QSGNode *PreviewSceneClipMask::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+{
+    if (!m_drawMask || m_path.isEmpty()) {
+        delete oldNode;
+        return nullptr;
+    }
+    QSGGeometryNode *node = static_cast<QSGGeometryNode *>(oldNode);
+    if (!node) {
+        node = new QSGGeometryNode;
+        node->setGeometry(new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 0));
+        node->setFlag(QSGNode::OwnsGeometry);
+        QSGFlatColorMaterial *material = new QSGFlatColorMaterial;
+        material->setColor(Qt::white);
+        node->setMaterial(material);
+        node->setFlag(QSGNode::OwnsMaterial);
+    }
+    const QTriangleSet triangles = qTriangulate(m_path);
+    QSGGeometry *geometry = node->geometry();
+    geometry->setDrawingMode(GL_TRIANGLES);
+    geometry->allocate(triangles.indices.size());
+    QSGGeometry::Point2D *vertices = geometry->vertexDataAsPoint2D();
+    for (int i = 0; i < triangles.indices.size(); ++i) {
+        const quint32 index = triangles.indices.type() == QVertexIndexVector::UnsignedInt
+            ? static_cast<const quint32 *>(triangles.indices.data())[i]
+            : static_cast<const quint16 *>(triangles.indices.data())[i];
+        if (index >= quint32(triangles.vertices.size() / 2)) {
+            geometry->allocate(0);
+            qWarning("Native scene SurfaceView: invalid control clip geometry");
+            break;
+        }
+        vertices[i].set(float(triangles.vertices.at(index * 2)), float(triangles.vertices.at(index * 2 + 1)));
+    }
+    node->markDirty(QSGNode::DirtyGeometry);
+    return node;
+}
 
 namespace {
 
@@ -53,6 +124,17 @@ QVariantMap controlData(const PreviewSceneCommand &command)
     data.insert(QStringLiteral("semanticViewId"), command.semanticViewId);
     data.insert(QStringLiteral("semanticOccurrence"), command.semanticOccurrence);
     return data;
+}
+
+bool sameControlData(const QVariantMap &left, const QVariantMap &right)
+{
+    QVariantMap a = left;
+    QVariantMap b = right;
+    const QVariant leftPath = a.take(QStringLiteral("clipPath"));
+    const QVariant rightPath = b.take(QStringLiteral("clipPath"));
+    return leftPath.isValid() == rightPath.isValid() &&
+        (!leftPath.isValid() || previewSceneSameClipPath(leftPath.value<QPainterPath>(), rightPath.value<QPainterPath>())) &&
+        a == b;
 }
 
 QVariantMap textData(const PreviewSceneCommand &command, const QString &fontFamily, bool semanticEligible)
@@ -648,12 +730,22 @@ void PreviewSceneComposition::updateFrame()
         PreviewSceneCommand fallback;
         const bool hasFallback = colorFallback(command, &fallback);
         QVariantMap data = controlData(command);
+        data.insert(QStringLiteral("complexClip"), !command.clipPath.isEmpty());
+        data.insert(QStringLiteral("clipPath"), QVariant::fromValue(
+            QTransform::fromTranslate(-command.clip.x(), -command.clip.y()).map(command.clipPath)));
+        if (!command.clipPath.isEmpty()) {
+            static bool clipLogged = false;
+            if (!clipLogged) {
+                clipLogged = true;
+                qInfo("Native scene SurfaceView: GPU control clip requested");
+            }
+        }
         if (command.controlKind == MEGLER_GFX_CONTROL_WEBVIEW) {
             const int webViewId = command.controlFlags;
             data.insert(QStringLiteral("webViewItem"),
                         QVariant::fromValue(static_cast<QObject *>(m_webViewItems.value(webViewId).data())));
         }
-        if (slot.item && slot.controlData != data) {
+        if (slot.item && !sameControlData(slot.controlData, data)) {
             if (!slot.item->setProperty("command", data)) {
                 qWarning("Native scene control has no command property");
                 if (hasFallback || command.hasRecordedFallback) {

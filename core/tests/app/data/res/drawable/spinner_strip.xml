@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Main's step "animated-rotate": what res/drawable/spinner_layers.xml turns, a red strip along the top quarter of its
+     bounds (the bottom three quarters inset away), so that a turn of 90 degrees round the middle puts it along the right. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetBottom="30px">
+    <shape android:shape="rectangle">
+        <solid android:color="#FFFF0000" />
+    </shape>
+</inset>

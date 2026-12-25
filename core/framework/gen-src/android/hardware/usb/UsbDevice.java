@@ -4,7 +4,7 @@ package android.hardware.usb;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class UsbDevice implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.usb.UsbDevice.class);
     public static int getDeviceId(java.lang.String p0) { return 0; }
     public static java.lang.String getDeviceName(int p0) { return null; }
     public int describeContents() { return 0; }
@@ -28,7 +28,7 @@ public class UsbDevice implements android.os.Parcelable {
     public java.lang.String getSerialNumber() { return (java.lang.String) meglerProps.get("SerialNumber"); }
     public int getVendorId() { return (meglerProps.get("VendorId") instanceof Integer ? (Integer) meglerProps.get("VendorId") : 0); }
     public java.lang.String getVersion() { return (java.lang.String) meglerProps.get("Version"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected UsbDevice() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

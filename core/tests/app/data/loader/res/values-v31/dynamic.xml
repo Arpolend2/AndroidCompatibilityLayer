@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- values/dynamic.xml says what these are for. -->
+<resources>
+    <color name="loader_dynamic">@android:color/holo_purple</color>
+    <color name="loader_plain">@android:color/holo_orange_dark</color>
+    <style name="loader_palette">
+        <item name="android:colorAccent">@android:color/holo_purple</item>
+    </style>
+    <color name="loader_ref">@android:color/holo_purple</color>
+    <style name="loader_overlay">
+        <item name="android:colorAccent">@color/loader_ref</item>
+    </style>
+</resources>

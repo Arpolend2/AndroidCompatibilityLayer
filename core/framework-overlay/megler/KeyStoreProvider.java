@@ -1,8 +1,9 @@
 // Overlay of core/framework/src/megler/KeyStoreProvider.java (tools/build-framework.sh).
 // It differs in how the keys are kept (each by its algorithm and encoding, not serialized objects: see "the keys" below), in
-// whose they are (Google Play services' are one store in their shared data, whichever process asks: see "Whose keys"), and
-// in PairGen.generateKeyPair, which takes the generator of another provider from that provider's service
-// instead of KeyPairGenerator.getInstance(algorithm, provider), and initialises it with a SecureRandom of its own.
+// whose they are (Google Play services' are one store in their shared data, whichever process asks: see "Whose keys"; and
+// their key set whose key is in no store is removed: see lost), and in PairGen.generateKeyPair, which takes the generator of
+// another provider from that provider's service instead of KeyPairGenerator.getInstance(algorithm, provider), and initialises
+// it with a SecureRandom of its own.
 //
 // Why. KeyPairGenerator.getInstance(algorithm, provider) refuses the system's BouncyCastle for RSA and EC
 // (sun.security.jca.Providers.checkBouncyCastleDeprecation: Android 9 turns away apps that name "BC" themselves, and
@@ -11,8 +12,7 @@
 // MX Player's Amazon sign-in storage (com.amazon.identity.auth.device, LocalDataStorageV2RSAKeyPairManager) three times a
 // start. The check is for apps that ask for BouncyCastle by name; here it is the platform's own key store using it, as
 // Android's AndroidKeyStore uses its keymaster. And in the certificates of its key pairs (X.509, self-signed, as Android's:
-// see selfSigned) and in a pair asked for with an attestation challenge (opt-in external signer: see KeyboxAttestation). Everything else is
-// the original's, unchanged.
+// see selfSigned). A pair requested with an attestation challenge is refused without a platform attestation service.
 package megler;
 
 import java.io.*;
@@ -42,6 +42,33 @@ public final class KeyStoreProvider extends Provider {
         for (String a : new String[] { "AES", "HmacSHA1", "HmacSHA224", "HmacSHA256", "HmacSHA384", "HmacSHA512", "DESede" }) put("KeyGenerator." + a, SecretGen.class.getName() + "$" + a.replace("Hmac", "H"));
         put("KeyPairGenerator.RSA", PairGen.class.getName() + "$RSA");
         put("KeyPairGenerator.EC", PairGen.class.getName() + "$EC");
+        put("KeyFactory.RSA", PairFactory.class.getName());
+        put("KeyFactory.EC", PairFactory.class.getName());
+        for (String a : new String[] { "AES", "DESede", "HmacSHA1", "HmacSHA224", "HmacSHA256", "HmacSHA384", "HmacSHA512" }) put("SecretKeyFactory." + a, SecretFactory.class.getName());
+    }
+
+    /*
+     * A pair asked for with an attestation challenge and refused (PairGen.generateKeyPair), said in the log once an alias: by
+     * whom, for what. Apps wrap the refusal in errors of their own and log nothing: Sberbank Online's SberPay SDK makes its key
+     * with a challenge from its server and sends the certificate back; refused, it is the SDK's KEYSTORE_ERROR, and the app
+     * says only that the card could not be connected to SberPay.
+     */
+    private static final Set<String> sAttestationSaid = new HashSet<>();
+    static void saidAttestationRefused(String algorithm, String alias) {
+        synchronized (sAttestationSaid) {
+            if (!sAttestationSaid.add(String.valueOf(alias))) return;
+        }
+        // (the caller: the frame after KeyPairGenerator's own)
+        String by = "?";
+        boolean generator = false;
+        for (StackTraceElement e : new Throwable().getStackTrace()) {
+            boolean jca = e.getClassName().startsWith("java.security.");
+            if (generator && !jca) { by = e.getClassName() + "." + e.getMethodName(); break; }
+            generator |= jca;
+        }
+        android.util.Log.i("Megler", "keystore: an " + algorithm + " key pair with an attestation challenge (Android's key attestation, a certificate"
+            + " chain from the phone's secure hardware to Google's root) asked for by " + by + ", alias " + alias + ": refused, as by a phone"
+            + " whose keymaster cannot attest (KM_ERROR_UNIMPLEMENTED); there is no such hardware here");
     }
 
     private static boolean sInstalled;
@@ -478,7 +505,37 @@ public final class KeyStoreProvider extends Provider {
         });
     }
 
-    static synchronized Entry entry(String alias, boolean taken) { return find(view(), alias, taken); }
+    static synchronized Entry entry(String alias, boolean taken) {
+        View v = view();
+        Entry e = find(v, alias, taken);
+        if (e == null && taken && v.main.shared) lost(v.main, alias);
+        return e;
+    }
+
+    /*
+     * A key Google Play services take (getKey) that is in no store they read, and the Tink key set it encrypted, kept in their
+     * preferences under the key's alias as their mobstore keeps it (shared_prefs/mobstore_encrypt.xml): the key set is
+     * removed, so that they make the key and the key set again, as they do on a phone where neither is there yet.
+     *
+     * Android has no such state: an app's keys go only with its data. Megler before 0.1.0.734 kept their keys in the store of
+     * whichever app's process made them; the key set they made so in their shared data is unreadable everywhere else, and
+     * for good where that app is gone, was cleared, or never runs a Megler that copies its key to the imports (an app's
+     * package of an older Megler). Every app hosting them then failed at each use of their storage: "Keystore cannot load the
+     * key with ID: mobstore_encrypt", then "Failed to initialize encryption" (issue #21: the GitHub app and Via on a PC; seven
+     * times a run in each of five apps on a Lumia 650 with 734). Tink reads the key set first and asks for the key after, so
+     * that use still fails; the next one starts afresh. What the old key set encrypted cannot be read with or without it.
+     * Once a process for an alias; nothing is removed where there is no such file, and an alias that is no file name is left.
+     */
+    private static final HashSet<String> sLost = new HashSet<>();
+    private static void lost(Box main, String alias) {
+        if (!alias.matches("[A-Za-z0-9_][A-Za-z0-9_.-]*") || !sLost.add(alias)) return;
+        File keySet = new File(new File(main.file.getParentFile(), "shared_prefs"), alias + ".xml");
+        if (!keySet.isFile()) return;
+        if (keySet.delete())
+            android.util.Log.w("Megler", "AndroidKeyStore: Google Play services' key " + alias + " is in no store they read (made in another app's process"
+                    + " by a Megler before 0.1.0.734): its key set " + keySet + " is removed, and they make both again");
+        else android.util.Log.w("Megler", "AndroidKeyStore: Google Play services' key " + alias + " is in no store they read, and its key set " + keySet + " could not be removed");
+    }
 
     private static ArrayList<String> aliases(View v) {
         LinkedHashSet<String> all = new LinkedHashSet<>(keys(v.main).keySet());
@@ -641,7 +698,6 @@ public final class KeyStoreProvider extends Provider {
     public static final class Store extends KeyStoreSpi {
         @Override public Key engineGetKey(String alias, char[] password) { Entry e = entry(alias, true); return e == null ? null : e.secretOrPrivate; }
         @Override public Certificate[] engineGetCertificateChain(String alias) {
-            if (IntegrityProfile.blocksCertificateChain()) throw new UnsupportedOperationException();
             Certificate[] c = certificates(alias);
             return c == null ? null : c.clone();
         }
@@ -735,10 +791,7 @@ public final class KeyStoreProvider extends Provider {
         }
         @Override public KeyPair generateKeyPair() {
             boolean challenged = mKeySpec != null && mKeySpec.getAttestationChallenge() != null;
-            if (challenged && Native.flag("trace-attestation"))
-                android.util.Log.i("KeyboxAttestation", "Requested " + mAlgorithm + "; challenge bytes "
-                        + mKeySpec.getAttestationChallenge().length + "; keybox mode " + KeyboxAttestation.enabled());
-            if (challenged && !KeyboxAttestation.enabled()) {
+            if (challenged) {
                 // Android's key store attests a pair made with a challenge: its keymaster signs the pair's certificate, in a chain up to
                 // Google's root. There is no keymaster here, so the answer is a device's whose keymaster cannot attest
                 // (AndroidKeyStoreKeyPairGeneratorSpi): ProviderException, and nothing under the alias. Google Play services' device
@@ -748,6 +801,7 @@ public final class KeyStoreProvider extends Provider {
                 // Keep any earlier key under this alias: a failed generation must not delete it.
                 // Keymaster's KM_ERROR_UNIMPLEMENTED (-100), also returned by Android devices without
                 // attestation. Callers distinguish this from a provider failure with no cause.
+                saidAttestationRefused(mAlgorithm, mAlias);
                 throw new ProviderException("Failed to generate key pair.",
                         new android.security.KeyStoreException(-100, "Not implemented"));
             }
@@ -766,15 +820,12 @@ public final class KeyStoreProvider extends Provider {
                 if (mSpec != null) g.initialize(mSpec, random);
                 else if ("EC".equals(mAlgorithm)) g.initialize(new ECGenParameterSpec(mSize == 384 ? "secp384r1" : mSize == 521 ? "secp521r1" : "secp256r1"), random);
                 else g.initialize(new RSAKeyGenParameterSpec(mSize, RSAKeyGenParameterSpec.F4), random);
-                KeyboxAttestation.Issuer issuer = challenged ? KeyboxAttestation.issuer(mKeySpec, mAlgorithm) : null;
                 KeyPair kp = g.generateKeyPair();
                 if (mAlias != null) {
                     Entry e = new Entry();
                     e.secretOrPrivate = kp.getPrivate();
                     e.publicKey = kp.getPublic();
-                    if (issuer != null) {
-                        e.chain = KeyboxAttestation.chain(kp.getPublic(), mKeySpec, issuer);
-                    } else try {
+                    try {
                         e.chain = new byte[][] { selfSigned(kp.getPublic(), kp.getPrivate(), mKeySpec) };
                     } catch (GeneralSecurityException | RuntimeException x) {
                         android.util.Log.w("Megler", "AndroidKeyStore: no certificate for " + mAlias + ": " + x);
@@ -788,6 +839,135 @@ public final class KeyStoreProvider extends Provider {
         }
         public static final class RSA extends PairGen { public RSA() { super("RSA"); } }
         public static final class EC extends PairGen { public EC() { super("EC"); } }
+    }
+
+    /*
+     * What the key store says of its keys: KeyFactory.getInstance("RSA" or "EC", "AndroidKeyStore") and
+     * SecretKeyFactory.getInstance(algorithm, "AndroidKeyStore"), each getKeySpec(key, KeyInfo.class), as Android's
+     * AndroidKeyStoreKeyFactorySpi and AndroidKeyStoreSecretKeyFactorySpi answer them. Apps ask it of the key they just made, to
+     * learn whether it is inside secure hardware: Microsoft's sign-in library in Outlook and Home Assistant got "no such
+     * algorithm: RSA for provider AndroidKeyStore" (GitHub issues #46, #56), there being no such factory here. Keys here are
+     * ordinary ones in the app's container, so the answer is a device's whose keys are kept in software (SECURITY_LEVEL_SOFTWARE,
+     * not inside secure hardware), usable for every purpose, digest, padding and block mode their algorithm has, since nothing here
+     * keeps them from it. As on Android, no key material is given out of a private or secret key (PKCS8EncodedKeySpec,
+     * SecretKeySpec), a public key gives its encodings, and no key is made or imported through a factory: a key that is in no
+     * entry of the store is refused.
+     */
+    /** The alias whose entry holds the key (its private or secret key; its public key where `pub`), as the view has it; null where none does. */
+    static synchronized String aliasHolding(Key key, boolean pub) {
+        byte[] encoded = key.getEncoded();
+        View v = view();
+        for (String alias : aliases(v)) {
+            Entry e = find(v, alias, false);
+            Key k = e == null ? null : pub ? e.publicKey : e.secretOrPrivate;
+            if (k != null && (k == key || (encoded != null && Arrays.equals(encoded, k.getEncoded())))) return alias;
+        }
+        return null;
+    }
+
+    private static final String[] ALL_DIGESTS = { "NONE", "MD5", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512" };
+
+    /** The KeyInfo of the key under an alias: kept in software, every purpose, digest, padding and block mode of its algorithm. */
+    static android.security.keystore.KeyInfo keyInfo(String alias, Key key) {
+        String[] none = {}, encryption = none, signature = none, digests = none, modes = none;
+        int size, purposes;
+        byte[] encoded = key.getEncoded();
+        String algorithm = key.getAlgorithm();
+        if (key instanceof java.security.interfaces.RSAKey) {
+            size = ((java.security.interfaces.RSAKey) key).getModulus().bitLength();
+            purposes = android.security.keystore.KeyProperties.PURPOSE_ENCRYPT | android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+                    | android.security.keystore.KeyProperties.PURPOSE_SIGN | android.security.keystore.KeyProperties.PURPOSE_VERIFY;
+            encryption = new String[] { "NoPadding", "PKCS1Padding", "OAEPPadding" };
+            signature = new String[] { "PKCS1", "PSS" };
+            digests = ALL_DIGESTS;
+            modes = new String[] { "ECB" };
+        } else if (key instanceof java.security.interfaces.ECKey) {
+            size = ((java.security.interfaces.ECKey) key).getParams().getCurve().getField().getFieldSize();
+            purposes = android.security.keystore.KeyProperties.PURPOSE_SIGN | android.security.keystore.KeyProperties.PURPOSE_VERIFY;
+            digests = ALL_DIGESTS;
+        } else if (algorithm != null && algorithm.startsWith("Hmac")) {
+            size = encoded == null ? 0 : encoded.length * 8;
+            purposes = android.security.keystore.KeyProperties.PURPOSE_SIGN | android.security.keystore.KeyProperties.PURPOSE_VERIFY;
+            digests = new String[] { algorithm.substring(4).replace("SHA", "SHA-") };
+        } else {
+            boolean des = "DESede".equalsIgnoreCase(algorithm);
+            size = des ? 168 : encoded == null ? 0 : encoded.length * 8;
+            purposes = android.security.keystore.KeyProperties.PURPOSE_ENCRYPT | android.security.keystore.KeyProperties.PURPOSE_DECRYPT;
+            encryption = new String[] { "NoPadding", "PKCS7Padding" };
+            modes = des ? new String[] { "ECB", "CBC" } : new String[] { "ECB", "CBC", "CTR", "GCM" };
+        }
+        return new android.security.keystore.KeyInfo(alias, false, android.security.keystore.KeyProperties.ORIGIN_GENERATED, size, null, null, null,
+                purposes, encryption, signature, digests, modes, false, 0, 0, false, false, false, false, false, false,
+                android.security.keystore.KeyProperties.SECURITY_LEVEL_SOFTWARE, -1);
+    }
+
+    /** KeyFactory "RSA" and "EC" of the key store (Android's AndroidKeyStoreKeyFactorySpi). */
+    public static final class PairFactory extends java.security.KeyFactorySpi {
+        @SuppressWarnings("unchecked")
+        @Override protected <T extends java.security.spec.KeySpec> T engineGetKeySpec(Key key, Class<T> spec) throws java.security.spec.InvalidKeySpecException {
+            if (key == null) throw new java.security.spec.InvalidKeySpecException("key == null");
+            boolean pub = key instanceof PublicKey;
+            String alias = (pub || key instanceof PrivateKey) ? aliasHolding(key, pub) : null;
+            if (alias == null)
+                throw new java.security.spec.InvalidKeySpecException("Unsupported key type: " + key.getClass().getName() + ". This KeyFactory supports only Android Keystore asymmetric keys");
+            if (spec == null) throw new java.security.spec.InvalidKeySpecException("keySpecClass == null");
+            if (android.security.keystore.KeyInfo.class.equals(spec)) {
+                if (pub) throw new java.security.spec.InvalidKeySpecException("Unsupported key type: " + key.getClass().getName() + ". KeyInfo can be obtained only for Android Keystore private keys");
+                return (T) keyInfo(alias, key);
+            }
+            if (java.security.spec.X509EncodedKeySpec.class.equals(spec)) {
+                if (!pub) throw new java.security.spec.InvalidKeySpecException("Unsupported key type: " + key.getClass().getName() + ". X509EncodedKeySpec can be obtained only for Android Keystore public keys");
+                return (T) new java.security.spec.X509EncodedKeySpec(key.getEncoded());
+            }
+            if (java.security.spec.PKCS8EncodedKeySpec.class.equals(spec)) {
+                if (!pub) throw new java.security.spec.InvalidKeySpecException("Key material export of Android Keystore private keys is not supported");
+                throw new java.security.spec.InvalidKeySpecException("Cannot export key material of public key in PKCS#8 format. Only X.509 format (X509EncodedKeySpec) supported for public keys.");
+            }
+            if (java.security.spec.RSAPublicKeySpec.class.equals(spec) && key instanceof java.security.interfaces.RSAPublicKey) {
+                java.security.interfaces.RSAPublicKey rsa = (java.security.interfaces.RSAPublicKey) key;
+                return (T) new java.security.spec.RSAPublicKeySpec(rsa.getModulus(), rsa.getPublicExponent());
+            }
+            if (java.security.spec.ECPublicKeySpec.class.equals(spec) && key instanceof java.security.interfaces.ECPublicKey) {
+                java.security.interfaces.ECPublicKey ec = (java.security.interfaces.ECPublicKey) key;
+                return (T) new java.security.spec.ECPublicKeySpec(ec.getW(), ec.getParams());
+            }
+            throw new java.security.spec.InvalidKeySpecException("Unsupported key spec: " + spec.getName());
+        }
+        @Override protected PrivateKey engineGeneratePrivate(java.security.spec.KeySpec spec) throws java.security.spec.InvalidKeySpecException {
+            throw new java.security.spec.InvalidKeySpecException("To generate a key pair in Android Keystore, use KeyPairGenerator initialized with "
+                    + android.security.keystore.KeyGenParameterSpec.class.getName());
+        }
+        @Override protected PublicKey engineGeneratePublic(java.security.spec.KeySpec spec) throws java.security.spec.InvalidKeySpecException {
+            throw new java.security.spec.InvalidKeySpecException("To generate a key pair in Android Keystore, use KeyPairGenerator initialized with "
+                    + android.security.keystore.KeyGenParameterSpec.class.getName());
+        }
+        @Override protected Key engineTranslateKey(Key key) throws InvalidKeyException {
+            if (key == null) throw new InvalidKeyException("key == null");
+            if (!(key instanceof PublicKey || key instanceof PrivateKey) || aliasHolding(key, key instanceof PublicKey) == null)
+                throw new InvalidKeyException("To import a key into Android Keystore, use KeyStore.setEntry");
+            return key;
+        }
+    }
+
+    /** SecretKeyFactory of the key store's secret keys (Android's AndroidKeyStoreSecretKeyFactorySpi). */
+    public static final class SecretFactory extends javax.crypto.SecretKeyFactorySpi {
+        @Override protected java.security.spec.KeySpec engineGetKeySpec(SecretKey key, Class<?> spec) throws java.security.spec.InvalidKeySpecException {
+            if (spec == null) throw new java.security.spec.InvalidKeySpecException("keySpecClass == null");
+            String alias = key == null ? null : aliasHolding(key, false);
+            if (alias == null) throw new java.security.spec.InvalidKeySpecException("Only Android KeyStore secret keys supported: " + (key == null ? "null" : key.getClass().getName()));
+            if (SecretKeySpec.class.isAssignableFrom(spec)) throw new java.security.spec.InvalidKeySpecException("Key material export of Android KeyStore keys is not supported");
+            if (!android.security.keystore.KeyInfo.class.equals(spec)) throw new java.security.spec.InvalidKeySpecException("Unsupported key spec: " + spec.getName());
+            return keyInfo(alias, key);
+        }
+        @Override protected SecretKey engineGenerateSecret(java.security.spec.KeySpec spec) throws java.security.spec.InvalidKeySpecException {
+            throw new java.security.spec.InvalidKeySpecException("To generate secret key in Android Keystore, use KeyGenerator initialized with "
+                    + android.security.keystore.KeyGenParameterSpec.class.getName());
+        }
+        @Override protected SecretKey engineTranslateKey(SecretKey key) throws InvalidKeyException {
+            if (key == null) throw new InvalidKeyException("key == null");
+            if (aliasHolding(key, false) == null) throw new InvalidKeyException("To import a secret key into Android Keystore, use KeyStore.setEntry");
+            return key;
+        }
     }
 
     /**

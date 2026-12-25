@@ -20,6 +20,18 @@
 // told as Android tells it when the list changes (an app installed, updated or removed in Megler): ACTION_PACKAGE_ADDED,
 // ACTION_PACKAGE_REPLACED, ACTION_PACKAGE_REMOVED and ACTION_PACKAGE_FULLY_REMOVED, the list being read again every three
 // seconds once the app has asked for it; Google Play went on showing a removed app as installed.
+//
+// Their services another app may bind, as the shell described them beside the activities (services.json: Native.appServices;
+// the exported ones, each with its label, its icon, its permission and its intent filters): getPackageInfo with GET_SERVICES
+// and getServiceInfo tell of them, and queryIntentServices and resolveService find those an intent reaches -- by its
+// component, by its action within the package it names, or by its action alone -- which megler.HostedApps would bind here.
+// Total Commander lists its plug-ins so (the action com.android.tcplugins.IPluginFunctions, no package), and took every
+// plug-in for not installed.
+//
+// Their splits, as Android names an installed app's (splits): splitNames and splitSourceDirs, /data/app/<package>-1/
+// split_<name>.apk, where they can be read. Google Play knows from them which feature modules an app has, adds only those
+// it lacks (megler.PlaySplits), and updates it with them; with none told, it updated TikTok Lite without the module it had
+// added, and the app was its small start screen again (issue #6).
 package megler;
 
 import android.content.ComponentName;
@@ -57,12 +69,15 @@ public final class PhoneApps {
             return false;
         }
         /** Whether one of its filters takes the intent. */
-        boolean takes(Intent i) {
-            if (filters.isEmpty()) return false;
-            String type = ActivityIntentMatch.typeOf(i);
-            for (Manifest.Filter f : filters) if (ActivityIntentMatch.matches(f, i, type)) return true;
-            return false;
+        boolean takes(Intent i) { return filterFor(i, IntentMatch.typeOf(i), false) != null; }
+        /** The first of its filters that takes the intent, of MIME type `type`; with `defaultOnly` one with CATEGORY_DEFAULT too, as
+         *  startActivity resolves (megler.Resolver). Null when none does. */
+        public Manifest.Filter filterFor(Intent i, String type, boolean defaultOnly) {
+            for (Manifest.Filter f : filters) if (IntentMatch.matches(f, i, type, defaultOnly)) return f;
+            return null;
         }
+        /** Its filters, as the shell described them. */
+        public java.util.List<Manifest.Filter> filters() { return filters; }
     }
 
     private static java.util.List<App> sApps = new java.util.ArrayList<>();
@@ -74,17 +89,20 @@ public final class PhoneApps {
         Service(String name, String label, String permission, int icon, boolean enabled, java.util.List<Manifest.Filter> filters) {
             this.name = name; this.label = label; this.permission = permission; this.icon = icon; this.enabled = enabled; this.filters = filters;
         }
+        /** Whether one of its filters takes the intent. */
         boolean takes(Intent i) {
             String type = ActivityIntentMatch.typeOf(i);
             for (Manifest.Filter f : filters) if (ActivityIntentMatch.matches(f, i, type)) return true;
             return false;
         }
     }
-    private static final java.util.HashMap<String, Object[]> sServices = new java.util.HashMap<>();
     private static long sReadAt = -1;
     private static final java.util.HashMap<String, android.graphics.Bitmap> sIcons = new java.util.HashMap<>();
     /* The activities read for each app, with the version they were read at: read again for another version. */
     private static final java.util.HashMap<String, Object[]> sActivities = new java.util.HashMap<>();
+    /* The services read for each app: { the version they were read at, the list, when }. Most apps have none, and an intent
+       with no package asks every app: an app found with none is asked again after a minute, not each time. */
+    private static final java.util.HashMap<String, Object[]> sServices = new java.util.HashMap<>();
 
     /** The apps, but this one; read again when two seconds have passed, as the shell rewrites the list when the library changes. */
     public static synchronized java.util.List<App> all() {
@@ -239,6 +257,7 @@ public final class PhoneApps {
         }
     }
 
+    /** The app's services another app may bind, as the shell described them; none when it has none or is not described. */
     @SuppressWarnings("unchecked")
     public static java.util.List<Service> services(App a) {
         long now = android.os.SystemClock.uptimeMillis();
@@ -269,6 +288,7 @@ public final class PhoneApps {
         }
     }
 
+    /** The app's service an intent is for: the one its component names, else the first whose filter takes it; or null. */
     public static Service service(App a, Intent i) {
         ComponentName c = i.getComponent();
         if (c == null && i.getAction() == null) return null;
@@ -278,6 +298,7 @@ public final class PhoneApps {
         return null;
     }
 
+    /** As Android's package manager tells of it: its label its own or else the app's. */
     public static android.content.pm.ServiceInfo serviceInfo(App a, Service s) {
         android.content.pm.ServiceInfo i = new android.content.pm.ServiceInfo();
         i.name = s.name;
@@ -292,6 +313,12 @@ public final class PhoneApps {
         return i;
     }
 
+    /**
+     * The services of the other apps an intent reaches: the one its component names, or those whose filters take its action
+     * -- within the package it names, or in every app when it names none, as an app lists its plug-ins. Only those that would
+     * be bound here when asked for (megler.HostedApps.refusal): what is listed can be used. Google's packages have their own
+     * answers (megler.MicroG, megler.GooglePackages), and the app's own services are not these.
+     */
     public static java.util.List<ResolveInfo> queryServices(Intent i) {
         java.util.ArrayList<ResolveInfo> l = new java.util.ArrayList<>();
         ComponentName c = i.getComponent();
@@ -329,6 +356,7 @@ public final class PhoneApps {
         filter.hosts.addAll(strings(json, "hosts"));
         filter.mimeTypes.addAll(strings(json, "types"));
         filter.priority = json.optInt("priority", 0);
+        filter.autoVerify = json.optBoolean("autoVerify", false);
         filter.activityDataIncomplete = json.optBoolean("incompleteData", false);
         org.json.JSONArray ports = json.optJSONArray("ports");
         if (ports != null) {
@@ -412,12 +440,50 @@ public final class PhoneApps {
         i.uid = exposedUid(a);
         i.flags = ApplicationInfo.FLAG_INSTALLED | ApplicationInfo.FLAG_HAS_CODE;
         i.targetSdkVersion = i.minSdkVersion = android.os.Build.VERSION.SDK_INT;
+        // Where Android has an installed app's APK and its folders, as the running app's own are named: an app that lists
+        // the others takes one with no sourceDir for no app at all (LibChecker showed itself alone, issue #9). The APK is
+        // there to be read when this package can see the other's (mg_fs_other_apks); its data is its own.
+        String dir = "/data/app/" + a.packageName + "-1";
+        i.sourceDir = i.publicSourceDir = dir + "/base.apk";
+        String abi = Abis.PRIMARY;
+        i.nativeLibraryDir = dir + "/lib/" + (abi.equals("arm64-v8a") ? "arm64" : abi.equals("armeabi-v7a") ? "arm" : abi);
+        i.dataDir = i.deviceProtectedDataDir = "/data/data/" + a.packageName;
+        // (An app whose activities view web links, as Android's package parser marks it: Android's Settings offers its links so.)
+        if (Resolver.hasDomainUrls(a.packageName)) i.privateFlags |= ApplicationInfo.PRIVATE_FLAG_HAS_DOMAIN_URLS;
+        // Its splits beside it, as Android names an installed app's (sorted): there to be read too.
+        String[] splits = splits(a);
+        if (splits.length > 0) {
+            i.splitNames = splits;
+            i.splitSourceDirs = new String[splits.length];
+            for (int k = 0; k < splits.length; k++) i.splitSourceDirs[k] = dir + "/split_" + splits[k] + ".apk";
+            i.splitPublicSourceDirs = i.splitSourceDirs.clone();
+        }
         return i;
     }
 
     private static int exposedUid(App a) {
         return SharedMicrogIdentity.isWorker() ? SharedMicrogIdentity.uidForPackage(a.packageName)
             : SharedMicrogIdentity.isClient() ? -1 : a.uid;
+    }
+    /* The splits of each app as last read, { when, names }: Google Play asks for the PackageInfo of every app, and often. */
+    private static final java.util.HashMap<String, Object[]> sSplits = new java.util.HashMap<>();
+
+    /**
+     * The app's splits by their names, sorted (Native.appSplits): the ones it was installed with and the feature modules
+     * Google Play has added since (megler.PlaySplits), read again when two seconds have passed. Google Play reads them from
+     * the PackageInfo to know which modules an app has, and updates it with those; it was told of none, and its update of
+     * TikTok Lite installed it without the module that is the whole app (issue #6).
+     */
+    public static String[] splits(App a) {
+        long now = android.os.SystemClock.uptimeMillis();
+        synchronized (sSplits) {
+            Object[] had = sSplits.get(a.packageName);
+            if (had != null && now - (Long) had[0] < 2000) return ((String[]) had[1]).clone();
+        }
+        String[] names = Native.appSplits(a.packageName);
+        if (names == null) names = new String[0];
+        synchronized (sSplits) { sSplits.put(a.packageName, new Object[] { now, names }); }
+        return names.clone();
     }
 
     public static ActivityInfo activityInfo(App a, String activity) {
@@ -494,12 +560,26 @@ public final class PhoneApps {
         p.versionName = a.versionName;
         p.versionCode = (int) a.versionCode;
         p.applicationInfo = applicationInfo(a);
+        if (p.applicationInfo.splitNames != null) {
+            p.splitNames = p.applicationInfo.splitNames.clone();
+            p.splitRevisionCodes = new int[p.splitNames.length];
+        }
         // Its own signatures, not the running app's (a PackageInfo's), and those only when asked for, as on Android; an app
         // the shell has not described has an empty one.
         p.signatures = null;
         p.signingInfo = null;
         if ((flags & (android.content.pm.PackageManager.GET_SIGNATURES | android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)) != 0) {
             android.content.pm.Signature[] s = signatures(a);
+            // Not described by the shell: the certificates of its APK, read here where this app can see it, as Android has
+            // every installed package's. An empty signature is none Android gives, and Aurora Store's parse of the bytes as
+            // a certificate failed ("inStream is empty", report #95).
+            if (s == null) {
+                byte[][] certs = ApkSigner.certificatesOf(p.applicationInfo.sourceDir);
+                if (certs != null) {
+                    s = new android.content.pm.Signature[certs.length];
+                    for (int k = 0; k < certs.length; k++) s[k] = new android.content.pm.Signature(certs[k]);
+                }
+            }
             if (s == null) s = new android.content.pm.Signature[] { new android.content.pm.Signature("") };
             if ((flags & android.content.pm.PackageManager.GET_SIGNATURES) != 0) p.signatures = s;
             if ((flags & android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES) != 0) p.signingInfo = new android.content.pm.SigningInfo(s);
@@ -511,6 +591,7 @@ public final class PhoneApps {
                 for (int k = 0; k < acts.size(); k++) p.activities[k] = activityInfo(a, acts.get(k));
             } else if (a.activity != null) p.activities = new ActivityInfo[] { activityInfo(a, (String) null) };
         }
+        // Its services another app may bind: the others are not described, and are nobody else's.
         if ((flags & android.content.pm.PackageManager.GET_SERVICES) != 0) {
             java.util.List<Service> list = services(a);
             if (!list.isEmpty()) {
@@ -578,11 +659,15 @@ public final class PhoneApps {
             return activity + "~" + token;
         } catch (Exception e) {
             android.util.Log.w("ACL", "ACL interapp: Intent file write failed");
-            android.util.Log.w("Megler", "phone apps: the intent for " + pkg + "/" + activity + " cannot be written (" + e + "); the activity is asked for without it");
-            return activity;
+            android.util.Log.w("Megler", "phone apps: the intent for " + pkg + "/" + activity + " cannot be written (" + e + ")");
+            android.content.ActivityNotFoundException failure =
+                new android.content.ActivityNotFoundException("Cannot send intent to " + pkg + "/" + activity);
+            failure.initCause(e);
+            throw failure;
         }
     }
 
+    /* Intents nobody read (the app asked did not start): gone after a day, so that the folder does not grow. */
     private static void sweep(java.io.File dir) {
         java.io.File[] files = dir.listFiles();
         if (files == null) return;
@@ -610,6 +695,8 @@ public final class PhoneApps {
             }
             if (file.exists() && !file.delete()) android.util.Log.w("Megler", "phone apps: cannot remove consumed intent file");
         }
+        // (the app's confirmation of a session of the Play Store's: the Intent of the Play Store's own PendingIntent, megler.PlaySplits)
+        i = PlaySplits.confirmation(i, l);
         if (i == null) i = new Intent();
         ComponentName reached = i.getComponent();
         Manifest.Component alias = reached != null && Native.packageName().equals(reached.getPackageName())
@@ -621,15 +708,34 @@ public final class PhoneApps {
     }
 
     /** An intent for an activity of another app the phone has: started by the shell, true; any other intent, false. */
+    static void startWith(android.content.Context from, Intent intent, int request) {
+        String[] target = target(intent);
+        if (target == null) throw new android.content.ActivityNotFoundException("Could not resolve activity");
+        if (request >= 0 && !AppResults.await(from instanceof android.app.Activity ? (android.app.Activity) from : AppRunner.top(),
+                request, target[0], target[1]))
+            throw new android.content.ActivityNotFoundException("Cannot receive a result from " + target[0]);
+        try {
+            if (!start(intent)) throw new android.content.ActivityNotFoundException("Could not resolve " + target[0]);
+        } catch (RuntimeException | Error failure) {
+            if (request >= 0) AppResults.cancelAwait();
+            throw failure;
+        }
+    }
+
     public static boolean start(Intent i) {
         String[] t = reached(i);
         if (t == null) return false;
         android.util.Log.i("Megler", "phone apps: starting " + t[0] + (t[1] != null ? "/" + t[1] : ""));
+        // The request names the activity; the intent written for it names the component it reached, as Android's resolution
+        // gives it the started activity -- an <activity-alias> of it, which that app's code may go by (asked keeps it).
+        // Gemini's link to the Google app reaches its MainAssistantDeeplink, an alias of its GatewayActivity, which looks up
+        // its handler by the alias's name, and with GatewayActivity's own found none and finished.
         Intent sent = t[2] != null && !t[2].equals(t[1]) ? new Intent(i).setComponent(new ComponentName(t[0], t[2])) : i;
         if (!Native.launchApp(t[0], t[1] == null ? null : withIntent(t[0], t[1], sent))) {
             android.util.Log.w("Megler", "phone apps: " + t[0] + " was not started");
             throw new android.content.ActivityNotFoundException("Could not start " + t[0]);
         }
+        PlaySplits.confirming(i);
         return true;
     }
 }

@@ -4,7 +4,7 @@ package android.telecom;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class StatusHints implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.StatusHints.class);
     public StatusHints(android.content.ComponentName p0, java.lang.CharSequence p1, int p2, android.os.Bundle p3) {}
     public StatusHints(android.graphics.drawable.Icon p0) {}
     public StatusHints(java.lang.CharSequence p0, android.graphics.drawable.Icon p1, android.os.Bundle p2) {}
@@ -18,6 +18,6 @@ public final class StatusHints implements android.os.Parcelable {
     public java.lang.CharSequence getLabel() { return (java.lang.CharSequence) meglerProps.get("Label"); }
     public android.content.ComponentName getPackageName() { return (android.content.ComponentName) meglerProps.get("PackageName"); }
     public void setIcon(android.graphics.drawable.Icon p0) { meglerProps.put("Icon", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     StatusHints() { this((android.graphics.drawable.Icon) null); }
 }

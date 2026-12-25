@@ -4,7 +4,7 @@ package android.media.metrics;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TrackChangeEvent extends android.media.metrics.Event implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.metrics.TrackChangeEvent.class);
     public static final int TRACK_CHANGE_REASON_ADAPTIVE = 4;
     public static final int TRACK_CHANGE_REASON_INITIAL = 2;
     public static final int TRACK_CHANGE_REASON_MANUAL = 3;
@@ -32,7 +32,7 @@ public final class TrackChangeEvent extends android.media.metrics.Event implemen
     public int getTrackType() { return (meglerProps.get("TrackType") instanceof Integer ? (Integer) meglerProps.get("TrackType") : 0); }
     public float getVideoFrameRate() { return (meglerProps.get("VideoFrameRate") instanceof Float ? (Float) meglerProps.get("VideoFrameRate") : 0f); }
     public int getWidth() { return (meglerProps.get("Width") instanceof Integer ? (Integer) meglerProps.get("Width") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TrackChangeEvent() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace megler::app::logArchive {
 
@@ -42,5 +43,16 @@ State state();
 winrt::Windows::Storage::StorageFile file();
 /// Saving begun, on a thread of its own; false while one is under way.
 bool start();
+
+/// A file of the ZIP: one read where it is (`path`), or a text made here.
+struct Item {
+    std::string name;   // in the ZIP: "<identity>/megler.log"
+    std::wstring path;  // empty for `text`
+    std::string text;
+    uint64_t size = 0;  // what is to be read of it
+};
+/// What the ZIP holds, summary.txt first, gathered now (this package's log written out first): what Send All Logs sends
+/// (shell/Report.h). Off the UI thread.
+std::vector<Item> items();
 
 } // namespace megler::app::logArchive

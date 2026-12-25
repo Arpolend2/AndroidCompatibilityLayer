@@ -4,7 +4,7 @@ package android.net.wifi.p2p;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiP2pWfdInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.p2p.WifiP2pWfdInfo.class);
     public static final int DEVICE_INFO_AUDIO_ONLY_SUPPORT_AT_SOURCE = 2048;
     public static final int DEVICE_INFO_AUDIO_UNSUPPORTED_AT_PRIMARY_SINK = 1024;
     public static final int DEVICE_INFO_CONTENT_PROTECTION_SUPPORT = 256;
@@ -51,5 +51,5 @@ public final class WifiP2pWfdInfo implements android.os.Parcelable {
     public void setR2DeviceInfo(int p0) { meglerProps.put("R2DeviceInfo", Integer.valueOf(p0)); }
     public boolean setR2DeviceType(int p0) { return false; }
     public void setSessionAvailable(boolean p0) { meglerProps.put("SessionAvailable", Boolean.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

@@ -4,7 +4,7 @@ package android.app.assist;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class AssistStructure implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.assist.AssistStructure.class);
     public AssistStructure() {}
     public AssistStructure(android.app.Activity p0, boolean p1, int p2) {}
     public AssistStructure(android.os.Parcel p0) {}
@@ -27,7 +27,7 @@ public class AssistStructure implements android.os.Parcelable {
     public void setActivityComponent(android.content.ComponentName p0) { meglerProps.put("ActivityComponent", p0); }
     public void setHomeActivity(boolean p0) { meglerProps.put("HomeActivity", Boolean.valueOf(p0)); }
     public void setTaskId(int p0) { meglerProps.put("TaskId", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static class AutofillOverlay {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public boolean focused;
@@ -179,12 +179,12 @@ public class AssistStructure implements android.os.Parcelable {
     }
     public static final class ViewNodeParcelable implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.assist.AssistStructure.ViewNodeParcelable.class);
         public ViewNodeParcelable(android.app.assist.AssistStructure.ViewNode p0) {}
         public ViewNodeParcelable(android.os.Parcel p0) {}
         public int describeContents() { return 0; }
         public android.app.assist.AssistStructure.ViewNode getViewNode() { return (android.app.assist.AssistStructure.ViewNode) meglerProps.get("ViewNode"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         ViewNodeParcelable() { this((android.app.assist.AssistStructure.ViewNode) null); }
     }
     public static class WindowNode {

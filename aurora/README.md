@@ -22,6 +22,19 @@ are not covered by this substitution. App-rendered images are not affected.
 Restart the app after changing the system theme; runtime font changes are not
 coordinated with Android text layout.
 
+For renderers that read Android's font files directly, the runtime maps Android
+font names to Sail Sans Pro, DejaVu and Liberation system fonts.
+Some weights and decorative families use the closest available system face.
+Unavailable required system fonts prevent Android apps from starting. The
+package contains a mapping instead of Android font files or external symbolic
+links. Android's default wallpaper images are not included.
+
+Recognized Android drawable icons use corresponding Aurora theme icons in both
+UI modes. Mapped platform PNGs are replaced in the packaged Android resources
+with references resolved from the active system theme at runtime. A missing
+system icon is reported as an error; those PNGs have no bundled Android copy.
+Other drawables remain in the resource package, which is still required.
+
 Splash icons use the display's physical pixel size. Aurora Store's vector logo
 is rasterized at that size; standalone apps use their APK's adaptive or vector
 launcher drawable where available, or its highest-density raster, with the same
@@ -135,12 +148,12 @@ opening the GUI during delivery and an interrupted delivery/retry separately.
 Successful receiver execution is not proof that the notification daemon
 displayed the requested notification.
 
-When microG is selected, the manager starts and retains its shared worker even
+When a microG APK is available, the manager starts and retains its shared worker even
 without an attached client, and retries after a worker failure while the manager
 is running. A RuntimeManager periodic task is registered with a 15-minute
 interval and autostart. If the manager's D-Bus service is absent, it attempts to
 start a detached background manager; otherwise it asks the manager to check and
-restart the shared worker. When microG is deselected, the manager requests that
+restart the shared worker. When the APK is absent, the manager requests that
 the task be disabled. Failed scheduling or disable requests are logged and
 retried every 30 seconds while the manager remains running; operations are
 serialized and converge on the latest selection.
@@ -178,8 +191,12 @@ Diagnostic frame-pair capture is available only while detailed logging is
 active, not while it is paused. The control follows the same interprocess
 state polling, so changes may take a moment to reach an open preview.
 Disabling detailed logging clears the current manager history and shared
-snapshots but retains exported files in Documents. Clearing the log folder also
-clears the current manager history; active apps may recreate shared snapshots.
+snapshots but retains exported files in Documents. Updated standalone runtimes
+discard pending events when capture is disabled, including across rapid
+off/on transitions. Older standalone packages do not observe this coordination
+and may recreate snapshots until they receive the disabled state. Clearing the
+log folder also clears the current manager history; active apps may recreate
+shared snapshots.
 The exported report is limited to 10,000,000 bytes. Standalone snapshot and
 pending event limits allow up to that much formatted event data per process;
 on overflow, the report indicates lost events. Events that do not fit in an
@@ -538,7 +555,30 @@ they load CEF at startup but do not initialize Aurora WebView. For the native
 bridge, the manager process owns a preview child's browser; Android apps still
 use their `WebView` API through the Aurora-backed provider described below. The CEF-free
 `/usr/share/ru.androidcompatibilitylayer.appmanager/ru.androidcompatibilitylayer.appmanager.runtime`
-is a non-executable payload copied into new standalone RPMs. When the RPM is created, the app's base and split DEX files
+is a non-executable launcher copied into new standalone RPMs. It and the manager
+load one CEF-free native library from
+the manager's vendor-common `appmanager/native` directory. On APM-managed
+devices, the launcher reads its own installed `aurora.pkg` metadata to select
+`/usr/share/common/ru.androidcompatibilitylayer/<certificate-id>/appmanager/native`;
+the shared Android runtime and FFmpeg libraries use the same certificate-scoped
+directory. The manager
+and new standalone RPMs must be signed with the same key for access to this
+directory. New packages require the native runtime ABI provided by the manager;
+the launcher checks `.native-abi`, dynamically loads the matching
+`libacl-runtime-abiN.so`, and resolves `acl_runtime_entry_abiN` before entering
+the runtime. A missing marker, inaccessible library, or mismatched entry point
+is reported without starting Android. Background workers report failures without
+opening a window. No custom RPM capability is used for this check.
+Changing this native ABI requires recreating standalone apps unless an explicit
+compatibility strategy is provided; existing standalone RPMs are not migrated.
+
+Debug sections for the launcher and native library are kept outside the RPM in
+the build directory's `debug-symbols/`, named with the SHA-256 of each original
+unstripped file. Preserve this directory for each release; `.gnu_debuglink` in
+each packaged ELF identifies its matching file. For debugging, place that file
+beside the executable or library, or in its `.debug/` subdirectory.
+
+When the RPM is created, the app's base and split DEX files
 are scanned once for `android.webkit.WebView`; nothing is checked at launch. Apps that reference it get the manager's own
 CEF-linked binary as `/usr/bin/<appId>` instead, initialize the system WebView at start, depend on
 `ru.auroraos.webview` and declare `DeviceInfo`; `Internet` and user folders still follow the app's Android permissions.
@@ -718,8 +758,8 @@ digest mismatches for signed packages, including SDK-built packages. Signed
 test packages install and their headers and files verify in an isolated SDK RPM
 database with signature checks disabled. Signature acceptance and standalone
 launch still require device verification. Each generated RPM
-has a new application identity, its own executable, APK (including installed
-splits), runtime, icon and private data. It starts with empty data and does
+has a new application identity, its own launcher, APK (including installed
+splits), icon and private data. It starts with empty data and does
 not copy or delete the original app's data. Close the Android app before
 generating its RPM. Symbolic links to files and directories are packaged as
 independent copies; inaccessible or cyclic links and links to the original
@@ -728,8 +768,9 @@ The RPM is signed with the public Developer Mode test key,
 saved with the app in the manager's library, and opened in the system installer
 for confirmation. The saved RPMs are removed with the library entry; avoid
 removing it while the installer is still reading a package. Whether the system
-installer can access the private storage requires device verification. Each package includes a full runtime and requires substantial
-free space; its signature and standalone launch require device verification.
+installer can access the private storage requires device verification. New
+packages share the manager's native runtime; their signature, library access
+and standalone launch require device verification.
 Older shortcut RPMs may share app data with the main app.
 
 New standalone and shortcut RPMs render Android app artwork as white,
@@ -891,9 +932,8 @@ The host has been exercised in the x86 SDK but not on an Aurora device.
 Android video playback is not yet supported. The shared MediaCodec input normalizer accepts
 Annex-B and 1-, 2- or 4-byte MP4 NAL lengths from avcC/hvcC records for a
 future video decoder; this does not add a decoder or verify device playback.
-ARM64 and ARMv7 builds retain the legacy Android System WebView files in the shared
-runtime. Android applications now use Aurora's native engine through the bridge
-described below; the same engine also handles the manager's feedback form.
+Android applications use Aurora's native engine for WebView through the bridge
+described below; Android's own Chromium WebView is no longer shipped; the same engine also handles the manager's feedback form.
 The experimental camera bridge supports CPU-accessible NV12/NV21 preview
 frames. Autofocus, macro focus and torch are available only when the Qt camera
 backend reports the required capabilities. Android Camera and camera2 JPEG
@@ -1126,22 +1166,19 @@ included for playback. Android groups without an Aurora equivalent cannot be map
 and selecting a permission does not implement an unsupported Android feature. Permissions are
 fixed when the RPM is built. Without access to shared folders, APK handoff and saving error logs
 to Documents may be unavailable.
-The Device tab shows the operating system, CPU architecture and Qt screen size;
-settings can limit the longer side of the Android rendering surface, select
-the phone's language and region, English (United States), or another BCP 47
-tag, select the phone's, light or dark theme, and select the phone's location
-or enter fixed coordinates. For standalone RPMs, these choices are captured
-when the RPM is created and cannot be changed afterward; system language,
-theme and location are resolved by the standalone app at each start.
-Changes otherwise take effect the next time an app is opened. The default
-surface size is native.
-**Android elements only** (`runtime/androidUiOnly`, on by default when no
-preference has been saved) turns off
-every native Aurora replacement of the app's UI: native control drawing, menus,
-popups, dialogs and pickers, toasts, app bars and pulley menus, native text
-overlays, Aurora theme icons and Aurora's system WebView. Apps then draw Android's
-own elements and `android.webkit` selects the retained Android Chromium provider
-(see "Retained legacy Android provider"). The value is read once per app process,
+Previously saved resolution, language and region, theme, and fixed-location
+settings remain effective, although they can no longer be changed in the manager.
+For standalone RPMs, these choices are captured when the RPM is created; system
+language, theme and location are resolved by the standalone app at each start.
+The default surface size is native.
+**Additional Aurora elements** is off by default when no preference has been
+saved. In that mode apps draw their own Android elements instead of Aurora
+replacements for controls, menus, popups, dialogs, toasts, app bars, text
+overlays and theme icons. Enabling it allows these native Aurora elements.
+The existing `runtime/androidUiOnly` setting is retained with inverted
+semantics, so previously saved preferences keep their behavior.
+`android.webkit` still uses the native Aurora WebView (see "Android Chromium
+provider removed"). The value is read once per app process,
 so it applies the next time an app is opened; a running app is not switched.
 Standalone RPMs capture it when created (the RPM cache key includes it); recreate
 the RPM to change it. Some phone services stay Aurora's because the Android
@@ -1157,11 +1194,17 @@ Device location uses Qt Positioning and the Aurora Location permission.
 Its source, device permissions and updates require verification on Aurora.
 The host permission is shared with the Android guest; it does not provide
 individual Android-app consent isolation. Fixed coordinates simulate a position.
-The experimental microG option is disabled by default.
-Selecting the provider does not open or download microG. When opened with
+microG is the Google services provider when its APK is available, including for
+previously saved `none` settings. Without an APK, including when a previously
+selected file has been removed, the effective provider is `none` and apps start
+without Google services. Android package and service queries do not advertise
+Google Play services when its APK is absent. Invalid or unreadable APKs remain errors. It is not
+downloaded automatically. When opened with
 Configure, it downloads the latest official GitHub release if no microG APK
 is selected. Updates can download the release or select a local
-APK. Downloads are checked against GitHub release metadata; local updates work
+microG or Companion APK; the manager identifies the package automatically.
+An imported Companion provides package information and resources to apps but
+its code is not run. Downloads are checked against GitHub release metadata; local updates work
 offline after explicit confirmation. APK signatures are not verified. Updates preserve app data and
 require all running Android apps to be closed. The downloaded microG APK is
 used by subsequently opened apps. Google account sign-in through microG has
@@ -1174,8 +1217,8 @@ Android Back. A canceled gesture leaves the settings running.
 The manager also exposes an experimental D-Bus `GetProvider` method at
 `/ru/androidcompatibilitylayer/appmanager/microg` on
 `ru.androidcompatibilitylayer.appmanager.microg`. It returns only the manager's
-selected `none` or `microg` setting; it does not check whether microG is installed
-or working. The D-Bus launch command starts the manager without creating its
+effective provider `microg` or `none` according to APK availability; it does not
+guarantee that the APK is valid or the service is working. The D-Bus launch command starts the manager without creating its
 window. A normal launch or an incoming APK request creates the window in that
 same process. An idle windowless process schedules exit after 60 seconds;
 system suspension or termination may change that timing. The desktop launcher,
@@ -1183,11 +1226,9 @@ D-Bus activation, sandbox permissions, simultaneous clients and APK handling
 still need device verification. Closing the window exits the manager; a later
 request may activate it again.
 
-New standalone exports made while `microg` is selected opt into the shared
-worker using `sharedMicrog: true` in their metadata (except the microG app itself).
-Old exports without that field and exports made with `none` retain their previous
-behaviour. Changing the provider invalidates the export cache; re-export an old
-standalone app to obtain the new D-Bus permissions and startup contract.
+Standalone exports use the shared worker (except the microG app itself).
+Older standalone packages may need to be re-exported to obtain the required
+D-Bus permissions and startup contract.
 
 `OpenClientChannel()` takes no arguments and returns one Unix stream FD plus the
 manager-resolved UID, virtual PID and package, only after the worker accepts that
@@ -1197,7 +1238,8 @@ The host transfers the bootstrap directly into the core, not through guest
 arguments or environment. The guest installs its UID before ApplicationInfo is
 cached and its Binder router before Application construction or provider startup.
 Shared GMS binds fail explicitly on unsupported intents or disconnect; they do not
-silently start a local microG. Outside this opt-in, the local path is unchanged.
+silently start a local microG. If the shared service is unavailable, the app starts
+without Google services and records the error.
 
 The optional CMake target `android_compatibility_layer_shared_microg_startup_client`
 opens the same verified channel and runs a real guest APK through
@@ -1294,17 +1336,10 @@ and notices must be considered before redistributing a package.
 
 ## Android System WebView
 
-When **Android elements only** is disabled, Android `WebViewFactory` selects
-`AuroraWebViewFactoryProvider`. The original Android Chromium loader and sources
-remain present but are not an automatic fallback. When **Android elements only**
-is enabled (the default for a new preference), it routes `WebViewFactory` to the retained Android Chromium provider
-(log `ACL native-ui off: Android Chromium WebView provider selected`). Its
-`app/webview/webview.apk` (AOSP Chromium 128, SHA-256-pinned in `CMakeLists.txt`
-for aarch64 and armv7) and plat-support stub are installed with the package into
-the shared runtime `appmanager/android-runtime` used by the manager and current
-standalone RPMs; only a root without that APK (for example an old standalone
-RPM with an embedded runtime) fails WebView creation explicitly.
-An unavailable native host is reported explicitly.
+Android `WebViewFactory` always selects `AuroraWebViewFactoryProvider`, with or
+without **Additional Aurora elements**; Android's Chromium WebView has been removed
+and is not shipped in the shared runtime. An unavailable native host is
+reported explicitly.
 The Java session forwards navigation, load/progress/title callbacks and
 `evaluateJavascript` replies. UI operations 9–11 create, update and close one
 system browser per request ID, including across embedded preview IPC. The browser
@@ -1377,7 +1412,7 @@ ID, the `wv` marker, and the Chromium version read from the launcher's linked
 CEF library, without starting a second engine or scanning an APK. An explicit
 `WebSettings.setUserAgentString` override affects only that instance; `null`
 or `""` restores the Android UA, not Aurora's desktop UA. The manager's
-feedback form and the legacy Android provider are unchanged.
+feedback form is unchanged.
 
 All Aurora-backed views use the system browser profile. The ACL native WebView
 keeps third-party cookies enabled in that shared profile to support apps that
@@ -1433,12 +1468,14 @@ in the Linux SDK without building the app, compile `core/tests/webview-session/p
 and `core/src/host/mg_host_posix.c` with `-std=gnu11 -ffunction-sections
 -fdata-sections -Icore/include -Icore/src -Wl,--gc-sections -pthread` and run the result.
 
-CMake installs the selected Android runtime once, with its ABI marker, into
+CMake packages the selected Android runtime once, with its ABI marker, under
 `/usr/share/common/ru.androidcompatibilitylayer/appmanager/android-runtime`.
-The manager and new standalone packages resolve it with
-`Aurora::Application::organizationPathTo`. They must be signed with the same
-key for access; signing or native library loading in an ordinary Aurora sandbox
-still requires verification on a device. Previously generated standalone RPMs
+APM places it on the device under
+`/usr/share/common/ru.androidcompatibilitylayer/<certificate-id>/appmanager/android-runtime`.
+The manager and new standalone packages select that certificate-scoped path
+using their own installed `aurora.pkg` metadata. They must be signed with the same
+key for access; metadata access and native library loading in an ordinary Aurora
+sandbox still require verification on a device. Previously generated standalone RPMs
 continue to use their own bundled runtime. New RPMs do not include runtime files,
 but retain their APKs, splits, settings and private storage layout. They record
 the current marker from `aurora/standalone-runtime-abi` as `sharedRuntimeAbi`.
@@ -1451,96 +1488,19 @@ RPM gives it a new application identity and does not migrate private data.
 Megler mounts the selected root at the guest path `/system`. Rebuilding
 `build/android9/root-arm64-v8a` alone does not update the IDE source runtime.
 
-### Retained legacy Android provider
+### Android Chromium provider removed
 
-The following describes the preserved Android Chromium loader, selected when
-**Android elements only** is enabled rather than the Aurora provider.
-For Aurora aarch64 the primary ABI is `arm64-v8a` (the bundled
-`lib/libjavacore.so` is ELF64/AArch64). This loader expects a standalone provider
-APK at `app/webview/webview.apk` inside the selected root, visible to Android as
-`/system/app/webview/webview.apk`. It must contain `classes.dex`, its compiled
-manifest/resources, and `lib/arm64-v8a/<library>` named by manifest metadata
-`com.android.webview.WebViewLibrary`. The usual library is
-`libwebviewchromium.so`. The current framework requires target SDK >= 33 and
-the entry class
-`com.android.webview.chromium.WebViewChromiumFactoryProviderForT`.
-A split/Trichrome package with external code or library dependencies is not a
-drop-in provider for this loader. The upstream standalone package name is
-`com.android.webview`; this factory reads the name from the manifest rather
-than enforcing that name. It does not implement Android's WebViewUpdateService
-or authenticate the APK's signing certificate.
+Android's own Chromium WebView (AOSP's prebuilt `webview.apk`, formerly
+selected by **Android elements only**) has been removed. Both states of
+**Additional Aurora elements** use the native Aurora provider described above;
+that setting changes the Android controls, dialogs and menus, not whether the
+WebView's GPU scene marker is recorded. The
+Android root and the manager's RPM no longer carry `app/webview/webview.apk`
+or its `libwebviewchromium_plat_support.so` stub, `tools/webview-fetch.sh` is
+gone, and `WebView.getCurrentWebViewPackage()` reports `ru.auroraos.webview`.
 
-The factory invokes the provider's public static
-`create(WebViewDelegate)` method. The APK manifest parser reads package name,
-`targetSdkVersion` and application-level metadata
-`com.android.webview.WebViewLibrary`; the latter names the shared library
-(normally `libwebviewchromium.so`). Provider DEX must contain
-`com.android.webview.chromium.WebViewChromiumFactoryProviderForT`. The loader
-does not enforce a particular package name or minimum version code. The exact
-native lookup is
-`/system/app/webview/webview.apk!/lib/arm64-v8a/libwebviewchromium.so` on
-ARM64; it must be an ELF64 little-endian AArch64 shared object. On ARMv7 the
-path instead uses `armeabi-v7a` and the library must be ELF32 ARM. Other required native
-dependencies must also exist in the APK or runtime. The
-`libwebviewchromium_plat_support.so` system-library name is currently a stub
-backed by Megler native hooks, not an APK substitute. This runtime uses an
-Android 9 (API 28) root, so a provider must also be compatible with that
-runtime's Java APIs; the factory does not validate `minSdkVersion`.
-The installed Android SDK/platform are API 36, but they supply no WebView APK;
-no emulator system image is installed either.
-
-Before configuring an ARM Aurora build, fetch the
-[pinned AOSP Chromium 128.0.6613.88 provider](https://android.googlesource.com/platform/external/chromium-webview/+/27ac2bdb9a1a4e55dc65bb6cdc752dbfdea3b9f4/)
-with `tools/webview-fetch.sh --aosp-chromium-128 arm64-v8a` for ARM64 or
-`tools/webview-fetch.sh --aosp-chromium-128 armeabi-v7a` for ARMv7. The local
-build input is `build/webview/arm64-v8a/webview.apk` or `build/webview/webview.apk`,
-respectively; it is not checked into Git or
-downloaded by CMake. Aurora IDE's standard apptool build uses the source tree
-in place; if building from a source archive instead, include this ignored APK
-at the same relative path as well as the selected Android runtime and
-`aurora/sqlite`. The ordinary Aurora RPM spec works without a local wrapper
-or a WebView flag. CMake verifies the pinned SHA-256 and stages the APK and
-its platform support stub in the manager's installed shared runtime.
-Non-ARM builds do not stage this provider. ARMv7 requires a separate complete
-`armeabi-v7a` Android runtime; its WebView and standalone RPMs have not yet
-been verified on a device.
-
-Applications using that shared runtime can attempt to use the standard Android
-WebView API without an allowlist or per-app provider copy. Standalone packages
-already using the compatible shared runtime pick it up when the manager is
-updated; older packages with an embedded runtime must be rebuilt to use the
-shared provider. App data remains per application; rebuilding a standalone
-package under a new identity does not migrate it. Existing network permissions
-still apply.
-
-As in upstream Megler, the renderer runs in the Android application's
-process, not in a separate renderer sandbox. The prebuilt Chromium 128 is
-not on an automatic security update channel. Support for an app's WebView
-does not imply compatibility with every site or sign-in flow. Before public
-binary redistribution, review the
-[Chromium license](https://chromium.googlesource.com/chromium/src/+/128.0.6613.88/LICENSE)
-and the applicable third-party notices and terms for this prebuilt.
-
-The factory now reports a missing provider with its guest path and primary ABI.
-Before creating its class loader or invoking native constructors it checks the
-existing manifest target-SDK requirement, DEX magic and the named library's
-little-endian ELF class, machine and shared-object type. Invalid metadata,
-missing ABI libraries, split/odex-only packages and malformed headers fail with
-explicit diagnostics. This is a structural preflight, not signature validation,
-full ELF/DEX validation, a compatibility guarantee or a sandbox test. Changed
-framework sources must be rebuilt with `tools/build-framework.sh` and copied to
-the prepared runtime by the runtime maintainer; these changes do not publish
-DEX or modify the existing generated runtime.
-
-The focused host test is `core/tests/webview-provider/WebViewProviderCheckTest.java`.
-Compile it together with
-`core/framework-overlay/android/webkit/WebViewProviderCheck.java` using a JDK
-(`javac -source 8 -target 8 -d <temporary-output> <both-source-files>`), then run
-`java -cp <temporary-output> android.webkit.WebViewProviderCheckTest`.
-It uses synthetic ZIP/DEX/ELF headers only and does not execute Chromium.
-
-Local pages, loopback, controlled HTTPS, JavaScript and text input were
-verified on the ARM64 tablet with the same provider.
+The WebView test apps below exercise the standard Android `WebView` API on the
+native Aurora provider.
 Build the test APK at `build/guest/java/webview-smoke.apk` with
 `tools/build-test-app.sh --force webview-smoke` and import it from the Android
 app library. On its details page choose **Install as RPM**, confirm in the
@@ -1732,11 +1692,17 @@ is not a zero-copy path or a device FPS guarantee.
 `Native scene wire:` reports scene packets decoded by the embedded manager:
 packet bytes, inline image count/bytes, reused cached image count/bytes,
 evictions, decode time and failures. The test overlay summarizes the same
-values as `Wire/frame`. Wire protocol version 3 sends an image's pixels once
-and references its stable ID in later frames. The sender maintains a bounded
+values as `Wire/frame`. The protocol sends an image's pixels once and
+references its stable ID in later frames. Version 5 also carries the tile mode
+for supported two-color linear gradients. The sender maintains a bounded
 LRU cache; changes, evictions, transport errors or scene resets cause pixels
 to be sent again or both caches to be cleared. These counters measure packet
 decoding and payload reuse, not GPU rendering or frame presentation.
+The GPU scene supports CLAMP linear gradients with two valid stops and REPEAT
+or MIRROR linear gradients with two stops at 0 and 1, subject to shader
+transform and precision limits. Other shader combinations remain unsupported;
+the test overlay distinguishes omitted linear, radial, sweep and bitmap
+shaders. This does not establish which shader a particular app uses.
 In native-scene mode, Back navigation captures the previous scene without
 waiting on the application thread; the scene publication is held only until
 the capture completes or its timeout. `Back preview: snapshot_ms=...` and the

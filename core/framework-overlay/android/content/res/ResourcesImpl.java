@@ -97,6 +97,7 @@ public class ResourcesImpl {
 
     /** A new configuration and metrics (null: unchanged); what was made for the old ones is let go. */
     public void updateConfiguration(Configuration config, DisplayMetrics metrics) {
+        ResTable.Config was = mCfg;
         if (config != null) mConfiguration.updateFrom(config);
         if (metrics != null) mMetrics.setTo(metrics);
         updateCfg();
@@ -104,10 +105,13 @@ public class ResourcesImpl {
             mCacheGeneration++;
             mDrawableCache.clear();
             mColorCache.clear();
+            if (mCfg.stylesDiffer(was)) mBags = null;
         }
     }
     private void updateCfg() {
         Configuration c = mConfiguration;
+        /* sp as the configuration's font scale makes them, as Android's updateConfiguration sets them (megler.Look's font size) */
+        mMetrics.scaledDensity = mMetrics.density * (c.fontScale > 0 ? c.fontScale : 1f);
         String lang = c.locale != null ? c.locale.getLanguage() : "en", country = c.locale != null ? c.locale.getCountry() : "US";
         ResTable.Config cfg = new ResTable.Config(lang, country, c.screenWidthDp, c.screenHeightDp, mMetrics.densityDpi,
                                    (c.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES, Resources.PLATFORM_RESOURCES_SDK);

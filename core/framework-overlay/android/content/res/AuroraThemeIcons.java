@@ -418,7 +418,6 @@ public final class AuroraThemeIcons {
     }
 
     static Drawable replace(Resources resources, int id, Drawable original) {
-        if (!megler.NativeUi.enabled()) return original;
         return replace(resources, id, original, SYSTEM);
     }
 

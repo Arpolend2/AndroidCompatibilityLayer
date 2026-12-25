@@ -15,28 +15,47 @@ public final class Manifest {
         public int theme, label, icon, screenOrientation = -1, configChanges, launchMode, windowSoftInputMode, uiOptions, initOrder;
         public boolean exported, enabled = true, grantUriPermissions;
         private boolean exportedDeclared;
+        /** A service's android:isolatedProcess: it runs in a process of its own, isolated, one for each instance it is bound as
+         *  (Context.bindIsolatedService; megler.Processes.instance). Chrome's renderers are such services. */
+        public boolean isolatedProcess;
+        /** android:enabled when it is a boolean resource of the app's (read by PackageManager once there are resources); 0 for a literal. */
+        public int enabledResource;
         public Bundle metaData;
         public final ArrayList<Filter> filters = new ArrayList<>();
+        /** The split whose manifest declares it (ComponentInfo.splitName), null for the base's. */
+        public String split;
     }
+    /** An <intent-filter> as Android's IntentFilter has it (megler.IntentMatch matches one). */
     public static final class Filter {
         public final ArrayList<String> actions = new ArrayList<>(), categories = new ArrayList<>(), schemes = new ArrayList<>(), mimeTypes = new ArrayList<>(), hosts = new ArrayList<>();
-        final ArrayList<String> ports = new ArrayList<>();
-        final ArrayList<android.os.PatternMatcher> paths = new ArrayList<>(), ssps = new ArrayList<>();
+        public final ArrayList<String> ports = new ArrayList<>();
+        public final ArrayList<android.os.PatternMatcher> paths = new ArrayList<>(), ssps = new ArrayList<>();
         boolean usesOwnResources = true;
         boolean activityDataIncomplete;
         public int priority;
         public boolean unsupportedDataConstraints;
+        public boolean autoVerify;
     }
     public static String packageName, applicationClass, versionName, appComponentFactory, appTaskAffinity;
     public static int versionCode, minSdk = 21, targetSdk = 34, appTheme, appLabel, appIcon, appFlags;
-    public static int installLocation = -1;
     public static boolean debuggable, largeHeap, hardwareAccelerated = true, extractNativeLibs = true, allowBackup = true;
     /** Whether the manifest has <uses-sdk>: one without is an app of Android 1's, whose target is that (megler.Permissions). */
     public static boolean usesSdk;
+    /** android:installLocation of <manifest>, PackageInfo's INSTALL_LOCATION_*: -1 (unspecified) when it has none. */
+    public static int installLocation = -1;
     public static Bundle appMetaData = new Bundle();
     public static final ArrayList<Component> activities = new ArrayList<>(), services = new ArrayList<>(), receivers = new ArrayList<>(), providers = new ArrayList<>();
     public static final ArrayList<String> permissions = new ArrayList<>(), libraries = new ArrayList<>();
+    /**
+     * The base's android:isolatedSplits: each feature split has a class loader of its own (megler.Splits). The feature splits
+     * (android:isFeatureSplit), by name, and the split each uses (<uses-split>; null for the base).
+     */
+    public static boolean isolatedSplits;
+    public static final java.util.HashMap<String, String> featureSplits = new java.util.HashMap<>();
     private static boolean sRead;
+    /* The name of the split whose manifest is being read (parse). */
+    private static String sSplit;
+    private static String sApplicationPermission;
 
     private static final String NS = "http://schemas.android.com/apk/res/android";
     private static String full(String n) {
@@ -45,16 +64,36 @@ public final class Manifest {
         if (n.indexOf('.') < 0) return packageName + "." + n;
         return n;
     }
+    /** The first of the app's split APKs among Native's APKs (mg_java.c FIRST_SPLIT_APK): the base is 0, framework-res 1. */
+    private static final int FIRST_SPLIT_APK = 2;
+
     public static synchronized void read() {
         if (sRead) return;
         sRead = true;
         byte[] d = Native.readApkFile(0, "AndroidManifest.xml");
         if (d == null) return;
-        String appPermission = null;
+        parse(d, false);
+        /*
+         * And the components each split declares, as Android's package parser adds a feature split's to the app's (its
+         * manifest and application say nothing more of the app): Chrome 158 (isolatedSplits) has its browser,
+         * ChromeTabbedActivity and the launcher alias com.google.android.apps.chrome.Main, in its split "chrome". The
+         * split's code is in the app's class loader with the base's (mg_java.c, mg_dvm_add_apk).
+         */
+        String[] splits = Native.splitPaths();
+        for (int k = 0; splits != null && k < splits.length; k++) {
+            byte[] m = Native.readApkFile(FIRST_SPLIT_APK + k, "AndroidManifest.xml");
+            if (m != null) parse(m, true);
+        }
+        sSplit = null;
+    }
+
+    private static void parse(byte[] d, boolean split) {
+        String appPermission = sApplicationPermission;
         try {
             XmlBlock.Parser p = new XmlBlock(d, "AndroidManifest.xml").newParser();
             Component cur = null; Filter filter = null;
             boolean inApp = false;          /* components are only those under <application> (<queries> names packages, intents and providers too) */
+            boolean exportedGiven = false;  /* whether the component's android:exported was written (else it is Android's default: exported) */
             int t;
             TypedValue v = new TypedValue();
             while ((t = p.next()) != XmlPullParser.END_DOCUMENT) {
@@ -62,17 +101,33 @@ public final class Manifest {
                     String n = p.getName();
                     if ("intent-filter".equals(n)) filter = null;
                     else if ("application".equals(n)) inApp = false;
-                    else if ("activity".equals(n) || "activity-alias".equals(n) || "service".equals(n) || "receiver".equals(n) || "provider".equals(n)) cur = null;
+                    else if ("activity".equals(n) || "activity-alias".equals(n) || "service".equals(n) || "receiver".equals(n) || "provider".equals(n)) {
+                        exported(cur, exportedGiven, n);
+                        cur = null;
+                    }
                     continue;
                 }
                 if (t != XmlPullParser.START_TAG) continue;
                 String tag = p.getName();
+                if (split) {
+                    // A split's manifest: its components alone, and its name, whether it is a feature split and the split it uses.
+                    if ("manifest".equals(tag)) {
+                        sSplit = p.getAttributeValue(null, "split");
+                        if (sSplit != null && p.getAttributeBooleanValue(NS, "isFeatureSplit", false) && !featureSplits.containsKey(sSplit)) featureSplits.put(sSplit, null);
+                        continue;
+                    }
+                    if ("uses-split".equals(tag) && sSplit != null && featureSplits.containsKey(sSplit)) { featureSplits.put(sSplit, p.getAttributeValue(NS, "name")); continue; }
+                    if ("application".equals(tag)) { inApp = true; continue; }
+                    if (tag.startsWith("uses-")) continue;
+                    if ("meta-data".equals(tag) && cur == null) continue;
+                }
                 switch (tag) {
                 case "manifest":
                     packageName = p.getAttributeValue(null, "package");
+                    isolatedSplits = p.getAttributeBooleanValue(NS, "isolatedSplits", false);
                     versionCode = p.getAttributeIntValue(NS, "versionCode", 1);
-                    installLocation = p.getAttributeIntValue(NS, "installLocation", -1);
                     versionName = p.getAttributeValue(NS, "versionName");
+                    installLocation = p.getAttributeIntValue(NS, "installLocation", -1);
                     break;
                 case "uses-sdk":
                     usesSdk = true;
@@ -95,6 +150,7 @@ public final class Manifest {
                 case "application":
                     inApp = true;
                     appPermission = p.getAttributeValue(NS, "permission");
+                    sApplicationPermission = appPermission;
                     applicationClass = full(p.getAttributeValue(NS, "name"));
                     appTheme = p.getAttributeResourceValue(NS, "theme", 0);
                     appLabel = p.getAttributeResourceValue(NS, "label", 0);
@@ -112,6 +168,7 @@ public final class Manifest {
                     cur = new Component();
                     cur.kind = tag;
                     cur.name = full(p.getAttributeValue(NS, "name"));
+                    cur.splitName = cur.split = split ? sSplit : null;
                     cur.taskAffinity = affinity(p.getAttributeValue(NS, "taskAffinity"), appTaskAffinity, packageName);
                     if ("activity-alias".equals(tag)) {
                         String target = full(p.getAttributeValue(NS, "targetActivity"));
@@ -128,13 +185,16 @@ public final class Manifest {
                     cur.windowSoftInputMode = p.getAttributeIntValue(NS, "windowSoftInputMode", 0);
                     cur.exportedDeclared = p.indexOf(NS, "exported") >= 0;
                     cur.exported = p.getAttributeBooleanValue(NS, "exported", false);
+                    exportedGiven = p.getAttributeValue(NS, "exported") != null;
                     cur.enabled = p.getAttributeBooleanValue(NS, "enabled", true);
+                    cur.enabledResource = p.getAttributeResourceValue(NS, "enabled", 0);
                     cur.authorities = p.getAttributeValue(NS, "authorities");
                     cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
                     cur.process = p.getAttributeValue(NS, "process");
                     cur.permission = ("service".equals(tag) || "receiver".equals(tag) || "activity".equals(tag) ||
                         "activity-alias".equals(tag)) && p.indexOf(NS, "permission") < 0
                         ? appPermission : p.getAttributeValue(NS, "permission");
+                    cur.isolatedProcess = p.getAttributeBooleanValue(NS, "isolatedProcess", false);
                     cur.readPermission = p.getAttributeValue(NS, "readPermission");
                     cur.writePermission = p.getAttributeValue(NS, "writePermission");
                     if (cur.parentActivity == null) cur.parentActivity = full(p.getAttributeValue(NS, "parentActivityName"));
@@ -147,6 +207,7 @@ public final class Manifest {
                 case "intent-filter": if (cur != null) {
                     filter = new Filter(); cur.filters.add(filter);
                     filter.priority = p.getAttributeIntValue(NS, "priority", 0);
+                    filter.autoVerify = p.getAttributeBooleanValue(NS, "autoVerify", false);
                     if ("service".equals(cur.kind) && !cur.exportedDeclared) cur.exported = true;
                 } break;
                 case "action": if (filter != null) filter.actions.add(p.getAttributeValue(NS, "name")); break;
@@ -174,20 +235,6 @@ public final class Manifest {
             android.util.Log.e("Megler", "the manifest could not be read", e);
             return;
         }
-        if (packageName == null) return;
-        int components = 0;
-        for (int i = 0, count = Native.splitCount(); i < count; i++) {
-            byte[] split = Native.readApkFile(i + 2, "AndroidManifest.xml");
-            if (split == null) continue;
-            for (Component c : splitComponents(split, packageName, appTheme, appTaskAffinity, appPermission)) {
-                if ("service".equals(c.kind)) services.add(c);
-                else if ("receiver".equals(c.kind)) receivers.add(c);
-                else if ("provider".equals(c.kind)) providers.add(c);
-                else activities.add(c);
-                components++;
-            }
-        }
-        if (components != 0) android.util.Log.i("Megler", "ACL package: registered split components");
     }
 
     private static void readMetaData(XmlBlock.Parser p, Bundle target, TypedValue v) {
@@ -207,6 +254,15 @@ public final class Manifest {
             else if (v.type == TypedValue.TYPE_FLOAT) target.putFloat(name, v.getFloat());
             else target.putInt(name, v.data);
         }
+    }
+    /*
+     * A component whose manifest does not say android:exported is exported when it has an intent filter, as Android's package
+     * parser decides it -- an activity, a service or a receiver; a provider is not (Android 4.2 and later). It was never
+     * exported here: another app's request for an activity of Android's own Settings (android.settings.WIFI_SETTINGS's
+     * Settings$WifiSettingsActivity, none of which say it) was refused, "which this app does not export".
+     */
+    private static void exported(Component c, boolean given, String tag) {
+        if (c != null && !given && !"provider".equals(tag) && !c.filters.isEmpty()) c.exported = true;
     }
     public static Component activity(String cls) { read(); for (Component c : activities) if (c.name.equals(cls)) return c; return null; }
     static boolean booleanAttribute(XmlBlock.Parser p, String name, boolean defaultValue, android.content.res.ResTable archive, boolean isArchive) {
@@ -246,7 +302,8 @@ public final class Manifest {
         String action = i.getAction();
         if (action == null) return out;
         if (i.getPackage() != null && !i.getPackage().equals(megler.Native.packageName())) return out;
-        for (Component c : list) for (Filter f : c.filters) if (matches(f, i)) { out.add(c); break; }
+        String type = IntentMatch.typeOf(i);
+        for (Component c : list) for (Filter f : c.filters) if (IntentMatch.matches(f, i, type, false)) { out.add(c); break; }
         return out;
     }
     /* an attribute that may name a string resource (Shazam's <data android:scheme="@string/...">): kept as "@<id>", read when used */
@@ -255,38 +312,29 @@ public final class Manifest {
         if (ref != 0) return "@" + ref;
         return p.getAttributeValue(NS, name);
     }
-    static String val(String v) {
+    public static String val(String v) {
         if (v == null || !v.startsWith("@")) return v;
         try { return megler.ContextImpl.app().getResources().getString(Integer.parseInt(v.substring(1))); } catch (Throwable t) { return v; }
     }
     /** The process a component runs in, as Android names it: the app's own when none is named (or ""), "<package>:x" for
-     *  ":x", and a string resource's text when the manifest names one (GmsCore's "@string/common_persistent_process"). */
+     *  ":x", and a string resource's text when the manifest names one (GmsCore's "@string/common_persistent_process"). An
+     *  <activity-alias> runs in its target's, as Android's PackageParser gives it the target's process: the Google app's
+     *  RobinShellAppEntryPointActivity, which names none, is its RobinEntryPointActivity's, in ":search". */
     public static String processOf(Component c) {
+        if ("activity-alias".equals(c.kind) && c.parentActivity != null) {
+            Component target = activity(c.parentActivity);
+            if (target != null && !"activity-alias".equals(target.kind)) c = target;
+        }
         String pkg = megler.Native.packageName(), p = val(c.process);
         return p == null || p.isEmpty() ? pkg : p.startsWith(":") ? pkg + p : p;
     }
-    private static boolean hasVal(java.util.List<String> list, String x) { for (String v : list) if (val(v).equals(x)) return true; return false; }
-    /** Android's intent-filter match: the action (an intent without one passes any filter that lists one), the categories
-     *  (each one the intent names must be the filter's, IntentFilter.matchCategories), then the data -- an intent with a URI
-     *  needs a filter naming its scheme (and host, when the filter names hosts), one without needs a filter without schemes.
+    /** Android's intent-filter match (megler.IntentMatch): the action, the data -- scheme, scheme-specific part, host and port,
+     *  path, MIME type -- and the categories, each one the intent names being the filter's (IntentFilter.matchCategories).
      *  The categories were not looked at: an intent for the phone's home screen (MAIN with CATEGORY_HOME) found the app's own
      *  launcher activity (MAIN with CATEGORY_LAUNCHER), which Facebook's Back on its sign-in and first-run screens, going home
      *  through a launcher of another signature, refused as its own -- and then ended the app rather than going home. */
     static boolean matches(Filter f, android.content.Intent i) {
-        String action = i.getAction();
-        if (action != null ? !f.actions.contains(action) : f.actions.isEmpty()) return false;
-        java.util.Set<String> categories = i.getCategories();
-        if (categories != null) for (String c : categories) if (!hasVal(f.categories, c)) return false;
-        android.net.Uri d = i.getData();
-        if (d == null) return f.schemes.isEmpty() || i.getType() != null && !f.mimeTypes.isEmpty();
-        if (f.schemes.isEmpty() || !hasVal(f.schemes, d.getScheme())) return false;
-        if (!f.hosts.isEmpty()) {
-            String h = d.getHost();
-            boolean hit = false;
-            for (String fv : f.hosts) { String fh = val(fv); if (fh.equals(h) || "*".equals(fh) || (fh.startsWith("*") && h != null && h.endsWith(fh.substring(1)))) hit = true; }
-            if (!hit) return false;
-        }
-        return true;
+        return IntentMatch.matches(f, i, IntentMatch.typeOf(i), false);
     }
 
     private static final String[] PATH_ATTRIBUTES = {"path", "pathPrefix", "pathPattern", "pathAdvancedPattern", "pathSuffix"};
@@ -357,7 +405,7 @@ public final class Manifest {
         if (includeFilter) result.filter = toIntentFilter(f);
     }
 
-    private static android.content.IntentFilter toIntentFilter(Filter f) {
+    public static android.content.IntentFilter toIntentFilter(Filter f) {
         android.content.IntentFilter out = new android.content.IntentFilter();
         out.setPriority(f.priority);
         for (String action : f.actions) out.addAction(action);
@@ -397,7 +445,7 @@ public final class Manifest {
         try {
             XmlBlock.Parser p = new XmlBlock(manifest, label).newParser();
             Component cur = null; Filter filter = null;
-            boolean inApp = false;
+            boolean inApp = false, exportedGiven = false;
             String splitName = null;
             TypedValue value = new TypedValue();
             int t;
@@ -406,7 +454,10 @@ public final class Manifest {
                 if (t == XmlPullParser.END_TAG) {
                     if ("intent-filter".equals(tag) && (!split || p.getDepth() == 4)) filter = null;
                     else if ("application".equals(tag) && (!split || p.getDepth() == 2)) inApp = false;
-                    else if (split ? p.getDepth() == 3 : "activity".equals(tag) || "activity-alias".equals(tag)) cur = null;
+                    else if (split ? p.getDepth() == 3 : "activity".equals(tag) || "activity-alias".equals(tag)) {
+                        exported(cur, exportedGiven, tag);
+                        cur = null;
+                    }
                     continue;
                 }
                 if (t != XmlPullParser.START_TAG) continue;
@@ -432,7 +483,7 @@ public final class Manifest {
                     cur = new Component();
                     cur.kind = tag;
                     cur.name = name;
-                    cur.splitName = splitName;
+                    cur.splitName = cur.split = splitName;
                     cur.theme = appTheme;
                     cur.taskAffinity = affinity(p.getAttributeValue(NS, "taskAffinity"), appAffinity, pkg);
                     if ("activity-alias".equals(tag)) {
@@ -449,8 +500,10 @@ public final class Manifest {
                     cur.windowSoftInputMode = p.getAttributeIntValue(NS, "windowSoftInputMode", 0);
                     cur.exportedDeclared = p.indexOf(NS, "exported") >= 0;
                     cur.exported = p.getAttributeBooleanValue(NS, "exported", false);
+                    exportedGiven = p.getAttributeValue(NS, "exported") != null;
                     cur.enabled = p.getAttributeBooleanValue(NS, "enabled", true);
                     cur.process = p.getAttributeValue(NS, "process");
+                    cur.isolatedProcess = p.getAttributeBooleanValue(NS, "isolatedProcess", false);
                     cur.permission = p.getAttributeValue(NS, "permission");
                     if (split) {
                         if (p.indexOf(NS, "permission") < 0 && ("service".equals(tag) || "receiver".equals(tag) ||
@@ -469,6 +522,7 @@ public final class Manifest {
                 case "intent-filter": if (cur != null && (!split || p.getDepth() == 4)) {
                     filter = new Filter(); cur.filters.add(filter);
                     filter.priority = p.getAttributeIntValue(NS, "priority", 0);
+                    filter.autoVerify = p.getAttributeBooleanValue(NS, "autoVerify", false);
                     if ("service".equals(cur.kind) && !cur.exportedDeclared) cur.exported = true;
                 } break;
                 case "action": if (filter != null && (!split || p.getDepth() == 5)) filter.actions.add(p.getAttributeValue(NS, "name")); break;
@@ -495,6 +549,24 @@ public final class Manifest {
             }
         } catch (Exception e) { android.util.Log.e("Megler", "the manifest of " + pkg + " could not be read", e); }
         return out;
+    }
+    /* A <data> of another APK's filter: its values as they are, its string resources not being this app's. */
+    private static void otherData(XmlBlock.Parser p, Filter f) {
+        String s = p.getAttributeValue(NS, "scheme"), h = p.getAttributeValue(NS, "host"), m = p.getAttributeValue(NS, "mimeType");
+        if (s != null) f.schemes.add(s);
+        if (m != null) f.mimeTypes.add(m);
+        if (h != null) {
+            f.hosts.add(h);
+            f.ports.add(p.getAttributeValue(NS, "port"));
+        }
+        for (int k = 0; k < IntentMatch.PATH_ATTRS.length; k++) {
+            String v = p.getAttributeValue(NS, IntentMatch.PATH_ATTRS[k]);
+            if (v != null) f.paths.add(new android.os.PatternMatcher(v, k));
+        }
+        for (int k = 0; k < IntentMatch.SSP_ATTRS.length; k++) {
+            String v = p.getAttributeValue(NS, IntentMatch.SSP_ATTRS[k]);
+            if (v != null) f.ssps.add(new android.os.PatternMatcher(v, k));
+        }
     }
     private static String full(String n, String pkg) {
         if (n == null) return null;

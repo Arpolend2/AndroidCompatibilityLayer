@@ -87,6 +87,7 @@ extern "C" bool mg_apk_read_info(const char *path, mg_apk_info *info)
                           input == "external3" ? "org.install.external3" :
                           input == "external4" ? "org.install.external4" :
                           input == "microg" ? "com.google.android.gms" :
+                          input == "companion" ? "com.android.vending" :
                           input == "store" || input == "store2" ? "com.aurora.store" : nullptr;
     if (!package) return false;
     std::strcpy(info->package, package);
@@ -99,6 +100,7 @@ extern "C" bool mg_apk_is_microg(const char *path)
     QFile file(QString::fromUtf8(path));
     return file.open(QIODevice::ReadOnly) && file.readAll() == "microg";
 }
+extern "C" void mg_apk_info_free(mg_apk_info *) {}
 extern "C" bool mg_apk_gms_name(const char *package)
 {
     return std::strcmp(package, "com.google.android.gms") == 0;
@@ -143,14 +145,55 @@ int main(int argc, char **argv)
     const bool microgLifecycleTest = argc == 2 && QByteArray(argv[1]) == "--microg-lifecycle-test";
     const bool reminderTest = argc == 2 && QByteArray(argv[1]) == "--signature-reminder-test";
     const bool libraryRefreshTest = argc == 2 && QByteArray(argv[1]) == "--library-refresh-test";
-    if (argc == 1 || rpmGuardTest || rpmProgressTest || rpmCacheInstallerTest || microgLifecycleTest || reminderTest || libraryRefreshTest)
+    const bool settingsNotificationsTest = argc == 2 && QByteArray(argv[1]) == "--settings-notifications-test";
+    const bool googleApkTest = argc == 2 && QByteArray(argv[1]) == "--google-apk-test";
+    if (argc == 1 || rpmGuardTest || rpmProgressTest || rpmCacheInstallerTest || microgLifecycleTest || reminderTest || libraryRefreshTest || settingsNotificationsTest || googleApkTest)
         qputenv("XDG_DATA_HOME", QFile::encodeName(temporary.path()));
-    if (argc == 1 || reminderTest || libraryRefreshTest)
+    if (argc == 1 || reminderTest || libraryRefreshTest || settingsNotificationsTest || googleApkTest)
         qputenv("XDG_CONFIG_HOME", QFile::encodeName(temporary.path()));
     QGuiApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     app.setOrganizationName(QStringLiteral("org.test"));
     app.setApplicationName(QStringLiteral("multitask"));
+    if (googleApkTest) {
+        Probe manager(QStringLiteral("/runtime"));
+        manager.setSharedMicrogModuleRoot(QDir(temporary.path()).filePath(QStringLiteral("shared")));
+        const QString companion = QDir(temporary.path()).filePath(QStringLiteral("companion.apk"));
+        const QString microg = QDir(temporary.path()).filePath(QStringLiteral("microg.apk"));
+        const QString other = QDir(temporary.path()).filePath(QStringLiteral("other.apk"));
+        writeFile(companion, "companion");
+        writeFile(microg, "microg");
+        writeFile(other, "external");
+        manager.installGoogleServicesApk(QUrl::fromLocalFile(companion).toString());
+        check(QFileInfo(manager.googleServicesCompanionApkPath()).isFile() &&
+              manager.microgStatus().contains(QStringLiteral("Companion imported")),
+              "selected Companion is imported");
+        manager.installGoogleServicesApk(other);
+        check(manager.microgStatus().contains(QStringLiteral("Could not import")) && !manager.microgBusy(),
+              "unsupported APK is rejected");
+        manager.installGoogleServicesApk(microg);
+        check(manager.microgBusy(), "selected microG starts the existing installer");
+        return 0;
+    }
+    if (settingsNotificationsTest) {
+        Probe manager(QStringLiteral("/runtime"));
+        int settingsNotifications = 0;
+        int googleNotifications = 0;
+        QObject::connect(&manager, &Probe::runtimeSettingsChanged, &app, [&]() { ++settingsNotifications; });
+        QObject::connect(&manager, &Probe::googleServicesConfigurationChanged, &app, [&]() { ++googleNotifications; });
+        manager.setNativeUiEnabled(true);
+        manager.setNativeUiEnabled(false);
+        check(settingsNotifications == 2 && googleNotifications == 0,
+              "Android UI setting must not reconfigure shared microG");
+        manager.setGoogleServicesProvider(QStringLiteral("microg"));
+        manager.setGoogleServicesGmsApkPath(QStringLiteral("/example/GmsCore.apk"));
+        check(settingsNotifications == 4 && googleNotifications == 2,
+              "provider and APK changes must reconfigure shared microG");
+        manager.setGoogleServicesProvider(QStringLiteral("invalid"));
+        check(settingsNotifications == 5 && googleNotifications == 2,
+              "invalid provider must not reconfigure shared microG");
+        return 0;
+    }
     if ((argc == 3 || argc == 4) && QByteArray(argv[1]) == "--build-standalone") {
         if (argc != 3) return 2;
         const QString cachedPath = QString::fromLocal8Bit(qgetenv("ACL_TEST_CACHED_RPM"));
@@ -730,6 +773,7 @@ int main(int argc, char **argv)
               probe.isAppRunning(QStringLiteral("com.aurora.store")) &&
               embedded.args.size() == 7 && embedded.args.at(3) == storeApk,
               "embedded store starts with the installed APK and is tracked");
+        check(probe.officialStoreStatus().isEmpty(), "store launch does not leave a settings status");
         int logChanges = 0;
         QObject logContext;
         QObject::connect(&probe, &Probe::coreLogChanged, &logContext, [&]() { ++logChanges; });
@@ -760,6 +804,7 @@ int main(int argc, char **argv)
     probe.openOfficialStore();
     check(probe.previewRunning() && probe.isAppRunning(QStringLiteral("com.aurora.store")),
           "installed store starts in a separate preview process");
+    check(probe.officialStoreStatus().isEmpty(), "separate store launch does not leave a settings status");
     const QString storeData = store + QStringLiteral("/com.aurora.store/data");
     {
         QEventLoop wait;

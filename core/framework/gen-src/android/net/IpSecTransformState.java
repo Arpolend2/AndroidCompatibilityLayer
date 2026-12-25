@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class IpSecTransformState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.IpSecTransformState.class);
     public IpSecTransformState(android.os.Parcel p0) {}
     public int describeContents() { return 0; }
     public long getByteCount() { return (meglerProps.get("ByteCount") instanceof Long ? (Long) meglerProps.get("ByteCount") : 0L); }
@@ -13,7 +13,7 @@ public final class IpSecTransformState implements android.os.Parcelable {
     public long getRxHighestSequenceNumber() { return (meglerProps.get("RxHighestSequenceNumber") instanceof Long ? (Long) meglerProps.get("RxHighestSequenceNumber") : 0L); }
     public long getTimestampMillis() { return (meglerProps.get("TimestampMillis") instanceof Long ? (Long) meglerProps.get("TimestampMillis") : 0L); }
     public long getTxHighestSequenceNumber() { return (meglerProps.get("TxHighestSequenceNumber") instanceof Long ? (Long) meglerProps.get("TxHighestSequenceNumber") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     IpSecTransformState() { this((android.os.Parcel) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

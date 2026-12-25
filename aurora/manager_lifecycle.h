@@ -13,10 +13,12 @@
 #include <QQuickPaintedItem>
 #include <QSet>
 #include <QTimer>
+#include <QVariantMap>
 #include <functional>
 #include <memory>
 
 class PreviewKeyboard;
+class NativeWebViewInput;
 class QMouseEvent;
 class QPainter;
 class QQuickItem;
@@ -53,6 +55,7 @@ public:
     static SharedMicrogProviderObject::PackageResolver registryPackageResolver(
         const QString &identityDirectory);
     void setKeepAlive(bool keepAlive);
+    void setSharedMicrogAndroidRoot(const QString &path) { m_provider.setAndroidRoot(path); }
     void refreshSharedMicrogProvider() { m_provider.refreshProviderSetting(); }
     bool submit(const QStringList &arguments) { return m_receiver.submit(arguments); }
     bool recordStoreResult(const QString &path, bool installed, const QByteArray &fingerprint)
@@ -67,6 +70,24 @@ public:
     Q_INVOKABLE void authenticationBack();
     Q_INVOKABLE void cancelAuthentication();
     Q_INVOKABLE void setAuthenticationSurface(QObject *surface, int pixelWidth, int pixelHeight);
+    Q_INVOKABLE bool nativeUiAction(int id, int action, int value);
+    Q_INVOKABLE bool nativeUiTextAction(int id, const QString &payload);
+    Q_INVOKABLE void nativeUiClosed(int id);
+    Q_INVOKABLE bool setNativeWebViewItem(int id, QObject *browser);
+    Q_INVOKABLE QObject *nativeWebViewInputSourceFor(int id);
+    Q_INVOKABLE bool nativeWebViewInput(int id, const QVariantMap &command);
+    Q_INVOKABLE bool nativeWebViewTouch(int id, const QString &phase,
+                                        int pointer, qreal x, qreal y);
+    Q_INVOKABLE bool nativeWebViewWheel(int id, qreal x, qreal y,
+                                        qreal vertical, qreal horizontal);
+    Q_INVOKABLE void nativeWebViewInputState(int id, bool visible);
+    Q_INVOKABLE void nativeWebViewInputRefresh(int id);
+    Q_INVOKABLE bool nativeWebViewProfileRequest(int id, const QString &request);
+    Q_INVOKABLE bool nativeWebViewProfileResult(int id, const QString &reply);
+    Q_INVOKABLE QString nativeWebViewCall(int id, const QString &request);
+    Q_INVOKABLE void deliverAuthenticationWebViewProfileResult(int id, quint64 channel,
+                                                               quint64 generation,
+                                                               const QString &reply);
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     std::shared_ptr<PreviewGpuState> authenticationGpuState() const { return m_authGpuState; }
     Q_INVOKABLE void authenticationGpuAccepted(quint64 channel, quint64 generation, quint64 revision,
@@ -87,6 +108,8 @@ signals:
     void standaloneLaunchFailed(const QString &package, const QString &message);
     void authenticationUiChanged();
     void authenticationFrameChanged();
+    void authenticationWebViewRequest(quint64 channelId, quint64 generation,
+                                      int operation, int webViewId, const QString &payload);
 
 private:
     struct ClientAppMetadata {
@@ -142,6 +165,9 @@ private:
     AuthenticationFramePath m_authFramePath = NoFramePath;
     QPointer<PreviewKeyboard> m_authKeyboard;
     QPointer<QQuickItem> m_authSurface;
+    QHash<int, QPointer<QQuickItem>> m_authWebViews;
+    QHash<int, QPointer<NativeWebViewInput>> m_authWebViewInputs;
+    QSet<int> m_authWebViewIds;
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     std::shared_ptr<PreviewGpuState> m_authGpuState;
     QSize m_authGpuFrameSize;

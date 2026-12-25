@@ -15,7 +15,7 @@ public class PopupWindow {
     private WindowManager mWindowManager;
     private View mContentView, mDecorView;
     private ListPopupWindow mNativeMenu;
-    private boolean mIsShowing, mFocusable, mTouchable = true, mOutsideTouchable, mClippingEnabled = true, mOverlapAnchor, mAttachedInDecor = true, mSplitTouchEnabled = true;
+    private boolean mIsShowing, mFocusable, mTouchable = true, mOutsideTouchable, mClippingEnabled = true, mClipToScreen, mOverlapAnchor, mAttachedInDecor = true, mSplitTouchEnabled = true;
     private boolean mMenuSurface;
     private int mWidth = ViewGroup.LayoutParams.WRAP_CONTENT, mHeight = ViewGroup.LayoutParams.WRAP_CONTENT, mInputMethodMode, mSoftInputMode, mAnimationStyle = -1, mWindowLayoutType = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL;
     private Drawable mBackground;
@@ -73,7 +73,11 @@ public class PopupWindow {
     public void setOutsideTouchable(boolean t) { mOutsideTouchable = t; }
     public boolean isClippingEnabled() { return mClippingEnabled; }
     public void setClippingEnabled(boolean e) { mClippingEnabled = e; }
-    public void setIsClippedToScreen(boolean e) {}
+    /* (Cut to the app's frame where it does not fit in it: Android's mClipToScreen, set by both.) */
+    public void setIsClippedToScreen(boolean e) { mClipToScreen = e; }
+    public boolean isClippedToScreen() { return mClipToScreen; }
+    public void setClipToScreenEnabled(boolean e) { mClipToScreen = e; }
+    public boolean isClipToScreenEnabled() { return mClipToScreen; }
     public boolean isSplitTouchEnabled() { return mSplitTouchEnabled; }
     public void setSplitTouchEnabled(boolean e) { mSplitTouchEnabled = e; }
     public boolean isAttachedInDecor() { return mAttachedInDecor; }
@@ -163,26 +167,85 @@ public class PopupWindow {
         WindowManager.LayoutParams p = createParams();
         p.token = anchor.getWindowToken();
         preparePopup();
-        findDropDownPosition(anchor, p, xoff, yoff, gravity);
+        /*
+         * Placed under the anchor and added first; then, of a size its content decides, measured in its window and placed
+         * where that size has it go (above the anchor when it does not fit under it) -- once the main loop's turn that showed
+         * it is over. Its content is measured neither before its window has it nor within showAsDropDown, as on Android, where
+         * the first measure of a popup is its window's first traversal, after the call: OneDrive's drop-down menu is a
+         * ComposeView, which cannot be measured before it is in a window ("Cannot locate windowRecomposer; View ... is not
+         * attached to a window"), nor before the app has given the popup's root the ViewTreeLifecycleOwner Compose looks
+         * for there, which it does after showAsDropDown returns ("ViewTreeLifecycleOwner not found from
+         * android.widget.PopupWindow$PopupDecor"); the app ended as the menu was opened.
+         */
+        findDropDownPosition(anchor, p, xoff, yoff, gravity, false);
         mWindowManager.addView(mDecorView, p);
+        if (mWidth < 0 || mHeight < 0) {
+            // (Its window attaches and measures it at its first frame, megler.ViewRoot: placed then, by the size it was given,
+            // before it is drawn.)
+            final View decor = mDecorView;
+            decor.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    decor.getViewTreeObserver().removeOnPreDrawListener(this);
+                    if (!isShowing() || mDecorView != decor || mAnchor != anchor) return true;
+                    WindowManager.LayoutParams lp = (WindowManager.LayoutParams) decor.getLayoutParams();
+                    int x = lp.x, y = lp.y, w = lp.width, h = lp.height;
+                    findDropDownPosition(anchor, lp, mAnchorXoff, mAnchorYoff, mAnchorGravity, true);
+                    if (lp.x == x && lp.y == y && lp.width == w && lp.height == h) return true;
+                    mWindowManager.updateViewLayout(decor, lp);
+                    return false;
+                }
+            });
+        }
     }
     private void findDropDownPosition(View anchor, WindowManager.LayoutParams p, int xoff, int yoff, int gravity) {
+        findDropDownPosition(anchor, p, xoff, yoff, gravity, true);
+    }
+    /*
+     * Where a drop-down goes, as Android's findDropDownPosition puts it: under the anchor (at its right edge for the gravity
+     * RIGHT), above it where it does not fit under it and fits above, and otherwise moved into the app's frame -- whether
+     * clipping is enabled or not (setClippingEnabled(false) only lets the window manager leave it where it is put). A popup
+     * that fills its parent is the size of the app's frame, and its window gets that size. It is cut to the frame only when
+     * it is clipped to the screen (setIsClippedToScreen). Microsoft Edge's menu, a popup that fills its parent with clipping
+     * off, dropped from its "..." button at the bottom right (621,1208), had been left there at the screen's size, with only
+     * its top left corner on the screen; on Android it covers the frame from 0,0.
+     *
+     * `measure`: a size the content decides is measured (the popup is in its window); otherwise it is taken as none.
+     */
+    private void findDropDownPosition(View anchor, WindowManager.LayoutParams p, int xoff, int yoff, int gravity, boolean measure) {
         anchor.getLocationOnScreen(mTmp);
-        int ax = mTmp[0], ay = mTmp[1];
-        int sw = megler.Native.screenWidth(), sh = megler.Native.screenHeight();
-        // measure to flip above when it does not fit below, and to keep it on screen
+        final int ax = mTmp[0], ay = mTmp[1], aw = anchor.getWidth(), ah = anchor.getHeight();
+        if (mOverlapAnchor) yoff -= ah;
+        Rect frame = new Rect();
+        anchor.getWindowVisibleDisplayFrame(frame);
         int w = mWidth, h = mHeight;
-        if (w < 0 || h < 0) {
-            mDecorView.measure(View.MeasureSpec.makeMeasureSpec(sw, mWidth == ViewGroup.LayoutParams.MATCH_PARENT ? View.MeasureSpec.EXACTLY : View.MeasureSpec.AT_MOST), View.MeasureSpec.makeMeasureSpec(sh, View.MeasureSpec.AT_MOST));
+        if (w == ViewGroup.LayoutParams.MATCH_PARENT) w = frame.width();
+        if (h == ViewGroup.LayoutParams.MATCH_PARENT) h = frame.height();
+        p.width = w; p.height = h;
+        // a size the content decides: measured, to flip it above when it does not fit under the anchor and to keep it on the screen
+        if ((w < 0 || h < 0) && measure) {
+            int sw = megler.Native.screenWidth(), sh = megler.Native.screenHeight();
+            mDecorView.measure(w < 0 ? View.MeasureSpec.makeMeasureSpec(sw, View.MeasureSpec.AT_MOST) : View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                               h < 0 ? View.MeasureSpec.makeMeasureSpec(sh, View.MeasureSpec.AT_MOST) : View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
             if (w < 0) w = mDecorView.getMeasuredWidth();
             if (h < 0) h = mDecorView.getMeasuredHeight();
         }
-        int x = ax + xoff, y = ay + (mOverlapAnchor ? 0 : anchor.getHeight()) + yoff;
-        if ((Gravity.getAbsoluteGravity(gravity, anchor.getLayoutDirection()) & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.RIGHT) x = ax + anchor.getWidth() - w + xoff;
-        Rect frame = new Rect();
-        anchor.getWindowVisibleDisplayFrame(frame);
-        if (y + h > frame.bottom) { int above = ay - h - yoff + (mOverlapAnchor ? anchor.getHeight() : 0); if (above >= frame.top) y = above; else y = Math.max(frame.top, frame.bottom - h); }
-        if (mClippingEnabled) { if (x + w > frame.right) x = frame.right - w; if (x < frame.left) x = frame.left; }
+        if (w < 0) w = 0;
+        if (h < 0) h = 0;
+        int x = ax + xoff, y = ay + ah + yoff;
+        if ((Gravity.getAbsoluteGravity(gravity, anchor.getLayoutDirection()) & Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.RIGHT) x -= w - aw;
+        // vertically: under the anchor where it fits; above it where it fits there; else moved into the frame (cut where clipped)
+        if (!(y >= frame.top && h <= frame.bottom - y)) {
+            if (h <= y - ah - frame.top) y = ay - h + yoff + (mOverlapAnchor ? ah : 0);
+            else {
+                if (y + h > frame.bottom) y = frame.bottom - h;
+                if (y < frame.top) { y = frame.top; if (mClipToScreen && h > frame.height()) p.height = frame.height(); }
+            }
+        }
+        // horizontally: where it fits; else moved into the frame (cut where clipped)
+        if (!(x >= frame.left && w <= frame.right - x)) {
+            if (x + w > frame.right) x = frame.right - w;
+            if (x < frame.left) { x = frame.left; if (mClipToScreen && w > frame.width()) p.width = frame.width(); }
+        }
         p.gravity = Gravity.LEFT | Gravity.TOP;
         p.x = x; p.y = y;
         // ViewRoot places panels inside the screen's insets; these are screen coordinates
@@ -257,14 +320,11 @@ public class PopupWindow {
     protected android.graphics.Rect getTransitionEpicenter() { return null; }
     protected boolean hasContentView() { return false; }
     protected boolean hasDecorView() { return false; }
-    public boolean isClipToScreenEnabled() { return (megler.Fill.get(meglerFill, "ClipToScreenEnabled") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "ClipToScreenEnabled") : false); }
-    public boolean isClippedToScreen() { return false; }
     public boolean isLaidOutInScreen() { return false; }
     public boolean isLayoutInScreenEnabled() { return (megler.Fill.get(meglerFill, "LayoutInScreenEnabled") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "LayoutInScreenEnabled") : false); }
     protected boolean isLayoutInsetDecor() { return (megler.Fill.get(meglerFill, "LayoutInsetDecor") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "LayoutInsetDecor") : false); }
     public boolean isTouchModal() { return false; }
     protected boolean isTransitioningToDismiss() { return (megler.Fill.get(meglerFill, "TransitioningToDismiss") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "TransitioningToDismiss") : false); }
-    public void setClipToScreenEnabled(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "ClipToScreenEnabled", Boolean.valueOf(p0)); }
     protected void setDropDown(boolean p0) {}
     public void setIgnoreCheekPress() {}
     public void setIsLaidOutInScreen(boolean p0) {}

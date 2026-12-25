@@ -4,12 +4,12 @@ package android.service.credentials;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BeginCreateCredentialResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.credentials.BeginCreateCredentialResponse.class);
     public BeginCreateCredentialResponse() {}
     public int describeContents() { return 0; }
     public java.util.List getCreateEntries() { return (meglerProps.get("CreateEntries") != null ? (java.util.List) meglerProps.get("CreateEntries") : new java.util.ArrayList()); }
     public android.service.credentials.RemoteEntry getRemoteCreateEntry() { return (android.service.credentials.RemoteEntry) meglerProps.get("RemoteCreateEntry"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

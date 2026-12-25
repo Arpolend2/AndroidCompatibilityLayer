@@ -4,16 +4,16 @@ package android.view.textclassifier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ConversationActions implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.ConversationActions.class);
     public ConversationActions(java.util.List p0, java.lang.String p1) {}
     public int describeContents() { return 0; }
     public java.util.List getConversationActions() { return (meglerProps.get("ConversationActions") != null ? (java.util.List) meglerProps.get("ConversationActions") : new java.util.ArrayList()); }
     public java.lang.String getId() { return (java.lang.String) meglerProps.get("Id"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ConversationActions() { this((java.util.List) null, (java.lang.String) null); }
     public static final class Message implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.ConversationActions.Message.class);
         public static android.app.Person PERSON_USER_OTHERS;
         public static android.app.Person PERSON_USER_SELF;
         public int describeContents() { return 0; }
@@ -21,7 +21,7 @@ public final class ConversationActions implements android.os.Parcelable {
         public android.os.Bundle getExtras() { return (android.os.Bundle) meglerProps.get("Extras"); }
         public java.time.ZonedDateTime getReferenceTime() { return (java.time.ZonedDateTime) meglerProps.get("ReferenceTime"); }
         public java.lang.CharSequence getText() { return (java.lang.CharSequence) meglerProps.get("Text"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Message() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -35,7 +35,7 @@ public final class ConversationActions implements android.os.Parcelable {
     }
     public static final class Request implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.ConversationActions.Request.class);
         public static final java.lang.String HINT_FOR_IN_APP = "in_app";
         public static final java.lang.String HINT_FOR_NOTIFICATION = "notification";
         public int describeContents() { return 0; }
@@ -46,7 +46,7 @@ public final class ConversationActions implements android.os.Parcelable {
         public int getMaxSuggestions() { return (meglerProps.get("MaxSuggestions") instanceof Integer ? (Integer) meglerProps.get("MaxSuggestions") : 0); }
         public android.view.textclassifier.SystemTextClassifierMetadata getSystemTextClassifierMetadata() { return (android.view.textclassifier.SystemTextClassifierMetadata) meglerProps.get("SystemTextClassifierMetadata"); }
         public android.view.textclassifier.TextClassifier.EntityConfig getTypeConfig() { return (android.view.textclassifier.TextClassifier.EntityConfig) meglerProps.get("TypeConfig"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected Request() {}
         public static final class Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

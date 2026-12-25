@@ -1,7 +1,9 @@
 // Overlay of core/framework/src/android/app/job/JobParameters.java (tools/build-framework.sh).
 // It differs in being a job's: those Megler's job scheduler gives a job's service (JobScheduler, overlaid) have the job's id,
 // extras and transient extras, the phone's network for a job that needs one, and the work enqueued for it (dequeueWork; null
-// when there is no more, which ends the job, as on Android). The original's had none of it.
+// when there is no more, which ends the job, as on Android), and, for a job that waited for a change of content, the URIs
+// and authorities told changed (getTriggeredContentUris, getTriggeredContentAuthorities; null for a job run at its deadline
+// with nothing changed, which isOverrideDeadlineExpired says). The original's had none of it.
 //
 // Everything else is the original's, unchanged.
 package android.app.job;

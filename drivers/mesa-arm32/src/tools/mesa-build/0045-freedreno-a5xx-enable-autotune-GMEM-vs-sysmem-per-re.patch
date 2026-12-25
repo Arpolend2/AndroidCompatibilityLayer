@@ -1,0 +1,144 @@
+From 430bbec8065447ebdf488ec29adba116221180ab Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Fri, 27 Nov 2026 22:24:14 +0700
+Subject: [PATCH] freedreno/a5xx: enable autotune (GMEM vs sysmem per render
+ target)
+
+Record the samples-passed counter at the start and end of each batch
+(tile_init/tile_fini and sysmem_prep/sysmem_fini) into the autotune
+results buffer with ZPASS_DONE, followed by a CACHE_FLUSH_TS fence write,
+and set gmem_reason_mask like a6xx so fd_autotune_use_bypass() uses the
+per-render-target history instead of only the <=5 draws fallback.  The
+blob does the same kind of decision (A5xContext::HwDetermineFlushMode).
+FD5_AUTOTUNE=0 disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_gmem.c | 44 +++++++++++++++++++
+ .../drivers/freedreno/a5xx/fd5_screen.c       | 13 ++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index 834adff..8b39dbc 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -25,6 +25,7 @@
+ #include "util/u_atomic.h"
+ #include "fd5_program.h"
+ #include "fd5_zsa.h"
++#include "freedreno_autotune.h"
+ 
+ static void
+ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
+@@ -409,6 +410,41 @@ emit_binning_pass(struct fd_batch *batch) assert_dt
+ }
+ 
+ /* before first tile */
++/* Autotune (chon GMEM/sysmem theo lich su moi render target, nhu a6xx va
++ * blob Android HwDetermineFlushMode): ghi bo dem samples-passed luc dau/cuoi
++ * batch vao fd_autotune_results; cuoi batch ghi fence qua CACHE_FLUSH_TS de
++ * CPU biet ket qua da co.
++ */
++static void
++emit_autotune_samples(struct fd_batch *batch, struct fd_ringbuffer *ring,
++                      bool end) assert_dt
++{
++   struct fd_autotune *at = &batch->ctx->autotune;
++   struct fd_batch_result *result = batch->autotune_result;
++
++   if (!result)
++      return;
++
++   OUT_PKT4(ring, REG_A5XX_RB_SAMPLE_COUNT_CONTROL, 1);
++   OUT_RING(ring, A5XX_RB_SAMPLE_COUNT_CONTROL_COPY);
++
++   OUT_PKT4(ring, REG_A5XX_RB_SAMPLE_COUNT_ADDR, 2);
++   if (end)
++      OUT_RELOC(ring, results_ptr(at, result[result->idx].samples_end), 0, 0);
++   else
++      OUT_RELOC(ring, results_ptr(at, result[result->idx].samples_start), 0, 0);
++
++   fd5_event_write(batch, ring, ZPASS_DONE, false);
++   fd_reset_wfi(batch);
++
++   if (end) {
++      OUT_PKT7(ring, CP_EVENT_WRITE, 4);
++      OUT_RING(ring, CP_EVENT_WRITE_0_EVENT(CACHE_FLUSH_TS));
++      OUT_RELOC(ring, results_ptr(at, fence), 0, 0);
++      OUT_RING(ring, result->fence);
++   }
++}
++
+ static void
+ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+ {
+@@ -423,6 +459,8 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+ 
+    fd5_emit_lrz_flush(batch, ring);
+ 
++   emit_autotune_samples(batch, ring, false);
++
+    OUT_PKT4(ring, REG_A5XX_GRAS_CL_CNTL, 1);
+    OUT_RING(ring, 0x00000080); /* GRAS_CL_CNTL */
+ 
+@@ -732,6 +770,8 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
+ 
+    fd5_emit_lrz_flush(batch, ring);
+ 
++   emit_autotune_samples(batch, ring, true);
++
+    fd5_cache_flush(batch, ring);
+    fd5_set_render_mode(batch->ctx, ring, BYPASS);
+ }
+@@ -749,6 +789,8 @@ fd5_emit_sysmem_prep(struct fd_batch *batch) assert_dt
+    if (batch->prologue)
+       fd5_emit_ib(ring, batch->prologue);
+ 
++   emit_autotune_samples(batch, ring, false);
++
+    OUT_PKT7(ring, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+    OUT_RING(ring, 0x0);
+ 
+@@ -813,6 +855,8 @@ fd5_emit_sysmem_fini(struct fd_batch *batch)
+ 
+    fd5_emit_lrz_flush(batch, ring);
+ 
++   emit_autotune_samples(batch, ring, true);
++
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
+ }
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index 2a33320..e108f5a 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -15,6 +15,7 @@
+ #include "fd5_format.h"
+ #include "fd5_resource.h"
+ #include "fd5_screen.h"
++#include "util/u_debug.h"
+ #include "fd5_gmem.h"
+ 
+ #include "ir3/ir3_compiler.h"
+@@ -142,6 +143,18 @@ fd5_screen_init(struct pipe_screen *pscreen)
+    if (screen->gmemsize_bytes > 2 * FD5_CCU_CACHE_SIZE)
+       screen->gmemsize_bytes -= 2 * FD5_CCU_CACHE_SIZE;
+ 
++   /* Autotune GMEM/sysmem theo lich su moi render target (samples-passed do
++    * fd5_gmem.c ghi), nhu a6xx. Truoc day a5xx chi co luat du phong (sysmem
++    * khi khong clear va <= 5 draw) -> moi pass nho van di GMEM + binning ep.
++    * FD5_AUTOTUNE=0 de tat.
++    */
++   if (debug_get_bool_option("FD5_AUTOTUNE", true)) {
++      screen->gmem_reason_mask = (enum fd_gmem_reason)(
++            FD_GMEM_CLEARS_DEPTH_STENCIL |
++            FD_GMEM_DEPTH_ENABLED | FD_GMEM_STENCIL_ENABLED |
++            FD_GMEM_BLEND_ENABLED | FD_GMEM_LOGICOP_ENABLED);
++   }
++
+    fd5_emit_init_screen(pscreen);
+    ir3_screen_init(pscreen);
+ 
+-- 
+2.35.1.windows.2
+

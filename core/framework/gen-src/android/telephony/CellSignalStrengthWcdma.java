@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CellSignalStrengthWcdma extends android.telephony.CellSignalStrength implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.CellSignalStrengthWcdma.class);
     public static final java.lang.String LEVEL_CALCULATION_METHOD_RSCP = "rscp";
     public static final java.lang.String LEVEL_CALCULATION_METHOD_RSSI = "rssi";
     public CellSignalStrengthWcdma() { super(); }
@@ -23,7 +23,7 @@ public final class CellSignalStrengthWcdma extends android.telephony.CellSignalS
     public boolean isValid() { return (meglerProps.get("Valid") instanceof Boolean ? (Boolean) meglerProps.get("Valid") : false); }
     public void setDefaultValues() {}
     public void updateLevel(android.os.PersistableBundle p0, android.telephony.ServiceState p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public boolean equals(java.lang.Object p0) { return false; }
     public int hashCode() { return 0; }
 }

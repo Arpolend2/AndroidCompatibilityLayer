@@ -1,0 +1,56 @@
+From c848776a55660a0d0ba4d2b7db5d394aab59f6a0 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 09:42:06 +0700
+Subject: [PATCH] wgl: private heap on by default
+
+Asphalt 9 profile: the GL thread spent ~6.5% waiting on the CRT process
+heap lock (_malloc_base/_calloc_base/_free_base).  Enable the private heap
+by default; FD_MESA_HEAP=0 or %TEMP%\fd_mesa_heap_off.on turns it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/targets/wgl/wgl_heap_count.c | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/targets/wgl/wgl_heap_count.c b/src/gallium/targets/wgl/wgl_heap_count.c
+index ca563b3..255684c 100644
+--- a/src/gallium/targets/wgl/wgl_heap_count.c
++++ b/src/gallium/targets/wgl/wgl_heap_count.c
+@@ -11,8 +11,8 @@
+  * Hai chuc nang, quyet dinh mot lan o lan cap phat dau tien (chi dung API
+  * kernel32, khong goi malloc cua CRT):
+  *
+- * 1. Heap rieng (FD_MESA_HEAP=1 hoac file %TEMP%\fd_mesa_heap.on; mac dinh
+- *    tat): Mesa cap phat tu HeapCreate rieng thay vi heap process cua UCRT,
++ * 1. Heap rieng (mac dinh BAT; tat bang FD_MESA_HEAP=0 hoac file
++ *    %TEMP%\fd_mesa_heap_off.on): Mesa cap phat tu HeapCreate rieng thay vi heap process cua UCRT,
+  *    nen khong tranh khoa heap voi cac thread cua game. Moi khoi co header
+  *    8 byte (magic ^ dia chi) de free/realloc nhan ra khoi cua ta; khoi
+  *    khong co magic (do UCRT cap: _dupenv_s, ...) di qua _free_base /
+@@ -75,15 +75,19 @@ mode_get(void)
+    if (env_on("FD_MESA_MALLOC_STATS", &on) && on)
+       nm |= M_STATS;
+ 
+-   bool priv = false;
++   /* Mac dinh BAT (profile A9: ~6,5% luong GL cho khoa heap CRT).
++    * Tat: FD_MESA_HEAP=0 hoac file %TEMP%\fd_mesa_heap_off.on (app UWP).
++    */
++   bool priv = true;
+    if (env_on("FD_MESA_HEAP", &on)) {
+       priv = on;
+    } else {
+       char p[MAX_PATH];
+       DWORD n = GetTempPathA(MAX_PATH, p);
+-      if (n && n < MAX_PATH - 20) {
+-         memcpy(p + n, "fd_mesa_heap.on", 16);
+-         priv = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++      if (n && n < MAX_PATH - 24) {
++         memcpy(p + n, "fd_mesa_heap_off.on", 20);
++         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
++            priv = false;
+       }
+    }
+    if (priv) {
+-- 
+2.35.1.windows.2
+

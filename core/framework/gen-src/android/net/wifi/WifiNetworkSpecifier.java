@@ -4,7 +4,7 @@ package android.net.wifi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiNetworkSpecifier extends android.net.NetworkSpecifier implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.WifiNetworkSpecifier.class);
     public android.util.Pair bssidPatternMatcher;
     public android.os.PatternMatcher ssidPatternMatcher;
     public android.net.wifi.WifiConfiguration wifiConfiguration;
@@ -19,7 +19,7 @@ public final class WifiNetworkSpecifier extends android.net.NetworkSpecifier imp
     public int[] getPreferredChannelFrequenciesMhz() { return (int[]) meglerProps.get("PreferredChannelFrequenciesMhz"); }
     public boolean isPreferSecondarySta() { return (meglerProps.get("PreferSecondarySta") instanceof Boolean ? (Boolean) meglerProps.get("PreferSecondarySta") : false); }
     public android.net.NetworkSpecifier redact() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

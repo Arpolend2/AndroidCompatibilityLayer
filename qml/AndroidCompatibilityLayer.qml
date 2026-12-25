@@ -29,19 +29,55 @@ ApplicationWindow {
         accentColor: window.systemAccent
         z: 100000
     }
+    BackBlurFade {
+        id: microgBackBlurFadeOverlay
+        parent: pageStack.currentPage ? pageStack.currentPage : window.contentItem
+        player: microgPreview
+        darkTheme: window.systemDark
+        accentColor: window.systemAccent
+        z: 100000
+    }
     palette.colorScheme: probe.androidTheme === "light" ? Theme.DarkOnLight
                          : probe.androidTheme === "dark" ? Theme.LightOnDark : Theme.colorScheme
     readonly property color pageBackground: probe.androidTheme === "" ? "transparent" : palette.overlayBackgroundColor
     readonly property bool systemDark: Theme.colorScheme === Theme.LightOnDark
     readonly property color systemAccent: Theme.highlightColor
     property var microgPage: null
+    property var microgBackPage: null
+    property var microgReturnPage: null
     property var storePage: null
     property var storeBackPage: null
     property var storeReturnPage: null
+    property bool storeCloseAfterReturn: false
+    property bool storeCloseRequested: false
+    property bool reopenStoreAfterAutoClose: false
     property var authenticationPage: null
     property var authenticationReturnPage: null
     property var launcherPage: null
     property var yandexFormComponent: null
+    property var storeDownloadCards: []
+    property bool storeDownloadAwaitingImport: false
+    property bool libraryImportCompleted: false
+    function updateStoreDownloadCards() {
+        if (storePreview.storeDownloads.length) {
+            storeDownloadGraceTimer.stop()
+            storeDownloadAwaitingImport = false
+            storeDownloadCards = storePreview.storeDownloads
+        } else if (storeDownloadCards.length) {
+            storeDownloadAwaitingImport = true
+            if (!probe.libraryImportActive) storeDownloadGraceTimer.restart()
+        }
+    }
+    Timer {
+        id: storeDownloadGraceTimer
+        interval: 2000
+        onTriggered: {
+            if (!probe.libraryImportActive && window.storeDownloadAwaitingImport) {
+                window.storeDownloadCards = []
+                window.storeDownloadAwaitingImport = false
+            }
+        }
+    }
     readonly property var libraryApps: {
         var result = []
         var apps = probe.installedApps
@@ -52,6 +88,27 @@ ApplicationWindow {
     function libraryIsVisible(current, applicationActive) {
         return applicationActive && current && current.objectName === "launcherPage" &&
                 current.section === 0 && !probe.installConfirmationVisible
+    }
+    function closeStoreOnLibraryReturn() {
+        if (storeCloseAfterReturn && !storeCloseRequested && launcherPage &&
+                pageStack.currentPage === launcherPage && launcherPage.section === 0) {
+            storeCloseRequested = true
+            storePreview.closeStoreWhenIdle()
+        }
+    }
+    Timer {
+        id: storeLibraryCloseTimer
+        interval: 0
+        onTriggered: window.closeStoreOnLibraryReturn()
+    }
+    Connections {
+        target: pageStack
+        onCurrentPageChanged: storeLibraryCloseTimer.restart()
+    }
+    Connections {
+        target: storePreview
+        onStoreAutoCloseInterrupted: window.reopenStoreAfterAutoClose = !!window.storeBackPage
+        onStoreDownloadsChanged: window.updateStoreDownloadCards()
     }
     function rpmDetailsAreVisible(current, applicationActive, appPackage) {
         return applicationActive && current && current.objectName === "appDetailsPage" &&
@@ -265,6 +322,24 @@ ApplicationWindow {
     }
     Connections {
         target: probe
+        onExternalInstallBusyChanged: {
+            if (probe.libraryImportActive) {
+                window.libraryImportCompleted = false
+                storeDownloadGraceTimer.stop()
+            } else {
+                window.libraryImportCompleted = false
+                if (window.storeDownloadAwaitingImport) {
+                    window.storeDownloadCards = []
+                    window.storeDownloadAwaitingImport = false
+                }
+            }
+        }
+        onPreviewRunningChanged: {
+            if (window.reopenStoreAfterAutoClose && !probe.isAppRunning("com.aurora.store")) {
+                window.reopenStoreAfterAutoClose = false
+                if (window.storeBackPage) probe.openOfficialStore()
+            }
+        }
         onManagerUpdateAvailable: {
             managerUpdateBanner.previewBody = message
             managerUpdateBanner.replacesId = 0
@@ -272,16 +347,20 @@ ApplicationWindow {
         }
         onMicrogDownloadNotification: microgDownloadNotification.publishUpdate(message, percent, complete)
         onMicrogPreviewRequested: {
-            if (!window.microgPage) {
-                window.microgPage = pageStack.push(microgPageComponent,
-                                                  { "player": microgPreview, "stack": pageStack })
-                if (!window.microgPage) {
+            if (!window.microgBackPage) {
+                window.microgReturnPage = pageStack.currentPage
+                window.microgBackPage = pageStack.push(storeBackPageComponent, { "isStore": false })
+                if (!window.microgBackPage) {
                     console.error("Could not open microG settings")
+                    window.microgReturnPage = null
                     microgPreview.stop()
                 }
             }
         }
         onOfficialStorePreviewRequested: {
+            window.storeCloseAfterReturn = false
+            window.storeCloseRequested = false
+            storePreview.cancelStoreCloseWhenIdle()
             if (window.storePage) {
                 if (pageStack.currentPage !== window.storePage &&
                         pageStack.currentPage !== window.storeBackPage)
@@ -308,6 +387,12 @@ ApplicationWindow {
             signatureBanner.publish()
         }
         onLibraryAppAddedNotice: {
+            if (probe.libraryImportActive) window.libraryImportCompleted = true
+            if (window.storeDownloadAwaitingImport) {
+                window.storeDownloadCards = []
+                window.storeDownloadAwaitingImport = false
+                storeDownloadGraceTimer.stop()
+            }
             var current = pageStack.currentPage
             if (window.libraryIsVisible(current, Qt.application.state === Qt.ApplicationActive))
                 return
@@ -411,6 +496,7 @@ ApplicationWindow {
         id: microgPageComponent
         EmbeddedMicrogPage {
             allowedOrientations: window.auroraOrientations()
+            Component.onCompleted: window.microgPage = this
             onClosed: window.microgPage = null
         }
     }
@@ -419,40 +505,56 @@ ApplicationWindow {
         EmbeddedMicrogPage {
             allowedOrientations: window.auroraOrientations()
             Component.onCompleted: window.storePage = this
-            onClosed: window.storePage = null
+            onClosed: {
+                window.storePage = null
+                window.storeCloseAfterReturn = true
+                storeLibraryCloseTimer.restart()
+            }
         }
     }
     Component {
         id: storeBackPageComponent
         Page {
             id: storeBackPage
-            objectName: "storeBackPage"
+            property bool isStore: true
+            readonly property var targetPreview: isStore ? storePreview : microgPreview
+            objectName: isStore ? "storeBackPage" : "microgBackPage"
             allowedOrientations: window.auroraOrientations()
             property bool navigationError: false
             Component.onCompleted: {
-                StoreNavigation.initialize(pageStack, storeBackPage, storePageComponent,
-                                           storePreview, storePreview, PageStackAction.Immediate,
+                StoreNavigation.initialize(pageStack, storeBackPage, isStore ? storePageComponent : microgPageComponent,
+                                           targetPreview, targetPreview, PageStackAction.Immediate,
                                            PageStatus.Active, storeFrameTimer,
-                                           { "player": storePreview, "stack": pageStack, "storeMode": true,
+                                           { "player": targetPreview, "stack": pageStack, "storeMode": isStore,
                                              "navigationPicker": function(component, properties, proxy) {
                                                  var result = StoreNavigation.pick(component, properties, proxy)
                                                  storeNavigationTimer.restart()
                                                  return result
                                              } },
                                            function() {
-                                               var destination = window.storeReturnPage
+                                               var destination = isStore ? window.storeReturnPage : window.microgReturnPage
                                                if (destination) {
                                                    console.info("Embedded preview: returning to manager after Android Back.")
+                                                   if (isStore) {
+                                                       window.reopenStoreAfterAutoClose = false
+                                                       window.storeCloseAfterReturn = true
+                                                   }
                                                    pageStack.pop(destination, PageStackAction.Immediate)
+                                                   if (isStore) storeLibraryCloseTimer.restart()
                                                } else
-                                                   console.error("Cannot return from Aurora Store: manager page is unavailable")
-                                           }, storeBackBlurFadeOverlay)
+                                                   console.error("Cannot return from Android preview: manager page is unavailable")
+                                           }, isStore ? storeBackBlurFadeOverlay : microgBackBlurFadeOverlay)
                 storeNavigationTimer.restart()
             }
             Component.onDestruction: {
                 StoreNavigation.shutdown()
-                window.storeBackPage = null
-                window.storeReturnPage = null
+                if (isStore) {
+                    window.storeBackPage = null
+                    window.storeReturnPage = null
+                } else {
+                    window.microgBackPage = null
+                    window.microgReturnPage = null
+                }
             }
             onStatusChanged: storeNavigationTimer.restart()
             Timer {
@@ -471,7 +573,7 @@ ApplicationWindow {
                 onCurrentPageChanged: storeNavigationTimer.restart()
             }
             Connections {
-                target: storePreview
+                target: storeBackPage.targetPreview
                 onFrameChanged: StoreNavigation.frameChanged()
                 onGestureBackResult: StoreNavigation.gestureBackResult(result)
                 onAppBackgrounded: StoreNavigation.appBackgrounded()
@@ -483,18 +585,18 @@ ApplicationWindow {
             BackFallbackGlass {
                 objectName: "storeBackFallbackGlass"
                 requested: !storeBackPage.navigationError &&
-                           (storePreview.androidUiOnly === true ||
-                            !(storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame))
+                           (storeBackPage.targetPreview.androidUiOnly === true ||
+                            !(storeBackPage.targetPreview.hasBackPreview || storeBackPage.targetPreview.hasBlurredCurrentFrame))
                 darkTheme: window.systemDark
                 accentColor: window.systemAccent
             }
             Loader {
                 objectName: "storeBackPreviewLoader"
                 anchors.fill: parent
-                active: !storeBackPage.navigationError && storePreview.androidUiOnly !== true &&
-                        (storePreview.hasBackPreview || storePreview.hasBlurredCurrentFrame)
+                active: !storeBackPage.navigationError && storeBackPage.targetPreview.androidUiOnly !== true &&
+                        (storeBackPage.targetPreview.hasBackPreview || storeBackPage.targetPreview.hasBlurredCurrentFrame)
                 sourceComponent: Component {
-                    PreviewSurface { backPreview: true; player: storePreview }
+                    PreviewSurface { backPreview: true; player: storeBackPage.targetPreview }
                 }
             }
             Column {
@@ -504,9 +606,10 @@ ApplicationWindow {
                 Button {
                     text: qsTr("Close")
                     onClicked: {
-                        storePreview.stop()
-                        if (window.storeReturnPage)
-                            pageStack.pop(window.storeReturnPage, PageStackAction.Immediate)
+                        storeBackPage.targetPreview.stop()
+                        var destination = storeBackPage.isStore ? window.storeReturnPage : window.microgReturnPage
+                        if (destination)
+                            pageStack.pop(destination, PageStackAction.Immediate)
                     }
                 }
             }
@@ -556,6 +659,14 @@ ApplicationWindow {
                     text: qsTr("Waiting for the Google sign-in screen...")
                     color: "white"
                 }
+            }
+            AndroidWebViewHost {
+                id: authenticationWebViews
+                host: sharedMicrogAuth
+            }
+            Connections {
+                target: sharedMicrogAuth
+                onAuthenticationWebViewRequest: authenticationWebViews.receive(operation, webViewId, payload)
             }
             Button {
                 id: cancelAuthentication
@@ -637,6 +748,7 @@ ApplicationWindow {
             allowedOrientations: window.auroraOrientations()
             property bool busy: probe.externalInstallBusy
             property int section: 0
+            onSectionChanged: storeLibraryCloseTimer.restart()
             property var apps: window.libraryApps
             Component.onCompleted: window.launcherPage = launcher
             Component.onDestruction: window.launcherPage = null
@@ -659,7 +771,7 @@ ApplicationWindow {
                 stack: pageStack
                 rootPage: launcher
                 section: launcher.section
-                sectionCount: 4
+                sectionCount: 3
                 blocked: probe.installConfirmationVisible
                 immediateAction: PageStackAction.Immediate
                 onSectionRequested: {
@@ -749,71 +861,6 @@ ApplicationWindow {
             }
 
             Component {
-                id: localeDialog
-                Dialog {
-                    backgroundColor: window.pageBackground
-                    objectName: "androidLocaleDialog"
-                    allowedOrientations: window.auroraOrientations()
-                    canAccept: localeInput.text.trim().length > 0
-                    onAccepted: probe.setAndroidLocale(localeInput.text)
-                    Column {
-                        width: parent.width
-                        DialogHeader { title: qsTr("Language and region"); acceptText: qsTr("Use this") }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            text: qsTr("Enter a language and region tag, such as de-DE, uk-UA, pt-BR or zh-Hant-TW.")
-                            wrapMode: Text.Wrap
-                        }
-                        TextField {
-                            id: localeInput
-                            objectName: "androidLocaleInput"
-                            width: parent.width
-                            placeholderText: "de-DE"
-                            text: probe.androidLocale || probe.systemAndroidLocale
-                        }
-                    }
-                }
-            }
-
-            Component {
-                id: locationDialog
-                Dialog {
-                    backgroundColor: window.pageBackground
-                    objectName: "androidLocationDialog"
-                    allowedOrientations: window.auroraOrientations()
-                    canAccept: probe.validAndroidLocation(locationInput.text)
-                    onAccepted: probe.setAndroidLocation(locationInput.text)
-                    Column {
-                        width: parent.width
-                        DialogHeader { title: qsTr("A place for apps"); acceptText: qsTr("Use this place") }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            text: qsTr("Enter latitude from -90 to 90 and longitude from -180 to 180, separated by a comma. Use a dot for decimals, for example 55.751244, 37.618423.")
-                            wrapMode: Text.Wrap
-                        }
-                        TextField {
-                            id: locationInput
-                            objectName: "androidLocationInput"
-                            width: parent.width
-                            placeholderText: "55.751244, 37.618423"
-                            text: probe.androidLocation || ""
-                        }
-                        Label {
-                            objectName: "androidLocationValidationError"
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: locationInput.text.trim().length > 0 && !probe.validAndroidLocation(locationInput.text)
-                            color: palette.highlightColor
-                            wrapMode: Text.Wrap
-                            text: qsTr("Enter valid latitude and longitude.")
-                        }
-                    }
-                }
-            }
-
-            Component {
                 id: removeFromLibrary
                 Dialog {
                     backgroundColor: window.pageBackground
@@ -831,6 +878,63 @@ ApplicationWindow {
                             text: qsTr("Remove the saved APK, cached RPMs and manager data for %1? Installed standalone RPMs are not removed. This cannot be undone.").arg(appName)
                             wrapMode: Text.Wrap
                             textFormat: Text.PlainText
+                        }
+                    }
+                }
+            }
+
+            Component {
+                id: libraryDownload
+                Item {
+                    objectName: "libraryDownloadItem"
+                    width: (libraryGrid.width - (libraryGrid.columns - 1) * libraryGrid.spacing) / libraryGrid.columns
+                    height: Theme.itemSizeLarge
+                    Item {
+                        id: downloadIcon
+                        x: Theme.paddingSmall
+                        width: Theme.iconSizeMedium
+                        height: width
+                        anchors.verticalCenter: parent.verticalCenter
+                        ProgressCircle {
+                            objectName: "libraryDownloadProgress"
+                            anchors.fill: parent
+                            visible: !window.storeDownloadAwaitingImport && modelData.max > 0 && !modelData.indeterminate
+                            minimumValue: 0
+                            maximumValue: 1
+                            value: Math.max(0, Math.min(1, modelData.progress / modelData.max))
+                        }
+                        BusyIndicator {
+                            objectName: "libraryDownloadSpinner"
+                            anchors.centerIn: parent
+                            size: BusyIndicatorSize.Medium
+                            scale: Math.min(1, parent.width / Math.max(1, implicitWidth),
+                                            parent.height / Math.max(1, implicitHeight))
+                            running: window.storeDownloadAwaitingImport || !(modelData.max > 0 && !modelData.indeterminate)
+                            visible: running
+                        }
+                    }
+                    Column {
+                        x: downloadIcon.x + downloadIcon.width + Theme.paddingMedium
+                        width: parent.width - x - Theme.paddingSmall
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Theme.paddingSmall
+                        Label {
+                            width: parent.width
+                            text: modelData.title || qsTr("Downloading...")
+                            textFormat: Text.PlainText
+                            truncationMode: TruncationMode.Fade
+                            color: palette.primaryColor
+                        }
+                        Label {
+                            width: parent.width
+                            text: window.storeDownloadAwaitingImport ? qsTr("Adding application to library...")
+                                  : (modelData.text || (probe.libraryImportActive && !window.storeDownloadCards.length
+                                                        ? "" : qsTr("Downloading...")))
+                            visible: text.length > 0
+                            textFormat: Text.PlainText
+                            truncationMode: TruncationMode.Fade
+                            font.pixelSize: Theme.fontSizeExtraSmall
+                            color: palette.secondaryColor
                         }
                     }
                 }
@@ -1080,7 +1184,7 @@ ApplicationWindow {
                 VerticalScrollDecorator {}
                 PullDownMenu {
                     objectName: "mainPulleyMenu"
-                    visible: launcher.section === 0 || launcher.section === 2
+                    visible: launcher.section === 0 || launcher.section === 1
                     MenuItem {
                         objectName: "openOfficialStore"
                         visible: launcher.section === 0
@@ -1097,7 +1201,7 @@ ApplicationWindow {
                     }
                     MenuItem {
                         objectName: "toggleDetailedLog"
-                        visible: launcher.section === 2
+                        visible: launcher.section === 1
                         text: probe.detailedLogEnabled ? qsTr("Disable and clear logs") : qsTr("Enable logs")
                         onClicked: {
                             if (probe.detailedLogEnabled)
@@ -1108,25 +1212,25 @@ ApplicationWindow {
                     }
                     MenuItem {
                         objectName: "holdDetailedLog"
-                        visible: launcher.section === 2 && probe.detailedLogEnabled
+                        visible: launcher.section === 1 && probe.detailedLogEnabled
                         text: probe.detailedLogPaused ? qsTr("Resume logs") : qsTr("Hold logs")
                         onClicked: probe.setDetailedLogPaused(!probe.detailedLogPaused)
                     }
                     MenuItem {
                         objectName: "clearLogFolder"
-                        visible: launcher.section === 2 && probe.detailedLogEnabled
+                        visible: launcher.section === 1 && probe.detailedLogEnabled
                         text: qsTr("Clear log folder")
                         onClicked: pageStack.push(clearLogFolderDialog)
                     }
                     MenuItem {
                         objectName: "reportToYandex"
-                        visible: launcher.section === 2 && probe.detailedLogEnabled
+                        visible: launcher.section === 1 && probe.detailedLogEnabled
                         text: qsTr("Send to developer")
                         onClicked: logActions.openYandexForm()
                     }
                     MenuItem {
                         objectName: "saveLog"
-                        visible: launcher.section === 2 && probe.detailedLogEnabled
+                        visible: launcher.section === 1 && probe.detailedLogEnabled
                         enabled: logActions.canAct
                         text: qsTr("Save to file")
                         onClicked: logActions.saveLog()
@@ -1145,7 +1249,8 @@ ApplicationWindow {
                         Label {
                             x: Theme.horizontalPageMargin
                             width: parent.width - 2 * x
-                            visible: launcher.apps.length === 0
+                            visible: launcher.apps.length === 0 && window.storeDownloadCards.length === 0 &&
+                                     !probe.libraryImportActive
                             wrapMode: Text.Wrap
                             color: palette.secondaryColor
                             text: qsTr("No Apps Yet\nPick an Android app's APK to add it to the library.")
@@ -1158,30 +1263,31 @@ ApplicationWindow {
                             columns: Screen.sizeCategory >= Screen.Large ? 2 : 1
                             spacing: Theme.paddingMedium
                             Repeater {
+                                objectName: "storeDownloadsRepeater"
+                                model: window.storeDownloadCards
+                                delegate: libraryDownload
+                            }
+                            Repeater {
+                                objectName: "libraryImportRepeater"
+                                model: probe.libraryImportActive && !window.libraryImportCompleted &&
+                                       window.storeDownloadCards.length === 0
+                                       ? [{ "title": qsTr("Adding application to library..."), "text": "",
+                                            "max": 0, "progress": 0, "indeterminate": true }] : []
+                                delegate: libraryDownload
+                            }
+                            Repeater {
                                 objectName: "installedAppsRepeater"
                                 model: launcher.apps
                                 delegate: libraryApp
                             }
                         }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: launcher.busy
-                            wrapMode: Text.Wrap
-                            color: palette.secondaryColor
-                            text: qsTr("An external installation is in progress.")
-                        }
                     }
 
-                    DeviceInformation {
-                        width: parent.width
-                        visible: launcher.section === 1
-                    }
                     Label {
                         objectName: "detailedLogError"
                         x: Theme.horizontalPageMargin
                         width: parent.width - 2 * x
-                        visible: launcher.section === 2 && probe.detailedLogError.length > 0
+                        visible: launcher.section === 1 && probe.detailedLogError.length > 0
                         text: probe.detailedLogError
                         wrapMode: Text.Wrap
                         color: palette.highlightColor
@@ -1190,7 +1296,7 @@ ApplicationWindow {
                         id: logContent
                         objectName: "logContent"
                         width: parent.width
-                        visible: launcher.section === 2 && probe.detailedLogEnabled
+                        visible: launcher.section === 1 && probe.detailedLogEnabled
                         spacing: Theme.paddingMedium
                         Label {
                             x: Theme.horizontalPageMargin
@@ -1301,7 +1407,7 @@ ApplicationWindow {
                         objectName: "settingsContent"
                         property string linkError: ""
                         width: parent.width
-                        visible: launcher.section === 3
+                        visible: launcher.section === 2
                         Item { width: parent.width; height: Theme.paddingMedium }
                         TextSwitch {
                             objectName: "autoInstallRpm"
@@ -1311,90 +1417,13 @@ ApplicationWindow {
                             automaticCheck: false
                             onClicked: probe.setAutoInstallRpm(!checked)
                         }
-                        ComboBox {
-                            objectName: "renderSize"
-                            label: qsTr("Resolution")
-                            currentIndex: [0, 960, 1280, 1600].indexOf(probe.renderSizeCap)
-                            menu: ContextMenu {
-                                MenuItem { text: qsTr("Native"); onClicked: probe.setRenderSizeCap(0) }
-                                MenuItem { objectName: "renderSize960"; text: "960"; onClicked: probe.setRenderSizeCap(960) }
-                                MenuItem { text: "1280"; onClicked: probe.setRenderSizeCap(1280) }
-                                MenuItem { text: "1600"; onClicked: probe.setRenderSizeCap(1600) }
-                            }
-                        }
-                        ComboBox {
-                            objectName: "androidLocale"
-                            label: qsTr("Language and region")
-                            automaticSelection: false
-                            currentIndex: !probe.androidLocale ? 0 : probe.androidLocale === "en-US" ? 1 : 2
-                            menu: ContextMenu {
-                                MenuItem { objectName: "localeSystem"; text: qsTr("The phone's (%1)").arg(probe.systemAndroidLocale); onClicked: probe.setAndroidLocale("") }
-                                MenuItem { objectName: "localeEnglish"; text: qsTr("English (United States)"); onClicked: probe.setAndroidLocale("en-US") }
-                                MenuItem {
-                                    objectName: "localeOther"
-                                    text: probe.androidLocale && probe.androidLocale !== "en-US" ? probe.androidLocale : qsTr("Another")
-                                    onClicked: pageStack.push(localeDialog)
-                                }
-                            }
-                        }
-                        ComboBox {
-                            objectName: "androidTheme"
-                            label: qsTr("Theme")
-                            automaticSelection: false
-                            currentIndex: ["", "light", "dark"].indexOf(probe.androidTheme)
-                            menu: ContextMenu {
-                                MenuItem { objectName: "themeSystem"; text: qsTr("As the device"); onClicked: probe.setAndroidTheme("") }
-                                MenuItem { objectName: "themeLight"; text: qsTr("Light"); onClicked: probe.setAndroidTheme("light") }
-                                MenuItem { objectName: "themeDark"; text: qsTr("Dark"); onClicked: probe.setAndroidTheme("dark") }
-                            }
-                        }
                         TextSwitch {
-                            objectName: "androidUiOnly"
-                            text: qsTr("Android elements only")
-                            description: qsTr("Turn off all native Aurora elements, including the Aurora WebView: apps show their own Android controls, dialogs and menus and use the Android WebView. Applies when an app is next opened; recreate standalone RPMs. The Android WebView (Chromium) ships in the app's shared Android runtime.")
-                            checked: probe.androidUiOnly
+                            objectName: "nativeUiEnabled"
+                            text: qsTr("Additional Aurora elements")
+                            description: qsTr("Use additional Aurora controls, dialogs and menus in Android apps. Applies when an app is next opened; recreate standalone RPMs.")
+                            checked: probe.nativeUiEnabled
                             automaticCheck: false
-                            onClicked: probe.setAndroidUiOnly(!checked)
-                        }
-                        ComboBox {
-                            objectName: "androidLocation"
-                            label: qsTr("Location")
-                            automaticSelection: false
-                            currentIndex: probe.androidLocation ? 1 : 0
-                            menu: ContextMenu {
-                                MenuItem { objectName: "locationDevice"; text: qsTr("The phone's location"); onClicked: probe.setAndroidLocation("") }
-                                MenuItem {
-                                    objectName: "locationFixed"
-                                    text: probe.androidLocation || qsTr("A place set here")
-                                    onClicked: pageStack.push(locationDialog)
-                                }
-                            }
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            color: palette.secondaryColor
-                            wrapMode: Text.Wrap
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            text: qsTr("Android apps may receive the phone's location, or the coordinates you set here. Device location requires Aurora's Location permission.")
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            color: palette.secondaryColor
-                            wrapMode: Text.Wrap
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            text: qsTr("Resolution is the longest side in pixels. Changes apply when an app is next opened.")
-                        }
-                        GoogleServicesSettings {
-                            width: parent.width
-                            pageStack: window.pageStack
-                            pageBackground: window.pageBackground
-                        }
-                        OfficialStoreSettings {
-                            width: parent.width
-                            pageStack: window.pageStack
-                            pageBackground: window.pageBackground
+                            onClicked: probe.setNativeUiEnabled(!checked)
                         }
                         SectionHeader { objectName: "managerUpdateHeading"; text: qsTr("Updates") }
                         TextSwitch {
@@ -1452,6 +1481,17 @@ ApplicationWindow {
                             font.pixelSize: Theme.fontSizeExtraSmall
                             color: palette.secondaryColor
                             text: qsTr("New manager versions come from GitHub releases, including prereleases. The RPM is checked before the system installer opens.")
+                        }
+                        GoogleServicesSettings {
+                            objectName: "googleServicesSettings"
+                            width: parent.width
+                            pageStack: window.pageStack
+                            pageBackground: window.pageBackground
+                        }
+                        OfficialStoreSettings {
+                            width: parent.width
+                            pageStack: window.pageStack
+                            pageBackground: window.pageBackground
                         }
                         SectionHeader { objectName: "managerAboutHeading"; text: qsTr("About") }
                         Item {
@@ -1516,7 +1556,7 @@ ApplicationWindow {
                             objectName: "managerReleaseNotes"
                             x: Theme.horizontalPageMargin
                             width: parent.width - 2 * x
-                            text: qsTr("- Added a new GPU scene and improved rendering performance.\n- Replaced some Android controls with native Aurora elements and system icons.\n- Added a previous-screen preview for the Back gesture.\n- Switched Android WebView to Aurora's system WebView.\n- Improved text input, menus, navigation and app compatibility.\n- Improved diagnostics and standalone log storage.")
+                            text: qsTr("- games work!!!1!;\n- integrated Megler updates: IPC, accounts, camera, audio and MediaCodec;\n- updated GPU surface and WebView handling;\n- moved the runtime into a shared library;\n- removed unnecessary directories and font files from the package;\n- reduced the package size by about 5 times")
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
                             color: palette.secondaryColor
@@ -1612,12 +1652,11 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { "title": qsTr("Library"), "icon": "icon-m-file-apk" },
-                        { "title": qsTr("Device"), "icon": "icon-m-device" },
                         { "title": qsTr("Log"), "icon": "icon-m-document" },
                         { "title": qsTr("Settings"), "icon": "icon-m-setting" }
                     ]
                     BackgroundItem {
-                        width: navigation.width / 4
+                        width: navigation.width / 3
                         height: navigation.height
                         onClicked: {
                             launcher.section = index

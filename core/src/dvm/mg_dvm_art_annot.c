@@ -45,7 +45,8 @@ static bool set_at(mg_dvm_dex *d, u32 off, aset *out)
     out->d = d;
     out->offsets = NULL;
     out->count = 0;
-    if (!off || (u64)off + 4 > d->size) return false;
+    /* (Nothing outside the file, nor in its code where its view leaves the code out: mg_dvm_dex.c.) */
+    if (!off || (u64)off + 4 > d->size || mg_dvm_dex_in_hole(d, off)) return false;
     out->count = mg_dvm_rd32(d->b + off);
     if ((u64)off + 4 + (u64)out->count * 4 > d->size) {
         out->count = 0;
@@ -62,7 +63,7 @@ static const u8 *directory(const mg_dvm_class *c, u32 *nfields, u32 *nmethods, u
     u32 off;
     if (!d || c->prim || c->component) return NULL;
     off = mg_dvm_rd32(d->b + d->cls_off + 32 * (size_t)c->def + 20);
-    if (!off || (u64)off + 16 > d->size) return NULL;
+    if (!off || (u64)off + 16 > d->size || mg_dvm_dex_in_hole(d, off)) return NULL;
     *nfields = mg_dvm_rd32(d->b + off + 4);
     *nmethods = mg_dvm_rd32(d->b + off + 8);
     *nparams = mg_dvm_rd32(d->b + off + 12);
@@ -107,7 +108,7 @@ static bool method_set(const mg_dvm_method *m, aset *out)
 static const u8 *item(const aset *s, u32 i, u8 *visibility)
 {
     u32 off = mg_dvm_rd32(s->offsets + 4 * (size_t)i);
-    if (!off || (u64)off + 2 > s->d->size) return NULL;
+    if (!off || (u64)off + 2 > s->d->size || mg_dvm_dex_in_hole(s->d, off)) return NULL;
     *visibility = s->d->b[off];
     return s->d->b + off + 1;
 }
@@ -647,7 +648,7 @@ N(Executable_getParameterAnnotationsNative)
     const u8 *dir = directory(m->cls, &nf, &nm, &np);
     mg_jobj *out;
     off = dir ? entry_for(dir + 16 + 8 * ((size_t)nf + nm), np, m->idx) : 0;
-    if (!off || (u64)off + 4 > d->size) return;
+    if (!off || (u64)off + 4 > d->size || mg_dvm_dex_in_hole(d, off)) return;
     count = mg_dvm_rd32(d->b + off);
     if ((u64)off + 4 + (u64)count * 4 > d->size) return;
     out = mg_dvm_new_array("[[Ljava/lang/annotation/Annotation;", (i32)count);

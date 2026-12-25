@@ -2,6 +2,9 @@
 <!-- The test app of the Java driver (tools/build-test-app.sh): an Application, one Activity, a layout from resources. No native library. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.hello" android:versionCode="1" android:versionName="1.0">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <!-- The phone's contacts (Contacts.java), which the test lets the app have. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
     <application android:name=".App" android:label="@string/app_name" android:icon="@drawable/mark">
         <activity android:name=".MainActivity" android:label="@string/app_name">
             <intent-filter>

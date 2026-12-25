@@ -4,7 +4,7 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class InlineSuggestionsRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.InlineSuggestionsRequest.class);
     public static final int SUGGESTION_COUNT_UNLIMITED = 2147483647;
     public int describeContents() { return 0; }
     public void filterContentTypes() {}
@@ -18,7 +18,7 @@ public final class InlineSuggestionsRequest implements android.os.Parcelable {
     public android.os.LocaleList getSupportedLocales() { return (android.os.LocaleList) meglerProps.get("SupportedLocales"); }
     public void setHostDisplayId(int p0) { meglerProps.put("HostDisplayId", Integer.valueOf(p0)); }
     public void setHostInputToken(android.os.IBinder p0) { meglerProps.put("HostInputToken", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected InlineSuggestionsRequest() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

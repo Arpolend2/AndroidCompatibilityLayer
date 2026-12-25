@@ -4,11 +4,11 @@ package android.nfc;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AvailableNfcAntenna implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.nfc.AvailableNfcAntenna.class);
     public AvailableNfcAntenna(int p0, int p1) {}
     public int describeContents() { return 0; }
     public int getLocationX() { return (meglerProps.get("LocationX") instanceof Integer ? (Integer) meglerProps.get("LocationX") : 0); }
     public int getLocationY() { return (meglerProps.get("LocationY") instanceof Integer ? (Integer) meglerProps.get("LocationY") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     AvailableNfcAntenna() { this((int) 0, (int) 0); }
 }

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A stand-in for Google Play services in a process of their own (the flag gms-process, megler.Ipc; tools/gms-process-apps.sh):
+  their package, run as the app it is, started out of sight for its client's channel. The client, gmsuser, reaches it as an
+  app reaches theirs: a bound service, a started one, a broadcast receiver, a provider; and it sends the client a
+  broadcast back, and the client's PendingIntent.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.google.android.gms"
+    android:versionCode="264131009" android:versionName="26.41.31 (a stand-in in a process of its own)">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <application android:label="@string/app_name">
+        <!-- (An app with no activity is not run on its own: this one, never started here, makes it one, as their settings do.) -->
+        <activity android:name="megler.test.gmsstand.Main" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name="megler.test.gmsstand.Api" android:exported="true">
+            <intent-filter>
+                <action android:name="megler.test.gmsstand.API" />
+            </intent-filter>
+        </service>
+        <service android:name="megler.test.gmsstand.Started" android:exported="true">
+            <intent-filter>
+                <action android:name="megler.test.gmsstand.START" />
+            </intent-filter>
+        </service>
+        <receiver android:name="megler.test.gmsstand.Ping" android:exported="true">
+            <intent-filter>
+                <action android:name="megler.test.gmsstand.PING" />
+            </intent-filter>
+        </receiver>
+        <provider android:name="megler.test.gmsstand.Rows" android:authorities="com.google.android.gms.standin.rows" android:exported="true" />
+    </application>
+</manifest>

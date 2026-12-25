@@ -24,8 +24,11 @@ enum { READY = 1, OPEN = 2, CLOSE = 3, STOP = 4, ACK = 5, NACK = 6, DISCONNECTED
        TOUCH = 12, BACK = 13, TEXT_COMMIT = 14, TEXT_KEY = 15,
        KEYBOARD_CLOSED = 16, KEYBOARD_HEIGHT = 17,
        FRAME_DELIVERED = 18, FRAME_SUPPRESSED = 19, FRAME_SEND_FAILED = 20,
-       UI_RESIZE = 21 };
+       UI_RESIZE = 21, WEBVIEW_REQUEST = 22, WEBVIEW_CALL = 23,
+       WEBVIEW_CALL_RESULT = 24, WEBVIEW_ACTION = 25, WEBVIEW_TEXT = 26,
+       WEBVIEW_PROFILE_RESULT = 27, WEBVIEW_NOOP = 28 };
 enum { HEADER_SIZE = 28, MAX_PACKAGE = 255, MAX_CONTROL_INPUT = 4096,
+       MAX_WEBVIEW_INPUT = 128 * 1024,
        FRAME_HEADER_SIZE = 56, FRAME_CHUNK = 60 * 1024, MAX_FRAME_BYTES = 16 * 1024 * 1024,
        FRAME_SEND_TIMEOUT_MS = 1000 };
 static int control_fd = -1;
@@ -65,6 +68,84 @@ static void write64(unsigned char *p, uint64_t value)
 {
     write32(p, (uint32_t)(value >> 32));
     write32(p + 4, (uint32_t)value);
+}
+
+static int send_packet_payload(unsigned type, uint64_t channel, uint32_t uid, uint32_t pid,
+                               uint64_t generation, const void *payload, size_t payload_size)
+{
+    unsigned char *packet;
+    struct iovec iov;
+    struct msghdr message;
+    ssize_t sent;
+    const size_t packet_size = HEADER_SIZE + 8 + payload_size;
+    if (!channel || !generation || payload_size > MAX_WEBVIEW_INPUT ||
+        (payload_size && !payload)) return 0;
+    packet = (unsigned char *)malloc(packet_size);
+    if (!packet) return 0;
+    memcpy(packet, "MGR1", 4);
+    write32(packet + 4, type);
+    write64(packet + 8, channel);
+    write32(packet + 16, uid);
+    write32(packet + 20, pid);
+    write32(packet + 24, (uint32_t)(8 + payload_size));
+    write64(packet + HEADER_SIZE, generation);
+    if (payload_size) memcpy(packet + HEADER_SIZE + 8, payload, payload_size);
+    memset(&message, 0, sizeof(message));
+    iov.iov_base = packet;
+    iov.iov_len = packet_size;
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    pthread_mutex_lock(&send_lock);
+    do { sent = sendmsg(control_fd, &message, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+    pthread_mutex_unlock(&send_lock);
+    free(packet);
+    if (sent != (ssize_t)packet_size) {
+        fprintf(stderr, "shared microG: WebView control send failed: %s\n",
+                sent < 0 ? strerror(errno) : "short packet");
+        shutdown(control_fd, SHUT_RDWR);
+        return 0;
+    }
+    return 1;
+}
+
+static bool MEGLER_CB shared_webview_request(void *user, int operation, int id,
+                                            const char *payload)
+{
+    uint64_t channel, generation;
+    size_t length;
+    int sent;
+    (void)user;
+    if (operation < 9 || operation > 12 || id <= 0 || !payload) return false;
+    length = strnlen(payload, MAX_WEBVIEW_INPUT + 1);
+    if (length > MAX_WEBVIEW_INPUT) return false;
+    pthread_mutex_lock(&ui_lock);
+    channel = active_ui_channel;
+    generation = channel ? ui_generation : 0;
+    sent = channel && generation &&
+           send_packet_payload(WEBVIEW_REQUEST, channel, (uint32_t)id,
+                               (uint32_t)operation, generation, payload, length);
+    pthread_mutex_unlock(&ui_lock);
+    return sent != 0;
+}
+
+struct webview_reply_buffer {
+    char *value;
+    size_t capacity;
+    size_t length;
+    int exceeded;
+};
+
+static void MEGLER_CB receive_webview_reply(void *user, const char *reply)
+{
+    struct webview_reply_buffer *buffer = (struct webview_reply_buffer *)user;
+    size_t length = reply ? strnlen(reply, buffer->capacity) : 0;
+    if (length >= buffer->capacity) {
+        buffer->exceeded = 1;
+        return;
+    }
+    if (length) memcpy(buffer->value, reply, length);
+    buffer->value[length] = 0;
+    buffer->length = length;
 }
 
 static int send_packet_fields(unsigned type, uint64_t channel, uint32_t uid, uint32_t pid,
@@ -111,6 +192,35 @@ static int send_frame_diagnostic(unsigned type, uint64_t channel, uint32_t first
     return 1;
 }
 
+struct webview_call_task {
+    uint64_t channel;
+    uint64_t generation;
+    uint32_t token;
+    char *request;
+};
+
+static void *run_webview_call(void *opaque)
+{
+    struct webview_call_task *task = (struct webview_call_task *)opaque;
+    char *result = (char *)calloc(MAX_WEBVIEW_INPUT + 1, 1);
+    struct webview_reply_buffer reply = { result, MAX_WEBVIEW_INPUT + 1, 0, 0 };
+    int succeeded = result && megler_webview_call(task->request, 5000,
+                                                  receive_webview_reply, &reply);
+    if (reply.exceeded) succeeded = 0;
+    pthread_mutex_lock(&ui_lock);
+    if (succeeded && (active_ui_channel != task->channel ||
+                      ui_generation != task->generation)) succeeded = 0;
+    if (active_ui_channel == task->channel && ui_generation == task->generation)
+        (void)send_packet_payload(WEBVIEW_CALL_RESULT, task->channel, task->token,
+                                  succeeded ? 1u : 0u, task->generation,
+                                  result ? result : "", succeeded ? reply.length : 0);
+    pthread_mutex_unlock(&ui_lock);
+    free(result);
+    free(task->request);
+    free(task);
+    return NULL;
+}
+
 static int package_valid(const unsigned char *name, size_t size)
 {
     size_t i;
@@ -132,7 +242,7 @@ static int package_valid(const unsigned char *name, size_t size)
 
 static void worker_receive(mg_jcall *call)
 {
-    unsigned char packet[HEADER_SIZE + 8 + MAX_CONTROL_INPUT];
+    unsigned char packet[HEADER_SIZE + 8 + MAX_WEBVIEW_INPUT];
     union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int) * 8)]; } ancillary;
     struct iovec iov = { packet, sizeof(packet) };
     struct msghdr message;
@@ -180,7 +290,9 @@ static void worker_receive(mg_jcall *call)
         if (type >= TOUCH && type <= KEYBOARD_HEIGHT) {
             if (package_size < 8 || (size_t)n != HEADER_SIZE + package_size) invalid = 1;
             else generation = read64(packet + HEADER_SIZE);
-        } else if (type == UI_RESIZE) {
+        } else if (type == UI_RESIZE || type == WEBVIEW_ACTION ||
+                   type == WEBVIEW_TEXT || type == WEBVIEW_PROFILE_RESULT ||
+                   type == WEBVIEW_CALL) {
             if (package_size < 8 || (size_t)n != HEADER_SIZE + package_size) invalid = 1;
             else generation = read64(packet + HEADER_SIZE);
         }
@@ -212,6 +324,16 @@ static void worker_receive(mg_jcall *call)
                 package_size != 16 || n != HEADER_SIZE + 16 || count ||
                 !read32(packet + HEADER_SIZE + 8) || read32(packet + HEADER_SIZE + 8) > 8192 ||
                 read32(packet + HEADER_SIZE + 12) > 3) invalid = 1;
+        } else if (type == WEBVIEW_ACTION) {
+            if (!channel || !generation || !uid || !pid || package_size != 8 ||
+                n != HEADER_SIZE + 8 || count ||
+                (pid >> 16) < 1 || (pid >> 16) > 7) invalid = 1;
+        } else if (type == WEBVIEW_TEXT || type == WEBVIEW_PROFILE_RESULT ||
+                   type == WEBVIEW_CALL) {
+            if (!channel || !generation || !uid || package_size <= 8 ||
+                package_size > MAX_WEBVIEW_INPUT + 8 ||
+                n != HEADER_SIZE + package_size || count ||
+                memchr(packet + HEADER_SIZE + 8, 0, package_size - 8)) invalid = 1;
         } else invalid = 1;
     }
     if (invalid) {
@@ -222,7 +344,60 @@ static void worker_receive(mg_jcall *call)
         call->ret.l = NULL;
         return;
     }
-    if (type == OPEN) {
+    if (type == WEBVIEW_ACTION || type == WEBVIEW_TEXT ||
+        type == WEBVIEW_PROFILE_RESULT || type == WEBVIEW_CALL) {
+        unsigned char *body = packet + HEADER_SIZE + 8;
+        const size_t body_size = package_size - 8;
+        int active;
+        pthread_mutex_lock(&ui_lock);
+        active = channel == active_ui_channel && generation == ui_generation;
+        pthread_mutex_unlock(&ui_lock);
+        if (active && type == WEBVIEW_ACTION) {
+            const int action = (int)(pid >> 16);
+            const int value = (int)(pid & 0xffff);
+            (void)megler_ui_action((int)uid, action, value);
+        } else if (active && (type == WEBVIEW_TEXT || type == WEBVIEW_PROFILE_RESULT)) {
+            char *text_payload = (char *)malloc(body_size + 1);
+            if (text_payload) {
+                memcpy(text_payload, body, body_size);
+                text_payload[body_size] = 0;
+                if (type == WEBVIEW_TEXT)
+                    (void)megler_ui_text_action((int)uid, text_payload);
+                else
+                    (void)megler_webview_profile_result((int)uid, text_payload);
+                free(text_payload);
+            }
+        } else if (active && type == WEBVIEW_CALL) {
+            struct webview_call_task *task =
+                (struct webview_call_task *)calloc(1, sizeof(*task));
+            int scheduled = 0;
+            if (task) {
+                pthread_t thread;
+                task->request = (char *)malloc(body_size + 1);
+                if (task->request) {
+                    memcpy(task->request, body, body_size);
+                    task->request[body_size] = 0;
+                    task->channel = channel;
+                    task->generation = generation;
+                    task->token = pid;
+                    if (pthread_create(&thread, NULL, run_webview_call, task) == 0) {
+                        pthread_detach(thread);
+                        scheduled = 1;
+                    } else {
+                        free(task->request);
+                        free(task);
+                    }
+                } else {
+                    free(task);
+                }
+            }
+            if (!scheduled)
+                (void)send_packet_payload(WEBVIEW_CALL_RESULT, channel, pid, 0,
+                                          generation, NULL, 0);
+        }
+        snprintf(text, sizeof(text), "%u %016llx", WEBVIEW_NOOP,
+                 (unsigned long long)channel);
+    } else if (type == OPEN) {
         guest_fd = mg_net_import_unix_stream(fds[0]);
         close(fds[0]);
         if (guest_fd < 0) fprintf(stderr, "shared microG: cannot import channel socket\n");
@@ -697,6 +872,10 @@ int shared_microg_worker_main(int argc, char **argv, const megler_gfx_host *grap
     mg_apk_info_free(&info);
     mg_java_enable_shared_microg_worker();
     mg_dvm_register(worker_natives);
+    if (!megler_set_ui_host(NULL, shared_webview_request)) {
+        fprintf(stderr, "shared microG: WebView host is already registered\n");
+        return 1;
+    }
     memset(&run, 0, sizeof(run));
     run.apk_path = apk;
     run.android_root = root;
@@ -709,12 +888,14 @@ int shared_microg_worker_main(int argc, char **argv, const megler_gfx_host *grap
     run.keyboard.hide = worker_keyboard_hide;
     run.on_exit = worker_exit;
     if (!megler_run_headless(&run)) {
+        megler_set_ui_host(NULL, NULL);
         fprintf(stderr, "shared microG: startup failed: %s\n", megler_last_error());
         return 1;
     }
     pthread_mutex_lock(&exit_lock);
     while (!exited) pthread_cond_wait(&exit_cond, &exit_lock);
     pthread_mutex_unlock(&exit_lock);
+    megler_set_ui_host(NULL, NULL);
     close(control_fd);
     close(frame_fd);
     return exit_status == 0 ? 0 : 1;

@@ -38,7 +38,7 @@ public class GradientDrawable extends Drawable {
     private boolean mShaderDirty = true;
 
     public GradientDrawable() {}
-    public GradientDrawable(Orientation o, int[] colors) { mOrientation = o; mColors = colors; }
+    public GradientDrawable(Orientation o, int[] colors) { mOrientation = o; mColors = colors; mShaderDirty = true; } // no setColors(), as Android's
 
     public void setShape(int s) { mShape = s; mShaderDirty = true; invalidateSelf(); }
     public int getShape() { return mShape; }

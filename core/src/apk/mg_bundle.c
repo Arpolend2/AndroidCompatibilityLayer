@@ -21,6 +21,7 @@
 
 #include "../../include/megler.h"
 #include "../host/mg_host.h"
+#include "../mg_core.h"
 #include "../run/mg_run.h"
 #include "../zip/mg_zip.h"
 #include "mg_apk.h"
@@ -30,6 +31,7 @@
 enum { K_BASE, K_ABI, K_DENSITY, K_LANGUAGE, K_CONFIG, K_PART, K_STANDALONE };
 
 #define MAX_ITEMS 256
+/* As many splits as are kept: as many as an app is read with (mg_apk.h, MG_APK_MAX_SPLITS; the Java driver's MAX_SPLITS). */
 #define MAX_KEPT MG_APK_MAX_SPLITS
 
 typedef struct item {
@@ -41,6 +43,7 @@ typedef struct item {
     char lang[16];             /* K_LANGUAGE */
     bool keep, is_base;
     bool tried;                /* unpacked to see whether it is the base, and it was not */
+    bool learned;              /* a processor's or density's split that its manifest said it was, its file's name not */
     char why[160];             /* why it was left out */
     char file[120];            /* where it went in the folder of splits */
 } item;
@@ -65,7 +68,7 @@ typedef struct ctx {
     /* the rule for what is kept (policy) */
     char langs[16][16];
     int nlangs, above, below;
-    bool v7;
+    bool native_abi_split, translate_arm64;
     /* where the splits are written before they take the place of the folder's old ones */
     char *work;
 } ctx;
@@ -317,8 +320,8 @@ static int languages_of(const char *list, char out[][16], int max)
 }
 
 /*
- * What is kept of the splits whose names say what they are for. A processor's: 32-bit ARM's alone (armeabi-v7a; armeabi,
- * the older ARMv5, only where there is no v7a), never another's. A density's: the nearest at or above the screen's and
+ * What is kept of the splits whose names say what they are for. A processor's: the native ABI first, followed by
+ * armeabi on ARM32 or arm64-v8a on x64 with translation. A density's: the nearest at or above the screen's and
  * the nearest below it, so that a picture is there at the density Android would choose and at the one it falls back to
  * (a bundle with one density keeps that one, whatever it is). A language's: those named. Anything else -- feature splits,
  * asset packs, a split for a texture format -- is kept. The rule is made once, from all the names (policy), and put to
@@ -328,12 +331,14 @@ static void policy(ctx *c, int density_dpi, const char *languages)
 {
     int i;
     c->nlangs = languages_of(languages, c->langs, 16);
-    c->v7 = false;
+    c->native_abi_split = false;
+    c->translate_arm64 = mg_arm64_translation_available();
     c->above = c->below = 0;
     if (density_dpi <= 0) density_dpi = 160;
     for (i = 0; i < c->nitems; i++) {
         const item *it = &c->items[i];
-        if (it->kind == K_ABI && !strcmp(it->abi, MG_APK_ABI_ARM ? "armeabi-v7a" : MG_GUEST_ABI)) c->v7 = true;
+        if (it->kind == K_ABI && !strcmp(it->abi, MG_APK_ABI_ARM ? "armeabi-v7a" : MG_GUEST_ABI))
+            c->native_abi_split = true;
         if (it->kind == K_DENSITY) {
             if (it->density >= density_dpi && (!c->above || it->density < c->above)) c->above = it->density;
             if (it->density < density_dpi && it->density > c->below) c->below = it->density;
@@ -351,12 +356,13 @@ static void decide(const ctx *c, item *it)
         mg_strlcpy(it->why, "a standalone APK, for Android versions without splits", sizeof(it->why));
     } else if (it->kind == K_ABI) {
 #if MG_APK_ABI_ARM
-        it->keep = !strcmp(it->abi, "armeabi-v7a") || (!c->v7 && !strcmp(it->abi, "armeabi"));
+        it->keep = !strcmp(it->abi, "armeabi-v7a") || (!c->native_abi_split && !strcmp(it->abi, "armeabi"));
         if (!it->keep)
-            snprintf(it->why, sizeof(it->why), strcmp(it->abi, "armeabi") ? "native code for %s, which Windows 10 Mobile cannot run" : "native code for %s, which the armeabi-v7a split stands in for", it->abi);
+            snprintf(it->why, sizeof(it->why), strcmp(it->abi, "armeabi") ? "native code for %s, which " MG_SYSTEM_NAME " cannot run" : "native code for %s, which the armeabi-v7a split stands in for", it->abi);
 #else
-        /* (The processor's own alone: MG_APK_ABI_ARM.) */
-        it->keep = !strcmp(it->abi, MG_GUEST_ABI);
+        it->keep = !strcmp(it->abi, MG_GUEST_ABI) ||
+                   (c->translate_arm64 && !c->native_abi_split && strcmp(c->base->abi, MG_GUEST_ABI) &&
+                    !strcmp(it->abi, "arm64-v8a"));
         if (!it->keep) snprintf(it->why, sizeof(it->why), "native code for %s, which this processor does not run", it->abi);
 #endif
     } else if (it->kind == K_DENSITY) {
@@ -401,7 +407,10 @@ static int standalone_score(const item *it)
         && (MG_ARCH_X86_64 || !strstr(it->e->name, "x86_64"));
 #endif
     if (it->kind != K_STANDALONE) return 0;
-    return 1 + (ours ? 2 : 0) + (strstr(it->e->name, "universal") ? 1 : 0);
+    /* (Ours before a universal one, a universal one of ours first, as ever; then, with the ARM64 translator in the package,
+     * an arm64-v8a one before the rest.) */
+    return 1 + (ours ? 4 : 0) + (strstr(it->e->name, "universal") ? 2 : 0) +
+           (mg_arm64_translation_available() && (strstr(it->e->name, "arm64-v8a") || strstr(it->e->name, "arm64_v8a")) ? 1 : 0);
 }
 
 /*
@@ -567,7 +576,16 @@ static bool take_split(ctx *c, item *it, int index)
         int named = it->kind, k;
         mg_strlcpy(it->name, c->part->split, sizeof(it->name));
         it->kind = kind_of(it->name, it);
-        if (it->kind != named) decide(c, it);
+        /*
+         * A processor's or a density's split is kept for now: the rule for those was made from the files' names, and a
+         * bundle whose files say nothing ("0.apk", "1.apk" -- RuStore's install session) gave it no densities to choose
+         * from, so config.xxxhdpi, the only one, was left out by it (Ozon, 775). The rule is made again once all
+         * manifests are read (relearn).
+         */
+        if (it->kind != named) {
+            if (it->kind == K_ABI || it->kind == K_DENSITY) it->learned = true;
+            else decide(c, it);
+        }
         /* The same split twice in one bundle (under two names): the first is kept. */
         for (k = 0; k < c->nitems && it->keep; k++)
             if (&c->items[k] != it && c->items[k].keep && c->items[k].file[0] && !strcmp(c->items[k].name, it->name)) {
@@ -588,6 +606,34 @@ static bool take_split(ctx *c, item *it, int index)
     free(tmp);
     free(final);
     return ok;
+}
+
+/*
+ * The rule for processors and densities made again, from what the splits are by their manifests, and put to those
+ * whose manifests said what they are for (take_split kept them for now): one it does not want goes again. How many
+ * splits are kept then.
+ */
+static int relearn(ctx *c, int density_dpi, const char *languages, int kept)
+{
+    int i;
+    bool any = false;
+    for (i = 0; i < c->nitems; i++) any |= c->items[i].learned;
+    if (!any) return kept;
+    policy(c, density_dpi, languages);
+    for (i = 0; i < c->nitems; i++) {
+        item *it = &c->items[i];
+        char *path;
+        if ((!it->learned && !(c->translate_arm64 && it->kind == K_ABI)) || !it->keep || !it->file[0]) continue;
+        decide(c, it);
+        if (it->keep) continue;
+        path = mg_sprintf("%s/%s", c->work, it->file);
+        mg_path_remove(path, NULL);
+        forget_written(c, path);
+        free(path);
+        it->file[0] = 0;
+        kept--;
+    }
+    return kept;
 }
 
 /* The icon the bundle came with: manifest.json's "icon", else an icon.png of its own; NULL for none, or one too big for an icon. */
@@ -665,6 +711,11 @@ static char *answer(ctx *c, const char *bundle_path, const item *base, const cha
     mg_jraw(&r, "}");
     mg_info("bundle: %s is %s %s (%d): its base and %d split(s) kept, %d expansion file(s)", last_part(bundle_path), c->package, c->base->version_name,
             c->base->version_code, kept, nexp);
+    for (i = 0; i < c->nitems; i++) {
+        const item *it = &c->items[i];
+        if (!it->is_base && !it->keep)
+            mg_info("bundle: left out %s (%s): %s", it->e->name, it->name[0] ? it->name : "no split name", it->why[0] ? it->why : "not wanted");
+    }
     return r.s;
 }
 
@@ -728,6 +779,9 @@ char *megler_bundle_unpack(const char *bundle_path, const char *apk_path, const 
     base_part = mg_sprintf("%s.part", apk_path);
     if (!(base = find_base(c, base_part))) goto end;
     mg_strlcpy(c->package, c->base->package, sizeof(c->package));
+    if (c->translate_arm64) {
+        for (i = 0; i < c->nitems; i++) decide(c, &c->items[i]);
+    }
     c->total = c->done;
     for (i = 0; i < c->nitems; i++)
         if (!c->items[i].is_base && c->items[i].keep) c->total += c->items[i].e->usize;
@@ -757,6 +811,7 @@ char *megler_bundle_unpack(const char *bundle_path, const char *apk_path, const 
             if (it->keep) kept++;
         }
     }
+    kept = relearn(c, density_dpi, languages, kept);
 
     /* The expansion files, where the app finds them. */
     mg_jraw(&x, "[");
@@ -856,4 +911,459 @@ end:
     free(c);
     free(obbs);
     return out;
+}
+
+/* ------------------------------------------------------------ an app's data from a ZIP file */
+
+/*
+ * Where a file of a data ZIP goes, under the app's own storage (mg_run_own_storage), as "Android/obb/<package>/..." or
+ * "Android/data/<package>/...": a path the ZIP gives whole (with "sdcard/" or "storage/emulated/0/" before it, or none),
+ * "obb/<package>/..." and "data/<package>/...", and "<package>/..." (the app's folder of Android/data as it is, its
+ * files/ in it); else an .obb into Android/obb/<package>, and anything else into Android/data/<package>/files, which is
+ * the app's getExternalFilesDir, unless it starts with files/ or cache/ itself -- a game's files as a ZIP of them has
+ * them (GTA: Vice City's, whose STORAGE_ROOT is getExternalFilesDir). The first `strip` characters of the name are left
+ * out first: the folder the whole ZIP is in (data_zip_folder). Empty (false) for another package's folders or a path
+ * that leaves.
+ */
+static bool data_zip_target(const char *name, size_t strip, const char *package, char *out, size_t cap)
+{
+    static const char *const roots[] = { "sdcard/", "storage/emulated/0/", "/storage/emulated/0/", "/sdcard/" };
+    size_t plen = strlen(package), n = strlen(name), i;
+    const char *rest = name + (strip < n ? strip : n);
+    bool obb = n > 4 && name[n - 4] == '.' && (name[n - 3] | 32) == 'o' && (name[n - 2] | 32) == 'b' && (name[n - 1] | 32) == 'b';
+    bool own_folder = false;
+    for (i = 0; i < MG_COUNT(roots); i++)
+        if (!strncmp(rest, roots[i], strlen(roots[i]))) { rest += strlen(roots[i]); break; }
+    if (!strncmp(rest, "Android/obb/", 12) || !strncmp(rest, "Android/data/", 13)) {
+        const char *p = rest + (rest[8] == 'o' ? 12 : 13);
+        if (strncmp(p, package, plen) || p[plen] != '/' || !safe_rest(p)) return false;
+        return (size_t)snprintf(out, cap, "%s", rest) < cap;
+    }
+    if (!strncmp(rest, "obb/", 4) || !strncmp(rest, "data/", 5)) {
+        const char *p = rest + (rest[0] == 'o' ? 4 : 5);
+        if (!strncmp(p, package, plen) && p[plen] == '/' && safe_rest(p))
+            return (size_t)snprintf(out, cap, "Android/%s", rest) < cap;
+    }
+    if (!strncmp(rest, package, plen) && rest[plen] == '/') {
+        rest += plen + 1;
+        own_folder = true;
+    }
+    if (!safe_rest(rest)) return false;
+    if (obb) {
+        const char *base = strrchr(rest, '/');
+        return (size_t)snprintf(out, cap, "Android/obb/%s/%s", package, base ? base + 1 : rest) < cap;
+    }
+    if (own_folder || !strncmp(rest, "files/", 6) || !strncmp(rest, "cache/", 6))
+        return (size_t)snprintf(out, cap, "Android/data/%s/%s", package, rest) < cap;
+    return (size_t)snprintf(out, cap, "Android/data/%s/files/%s", package, rest) < cap;
+}
+
+typedef struct data_zip {
+    const char *package;
+    bool sdcard;                       /* Install ZIP to SD Card: under /sdcard as the ZIP has it, below `subdir` */
+    const char *subdir;
+    const mg_zip_entry **list;
+    int n, cap;
+    u64 total;
+} data_zip;
+
+/*
+ * Where a file of a ZIP for the shared storage goes (Install ZIP to SD Card): under /sdcard as the ZIP has it, a leading
+ * "sdcard/" or "storage/emulated/0/" taken off. False for a path that would leave it.
+ */
+static bool sdcard_zip_target(const char *name, char *out, size_t cap)
+{
+    static const char *const roots[] = { "sdcard/", "storage/emulated/0/", "/storage/emulated/0/", "/sdcard/" };
+    const char *rest = name;
+    size_t i;
+    for (i = 0; i < MG_COUNT(roots); i++)
+        if (!strncmp(rest, roots[i], strlen(roots[i]))) { rest += strlen(roots[i]); break; }
+    if (!safe_rest(rest)) return false;
+    return (size_t)snprintf(out, cap, "%s", rest) < cap;
+}
+
+/*
+ * The one or the other: the app's own folders (`strip` as data_zip_target takes it), or the shared storage's below `subdir`
+ * (relative to /sdcard; may be empty), every path as the ZIP has it.
+ */
+static bool zip_target(const struct data_zip *d, const char *name, size_t strip, char *out, size_t cap)
+{
+    char rel[400];
+    if (!d->sdcard) return data_zip_target(name, strip, d->package, out, cap);
+    if (!sdcard_zip_target(name, rel, sizeof(rel))) return false;
+    if (!d->subdir || !d->subdir[0]) return (size_t)snprintf(out, cap, "%s", rel) < cap;
+    return (size_t)snprintf(out, cap, "%s/%s", d->subdir, rel) < cap;
+}
+
+/* Every file of the ZIP (not its folders' own entries), into the list. */
+static void data_zip_seen(const mg_zip_entry *e, void *user)
+{
+    data_zip *d = (data_zip *)user;
+    size_t len = strlen(e->name);
+    if (!len || e->name[len - 1] == '/') return;
+    if (d->n == d->cap) {
+        const mg_zip_entry **more;
+        d->cap = d->cap ? d->cap * 2 : 64;
+        more = (const mg_zip_entry **)realloc((void *)d->list, sizeof(*d->list) * (size_t)d->cap);
+        if (!more) mg_fatal("out of memory");
+        d->list = more;
+    }
+    d->list[d->n++] = e;
+}
+
+/* Whether the n characters at s are `word`, letters of either case alike. */
+static bool folder_is(const char *s, size_t n, const char *word)
+{
+    size_t i;
+    if (strlen(word) != n) return false;
+    for (i = 0; i < n; i++) {
+        char a = s[i], b = word[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+/*
+ * The folder every file of the ZIP is in, as a ZIP made of a folder has it ("Grand Theft Auto Vice City/" over a game's
+ * files): how many characters of each name it takes, with its '/'; 0 when there is none, or when it is a folder that
+ * says where its files go (Android, sdcard, storage, obb, data, files, cache, or the package's own).
+ */
+static size_t data_zip_folder(const data_zip *d)
+{
+    const char *first, *slash;
+    size_t len;
+    int i;
+    if (!d->n) return 0;
+    first = d->list[0]->name;
+    slash = strchr(first, '/');
+    if (!slash || slash == first) return 0;
+    len = (size_t)(slash - first);
+    for (i = 1; i < d->n; i++)
+        if (strncmp(d->list[i]->name, first, len + 1)) return 0;
+    if (folder_is(first, len, "android") || folder_is(first, len, "sdcard") || folder_is(first, len, "storage") || folder_is(first, len, "obb") ||
+        folder_is(first, len, "data") || folder_is(first, len, "files") || folder_is(first, len, "cache") || folder_is(first, len, d->package))
+        return 0;
+    return len + 1;
+}
+
+typedef struct data_zip_progress {
+    void (MEGLER_CB *progress)(void *user, uint64_t done, uint64_t total);
+    void *user;
+    u64 before, total;
+} data_zip_progress;
+
+static void data_zip_written(void *user, u64 written)
+{
+    data_zip_progress *p = (data_zip_progress *)user;
+    if (p->progress) p->progress(p->user, p->before + written, p->total);
+}
+
+/* ------------------------------------------- what Install ZIP to SD Card put in the shared storage, for each app */
+
+/*
+ * `<storage>/sdcard-installs/<package>`: the folders (relative to /sdcard) a ZIP was written into for the app, one a line,
+ * so that its page's Remove from SD Card takes them away again with nothing to type -- Clear Data and an uninstall leave
+ * /sdcard alone, as Android's do, and a game's 2 GB in gameloft/games stayed.
+ */
+static char *sdcard_record_path(const char *storage_dir, const char *package)
+{
+    return mg_sprintf("%s/sdcard-installs/%s", storage_dir, package);
+}
+
+static bool record_has(const char *list, size_t size, const char *folder)
+{
+    size_t n = strlen(folder), at = 0;
+    while (at < size) {
+        size_t end = at;
+        while (end < size && list[end] != '\n') end++;
+        if (end - at == n && !memcmp(list + at, folder, n)) return true;
+        at = end + 1;
+    }
+    return false;
+}
+
+static void sdcard_record_add(const char *storage_dir, const char *package, const char *folder)
+{
+    char *path = sdcard_record_path(storage_dir, package), *dir = mg_sprintf("%s/sdcard-installs", storage_dir);
+    size_t size = 0;
+    u8 *have = mg_file_read_all(path, &size);
+    mg_path_mkdirs(dir);
+    if (!have || !record_has((const char *)have, size, folder)) {
+        mg_file *f = mg_file_open(path, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, NULL);
+        if (f) {
+            if (have && size) {
+                mg_file_write(f, have, size, NULL);
+                if (have[size - 1] != '\n') mg_file_write(f, "\n", 1, NULL);
+            }
+            mg_file_write(f, folder, strlen(folder), NULL);
+            mg_file_write(f, "\n", 1, NULL);
+            mg_file_close(f);
+        }
+    }
+    free(have);
+    free(dir);
+    free(path);
+}
+
+/* What a folder (or a file) under the shared storage holds, and, with `remove`, its going. */
+typedef struct tree_sum {
+    char *path;
+    u64 files, bytes, failed;
+    bool remove;
+} tree_sum;
+
+static void tree_walk(tree_sum *t);
+
+static MG_HOSTCB void tree_entry(const char *name, const mg_stat *st, void *user)
+{
+    tree_sum *t = (tree_sum *)user;
+    char *outer = t->path, *path;
+    /* (mg_path_list_stat gives the folder itself first, as "."; it is the one walked already.) */
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return;
+    path = mg_sprintf("%s/%s", outer, name);
+    if (st->is_dir) {
+        t->path = path;
+        tree_walk(t);
+        t->path = outer;
+    } else {
+        t->files++;
+        t->bytes += st->size;
+        if (t->remove && !mg_path_remove(path, NULL)) t->failed++;
+    }
+    free(path);
+}
+
+static void tree_walk(tree_sum *t)
+{
+    mg_path_list_stat(t->path, tree_entry, t, NULL);
+    if (t->remove && !mg_path_rmdir(t->path, NULL)) t->failed++;
+}
+
+char *megler_sdcard_installed(const char *storage_dir, const char *package, bool remove)
+{
+    mg_jbuf j;
+    char *path, line[400];
+    size_t size = 0, at = 0;
+    u8 *list;
+    u64 files = 0, bytes = 0, failed = 0;
+    bool first = true;
+    memset(&j, 0, sizeof(j));
+    if (!storage_dir || !package || !*package || strchr(package, '/') || strchr(package, '\\')) {
+        mg_jraw(&j, "{\"ok\":false,\"error\":\"no app\"}");
+        return j.s;
+    }
+    path = sdcard_record_path(storage_dir, package);
+    list = mg_file_read_all(path, &size);
+    mg_jraw(&j, "{\"ok\":true,\"folders\":[");
+    while (list && at < size) {
+        size_t end = at, n;
+        mg_stat st;
+        tree_sum t;
+        while (end < size && list[end] != '\n') end++;
+        n = end - at;
+        at = end + 1;
+        if (!n || n >= sizeof(line)) continue;
+        memcpy(line, list + at - n - 1, n);
+        line[n] = 0;
+        if (!safe_rest(line)) continue;
+        memset(&t, 0, sizeof(t));
+        t.path = mg_sprintf("%s/sdcard/%s", storage_dir, line);
+        t.remove = remove;
+        if (mg_path_stat(t.path, &st, NULL)) {
+            if (st.is_dir) tree_walk(&t);
+            else {
+                t.files = 1;
+                t.bytes = st.size;
+                if (remove && !mg_path_remove(t.path, NULL)) t.failed++;
+            }
+        }
+        files += t.files;
+        bytes += t.bytes;
+        failed += t.failed;
+        mg_jraw(&j, first ? "{" : ",{");
+        first = false;
+        mg_jkey(&j, "path", true);
+        mg_jstr(&j, line);
+        mg_jkey(&j, "files", false);
+        mg_jint(&j, (long long)t.files);
+        mg_jkey(&j, "bytes", false);
+        mg_jint(&j, (long long)t.bytes);
+        mg_jraw(&j, "}");
+        free(t.path);
+    }
+    mg_jraw(&j, "]");
+    mg_jkey(&j, "files", false);
+    mg_jint(&j, (long long)files);
+    mg_jkey(&j, "bytes", false);
+    mg_jint(&j, (long long)bytes);
+    mg_jkey(&j, "failed", false);
+    mg_jint(&j, (long long)failed);
+    mg_jraw(&j, "}");
+    if (remove) {
+        mg_info("sdcard zip: %s's folders on the SD card removed: %llu files, %llu bytes%s", package, (unsigned long long)files,
+                (unsigned long long)bytes, failed ? " (some could not be)" : "");
+        if (!failed) mg_path_remove(path, NULL);
+    }
+    free(list);
+    free(path);
+    return j.s;
+}
+
+/*
+ * What of a file's path on the SD card (`path`, cut short in place) Remove from SD Card is to take away again: its first
+ * folder -- gameloft for gameloft/games/A9DM/main/... -- but below the folders every app shares, which are not one app's
+ * to take whole: Android/data/<package> or Android/obb/<package> of Android, a folder of Download, Pictures, DCIM and the
+ * others; a file right in one of them, the file alone.
+ */
+static void sdcard_record_part(char *path)
+{
+    static const char *const shared[] = { "Android", "DCIM", "Download", "Pictures", "Music", "Movies", "Documents", "Alarms",
+                                          "Notifications", "Podcasts", "Ringtones", "Audiobooks", "Recordings" };
+    const size_t first = strcspn(path, "/");
+    size_t i;
+    int depth = 1;
+    char *p = path;
+    for (i = 0; i < MG_COUNT(shared); i++)
+        if (folder_is(path, first, shared[i])) {
+            depth = i == 0 ? 3 : 2;
+            break;
+        }
+    for (; depth > 0; depth--) {
+        p = strchr(p, '/');
+        if (!p) return;
+        if (depth > 1) p++;
+    }
+    *p = 0;
+}
+
+/* An app's data from a ZIP, or (sdcard) a ZIP for the shared storage, /sdcard, as it is below `subdir`. */
+static char *zip_install(const char *zip_path, const char *storage_dir, const char *package, bool sdcard, const char *subdir,
+                         void (MEGLER_CB *progress)(void *user, uint64_t done, uint64_t total), void *user)
+{
+    mg_zip z;
+    data_zip d;
+    data_zip_progress p;
+    mg_jbuf j;
+    char err[300] = { 0 }, to[400], sub[400] = "";
+    char *own = NULL;
+    int i, obbs = 0;
+    size_t strip = 0;
+    memset(&z, 0, sizeof(z));
+    memset(&d, 0, sizeof(d));
+    memset(&j, 0, sizeof(j));
+    if (subdir) {
+        /* (The folder without a '/' at either end: "/gameloft/games/A9DM/main/" is gameloft/games/A9DM/main.) */
+        size_t n;
+        while (*subdir == '/') subdir++;
+        mg_strlcpy(sub, subdir, sizeof(sub));
+        n = strlen(sub);
+        while (n > 0 && sub[n - 1] == '/') sub[--n] = 0;
+        subdir = sub;
+    }
+    if (!zip_path || !storage_dir || !package || !*package || strchr(package, '/') || strchr(package, '\\')) {
+        mg_strlcpy(err, "nothing to install the data of", sizeof(err));
+    } else if (sdcard && subdir && subdir[0] && !safe_rest(subdir)) {
+        mg_strlcpy(err, "the folder on the SD card is not one there", sizeof(err));
+    } else if (!mg_zip_open(&z, zip_path, err, sizeof(err))) {
+        if (!err[0]) mg_strlcpy(err, "the file is not a ZIP file", sizeof(err));
+    } else {
+        int kept = 0;
+        d.package = package;
+        d.sdcard = sdcard;
+        d.subdir = subdir;
+        mg_zip_each(&z, "", data_zip_seen, &d);
+        /* (A ZIP for the SD card goes as it is: no folder of it is left out.) */
+        strip = sdcard ? 0 : data_zip_folder(&d);
+        if (strip) mg_info("data zip: %s: its files are all in the folder %.*s, which is left out", last_part(zip_path), (int)strip - 1, d.list[0]->name);
+        /* (The files with a place in the app's storage, or on the SD card, kept in the list's order.) */
+        for (i = 0; i < d.n; i++) {
+            if (!zip_target(&d, d.list[i]->name, strip, to, sizeof(to))) continue;
+            d.list[kept++] = d.list[i];
+            d.total += d.list[i]->usize;
+        }
+        d.n = kept;
+        if (!d.n) mg_strlcpy(err, sdcard ? "there is no file in it" : "there is no file in it for this app", sizeof(err));
+    }
+    if (!err[0]) {
+        own = sdcard ? mg_sprintf("%s/sdcard", storage_dir) : mg_run_own_storage(storage_dir, package);
+        p.progress = progress;
+        p.user = user;
+        p.before = 0;
+        p.total = d.total;
+        for (i = 0; i < d.n && !err[0]; i++) {
+            char *path;
+            zip_target(&d, d.list[i]->name, strip, to, sizeof(to));
+            if (!strncmp(to, "Android/obb/", 12)) obbs++;
+            path = mg_sprintf("%s/%s", own, to);
+            if (!make_parent(path)) snprintf(err, sizeof(err), "a folder for %s could not be made", to);
+            else if (!mg_zip_extract(&z, d.list[i], path, data_zip_written, &p, err, sizeof(err)) && !err[0])
+                snprintf(err, sizeof(err), "%s could not be written", to);
+            free(path);
+            p.before += d.list[i]->usize;
+        }
+    }
+    if (sdcard && d.n) {
+        /* What it put there, kept for Remove from SD Card: the folder asked for, else each first folder of the ZIP's paths
+           (sdcard_record_part). */
+        if (subdir && subdir[0]) {
+            char folder[400];
+            size_t n;
+            mg_strlcpy(folder, subdir, sizeof(folder));
+            n = strlen(folder);
+            while (n > 0 && folder[n - 1] == '/') folder[--n] = 0;
+            if (n) sdcard_record_add(storage_dir, package, folder);
+        } else {
+            char last[400] = "";
+            for (i = 0; i < d.n; i++) {
+                if (!zip_target(&d, d.list[i]->name, strip, to, sizeof(to))) continue;
+                sdcard_record_part(to);
+                /* (A ZIP's files come folder by folder: the record is read and written again for a new one alone.) */
+                if (!strcmp(to, last)) continue;
+                mg_strlcpy(last, to, sizeof(last));
+                sdcard_record_add(storage_dir, package, to);
+            }
+        }
+    }
+    if (err[0]) {
+        mg_warn("data zip: %s: %s", zip_path ? last_part(zip_path) : "?", err);
+        mg_jraw(&j, "{");
+        mg_jkey(&j, "ok", true);
+        mg_jraw(&j, "false");
+        mg_jkey(&j, "error", false);
+        mg_jstr(&j, err);
+        mg_jraw(&j, "}");
+    } else {
+        mg_info("data zip: %s: %d files, %llu bytes, into %s (%d of them expansion files)", last_part(zip_path), d.n,
+                (unsigned long long)d.total, own, obbs);
+        mg_jraw(&j, "{");
+        mg_jkey(&j, "ok", true);
+        mg_jraw(&j, "true");
+        mg_jkey(&j, "files", false);
+        mg_jint(&j, d.n);
+        mg_jkey(&j, "obbs", false);
+        mg_jint(&j, obbs);
+        mg_jkey(&j, "bytes", false);
+        mg_jint(&j, (long long)d.total);
+        mg_jkey(&j, "to", false);
+        mg_jstr(&j, own);
+        mg_jraw(&j, "}");
+    }
+    if (z.file) mg_zip_close(&z);
+    free((void *)d.list);
+    free(own);
+    return j.s;
+}
+
+char *megler_data_zip_install(const char *zip_path, const char *storage_dir, const char *package,
+                              void (MEGLER_CB *progress)(void *user, uint64_t done, uint64_t total), void *user)
+{
+    return zip_install(zip_path, storage_dir, package, false, NULL, progress, user);
+}
+
+char *megler_sdcard_zip_install(const char *zip_path, const char *storage_dir, const char *package, const char *subdir,
+                                void (MEGLER_CB *progress)(void *user, uint64_t done, uint64_t total), void *user)
+{
+    return zip_install(zip_path, storage_dir, package, true, subdir, progress, user);
 }

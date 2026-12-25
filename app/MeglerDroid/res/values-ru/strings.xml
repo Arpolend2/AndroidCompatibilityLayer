@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Megler</string>
+
+    <!-- Библиотека -->
+    <string name="add_app">Добавить приложение</string>
+    <string name="global_profile">Настройки для всех приложений</string>
+    <string name="selftest">Самопроверка</string>
+    <string name="about">О программе</string>
+    <string name="no_root">Android-корня нет на месте, а приложениям на Java и Kotlin он нужен. Megler распаковывает его из своего APK при запуске, но в этой сборке его нет (tools/build-android-apk.sh --no-root).</string>
+    <string name="no_apps">Приложений пока нет. Выберите «Добавить приложение» и укажите APK или пакет (.apks, .xapk, .apkm).</string>
+    <string name="no_picker">На телефоне нет приложения для выбора файлов.</string>
+    <string name="wait">Подождите…</string>
+    <string name="failed">Не удалось: %1$s</string>
+    <string name="installed">%1$s установлено</string>
+    <string name="installed_not_runnable">%1$s установлено, но на этом телефоне не запустится: %2$s</string>
+    <string name="root_unpacking">Android-корень</string>
+    <string name="bundled_installing">Приложения Megler</string>
+    <string name="bundled_installing_text">Устанавливаю то, что Megler приносит с собой: сервисы Google Play, Google Play Маркет, настройки Android… Сейчас: %1$s</string>
+    <string name="root_unpacking_text">Распаковываю Android-корень, на котором работают Java-приложения. Это делается один раз после установки или обновления Megler…</string>
+    <string name="not_runnable">Это приложение может здесь не запуститься: %1$s</string>
+    <string name="not_runnable_short">может не запуститься</string>
+    <string name="run_anyway">Всё равно запустить</string>
+    <string name="run">Запустить</string>
+    <string name="profile">Настройки</string>
+    <string name="show_log">Журнал последнего запуска</string>
+    <string name="clear_data">Стереть данные</string>
+    <string name="remove">Удалить</string>
+    <string name="clear_data_ask">Удалить все собственные файлы %1$s? В следующий раз оно начнёт с чистого листа.</string>
+    <string name="remove_ask">Удалить %1$s вместе с его файлами?</string>
+    <string name="no_log">Пока ничего не записано.</string>
+    <string name="app_line">%1$s · для Android API %2$d–%3$d · этот телефон: %4$d</string>
+    <string name="about_text">Megler запускает приложения более новых версий Android на этой: его собственные Java-рантайм, библиотека C и фреймворк Android 14 заменяют для каждого приложения системные компоненты телефона.\n\nЯдро: %1$s\nЭтот телефон: Android %2$s (API %3$d), %4$s</string>
+
+    <!-- Плеер -->
+    <string name="error_core">Ядро Megler не загрузилось на этом телефоне.</string>
+    <string name="error_no_root">Приложение написано на Java или Kotlin, и ему нужен Android-корень, который ещё не установлен (Megler распаковывает его из своего APK при запуске).</string>
+    <string name="error_no_code">Этот процесс не может выполнять код Android.</string>
+    <string name="error_start">Приложение не удалось запустить.</string>
+    <string name="error_install_session">Установка приложения из нескольких APK изнутри другого приложения пока не поддерживается: добавьте его из библиотеки Megler.</string>
+    <string name="permission_ask">Разрешить приложению доступ: %1$s?</string>
+    <string name="allow">Разрешить</string>
+    <string name="deny">Запретить</string>
+    <string name="selftest_running">Ядро проверяет этот телефон. Это займёт около минуты…</string>
+    <string name="selftest_done">Самопроверка завершена: не прошло проверок: %1$d.</string>
+
+    <!-- Профили -->
+    <string name="profile_of">Настройки: %1$s</string>
+    <string name="profile_inherit_note">Настройка, не отмеченная как собственная, берётся из настроек для всех приложений.</string>
+    <string name="profile_own">Своя настройка для этого приложения</string>
+    <string name="on">Включено</string>
+
+    <string name="field_sdk">Версия Android, которую видит приложение</string>
+    <string name="hint_sdk">Значение Build.VERSION.SDK_INT. Фреймворк остаётся от Android 14; меньшее число лишь меняет ветку кода в приложениях, которые проверяют версию.</string>
+    <string name="choice_sdk_0">Своя у Megler (Android 14, API 34)</string>
+    <string name="choice_sdk_34">Android 14 (API 34)</string>
+    <string name="choice_sdk_33">Android 13 (API 33)</string>
+    <string name="choice_sdk_31">Android 12 (API 31)</string>
+    <string name="choice_sdk_30">Android 11 (API 30)</string>
+    <string name="choice_sdk_29">Android 10 (API 29)</string>
+    <string name="choice_sdk_28">Android 9 (API 28)</string>
+    <string name="choice_sdk_26">Android 8.0 (API 26)</string>
+    <string name="choice_sdk_24">Android 7.0 (API 24)</string>
+    <string name="choice_sdk_23">Android 6.0 (API 23)</string>
+    <string name="choice_sdk_21">Android 5.0 (API 21)</string>
+
+    <string name="field_device">Устройство, о котором сообщается приложению</string>
+    <string name="hint_device">Модель, производитель и плата — для приложений и игр, которые на них смотрят.</string>
+    <string name="choice_device_megler">Как у Megler (Google Pixel)</string>
+    <string name="choice_device_host">Этот телефон</string>
+    <string name="choice_device_midrange">Телефон среднего класса (Moto G5 Plus)</string>
+    <string name="choice_device_custom">Только свойства ниже</string>
+
+    <string name="field_props">Системные свойства</string>
+    <string name="hint_props">По одному имя=значение в строке, например ro.product.model=Pixel 7. Поля Build следуют за ними.</string>
+    <string name="field_locale">Язык</string>
+    <string name="hint_locale">Языковой тег, например ru-RU; пусто — язык телефона.</string>
+
+    <string name="field_scale">Разрешение</string>
+    <string name="hint_scale">Приложение рисует в такой доле разрешения экрана, растянутой на весь экран: быстрее на слабом телефоне.</string>
+    <string name="choice_scale_100">Полное</string>
+    <string name="choice_scale_90">90%</string>
+    <string name="choice_scale_75">75%</string>
+    <string name="choice_scale_67">67%</string>
+    <string name="choice_scale_50">50%</string>
+    <string name="field_dpi">Плотность экрана (dpi)</string>
+    <string name="hint_dpi">0 — как у телефона. Меньше — всё мельче и помещается больше.</string>
+    <string name="field_orientation">Ориентация</string>
+    <string name="choice_orientation_app">Как просит приложение</string>
+    <string name="choice_orientation_portrait">Книжная</string>
+    <string name="choice_orientation_landscape">Альбомная</string>
+    <string name="choice_orientation_sensor">Поворачивается с телефоном</string>
+    <string name="field_fullscreen">Во весь экран</string>
+
+    <string name="field_gles">OpenGL ES</string>
+    <string name="hint_gles">Собственный OpenGL ES телефона — для игр и приложений, которые рисуют через него (кадры читаются обратно и показываются вместе с интерфейсом); «Нет» — такое приложение ничего не покажет, для телефона, чей драйвер его роняет.</string>
+    <string name="choice_gles_host">Этого телефона</string>
+    <string name="choice_gles_none">Нет</string>
+
+    <string name="field_jit">Компилировать горячий Java-код (JIT)</string>
+    <string name="hint_jit">Выключено — всё интерпретируется, медленнее; для приложения, которое падает там, где компилируется его код.</string>
+    <string name="field_memory">Память, о которой сообщается (МБ)</string>
+    <string name="hint_memory">0 — сколько доступно процессу. Игры выбирают по ней детализацию.</string>
+    <string name="field_fastCores">Только быстрые ядра</string>
+    <string name="hint_fastCores">Самые загруженные потоки приложения держатся на больших ядрах.</string>
+    <string name="field_gms">Сервисы Google</string>
+    <string name="hint_gms">Google: сервисы Google Play из пакета Megler (приложение библиотеки; у Google Play Маркета они всегда такие). microG: свободная замена. Нет: без сервисов Google Play.</string>
+    <string name="choice_gms_google">Google</string>
+    <string name="choice_gms_none">Нет</string>
+    <string name="choice_gms_microg">microG</string>
+    <string name="field_permissions">Разрешения</string>
+    <string name="choice_permissions_grant">Выдавать все</string>
+    <string name="choice_permissions_ask">Спрашивать</string>
+    <string name="choice_permissions_deny">Запрещать все</string>
+    <string name="field_flags">Флаги Megler</string>
+    <string name="hint_flags">Любые флаги ядра, по одному в строке (docs/STATUS.md): no-concurrent-gc, malloc-guard, trace-calls-&lt;класс&gt;…</string>
+    <!-- The notification of an app that plays out of sight (MediaKeeper). -->
+    <string name="media_previous">Назад</string>
+    <string name="media_play">Играть</string>
+    <string name="media_pause">Пауза</string>
+    <string name="media_next">Вперёд</string>
+</resources>

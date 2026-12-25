@@ -10,7 +10,7 @@ public final class StorageStats implements android.os.Parcelable {
     public static final int APP_DATA_TYPE_FILE_TYPE_DM = 4;
     public static final int APP_DATA_TYPE_FILE_TYPE_REFERENCE_PROFILE = 1;
     public static final int APP_DATA_TYPE_LIB = 5;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.usage.StorageStats.class);
     public long apkBytes;
     public long cacheBytes;
     public long codeBytes;
@@ -32,5 +32,5 @@ public final class StorageStats implements android.os.Parcelable {
     public long getCacheBytes() { return (meglerProps.get("CacheBytes") instanceof Long ? (Long) meglerProps.get("CacheBytes") : 0L); }
     public long getDataBytes() { return (meglerProps.get("DataBytes") instanceof Long ? (Long) meglerProps.get("DataBytes") : 0L); }
     public long getExternalCacheBytes() { return (meglerProps.get("ExternalCacheBytes") instanceof Long ? (Long) meglerProps.get("ExternalCacheBytes") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

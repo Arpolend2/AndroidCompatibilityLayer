@@ -4,7 +4,7 @@ package android.content.pm.verify.domain;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DomainVerificationUserState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.verify.domain.DomainVerificationUserState.class);
     public static final int DOMAIN_STATE_NONE = 0;
     public static final int DOMAIN_STATE_SELECTED = 1;
     public static final int DOMAIN_STATE_VERIFIED = 2;
@@ -16,6 +16,6 @@ public final class DomainVerificationUserState implements android.os.Parcelable 
     public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
     public android.os.UserHandle getUser() { return (android.os.UserHandle) meglerProps.get("User"); }
     public boolean isLinkHandlingAllowed() { return (meglerProps.get("LinkHandlingAllowed") instanceof Boolean ? (Boolean) meglerProps.get("LinkHandlingAllowed") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DomainVerificationUserState() { this((java.util.UUID) null, (java.lang.String) null, (android.os.UserHandle) null, (boolean) false, (java.util.Map) null); }
 }

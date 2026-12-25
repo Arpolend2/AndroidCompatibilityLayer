@@ -4,7 +4,7 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class BroadcastInfoRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.BroadcastInfoRequest.class);
     public static final int REQUEST_OPTION_AUTO_UPDATE = 1;
     public static final int REQUEST_OPTION_ONESHOT = 3;
     public static final int REQUEST_OPTION_ONEWAY = 2;
@@ -13,6 +13,6 @@ public abstract class BroadcastInfoRequest implements android.os.Parcelable {
     public int getOption() { return (meglerProps.get("Option") instanceof Integer ? (Integer) meglerProps.get("Option") : 0); }
     public int getRequestId() { return (meglerProps.get("RequestId") instanceof Integer ? (Integer) meglerProps.get("RequestId") : 0); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected BroadcastInfoRequest() {}
 }

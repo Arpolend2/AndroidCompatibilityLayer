@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Main$Ids takes, as Google Play services' GoogleIdService declares it: Google's ID tokens alone (Main's "credential-providers"). -->
+<credential-provider xmlns:android="http://schemas.android.com/apk/res/android">
+    <capabilities>
+        <capability name="com.google.android.libraries.identity.googleid.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL" />
+    </capabilities>
+</credential-provider>

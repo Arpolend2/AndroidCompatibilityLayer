@@ -50,6 +50,8 @@ typedef struct job {
 static mg_lock g_lock = MG_LOCK_INIT;
 static job g_jobs[MAX_JOBS];
 static bool g_thread, g_radio = true, g_bonded, g_pairing, g_said_paired;
+/* How long the first answer of what radio there is waits (mg_bluetooth_standin_slow). */
+static volatile int g_slow_ms;
 static int g_scan;
 static u64 g_next_ad;
 static struct {
@@ -179,6 +181,7 @@ static int conn_index_locked(int conn)
 static MEGLER_CB int state_fn(void *user, char *name, int size)
 {
     (void)user;
+    if (g_slow_ms > 0) mg_sleep_ns((u64)g_slow_ms * 1000000ull);
     if (name && size > 0) mg_strlcpy(name, "Test Radio", (size_t)size);
     mg_lock_acquire(&g_lock);
     /* The device paired before the app ran, as the shell says each it finds as it starts. */
@@ -404,8 +407,25 @@ static MEGLER_CB void settings_fn(void *user)
     mg_lock_release(&g_lock);
 }
 
+/* The radio turned as asked (BluetoothAdapter.enable, disable): STATE a moment later, as Windows' radio says it. */
+static MEGLER_CB void power_fn(void *user, bool on)
+{
+    megler_bluetooth_event e;
+    (void)user;
+    mg_lock_acquire(&g_lock);
+    g_counts.powers++;
+    if (g_radio != on) {
+        g_radio = on;
+        memset(&e, 0, sizeof(e));
+        e.kind = MEGLER_BT_EVENT_STATE;
+        e.value = on ? MEGLER_BT_RADIO_ON : MEGLER_BT_RADIO_OFF;
+        later_locked(50, &e, NULL, 0, false);
+    }
+    mg_lock_release(&g_lock);
+}
+
 static const megler_bluetooth_host k_host = { NULL, state_fn, scan_fn, connect_fn, disconnect_fn, discover_fn, read_fn, write_fn, mtu_fn, NULL, bond_fn,
-                                              pairing_reply_fn, settings_fn };
+                                              pairing_reply_fn, settings_fn, power_fn };
 
 const megler_bluetooth_host *mg_bluetooth_standin(void) { return &k_host; }
 
@@ -418,8 +438,11 @@ void mg_bluetooth_standin_reset(void)
     g_radio = true;
     g_bonded = g_pairing = g_said_paired = false;
     g_scan = 0;
+    g_slow_ms = 0;
     mg_lock_release(&g_lock);
 }
+
+void mg_bluetooth_standin_slow(int ms) { g_slow_ms = ms; }
 
 void mg_bluetooth_standin_radio(bool on)
 {

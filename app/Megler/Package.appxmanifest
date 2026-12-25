@@ -98,6 +98,15 @@
             <uap:DisplayName>Megler</uap:DisplayName>
           </uap:Protocol>
         </uap:Extension>
+        <!-- An app service, by which a package of Megler's starts another
+             one out of sight for a request of its app's: the Play Store for
+             an app's licence check, with no window coming in front of the app
+             (player/PlayService.h; docs/PLAY-LICENSING.md). In the package's
+             own process (no entry point: App.cpp, OnBackgroundActivated).
+             Every app's own package has it too. -->
+        <uap:Extension Category="windows.appService">
+          <uap:AppService Name="megler.play" />
+        </uap:Extension>
       </Extensions>
     </Application>
   </Applications>
@@ -122,6 +131,11 @@
     <uap:Capability Name="musicLibrary" />
     <uap:Capability Name="documentsLibrary" />
     <uap:Capability Name="removableStorage" />
+    <!-- Where a call's sound goes on a phone (player/AudioHost.cpp: Windows.Phone.Media.Devices' AudioRoutingManager): the
+         earpiece when an Android app's AudioManager is in MODE_IN_COMMUNICATION, the loudspeaker after its
+         setSpeakerphoneOn; Android's MODIFY_AUDIO_SETTINGS. The phone's audio policy service gives SetAudioEndpoint only
+         to a package that declares this, and answers 0x80070005 to any other: imo Lite's call was refused the earpiece. -->
+    <uap:Capability Name="voipCall" />
     <!-- The phone's text messages and calls for an Android app (player/PhoneEvents.cpp, the framework's megler.Phone):
          Android's RECEIVE_SMS and READ_SMS, READ_PHONE_STATE and READ_CALL_LOG. A message that comes in and a call of
          the history are told to the app that runs, nothing older: WhatsApp's code comes by a message or by a missed
@@ -141,6 +155,17 @@
          memory and could not install Megler's own update on a phone of 1 GB, is asked nothing. -->
     <rescap:Capability Name="packageManagement" />
     <rescap:Capability Name="packageQuery" />
+    <!-- Megler kept running out of sight while it does its own work (shell/ExtendedExecution.h): Update All and an app's
+         install or update, the compiles ahead of time they start in the apps' packages, Megler's own update. An
+         unconstrained extended execution session (ExtendedExecutionForegroundSession) for a sideloaded package that declares
+         extendedExecutionUnconstrained, where Windows grants it; the ordinary one, some ten minutes on a phone, where not.
+         Megler's alone: an app's own package is made without it (core/src/appx/mg_appx_manifest.c). -->
+    <rescap:Capability Name="extendedExecutionUnconstrained" />
+    <!-- And the connection's task in an app's own package started out of sight for a request (player/PlayService.h): no
+         time limit on it once its deferral is taken, its asking Megler minimized (Windows gives an app service whose caller
+         is not in front some 30 seconds otherwise). Every app's own package declares it too: its compile ahead of time,
+         Facebook's some 200 s, runs so. -->
+    <rescap:Capability Name="extendedBackgroundTaskTime" />
     <!-- The phone's cameras for an Android app's android.hardware.Camera
          (player/CameraHost.cpp): Android's CAMERA permission. Windows asks
          the user the first time an app opens one; until the user says yes,
@@ -167,6 +192,17 @@
          Google Play services in the app finds the phone's location from.
          Windows asks nothing for it. -->
     <DeviceCapability Name="wiFiControl" />
+    <!-- The phone's NFC for an Android app's android.nfc (player/NfcHost.cpp,
+         docs/NFC.md): Android's NFC permission. Windows gives the NDEF messages
+         of tags (Windows.Networking.Proximity's ProximityDevice) only to a
+         package with this; the NFC smart card reader and the card emulator
+         need none. Windows asks nothing for it. -->
+    <DeviceCapability Name="proximity" />
+    <!-- The Bluetooth and Wi-Fi radios turned on and off for an Android app's
+         BluetoothAdapter.enable and disable and WifiManager.setWifiEnabled, and
+         for Android's own Settings (player/BluetoothHost.cpp, WifiHost.cpp:
+         Radio.SetStateAsync). Windows asks the user the first time. -->
+    <DeviceCapability Name="radios" />
   </Capabilities>
 
   <!-- The folder every package of this publisher shares (ApplicationData.

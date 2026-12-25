@@ -4,7 +4,7 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ViewTranslationRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.ViewTranslationRequest.class);
     public static final java.lang.String ID_CONTENT_DESCRIPTION = "android:content_description";
     public static final java.lang.String ID_TEXT = "android:text";
     public ViewTranslationRequest(android.view.autofill.AutofillId p0, java.util.Map p1) {}
@@ -12,7 +12,7 @@ public final class ViewTranslationRequest implements android.os.Parcelable {
     public android.view.autofill.AutofillId getAutofillId() { return (android.view.autofill.AutofillId) meglerProps.get("AutofillId"); }
     public java.util.Set getKeys() { return (meglerProps.get("Keys") != null ? (java.util.Set) meglerProps.get("Keys") : new java.util.HashSet()); }
     public android.view.translation.TranslationRequestValue getValue(java.lang.String p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ViewTranslationRequest() { this((android.view.autofill.AutofillId) null, (java.util.Map) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -1,7 +1,14 @@
 package android.util;
+/*
+ * Android's hidden MathUtils, every member as Android's (12's, which has Android 9's and more). They were signatures alone,
+ * each answering 0, and Android's own Settings (AOSP 9) said 0% under Display > Brightness level whatever the level: its
+ * settingslib's BrightnessUtils.convertLinearToGamma is norm, sqrt and log.
+ */
 public final class MathUtils {
-    public static float constrain(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+    private MathUtils() {}
+
     public static int constrain(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+    public static float constrain(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
     public static float lerp(float a, float b, float t) { return a + (b - a) * t; }
     public static float abs(float v) { return Math.abs(v); }
     public static float acos(float v) { return (float) Math.acos(v); }

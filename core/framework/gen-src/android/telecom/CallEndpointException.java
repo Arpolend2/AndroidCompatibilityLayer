@@ -5,7 +5,7 @@ package android.telecom;
 public final class CallEndpointException extends java.lang.RuntimeException implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String CHANGE_ERROR = "ChangeErrorKey";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.CallEndpointException.class);
     public static final int ERROR_ANOTHER_REQUEST = 3;
     public static final int ERROR_ENDPOINT_DOES_NOT_EXIST = 1;
     public static final int ERROR_REQUEST_TIME_OUT = 2;
@@ -13,6 +13,6 @@ public final class CallEndpointException extends java.lang.RuntimeException impl
     public CallEndpointException(java.lang.String p0, int p1) { super(); }
     public int describeContents() { return 0; }
     public int getCode() { return (meglerProps.get("Code") instanceof Integer ? (Integer) meglerProps.get("Code") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CallEndpointException() { this((java.lang.String) null, (int) 0); }
 }

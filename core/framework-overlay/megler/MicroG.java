@@ -261,6 +261,7 @@ public final class MicroG {
     public static Context context(String pkg) {
         if (!GooglePackages.GMS.equals(pkg)) return null;
         MicroG g = get();
+        if (g != null) asked("package context", "", !calledByHosted());
         return g != null ? g.context : null;
     }
     /** Whether the Google Play services hosted here are microG's (its classes are org.microg's), not Google's own. */
@@ -291,6 +292,13 @@ public final class MicroG {
         if (!mayBeGmsAuthority(authority)) return null;
         MicroG g = get();
         if (g == null) return null;
+        // (only theirs is an ask of theirs: once they were read, every authority the app has not asks here)
+        boolean theirs = false;
+        for (ProviderInfo info : g.providers)
+            if (info.exported && info.authority != null && Arrays.asList(info.authority.split(";")).contains(authority)) theirs = true;
+        if (!theirs) return null;
+        asked("provider", authority, !calledByHosted());
+        if (remote()) return Ipc.provider(GooglePackages.GMS, authority);
         g.attachOnMain();
         synchronized (g.runningProviders) {
             for (ProviderInfo info : g.providers) {
@@ -455,10 +463,15 @@ public final class MicroG {
          * no scan was ever the main process's: each asked for the next, five scans a second without end, and every app that
          * hosts them made 10 MB of garbage a second on that thread (Aliucord, Facebook, VTB, Ozon, Play Store: a collection
          * every three seconds, "Beginning GMS chimera module scan (logged 1000 times)"). Their components keep the process
-         * name of their manifest. microG's are left as they were.
+         * name of their manifest. microG's are left as they were. This process is the app's own scope's (megler.Processes.own):
+         * the package's, or the Google app's ":googleapp" when it was started at its launcher's activity there.
          */
-        if (!microg()) {
-            a.processName = Native.packageName();
+        if (remote()) {
+            // (Their own process runs them, gms-process: here their manifest alone is read, to tell what is theirs.)
+            android.util.Log.i("MicroG", "Google Play services run in a process of their own (the flag gms-process): " + Native.packageName()
+                + " reaches them over a channel (megler.Ipc)");
+        } else if (!microg()) {
+            a.processName = Processes.own();
             android.util.Log.i("MicroG", "Google Play services' application runs in this process, " + a.processName + ", as its main one");
         }
         context = new PackageContext(resources);
@@ -536,6 +549,27 @@ public final class MicroG {
     }
     /* Whether an intent may be for GmsCore: it names no package, or GmsCore's. One for another package's component (the app's
        own services, every one of which PackageManager and Context ask of here first) is not worth reading GmsCore for. */
+    /**
+     * Google's on-device search index, icing (its IndexService, AppIndexingService and lightweight index), which Google Play
+     * services' own contacts indexer starts in every process that hosts them. It maps some 25 files of its index read-write,
+     * four or five megabytes each, whatever they hold: 116 MB of addresses and memory in Chrome's process for an index of 56
+     * KB (HP Elite x3, 0.1.0.802), half of what Chrome lacked in Speedometer. Only the Google app's search reads it, and there
+     * it is started; in every other app's process its services are not there (a binding fails, a start is not made), unless
+     * the app has the flag gms-icing (the owner's choice, 2026-11-25).
+     */
+    private static boolean icingRefused(Intent intent, String service) {
+        final String prefix = "com.google.android.gms.icing.";
+        String action = intent.getAction(), app;
+        if (!(action != null && action.startsWith(prefix)) && !(service != null && service.startsWith(prefix))) return false;
+        app = android.app.ActivityThread.currentPackageName();
+        if ("com.google.android.googlequicksearchbox".equals(app) || Native.flag("gms-icing")) return false;
+        if (icingSaid.compareAndSet(false, true))
+            android.util.Log.i("MicroG", "Google's on-device search index (icing) is not started in the process of " + app
+                + ": only the Google app's search reads it (the flag gms-icing starts it here)");
+        return true;
+    }
+    private static final java.util.concurrent.atomic.AtomicBoolean icingSaid = new java.util.concurrent.atomic.AtomicBoolean();
+
     private static boolean mayBeGms(Intent i) {
         if (i == null) return false;
         String pkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
@@ -608,6 +642,7 @@ public final class MicroG {
         final MicroG g = get();
         final Entry e = g == null ? null : g.find(intent, true);
         if (e == null) return null;
+        if (remote()) return Ipc.bindNow(GooglePackages.GMS, theirs(intent), timeoutMs);
         final Intent copy = new Intent(intent);
         java.util.concurrent.Callable<IBinder> bind = () -> {
             Running r = g.create(e);
@@ -675,9 +710,12 @@ public final class MicroG {
     /**
      * Whether the code that called into the framework is Google Play services' own, hosted in an app's process: the closest
      * class loader up the stack is GmsCore's (isGmsLoader), and the app is not GmsCore itself. android.os.Process.killProcess
-     * asks, as their call means their own process there.
+     * asks, as their call means their own process there. Where they are not loaded at all, as in most apps, the stack is not
+     * looked at: every call of an app's into a provider of its own asks this (megler.Callers).
      */
     public static boolean calledByHosted() {
+        MicroG g = loaded();
+        if (g == null || g.loader == null) return false;
         return !GooglePackages.GMS.equals(Native.packageName()) && isGmsLoader(dalvik.system.VMStack.getClosestUserClassLoader());
     }
     private synchronized ClassLoader loader() {
@@ -730,8 +768,9 @@ public final class MicroG {
         private final Thread.UncaughtExceptionHandler under;
         ServiceCrashes(Thread.UncaughtExceptionHandler under) { this.under = under; }
         @Override public void uncaughtException(Thread t, Throwable e) {
-            if (t != Looper.getMainLooper().getThread() && Native.thrownInService(e) != 0) {
-                android.util.Log.e("Megler", "Google Play services' thread " + t.getName() + " ended with an uncaught exception; on Android its process would, and the app goes on", e);
+            int scope = t != Looper.getMainLooper().getThread() ? Native.thrownInService(e) : 0;
+            if (scope != 0) {
+                android.util.Log.e("Megler", Processes.threadsOf(scope) + " thread " + t.getName() + " ended with an uncaught exception; on Android its process would, and the app goes on", e);
                 return;
             }
             if (under != null) under.uncaughtException(t, e);
@@ -742,22 +781,33 @@ public final class MicroG {
      * its providers; created (application) on the first thing of microG's that runs here. GmsCore's attachBaseContext sets up
      * its flags (PhenotypeFlag), which its providers read. One asked for while it is being attached (by what the attaching runs)
      * is that one.
+     *
+     * Under a lock of its own (attachLock), not this object's: GmsCore's attachBaseContext took 14 s on the BlackBerry Leap,
+     * on Play Store's GoogleApiHandler, and with this object's monitor held through it every lookup of a service (index,
+     * loader) waited -- an AccountManager call on a thread of Play Store's for 7.5 s. (Nothing that holds this object's
+     * monitor attaches it: attachLock is taken first where both are.)
      */
-    private synchronized Application attached() throws Exception {
+    private final Object attachLock = new Object();
+    private Application attached() throws Exception {
         requireLocalHosting();
-        if (attached != null) return attached;
-        if (attaching != null) return attaching;
-        Application a = info.applicationInfo.className == null ? new Application() :
-            (Application) loader().loadClass(info.applicationInfo.className).newInstance();
-        attaching = a;
-        attachingOn = Thread.currentThread();
-        try { a.meglerAttach(context); attached = a; }
-        finally {
-            attaching = null;
-            attachingOn = null;
-            synchronized (attachEnded) { attachEnded.notifyAll(); }
+        synchronized (attachLock) {
+            if (attached != null) return attached;
+            if (attaching != null) return attaching;
+            /* (Said before its class is loaded, which takes a while: the main thread's attachOnMain then leaves it to this one.) */
+            attachingOn = Thread.currentThread();
+            try {
+                Application a = info.applicationInfo.className == null ? new Application() :
+                    (Application) loader().loadClass(info.applicationInfo.className).newInstance();
+                attaching = a;
+                a.meglerAttach(context);
+                attached = a;
+                return a;
+            } finally {
+                attaching = null;
+                attachingOn = null;
+                synchronized (attachEnded) { attachEnded.notifyAll(); }
+            }
         }
-        return a;
     }
     /* What attachOnMain's waiters wait on: notified as an attaching ends, whichever thread and whatever made it. */
     private final Object attachEnded = new Object();
@@ -795,6 +845,17 @@ public final class MicroG {
      * in GoogleApiHandler -- so that Drive stood black for 16 s at every start and then asked for an account to be added
      * on a phone that was signed in (0.1.0.699; Google Docs and Vendora ended the same way). On Android their Application
      * is attached on GmsCore's own main thread, which no app's main thread keeps waiting.
+     *
+     * And a main thread busy with the app's own work -- an activity it starts, a long message -- for a quarter of a second
+     * after the asking takes nothing posted to it until that work and every message posted before is done: it has not begun
+     * attaching their Application by then, and it is attached here as well (Native.mainStands then tells the two apart, for
+     * the log alone). The asking thread waited for all of it, ten seconds at most. Google Maps' login controller asks their
+     * accounts provider on a thread of its own as the app starts, and then has GoogleAuthUtil bind their GetToken service,
+     * whose onServiceConnected comes on the main thread; the main thread, in the activity's onResume, posts the check of its
+     * first-run pages, which waits for that controller (LoginPromoTutorialController.isSignedOut, a FutureTask.get). The
+     * provider answered once the activity had started, the binding was posted behind the check, and the main thread waited
+     * for good: a white screen at every start (HP Elite x3, 0.1.0.727 to 785). Avito's GoogleApiHandler waited the ten
+     * seconds. On Android the provider answers while the app's main thread is busy, and the binding comes before the check.
      */
     private boolean saidMainWaits, saidAttachedHere;
     private void attachOnMain() {
@@ -805,16 +866,23 @@ public final class MicroG {
         }
         final boolean[] done = new boolean[1];
         onMain(() -> {
+            /*
+             * (Not when another thread is attaching it by now -- the asking one, which stopped waiting for this: the main
+             * thread then waited for that thread's attaching to end, Play Store's for 14 s with its first frame behind it on
+             * the BlackBerry Leap, where nothing of the main thread's needed it. Whoever needs it waits in attached().)
+             */
+            Thread on = attachingOn;
+            if (attached == null && on != null && on != Thread.currentThread()) return;     // (its end notifies attachEnded)
             try { attached(); } catch (Throwable t) { android.util.Log.e("MicroG", "Attaching GmsCore's Application failed", t); }
             finally { synchronized (attachEnded) { done[0] = true; attachEnded.notifyAll(); } }
         });
         final Object queue = Looper.getMainLooper().getQueue();
-        long until = SystemClock.uptimeMillis() + 10000, left;
-        long stands = 0, since = 0;     /* the wait the main thread was last seen in outside its queue, and when it was first seen in it */
+        final long asked = SystemClock.uptimeMillis();
+        long until = asked + 10000, left;
         String here = null;             /* why their Application is attached on this thread, when it is */
         synchronized (attachEnded) {
             while (attached == null && !done[0]) {
-                long now = SystemClock.uptimeMillis(), in;
+                long now = SystemClock.uptimeMillis();
                 if ((left = until - now) <= 0) {
                     here = "the main thread has not attached their Application in ten seconds";
                     break;
@@ -827,17 +895,17 @@ public final class MicroG {
                     }
                     break;
                 }
-                in = Native.mainStands(queue);
-                if (in == 0 || in != stands) { stands = in; since = now; }
-                else if (now - since >= 250) {
-                    here = "the main thread stands in a wait outside its message queue";
+                // (One attaching it already, the main thread or another, is waited for: it is attached once.)
+                if (attachingOn == null && now - asked >= 250) {
+                    here = Native.mainStands(queue) != 0 ? "the main thread stands in a wait outside its message queue"
+                                                         : "the main thread, busy with the app's own work, has not begun attaching it in a quarter of a second";
                     break;
                 }
                 try { attachEnded.wait(Math.min(left, 50)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
             }
         }
         if (here == null) return;
-        /* (Outside attachEnded's monitor: attached() takes this object's and then that one.) */
+        /* (Outside attachEnded's monitor: attached() takes attachLock and then that one.) */
         if (!saidAttachedHere) {
             saidAttachedHere = true;
             android.util.Log.i("MicroG", "Google Play services' provider is asked by a thread (" + Thread.currentThread().getName() + ") and " + here
@@ -869,6 +937,8 @@ public final class MicroG {
         requireLocalHosting();
         MicroG g = get();
         if (g == null) return false;
+        asked("broadcasts", String.valueOf(intent.getAction()), byApp(from));
+        if (remote()) { Ipc.broadcast(GooglePackages.GMS, intent); return true; }
         g.deliver(intent, from != null && GooglePackages.GMS.equals(from.getPackageName()));
         return true;
     }
@@ -880,6 +950,7 @@ public final class MicroG {
         if (SharedMicrogIdentity.isClient()) return false;
         MicroG g = get();
         if (g == null || intent == null) return false;
+        if (remote()) { Ipc.broadcast(GooglePackages.GMS, new Intent(intent).setPackage(GooglePackages.GMS)); return true; }
         g.deliver(new Intent(intent).setPackage(GooglePackages.GMS), true);
         return true;
     }
@@ -898,7 +969,10 @@ public final class MicroG {
         if (intent == null || intent.getComponent() != null || intent.getPackage() != null || !IMPLICIT.contains(intent.getAction())) return;
         if (SharedMicrogIdentity.isClient()) return;
         MicroG g = get();
-        if (g != null) g.deliver(intent, from != null && GooglePackages.GMS.equals(from.getPackageName()));
+        if (g == null) return;
+        asked("broadcasts", intent.getAction(), byApp(from));
+        if (remote()) { Ipc.broadcast(GooglePackages.GMS, new Intent(intent).setPackage(GooglePackages.GMS)); return; }
+        g.deliver(intent, from != null && GooglePackages.GMS.equals(from.getPackageName()));
     }
     private void deliver(Intent intent, boolean internal) {
         requireLocalHosting();
@@ -939,6 +1013,19 @@ public final class MicroG {
      * are off, as they are until the user turns them on.
      */
     private void boot() {
+        /*
+         * The flag gms-no-boot (an app's own, to compare on a phone): no boot of theirs in this app's process. Google's own Play
+         * services start their modules' boot work from BOOT_COMPLETED (ModuleInitializer: Nearby's mediums, presence and
+         * sharing, eSIM, TrustedTime, Tap and Pay, Wearable...), which on Android runs once in their own processes and here in
+         * every app's that hosts them: in Asphalt 9's (0.1.0.841) some 70 of their services were bound, their threads, heap and
+         * code among the game's in its 2 GB of addresses. Their check-in is the boot's too: an app with the flag has the Android
+         * ID that another app's (Play Store's) check-in left in the services' shared folder.
+         */
+        if (Native.flag("gms-no-boot") && !GooglePackages.GMS.equals(android.app.ActivityThread.currentPackageName())) {
+            android.util.Log.i("MicroG", "Google Play services are not told of Android's boot in the process of "
+                + android.app.ActivityThread.currentPackageName() + " (the flag gms-no-boot): their modules' boot work and their check-in are not run here");
+            return;
+        }
         registrationOn();
         for (Receiver r : receivers) {
             if (!r.info.enabled) continue;
@@ -959,6 +1046,72 @@ public final class MicroG {
         }
     }
 
+    /*
+     * What is asked of Google Play services hosted here, and by whom: the app's own code, or their own (their boot work,
+     * their modules, their services binding each other). Which of their services, providers and broadcasts an app needs of
+     * them is what a process of their own would have to serve it across processes; the rest is their own work, which would
+     * stay in their process. Each new pair is a line ("asked of Google Play services by the app: binds ..."), and a summary
+     * of all of them is said a minute after the first ask and five minutes after it.
+     */
+    private static final LinkedHashMap<String, Boolean> sAsked = new LinkedHashMap<>();
+    private static boolean sAskedSummary;
+    static void asked(String kind, String what, boolean byApp) {
+        String key = kind + " " + what;
+        synchronized (sAsked) {
+            Boolean was = sAsked.get(key);
+            if (was != null && (was == byApp || !byApp)) return;
+            // (one asked by both is the app's: the app needs it of them wherever they run)
+            sAsked.put(key, byApp);
+            if (!sAskedSummary) {
+                sAskedSummary = true;
+                Handler h = new Handler(Looper.getMainLooper());
+                h.postDelayed(MicroG::sayAsked, 60000);
+                h.postDelayed(MicroG::sayAsked, 300000);
+            }
+        }
+        android.util.Log.i("MicroG", "asked of Google Play services by " + (byApp ? "the app" : "their own code") + ": " + key);
+    }
+    private static void sayAsked() {
+        StringBuilder app = new StringBuilder(), own = new StringBuilder();
+        int na = 0, no = 0;
+        synchronized (sAsked) {
+            for (Map.Entry<String, Boolean> e : sAsked.entrySet()) {
+                StringBuilder b = e.getValue() ? app : own;
+                b.append(b.length() > 0 ? "; " : "").append(e.getKey().replace("com.google.android.gms.", "~."));
+                if (e.getValue()) na++; else no++;
+            }
+        }
+        android.util.Log.i("MicroG", "Google Play services hosted in " + android.app.ActivityThread.currentPackageName() + ": " + na
+            + " things asked of them by the app (" + app + "), " + no + " by their own code (" + own + ")");
+    }
+    /* Whether the app's code asks through `from`: not Google Play services' own context, and not their code up the stack (their
+       code sends many a broadcast through the app's context, which their package context wraps). */
+    private static boolean byApp(Context from) {
+        return (from == null || !GooglePackages.GMS.equals(from.getPackageName())) && !calledByHosted();
+    }
+    /* The service an intent is bound or started for, as the summary says it: its action or data, and the service. */
+    private static String askedName(Intent i, String service) {
+        String what = i.getData() != null && "chimera-action".equals(i.getData().getScheme()) ? i.getData().getSchemeSpecificPart()
+            : i.getAction() != null ? i.getAction() : "(by its name)";
+        return what + " -> " + service.substring(service.lastIndexOf('.') + 1);
+    }
+
+    /*
+     * Google Play services in a process of their own (the flag gms-process, docs/MICROG.md "A process of their own"): their
+     * package's own process, started out of sight, runs them as the app it is, and an app's bindings, starts, broadcasts and
+     * provider calls go there over a channel (megler.Ipc); none of their code runs in the app (but for their activities,
+     * which do as before, and their code that the app's own asks for, a remote context's class loader). Their manifest is
+     * still read here, to tell what is theirs -- not their code.
+     */
+    static boolean remote() {
+        return Native.flag("gms-process") && !GooglePackages.GMS.equals(Native.packageName()) && installed();
+    }
+    private static Intent theirs(Intent i) {
+        Intent copy = new Intent(i);
+        if (copy.getComponent() == null && copy.getPackage() == null) copy.setPackage(GooglePackages.GMS);
+        return copy;
+    }
+
     public static boolean bind(Context from, Intent intent, ServiceConnection conn) {
         if (!mayBeGms(intent)) return false;
         requireLocalHosting();
@@ -974,6 +1127,10 @@ public final class MicroG {
                     + (g.info.applicationInfo.enabled ? "" : ": the package is disabled"));
             return false;
         }
+        // (Google's on-device search index is not started in an app's process: icingRefused.)
+        if (icingRefused(intent, e.info.name)) return false;
+        asked("binds", askedName(intent, e.info.name), byApp(from));
+        if (remote()) return Ipc.bind(from, theirs(intent), conn);
         Intent copy = new Intent(intent);
         Binding pending = new Binding(null, copy);
         // which service an action is bound to, once each: what a client's "Unexpected service id" (a broker that does not
@@ -1107,8 +1264,13 @@ public final class MicroG {
         if (!mayBeGms(intent)) return null;
         requireLocalHosting();
         MicroG g = get(); Entry e = g == null ? null : g.find(intent, GooglePackages.GMS.equals(from.getPackageName()));
-        if (e == null) return null;
+        if (e == null || icingRefused(intent, e.info.name)) return null;
         countStart(intent, e.info.name);
+        asked("starts", askedName(intent, e.info.name), byApp(from));
+        if (remote()) {
+            Ipc.start(GooglePackages.GMS, theirs(intent));
+            return new ComponentName(GooglePackages.GMS, e.info.name);
+        }
         Intent copy = new Intent(intent);
         Services.postStart(g.startIds, e.info.name, id -> {
             try { Running r = g.create(e); r.started = true; r.starts++; r.service.onStartCommand(copy, 0, id); }
@@ -1120,9 +1282,12 @@ public final class MicroG {
        (a service may stop itself in onStartCommand and go on with it): GmsCore's IndexWorkerChimeraService checks the thread in
        onDestroy, and Play Store's background stop of it ended Play Store. */
     static void onMain(Runnable r) { new Handler(Looper.getMainLooper()).post(r); }
+    /* (Only a GmsCore read already can have services running: an app's own stops never read it. Fennec's stopSelf of its child
+       service read GmsCore whole, 204 ms, issue #32.) */
     public static boolean stop(Intent intent) {
-        MicroG g = get(); Entry e = g == null ? null : g.find(intent, true);
+        MicroG g = loaded(); Entry e = g == null ? null : g.find(intent, true);
         if (e == null) return false;
+        if (remote()) { Ipc.stop(GooglePackages.GMS, theirs(intent)); return true; }
         synchronized (g.running) { if (g.running.get(e.info.name) == null) return false; }
         onMain(() -> {
             Running r;
@@ -1133,7 +1298,7 @@ public final class MicroG {
     }
     /** Service.stopSelfResult for GmsCore's services: 1 when it stops, 0 when a later start keeps it, -1 when it is none of theirs running here. */
     public static int stopSelf(Service service, int id) {
-        MicroG g = get(); if (g == null) return -1;
+        MicroG g = loaded(); if (g == null) return -1;
         String name = null; Running found = null;
         synchronized (g.running) { for (Map.Entry<String, Running> x : g.running.entrySet()) if (x.getValue().service == service) { name = x.getKey(); found = x.getValue(); } }
         if (found == null) return -1;
@@ -1161,8 +1326,10 @@ public final class MicroG {
         private final String tag;
         Attributed(Context base, String tag) { super(base); this.tag = tag; }
         @Override public String getAttributionTag() { return tag; }
+        @Override public android.content.AttributionSource getAttributionSource() { return ContextImpl.attributionOf(this); }
         @Override public Context createAttributionContext(String other) { return getBaseContext().createAttributionContext(other); }
     }
+    private static final java.util.concurrent.atomic.AtomicBoolean classLoaderSaid = new java.util.concurrent.atomic.AtomicBoolean();
     private final class PackageContext extends ContextWrapper {
         private final Resources resources;
         private final boolean deviceProtected;
@@ -1212,6 +1379,8 @@ public final class MicroG {
             return Context.NOTIFICATION_SERVICE.equals(name) ? new android.app.NotificationManager(this)
                     : super.getSystemService(name);
         }
+        /* Google Play services' own, as their context on a phone has it: their package and this context's tag. */
+        @Override public android.content.AttributionSource getAttributionSource() { return ContextImpl.attributionOf(this); }
         /*
          * Google Play services' own location requests must carry an attribution tag of their own on Android 11 and later
          * (GmsCore's gerz.h: "internal location usage has a forbidden attribution tag", null among the forbidden), and the
@@ -1234,7 +1403,13 @@ public final class MicroG {
         @Override public ApplicationInfo getApplicationInfo() { return info.applicationInfo; }
         @Override public String getPackageCodePath() { return APK; }
         @Override public String getPackageResourcePath() { return APK; }
-        @Override public ClassLoader getClassLoader() { return loader(); }
+        /* (Their code in the app's own process: the app's code that asks for it -- a remote context's code, as ProviderInstaller's
+           fallback and the dynamite loader's first version take it -- would need it there even with their services elsewhere.) */
+        @Override public ClassLoader getClassLoader() {
+            if (!calledByHosted() && classLoaderSaid.compareAndSet(false, true))
+                android.util.Log.i("MicroG", "Google Play services' class loader asked for by the app's code", new Throwable("asked by"));
+            return loader();
+        }
         @Override public Context getApplicationContext() { Application a = application != null ? application : attached; return a == null ? this : a; }
         @Override public Resources getResources() { return resources; }
         @Override public AssetManager getAssets() { return resources.getAssets(); }

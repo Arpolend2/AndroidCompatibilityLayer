@@ -94,13 +94,14 @@ bool themeIconSourceMetadata(const QString &path, qint64 *size, qint64 *modified
 #endif
 }
 
-QByteArray themeIconPng(const QString &path, const QColor &color)
+QByteArray themeIconPng(const QString &path, const QColor &color, int width = 0, int height = 0)
 {
     static std::atomic<bool> cacheHitReported(false);
     qint64 sourceSize, sourceModified, sourceChanged;
     if (!themeIconSourceMetadata(path, &sourceSize, &sourceModified, &sourceChanged))
         return QByteArray();
-    const QString key = path + QLatin1Char('\n') + QString::number(color.rgba());
+    const QString key = path + QLatin1Char('\n') + QString::number(color.rgba())
+            + QLatin1Char('\n') + QString::number(width) + QLatin1Char('x') + QString::number(height);
     static QMutex mutex;
     static QCache<QString, CachedIcon> cache(4 * 1024 * 1024);
     {
@@ -131,6 +132,8 @@ QByteArray themeIconPng(const QString &path, const QColor &color)
     painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
     painter.fillRect(image.rect(), color);
     painter.end();
+    if (width && height && (image.width() != width || image.height() != height))
+        image = image.scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     QByteArray png;
     QBuffer buffer(&png);
     if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) return QByteArray();
@@ -143,15 +146,36 @@ QByteArray themeIconPng(const QString &path, const QColor &color)
     return png;
 }
 
+const char *parseIconRequest(const char *requested, int *width, int *height)
+{
+    if (!requested || !width || !height) return nullptr;
+    QByteArray request(requested);
+    *width = *height = 0;
+    const int at = request.indexOf('@');
+    if (at >= 0) {
+        const QByteArray dimensions = request.mid(at + 1);
+        const int separator = dimensions.indexOf('x');
+        bool widthOk = false, heightOk = false;
+        if (separator <= 0 || dimensions.indexOf('x', separator + 1) >= 0) return nullptr;
+        *width = dimensions.left(separator).toInt(&widthOk);
+        *height = dimensions.mid(separator + 1).toInt(&heightOk);
+        if (!widthOk || !heightOk || *width <= 0 || *height <= 0 || *width > 1024 || *height > 1024)
+            return nullptr;
+        request.truncate(at);
+    }
+    return iconName(request.constData());
+}
+
 bool MEGLER_CB readThemeIcon(void *, const char *requested, megler_gfx_write write, void *sink)
 {
-    const char *name = iconName(requested);
+    int width, height;
+    const char *name = parseIconRequest(requested, &width, &height);
     const QColor color = QColor::fromRgba(primaryColor.load());
     if (!name || !write || !color.alpha()) return false;
     Silica::ThemeIconResolver resolver;
     const QString path = resolver.resolvePath(QString::fromLatin1(name));
     if (path.isEmpty()) return false;
-    const QByteArray png = themeIconPng(path, color);
+    const QByteArray png = themeIconPng(path, color, width, height);
     if (png.isEmpty()) return false;
     return write(sink, png.constData(), size_t(png.size()));
 }

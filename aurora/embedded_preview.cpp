@@ -1,4 +1,6 @@
 #include "embedded_preview.h"
+#include "standalone_apk_export.h"
+#include "scene_frame_probe.h"
 #include <QElapsedTimer>
 
 #include "picker_host.h"
@@ -462,6 +464,7 @@ void EmbeddedPreview::splashFrameSwapped(int generation)
     if (generation != m_splashGeneration || m_splashPresented) return;
     m_splashPresented = true;
     qInfo("Embedded splash: first scene frame presented");
+    if (previewSurface()) SceneFrameProbe::schedule(previewSurface()->window(), QStringLiteral("embedded-scene"));
     emit splashPresentedChanged();
 }
 
@@ -474,9 +477,18 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
     }
     m_process = process;
     m_channel.reset();
+    if (!m_storeDownloads.isEmpty()) {
+        m_storeDownloads.clear();
+        emit storeDownloadsChanged();
+    }
     resetNativeWebViewProfileRequests();
     m_stopping = false;
     m_pendingBackRequest = 0;
+    m_storeBackgroundNotified = false;
+    if (!m_restarting) {
+        m_storeAutoClosePending = false;
+        m_storeAutoCloseCommit = 0;
+    }
     m_restarting = false;
     if (m_splashGeneration == 2147483647) m_splashGeneration = 1;
     else ++m_splashGeneration;
@@ -534,6 +546,10 @@ bool EmbeddedPreview::listen(QProcess *process, QString *error)
         m_server.close();
         m_connectionTimer.stop();
         m_channel.reset();
+        if (!m_storeDownloads.isEmpty()) {
+            m_storeDownloads.clear();
+            emit storeDownloadsChanged();
+        }
         m_pendingBackRequest = 0;
         clearRemoteBackHistory();
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
@@ -899,6 +915,8 @@ void EmbeddedPreview::acceptPending()
         setNativeUiReady(m_nativeUiRemoteReady);
         if (m_remoteWindowPaused)
             command(QStringLiteral("windowPaused"), QJsonObject{{QStringLiteral("paused"), true}});
+        if (m_storeAutoClosePending)
+            command(QStringLiteral("storeCloseWhenIdle"), QJsonObject{{QStringLiteral("request"), m_storeAutoCloseSerial}});
     }
 }
 
@@ -1014,6 +1032,22 @@ bool EmbeddedPreview::setStorePageActive(bool active)
     if (!backLeaveToManager()) return false;
     if (!active && m_pendingBackRequest) m_ignorePendingBackResult = true;
     return setBackWindowPaused(!active);
+}
+
+void EmbeddedPreview::closeStoreWhenIdle()
+{
+    if (!backLeaveToManager() || m_stopping || m_storeAutoClosePending) return;
+    m_storeAutoCloseSerial = m_storeAutoCloseSerial == 2147483647 ? 1 : m_storeAutoCloseSerial + 1;
+    m_storeAutoClosePending = true;
+    qInfo("Aurora Store: automatic close requested.");
+    command(QStringLiteral("storeCloseWhenIdle"), QJsonObject{{QStringLiteral("request"), m_storeAutoCloseSerial}});
+}
+
+void EmbeddedPreview::cancelStoreCloseWhenIdle()
+{
+    if (!m_storeAutoClosePending) return;
+    m_storeAutoClosePending = false;
+    command(QStringLiteral("cancelStoreClose"));
 }
 
 void EmbeddedPreview::setViewport(qreal width, qreal height, qreal ratio, int rotation)
@@ -1273,6 +1307,57 @@ void EmbeddedPreview::receive(const QJsonObject &message)
             m_storeBackgroundNotified = true;
             emit appBackgrounded();
         }
+    } else if (type == QLatin1String("storeCloseReady")) {
+        double request;
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request)) {
+            qWarning("Invalid Store auto-close response.");
+            return;
+        }
+        if (m_storeAutoClosePending && int(request) == m_storeAutoCloseSerial && !m_stopping) {
+            m_storeAutoCloseCommit = int(request);
+            command(QStringLiteral("storeCloseCommit"), QJsonObject{{QStringLiteral("request"), int(request)}});
+        }
+    } else if (type == QLatin1String("storeCloseAccepted")) {
+        double request;
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request)) {
+            qWarning("Invalid Store auto-close confirmation.");
+            return;
+        }
+        if (int(request) == m_storeAutoCloseCommit && !m_stopping) {
+            const bool reopen = !m_storeAutoClosePending;
+            m_storeAutoClosePending = false;
+            m_storeAutoCloseCommit = 0;
+            qInfo("Aurora Store: downloads and APK imports are idle; closing.");
+            if (reopen) emit storeAutoCloseInterrupted();
+            stop();
+        }
+    } else if (type == QLatin1String("storeDownloads")) {
+        const QJsonValue downloads = message.value(QStringLiteral("downloads"));
+        if (!backLeaveToManager() || !downloads.isArray() || downloads.toArray().size() > 32) {
+            qWarning("Invalid Store download notification data.");
+            return;
+        }
+        for (const QJsonValue &value : downloads.toArray()) {
+            if (!value.isObject()) {
+                qWarning("Invalid Store download notification entry.");
+                return;
+            }
+            const QJsonObject entry = value.toObject();
+            double max, progress;
+            if (!entry.value(QStringLiteral("title")).isString() ||
+                !entry.value(QStringLiteral("text")).isString() ||
+                entry.value(QStringLiteral("title")).toString().size() > 96 ||
+                entry.value(QStringLiteral("text")).toString().size() > 96 ||
+                !entry.value(QStringLiteral("indeterminate")).isBool() ||
+                !number(entry, "max", -2147483648.0, 2147483647.0, &max) ||
+                !number(entry, "progress", -2147483648.0, 2147483647.0, &progress) ||
+                max != int(max) || progress != int(progress)) {
+                qWarning("Invalid Store download notification entry.");
+                return;
+            }
+        }
+        m_storeDownloads = downloads.toArray().toVariantList();
+        emit storeDownloadsChanged();
     } else if (type == QLatin1String("shutdownComplete")) {
         if (m_stopping) emit shutdownComplete();
     } else if (type == QLatin1String("status")) {
@@ -1324,10 +1409,13 @@ void EmbeddedPreview::receive(const QJsonObject &message)
 EmbeddedPreviewChild::EmbeddedPreviewChild(PreviewPlayer *player, AuroraPickerHost *picker, QObject *parent)
     : QObject(parent), m_player(player), m_picker(picker)
 {
+    m_storeCloseTimer.setInterval(250);
+    connect(&m_storeCloseTimer, &QTimer::timeout, this, &EmbeddedPreviewChild::checkStoreAutoClose);
     connect(&m_channel, &EmbeddedChannel::message, this, &EmbeddedPreviewChild::receive);
     connect(&m_channel, &EmbeddedChannel::failed, this, &EmbeddedPreviewChild::failed);
     connect(player, &PreviewPlayer::statusChanged, this, &EmbeddedPreviewChild::sendStatus);
     connect(player, &PreviewPlayer::statusChanged, this, &EmbeddedPreviewChild::syncWindowPaused);
+    connect(player, &PreviewPlayer::activeTransfersChanged, this, &EmbeddedPreviewChild::sendStoreDownloads);
     connect(player, &PreviewPlayer::nativeUiRequest, this, [this](int operation, int id, const QString &payload) {
         if (operation >= MEGLER_UI_WEBVIEW_OPEN && operation <= MEGLER_UI_WEBVIEW_PROFILE_REQUEST) {
             if (!m_channel.sendUiPayload(operation, id, payload)) {
@@ -1385,6 +1473,33 @@ EmbeddedPreviewChild::EmbeddedPreviewChild(PreviewPlayer *player, AuroraPickerHo
         command(QStringLiteral("photoValidated"), QJsonObject{{QStringLiteral("token"), token},
                 {QStringLiteral("valid"), valid}});
     });
+}
+
+void EmbeddedPreviewChild::setStoreExporter(StandaloneApkExport *exporter)
+{
+    m_storeExporter = exporter;
+    if (exporter) megler_store_enable_notification_tracking();
+}
+
+void EmbeddedPreviewChild::checkStoreAutoClose()
+{
+    if (!m_storeCloseRequest || m_stopping) return;
+    const uint64_t activity = megler_store_idle_snapshot();
+    m_storeObservedActivity = activity;
+    const int blockReason = !m_storeExporter ? 1 : !m_player->notificationActivityKnown() ? 2 :
+            activity == UINT64_MAX ? 3 : m_player->hasActiveNotifications() ? 4 :
+            m_storeExporter->hasPendingRequests() ? 5 : m_player->hasRecentTransfer() ? 6 : 0;
+    if (blockReason != m_storeCloseBlockReason) {
+        m_storeCloseBlockReason = blockReason;
+        const char *reasons[] = {"idle", "exporter unavailable", "notification state unavailable",
+                                 "guest activity", "active notification", "import acknowledgement",
+                                 "recent transfer"};
+        qInfo("Aurora Store: automatic close waiting: %s.", reasons[blockReason]);
+    }
+    if (blockReason) return;
+    const int request = m_storeCloseRequest;
+    m_storeCloseTimer.stop();
+    command(QStringLiteral("storeCloseReady"), QJsonObject{{QStringLiteral("request"), request}});
 }
 
 EmbeddedPreviewChild::~EmbeddedPreviewChild()
@@ -1598,7 +1713,22 @@ bool EmbeddedPreviewChild::connectTo(const QString &endpoint, QString *error)
         return false;
     }
     m_channel.attach(&m_socket);
+    if (m_storeExporter) sendStoreDownloads();
     return true;
+}
+
+void EmbeddedPreviewChild::sendStoreDownloads()
+{
+    if (!m_storeExporter || !m_channel.connected()) return;
+    const QVariantList downloads = m_player->activeTransfers();
+    if (m_storeDownloadCountLogged != downloads.size()) {
+        m_storeDownloadCountLogged = downloads.size();
+        qInfo("Aurora Store: active transfer notifications=%d", m_storeDownloadCountLogged);
+        if (downloads.size() > 32)
+            qWarning("Aurora Store: only the first 32 transfer notifications can be shown.");
+    }
+    command(QStringLiteral("storeDownloads"),
+            QJsonObject{{QStringLiteral("downloads"), QJsonArray::fromVariantList(downloads.mid(0, 32))}});
 }
 
 void EmbeddedPreviewChild::notifyShutdownComplete()
@@ -1933,6 +2063,37 @@ void EmbeddedPreviewChild::receive(const QJsonObject &message)
         }
     } else if (type == QLatin1String("endGestureFrameWait")) {
         m_player->endGestureFrameWait();
+    } else if (type == QLatin1String("storeCloseWhenIdle")) {
+        double request;
+        if (!m_storeExporter || !number(message, "request", 1, 2147483647, &request) || request != int(request)) {
+            qWarning("Invalid Store auto-close request.");
+            return;
+        }
+        m_storeCloseRequest = int(request);
+        m_storeCloseBlockReason = -1;
+        m_storeObservedActivity = megler_store_idle_snapshot();
+        m_storeCloseTimer.start();
+        checkStoreAutoClose();
+    } else if (type == QLatin1String("storeCloseCommit")) {
+        double request;
+        if (!number(message, "request", 1, 2147483647, &request) || request != int(request) ||
+            int(request) != m_storeCloseRequest || m_stopping) return;
+        const uint64_t activity = megler_store_idle_snapshot();
+        if (!m_storeExporter || !m_player->notificationActivityKnown() || activity == UINT64_MAX ||
+            activity != m_storeObservedActivity || m_player->hasActiveNotifications() ||
+            m_storeExporter->hasPendingRequests() || m_player->hasRecentTransfer() ||
+            !megler_store_idle_commit(activity)) {
+            m_storeObservedActivity = megler_store_idle_snapshot();
+            m_storeCloseTimer.start();
+            return;
+        }
+        m_storeCloseRequest = 0;
+        command(QStringLiteral("storeCloseAccepted"), QJsonObject{{QStringLiteral("request"), int(request)}});
+        m_stopping = true;
+        m_player->close();
+    } else if (type == QLatin1String("cancelStoreClose")) {
+        m_storeCloseRequest = 0;
+        m_storeCloseTimer.stop();
     } else if (type == QLatin1String("windowPaused")) {
         const QJsonValue paused = message.value(QStringLiteral("paused"));
         if (!paused.isBool()) {

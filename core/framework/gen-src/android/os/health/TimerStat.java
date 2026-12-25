@@ -4,7 +4,7 @@ package android.os.health;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TimerStat implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.health.TimerStat.class);
     public TimerStat() {}
     public TimerStat(int p0, long p1) {}
     public TimerStat(android.os.Parcel p0) {}
@@ -13,5 +13,5 @@ public final class TimerStat implements android.os.Parcelable {
     public long getTime() { return (meglerProps.get("Time") instanceof Long ? (Long) meglerProps.get("Time") : 0L); }
     public void setCount(int p0) { meglerProps.put("Count", Integer.valueOf(p0)); }
     public void setTime(long p0) { meglerProps.put("Time", Long.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

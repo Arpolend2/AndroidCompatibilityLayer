@@ -4,7 +4,7 @@ package android.graphics;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Gainmap implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.Gainmap.class);
     public static final int GAINMAP_DIRECTION_HDR_TO_SDR = 1;
     public static int GAINMAP_DIRECTION_SDR_TO_HDR;
     public Gainmap(android.graphics.Bitmap p0) {}
@@ -31,6 +31,6 @@ public final class Gainmap implements android.os.Parcelable {
     public void setMinDisplayRatioForHdrTransition(float p0) { meglerProps.put("MinDisplayRatioForHdrTransition", Float.valueOf(p0)); }
     public void setRatioMax(float p0, float p1, float p2) {}
     public void setRatioMin(float p0, float p1, float p2) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Gainmap() { this((android.graphics.Bitmap) null); }
 }

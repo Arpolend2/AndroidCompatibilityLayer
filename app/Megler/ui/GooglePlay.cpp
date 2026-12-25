@@ -10,6 +10,7 @@
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/AppShell.h"
 #include "ui/SeparateApps.h"
 
@@ -77,18 +78,12 @@ void ask(AppShell& shell) {
     // (Windows keeps some of a phone's memory for itself: a phone of 1 GB says a little less.)
     const bool littleMemory = memory && memory <= (uint64_t(1280) << 20);
     AppShell::DialogSpec spec;
-    spec.title = "Google Play?";
-    spec.message =
-        "Megler brings Google Play services and Google Play Store. With them, apps sign in with Google and install from Google "
-        "Play. Megler installs both now, and apps run with microG until Google Play services is installed.\n\n"
-        "Without them, apps run with microG, which takes far less memory. Google Play services can still be installed from "
-        "the Library later." +
-        // (A phone's memory alone: desktop Windows has gigabytes for it.)
-        std::string(platform::isMobile() ? "\n\nOn phones with 1 GB of memory or less, Google Play Store can be slow. A store such as Aurora Store "
-                                           "installs apps from Google Play without it."
-                                         : "") +
-        std::string(littleMemory ? format(" This phone has %s.", formattedByteCount(memory).c_str()) : "");
-    spec.buttons = {"Use microG", "Install Google Play"};
+    spec.title = i18n::t("googlePlay.title");
+    spec.message = i18n::t("googlePlay.message") +
+                   // (A phone's memory alone: desktop Windows has gigabytes for it.)
+                   (platform::isMobile() ? "\n\n" + i18n::t("googlePlay.slow") : std::string()) +
+                   (littleMemory ? " " + i18n::t("googlePlay.memory", {{"size", formattedByteCount(memory)}}) : std::string());
+    spec.buttons = {i18n::t("googlePlay.microg"), i18n::t("googlePlay.install")};
     std::weak_ptr<AppShell> weak = shell.weak_from_this();
     shell.dialog(std::move(spec), [weak](int button, std::string) {
         gAsking = false;
@@ -193,19 +188,14 @@ std::string pending() {
     if (installed(gmsPackage) && installed(storePackage)) return {};
     for (const Bundled& b : gBundled)
         if (!installed(b.package) && untrusted(separateApps::status(b.package)))
-            return "Google Play was chosen, but Windows does not trust the certificate Megler signs its apps' packages with, and "
-                   "refused them. Trust it once, as administrator (Google Play services' page below says how), then install Google "
-                   "Play services there. Apps run with microG until Google Play services is installed.";
+            return i18n::t("googlePlay.pending.untrusted");
     // (Why and what to do is the Library's card above this, said once for all the apps: separateApps::installsRefused.)
     for (const Bundled& b : gBundled)
         if (!installed(b.package) && separateApps::status(b.package).accessDenied)
-            return "Google Play was chosen, but Windows does not let Megler install apps yet (above). Once it does, Megler installs "
-                   "Google Play services and Google Play Store when it is opened again. Until then, apps run with microG.";
+            return i18n::t("googlePlay.pending.accessDenied");
     if (separateApps::placePutOff())
-        return "Google Play was chosen: Megler installs its Google Play services and Google Play Store once it is told where to keep "
-               "its apps -- in Settings (Apps' Storage), or when an app is installed. Until then, apps run with microG.";
-    return "Google Play was chosen: Megler installs its Google Play services, then Google Play Store. Apps run with microG "
-           "until Google Play services is installed.";
+        return i18n::t("googlePlay.pending.place");
+    return i18n::t("googlePlay.pending");
 }
 
 bool googleServicesChoosable() { return appPackage::hasGoogleServices(); }

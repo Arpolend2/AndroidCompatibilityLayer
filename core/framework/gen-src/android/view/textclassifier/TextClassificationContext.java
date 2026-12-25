@@ -4,13 +4,13 @@ package android.view.textclassifier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextClassificationContext implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextClassificationContext.class);
     public int describeContents() { return 0; }
     public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
     public android.view.textclassifier.SystemTextClassifierMetadata getSystemTextClassifierMetadata() { return (android.view.textclassifier.SystemTextClassifierMetadata) meglerProps.get("SystemTextClassifierMetadata"); }
     public java.lang.String getWidgetType() { return (java.lang.String) meglerProps.get("WidgetType"); }
     public java.lang.String getWidgetVersion() { return (java.lang.String) meglerProps.get("WidgetVersion"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextClassificationContext() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SignalThresholdInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.SignalThresholdInfo.class);
     public static final int HYSTERESIS_DB_MINIMUM = 0;
     public static final int HYSTERESIS_MS_DISABLED = 0;
     public static final int MAXIMUM_NUMBER_OF_THRESHOLDS_ALLOWED = 4;
@@ -46,7 +46,7 @@ public final class SignalThresholdInfo implements android.os.Parcelable {
     public int getSignalMeasurementType() { return (meglerProps.get("SignalMeasurementType") instanceof Integer ? (Integer) meglerProps.get("SignalMeasurementType") : 0); }
     public int[] getThresholds() { return (int[]) meglerProps.get("Thresholds"); }
     public boolean isEnabled() { return (meglerProps.get("Enabled") instanceof Boolean ? (Boolean) meglerProps.get("Enabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SignalThresholdInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

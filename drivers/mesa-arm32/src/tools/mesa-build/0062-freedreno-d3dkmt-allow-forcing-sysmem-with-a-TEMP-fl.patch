@@ -1,0 +1,100 @@
+From 7939c07ccfdd03db3c6e2e64523fd6f88e9d65fa Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 18:10:19 +0700
+Subject: [PATCH] freedreno/d3dkmt: allow forcing sysmem with a %TEMP% flag
+ file
+
+UWP apps cannot set FD_D3DKMT_GMEM=0, so also honour the file
+%TEMP%\fd_sysmem.on (read once, shared by screen and winsys).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/freedreno_screen.c      | 30 ++++++++++++++++++-
+ .../drivers/freedreno/freedreno_screen.h      |  4 +++
+ .../freedreno/d3dkmt/fd_d3dkmt_winsys.c       |  2 +-
+ 3 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 9eaee9b..6f99e79 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -23,6 +23,9 @@
+ #include "util/os_time.h"
+ 
+ #include <errno.h>
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "drm-uapi/drm_fourcc.h"
+@@ -1039,6 +1042,31 @@ fd_screen_get_fd(struct pipe_screen *pscreen)
+    return fd_device_fd(screen->dev);
+ }
+ 
++
++#ifdef _WIN32
++/* GMEM bat/tat: env FD_D3DKMT_GMEM=0, hoac file %TEMP%\fd_sysmem.on (app UWP
++ * khong dat duoc env) -> ep sysmem cho moi pass.
++ */
++bool
++fd_d3dkmt_gmem_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      bool v = debug_get_bool_option("FD_D3DKMT_GMEM", true);
++      if (v && !getenv("FD_D3DKMT_GMEM")) {
++         char p[MAX_PATH];
++         DWORD n = GetTempPathA(MAX_PATH, p);
++         if (n && n + 16 < MAX_PATH) {
++            strcat(p, "fd_sysmem.on");
++            v = GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES;
++         }
++      }
++      on = v;
++   }
++   return on;
++}
++#endif
++
+ static void
+ __debug_init(void)
+ {
+@@ -1049,7 +1077,7 @@ __debug_init(void)
+     * use_hw_binning); FD_D3DKMT_GMEM=0 de ep sysmem. Dat o day (truoc
+     * ir3_screen_init) de compiler biet khong can bien the binning.
+     */
+-   if (!debug_get_bool_option("FD_D3DKMT_GMEM", true))
++   if (!fd_d3dkmt_gmem_enabled())
+       fd_mesa_debug |= FD_DBG_SYSMEM;
+ #endif
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.h b/src/gallium/drivers/freedreno/freedreno_screen.h
+index 7f8d93c..8a45de8 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.h
++++ b/src/gallium/drivers/freedreno/freedreno_screen.h
+@@ -294,4 +294,8 @@ has_compute(struct fd_screen *screen)
+    return is_a4xx(screen) || is_a5xx(screen) || is_a6xx(screen);
+ }
+ 
++#ifdef _WIN32
++bool fd_d3dkmt_gmem_enabled(void);
++#endif
++
+ #endif /* FREEDRENO_SCREEN_H_ */
+diff --git a/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c b/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c
+index b5e6fd5..1f9731b 100644
+--- a/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c
++++ b/src/gallium/winsys/freedreno/d3dkmt/fd_d3dkmt_winsys.c
+@@ -69,7 +69,7 @@ fd_d3dkmt_screen_create(const struct pipe_screen_config *config)
+     * KMD Qualcomm (dEQP color_clear 7/16) -> fd5 luon bat HW binning tren
+     * Windows (0/16). FD_D3DKMT_GMEM=0 de ep sysmem.
+     */
+-   if (screen && !debug_get_bool_option("FD_D3DKMT_GMEM", true))
++   if (screen && !fd_d3dkmt_gmem_enabled())
+       fd_mesa_debug |= FD_DBG_SYSMEM;
+ 
+    return screen;
+-- 
+2.35.1.windows.2
+

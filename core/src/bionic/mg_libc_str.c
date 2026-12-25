@@ -3,12 +3,111 @@
 #define _GNU_SOURCE
 #endif
 #include "mg_bionic.h"
+#include "../mg_core.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <locale.h>
 #include <math.h>
 #include <stdio.h>
+
+/*
+ * memcpy, memmove and memset for the app's code, on ARM32 under MSVC (the phone's): copies of up to 128 bytes -- what a
+ * game's frames are made of, a vertex, a matrix, a node of a list -- are done here with NEON's unaligned loads and stores,
+ * every load of a block before its stores, so the same path serves memmove; larger ones go to the C runtime's, whose large
+ * copies are NEON's already. Asphalt 9's game thread spent 4 to 9% of a core in the C runtime's (trace-profile,
+ * 2026-11-28: its small-copy table CTable, memset, __memcpy_forward_large_neon). The flag mem-crt keeps the C runtime's for
+ * all of them. Elsewhere, the C runtime's.
+ */
+#if MG_ARCH_ARM32 && defined(_MSC_VER)
+#include <arm_neon.h>
+
+static int g_mem_crt = -1;
+
+static bool mem_fast(void)
+{
+    if (g_mem_crt < 0) g_mem_crt = mg_flag("mem-crt") ? 1 : 0;
+    return !g_mem_crt;
+}
+
+/* `n` bytes, 128 at most, loaded whole before any is stored. */
+static void mem_small(u8 *d, const u8 *s, size_t n)
+{
+    if (n >= 64) {
+        uint8x16_t a = vld1q_u8(s), b = vld1q_u8(s + 16), c = vld1q_u8(s + 32), e = vld1q_u8(s + 48);
+        uint8x16_t w = vld1q_u8(s + n - 64), x = vld1q_u8(s + n - 48), y = vld1q_u8(s + n - 32), z = vld1q_u8(s + n - 16);
+        vst1q_u8(d, a);
+        vst1q_u8(d + 16, b);
+        vst1q_u8(d + 32, c);
+        vst1q_u8(d + 48, e);
+        vst1q_u8(d + n - 64, w);
+        vst1q_u8(d + n - 48, x);
+        vst1q_u8(d + n - 32, y);
+        vst1q_u8(d + n - 16, z);
+    } else if (n >= 32) {
+        uint8x16_t a = vld1q_u8(s), b = vld1q_u8(s + 16), y = vld1q_u8(s + n - 32), z = vld1q_u8(s + n - 16);
+        vst1q_u8(d, a);
+        vst1q_u8(d + 16, b);
+        vst1q_u8(d + n - 32, y);
+        vst1q_u8(d + n - 16, z);
+    } else if (n >= 16) {
+        uint8x16_t a = vld1q_u8(s), z = vld1q_u8(s + n - 16);
+        vst1q_u8(d, a);
+        vst1q_u8(d + n - 16, z);
+    } else if (n >= 8) {
+        uint8x8_t a = vld1_u8(s), z = vld1_u8(s + n - 8);
+        vst1_u8(d, a);
+        vst1_u8(d + n - 8, z);
+    } else if (n >= 4) {
+        u32 a = *(const __unaligned u32 *)s, z = *(const __unaligned u32 *)(s + n - 4);
+        *(__unaligned u32 *)d = a;
+        *(__unaligned u32 *)(d + n - 4) = z;
+    } else if (n) {
+        u8 a = s[0], m = s[n >> 1], z = s[n - 1];
+        d[0] = a;
+        d[n >> 1] = m;
+        d[n - 1] = z;
+    }
+}
+
+void *mg_guest_memcpy(void *d, const void *s, size_t n)
+{
+    if (n > 128 || !mem_fast()) return memcpy(d, s, n);
+    mem_small((u8 *)d, (const u8 *)s, n);
+    return d;
+}
+
+void *mg_guest_memmove(void *d, const void *s, size_t n)
+{
+    if (n > 128 || !mem_fast()) return memmove(d, s, n);
+    mem_small((u8 *)d, (const u8 *)s, n);
+    return d;
+}
+
+void *mg_guest_memset(void *d, int c, size_t n)
+{
+    u8 *p = (u8 *)d;
+    uint8x16_t v;
+    if (n > 256 || !mem_fast()) return memset(d, c, n);
+    v = vdupq_n_u8((u8)c);
+    if (n >= 16) {
+        size_t i;
+        for (i = 0; i + 16 <= n; i += 16) vst1q_u8(p + i, v);
+        vst1q_u8(p + n - 16, v);
+    } else if (n >= 8) {
+        vst1_u8(p, vget_low_u8(v));
+        vst1_u8(p + n - 8, vget_low_u8(v));
+    } else {
+        size_t i;
+        for (i = 0; i < n; i++) p[i] = (u8)c;
+    }
+    return d;
+}
+#else
+void *mg_guest_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+void *mg_guest_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
+void *mg_guest_memset(void *d, int c, size_t n) { return memset(d, c, n); }
+#endif
 
 /* ------------------------------------------------------- what the host lacks */
 
@@ -167,9 +266,9 @@ static int g_ffs(int v)
 }
 
 /* The host's own are intrinsics on some compilers; these make sure an address exists. */
-static void *g_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
-static void *g_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
-static void *g_memset(void *d, int c, size_t n) { return memset(d, c, n); }
+static void *g_memcpy(void *d, const void *s, size_t n) { return mg_guest_memcpy(d, s, n); }
+static void *g_memmove(void *d, const void *s, size_t n) { return mg_guest_memmove(d, s, n); }
+static void *g_memset(void *d, int c, size_t n) { return mg_guest_memset(d, c, n); }
 static int g_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static void *g_memchr(const void *s, int c, size_t n) { return (void *)memchr(s, c, n); }
 static size_t g_strlen(const char *s) { return strlen(s); }
@@ -193,9 +292,9 @@ static size_t g_strxfrm(char *d, const char *s, size_t n)
 }
 
 /* FORTIFY's checked variants: the check is the compiler's business, the work is the plain function's. */
-static void *g_memcpy_chk(void *d, const void *s, size_t n, size_t dn) { (void)dn; return memcpy(d, s, n); }
-static void *g_memmove_chk(void *d, const void *s, size_t n, size_t dn) { (void)dn; return memmove(d, s, n); }
-static void *g_memset_chk(void *d, int c, size_t n, size_t dn) { (void)dn; return memset(d, c, n); }
+static void *g_memcpy_chk(void *d, const void *s, size_t n, size_t dn) { (void)dn; return mg_guest_memcpy(d, s, n); }
+static void *g_memmove_chk(void *d, const void *s, size_t n, size_t dn) { (void)dn; return mg_guest_memmove(d, s, n); }
+static void *g_memset_chk(void *d, int c, size_t n, size_t dn) { (void)dn; return mg_guest_memset(d, c, n); }
 static char *g_strcpy_chk(char *d, const char *s, size_t dn) { (void)dn; return strcpy(d, s); }
 static char *g_strncpy_chk(char *d, const char *s, size_t n, size_t dn) { (void)dn; return strncpy(d, s, n); }
 static char *g_strncpy_chk2(char *d, const char *s, size_t n, size_t dn, size_t sn) { (void)dn; (void)sn; return strncpy(d, s, n); }

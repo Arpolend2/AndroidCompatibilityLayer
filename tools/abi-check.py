@@ -318,7 +318,7 @@ def core_flags(abi, sysroot):
     """tools/build-desktop.sh's flags for the core's ELF, those that decide types and layouts."""
     triple, extra = ABIS[abi]
     flags = ['--target=' + triple, '--sysroot=' + sysroot, '-std=gnu11', '-fPIC', '-fvisibility=hidden', '-femulated-tls',
-             '-fno-stack-protector', '-D_GNU_SOURCE', '-DMG_CORE_ELF=1', '-Icore/third_party/zlib'] + extra
+             '-fno-stack-protector', '-D_GNU_SOURCE', '-DMG_CORE_ELF=1', '-Icore/third_party/zlib', '-Icore/third_party/libxaac'] + extra
     if os.path.isfile(os.path.join(ROOT, 'build', 'sqlite', 'sqlite3.c')):
         flags += ['-DMG_HAVE_SQLITE=1', '-Ibuild/sqlite']
     if os.path.isfile(os.path.join(ROOT, 'build', 'webp', 'src', 'dec', 'webp_dec.c')):

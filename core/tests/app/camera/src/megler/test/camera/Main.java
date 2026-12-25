@@ -479,9 +479,13 @@ public class Main extends Activity {
             return used.contains("release()");
         });
         /*
-         * camera2, as CameraX asks it: the cameras and their characteristics, the back one opened, a session with an ImageReader
-         * of YUV_420_888 and a repeating request, and three images whose planes are the stand-in's picture (its number, its red
-         * top left and white bottom right) and whose timestamps are their results' SENSOR_TIMESTAMP (CameraX pairs them by it).
+         * camera2, as CameraX asks it: the cameras and their characteristics (the output classes Android's map says, the
+         * camcorder profiles of the sizes the camera has), the back one opened, a session of an ImageReader of YUV_420_888, a
+         * larger one of JPEG beside it (CameraX's ImageCapture, which must not take the stream's size from the analysis) and a
+         * SurfaceTexture, a repeating request to the first and the third, and three images whose planes are direct buffers
+         * holding the stand-in's picture (its number, its red top left and white bottom right) and whose timestamps are their
+         * results' SENSOR_TIMESTAMP (CameraX pairs them by it); the SurfaceTexture's picture drawn upright on the preview's
+         * own thread.
          */
         step("camera2", this::camera2);
         /* The front camera, opened on this thread, which has no looper: its callbacks come on the main one. Fixed focus, no light. */
@@ -572,8 +576,54 @@ public class Main extends Activity {
                 && orientation == 90 && yuv != null && Arrays.asList(yuv).contains(new android.util.Size(640, 480)) && frontFacing != null
                 && frontFacing == android.hardware.camera2.CameraMetadata.LENS_FACING_FRONT;
         Log.i(T, "camera2 ids=" + Arrays.toString(ids) + " facing=" + facing + " orientation=" + orientation + " yuv=" + Arrays.toString(yuv));
+        // Android's output classes: MediaRecorder's and MediaCodec's sizes are the stream's too (Instagram reads MediaRecorder's).
+        android.util.Size[] recorder = map == null ? null : map.getOutputSizes(android.media.MediaRecorder.class);
+        boolean classes = recorder != null && Arrays.asList(recorder).contains(new android.util.Size(640, 480))
+                && android.hardware.camera2.params.StreamConfigurationMap.isOutputSupportedFor(android.media.MediaCodec.class)
+                && !android.hardware.camera2.params.StreamConfigurationMap.isOutputSupportedFor(String.class);
+        // Camcorder profiles of the sizes the stand-in's back camera has (1280 x 720, 640 x 480, 320 x 240): HIGH the largest,
+        // LOW the smallest; none of 1080P, which get() refuses with RuntimeException, and a quality of no kind with IllegalArgumentException.
+        boolean profiles = android.media.CamcorderProfile.hasProfile(0, android.media.CamcorderProfile.QUALITY_HIGH)
+                && android.media.CamcorderProfile.get(0, android.media.CamcorderProfile.QUALITY_HIGH).videoFrameWidth == 1280
+                && android.media.CamcorderProfile.get(0, android.media.CamcorderProfile.QUALITY_LOW).videoFrameHeight == 240
+                && android.media.CamcorderProfile.hasProfile(0, 9)                                   // QUALITY_VGA (API 30)
+                && android.media.CamcorderProfile.hasProfile(0, android.media.CamcorderProfile.QUALITY_TIME_LAPSE_720P)
+                && !android.media.CamcorderProfile.hasProfile(0, android.media.CamcorderProfile.QUALITY_1080P)
+                && !android.media.CamcorderProfile.hasProfile(0, android.media.CamcorderProfile.QUALITY_HIGH_SPEED_HIGH)
+                && !android.media.CamcorderProfile.hasProfile(5, android.media.CamcorderProfile.QUALITY_HIGH);
+        try {
+            android.media.CamcorderProfile.get(0, android.media.CamcorderProfile.QUALITY_1080P);
+            profiles = false;
+        } catch (IllegalArgumentException e) {
+            profiles = false;
+        } catch (RuntimeException e) {
+            // as Android: no such profile
+        }
+        try {
+            android.media.CamcorderProfile.get(0, 9999);
+            profiles = false;
+        } catch (IllegalArgumentException e) {
+            // as Android: no such quality
+        }
+        // Android 12's EncoderProfiles (by reflection: the app compiles against API 29): HIGH's video profile, none for 1080P.
+        try {
+            java.lang.reflect.Method getAll = android.media.CamcorderProfile.class.getMethod("getAll", String.class, int.class);
+            Object all = getAll.invoke(null, "0", android.media.CamcorderProfile.QUALITY_HIGH);
+            Object video = ((List<?>) all.getClass().getMethod("getVideoProfiles").invoke(all)).get(0);
+            int vw = (Integer) video.getClass().getMethod("getWidth").invoke(video), fps = (Integer) video.getClass().getMethod("getFrameRate").invoke(video);
+            String mime = (String) video.getClass().getMethod("getMediaType").invoke(video);
+            profiles &= vw == 1280 && fps == 30 && "video/avc".equals(mime) && getAll.invoke(null, "0", android.media.CamcorderProfile.QUALITY_1080P) == null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.i(T, "camera2 encoder profiles: " + e);
+            profiles = false;
+        }
+        Log.i(T, "camera2 recorder sizes=" + Arrays.toString(recorder) + " classes=" + classes + " profiles=" + profiles);
         final android.media.ImageReader reader = android.media.ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2);
         final android.media.ImageReader jpeg = android.media.ImageReader.newInstance(320, 240, ImageFormat.JPEG, 1);
+        final SurfaceTexture preview = new SurfaceTexture(false);
+        final CountDownLatch previewed = new CountDownLatch(1);
+        preview.setOnFrameAvailableListener(t -> previewed.countDown(), cameraHandler);
+        final android.view.Surface previewSurface = new android.view.Surface(preview);
         final Set<Long> results = Collections.synchronizedSet(new HashSet<Long>()), stamps = Collections.synchronizedSet(new HashSet<Long>());
         final List<String> problems = Collections.synchronizedList(new ArrayList<String>());
         final CountDownLatch images = new CountDownLatch(3), opened = new CountDownLatch(1), configured = new CountDownLatch(1), closed = new CountDownLatch(1);
@@ -588,6 +638,7 @@ public class Main extends Activity {
                 int yTL = y.get(8) & 0xff, uTL = u.get(0) & 0xff, vTL = v.get(0) & 0xff;
                 int yBR = y.get(479 * p[0].getRowStride() + 639) & 0xff, uBR = u.get(last) & 0xff, vBR = v.get(last) & 0xff;
                 boolean right = im.getFormat() == ImageFormat.YUV_420_888 && im.getWidth() == 640 && im.getHeight() == 480 && p.length == 3
+                        && y.isDirect() && u.isDirect() && v.isDirect() && y.capacity() == 640 * 480 && u.capacity() == 640 * 240 - 1
                         && p[0].getPixelStride() == 1 && p[0].getRowStride() == 640 && p[1].getPixelStride() == 2 && p[2].getPixelStride() == 2
                         && near(yTL, 81) && near(uTL, 90) && near(vTL, 240) && near(yBR, 235) && near(uBR, 128) && near(vBR, 128) && number > 0;
                 if (!right) problems.add("image " + number + ": Y " + yTL + "/" + yBR + " U " + uTL + "/" + uBR + " V " + vTL + "/" + vBR);
@@ -606,13 +657,14 @@ public class Main extends Activity {
         }, cameraHandler);
         if (!opened.await(20, TimeUnit.SECONDS) || device[0] == null) return false;
         final android.hardware.camera2.CameraCaptureSession[] session = new android.hardware.camera2.CameraCaptureSession[1];
-        device[0].createCaptureSession(Arrays.asList(reader.getSurface(), jpeg.getSurface()), new android.hardware.camera2.CameraCaptureSession.StateCallback() {
+        device[0].createCaptureSession(Arrays.asList(reader.getSurface(), jpeg.getSurface(), previewSurface), new android.hardware.camera2.CameraCaptureSession.StateCallback() {
             @Override public void onConfigured(android.hardware.camera2.CameraCaptureSession s) { session[0] = s; configured.countDown(); }
             @Override public void onConfigureFailed(android.hardware.camera2.CameraCaptureSession s) { problems.add("configure failed"); configured.countDown(); }
         }, cameraHandler);
         if (!configured.await(20, TimeUnit.SECONDS) || session[0] == null) return false;
         android.hardware.camera2.CaptureRequest.Builder b = device[0].createCaptureRequest(android.hardware.camera2.CameraDevice.TEMPLATE_PREVIEW);
         b.addTarget(reader.getSurface());
+        b.addTarget(previewSurface);
         b.setTag("megler");
         session[0].setRepeatingRequest(b.build(), new android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
             @Override public void onCaptureCompleted(android.hardware.camera2.CameraCaptureSession s, android.hardware.camera2.CaptureRequest r,
@@ -625,6 +677,7 @@ public class Main extends Activity {
             }
         }, cameraHandler);
         boolean got = images.await(20, TimeUnit.SECONDS);
+        boolean shown = previewed.await(20, TimeUnit.SECONDS) && upright(preview);
         android.hardware.camera2.CaptureRequest.Builder still = device[0].createCaptureRequest(android.hardware.camera2.CameraDevice.TEMPLATE_STILL_CAPTURE);
         still.addTarget(jpeg.getSurface());
         still.set(android.hardware.camera2.CaptureRequest.JPEG_ORIENTATION, 90);
@@ -674,12 +727,41 @@ public class Main extends Activity {
         boolean wasClosed = closed.await(10, TimeUnit.SECONDS);
         reader.close();
         jpeg.close();
+        previewSurface.release();
+        preview.release();
         boolean paired;
         synchronized (stamps) {
             paired = !stamps.isEmpty() && results.containsAll(stamps);
         }
-        Log.i(T, "camera2 images=" + got + " jpeg=" + jpegOk + " lost=" + lost.size() + " closed=" + wasClosed + " paired=" + paired + " results=" + results.size() + " problems=" + problems);
-        return chars && got && jpegOk && wasClosed && paired && problems.isEmpty();
+        Log.i(T, "camera2 images=" + got + " shown=" + shown + " jpeg=" + jpegOk + " lost=" + lost.size() + " closed=" + wasClosed + " paired=" + paired + " results=" + results.size() + " problems=" + problems);
+        return chars && classes && profiles && got && shown && jpegOk && wasClosed && paired && problems.isEmpty();
+    }
+
+    /**
+     * Whether a SurfaceTexture's latest picture (this layer's SurfaceTexture.meglerFront, by reflection: the app compiles
+     * against an older SDK) is the stand-in's back camera's turned upright: 480 x 640, its quarters blue, red, white, green.
+     */
+    private static boolean upright(SurfaceTexture t) {
+        try {
+            android.graphics.Bitmap b = (android.graphics.Bitmap) SurfaceTexture.class.getMethod("meglerFront").invoke(t);
+            if (b == null || b.getWidth() != 480 || b.getHeight() != 640) {
+                Log.i(T, "camera2 preview bitmap " + (b == null ? "none" : b.getWidth() + "x" + b.getHeight()));
+                return false;
+            }
+            int[] want = { 0xff0000ff, 0xffff0000, 0xffffffff, 0xff00ff00 };
+            for (int i = 0; i < 4; i++) {
+                int c = b.getPixel((i % 2) * 240 + 120, (i / 2) * 320 + 160);
+                for (int k = 0; k < 24; k += 8)
+                    if (Math.abs((c >> k & 0xff) - (want[i] >> k & 0xff)) > 3) {
+                        Log.i(T, "camera2 preview quarter " + i + " is " + Integer.toHexString(c));
+                        return false;
+                    }
+            }
+            return true;
+        } catch (ReflectiveOperationException e) {
+            Log.i(T, "camera2 preview: " + e);
+            return false;
+        }
     }
 
     /** The back camera's parameters as an app reads and sets them. */

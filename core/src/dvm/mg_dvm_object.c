@@ -6,8 +6,11 @@
  * heap (mg_dvm_heap.c) that lives as long as the process; docs/JAVA.md has the
  * collector's design, and everything here goes through alloc_raw.
  */
+#include "../artvm/mg_artvm.h"
 #include "mg_dvm_internal.h"
 #include "mg_dvm_frame_trace.h"
+#include "../run/mg_cpu.h"
+#include "../mg_core.h"
 
 #include <stdio.h>
 
@@ -21,6 +24,38 @@ static mg_dvm_thread *g_threads;
  * totals went hugely negative.
  */
 static u64 g_gone_objects, g_gone_bytes, g_gone_executed;
+
+/*
+ * The timed kinds of what threads do (DVM_DOING_TIMED: class loading, DEX files, the collector, the JIT), summed over every
+ * thread in the host's ticks: added to as a thread leaves one, an interlocked addition (a thread that is in one now has
+ * its time so far added only as it leaves).
+ */
+static volatile i64 g_doing_ticks[DVM_DOING_COUNT];
+
+void mg_dvm_doing_switch(mg_dvm_thread *t, u8 was, u8 now)
+{
+    const u64 at = mg_time_ticks();
+    (void)now;
+    if (DVM_DOING_TIMED(was) && at > t->doing_since) {
+        i64 d = (i64)(at - t->doing_since), old;
+        do old = g_doing_ticks[was];
+        while (mg_atomic_cas64(&g_doing_ticks[was], old, old + d) != old);
+    }
+    t->doing_since = at;
+}
+
+void mg_dvm_doing_totals(u64 ns[DVM_DOING_COUNT])
+{
+    int i;
+    for (i = 0; i < DVM_DOING_COUNT; i++) {
+        /* (Read whole: an interlocked compare that changes nothing.) */
+        i64 v = mg_atomic_cas64(&g_doing_ticks[i], 0, 0);
+        ns[i] = v > 0 ? mg_ticks_ns((u64)v) : 0;
+    }
+}
+
+int mg_dvm_drawing_begins(void) { return mg_dvm_doing_self(DVM_DOING_GFX); }
+void mg_dvm_drawing_ends(int was) { mg_dvm_done_self((u8)was); }
 
 void mg_dvm_thread_costs(mg_dvm_costs *out)
 {
@@ -74,6 +109,10 @@ static MG_HOSTCB void thread_ends(void)
     }
     if (t->spare.base) mg_mem_release(t->spare.base, sizeof(mg_dvm_reg) * t->spare.words);
     t->spare.base = NULL;
+    /* (Off the list of threads, under the runtime's lock: no collection reads it from here on.) */
+    free(t->jni_held);
+    t->jni_held = NULL;
+    t->jni_held_at = 0;
     t->stack = t->sp = t->stack_end = NULL;
     t->stack_committed = 0;
 }
@@ -152,6 +191,8 @@ static mg_dvm_thread *make_self(size_t words)
     g_threads = t;
     mg_dvm_unlock();
     t_self = t;
+    /* (The processor's profile reads what it does from here: run/mg_cpu.c.) */
+    mg_cpu_java_thread(t->host, t);
     return t;
 }
 
@@ -175,6 +216,18 @@ void mg_dvm_thread_census(u32 *threads, u32 *attached, u64 *frame_bytes, u64 *c_
     }
     mg_dvm_unlock();
 }
+void mg_dvm_thread_names(void (*fn)(const char *name, bool attached, void *user), void *user)
+{
+    mg_dvm_thread *t;
+    char name[48];
+    mg_dvm_lock();
+    for (t = g_threads; t; t = t->next) {
+        mg_dvm_thread_label(t, name, sizeof(name));
+        fn(name, t->stack_max == DVM_STACK_ATTACHED_WORDS, user);
+    }
+    mg_dvm_unlock();
+}
+
 void mg_dvm_frame_census(u64 *reserved, u64 *committed, u64 *deepest)
 {
     mg_dvm_thread *t;
@@ -239,7 +292,7 @@ static struct {
     const mg_dvm_class *c;
     u32 n;
 } g_made[MADE_SLOTS];
-static mg_lock g_made_lock = MG_LOCK_INIT;
+static mg_lock g_made_lock = MG_LOCK_NAMED("the objects' census lock");
 static u32 g_made_samples;
 
 /* A method of the platform's own library, which makes objects for whoever calls it: StringBuilder's char[], HashMap's nodes. */
@@ -308,7 +361,8 @@ void mg_dvm_made_say(void)
     if (all) mg_info("%s", line);
 }
 
-static mg_jobj *alloc_raw(mg_dvm_class *c, int kind, u64 body)
+/* `fixed`: in the space of objects that never move (mg_dvm_heap_alloc_fixed), as a Class object, a string constant, and the objects of a class that never moves (gc_fixed) are. */
+static mg_jobj *alloc_raw(mg_dvm_class *c, int kind, u64 body, bool fixed)
 {
     mg_dvm_obj *o = NULL;
     size_t size = MG_DVM_HEADER + (size_t)body;
@@ -320,6 +374,8 @@ static mg_jobj *alloc_raw(mg_dvm_class *c, int kind, u64 body)
      */
     bool bytecode = self->native_depth == 0, sampled = bytecode && (self->allocs & 31) == 0, due = false;
     u64 started = 0;
+    /* (What it does, for the processor's profile: put back at each return below.) */
+    const u8 was = mg_dvm_doing(self, DVM_DOING_ALLOC);
     self->allocs++;
     /* What the collector will follow in objects of the class, known before the first of them exists (it may allocate nothing). */
     if (kind != MG_J_PRIM_ARRAY && kind != MG_J_OBJ_ARRAY && kind != MG_J_STRING && !c->ref_slots_ready) mg_dvm_gc_class_ready(c);
@@ -339,17 +395,19 @@ static mg_jobj *alloc_raw(mg_dvm_class *c, int kind, u64 body)
         if (started) self->alloc_ticks += mg_time_ticks() - started;
     }
     if (sampled) started = mg_time_ticks();
-    if (body <= 0x7FFF0000u) o = (mg_dvm_obj *)mg_dvm_heap_alloc(size);
+    fixed = fixed || c->gc_fixed;
+    if (body <= 0x7FFF0000u) o = (mg_dvm_obj *)(fixed ? mg_dvm_heap_alloc_fixed(size) : mg_dvm_heap_alloc(size));
     if (sampled) self->alloc_ticks += (mg_time_ticks() - started) * 32;
     if (!o && body <= 0x7FFF0000u) {
         /* Nothing more to be had: a collection that clears soft references, and once more. */
         started = bytecode ? mg_time_ticks() : 0;
         mg_dvm_gc("out of memory", NULL);
-        o = (mg_dvm_obj *)mg_dvm_heap_alloc(size);
+        o = (mg_dvm_obj *)(fixed ? mg_dvm_heap_alloc_fixed(size) : mg_dvm_heap_alloc(size));
         if (started) self->alloc_ticks += mg_time_ticks() - started;
     }
     if (!o) {
         if (!g_out_of_memory) mg_fatal("dvm: out of memory (%u bytes for a %s)", (unsigned)body, c->name);
+        mg_dvm_doing(self, was);
         mg_dvm_throw_object(g_out_of_memory);
         return NULL;
     }
@@ -378,6 +436,7 @@ static mg_jobj *alloc_raw(mg_dvm_class *c, int kind, u64 body)
         self->made_sample %= MADE_SAMPLE;
     }
     if (c->finalizable || c->gc_ref) mg_dvm_gc_born(&o->j);
+    mg_dvm_doing(self, was);
     return &o->j;
 }
 
@@ -412,6 +471,8 @@ void mg_dvm_get_stats(mg_dvm_stats *out)
     out->meta_dex_caches = mg_dvm_dex_cache_bytes();
     out->meta_names = (u64)(u32)g_dvm.meta_kind_units[DVM_META_NAME] * 16;
     out->meta_pools = (u64)(u32)g_dvm.meta_kind_units[DVM_META_POOL] * 16;
+    out->meta_dex_caches = mg_dvm_dex_cache_bytes();
+    out->meta_chunks = mg_dvm_meta_chunks(&out->meta_chunks_fitted);
 }
 
 mg_jobj *mg_dvm_alloc_object(mg_dvm_class *c)
@@ -422,7 +483,7 @@ mg_jobj *mg_dvm_alloc_object(mg_dvm_class *c)
         return NULL;
     }
     if (c == g_dvm.c_string) return mg_dvm_alloc_string(NULL, 0);
-    o = alloc_raw(c, MG_J_OBJECT, (u64)c->nslots * sizeof(mg_jvalue));
+    o = alloc_raw(c, MG_J_OBJECT, (u64)c->nslots * sizeof(mg_jvalue), false);
     return o;
 }
 
@@ -445,7 +506,7 @@ mg_jobj *mg_dvm_alloc_array(mg_dvm_class *array_class, i32 len)
         mg_dvm_throw("java/lang/NegativeArraySizeException", "%d", (int)len);
         return NULL;
     }
-    a = alloc_raw(array_class, array_class->elem == 'L' ? MG_J_OBJ_ARRAY : MG_J_PRIM_ARRAY, (u64)(u32)len * esz);
+    a = alloc_raw(array_class, array_class->elem == 'L' ? MG_J_OBJ_ARRAY : MG_J_PRIM_ARRAY, (u64)(u32)len * esz, false);
     if (!a) return NULL;
     if (array_class->elem == 'L') {
         a->u.oarr.v = (mg_jobj **)(void *)mg_dvm_slots(a);
@@ -461,6 +522,7 @@ mg_jobj *mg_dvm_alloc_array(mg_dvm_class *array_class, i32 len)
 
 mg_jobj *mg_dvm_new_array(const char *array_class, i32 len)
 {
+    MG_ART_ROUTE(mg_artvm_new_array(array_class, len));
     mg_dvm_class *c = array_class[0] == '[' ? mg_dvm_find_class(array_class) : NULL;
     if (!c) {
         if (array_class[0] != '[') mg_dvm_throw("java/lang/IllegalArgumentException", "%s is not an array class", array_class);
@@ -471,7 +533,8 @@ mg_jobj *mg_dvm_new_array(const char *array_class, i32 len)
 
 /* ------------------------------------------------------------------ strings */
 
-mg_jobj *mg_dvm_alloc_string(const u16 *chars, i32 len)
+/* A string; `fixed`: in the space of objects that never move (a string constant, which is interned and so fixed). */
+static mg_jobj *alloc_string_in(const u16 *chars, i32 len, bool fixed)
 {
     mg_dvm_class *c = g_dvm.c_string ? g_dvm.c_string : mg_dvm_find_class("java/lang/String");
     mg_jobj *s;
@@ -481,7 +544,7 @@ mg_jobj *mg_dvm_alloc_string(const u16 *chars, i32 len)
      * The class's slots first (libcore's String has one, its hash), then the text. One unit more than the text, zero:
      * nothing here needs it, and a debugger or a careless reader is the better for it.
      */
-    s = alloc_raw(c, MG_J_STRING, (u64)c->nslots * sizeof(mg_jvalue) + ((u64)(u32)len + 1) * 2);
+    s = alloc_raw(c, MG_J_STRING, (u64)c->nslots * sizeof(mg_jvalue) + ((u64)(u32)len + 1) * 2, fixed);
     if (!s) return NULL;
     s->u.str.u16 = (u16 *)(void *)(mg_dvm_slots(s) + c->nslots);
     s->u.str.len16 = len;
@@ -489,7 +552,13 @@ mg_jobj *mg_dvm_alloc_string(const u16 *chars, i32 len)
     return s;
 }
 
-mg_jobj *mg_dvm_new_string_utf16(const u16 *chars, i32 len) { return mg_dvm_alloc_string(chars, len); }
+mg_jobj *mg_dvm_alloc_string(const u16 *chars, i32 len) { return alloc_string_in(chars, len, false); }
+
+mg_jobj *mg_dvm_new_string_utf16(const u16 *chars, i32 len)
+{
+    MG_ART_ROUTE(mg_artvm_new_string_utf16(chars, len));
+    return mg_dvm_alloc_string(chars, len);
+}
 
 /* Standard UTF-8 to UTF-16, four-byte sequences becoming surrogate pairs. `out` NULL: only counts. Bad bytes become U+FFFD. */
 static i32 utf8_to_utf16(const char *s, u16 *out)
@@ -523,6 +592,7 @@ static i32 utf8_to_utf16(const char *s, u16 *out)
 
 mg_jobj *mg_dvm_new_string(const char *utf8)
 {
+    MG_ART_ROUTE(mg_artvm_new_string(utf8));
     mg_jobj *s;
     if (!utf8) return NULL;
     s = mg_dvm_alloc_string(NULL, utf8_to_utf16(utf8, NULL));
@@ -532,6 +602,7 @@ mg_jobj *mg_dvm_new_string(const char *utf8)
 
 const u16 *mg_dvm_string_utf16(mg_jobj *s, i32 *len)
 {
+    MG_ART_ROUTE(mg_artvm_string_utf16(s, len));
     if (!s || s->kind != MG_J_STRING) {
         if (len) *len = 0;
         return NULL;
@@ -542,6 +613,7 @@ const u16 *mg_dvm_string_utf16(mg_jobj *s, i32 *len)
 
 const char *mg_dvm_string_utf8(mg_jobj *s)
 {
+    MG_ART_ROUTE(mg_artvm_string_utf8(s));
     const u16 *u;
     char *out;
     size_t k = 0;
@@ -594,6 +666,26 @@ typedef struct interned {
 
 static interned *g_interned;
 static u32 g_intern_cap, g_intern_n;   /* slots, a power of two; strings in them */
+/*
+ * The table as a collection alongside the app found it at its first stop, which its markers read while the app runs
+ * (mg_dvm_gc.c, "marking alongside the app"): nothing is ever taken out of the table, so every string it had then is in it;
+ * grown meanwhile, it is kept as it was, not freed, until they have read it (mg_dvm_interned_release).
+ */
+static interned *g_intern_held;
+static u32 g_intern_held_cap;
+/*
+ * The table as one that looks without the runtime's lock finds it (mg_dvm_intern_string): a string interned already is
+ * found there with no lock taken. The runtime's lock is held for long stretches by the linking of classes, and Play Store's
+ * flags -- three files of 2200 to 3000 flags, their names mostly the same -- are each interned in turn (String.intern) on a
+ * thread that holds what its main thread waits for: that thread stood in String.intern, waiting for the lock, in every look
+ * at it during the start (the BlackBerry Leap). A table outgrown is never freed (a looker may be in it), which costs at most
+ * as much again as the table; a slot is filled hash first and string second, so a looker sees a string whole or not at all.
+ */
+typedef struct intern_view {
+    interned *slots;
+    u32 cap;
+} intern_view;
+static intern_view *volatile g_intern_view;
 
 static u32 hash_utf16(const u16 *s, i32 n)
 {
@@ -609,15 +701,41 @@ static bool intern_grow(void)
     u32 cap = g_intern_cap ? g_intern_cap * 2 : 4096, i, k;
     interned *t = (interned *)calloc(cap, sizeof(*t));
     if (!t) return false;
+    intern_view *v = (intern_view *)malloc(sizeof(*v));
+    if (!v) {
+        free(t);
+        return false;
+    }
     for (i = 0; i < g_intern_cap; i++) {
         if (!g_interned[i].s) continue;
         for (k = g_interned[i].hash & (cap - 1); t[k].s; k = (k + 1) & (cap - 1)) {}
         t[k] = g_interned[i];
     }
-    free(g_interned);
+    /* (The table outgrown is kept: a look without the lock may be in it -- g_intern_view.) */
     g_interned = t;
     g_intern_cap = cap;
+    v->slots = t;
+    v->cap = cap;
+    /* (A full barrier on every host: the table and its view whole before a looker finds them.) */
+    mg_atomic_cas_ptr((void *volatile *)(void *)&g_intern_view, (void *)g_intern_view, v);
     return true;
+}
+
+/* A string interned already, looked for without the runtime's lock (g_intern_view); NULL where it is not found so. */
+static mg_jobj *intern_look(const mg_jobj *s, u32 h)
+{
+    const intern_view *v = g_intern_view;
+    u32 k, tries;
+    if (!v) return NULL;
+    for (k = h & (v->cap - 1), tries = 0; tries < v->cap; k = (k + 1) & (v->cap - 1), tries++) {
+        const volatile interned *slot = (const volatile interned *)&v->slots[k];
+        mg_jobj *e = slot->s;
+        if (!e) return NULL;
+        /* (A hash read before its slot's string is the slot's old one, 0: a miss, and the lock's way is taken.) */
+        if (slot->hash == h && e->u.str.len16 == s->u.str.len16 && !memcmp(e->u.str.u16, s->u.str.u16, (size_t)s->u.str.len16 * 2))
+            return e;
+    }
+    return NULL;
 }
 
 mg_jobj *mg_dvm_intern_string(mg_jobj *s)
@@ -627,6 +745,8 @@ mg_jobj *mg_dvm_intern_string(mg_jobj *s)
     u32 h, k;
     if (!s || s->kind != MG_J_STRING) return s;
     h = hash_utf16(s->u.str.u16, s->u.str.len16);
+    if ((kept = intern_look(s, h)) != NULL) return kept;
+    kept = s;
     mg_dvm_lock();
     /* (No memory to grow it, and no room left: the string as it is, not interned.) */
     if ((g_intern_n + 1) * 2 > g_intern_cap && !intern_grow() && g_intern_n + 1 >= g_intern_cap) {
@@ -642,8 +762,11 @@ mg_jobj *mg_dvm_intern_string(mg_jobj *s)
         }
     }
     if (!found) {
+        /* (Never moved by the compaction: the JIT's code holds string constants' addresses, mg_dvm_jit.c.) */
+        mg_dvm_obj_fix(s);
         g_interned[k].hash = h;
-        g_interned[k].s = s;
+        /* (The hash, and the string's own words, before the slot's string -- a full barrier: intern_look reads them after it.) */
+        mg_atomic_cas_ptr((void *volatile *)(void *)&g_interned[k].s, NULL, s);
         g_intern_n++;
         mg_atomic_add(&g_dvm.n_interned, 1);
         /*
@@ -673,6 +796,107 @@ void mg_dvm_interned_part(u32 from, u32 to, void (*fn)(mg_jobj *s, void *user), 
 
 u32 mg_dvm_interned_slots(void) { return g_intern_cap; }
 
+/* (With the runtime's lock held: the collection's first stop.) */
+u32 mg_dvm_interned_hold(void)
+{
+    g_intern_held = g_interned;
+    g_intern_held_cap = g_interned ? g_intern_cap : 0;
+    return g_intern_held_cap;
+}
+
+/* (Read while the app runs: a slot filled meanwhile is read as it was or as it is, a word either way.) */
+void mg_dvm_interned_held_part(u32 from, u32 to, void (*fn)(mg_jobj *s, void *user), void *user)
+{
+    const interned *t = g_intern_held;
+    u32 i;
+    if (to > g_intern_held_cap) to = g_intern_held_cap;
+    for (i = from; i < to; i++) {
+        mg_jobj *s = ((const volatile interned *)t)[i].s;
+        if (s) fn(s, user);
+    }
+}
+
+void mg_dvm_interned_release(void)
+{
+    mg_dvm_lock();
+    /* (An outgrown table is not freed: intern_grow.) */
+    g_intern_held = NULL;
+    g_intern_held_cap = 0;
+    mg_dvm_unlock();
+}
+
+/*
+ * String constants given to the app's code as others (mg_dvm_string_swap_add: the flag string-swap-<old>=<new>, a
+ * compatibility profile's). TikTok Lite sends "x-tt-lite-enable-h265: 1" with every request, a constant of its own code, and
+ * its server then sends H.265 to the phones it lists for hardware decoding; a phone whose graphics processor decodes none
+ * gets H.264 without that header. Exactly the old text, in the app's own DEX files only: the boot class path and the
+ * framework keep theirs.
+ */
+static struct {
+    char from[96], to[96], why[128];
+    volatile i32 said;
+} g_swaps[4];
+static volatile i32 g_nswaps;
+
+static bool swap_text_ok(const char *s, size_t n)
+{
+    size_t i;
+    if (!n || n >= sizeof(g_swaps[0].from)) return false;
+    for (i = 0; i < n; i++)
+        if ((u8)s[i] < 0x20 || (u8)s[i] > 0x7E) return false;
+    return true;
+}
+
+bool mg_dvm_string_swap_add(const char *from_to, const char *why)
+{
+    const char *eq = from_to ? strchr(from_to, '=') : NULL;
+    size_t n, i;
+    int k = g_nswaps;
+    if (!eq || !swap_text_ok(from_to, (size_t)(eq - from_to)) || !swap_text_ok(eq + 1, strlen(eq + 1))) {
+        mg_warn("strings: \"%s\" (%s) is not <old>=<new> of printable ASCII, each under 96 characters: no string is given as another", from_to ? from_to : "",
+                why ? why : "");
+        return false;
+    }
+    n = (size_t)(eq - from_to);
+    for (i = 0; i < (size_t)k; i++)
+        if (strlen(g_swaps[i].from) == n && !memcmp(g_swaps[i].from, from_to, n)) return !strcmp(g_swaps[i].to, eq + 1);
+    if (k == (int)MG_COUNT(g_swaps)) {
+        mg_warn("strings: %s: no more than %d strings are given as others", why ? why : from_to, (int)MG_COUNT(g_swaps));
+        return false;
+    }
+    memcpy(g_swaps[k].from, from_to, n);
+    g_swaps[k].from[n] = 0;
+    mg_strlcpy(g_swaps[k].to, eq + 1, sizeof(g_swaps[k].to));
+    mg_strlcpy(g_swaps[k].why, why ? why : "", sizeof(g_swaps[k].why));
+    mg_atomic_xchg(&g_nswaps, k + 1);
+    mg_info("strings: the app's string constant \"%s\" is to be given to its code as \"%s\" (%s)", g_swaps[k].from, g_swaps[k].to, g_swaps[k].why);
+    return true;
+}
+
+bool mg_dvm_string_swap_at(int i, const char **from, const char **to, const char **why)
+{
+    if (i < 0 || i >= g_nswaps) return false;
+    if (from) *from = g_swaps[i].from;
+    if (to) *to = g_swaps[i].to;
+    if (why) *why = g_swaps[i].why;
+    return true;
+}
+
+/* The text the app's code is given for a constant of `d` that is `p` (modified UTF-8, `len16` units), its length in *len16. */
+static const u8 *swapped_string(const mg_dvm_dex *d, const u8 *p, u32 *len16)
+{
+    int i;
+    if (!d->app) return p;
+    for (i = 0; i < g_nswaps; i++)
+        if (*len16 == (u32)strlen(g_swaps[i].from) && !strcmp((const char *)p, g_swaps[i].from)) {
+            if (!mg_atomic_xchg(&g_swaps[i].said, 1))
+                mg_info("strings: a string %s names was given as \"%s\": \"%s\" of %s (said once)", g_swaps[i].why, g_swaps[i].to, g_swaps[i].from, d->name);
+            *len16 = (u32)strlen(g_swaps[i].to);
+            return (const u8 *)g_swaps[i].to;
+        }
+    return p;
+}
+
 mg_jobj *mg_dvm_const_string(mg_dvm_dex *d, u32 idx)
 {
     mg_jobj *s;
@@ -686,7 +910,9 @@ mg_jobj *mg_dvm_const_string(mg_dvm_dex *d, u32 idx)
     s = mg_dvm_cached_string(d, idx);
     if (s) return s;
     p = (const u8 *)mg_dvm_dex_string(d, idx, &len16);
-    s = mg_dvm_alloc_string(NULL, (i32)len16);
+    if (g_nswaps) p = swapped_string(d, p, &len16);
+    /* (Made where what never moves is: it is interned, and the JIT's code may hold its address.) */
+    s = alloc_string_in(NULL, (i32)len16, true);
     if (!s) return NULL;
     out = s->u.str.u16;
     /* A DEX file's strings are modified UTF-8: one to three bytes a UTF-16 unit, surrogates each on their own, U+0000 as two bytes. */
@@ -703,6 +929,8 @@ mg_jobj *mg_dvm_const_string(mg_dvm_dex *d, u32 idx)
     }
     s->u.str.len16 = (i32)k;
     s = mg_dvm_intern_string(s);
+    /* (Fixed when interned; one the table had no room for is kept here and in the JIT's code all the same.) */
+    mg_dvm_obj_fix(s);
     mg_dvm_cache_put(d->scache, idx, s);
     return s;
 }
@@ -891,7 +1119,7 @@ mg_jobj *mg_dvm_mirror(mg_dvm_class *c)
     if (m) return m;
     cc = g_dvm.c_class ? g_dvm.c_class : mg_dvm_find_class("java/lang/Class");
     if (!cc) return NULL;
-    m = alloc_raw(cc, MG_J_CLASS, (u64)cc->nslots * sizeof(mg_jvalue));
+    m = alloc_raw(cc, MG_J_CLASS, (u64)cc->nslots * sizeof(mg_jvalue), true);
     if (!m) return NULL;
     m->native = c;
     m->u.klass.jc = c->jc;
@@ -907,11 +1135,38 @@ mg_jobj *mg_dvm_mirror(mg_dvm_class *c)
     return c->mirror;
 }
 
+/*
+ * The hash of the address the object had when its hash was first asked for. An object's address is its identity while it
+ * stays; the compaction (mg_dvm_gc.c) moves objects, and one it moves after its hash was asked for (HASHED) keeps that
+ * hash in the collector's table (HASH_KEPT). A thread here holds the object, so it is not moved while this runs.
+ */
 u32 mg_dvm_identity_hash(const mg_jobj *o)
 {
-    /* Objects do not move, so an object's address is its identity. */
-    u64 a = (u64)(mg_addr)o >> 3;
-    return (u32)((a ^ (a >> 29)) * 2654435761u);
+    if (o->dvm) {
+        const u8 f = o->gc;
+        if (f & MG_JOBJ_HASH_KEPT) return mg_dvm_gc_kept_hash(o);
+        if (!(f & MG_JOBJ_HASHED)) mg_dvm_obj_flag((mg_jobj *)o, MG_JOBJ_HASHED);
+    }
+    return mg_dvm_address_hash(o);
+}
+
+/*
+ * The flags are one byte of the word that holds kind, permanent and dvm too, which are written once, before the object is
+ * anyone else's: an interlocked OR on that word sets one without losing another set at the same time.
+ */
+_Static_assert(offsetof(mg_jobj, kind) % 4 == 0 && offsetof(mg_jobj, gc) == offsetof(mg_jobj, kind) + 3, "the flags share kind's word");
+void mg_dvm_obj_flag(mg_jobj *o, u32 flag)
+{
+    volatile i32 *word = (volatile i32 *)(void *)((u8 *)o + offsetof(mg_jobj, kind));
+    union {
+        i32 w;
+        u8 b[4];
+    } bits;
+    i32 old;
+    bits.w = 0;
+    bits.b[offsetof(mg_jobj, gc) - offsetof(mg_jobj, kind)] = (u8)flag;
+    do old = *word;
+    while ((old & bits.w) != bits.w && mg_atomic_cas(word, old, old | bits.w) != old);
 }
 
 /* ----------------------------------------------------------------- monitors */
@@ -927,6 +1182,7 @@ typedef struct monitor {
     volatile u32 owner;
     int count;
     u32 notified;                      /* counts notify and notifyAll, under mu: how a waiter tells being woken from waking by itself */
+    u32 notifier;                      /* the thread of the last notify or notifyAll (its host id), under mu */
 } monitor;
 
 static bool g_monitor_trace;
@@ -998,12 +1254,34 @@ typedef struct monitor_sample {
     int frames;
 } monitor_sample;
 
+/* A thread's Java name (its java.lang.Thread's `name`), under the VM lock; empty when it has none. */
+static void thread_name_copy(const mg_dvm_thread *t, char *out, size_t cap)
+{
+    mg_dvm_class *cls;
+    out[0] = 0;
+    for (cls = t->peer ? mg_dvm_class_of(t->peer) : NULL; cls; cls = cls->super) {
+        int i;
+        for (i = 0; i < cls->nifields; ++i) {
+            mg_dvm_field *field = &cls->ifields[i];
+            if (!strcmp(field->name, "name") && !strcmp(field->type, "Ljava/lang/String;")) {
+                mg_jobj *name = mg_dvm_slots(t->peer)[field->slot].l;
+                if (name && name->kind == MG_J_STRING) {
+                    int j, n = name->u.str.len16;
+                    if (n >= (int)cap) n = (int)cap - 1;
+                    for (j = 0; j < n; ++j) out[j] = name->u.str.u16[j] < 128 ? (char)name->u.str.u16[j] : '?';
+                    out[n] = 0;
+                }
+                return;
+            }
+        }
+    }
+}
+
 /* Copy only while stopped: no allocation, logging or Java calls until every
  * thread has resumed. The VM lock excludes GC and thread-stack destruction. */
 static void monitor_sample_copy(mg_dvm_thread *t, monitor_sample *s)
 {
     mg_dvm_frame *f;
-    mg_dvm_class *cls;
     mg_jobj *o = t->waiting_monitor;
     s->thread = t->id;
     if (o) {
@@ -1018,21 +1296,7 @@ static void monitor_sample_copy(mg_dvm_thread *t, monitor_sample *s)
         s->waits_on = (u32)(mg_addr)w;
         s->waits_on_class = w->kind == MG_J_CLASS && w->native ? ((mg_dvm_class *)w->native)->name : mg_dvm_class_of(w)->name;
     }
-    for (cls = t->peer ? mg_dvm_class_of(t->peer) : NULL; cls; cls = cls->super) {
-        int i;
-        for (i = 0; i < cls->nifields; ++i) {
-            mg_dvm_field *field = &cls->ifields[i];
-            if (!strcmp(field->name, "name") && !strcmp(field->type, "Ljava/lang/String;")) {
-                mg_jobj *name = mg_dvm_slots(t->peer)[field->slot].l;
-                if (name && name->kind == MG_J_STRING) {
-                    int j, n = name->u.str.len16;
-                    if (n >= (int)sizeof(s->name)) n = (int)sizeof(s->name) - 1;
-                    for (j = 0; j < n; ++j) s->name[j] = name->u.str.u16[j] < 128 ? (char)name->u.str.u16[j] : '?';
-                }
-                break;
-            }
-        }
-    }
+    thread_name_copy(t, s->name, sizeof(s->name));
     for (f = t->top; f && s->frames < 32; f = f->prev) {
         if (!mg_dvm_in_frames(t, f, sizeof(*f)) || !f->m) break;
         s->methods[s->frames] = f->m;
@@ -1269,6 +1533,102 @@ static MG_HOSTCB void stacks_observer(void *unused)
 }
 
 /*
+ * Every Java thread's stack now, once (megler_say_stacks: the shell's flag ui-stacks-<n>, set while the app runs). trace-stacks
+ * is read at the app's start and says its 6000 lines in the first minutes of an app with a hundred threads: TikTok Lite stood
+ * still at a swipe after eight (0.1.0.916), its threads by then said nowhere. All of them here, their top 32 frames, with the
+ * monitor one waits to enter (and who holds it) and the object one waits on. Each is stopped only while its frames are copied,
+ * under the VM lock, as for trace-stacks; the samples are made before and said after, nothing allocated while one is stopped.
+ */
+void mg_dvm_stacks_say(void)
+{
+    enum { MOST = 512 };
+    monitor_sample *s = (monitor_sample *)calloc(MOST, sizeof(*s));
+    mg_dvm_thread *t;
+    mg_thread_regs regs;
+    int count = 0, more = 0, nmissed = 0, i, j;
+    u32 missed[16];
+    if (!s) {
+        mg_warn("stacks: no memory for the Java threads' round");
+        return;
+    }
+    mg_dvm_lock();
+    for (t = g_threads; t; t = t->next) {
+        if (count == MOST) {
+            ++more;
+            continue;
+        }
+        if (t->host && t->host == mg_thread_current()) {
+            monitor_sample_copy(t, &s[count++]);
+            continue;
+        }
+        if (!t->host || !mg_thread_suspend(t->host, &regs)) {
+            if (nmissed < (int)MG_COUNT(missed)) missed[nmissed] = t->id;
+            ++nmissed;
+            continue;
+        }
+        monitor_sample_copy(t, &s[count++]);
+        mg_thread_resume(t->host);
+    }
+    mg_dvm_unlock();
+    mg_info("stacks: every Java thread now (asked for while the app runs): %d of them said, %d more not, %d not stopped", count, more, nmissed);
+    for (i = 0; i < nmissed && i < (int)MG_COUNT(missed); ++i) mg_info("stacks: thread %u could not be stopped", missed[i]);
+    for (i = 0; i < count; ++i) {
+        const monitor_sample *x = &s[i];
+        if (x->object)
+            mg_info("stacks: thread %u \"%s\", waiting %.1f s to enter the monitor of a %s (%08x) that thread %u holds:", x->thread, x->name,
+                    (double)x->waiting_ns / 1e9, x->object_class ? x->object_class : "?", x->object, x->owner);
+        else if (x->waits_on)
+            mg_info("stacks: thread %u \"%s\", in wait() of a %s (%08x):", x->thread, x->name, x->waits_on_class ? x->waits_on_class : "?", x->waits_on);
+        else
+            mg_info("stacks: thread %u \"%s\"%s", x->thread, x->name, x->frames ? ":" : ": no Java frames");
+        for (j = 0; j < x->frames; ++j) {
+            mg_dvm_method *m = x->methods[j];
+            int line = mg_dvm_dex_line(m, x->pcs[j]);
+            if (m->flags & DVM_ACC_NATIVE) mg_info("stacks:   %s.%s (native)", m->cls->name, m->name);
+            else if (line >= 0) mg_info("stacks:   %s.%s line %d", m->cls->name, m->name, line);
+            else mg_info("stacks:   %s.%s at %u", m->cls->name, m->name, x->pcs[j]);
+        }
+    }
+    free(s);
+}
+
+bool mg_dvm_thread_name_of(u32 id, char *out, size_t cap)
+{
+    mg_dvm_thread *t;
+    bool found = false;
+    if (!cap) return false;
+    out[0] = 0;
+    if (!id) return false;
+    mg_dvm_lock();
+    for (t = g_threads; t && t->id != id; t = t->next) {}
+    if (t) {
+        thread_name_copy(t, out, cap);
+        found = true;
+    }
+    mg_dvm_unlock();
+    return found;
+}
+
+bool mg_dvm_thread_name_of_host(const mg_thread *h, char *out, size_t cap, u32 *id)
+{
+    mg_dvm_thread *t;
+    bool found = false;
+    if (!cap) return false;
+    out[0] = 0;
+    if (id) *id = 0;
+    if (!h) return false;
+    mg_dvm_lock();
+    for (t = g_threads; t && t->host != h; t = t->next) {}
+    if (t) {
+        thread_name_copy(t, out, cap);
+        if (id) *id = t->id;
+        found = true;
+    }
+    mg_dvm_unlock();
+    return found;
+}
+
+/*
  * The main thread standing in a wait (the sampler's report, mg_java.c hot_main): its stack, with the object of its wait() or
  * the monitor it waits to enter and that monitor's owner, and the stacks of the threads that wait to enter a monitor, the
  * owners named. Each thread is stopped only while its frames are copied, under the VM lock, as for trace-stacks. TikTok
@@ -1276,7 +1636,7 @@ static MG_HOSTCB void stacks_observer(void *unused)
  * wait (package 619; trace-stacks had used up its 6000 lines on 190 threads first). This report, in 620, found it idle in its
  * looper: the window behind the app's translucent consent activity had been taken away (AppRunner.launch).
  */
-#define STUCK_THREADS 12
+#define STUCK_THREADS 120
 #define STUCK_FRAMES 16
 
 static void stuck_frames(const monitor_sample *s, int most)
@@ -1297,6 +1657,24 @@ static void stuck_frames(const monitor_sample *s, int most)
  * waits for its next message -- a main thread with nothing to do, not one that stands in a wait. The data app's main thread was
  * said so at its start, idle.
  */
+static bool looper_idle(const monitor_sample *s);
+
+/*
+ * Whether a sample is of a thread with nothing to do: its looper's wait (looper_idle), or a pool's worker waiting for a task
+ * (ThreadPoolExecutor.getTask, ScheduledThreadPoolExecutor's queue). For the flag stuck-all.
+ */
+static bool sample_idle(const monitor_sample *s)
+{
+    int j;
+    if (looper_idle(s)) return true;
+    for (j = 0; j < s->frames; ++j) {
+        const mg_dvm_method *m = s->methods[j];
+        if (!strcmp(m->name, "getTask") && strstr(m->cls->name, "ThreadPoolExecutor")) return true;
+        if (!strcmp(m->name, "take") && strstr(m->cls->name, "Queue")) return true;
+    }
+    return false;
+}
+
 static bool looper_idle(const monitor_sample *s)
 {
     int j;
@@ -1326,7 +1704,8 @@ bool mg_dvm_stuck_say(mg_dvm_thread *main_thread, double seconds, const void **i
         mg_thread_resume(t->host);
         main_copied = true;
     }
-    if (main_copied && looper_idle(&s[0])) {
+    /* (seconds 0: asked every 10 s by the flag stuck-force, mg_java.c -- said whatever the main thread does.) */
+    if (main_copied && looper_idle(&s[0]) && seconds > 0) {
         mg_dvm_unlock();
         if (idle_on) *idle_on = on;
         return false;
@@ -1356,6 +1735,22 @@ bool mg_dvm_stuck_say(mg_dvm_thread *main_thread, double seconds, const void **i
         mg_thread_resume(t->host);
         want = s[count++].owner;
         ++holders;
+    }
+    /*
+     * With the flag stuck-all, every other thread that has something to do as well: a main thread that waits on a future
+     * waits for a thread no monitor names (Play Store's, in its activity's lifecycle callbacks, for a LightweightExecutor's
+     * task).
+     */
+    if (mg_flag("stuck-all")) {
+        const bool idle_too = mg_flag("stuck-idle");
+        for (t = g_threads; t && count < STUCK_THREADS; t = t->next) {
+            if (t == main_thread || t->waiting_monitor || !t->host) continue;
+            for (i = 0; i < count && s[i].thread != t->id; ++i) {}
+            if (i < count || !mg_thread_suspend(t->host, &regs)) continue;
+            monitor_sample_copy(t, &s[count]);
+            mg_thread_resume(t->host);
+            if (s[count].frames && (idle_too || !sample_idle(&s[count]))) ++count;
+        }
     }
     mg_dvm_unlock();
     if (!main_copied) {
@@ -1451,6 +1846,8 @@ void mg_dvm_object_dying(void *p)
     }
     /* (A reference object no longer counts toward the collector's list of those it finds while marking.) */
     if (o->cls && o->cls->gc_ref && o->j.kind == MG_J_OBJECT) mg_dvm_gc_reference_gone();
+    /* (Moved after its identity hash was asked for: the hash kept for it goes too.) */
+    if (o->j.gc & MG_JOBJ_HASH_KEPT) mg_dvm_gc_hash_gone(&o->j);
 }
 
 static monitor *monitor_of(mg_jobj *o)
@@ -1494,6 +1891,33 @@ static void monitor_waited(void *arg)
     }
 }
 
+/* The class an object stands for in a wait's report: a Class object's own class, any other's. */
+static mg_dvm_class *wait_class(mg_jobj *o)
+{
+    return o->kind == MG_J_CLASS && o->native ? (mg_dvm_class *)o->native : mg_dvm_class_of(o);
+}
+
+/*
+ * The Java method that waits: the first frame from the top that is not the wait's own machinery -- Object.wait, Thread's
+ * parking, Unsafe's, java.util.concurrent's (a latch, a future, a lock, a queue) -- so that a FutureTask.get on the main
+ * thread is said as its caller's, not as Thread.parkFor$'s.
+ */
+static bool wait_machinery(const mg_dvm_method *m)
+{
+    const char *c = m->cls->name;
+    if (!strcmp(c, "java/lang/Object")) return !strcmp(m->name, "wait");
+    if (!strcmp(c, "java/lang/Thread")) return !strncmp(m->name, "park", 4) || !strcmp(m->name, "sleep");
+    return !strcmp(c, "sun/misc/Unsafe") || !strncmp(c, "java/util/concurrent/", 21);
+}
+
+static mg_dvm_method *wait_caller(const mg_dvm_thread *t)
+{
+    const mg_dvm_frame *f;
+    for (f = t->top; f; f = f->prev)
+        if (f->m && !wait_machinery(f->m)) return f->m;
+    return NULL;
+}
+
 void mg_dvm_monitor_enter(mg_jobj *o)
 {
     monitor *m = monitor_of(o);
@@ -1509,10 +1933,15 @@ void mg_dvm_monitor_enter(mg_jobj *o)
         u32 observed_owner = m->owner;
         /* (Published always, not for trace-monitors alone: a report of the main thread standing in a wait names the threads
            waiting to enter a monitor, mg_dvm_stuck_say.) */
+        const u8 was = mg_dvm_doing(self, DVM_DOING_MONITOR);
         self->monitor_wait_ns = mg_time_monotonic_ns();
+        self->waiting_cls = wait_class(o);
+        self->waiting_caller = self->top ? self->top->m : NULL;
+        self->waiting_holder = observed_owner;
         self->waiting_monitor = o;
         mg_dvm_gc_blocking_frames_stable(self, monitor_acquired, m);
         self->waiting_monitor = NULL;
+        mg_dvm_doing(self, was);
         if (g_monitor_trace && me == g_monitor_trace_main)
             monitor_count_wait(o, observed_owner, mg_time_monotonic_ns() - self->monitor_wait_ns, self);
         if (started) self->blocked_ticks += mg_time_ticks() - started;
@@ -1565,6 +1994,8 @@ bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms)
          * flag before it looks for the object, each with the processor's writes settled between (the exchange): one of the
          * two sees what the other wrote, so no interrupt falls between this look and the wait (mg_dvm_monitor_interrupt).
          */
+        self->waiting_cls = wait_class(o);
+        self->waiting_caller = wait_caller(self);
         self->waiting_on = o;
         mg_atomic_xchg(&self->wait_sync, 1);
         w.m = m;
@@ -1574,6 +2005,7 @@ bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms)
         /* (A collection meanwhile takes the thread as it waits, unstopped: mg_dvm_gc_blocking.) */
         mg_dvm_gc_blocking_frames_stable(self, monitor_waited, &w);
         self->waiting_on = NULL;
+        self->woken_by = m->notified != seen ? m->notifier : 0;
         self->waited_ns += mg_time_monotonic_ns() - started;
     }
     m->owner = me;
@@ -1625,6 +2057,7 @@ bool mg_dvm_monitor_notify(mg_jobj *o, bool all)
     monitor *m = (monitor *)MG_DVM_OBJ(o)->monitor;
     if (!m || m->owner != mg_thread_self_id()) return false;
     m->notified++;
+    m->notifier = m->owner;
     if (all) mg_cond_broadcast(&m->cv);
     else mg_cond_signal(&m->cv);
     return true;
@@ -1632,14 +2065,36 @@ bool mg_dvm_monitor_notify(mg_jobj *o, bool all)
 
 /* --------------------------------------------------------------- exceptions */
 
-void mg_dvm_throw_object(mg_jobj *e) { mg_dvm_self()->pending = e; }
-mg_jobj *mg_dvm_pending(void) { return mg_dvm_self()->pending; }
-void mg_dvm_clear_pending(void) { mg_dvm_self()->pending = NULL; }
+void mg_dvm_throw_object(mg_jobj *e)
+{
+    MG_ART_ROUTE_VOID(mg_artvm_throw_object(e));
+    mg_dvm_self()->pending = e;
+}
+mg_jobj *mg_dvm_pending(void)
+{
+    MG_ART_ROUTE(mg_artvm_pending());
+    return mg_dvm_self()->pending;
+}
+void mg_dvm_clear_pending(void)
+{
+    MG_ART_ROUTE_VOID(mg_artvm_clear_pending());
+    mg_dvm_self()->pending = NULL;
+}
 
 bool mg_dvm_throw(const char *cls, const char *fmt, ...)
 {
     mg_dvm_class *c;
     char msg[600];
+#if MG_ARCH_ARM32
+    if (mg_artvm_routed()) {
+        va_list ap;
+        bool r;
+        va_start(ap, fmt);
+        r = mg_artvm_throw_fmt(cls, fmt, ap);
+        va_end(ap);
+        return r;
+    }
+#endif
     msg[0] = 0;
     if (fmt) {
         va_list ap;
@@ -1762,6 +2217,7 @@ static mg_jobj *cause_of(mg_jobj *e)
 
 const char *mg_dvm_describe_pending(char *buf, size_t n)
 {
+    MG_ART_ROUTE(mg_artvm_describe_pending(buf, n));
     mg_jobj *e = mg_dvm_self()->pending;
     const char *msg;
     size_t k = 0;
@@ -1838,6 +2294,7 @@ static size_t append_frames(char *buf, size_t n, size_t k, const i64 *v, i32 fra
 
 int mg_dvm_pending_stack(char *buf, size_t n)
 {
+    MG_ART_ROUTE((int)strlen(mg_artvm_describe_pending(buf, n)));
     const i64 *v;
     i32 frames;
     if (n) buf[0] = 0;
@@ -1848,6 +2305,7 @@ int mg_dvm_pending_stack(char *buf, size_t n)
 
 size_t mg_dvm_pending_stacks(char *buf, size_t n)
 {
+    MG_ART_ROUTE(strlen(mg_artvm_describe_pending(buf, n)));
     mg_jobj *e = mg_dvm_self()->pending;
     const i64 *v;
     i32 frames, depth;

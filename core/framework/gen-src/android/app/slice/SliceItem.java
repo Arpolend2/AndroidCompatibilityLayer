@@ -4,7 +4,7 @@ package android.app.slice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SliceItem implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.slice.SliceItem.class);
     public static final java.lang.String FORMAT_ACTION = "action";
     public static final java.lang.String FORMAT_BUNDLE = "bundle";
     public static final java.lang.String FORMAT_IMAGE = "image";
@@ -34,6 +34,6 @@ public final class SliceItem implements android.os.Parcelable {
     public boolean hasAnyHints(java.lang.String[] p0) { return false; }
     public boolean hasHint(java.lang.String p0) { return false; }
     public boolean hasHints(java.lang.String[] p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SliceItem() { this((android.os.Parcel) null); }
 }

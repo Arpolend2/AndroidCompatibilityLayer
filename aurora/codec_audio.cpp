@@ -13,7 +13,7 @@ extern "C" {
 #include <QLibrary>
 
 #if defined(ACL_FFMPEG_8) && !defined(ACL_FFMPEG8_TEST_DIRECTORY)
-#include <auroraapp.h>
+#include "shared_runtime.h"
 #endif
 
 #include <algorithm>
@@ -56,8 +56,8 @@ struct AvApi {
 #ifdef ACL_FFMPEG8_TEST_DIRECTORY
         const QString root = QStringLiteral(ACL_FFMPEG8_TEST_DIRECTORY);
 #else
-        const QString root = Aurora::Application::organizationPathTo(
-            QStringLiteral("appmanager/ffmpeg8")).toLocalFile();
+        const QString package = SharedRuntime::packageRoot();
+        const QString root = package.isEmpty() ? QString() : QDir(package).filePath(QStringLiteral("ffmpeg8"));
 #endif
         return root.isEmpty() ? QString() : QDir(root).filePath(QString::fromLatin1(name));
     }

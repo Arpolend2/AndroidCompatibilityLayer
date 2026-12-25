@@ -4,13 +4,13 @@ package android.content.om;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class OverlayManagerTransaction implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.om.OverlayManagerTransaction.class);
     public static android.content.om.OverlayManagerTransaction newInstance() { return new OverlayManagerTransaction(); }
     public int describeContents() { return 0; }
     public java.util.Iterator getRequests() { return (java.util.Iterator) meglerProps.get("Requests"); }
     public void registerFabricatedOverlay(android.content.om.FabricatedOverlay p0) {}
     public void unregisterFabricatedOverlay(android.content.om.OverlayIdentifier p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected OverlayManagerTransaction() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

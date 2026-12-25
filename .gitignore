@@ -4,9 +4,12 @@
 /Testing/
 /aurora/android-runtime/
 /aurora/sqlite/
+/release/
 /app/Megler/AppPackages/
 /app/Megler/*.cer
 *.pfx
 *.user
 .claude/
 __pycache__/
+/packages/
+/.vs

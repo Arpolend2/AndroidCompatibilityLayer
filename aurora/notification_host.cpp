@@ -16,6 +16,7 @@ const int TimeoutMs = 5000;
 const int OwnerRecoveryTimeoutMs = 500;
 const int OwnerRecoveryPollMs = 20;
 const int MaxNotifications = 256;
+const int MaxTransfers = 32;
 const int OnlyAlertOnce = 8;
 const int Ongoing = 2 | 32 | 64;
 
@@ -151,6 +152,26 @@ QVariantList NotificationHost::coverNotifications() const
     return result;
 }
 
+bool NotificationHost::hasActiveTransfers() const
+{
+    return m_activeTransferCount.loadAcquire() != 0;
+}
+
+bool NotificationHost::hasRecentTransfer() const
+{
+    QMutexLocker lock(&m_mutex);
+    return m_lastTransferFinished.isValid() && m_lastTransferFinished.elapsed() < 2000;
+}
+
+QVariantList NotificationHost::activeTransfers() const
+{
+    QMutexLocker lock(&m_mutex);
+    QVariantList result;
+    for (auto it = m_activeTransfers.cbegin(); it != m_activeTransfers.cend(); ++it)
+        result.append(it.value());
+    return result;
+}
+
 void NotificationHost::coverChanged()
 {
     QMetaObject::invokeMethod(this, "coverNotificationsChanged", Qt::QueuedConnection);
@@ -186,6 +207,7 @@ bool NotificationHost::process(int operation, const char *package, const char *t
                                int progress, bool indeterminate, int importance, bool silent, int visibility)
 {
     if (!package || !*package || !bounded(package, 255) || !bounded(tag, 1024) ||
+        !bounded(title, 4096) || !bounded(body, 16384) ||
         (operation != MEGLER_NOTIFICATION_POST && operation != MEGLER_NOTIFICATION_CANCEL &&
          operation != MEGLER_NOTIFICATION_CANCEL_ALL && operation != MEGLER_NOTIFICATION_INVALIDATE_COVER)) {
         qWarning("Invalid Android notification request.");
@@ -200,6 +222,36 @@ bool NotificationHost::process(int operation, const char *package, const char *t
     }
     const QPair<QString, int> key(tag ? QStringLiteral("1") + QString::fromUtf8(tag)
                                      : QStringLiteral("0"), id);
+    const bool hadTransfers = !m_activeTransfers.isEmpty();
+    bool transfersChanged = false;
+    if (operation == MEGLER_NOTIFICATION_POST) {
+        if ((flags & Ongoing) || max > 0 || indeterminate) {
+            const int limit = visibility == MEGLER_NOTIFICATION_TRACK_ONLY_VISIBILITY
+                    ? MaxTransfers : MaxNotifications;
+            if (!m_activeTransfers.contains(key) && m_activeTransfers.size() >= limit) {
+                qWarning("Too many Android transfer notifications.");
+                return false;
+            }
+            const QVariantMap transfer = {{QStringLiteral("title"), singleLine(QString::fromUtf8(title ? title : "")).left(96)},
+                                          {QStringLiteral("text"), singleLine(QString::fromUtf8(body ? body : "")).left(96)},
+                                          {QStringLiteral("max"), max}, {QStringLiteral("progress"), progress},
+                                          {QStringLiteral("indeterminate"), indeterminate}};
+            if (m_activeTransfers.value(key) != transfer) {
+                m_activeTransfers.insert(key, transfer);
+                transfersChanged = true;
+            }
+        } else transfersChanged = m_activeTransfers.remove(key) != 0;
+    } else if (operation == MEGLER_NOTIFICATION_CANCEL_ALL) {
+        transfersChanged = !m_activeTransfers.isEmpty();
+        m_activeTransfers.clear();
+    } else if (operation == MEGLER_NOTIFICATION_CANCEL) {
+        transfersChanged = m_activeTransfers.remove(key) != 0;
+    }
+    if (hadTransfers && m_activeTransfers.isEmpty()) m_lastTransferFinished.start();
+    m_activeTransferCount.storeRelease(m_activeTransfers.size());
+    if (transfersChanged) QMetaObject::invokeMethod(this, "activeTransfersChanged", Qt::QueuedConnection);
+    m_package = app;
+    if (visibility == MEGLER_NOTIFICATION_TRACK_ONLY_VISIBILITY) return true;
     bool removed = false;
     if (operation == MEGLER_NOTIFICATION_CANCEL_ALL) {
         removed = !m_coverNotifications.isEmpty();
@@ -212,11 +264,6 @@ bool NotificationHost::process(int operation, const char *package, const char *t
         coverChanged();
         qInfo("ACL notification cover: public data removed");
     }
-    if (!bounded(title, 4096) || !bounded(body, 16384)) {
-        qWarning("Invalid Android notification request.");
-        return false;
-    }
-    m_package = app;
     if (operation == MEGLER_NOTIFICATION_INVALIDATE_COVER) return true;
     QString ownerError;
     QString ownerMessage;

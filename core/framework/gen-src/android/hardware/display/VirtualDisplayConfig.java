@@ -4,7 +4,7 @@ package android.hardware.display;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class VirtualDisplayConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.display.VirtualDisplayConfig.class);
     public int describeContents() { return 0; }
     public android.hardware.display.IBrightnessListener getBrightnessListener() { return (android.hardware.display.IBrightnessListener) meglerProps.get("BrightnessListener"); }
     public float getDefaultBrightness() { return (meglerProps.get("DefaultBrightness") instanceof Float ? (Float) meglerProps.get("DefaultBrightness") : 0f); }
@@ -23,7 +23,7 @@ public final class VirtualDisplayConfig implements android.os.Parcelable {
     public boolean isHomeSupported() { return (meglerProps.get("HomeSupported") instanceof Boolean ? (Boolean) meglerProps.get("HomeSupported") : false); }
     public boolean isIgnoreActivitySizeRestrictions() { return (meglerProps.get("IgnoreActivitySizeRestrictions") instanceof Boolean ? (Boolean) meglerProps.get("IgnoreActivitySizeRestrictions") : false); }
     public boolean isWindowManagerMirroringEnabled() { return (meglerProps.get("WindowManagerMirroringEnabled") instanceof Boolean ? (Boolean) meglerProps.get("WindowManagerMirroringEnabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected VirtualDisplayConfig() {}
     public interface BrightnessListener {
         void onBrightnessChanged(float p0);

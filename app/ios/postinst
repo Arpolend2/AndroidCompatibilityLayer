@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# After the package is unpacked, on the device.
+#
+# The folder for APKs is the user's (mobile): Megler runs as mobile, and
+# iFunBox, iTools and Filza put files there. The app's data folder likewise.
+# From iOS 7 on, LaunchServices has to be told of a new app in /Applications
+# (uicache), or its icon does not come, or comes and does nothing when tapped.
+set -e
+
+mkdir -p /var/mobile/Media/Megler /var/mobile/Library/Megler
+chown mobile:mobile /var/mobile/Media/Megler /var/mobile/Library/Megler 2>/dev/null || chown 501:501 /var/mobile/Media/Megler /var/mobile/Library/Megler
+
+APP=/Applications/Megler.app
+if [ -d "$APP" ]; then
+	chown -R root:wheel "$APP" 2>/dev/null || true
+	find "$APP" -type d -exec chmod 755 {} + 2>/dev/null || true
+	find "$APP" -type f -exec chmod 644 {} + 2>/dev/null || true
+	chmod 755 "$APP/Megler"
+	# Root's own, run as mobile by Megler, for the apps it makes of APKs in /Applications (app/ios-helper/megler-helper.c).
+	[ -f "$APP/megler-helper" ] && chmod 4755 "$APP/megler-helper"
+fi
+
+if command -v uicache >/dev/null 2>&1; then
+	su mobile -c uicache 2>/dev/null || uicache 2>/dev/null || true
+fi
+exit 0

@@ -4,7 +4,7 @@ package android.nfc.cardemulation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PollingFrame implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.nfc.cardemulation.PollingFrame.class);
     public static final int POLLING_LOOP_TYPE_A = 65;
     public static final int POLLING_LOOP_TYPE_B = 66;
     public static final int POLLING_LOOP_TYPE_F = 70;
@@ -19,6 +19,6 @@ public final class PollingFrame implements android.os.Parcelable {
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public int getVendorSpecificGain() { return (meglerProps.get("VendorSpecificGain") instanceof Integer ? (Integer) meglerProps.get("VendorSpecificGain") : 0); }
     public void setTriggeredAutoTransact(boolean p0) { meglerProps.put("TriggeredAutoTransact", Boolean.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PollingFrame() { this((int) 0, (byte[]) null, (int) 0, (long) 0L, (boolean) false); }
 }

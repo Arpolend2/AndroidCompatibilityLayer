@@ -4,12 +4,12 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ViewTranslationResponse implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.ViewTranslationResponse.class);
     public int describeContents() { return 0; }
     public android.view.autofill.AutofillId getAutofillId() { return (android.view.autofill.AutofillId) meglerProps.get("AutofillId"); }
     public java.util.Set getKeys() { return (meglerProps.get("Keys") != null ? (java.util.Set) meglerProps.get("Keys") : new java.util.HashSet()); }
     public android.view.translation.TranslationResponseValue getValue(java.lang.String p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ViewTranslationResponse() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

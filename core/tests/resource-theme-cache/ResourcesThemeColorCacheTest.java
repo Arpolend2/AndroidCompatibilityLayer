@@ -92,6 +92,45 @@ public final class ResourcesThemeColorCacheTest {
         System.out.println("optimized: warm repeated lookup reached XML 0 times; resource/theme invalidations each reloaded");
     }
 
+    private static void testThemeSnapshots(CountingResources resources) throws Exception {
+        Resources.Theme first = resources.newTheme(), second = resources.newTheme();
+        Resources.Theme shared = resources.newTheme(), snapshot = resources.newTheme();
+        Field originsField = first.getClass().getDeclaredField("mAttrOrigins");
+        originsField.setAccessible(true);
+        for (Resources.Theme theme : new Resources.Theme[] { first, second }) {
+            int marker = theme == first ? 1 : 2;
+            android.util.SparseIntArray origins = (android.util.SparseIntArray) originsField.get(theme);
+            for (int i = 1; i <= 256; i++) {
+                TypedValue v = new TypedValue();
+                v.type = TypedValue.TYPE_INT_DEC;
+                v.data = marker;
+                theme.mAttrs.put(i, v);
+                origins.put(i, marker);
+            }
+        }
+        shared.setTo(first);
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 2000; i++) shared.setTo((i & 1) == 0 ? second : first);
+            } catch (Throwable t) { failure.set(t); }
+        });
+        writer.start();
+        try {
+            for (int n = 0; n < 2000; n++) {
+                snapshot.setTo(shared);
+                android.util.SparseIntArray origins = (android.util.SparseIntArray) originsField.get(snapshot);
+                int marker = snapshot.mAttrs.get(1).data;
+                for (int i = 1; i <= 256; i++)
+                    check(snapshot.mAttrs.get(i).data == marker && origins.get(i) == marker,
+                            "theme copy must retain one coherent set of values and origins");
+            }
+        } finally {
+            writer.join();
+        }
+        if (failure.get() != null) throw new AssertionError("theme writer failed", failure.get());
+    }
+
     public static void main(String[] args) throws Exception {
         boolean baseline = args.length != 0 && "baseline".equals(args[0]);
         CountingResources resources = new CountingResources();
@@ -118,6 +157,7 @@ public final class ResourcesThemeColorCacheTest {
             check(hasCache, "optimized source must contain the themed color cache");
             resources.xmlLoads = 0;
             runCached(resources, impl, value, theme, color);
+            testThemeSnapshots(resources);
         }
     }
 }

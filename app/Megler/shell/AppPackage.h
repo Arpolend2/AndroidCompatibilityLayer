@@ -33,11 +33,22 @@ struct SingleApp {
     std::string package;
     std::string label;
     std::wstring apkFolder;    // the folder with app.apk and its report (in the shared folder; in the install folder before 645)
+    std::wstring arm64Root;    // shared Android files for translated Java apps
     std::wstring androidRoot;  // Android's libcore and framework, in the shared folder
     std::wstring megler;       // the package family name of the Megler that made it; empty in a package made before Megler wrote it
+    std::string gles;          // what its Graphics were when it was made (shell/Graphics.h): "mesa", Mesa's DLLs in it; "angle",
+                               // left out; empty: made by a Megler without Mesa (or before it was written)
 };
 const SingleApp& single();
 inline bool isSingleApp() { return !single().package.empty(); }
+
+/// Whether an app's Graphics can be Mesa's freedreno here (shell/Graphics.h), and the setting is shown: Megler's own package
+/// carries Mesa (Windows 10 Mobile's ARM and ARM64 packages) and runs on a phone (the ARM64 package on a PC: not); an app's
+/// own package was made by a Megler that does (MeglerApp.ini's gles=).
+bool mesaChoosable();
+/// The Graphics `package` goes by now: "mesa" or "angle" -- its own setting, else Megler's, else the package's default
+/// (graphics::resolve); "angle" wherever Mesa cannot be chosen.
+std::string glesFor(const std::string& package);
 /// An app's own package: why its app cannot start from what Megler put in the shared folder for it -- Windows gave the package
 /// no shared folder, or its APK or Android's files are not there (or cannot be read); not for where the package and Megler
 /// are, the shared folder being one for a memory card and the phone's memory (shell/Placement.h) -- in words
@@ -62,6 +73,9 @@ inline const char* singleAppId() { return "app.apk"; }
 
 /// The publisher cache folder "shared", which every package of Megler's publisher has; empty when Windows gives none.
 std::wstring sharedFolder();
+/// Whether the shared folder still has a whole copy of the APK an app's package was made from (apks\<identity>), which an
+/// update can make the package again from when the library's APK has gone.
+bool hasKeptCopy(const std::string& androidPackage);
 /// What a package that declares `capabilities` (megler_appx_capabilities' MEGLER_APPX_CAP_*; -1, all of Megler's) is let
 /// have, in words: "the network, the pictures library, the camera".
 std::string describeCapabilities(int capabilities);
@@ -120,6 +134,7 @@ struct Made {
     std::wstring apkFolder;    // the folder of the shared folder its app's APK is in, relative to it: apks\<identity>\<token>
     std::string version;       // the package's own version, "0.1.682.0" (appPackageVersion)
     std::string error;         // set when it was not made
+    bool mesa = false;         // Mesa's freedreno is in it: its app went by it when it was made (shell/Graphics.h)
 };
 /// Makes the package of `entry` (`picked`: the APK picked where it is, which entry's path names for the core). Its APK, splits,
 /// report and icon are put in the shared folder, where the package's app reads them: a folder of their own the first time,
@@ -129,7 +144,8 @@ struct Made {
 /// storage to the shared one, its private files to the shared folder's handover\<package>, for takeHandover. `progress` is
 /// told each step. `installedVersion` is the package version of the app's package installed now, if any: a package made
 /// again by the same Megler (the app updated in it, through Aurora Store or Google Play) gets the next version of that
-/// build (appPackageVersion), as Windows refuses a package of an installed package's version with other contents.
+/// build (appPackageVersion), as Windows refuses a package of an installed package's version with other contents. Mesa's
+/// freedreno goes in only where the app goes by it now (glesFor), which is written down for the Library (shell/Graphics.h).
 Made make(const ApkEntry& entry, const std::function<void(const std::string&)>& progress, const PickedFile* picked = nullptr,
           const std::string& installedVersion = {});
 /// The version of an app's own package this Megler makes: "<major>.<minor>.<its build>.<n>", n one more than that of
@@ -152,6 +168,9 @@ struct InstallResult {
     /// What else is to be said of an install that was done: that the package could not be moved to where Megler's apps are
     /// kept (appsStorage), with what Windows said. Empty as a rule.
     std::string note;
+    /// Megler's own update not begun: the battery is low and the phone not charging (ownUpdateWaitsForPower). Nothing was
+    /// asked of Windows, and no try is written down: it is made when Megler next starts with power enough.
+    bool waitsForPower = false;
 };
 
 /// What Megler says where Windows refused it for access (InstallResult::accessDenied): that Windows does not let Megler
@@ -272,6 +291,12 @@ std::string ownPackageSuffix();
 /// (selfUpdating), and `from` says in the log where the package came from. Off the UI thread: the Pictures folder's update
 /// and GitHub's (ui/Ota.h).
 InstallResult installOwnUpdate(const std::wstring& appx, const std::wstring& certificate, const std::string& version, const std::string& from);
+/// Why Megler's own update to `version` is not to be installed now (ownUpdate::powerWaitText): the battery under
+/// ownUpdate::minimumChargePercent and the phone not charging, or the flag test-low-battery. Empty when it may be.
+std::string ownUpdateWaitsForPower(const std::string& version);
+/// Whether Megler's own update to `version` waits in Pictures\Megler for power this run (installCopiedUpdate found the battery
+/// low, or GitHub's download was kept there for it): GitHub's package of it is not downloaded again by itself (ui/Ota.cpp).
+bool updateWaitsForPower(const std::string& version);
 
 /// Megler's own update put into Pictures\Megler -- copied to the phone over USB (MTP), or downloaded with the browser and
 /// moved there (ui/Ota.h) --: the newest Megler_<version>_<ownPackageSuffix>.appx there (in the folder Megler of any of the
@@ -315,8 +340,9 @@ std::string ownUpdateRefusedText(const std::string& version, const std::string& 
 /// Megler's own update downloaded from GitHub (ui/Ota.cpp) that Windows refused for access: moved, with its certificate, from
 /// LocalState\update to Pictures\Megler, where the file manager opens it and where Megler tries it again at each start
 /// (installCopiedUpdate) -- by itself, once the phone's interop unlock is complete; and what the Library says
-/// (selfUpdateFailure) set to that. Whether it is there now. Off the UI thread.
-bool keepRefusedUpdate(const std::wstring& appx, const std::wstring& certificate, const std::string& version);
+/// (selfUpdateFailure) set to that. Whether it is there now. Off the UI thread. `why`, where it is not empty, is what the
+/// Library says instead: the update that waits for power is kept so too (InstallResult::waitsForPower).
+bool keepRefusedUpdate(const std::wstring& appx, const std::wstring& certificate, const std::string& version, const std::string& why = {});
 /// Whether Megler's last try of its update to `version` was refused for access (LocalState\update-tried-<version>): GitHub's
 /// package of it is not offered again by itself (ui/Ota.cpp), for it waits in Pictures\Megler.
 bool updateRefusedForAccess(const std::string& version);

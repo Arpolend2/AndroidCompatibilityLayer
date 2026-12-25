@@ -77,6 +77,22 @@ public final class UiActionsTest {
         check(!NativeUi.enabled());
         check(UiActions.open("{\"kind\":\"menu\"}", (action, value) -> received[0]++) == 0);
         check(Native.calls == nativeCalls);
+        id = UiActions.openWebView("{}", new UiActions.TextListener() {
+            public void onAction(int action, int value) { received[1] = action; }
+            public void onText(String payload) { text[0] = payload; }
+        });
+        check(id > 0 && Native.operation == UiActions.WEBVIEW_OPEN);
+        check(UiActions.updateWebView(id, "{}") && Native.operation == UiActions.WEBVIEW_UPDATE);
+        UiActions.deliverText(id, "android-only");
+        check("android-only".equals(text[0]));
+        UiActions.close(id);
+        check(Native.operation == UiActions.WEBVIEW_CLOSE && Native.id == id);
+        Native.accept = false;
+        check(UiActions.openWebView("{}", new UiActions.TextListener() {
+            public void onAction(int action, int value) {}
+            public void onText(String payload) {}
+        }) == 0);
+        Native.accept = true;
         Native.nativeUi = true;
         NativeUi.reset();
         check(NativeUi.enabled());

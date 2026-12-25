@@ -4,7 +4,7 @@ package android.telephony.data;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RouteSelectionDescriptor implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.data.RouteSelectionDescriptor.class);
     public static final int MAX_ROUTE_PRECEDENCE = 255;
     public static final int MAX_ROUTE_SSC_MODE = 3;
     public static final int MIN_ROUTE_PRECEDENCE = 0;
@@ -22,6 +22,6 @@ public final class RouteSelectionDescriptor implements android.os.Parcelable {
     public int getSessionType() { return (meglerProps.get("SessionType") instanceof Integer ? (Integer) meglerProps.get("SessionType") : 0); }
     public java.util.List getSliceInfo() { return (meglerProps.get("SliceInfo") != null ? (java.util.List) meglerProps.get("SliceInfo") : new java.util.ArrayList()); }
     public int getSscMode() { return (meglerProps.get("SscMode") instanceof Integer ? (Integer) meglerProps.get("SscMode") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     RouteSelectionDescriptor() { this((int) 0, (int) 0, (int) 0, (java.util.List) null, (java.util.List) null); }
 }

@@ -4,7 +4,7 @@ package android.net;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class IpPrefix implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.IpPrefix.class);
     public IpPrefix(java.lang.String p0) {}
     public IpPrefix(java.net.InetAddress p0, int p1) {}
     public IpPrefix(byte[] p0, int p1) {}
@@ -17,6 +17,6 @@ public final class IpPrefix implements android.os.Parcelable {
     public byte[] getRawAddress() { return (byte[]) meglerProps.get("RawAddress"); }
     public boolean isIPv4() { return (meglerProps.get("IPv4") instanceof Boolean ? (Boolean) meglerProps.get("IPv4") : false); }
     public boolean isIPv6() { return (meglerProps.get("IPv6") instanceof Boolean ? (Boolean) meglerProps.get("IPv6") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     IpPrefix() { this((java.lang.String) null); }
 }

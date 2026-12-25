@@ -4,7 +4,7 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ApplicationMediaCapabilities implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.ApplicationMediaCapabilities.class);
     public static android.media.ApplicationMediaCapabilities createFromXml(org.xmlpull.v1.XmlPullParser p0) { return new ApplicationMediaCapabilities(); }
     public int describeContents() { return 0; }
     public java.util.List getSupportedHdrTypes() { return (meglerProps.get("SupportedHdrTypes") != null ? (java.util.List) meglerProps.get("SupportedHdrTypes") : new java.util.ArrayList()); }
@@ -15,7 +15,7 @@ public final class ApplicationMediaCapabilities implements android.os.Parcelable
     public boolean isHdrTypeSupported(java.lang.String p0) { return false; }
     public boolean isSlowMotionSupported() { return (meglerProps.get("SlowMotionSupported") instanceof Boolean ? (Boolean) meglerProps.get("SlowMotionSupported") : false); }
     public boolean isVideoMimeTypeSupported(java.lang.String p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ApplicationMediaCapabilities() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

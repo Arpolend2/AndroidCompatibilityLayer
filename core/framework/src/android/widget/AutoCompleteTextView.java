@@ -25,9 +25,15 @@ public class AutoCompleteTextView extends EditText implements Filter.FilterListe
     public AutoCompleteTextView(Context c) { this(c, null); }
     public AutoCompleteTextView(Context c, AttributeSet a) { this(c, a, android.R.attr.autoCompleteTextViewStyle); }
     public AutoCompleteTextView(Context c, AttributeSet a, int s) { this(c, a, s, 0); }
-    public AutoCompleteTextView(Context c, AttributeSet attrs, int s, int r) {
+    public AutoCompleteTextView(Context c, AttributeSet attrs, int s, int r) { this(c, attrs, s, r, null); }
+    /*
+     * Android 7's: the drop-down's own theme (the popupTheme of an AppCompat toolbar's field). Instagram's composer
+     * (ComposerAutoCompleteTextView, the field of every Direct thread) calls it from its constructor, and the app ended on a
+     * NoSuchMethodError at each opening of the messages (0.1.0.826). The drop-down is made in a context of that theme.
+     */
+    public AutoCompleteTextView(Context c, AttributeSet attrs, int s, int r, android.content.res.Resources.Theme popupTheme) {
         super(c, attrs, s, r);
-        mPopup = new ListPopupWindow(c, attrs, s, r);
+        mPopup = new ListPopupWindow(popupTheme != null ? new android.view.ContextThemeWrapper(c, popupTheme) : c, attrs, s, r);
         mPopup.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         mPopup.setPromptPosition(ListPopupWindow.POSITION_PROMPT_BELOW);
         TypedArray a = c.obtainStyledAttributes(attrs, megler.S.AutoCompleteTextView, s, r);

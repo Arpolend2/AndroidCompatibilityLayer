@@ -1,12 +1,29 @@
 #ifndef ANDROID_COMPATIBILITY_LAYER_SHARED_RUNTIME_H
 #define ANDROID_COMPATIBILITY_LAYER_SHARED_RUNTIME_H
 
+#include "shared_package_root.h"
+
 #include <QDir>
 #include <QFile>
 #include <QRegularExpression>
 
 namespace SharedRuntime {
-inline QString location() { return QStringLiteral("appmanager/android-runtime"); }
+inline QString packageRoot()
+{
+    std::string error;
+    const std::string root = SharedPackageRoot::current(&error);
+    if (root.empty()) {
+        qWarning("Shared Android runtime: %s", error.c_str());
+        return {};
+    }
+    return QString::fromStdString(root);
+}
+
+inline QString root()
+{
+    const QString package = packageRoot();
+    return package.isEmpty() ? QString() : QDir(package).filePath(QStringLiteral("android-runtime"));
+}
 
 inline bool validVersion(const QString &version)
 {

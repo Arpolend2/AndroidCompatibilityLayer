@@ -4,7 +4,7 @@ package android.net.nsd;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class NsdServiceInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.nsd.NsdServiceInfo.class);
     public NsdServiceInfo() {}
     public NsdServiceInfo(android.net.nsd.NsdServiceInfo p0) {}
     public NsdServiceInfo(java.lang.String p0, java.lang.String p1) {}
@@ -37,5 +37,5 @@ public final class NsdServiceInfo implements android.os.Parcelable {
     public void setServiceType(java.lang.String p0) { meglerProps.put("ServiceType", p0); }
     public void setSubtypes(java.util.Set p0) { meglerProps.put("Subtypes", p0); }
     public void setTxtRecords(byte[] p0) { meglerProps.put("TxtRecords", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

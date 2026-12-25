@@ -4,12 +4,12 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Session2CommandGroup implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.Session2CommandGroup.class);
     public int describeContents() { return 0; }
     public java.util.Set getCommands() { return (meglerProps.get("Commands") != null ? (java.util.Set) meglerProps.get("Commands") : new java.util.HashSet()); }
     public boolean hasCommand(int p0) { return false; }
     public boolean hasCommand(android.media.Session2Command p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected Session2CommandGroup() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

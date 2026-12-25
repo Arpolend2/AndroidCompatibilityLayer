@@ -199,10 +199,17 @@ static void method_parameter_types(mg_jcall *c)
  * signal gets through, since the thread that holds the lock is in guest code.
  * (The few bytes are never freed: a thread may be waiting on them when the
  * object itself goes.)
+ *
+ * Taken in turn (a ticket lock): a thread that calls through a proxy over and
+ * over leaves it and takes it again in the same breath, and a waiter woken by
+ * the leave (here a disable) found it taken again each time -- for ever on QNX,
+ * whose woken thread is not on a core before the caller is back. With tickets
+ * the disable is next once it has asked.
  */
 typedef struct proxy_state {
-    volatile i32 busy;                 /* 1 while a thread is inside */
-    u32 owner;                         /* that thread */
+    volatile i32 next;                 /* the ticket the next thread to ask takes */
+    volatile i32 serving;              /* the ticket whose thread is inside */
+    volatile u32 owner;                /* that thread, 0 when none is */
     int depth;
 } proxy_state;
 
@@ -210,12 +217,14 @@ static proxy_state *proxy_enter(mg_jobj *proxy)
 {
     proxy_state *s = (proxy_state *)proxy->native;
     u32 me = mg_thread_self_id();
+    i32 mine, seen;
     if (!s) return NULL;
-    if (s->busy && s->owner == me) {
+    if (s->owner == me) {
         s->depth++;
         return s;
     }
-    while (mg_atomic_cas(&s->busy, 0, 1) != 0) mg_gwait(&s->busy, 1, 2000000ull);
+    mine = mg_atomic_add(&s->next, 1) - 1;
+    while ((seen = s->serving) != mine) mg_gwait_as(&s->serving, seen, 2000000ull, "a Java proxy of the layer's (another thread calls it)");
     s->owner = me;
     s->depth = 1;
     return s;
@@ -225,8 +234,8 @@ static void proxy_leave(proxy_state *s)
 {
     if (!s || --s->depth) return;
     s->owner = 0;
-    mg_atomic_cas(&s->busy, 1, 0);
-    mg_futex_wake(&s->busy, true);
+    mg_atomic_add(&s->serving, 1);
+    mg_futex_wake(&s->serving, true);
 }
 
 static void bridge_new_proxy(mg_jcall *c)
@@ -330,7 +339,7 @@ typedef struct handler {
 
 static MG_THREAD_LOCAL looper *t_looper;
 static looper *g_main, *g_loopers;
-static mg_lock g_loop_lock = MG_LOCK_INIT;
+static mg_lock g_loop_lock = MG_LOCK_NAMED("the ALoopers' lock");
 
 static MG_HOSTCB void looper_thread(void *arg);
 
@@ -474,7 +483,7 @@ static MG_HOSTCB void looper_thread(void *arg)
         }
         /* Until the queue changes, the next event is due, or a signal has been handled (the collector's stop is one); with a native looper, 8 ms at most. */
         if (native && (wait <= 0 || wait > 8000000)) wait = 8000000;
-        mg_gwait(&l->seq, seq, wait > 0 ? (u64)wait : 0);
+        mg_gwait_as(&l->seq, seq, wait > 0 ? (u64)wait : 0, "a looper's wait for its next event (the layer's ALooper)");
     }
     mg_atomic_xchg(&l->ended, 1);
     mg_futex_wake(&l->ended, true);
@@ -602,7 +611,7 @@ static void HT_join(mg_jcall *c)
                 mg_warn("looper: join has waited three seconds for '%s' to end, and waits on; its loop %s", l->name,
                         l->quit ? "was told to quit and is still in a handler" : "is busy and has not been told to quit");
         }
-        mg_gwait(&l->ended, 0, 5000000ull);
+        mg_gwait_as(&l->ended, 0, 5000000ull, "a looper's end (the layer's ALooper)");
     }
 }
 

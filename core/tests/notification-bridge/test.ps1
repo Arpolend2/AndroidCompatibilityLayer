@@ -16,19 +16,19 @@ New-Item -ItemType Directory -Path $system | Out-Null
     "$PSScriptRoot\megler\Native.java" `
     "$PSScriptRoot\..\..\framework\src\android\app\Notification.java" `
     "$PSScriptRoot\..\..\framework\src\android\app\Service.java" `
-    "$PSScriptRoot\..\..\framework\src\android\app\NotificationManager.java" `
+    "$PSScriptRoot\..\..\framework-overlay\android\app\NotificationManager.java" `
     "$PSScriptRoot\..\..\framework-overlay\megler\Services.java"
 if ($LASTEXITCODE -ne 0) { throw 'System service compilation failed.' }
-& $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$system;$FrameworkClasses" -d $Output `
+& $javac -nowarn -source 8 -target 8 -encoding UTF-8 -cp "$system;$FrameworkClasses;$FrameworkStubs" -d $Output `
     "$PSScriptRoot\megler\Native.java" "$PSScriptRoot\megler\Manifest.java" `
     "$PSScriptRoot\megler\Permissions.java" "$PSScriptRoot\NotificationBridgeTest.java" `
     "$PSScriptRoot\megler\MicroG.java" "$PSScriptRoot\megler\AppRunner.java" `
     "$PSScriptRoot\ForegroundServiceTest.java" `
     "$PSScriptRoot\SystemServiceDestroyTest.java"
 if ($LASTEXITCODE -ne 0) { throw 'Notification test compilation failed.' }
-& $java -cp "$Output;$system;$FrameworkClasses" NotificationBridgeTest
+& $java -cp "$Output;$system;$FrameworkClasses;$FrameworkStubs" NotificationBridgeTest
 if ($LASTEXITCODE -ne 0) { throw 'Notification test failed.' }
-& $java -cp "$Output;$system;$FrameworkClasses" ForegroundServiceTest
+& $java -cp "$Output;$system;$FrameworkClasses;$FrameworkStubs" ForegroundServiceTest
 if ($LASTEXITCODE -ne 0) { throw 'Foreground service notification test failed.' }
-& $java -cp "$Output;$system;$FrameworkClasses" SystemServiceDestroyTest
+& $java -cp "$Output;$system;$FrameworkClasses;$FrameworkStubs" SystemServiceDestroyTest
 if ($LASTEXITCODE -ne 0) { throw 'System service destruction test failed.' }

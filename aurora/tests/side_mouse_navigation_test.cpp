@@ -81,15 +81,15 @@ int main(int argc, char **argv)
     click(Qt::BackButton);
     check(eval("section === 0 && sectionChanges === 2").toBool(), "back boundary failed");
     for (int i = 0; i != 5; ++i) click(Qt::ForwardButton);
-    check(eval("section === 3 && sectionChanges === 5").toBool(), "forward boundary failed");
+    check(eval("section === 2 && sectionChanges === 4").toBool(), "forward boundary failed");
 
     eval("stack.currentPage = page; stack.previous = launcher; stack.next = null");
     click(Qt::BackButton);
-    check(eval("stack.currentPage === launcher && stack.backCount === 1 && section === 3").toBool(),
+    check(eval("stack.currentPage === launcher && stack.backCount === 1 && section === 2").toBool(),
           "back did not navigate the page stack");
     eval("stack.next = page");
     click(Qt::ForwardButton);
-    check(eval("stack.currentPage === page && stack.forwardCount === 1 && section === 3").toBool(),
+    check(eval("stack.currentPage === page && stack.forwardCount === 1 && section === 2").toBool(),
           "forward did not navigate an attached page");
     eval("stack.currentPage = dialog; stack.next = page");
     click(Qt::ForwardButton);
@@ -105,13 +105,14 @@ int main(int argc, char **argv)
     eval("blocked = false; stack.busy = true");
     click(Qt::ForwardButton);
     check(eval("section === 1").toBool(), "navigation ignored a busy stack");
-    eval("stack.busy = false");
+    eval("stack.busy = false; section = 0");
 
     mouse(QEvent::MouseButtonPress, Qt::ForwardButton, Qt::ForwardButton);
+    check(eval("section === 1").toBool(), "first forward press failed");
     QEvent deactivate(QEvent::WindowDeactivate);
     QCoreApplication::sendEvent(&view, &deactivate);
     mouse(QEvent::MouseButtonPress, Qt::ForwardButton, Qt::ForwardButton);
     mouse(QEvent::MouseButtonRelease, Qt::ForwardButton, Qt::NoButton);
-    check(eval("section === 3").toBool(), "deactivation did not reset held side buttons");
+    check(eval("section === 2").toBool(), "deactivation did not reset held side buttons");
     return failed ? 1 : 0;
 }

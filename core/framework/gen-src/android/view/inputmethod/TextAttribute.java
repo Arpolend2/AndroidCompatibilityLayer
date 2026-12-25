@@ -4,11 +4,11 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextAttribute implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.TextAttribute.class);
     public int describeContents() { return 0; }
     public android.os.PersistableBundle getExtras() { return (android.os.PersistableBundle) meglerProps.get("Extras"); }
     public java.util.List getTextConversionSuggestions() { return (meglerProps.get("TextConversionSuggestions") != null ? (java.util.List) meglerProps.get("TextConversionSuggestions") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextAttribute() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

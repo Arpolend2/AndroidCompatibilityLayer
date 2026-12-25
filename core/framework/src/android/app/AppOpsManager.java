@@ -563,7 +563,7 @@ public class AppOpsManager {
     }
     public static final class AttributedHistoricalOps implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.AttributedHistoricalOps.class);
         public AttributedHistoricalOps(java.lang.String p0) {}
         public AttributedHistoricalOps(java.lang.String p0, android.util.ArrayMap p1) {}
         public int describeContents() { return 0; }
@@ -571,12 +571,12 @@ public class AppOpsManager {
         public android.app.AppOpsManager.HistoricalOp getOpAt(int p0) { return null; }
         public int getOpCount() { return (meglerProps.get("OpCount") instanceof Integer ? (Integer) meglerProps.get("OpCount") : 0); }
         public java.lang.String getTag() { return (java.lang.String) meglerProps.get("Tag"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         AttributedHistoricalOps() { this((java.lang.String) null); }
     }
     public static final class AttributedOpEntry implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.AttributedOpEntry.class);
         public AttributedOpEntry(int p0, boolean p1, android.util.LongSparseArray p2, android.util.LongSparseArray p3) {}
         public android.util.ArraySet collectKeys() { return null; }
         public int describeContents() { return 0; }
@@ -597,12 +597,12 @@ public class AppOpsManager {
         public long getLastRejectTime(int p0) { return 0L; }
         public long getLastRejectTime(int p0, int p1, int p2) { return 0L; }
         public boolean isRunning() { return (meglerProps.get("Running") instanceof Boolean ? (Boolean) meglerProps.get("Running") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         AttributedOpEntry() { this((int) 0, (boolean) false, (android.util.LongSparseArray) null, (android.util.LongSparseArray) null); }
     }
     public static final class HistoricalOp implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.HistoricalOp.class);
         public HistoricalOp(int p0) {}
         public android.util.LongSparseArray collectKeys() { return null; }
         public int describeContents() { return 0; }
@@ -622,12 +622,12 @@ public class AppOpsManager {
         public int getOpCode() { return (meglerProps.get("OpCode") instanceof Integer ? (Integer) meglerProps.get("OpCode") : 0); }
         public java.lang.String getOpName() { return (java.lang.String) meglerProps.get("OpName"); }
         public long getRejectCount(int p0, int p1, int p2) { return 0L; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         HistoricalOp() { this((int) 0); }
     }
     public static final class HistoricalOps implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.HistoricalOps.class);
         public HistoricalOps(long p0, long p1) {}
         public HistoricalOps(android.app.AppOpsManager.HistoricalOps p0) {}
         public static double round(double p0) { return 0d; }
@@ -654,7 +654,7 @@ public class AppOpsManager {
         public void setEndTime(long p0) { meglerProps.put("EndTime", Long.valueOf(p0)); }
         public android.app.AppOpsManager.HistoricalOps spliceFromBeginning(double p0) { return this; }
         public android.app.AppOpsManager.HistoricalOps spliceFromEnd(double p0) { return this; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         HistoricalOps() { this((android.app.AppOpsManager.HistoricalOps) null); }
     }
     public static final class HistoricalOpsRequest {
@@ -682,7 +682,7 @@ public class AppOpsManager {
     }
     public static final class HistoricalPackageOps implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.HistoricalPackageOps.class);
         public HistoricalPackageOps(java.lang.String p0) {}
         public int describeContents() { return 0; }
         public android.app.AppOpsManager.AttributedHistoricalOps getAttributedOps(java.lang.String p0) { return null; }
@@ -692,24 +692,24 @@ public class AppOpsManager {
         public android.app.AppOpsManager.HistoricalOp getOpAt(int p0) { return null; }
         public int getOpCount() { return (meglerProps.get("OpCount") instanceof Integer ? (Integer) meglerProps.get("OpCount") : 0); }
         public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         HistoricalPackageOps() { this((java.lang.String) null); }
     }
     public static final class HistoricalUidOps implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.HistoricalUidOps.class);
         public HistoricalUidOps(int p0) {}
         public int describeContents() { return 0; }
         public int getPackageCount() { return (meglerProps.get("PackageCount") instanceof Integer ? (Integer) meglerProps.get("PackageCount") : 0); }
         public android.app.AppOpsManager.HistoricalPackageOps getPackageOps(java.lang.String p0) { return null; }
         public android.app.AppOpsManager.HistoricalPackageOps getPackageOpsAt(int p0) { return null; }
         public int getUid() { return (meglerProps.get("Uid") instanceof Integer ? (Integer) meglerProps.get("Uid") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         HistoricalUidOps() { this((int) 0); }
     }
     public static final class NoteOpEvent implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.NoteOpEvent.class);
         public NoteOpEvent(long p0, long p1, android.app.AppOpsManager.OpEventProxyInfo p2) {}
         public NoteOpEvent(android.app.AppOpsManager.NoteOpEvent p0) {}
         public int describeContents() { return 0; }
@@ -717,12 +717,12 @@ public class AppOpsManager {
         public long getNoteTime() { return (meglerProps.get("NoteTime") instanceof Long ? (Long) meglerProps.get("NoteTime") : 0L); }
         public android.app.AppOpsManager.OpEventProxyInfo getProxy() { return (android.app.AppOpsManager.OpEventProxyInfo) meglerProps.get("Proxy"); }
         public void reinit(long p0, long p1, android.app.AppOpsManager.OpEventProxyInfo p2, android.util.Pools.Pool p3) {}
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         NoteOpEvent() { this((android.app.AppOpsManager.NoteOpEvent) null); }
     }
     public static final class NotedOp implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.NotedOp.class);
         public NotedOp(int p0, int p1, java.lang.String p2, java.lang.String p3, int p4, java.lang.String p5, boolean p6, boolean p7) {}
         public int describeContents() { return 0; }
         public java.lang.String getAttributionTag() { return (java.lang.String) meglerProps.get("AttributionTag"); }
@@ -733,7 +733,7 @@ public class AppOpsManager {
         public boolean getShouldCollectMessage() { return (meglerProps.get("ShouldCollectMessage") instanceof Boolean ? (Boolean) meglerProps.get("ShouldCollectMessage") : false); }
         public int getUid() { return (meglerProps.get("Uid") instanceof Integer ? (Integer) meglerProps.get("Uid") : 0); }
         public int getVirtualDeviceId() { return (meglerProps.get("VirtualDeviceId") instanceof Integer ? (Integer) meglerProps.get("VirtualDeviceId") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         NotedOp() { this((int) 0, (int) 0, (java.lang.String) null, (java.lang.String) null, (int) 0, (java.lang.String) null, (boolean) false, (boolean) false); }
     }
     public interface OnOpActiveChangedInternalListener extends android.app.AppOpsManager.OnOpActiveChangedListener {
@@ -779,7 +779,7 @@ public class AppOpsManager {
     }
     public static final class OpEntry implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.OpEntry.class);
         public OpEntry(int p0, int p1, java.util.Map p2) {}
         public int describeContents() { return 0; }
         public java.util.Map getAttributedOpEntries() { return (meglerProps.get("AttributedOpEntries") != null ? (java.util.Map) meglerProps.get("AttributedOpEntries") : new java.util.HashMap()); }
@@ -810,12 +810,12 @@ public class AppOpsManager {
         public long getRejectTime() { return (meglerProps.get("RejectTime") instanceof Long ? (Long) meglerProps.get("RejectTime") : 0L); }
         public long getTime() { return (meglerProps.get("Time") instanceof Long ? (Long) meglerProps.get("Time") : 0L); }
         public boolean isRunning() { return (meglerProps.get("Running") instanceof Boolean ? (Boolean) meglerProps.get("Running") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         OpEntry() { this((int) 0, (int) 0, (java.util.Map) null); }
     }
     public static final class OpEventProxyInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.OpEventProxyInfo.class);
         public OpEventProxyInfo(int p0, java.lang.String p1, java.lang.String p2) {}
         public OpEventProxyInfo(int p0, java.lang.String p1, java.lang.String p2, java.lang.String p3) {}
         public OpEventProxyInfo(android.app.AppOpsManager.OpEventProxyInfo p0) {}
@@ -825,18 +825,18 @@ public class AppOpsManager {
         public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
         public int getUid() { return (meglerProps.get("Uid") instanceof Integer ? (Integer) meglerProps.get("Uid") : 0); }
         public void reinit(int p0, java.lang.String p1, java.lang.String p2, java.lang.String p3) {}
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         OpEventProxyInfo() { this((android.app.AppOpsManager.OpEventProxyInfo) null); }
     }
     public static final class PackageOps implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.AppOpsManager.PackageOps.class);
         public PackageOps(java.lang.String p0, int p1, java.util.List p2) {}
         public int describeContents() { return 0; }
         public java.util.List getOps() { return (meglerProps.get("Ops") != null ? (java.util.List) meglerProps.get("Ops") : new java.util.ArrayList()); }
         public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
         public int getUid() { return (meglerProps.get("Uid") instanceof Integer ? (Integer) meglerProps.get("Uid") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         PackageOps() { this((java.lang.String) null, (int) 0, (java.util.List) null); }
     }
     public static class PausedNotedAppOpsCollection {

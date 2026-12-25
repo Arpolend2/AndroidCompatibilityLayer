@@ -8,9 +8,12 @@ import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -32,7 +35,15 @@ import android.widget.ScrollView;
  * Above them, two ImageViews with padding whose picture draws all over the view: one as LottieAnimationView is (an
  * AppCompatImageView, cropToPadding not set), whose padding the picture is drawn in, and one with cropToPadding.
  *
- * F12 scrolls the screen to the bottom, and the app says where the cards are then. Pixels in pixels: the test runs at 160 dpi.
+ * F12 scrolls the screen to the bottom, and the app says where the cards are then. F11 has it say where the ScrollView is
+ * scrolled to and whether Shift was held: a keyboard's key with its meta state, and a mouse's wheel turned over the list
+ * between two of them. And the top part says what a mouse hovering over it did (the first of each action). Pixels in
+ * pixels: the test runs at 160 dpi.
+ *
+ * And the input devices as Android has them (issues #84, #91, #94): the devices that come and go (an InputManager listener),
+ * every other key with its device, source, repeat count, meta state and whether it is a fallback (dispatchKeyEvent), a game
+ * controller's axes (onGenericMotionEvent), and a mouse's presses over the top part, their buttons and the button pressed
+ * (a touch listener and a generic one there).
  */
 public class Main extends Activity {
     static final int PAGE = 0xFF0A1014, TOP = 0xFF2060C0, CARD_A = 0xFF604080, CARD_B_FIRST = 0xFF808080, CARD_B = 0xFF406080, BUTTON = 0xFF21C063,
@@ -122,6 +133,29 @@ public class Main extends Activity {
         at.setMargins(20 + IMAGE + 20, 200, 0, 0);
         top.addView(cropped, at);
         column.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, VIEWPORT));
+        final boolean[] hovered = new boolean[16];
+        top.setOnHoverListener((v, e) -> {
+            int a = e.getActionMasked();
+            if (a < hovered.length && !hovered[a]) {
+                hovered[a] = true;
+                say("hover action=" + a + " mouse=" + (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE));
+            }
+            return true;
+        });
+        final java.util.HashSet<String> touched = new java.util.HashSet<>();
+        top.setOnTouchListener((v, e) -> {
+            String line = "touch action=" + e.getActionMasked() + " mouse=" + e.isFromSource(InputDevice.SOURCE_MOUSE) + " tool=" + e.getToolType(0)
+                + " buttons=" + e.getButtonState();
+            if (touched.add(line)) say(line);
+            return true;
+        });
+        top.setOnGenericMotionListener((v, e) -> {
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_BUTTON_PRESS || a == MotionEvent.ACTION_BUTTON_RELEASE)
+                say("button " + (a == MotionEvent.ACTION_BUTTON_PRESS ? "press" : "release") + " " + e.getActionButton() + " state=" + e.getButtonState()
+                    + " mouse=" + e.isFromSource(InputDevice.SOURCE_MOUSE));
+            return false;
+        });
         LinearLayout row = new LinearLayout(this);
         cardA = card(CARD_A);
         cardB = card(CARD_B_FIRST);
@@ -142,6 +176,18 @@ public class Main extends Activity {
         scroll.addView(column);
         root.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, VIEWPORT));
         setContentView(root);
+        InputManager im = (InputManager) getSystemService(INPUT_SERVICE);
+        im.registerInputDeviceListener(new InputManager.InputDeviceListener() {
+            @Override public void onInputDeviceAdded(int id) {
+                InputDevice d = InputDevice.getDevice(id);
+                say("device added id=" + id + " gamepad=" + d.supportsSource(InputDevice.SOURCE_GAMEPAD) + " joystick="
+                    + d.supportsSource(InputDevice.SOURCE_JOYSTICK) + " name=" + d.getName() + " vendor=" + Integer.toHexString(d.getVendorId())
+                    + " controller=" + d.getControllerNumber() + " x=" + (d.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null)
+                    + " hasA=" + d.hasKeys(KeyEvent.KEYCODE_BUTTON_A)[0]);
+            }
+            @Override public void onInputDeviceRemoved(int id) { say("device removed id=" + id + " listed=" + (InputDevice.getDevice(id) != null)); }
+            @Override public void onInputDeviceChanged(int id) { say("device changed id=" + id); }
+        }, null);
         // WhatsApp's way: once laid out, the content found taller than its ScrollView, the card at the bottom raised and given a
         // plain colour -- after the layout, before the first frame.
         scroll.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
@@ -175,7 +221,33 @@ public class Main extends Activity {
             scroll.post(() -> say("scrolled y=" + scroll.getScrollY() + " range=" + range + " a=" + place(cardA) + " b=" + place(cardB)));
             return true;
         }
+        if (keyCode == KeyEvent.KEYCODE_F11) {
+            say("key F11 shift=" + event.isShiftPressed() + " y=" + scroll.getScrollY());
+            return true;
+        }
         return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int c = e.getKeyCode();
+        if (c != KeyEvent.KEYCODE_F11 && c != KeyEvent.KEYCODE_F12)
+            say("key " + KeyEvent.keyCodeToString(c).substring(8) + " down=" + (e.getAction() == KeyEvent.ACTION_DOWN) + " repeat=" + e.getRepeatCount()
+                + " longpress=" + e.isLongPress() + " device=" + e.getDeviceId() + " source=0x" + Integer.toHexString(e.getSource()) + " fallback="
+                + ((e.getFlags() & KeyEvent.FLAG_FALLBACK) != 0) + " ctrl=" + e.hasModifiers(KeyEvent.META_CTRL_ON));
+        return super.dispatchKeyEvent(e);
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent e) {
+        if (e.isFromSource(InputDevice.SOURCE_JOYSTICK)) {
+            say("joystick device=" + e.getDeviceId() + " x=" + e.getAxisValue(MotionEvent.AXIS_X) + " y=" + e.getAxisValue(MotionEvent.AXIS_Y)
+                + " z=" + e.getAxisValue(MotionEvent.AXIS_Z) + " rz=" + e.getAxisValue(MotionEvent.AXIS_RZ) + " lt=" + e.getAxisValue(MotionEvent.AXIS_LTRIGGER)
+                + " brake=" + e.getAxisValue(MotionEvent.AXIS_BRAKE) + " rt=" + e.getAxisValue(MotionEvent.AXIS_RTRIGGER) + " hatx="
+                + e.getAxisValue(MotionEvent.AXIS_HAT_X) + " haty=" + e.getAxisValue(MotionEvent.AXIS_HAT_Y));
+            return true;
+        }
+        return super.onGenericMotionEvent(e);
     }
 
     @Override

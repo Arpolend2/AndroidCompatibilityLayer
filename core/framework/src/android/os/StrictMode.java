@@ -159,7 +159,7 @@ public final class StrictMode {
     }
     public static final class ViolationInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.StrictMode.ViolationInfo.class);
         public java.lang.String broadcastIntentAction;
         public int durationMillis;
         public int numAnimationsRunning;
@@ -174,7 +174,7 @@ public final class StrictMode {
         public java.lang.String getStackTrace() { return (java.lang.String) meglerProps.get("StackTrace"); }
         public java.lang.Class getViolationClass() { return (java.lang.Class) meglerProps.get("ViolationClass"); }
         public java.lang.String getViolationDetails() { return (java.lang.String) meglerProps.get("ViolationDetails"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         ViolationInfo() { this((android.os.Parcel) null); }
     }
     public interface ViolationLogger {

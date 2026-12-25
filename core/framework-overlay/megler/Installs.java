@@ -30,8 +30,16 @@
 // through PackageManager.deletePackage, with an IPackageDeleteObserver of its own (deleteObserved), which is told
 // packageDeleted as Android tells it: DELETE_SUCCEEDED, DELETE_FAILED_ABORTED for the user's no.
 //
-// Open sessions are kept in private app data. A committed session's files and handed APK copies left by a previous
-// run are discarded, not submitted again.
+// A session not yet committed outlives the process that made it, as Android's do (they are the system's, not the app's): its
+// folder keeps what it is (RECORD), and the next run of the app has it again (restore) -- getMySessions lists it,
+// getSessionInfo and openSession find it, its files written are there -- until it is committed or abandoned, or three days
+// pass, as Android keeps one. The folders are in the app's data folder (.megler-sessions), not its cache, which "Clear
+// cache" empties: Android keeps an app's sessions apart from it. Google Play makes a session at the start of a download and goes on with it when it starts
+// anew; Windows ended it while it was out of sight, and it found its session "closed", failed the install (status 5426, "No
+// open Session ... was found") and with it TikTok Lite's feature module (issue #6).
+//
+// What a run leaves when its process ends before a session's outcome -- a committed session's files, a handed APK's copy, and
+// the sessions earlier versions kept in the cache -- the next run removes at its start (sweep).
 package megler;
 
 import android.content.Context;
@@ -98,6 +106,10 @@ public final class Installs {
                 done.done(1, "Another installation is in progress");
                 return;
             }
+            if (!Native.installActivityBegin()) {
+                done.done(1, "The installer is shutting down");
+                return;
+            }
             sIntentActive = true;
         }
         new Thread(() -> {
@@ -136,6 +148,7 @@ public final class Installs {
             } finally {
                 if (copy != null && !copy.delete()) android.util.Log.w("Megler", "install: could not remove temporary APK");
                 synchronized (Installs.class) { sIntentActive = false; }
+                Native.installActivityEnd();
             }
         }, "Megler install intent").start();
     }
@@ -147,7 +160,7 @@ public final class Installs {
             if (installed) {
                 PhoneApps.App app = PhoneApps.find(pkg);
                 if (app != null && (app.versionCode & 0xffffffffL) == version) {
-                    done.done(0, "The APK was added to the manager library");
+                    completeAcknowledged(name, done, 0, "The APK was added to the manager library");
                     return;
                 }
             }
@@ -159,7 +172,7 @@ public final class Installs {
                 int code = "installed".equals(what) ? 0 : "declined".equals(what) ? 3 :
                            "incompatible".equals(what) ? 7 : 1;
                 if (code != 0 || pkg == null) {
-                    done.done(code, why);
+                    completeAcknowledged(name, done, code, why);
                     return;
                 }
                 installed = true;
@@ -171,7 +184,16 @@ public final class Installs {
                 break;
             }
         }
-        done.done(1, "Megler did not return an installation result");
+        completeAcknowledged(name, done, 1, "Megler did not return an installation result");
+    }
+
+    private static void completeAcknowledged(String name, Installed done, int code, String message) {
+        done.done(code, message);
+        boolean posted = new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            if (!Native.acknowledgeInstall(name))
+                android.util.Log.w("Megler", "install: could not acknowledge the result");
+        });
+        if (!posted) android.util.Log.w("Megler", "install: could not schedule result acknowledgement");
     }
 
     /** Whether `i` asks to uninstall an app (package:<name>), and no activity of the app's own is named for it. */
@@ -256,7 +278,9 @@ public final class Installs {
         final boolean inherit;
         final long createdAt;
         boolean committed;
+        boolean activityTracked;
         private int openHandles;
+        boolean preapproval;
         /*
          * The names the app wrote its files under (openWrite), and the file each is in the folder: getNames gives the names
          * back as they were written, as Android's does. Play Store checks them against the artifacts it wrote
@@ -272,11 +296,13 @@ public final class Installs {
             this.createdAt = createdAt;
         }
         public int id() { return id; }
-        public String packageName() { return packageName; }
         public boolean inherit() { return inherit; }
+        public String packageName() { return packageName; }
         public long createdAt() { return createdAt; }
         public synchronized boolean committed() { return committed; }
         public synchronized boolean active() { return openHandles != 0 || committed; }
+        public synchronized void opened() { open(); }
+        public synchronized void closed() { close(); }
         private synchronized void open() { openHandles++; }
         public synchronized void close() {
             if (openHandles == 0) throw new IllegalStateException("No open handle for session " + id);
@@ -458,28 +484,38 @@ public final class Installs {
         if (s == null) throw new SecurityException("no session " + id);
         if (s.committed()) throw new IllegalStateException("Session " + id + " is already committed");
         String file = sessionFileName(name);
+        boolean newlyTracked = !s.activityTracked;
+        if (newlyTracked) {
+            if (!Native.installActivityBegin()) throw new IOException("The installer is shutting down");
+            s.activityTracked = true;
+        }
         File path = new File(s.dir, file);
-        synchronized (s.written) {
-            boolean known = s.written.containsKey(name);
-            if ((!known && s.written.containsValue(file)) || Files.isSymbolicLink(path.toPath()))
-                throw new IOException("Invalid or conflicting session file " + name);
-            FileOutputStream stream = new FileOutputStream(path);
-            if (!known) {
-                s.written.put(name, file);
-                try {
-                    saveSession(s);
-                } catch (IOException e) {
-                    s.written.remove(name);
+        try {
+            synchronized (s.written) {
+                boolean known = s.written.containsKey(name);
+                if ((!known && s.written.containsValue(file)) || Files.isSymbolicLink(path.toPath()))
+                    throw new IOException("Invalid or conflicting session file " + name);
+                FileOutputStream stream = new FileOutputStream(path);
+                if (!known) {
+                    s.written.put(name, file);
                     try {
-                        stream.close();
-                    } catch (IOException closeError) {
-                        e.addSuppressed(closeError);
+                        saveSession(s);
+                    } catch (IOException e) {
+                        s.written.remove(name);
+                        try {
+                            stream.close();
+                        } catch (IOException closeError) {
+                            e.addSuppressed(closeError);
+                        }
+                        if (!path.delete()) android.util.Log.w("Megler", "install: could not roll back session file");
+                        throw e;
                     }
-                    if (!path.delete()) android.util.Log.w("Megler", "install: could not roll back session file");
-                    throw e;
                 }
+                return stream;
             }
-            return stream;
+        } catch (IOException | RuntimeException e) {
+            if (newlyTracked) endSessionActivity(s);
+            throw e;
         }
     }
 
@@ -510,9 +546,17 @@ public final class Installs {
             if (s == null) return;
             synchronized (s) {
                 if (s.committed) return;
+                if (!s.activityTracked) {
+                    if (!Native.installActivityBegin()) {
+                        tell(status, id, s.packageName, PackageInstaller.STATUS_FAILURE, "The installer is shutting down");
+                        return;
+                    }
+                    s.activityTracked = true;
+                }
                 if (!record(s).delete()) {
                     android.util.Log.w("Megler", "install: could not seal session " + id);
                     tell(status, id, s.packageName, PackageInstaller.STATUS_FAILURE_STORAGE, "Could not seal install session");
+                    endSessionActivity(s);
                     return;
                 }
                 s.committed = true;
@@ -591,6 +635,10 @@ public final class Installs {
             finish(s, status, pkg, 3 /* STATUS_FAILURE_ABORTED */, "not for this phone");
             return;
         }
+        // A session that inherits the installed APKs and holds splits alone: they are added to the app's splits where it is
+        // installed, as Android's installer does (Play Store adds an app's on-demand feature modules so). One that holds a
+        // base too replaces the app, and goes Megler's way as a whole.
+        if (s.inherit && pkg != null && files.length > 0 && addSplits(s, status, pkg, files)) return;
         long want = apk != null ? apk.versionCode & 0xffffffffL : -1;
         String name = (pkg != null ? pkg : "app") + (files.length > 1 ? ".apks" : ".apk");
         // what there is before Megler has it: the app at its version, if the phone has it, and what Megler last told of the name
@@ -616,6 +664,16 @@ public final class Installs {
             return;
         }
         new Thread(() -> await(s, status, pkg, name, want, hadVersion, told), "Megler install " + id).start();
+    }
+
+    /*
+     * Android 14's preapproval of a session (Session.requestUserPreapproval): the app asks, before it downloads, whether the
+     * user lets it install the app it names, and is told through `status` -- STATUS_SUCCESS with EXTRA_PRE_APPROVAL, as Android
+     * tells it once the user has said yes. The Aurora installer currently asks only for completed APKs at commit;
+     * that future confirmation is not prior consent.
+     */
+    public static void preapprove(int id, String pkg, android.content.IntentSender status) {
+        reportPreapprovalUnavailable(id, pkg, status);
     }
 
     /* How long a session waits for its outcome: the user's yes in Megler, then the install of an app of the phone's own. */
@@ -718,6 +776,29 @@ public final class Installs {
         return b != null ? new String(b, java.nio.charset.StandardCharsets.UTF_8) : null;
     }
 
+    /**
+     * The splits of a session that inherits the installed APKs, added to the app (Native.addSplit: this app or another the
+     * phone has). False, and nothing added, when a file is no split of the app -- a base, a session to be installed as a
+     * whole; else the session ends here, well or with the installer's STATUS_FAILURE_INVALID for a split that could not be
+     * added (one of another version than the app's, as Android refuses it).
+     */
+    private static boolean addSplits(Session s, android.content.IntentSender status, String pkg, File[] files) {
+        StringBuilder names = new StringBuilder();
+        // looked at first, all of them; then added
+        for (int pass = 0; pass < 2; pass++) for (File f : files) {
+            String name = Native.addSplit(pkg, f.getPath(), pass == 1);
+            if (name == null && pass == 0) return false;
+            if (name == null || name.isEmpty()) {
+                finish(s, status, pkg, 4 /* STATUS_FAILURE_INVALID */, f.getName() + " is a split that could not be added to the " + pkg + " the phone has"
+                                                                        + (names.length() > 0 ? " (added before it: " + names + ")" : ""));
+                return true;
+            }
+            if (pass == 1) names.append(names.length() > 0 ? ", " : "").append(name);
+        }
+        finish(s, status, pkg, 0, (files.length == 1 ? "the split " : "the splits ") + names + " added to " + pkg + ", which has " + (files.length == 1 ? "it" : "them") + " from its next start");
+        return true;
+    }
+
     /* The session's outcome to its IntentSender, on the main thread; the session and its files gone. */
     private static void finish(Session s, android.content.IntentSender status, String pkg, int code, String message) {
         synchronized (Installs.class) { sSessions.remove(s.id); }
@@ -725,6 +806,13 @@ public final class Installs {
         deleteTree(s.dir);
         android.util.Log.i("Megler", "install: session " + s.id + (code == 0 ? " installed: " : " not installed (status " + code + "): ") + message);
         tell(status, s.id, pkg, code, message);
+        endSessionActivity(s);
+    }
+
+    private static synchronized void endSessionActivity(Session s) {
+        if (!s.activityTracked) return;
+        s.activityTracked = false;
+        Native.installActivityEnd();
     }
 
     /* A status to its IntentSender, on the main thread, as Android's package installer sends one (a session's id when it is one). */
@@ -811,6 +899,7 @@ public final class Installs {
         if (!metadata.delete() && metadata.exists()) throw new IllegalStateException("Could not abandon install session " + id);
         sSessions.remove(id);
         deleteTree(s.dir);
+        endSessionActivity(s);
     }
 
     private static void deleteTree(File f) {
@@ -829,11 +918,12 @@ public final class Installs {
     }
 
     /*
-     * What earlier runs of the app left in its cache, removed once at its start, off the main thread: a session's folder and
-     * its bundle (megler-session-<id>, .apks), which stay when the process ends before the session has its outcome -- Update
-     * All closes the app, the user leaves it -- and the copies of APKs install intents handed over (megler-install). Play
-     * Store kept a Gmail update's session so, 228 MB of a Lumia 650's last 600 (package 663). What this run has made since
-     * its start is newer than that, and stays.
+     * What earlier runs of the app left, removed once at its start, off the main thread: a committed session's folder and its
+     * bundle (megler-session-<id>, .apks), which stay when the process ends before the session has its outcome -- Update All
+     * closes the app, the user leaves it --, a session kept longer than Android keeps one, the sessions earlier versions kept
+     * in the cache, and the copies of APKs install intents handed over (megler-install). Play Store kept a Gmail update's
+     * session so, 228 MB of a Lumia 650's last 600 (package 663). An open session is not left over (restore), and what this
+     * run has made since its start is newer than that, and stays.
      */
     public static void sweep(final Context app) {
         final long started = System.currentTimeMillis();
@@ -842,18 +932,29 @@ public final class Installs {
                 synchronized (Installs.class) { restoreSessions(false); }
             } catch (IllegalStateException e) {
                 android.util.Log.w("Megler", "install: could not restore private install sessions", e);
+                return;
             }
             File cache = app.getCacheDir();
             if (cache == null) return;
             long freed = 0;
             int count = 0;
-            File[] old = cache.listFiles((d, n) -> n.startsWith("megler-session-"));
-            if (old != null) for (File f : old) {
+            File[] here;
+            synchronized (Installs.class) {
+                here = sSessionStore == null ? null : sSessionStore.listFiles((d, n) -> n.startsWith(SESSION_PREFIX));
+            }
+            File[] before = cache.listFiles((d, n) -> n.startsWith(SESSION_PREFIX));
+            java.util.ArrayList<File> old = new java.util.ArrayList<>();
+            if (here != null) old.addAll(java.util.Arrays.asList(here));
+            if (before != null) old.addAll(java.util.Arrays.asList(before));
+            for (File f : old) {
                 if (f.lastModified() >= started) continue;
                 String id = f.getName().substring("megler-session-".length());
                 if (id.endsWith(".apks")) id = id.substring(0, id.length() - 5);
                 try {
-                    synchronized (Installs.class) { if (sSessions.containsKey(Integer.parseInt(id))) continue; }
+                    synchronized (Installs.class) {
+                        Session s = sSessions.get(Integer.parseInt(id));
+                        if (s != null) continue;
+                    }
                 } catch (NumberFormatException e) {
                     continue;
                 }
@@ -869,7 +970,7 @@ public final class Installs {
                 count++;
             }
             if (count > 0)
-                android.util.Log.i("Megler", "install: what " + count + " installs of earlier runs left in the cache removed, " + (freed >> 20) + " MB");
+                android.util.Log.i("Megler", "install: what " + count + " installs of earlier runs left removed, " + (freed >> 20) + " MB");
         }, "Megler install sweep");
         t.setPriority(Thread.MIN_PRIORITY);
         t.start();

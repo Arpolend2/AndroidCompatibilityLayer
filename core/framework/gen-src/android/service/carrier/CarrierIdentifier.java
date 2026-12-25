@@ -4,7 +4,7 @@ package android.service.carrier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class CarrierIdentifier implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.carrier.CarrierIdentifier.class);
     public CarrierIdentifier(android.os.Parcel p0) {}
     public CarrierIdentifier(java.lang.String p0, java.lang.String p1, java.lang.String p2, java.lang.String p3, java.lang.String p4, java.lang.String p5) {}
     public CarrierIdentifier(java.lang.String p0, java.lang.String p1, java.lang.String p2, java.lang.String p3, java.lang.String p4, java.lang.String p5, int p6, int p7) {}
@@ -19,7 +19,7 @@ public class CarrierIdentifier implements android.os.Parcelable {
     public int getSpecificCarrierId() { return (meglerProps.get("SpecificCarrierId") instanceof Integer ? (Integer) meglerProps.get("SpecificCarrierId") : 0); }
     public java.lang.String getSpn() { return (java.lang.String) meglerProps.get("Spn"); }
     public void readFromParcel(android.os.Parcel p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CarrierIdentifier() { this((android.os.Parcel) null); }
     public interface MatchType {
         int ALL = 0;

@@ -4,7 +4,7 @@ package android.companion;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AssociationRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.companion.AssociationRequest.class);
     public static final java.lang.String DEVICE_PROFILE_APP_STREAMING = "android.app.role.COMPANION_DEVICE_APP_STREAMING";
     public static final java.lang.String DEVICE_PROFILE_AUTOMOTIVE_PROJECTION = "android.app.role.SYSTEM_AUTOMOTIVE_PROJECTION";
     public static final java.lang.String DEVICE_PROFILE_COMPUTER = "android.app.role.COMPANION_DEVICE_COMPUTER";
@@ -39,7 +39,7 @@ public final class AssociationRequest implements android.os.Parcelable {
     public void setRequestedPerms(java.util.List p0) { meglerProps.put("RequestedPerms", p0); }
     public void setSkipPrompt(boolean p0) { meglerProps.put("SkipPrompt", Boolean.valueOf(p0)); }
     public void setUserId(int p0) { meglerProps.put("UserId", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AssociationRequest() {}
     public static abstract class Builder extends android.provider.OneTimeUseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

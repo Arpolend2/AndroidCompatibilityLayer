@@ -7,7 +7,7 @@ public final class ResponderLocation implements android.os.Parcelable {
     public static final int ALTITUDE_FLOORS = 2;
     public static final int ALTITUDE_METERS = 1;
     public static final int ALTITUDE_UNDEFINED = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.rtt.ResponderLocation.class);
     public static final int DATUM_NAD83_MLLW = 3;
     public static final int DATUM_NAD83_NAV88 = 2;
     public static final int DATUM_UNDEFINED = 0;
@@ -50,6 +50,6 @@ public final class ResponderLocation implements android.os.Parcelable {
     public android.location.Address toCivicLocationAddress() { return null; }
     public android.util.SparseArray toCivicLocationSparseArray() { return null; }
     public android.location.Location toLocation() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ResponderLocation() { this((byte[]) null, (byte[]) null); }
 }

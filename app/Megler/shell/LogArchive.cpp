@@ -5,11 +5,13 @@
 #include "megler.h"
 #include "shell/AppPackage.h"
 #include "shell/Files.h"
+#include "shell/Graphics.h"
 #include "shell/LogMirror.h"
 #include "shell/Placement.h"
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "shell/ZipWriter.h"
 
 #include <winrt/Windows.Management.Deployment.h>
@@ -28,14 +30,6 @@ namespace {
 std::mutex gMutex;
 State gState;
 StorageFile gFile{nullptr};
-
-/// A file of the ZIP: one read where it is (`path`), or a text made here.
-struct Item {
-    std::string name;   // in the ZIP: "<identity>/megler.log"
-    std::wstring path;  // empty for `text`
-    std::string text;
-    uint64_t size = 0;  // what is to be read of it
-};
 
 void setStep(const std::string& step) {
     std::lock_guard<std::mutex> lock(gMutex);
@@ -231,6 +225,10 @@ std::string summary(const std::vector<Item>& items) {
                        (GlobalMemoryStatusEx(&memory) ? "; the device has " + formattedByteCount(memory.ullTotalPhys) : std::string()));
     line("Android Code", platform::canRunAndroidCode() ? "Can run" : "Cannot run");
     line("ANGLE", platform::angle().summary);
+    // (Mesa's freedreno beside it, where Megler carries it, and the Graphics this package goes by: Megler's, or its app's.)
+    if (appPackage::mesaChoosable())
+        line("Mesa", std::string(graphics::hasMesaFiles(platform::installDirectory()) ? "In the package" : "Not in this package") +
+                         "; Graphics: " + appPackage::glesFor(appPackage::single().package));
     line("Free space", freeSpace(platform::localStateDirectory()) + " (LocalState's drive); " + freeSpace(appPackage::sharedFolder()) +
                            " (the shared folder's)");
     line("Folders", placement::summary(platform::installDirectory(), platform::localStateDirectory(), appPackage::sharedFolder()));
@@ -299,7 +297,7 @@ void save() {
     files::makeDirectories(folder);
     prune(folder);
 
-    setStep("Looking for the logs…");
+    setStep(i18n::t("logs.step.looking"));
     shellLog::write("logs: saving all logs as " + name);
     shellLog::flush();
     const std::vector<Item> items = gather();
@@ -315,7 +313,7 @@ void save() {
     uint64_t done = 0;
     std::string missed;
     for (size_t i = 0; i < items.size() && zip.ok(); i++) {
-        setStep(format("Saving the logs: %u of %u files…", unsigned(i + 1), unsigned(items.size())));
+        setStep(i18n::t("logs.step.saving", {{"index", std::to_string(i + 1)}, {"count", std::to_string(items.size())}}));
         const Item& item = items[i];
         std::string why;
         if (item.path.empty()) {
@@ -335,7 +333,7 @@ void save() {
         std::lock_guard<std::mutex> lock(gMutex);
         gState.running = false;
         gState.saved = false;
-        gState.error = "The logs were not saved: " + why + ".";
+        gState.error = i18n::t("logs.notSaved", {{"why", why}});
         gState.generation++;
         return;
     }
@@ -345,11 +343,10 @@ void save() {
     // Where the user finds it: Pictures\Megler\logs, which the phone's file manager shows and a PC reaches over USB.
     StorageFile saved{nullptr};
     if (platform::isXbox()) {
-        result.note = "An Xbox gives apps no Pictures folder: the ZIP is in Megler's LocalState\\logs, which the console's Device Portal "
-                      "shows (File explorer, LocalAppData).";
+        result.note = i18n::t("logs.note.xbox");
     } else {
         try {
-            setStep("Copying the ZIP to Pictures\\Megler\\logs…");
+            setStep(i18n::t("logs.step.copying"));
             auto megler = KnownFolders::PicturesLibrary().CreateFolderAsync(L"Megler", CreationCollisionOption::OpenIfExists).get();
             auto logs = megler.CreateFolderAsync(L"logs", CreationCollisionOption::OpenIfExists).get();
             saved = StorageFile::GetFileFromPathAsync(path).get().CopyAsync(logs, widen(name), NameCollisionOption::ReplaceExisting).get();
@@ -359,10 +356,8 @@ void save() {
             saved = nullptr;
             // (An app's own package declares the Pictures library only where its app's permissions want it.)
             result.note = appPackage::isSingleApp() && e.code() == E_ACCESSDENIED
-                              ? "This app's own package may not write to the Pictures folder, so the ZIP is in its LocalState\\logs: Share "
-                                "sends it. Megler's own Log screen saves all logs to Pictures\\Megler\\logs."
-                              : format("The ZIP could not be copied to Pictures\\Megler\\logs (0x%08x ", unsigned(e.code())) +
-                                    narrow(e.message()) + "), so it is in LocalState\\logs: Share sends it.";
+                              ? i18n::t("logs.note.appPackage")
+                              : i18n::t("logs.note.notCopied", {{"why", format("0x%08x ", unsigned(e.code())) + narrow(e.message())}});
             shellLog::write("logs: the ZIP was not copied to Pictures\\Megler\\logs: " + format("0x%08x ", unsigned(e.code())) + narrow(e.message()));
         }
     }
@@ -386,6 +381,14 @@ void save() {
 
 } // namespace
 
+std::vector<Item> items() {
+    shellLog::flush();
+    std::vector<Item> found = gather();
+    const std::string about = summary(found);
+    found.insert(found.begin(), Item{"summary.txt", {}, about, about.size()});
+    return found;
+}
+
 State state() {
     std::lock_guard<std::mutex> lock(gMutex);
     return gState;
@@ -405,7 +408,7 @@ bool start() {
         gState.error.clear();
         gState.note.clear();
         gState.done = gState.total = 0;
-        gState.step = "Looking for the logs…";
+        gState.step = i18n::t("logs.step.looking");
         gState.generation++;
     }
     try {
@@ -426,13 +429,13 @@ bool start() {
             }
             std::lock_guard<std::mutex> lock(gMutex);
             gState.running = false;
-            gState.error = "The logs were not saved: something failed on the way (the log says what).";
+            gState.error = i18n::t("logs.notSaved.failed");
             gState.generation++;
         }).detach();
     } catch (...) {
         std::lock_guard<std::mutex> lock(gMutex);
         gState.running = false;
-        gState.error = "The logs were not saved: no thread could be started for it.";
+        gState.error = i18n::t("logs.notSaved.noThread");
         gState.generation++;
         return false;
     }

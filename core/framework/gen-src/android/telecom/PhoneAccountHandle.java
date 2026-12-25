@@ -4,7 +4,7 @@ package android.telecom;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PhoneAccountHandle implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.PhoneAccountHandle.class);
     public PhoneAccountHandle(android.content.ComponentName p0, java.lang.String p1) {}
     public PhoneAccountHandle(android.content.ComponentName p0, java.lang.String p1, android.os.UserHandle p2) {}
     public static boolean areFromSamePackage(android.telecom.PhoneAccountHandle p0, android.telecom.PhoneAccountHandle p1) { return false; }
@@ -12,6 +12,6 @@ public final class PhoneAccountHandle implements android.os.Parcelable {
     public android.content.ComponentName getComponentName() { return (android.content.ComponentName) meglerProps.get("ComponentName"); }
     public java.lang.String getId() { return (java.lang.String) meglerProps.get("Id"); }
     public android.os.UserHandle getUserHandle() { return (android.os.UserHandle) meglerProps.get("UserHandle"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PhoneAccountHandle() { this((android.content.ComponentName) null, (java.lang.String) null); }
 }

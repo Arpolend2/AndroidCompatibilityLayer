@@ -38,6 +38,8 @@ void mg_java_gfx_set_present_probe(bool (*due)(void), void (*probe)(const void *
  */
 /* A null part ends direct scene presentation without a bitmap present callback. */
 void mg_java_gfx_set_present_part(void (*fn)(const i32 part[4]));
+/* Apply pending surface placements immediately before a direct scene submission. */
+void mg_java_gfx_set_scene_present_prepare(void (*fn)(void));
 void mg_java_gfx_take_scene_record_timing(u64 *nanos, u64 *count);
 /* Raw, bounded slow-frame samples; normally drained by RenderThread. No formatting or allocation.
    A background host consumer can also drain these when frames run synchronously. dropped is cumulative. */
@@ -86,6 +88,13 @@ typedef struct mg_java_gfx_bitmap {
 bool mg_java_gfx_bitmap_info(i64 bm, mg_java_gfx_bitmap *out);
 /* After writing through that address in the core's own order. */
 void mg_java_gfx_bitmap_changed(i64 bm);
+/* Pixels from Android's order into the core's, every alpha 255 whatever it was. */
+void mg_java_gfx_swap_opaque(void *dst, const void *src, size_t pixels);
+/*
+ * The next R, G, B, A the calling thread hands to a bitmap (Gfx.bmRaw), and no other, has no alpha of its own (a buffer of
+ * format RGBX_8888), and 255 is meant. One pass over the picture then does what took one here and two there. False: none has.
+ */
+void mg_java_gfx_raw_opaque(bool on);
 bool mg_java_gfx_lock_rgba(i64 bm, mg_java_gfx_bitmap *out);
 void mg_java_gfx_unlock_rgba(i64 bm);
 

@@ -4,7 +4,7 @@ package android.net.wifi.aware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PublishConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.aware.PublishConfig.class);
     public static final int PUBLISH_TYPE_SOLICITED = 1;
     public static int PUBLISH_TYPE_UNSOLICITED;
     public boolean mEnablePeriodicRangingResults;
@@ -25,7 +25,7 @@ public final class PublishConfig implements android.os.Parcelable {
     public boolean isInstantCommunicationModeEnabled() { return (meglerProps.get("InstantCommunicationModeEnabled") instanceof Boolean ? (Boolean) meglerProps.get("InstantCommunicationModeEnabled") : false); }
     public boolean isPeriodicRangingResultsEnabled() { return (meglerProps.get("PeriodicRangingResultsEnabled") instanceof Boolean ? (Boolean) meglerProps.get("PeriodicRangingResultsEnabled") : false); }
     public boolean isSuspendable() { return (meglerProps.get("Suspendable") instanceof Boolean ? (Boolean) meglerProps.get("Suspendable") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PublishConfig() { this((byte[]) null, (byte[]) null, (byte[]) null, (int) 0, (int) 0, (boolean) false, (boolean) false, (boolean) false, (int) 0, (android.net.wifi.aware.WifiAwareDataPathSecurityConfig) null, (android.net.wifi.aware.AwarePairingConfig) null, (boolean) false, (java.util.List) null, (boolean) false); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

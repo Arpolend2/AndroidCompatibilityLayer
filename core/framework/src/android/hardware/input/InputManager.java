@@ -72,13 +72,16 @@ public final class InputManager {
     public void clearAllModifierKeyRemappings() {}
     public android.hardware.input.VirtualKeyboard createVirtualKeyboard(android.hardware.input.VirtualKeyboardConfig p0) { return null; }
     public boolean[] deviceHasKeys(int id, int[] keys) {
+        if (id == -1) return deviceHasKeys(keys);
         InputDevice device = getInputDevice(id);
         return device == null ? new boolean[keys.length] : device.hasKeys(keys);
     }
     public boolean[] deviceHasKeys(int[] keys) {
         boolean[] found = new boolean[keys.length];
         for (int id : getInputDeviceIds()) {
-            boolean[] supported = deviceHasKeys(id, keys);
+            InputDevice device = getInputDevice(id);
+            if (device == null) continue;
+            boolean[] supported = device.hasKeys(keys);
             for (int i = 0; i < found.length; i++) found[i] |= supported[i];
         }
         return found;
@@ -97,7 +100,7 @@ public final class InputManager {
         }
         return null;
     }
-    public android.os.Vibrator getInputDeviceVibrator(int p0, int p1) { return null; }
+    public android.os.Vibrator getInputDeviceVibrator(int id, int vibratorId) { InputDevice device = getInputDevice(id); return device != null ? device.getVibrator() : null; }
     public android.view.InputDevice.ViewBehavior getInputDeviceViewBehavior(int p0) { return null; }
     public int getKeyCodeForKeyLocation(int p0, int p1) { return 0; }
     public java.util.List getKeyboardLayoutDescriptors() { return new java.util.ArrayList(); }

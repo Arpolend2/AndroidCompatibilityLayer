@@ -168,6 +168,11 @@ public class Resources {
 
     // ---- values
     private TypedValue value(int id) { TypedValue v = new TypedValue(); getValue(id, v, true); return v; }
+    /*
+     * Each public entry point of a text, a plural and an array goes to these private ones, as Android's to its ResourcesImpl, and
+     * never through another public method an app may override: WeChat 8.0.42's Resources (hy3.e) overrides getTextArray to
+     * call getStringArray, which called getTextArray back, and its main thread ended on a StackOverflowError (issue #79).
+     */
     public CharSequence getText(int id) { return textOf(id); }
     private CharSequence textOf(int id) {
         TypedValue v = value(id);

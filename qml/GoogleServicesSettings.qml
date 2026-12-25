@@ -8,27 +8,9 @@ Column {
     property color pageBackground: "transparent"
 
     SectionHeader { text: qsTr("Google services") }
-    ComboBox {
-        objectName: "googleServicesProvider"
-        label: qsTr("Provider")
-        currentIndex: ["none", "microg"].indexOf(probe.googleServicesProvider)
-        menu: ContextMenu {
-            MenuItem {
-                text: qsTr("None")
-                onClicked: probe.setGoogleServicesProvider("none")
-            }
-            MenuItem {
-                objectName: "microgProviderOption"
-                text: qsTr("microG")
-                onClicked: probe.setGoogleServicesProvider("microg")
-            }
-        }
-    }
     Column {
         objectName: "microgSection"
         width: parent.width
-        visible: probe.googleServicesProvider === "microg"
-        SectionHeader { text: qsTr("microG") }
         Label {
             x: Theme.horizontalPageMargin
             width: parent.width - 2 * x
@@ -118,44 +100,6 @@ Column {
                 }
             }
         }
-        Item {
-            x: Theme.horizontalPageMargin
-            width: parent.width - 2 * x
-            height: Theme.itemSizeExtraSmall
-            Button {
-                objectName: "selectGoogleServicesCompanionApk"
-                anchors.left: parent.left
-                width: parent.width
-                preferredWidth: Theme.buttonWidthExtraSmall
-                enabled: !probe.microgBusy
-                Accessible.name: companionLabel.text
-                onClicked: if (pageStack) pageStack.push(companionPicker)
-                Label {
-                    id: companionLabel
-                    anchors.fill: parent
-                    anchors.leftMargin: Theme.paddingSmall
-                    anchors.rightMargin: Theme.paddingSmall
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                    font.pixelSize: Theme.fontSizeSmall
-                    minimumPixelSize: 10
-                    fontSizeMode: Text.Fit
-                    wrapMode: Text.WordWrap
-                    color: parent.highlighted ? parent.highlightColor : parent.color
-                    opacity: parent.enabled ? 1 : Theme.opacityLow
-                    text: probe.googleServicesCompanionApkPath.length > 0
-                        ? qsTr("Companion APK selected") : qsTr("Choose microG Companion APK")
-                }
-            }
-        }
-        Label {
-            x: Theme.horizontalPageMargin
-            width: parent.width - 2 * x
-            wrapMode: Text.Wrap
-            font.pixelSize: Theme.fontSizeExtraSmall
-            color: palette.secondaryColor
-            text: qsTr("Choose a trusted Companion APK. Its package information and resources will be available the next time an app starts. Its code is not run.")
-        }
         Button {
             objectName: "removeGoogleServicesCompanionApk"
             anchors.horizontalCenter: parent.horizontalCenter
@@ -188,7 +132,7 @@ Column {
         FilePickerPage {
             backgroundColor: root.pageBackground
             property bool selected: false
-            title: qsTr("Select microG APK")
+            title: qsTr("Select microG or Companion APK")
             nameFilters: [ "*.apk", "*.APK" ]
             onSelectedContentPropertiesChanged: {
                 if (!selected && selectedContentProperties && selectedContentProperties.filePath) {
@@ -204,30 +148,15 @@ Column {
             backgroundColor: root.pageBackground
             property string apkPath
             canAccept: apkPath.length > 0
-            onAccepted: probe.updateMicrog(apkPath)
+            onAccepted: probe.installGoogleServicesApk(apkPath)
             Column {
                 width: parent.width
-                DialogHeader { title: qsTr("Update microG"); acceptText: qsTr("Update") }
+                DialogHeader { title: qsTr("Import microG or Companion"); acceptText: qsTr("Import") }
                 Label {
                     x: Theme.horizontalPageMargin
                     width: parent.width - 2 * x
                     wrapMode: Text.Wrap
                     text: qsTr("The APK signature is not verified. Only install a file you trust. Continue?")
-                }
-            }
-        }
-    }
-    Component {
-        id: companionPicker
-        FilePickerPage {
-            backgroundColor: root.pageBackground
-            property bool selected: false
-            title: qsTr("Select microG Companion APK")
-            nameFilters: [ "*.apk", "*.APK" ]
-            onSelectedContentPropertiesChanged: {
-                if (!selected && selectedContentProperties && selectedContentProperties.filePath) {
-                    selected = true
-                    probe.setGoogleServicesCompanionApkPath(selectedContentProperties.filePath)
                 }
             }
         }

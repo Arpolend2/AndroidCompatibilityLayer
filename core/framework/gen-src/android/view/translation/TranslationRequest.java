@@ -4,7 +4,7 @@ package android.view.translation;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TranslationRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.translation.TranslationRequest.class);
     public static final int FLAG_DICTIONARY_RESULT = 2;
     public static final int FLAG_PARTIAL_RESPONSES = 8;
     public static final int FLAG_TRANSLATION_RESULT = 1;
@@ -14,7 +14,7 @@ public final class TranslationRequest implements android.os.Parcelable {
     public int getFlags() { return (meglerProps.get("Flags") instanceof Integer ? (Integer) meglerProps.get("Flags") : 0); }
     public java.util.List getTranslationRequestValues() { return (meglerProps.get("TranslationRequestValues") != null ? (java.util.List) meglerProps.get("TranslationRequestValues") : new java.util.ArrayList()); }
     public java.util.List getViewTranslationRequests() { return (meglerProps.get("ViewTranslationRequests") != null ? (java.util.List) meglerProps.get("ViewTranslationRequests") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TranslationRequest() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

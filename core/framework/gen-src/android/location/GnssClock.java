@@ -4,7 +4,7 @@ package android.location;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GnssClock implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssClock.class);
     public GnssClock() {}
     public int describeContents() { return 0; }
     public double getBiasNanos() { return (meglerProps.get("BiasNanos") instanceof Double ? (Double) meglerProps.get("BiasNanos") : 0d); }
@@ -61,5 +61,5 @@ public final class GnssClock implements android.os.Parcelable {
     public void setReferenceConstellationTypeForIsb(int p0) { meglerProps.put("ReferenceConstellationTypeForIsb", Integer.valueOf(p0)); }
     public void setTimeNanos(long p0) { meglerProps.put("TimeNanos", Long.valueOf(p0)); }
     public void setTimeUncertaintyNanos(double p0) { meglerProps.put("TimeUncertaintyNanos", Double.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

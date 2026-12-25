@@ -15,11 +15,13 @@ import android.widget.TextView;
 
 /**
  * Four text fields, one of each kind a keyboard is told apart by: a line of text whose Enter is "Done", a number, a password, and
- * a note of several lines. Every change of a field's text and every editor action is a line of the log, with line ends written
- * as "|" so that a line of the log stays one.
+ * a note of several lines; and a box of one digit, as Viber's activation code is made of; a field set back after each change;
+ * and a search box of several lines whose Enter is Search. Every change of a field's text and every editor action is a line of
+ * the log, with line ends written as "|" so that a line of the log stays one.
  */
 public class Typing extends Activity {
-    private EditText name, number, secret, note;
+    private EditText name, number, secret, note, code, echo, query;
+    private String echoed = "";
 
     /*
      * A field that keeps its cursor out of a word, as WhatsApp's MentionableEntry keeps it out of a mention: its
@@ -66,8 +68,29 @@ public class Typing extends Activity {
         return at[0] + "," + at[1] + "," + v.getWidth() + "x" + v.getHeight();
     }
 
+    /*
+     * A search box of several lines that keeps Enter its action, as apps make one: the IME_FLAG_NO_ENTER_ACTION a text view
+     * of several lines puts into its input connection's EditorInfo is taken off again. Google Play's search box (54.3) has
+     * lines and Search; Megler typed a line end there on Enter until 0.1.0.794.
+     */
+    static final class SearchBox extends EditText {
+        SearchBox(android.content.Context c) {
+            super(c);
+        }
+
+        @Override
+        public android.view.inputmethod.InputConnection onCreateInputConnection(EditorInfo out) {
+            android.view.inputmethod.InputConnection connection = super.onCreateInputConnection(out);
+            out.imeOptions &= ~EditorInfo.IME_FLAG_NO_ENTER_ACTION;
+            return connection;
+        }
+    }
+
     private EditText field(LinearLayout root, final String tag, int inputType, int imeOptions, int heightPx) {
-        final EditText e = new EditText(this);
+        return field(root, new EditText(this), tag, inputType, imeOptions, heightPx);
+    }
+
+    private EditText field(LinearLayout root, final EditText e, final String tag, int inputType, int imeOptions, int heightPx) {
         e.setInputType(inputType);
         if (imeOptions != 0) e.setImeOptions(imeOptions);
         e.setTextColor(0xFF102030);
@@ -143,6 +166,46 @@ public class Typing extends Activity {
         number = field(root, "number", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL, EditorInfo.IME_ACTION_NEXT, 80);
         secret = field(root, "secret", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 0, 80);
         note = field(root, "note", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, 0, 200);
+        // A box of one digit as Viber makes each of the four of its activation code (EnterCodeEditTextLayout): 40 x 40, a number
+        // one character long, centred, its cursor hidden, and told setTextIsSelectable(false) -- which an EditText, not
+        // selectable to begin with, takes as nothing on Android, and which left it neither focusable nor clickable here.
+        code = field(root, "code", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_FLAG_NO_EXTRACT_UI, 40);
+        code.setLayoutParams(new LinearLayout.LayoutParams(40, 40));
+        code.setPadding(0, 0, 0, 0);
+        code.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(1) });
+        code.setGravity(android.view.Gravity.CENTER);
+        code.setCursorVisible(false);
+        code.setTextIsSelectable(false);
+        // A field whose app sets its text back after each change, a turn of the message loop later, the cursor at its end, as
+        // the Google app's Gemini field has its input controller do (RobinTextInputEditText: setText of the very text, then
+        // setSelection). The keyboard is to be asked for it once more, not afresh, after each character (megler.InputMethods).
+        echo = field(root, "echo", InputType.TYPE_CLASS_TEXT, 0, 60);
+        final android.os.Handler later = new android.os.Handler();
+        echo.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                final String now = s.toString();
+                if (now.equals(echoed)) return;
+                echoed = now;
+                later.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        echo.setText(now);
+                        echo.setSelection(now.length());
+                        Log.i("DemoTest", "typing: echo set back \"" + now + "\" cursor=" + echo.getSelectionStart());
+                    }
+                });
+            }
+        });
+        query = field(root, new SearchBox(this), "query", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, EditorInfo.IME_ACTION_SEARCH, 80);
         setContentView(root);
         // (Android 11's View.setWindowInsetsAnimationCallback, by reflection: the app is built against Android 10.)
         try {
@@ -157,7 +220,7 @@ public class Typing extends Activity {
     @Override
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (focus) Log.i("DemoTest", "typing: layout name=" + place(name) + " number=" + place(number) + " secret=" + place(secret) + " note=" + place(note));
+        if (focus) Log.i("DemoTest", "typing: layout name=" + place(name) + " number=" + place(number) + " secret=" + place(secret) + " note=" + place(note) + " code=" + place(code) + " echo=" + place(echo) + " query=" + place(query));
     }
 
     @Override

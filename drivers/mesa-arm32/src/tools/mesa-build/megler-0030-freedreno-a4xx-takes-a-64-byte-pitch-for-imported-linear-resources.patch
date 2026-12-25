@@ -1,0 +1,51 @@
+From 6e1d50b116bca905dc2fd833b91f9d4bd768c070 Mon Sep 17 00:00:00 2001
+From: Ilya Vysotsky <il.mohoff2016@yandex.ru>
+Date: Mon, 30 Nov 2026 01:36:41 +0400
+Subject: [PATCH 1/2] freedreno: a4xx takes a 64-byte pitch for imported linear
+ resources
+
+Megler's patch on top of OpenGLES-For-Windows-Phone's 63 and megler-0025
+to 0028, after LV's 0024, which lets a5xx import a linear allocation
+whose pitch is a multiple of 64 bytes (the Qualcomm KMD aligns a shared
+D3D11 texture's pitch to 64 bytes). On a4xx the import still asked for
+gmem_align_w (32) pixels, 128 bytes of a 4-byte format, so every shared
+texture whose width is not a multiple of 32 was refused: on a Lumia 950
+XL (Adreno 430, Megler 0.1.0.826) `fd_egl_share: resource_from_handle
+2x2 b8g8r8a8_unorm pitch 64` four times -- Google Play services' probes of
+the GPU (MlBenchmarkInstaller, NnApiDriverManager) making a 2x2 pbuffer,
+told EGL_BAD_ALLOC -- and a window of such a width would be refused too.
+
+a4xx's registers take less than 128: RB_MRT_BUF_INFO's pitch is in units
+of 16 bytes, RB_COPY_DEST_PITCH's of 32, TEX_CONST_2's in bytes with a
+PITCHALIGN of log2(align / 32). Not tried on an Adreno 430 yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/freedreno_resource.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index ed39452..e4d7f28 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1729,6 +1729,17 @@ fd_layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *han
+    if (is_a5xx(screen) && handle->modifier == DRM_FORMAT_MOD_LINEAR)
+       rsc->layout.pitchalign = 6;
+ 
++   /* Megler: a4xx too. Its gmem_align_w of 32 pixels asked a 128-byte pitch
++    * of a 4-byte format, so a D3D11 shared texture whose width is not a
++    * multiple of 32 -- a 2x2 pbuffer's, pitch 64, Google Play services'
++    * probe of the GPU -- could not be imported on an Adreno 430 (Lumia 950
++    * XL). Its registers take less: RB_MRT_BUF_INFO's pitch is in 16-byte
++    * units, RB_COPY_DEST_PITCH's in 32, TEX_CONST_2's in bytes with a
++    * PITCHALIGN of log2(align / 32).
++    */
++   if (is_a4xx(screen) && handle->modifier == DRM_FORMAT_MOD_LINEAR)
++      rsc->layout.pitchalign = 6;
++
+    /* apply the minimum pitchalign (note: actually 4 for a3xx but doesn't
+     * matter)
+     */
+-- 
+2.53.0.windows.2
+

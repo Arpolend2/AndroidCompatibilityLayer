@@ -78,6 +78,7 @@
 #define A_OFFSET 0x01010514u
 #define A_FILL_TYPE 0x0101051eu
 #define A_TILE_MODE 0x01010201u
+#define A_GRAVITY 0x010100afu
 
 /* ------------------------------------------------------------------ binary XML */
 
@@ -1129,10 +1130,25 @@ static int paeth(int a, int b, int c)
     return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
+static const u8 png_signature[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+
+bool mg_png_size(const void *data, size_t size, int *width, int *height)
+{
+    const u8 *d = (const u8 *)data;
+    u32 w, h;
+    if (!d || size < 33 || memcmp(d, png_signature, sizeof(png_signature)) ||
+        memcmp(d + 8, "\0\0\0\x0dIHDR", 8)) return false;
+    w = (u32)d[16] << 24 | (u32)d[17] << 16 | (u32)d[18] << 8 | d[19];
+    h = (u32)d[20] << 24 | (u32)d[21] << 16 | (u32)d[22] << 8 | d[23];
+    if (!w || !h || w > 4096 || h > 4096) return false;
+    *width = (int)w;
+    *height = (int)h;
+    return true;
+}
+
 /* A PNG, not interlaced, of any colour type and depth, as straight RGBA. */
 static bool png_decode(const u8 *d, size_t n, image *img)
 {
-    static const u8 sig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
     u32 w = 0, h = 0;
     int depth = 0, type = 0, interlace = 0, channels, y;
     u8 palette[256 * 4];
@@ -1142,7 +1158,7 @@ static bool png_decode(const u8 *d, size_t n, image *img)
     uLongf rawlen;
     bool ok = false;
     memset(palette, 255, sizeof(palette));
-    if (n < 8 || memcmp(d, sig, 8)) return false;
+    if (n < 8 || memcmp(d, png_signature, sizeof(png_signature))) return false;
     while (off + 12 <= n) {
         u32 len = (u32)d[off] << 24 | (u32)d[off + 1] << 16 | (u32)d[off + 2] << 8 | d[off + 3];
         const u8 *t = d + off + 4, *data = d + off + 8;
@@ -1228,6 +1244,27 @@ done:
     free(idat);
     free(raw);
     return ok;
+}
+
+bool mg_png_decode_bgra(const void *data, size_t size, void *pixels, int width, int height, int stride)
+{
+    image img = {0};
+    int x, y;
+    if (!data || !pixels || width <= 0 || height <= 0 || width > 4096 || height > 4096 || stride < width * 4 ||
+        !png_decode((const u8 *)data, size, &img)) return false;
+    for (y = 0; y < height; y++) {
+        const u8 *row = img.rgba + (size_t)(y * img.h / height) * img.w * 4;
+        u8 *dst = (u8 *)pixels + (size_t)y * stride;
+        for (x = 0; x < width; x++, dst += 4) {
+            const u8 *src = row + (x * img.w / width) * 4;
+            dst[0] = (u8)((src[2] * src[3] + 127) / 255);
+            dst[1] = (u8)((src[1] * src[3] + 127) / 255);
+            dst[2] = (u8)((src[0] * src[3] + 127) / 255);
+            dst[3] = src[3];
+        }
+    }
+    free(img.rgba);
+    return true;
 }
 
 static bool image_read(const ctx *c, const char *path, image *img)
@@ -1497,6 +1534,22 @@ static void draw_shape(ctx *c, const xnode *n, float x, float y, float w, float 
     sh_free(&s);
 }
 
+/* An item of size `want` along one axis of its room (`pos`, `size`), by that axis's bits of Android's Gravity: unspecified at
+   the start, pulled before (left, top) at the start, pulled after at the end, both (fill) over all of it, neither in the
+   middle. */
+static void place_axis(float *pos, float *size, float want, int axis)
+{
+    if (!(axis & 1) || (axis & 6) == 2) {
+        *size = want;
+    } else if ((axis & 6) == 4) {
+        *pos += *size - want;
+        *size = want;
+    } else if ((axis & 6) == 0) {
+        *pos += (*size - want) / 2;
+        *size = want;
+    }
+}
+
 static void draw_node(ctx *c, const xnode *n, float x, float y, float w, float h, float dp)
 {
     if (!n || c->depth > 12) return;
@@ -1513,6 +1566,7 @@ static void draw_node(ctx *c, const xnode *n, float x, float y, float w, float h
         const xnode *item;
         for (item = n->child; item; item = item->next) {
             float l, t, r, bo, iw, ih, ix, iy, ww, hh;
+            int g;
             if (strcmp(item->tag, "item")) continue;
             l = number(c, item, A_LEFT, 0, dp, w);
             t = number(c, item, A_TOP, 0, dp, h);
@@ -1522,17 +1576,14 @@ static void draw_node(ctx *c, const xnode *n, float x, float y, float w, float h
             iy = y + t;
             ww = w - l - r;
             hh = h - t - bo;
-            /* A size of its own (API 23): in the middle of what the insets leave. */
+            /* A size of its own (API 23), in what the insets leave by the item's gravity as Android's LayerDrawable resolves it: at
+               the start and top where it names none -- not in the middle, where an item inset at its start and top only stood off
+               its place by half its inset --, in the middle, at the end or over all of it as it names. */
             iw = number(c, item, A_WIDTH, -1, dp, w);
             ih = number(c, item, A_HEIGHT, -1, dp, h);
-            if (iw > 0) {
-                ix += (ww - iw) / 2;
-                ww = iw;
-            }
-            if (ih > 0) {
-                iy += (hh - ih) / 2;
-                hh = ih;
-            }
+            g = (int)number(c, item, A_GRAVITY, 0, 1, 1);
+            if (iw > 0) place_axis(&ix, &ww, iw, g & 7);
+            if (ih > 0) place_axis(&iy, &hh, ih, (g >> 4) & 7);
             draw_inner(c, item, ix, iy, ww, hh, dp);
         }
     } else if (!strcmp(n->tag, "inset")) {

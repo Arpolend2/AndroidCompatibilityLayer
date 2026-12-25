@@ -4,7 +4,7 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class PermissionGroupInfo extends android.content.pm.PackageItemInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.PermissionGroupInfo.class);
     public static final int FLAG_PERSONAL_INFO = 1;
     public int backgroundRequestDetailResourceId;
     public int backgroundRequestResourceId;
@@ -19,5 +19,5 @@ public class PermissionGroupInfo extends android.content.pm.PackageItemInfo impl
     public PermissionGroupInfo(android.content.pm.PermissionGroupInfo p0) { super(); }
     public int describeContents() { return 0; }
     public java.lang.CharSequence loadDescription(android.content.pm.PackageManager p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

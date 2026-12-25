@@ -10,6 +10,7 @@
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 #include "ui/Theme.h"
 
 #include <algorithm>
@@ -89,12 +90,10 @@ winrt::fire_and_forget offerEach(std::vector<Folder> folders, std::function<void
         bool chose = false;
         std::string error;
         try {
-            const std::string where = f.path.empty() ? "a folder" : f.path;
-            auto ask = dialog("/sdcard/" + f.name,
-                              "Megler gives Android apps " + where + " as /sdcard/" + f.name + ". Windows lets " + app +
-                                  " into it only once you choose it yourself: the folder picker opens next, choose " + where + " there.");
-            ask.PrimaryButtonText(L"Choose the Folder");
-            ask.SecondaryButtonText(L"Not Now");
+            auto ask = dialog("/sdcard/" + f.name, i18n::t(f.path.empty() ? "sharedFolders.offer.any" : "sharedFolders.offer",
+                                                         {{"folder", f.path}, {"name", "/sdcard/" + f.name}, {"app", app}}));
+            ask.PrimaryButtonText(hs(i18n::t("sharedFolders.choose")));
+            ask.SecondaryButtonText(hs(i18n::t("settings.folders.notNow.title")));
             chose = co_await ask.ShowAsync() == ContentDialogResult::Primary;
             if (chose) {
                 FolderPicker picker;
@@ -123,8 +122,8 @@ winrt::fire_and_forget offerEach(std::vector<Folder> folders, std::function<void
         if (!error.empty()) {
             shellLog::write("shared folders: /sdcard/" + f.name + " was not added: " + error);
             try {
-                auto said = dialog("The Folder Was Not Added", error);
-                said.PrimaryButtonText(L"OK");
+                auto said = dialog(i18n::t("settings.folders.notAdded"), error);
+                said.PrimaryButtonText(hs(i18n::t("common.ok")));
                 co_await said.ShowAsync();
             } catch (const hresult_error&) {
             }

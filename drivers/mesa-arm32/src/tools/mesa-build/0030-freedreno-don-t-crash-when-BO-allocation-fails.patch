@@ -1,0 +1,116 @@
+From cc112dbac0485388d524eb68d6a50c79b5de9b4f Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 20:36:24 +0700
+Subject: [PATCH] freedreno: don't crash when BO allocation fails
+
+fd_bo_new() named the BO before checking it (NULL deref at offset 0x2c
+in _fd_bo_set_name when D3DKMTCreateAllocation2 failed in Asphalt 9).
+realloc_bo() now allocates the new BO first and keeps the old one on
+failure, returning false: resource creation fails (GL_OUT_OF_MEMORY)
+and DISCARD_WHOLE_RESOURCE maps fall back to the synchronous path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/freedreno_drmif.h           |  2 +-
+ .../drivers/freedreno/freedreno_resource.c    | 31 ++++++++++++++-----
+ 2 files changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 83bc4f2..17242cc 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -274,7 +274,7 @@ fd_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags, const char *fmt,
+ {
+    struct fd_bo *bo = _fd_bo_new(dev, size, flags);
+ #ifndef NDEBUG
+-   if (fmt) {
++   if (bo && fmt) {
+       va_list ap;
+       va_start(ap, fmt);
+       _fd_bo_set_name(bo, fmt, ap);
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 00c83d9..8dde33b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -186,7 +186,10 @@ __fd_resource_wait(struct fd_context *ctx, struct fd_resource *rsc, unsigned op,
+    return ret;
+ }
+ 
+-static void
++/* Cap BO moi cho rsc. Neu cap that bai (het bo nho GPU) thi giu nguyen BO
++ * cu va tra false; nguoi goi bao loi (GL_OUT_OF_MEMORY) thay vi crash.
++ */
++static bool
+ realloc_bo(struct fd_resource *rsc, uint32_t size)
+ {
+    struct pipe_resource *prsc = &rsc->b.b;
+@@ -200,12 +203,17 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
+       COND(prsc->bind & PIPE_BIND_SHARED, FD_BO_SHARED) |
+       COND(prsc->bind & PIPE_BIND_SCANOUT, FD_BO_SCANOUT);
+ 
+-   if (rsc->bo)
+-      fd_bo_del(rsc->bo);
+-
+    struct fd_bo *bo =
+       fd_bo_new(screen->dev, size, flags, "%ux%ux%u@%u:%x", prsc->width0,
+                 prsc->height0, prsc->depth0, rsc->layout.cpp, prsc->bind);
++   if (!bo) {
++      mesa_loge("freedreno: out of memory allocating %u byte BO (%ux%ux%u)",
++                size, prsc->width0, prsc->height0, prsc->depth0);
++      return false;
++   }
++
++   if (rsc->bo)
++      fd_bo_del(rsc->bo);
+    fd_resource_set_bo(rsc, bo);
+ 
+    /* Zero out the UBWC area on allocation.  This fixes intermittent failures
+@@ -221,6 +229,7 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
+ 
+    util_range_set_empty(&rsc->valid_buffer_range);
+    fd_bc_invalidate_resource(rsc, true);
++   return true;
+ }
+ 
+ static void
+@@ -752,18 +761,23 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+    slab_free(&ctx->transfer_pool, ptrans);
+ }
+ 
+-static void
++/* Tra false neu khong cap duoc BO moi: nguoi goi di duong dong bo binh
++ * thuong (cho GPU) tren BO cu.
++ */
++static bool
+ invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
+ {
+    bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
+    unsigned op = translate_usage(usage);
+ 
+    if (needs_flush || resource_busy(rsc, op)) {
+-      realloc_bo(rsc, fd_bo_size(rsc->bo));
++      if (!realloc_bo(rsc, fd_bo_size(rsc->bo)))
++         return false;
+       rebind_resource(rsc);
+    } else {
+       util_range_set_empty(&rsc->valid_buffer_range);
+    }
++   return true;
+ }
+ 
+ static bool
+@@ -887,8 +901,9 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+                      prsc, level, usage, box->width, box->height, box->x, box->y);
+    }
+ 
+-   if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
+-      invalidate_resource(rsc, usage);
++   if ((usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
++       invalidate_resource(rsc, usage)) {
++      /* BO moi, khong can cho GPU */
+    } else {
+       unsigned op = translate_usage(usage);
+       bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
+-- 
+2.35.1.windows.2
+

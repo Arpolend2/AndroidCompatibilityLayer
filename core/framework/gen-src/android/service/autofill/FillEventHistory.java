@@ -4,14 +4,14 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class FillEventHistory implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.FillEventHistory.class);
     public FillEventHistory(int p0, android.os.Bundle p1) {}
     public void addEvent(android.service.autofill.FillEventHistory.Event p0) {}
     public int describeContents() { return 0; }
     public android.os.Bundle getClientState() { return (android.os.Bundle) meglerProps.get("ClientState"); }
     public java.util.List getEvents() { return (meglerProps.get("Events") != null ? (java.util.List) meglerProps.get("Events") : new java.util.ArrayList()); }
     public int getSessionId() { return (meglerProps.get("SessionId") instanceof Integer ? (Integer) meglerProps.get("SessionId") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     FillEventHistory() { this((int) 0, (android.os.Bundle) null); }
     public static final class Event {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

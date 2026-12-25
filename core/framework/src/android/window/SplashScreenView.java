@@ -39,12 +39,12 @@ public final class SplashScreenView extends android.widget.FrameLayout {
     }
     public static class SplashScreenViewParcelable implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.window.SplashScreenView.SplashScreenViewParcelable.class);
         public SplashScreenViewParcelable(android.window.SplashScreenView p0) {}
         public void clearIfNeeded() {}
         public int describeContents() { return 0; }
         public void setClientCallback(android.os.RemoteCallback p0) { meglerProps.put("ClientCallback", p0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         SplashScreenViewParcelable() { this((android.window.SplashScreenView) null); }
     }
     // ---- end of generated nested classes

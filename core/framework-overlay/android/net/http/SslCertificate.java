@@ -118,9 +118,12 @@ public class SslCertificate {
 
     /* The platform's own word for a label (framework-res, by its name), else English. */
     private static String word(String name, String english) {
-        android.content.res.Resources r = android.content.res.Resources.getSystem();
-        int id = r.getIdentifier(name, "string", "android");
-        return id != 0 ? r.getString(id) : english;
+        try {
+            android.content.res.Resources r = android.content.res.Resources.getSystem();
+            int id = r.getIdentifier(name, "string", "android");
+            if (id != 0) return r.getString(id);
+        } catch (RuntimeException ignored) {}
+        return english;
     }
     private static void heading(android.content.Context c, android.widget.LinearLayout box, String text) {
         android.widget.TextView t = new android.widget.TextView(c);

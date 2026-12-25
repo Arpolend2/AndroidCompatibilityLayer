@@ -1,0 +1,273 @@
+From 07e9284f0ad210e5084c41a4610e4d063b5495e3 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 20:23:32 +0700
+Subject: [PATCH] mesa/st: keep GLSL shader objects' NIR serialized between
+ links
+
+Only the linker reads gl_shader::nir, but shader objects usually live for
+the whole session (Asphalt 9: 162 MB of NIR for 860 shaders).  After
+st_link_shader, each attached shader's NIR is serialized (unstripped)
+into gl_shader::nir_blob and freed; the next link deserializes it first,
+recompiling from source if that fails.  Recompiling a shader drops the
+stale blob.  MESA_GLSL_RELEASE_NIR=0 disables it.  'glsh ... blob' is
+added to the fdkmt mem line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/compiler/glsl/glsl_parser_extras.cpp      |  1 +
+ .../drivers/freedreno/freedreno_screen.c      |  3 +-
+ src/mesa/main/shader_types.h                  | 11 ++-
+ src/mesa/main/shaderobj.c                     | 73 ++++++++++++++++++-
+ src/mesa/main/shaderobj.h                     |  7 ++
+ src/mesa/state_tracker/st_glsl_to_nir.cpp     | 27 +++++++
+ src/util/u_memstat.h                          |  1 +
+ 7 files changed, 120 insertions(+), 3 deletions(-)
+
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index ede402a..568134b 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -2459,6 +2459,7 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+    ralloc_free(shader->ir);
+    ralloc_free(shader->nir);
+    shader->nir = NULL;
++   _mesa_shader_drop_nir_blob(shader);   /* blob cu khong con dung */
+    shader->ir = new(shader) ir_exec_list;
+    if (!state->error && !state->translation_unit.is_empty())
+       _mesa_ast_to_hir(shader->ir, state);
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index b96863b..18ef2da 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -177,12 +177,13 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+    size_t n = strlen(buf);
+    if (n + 1 < size) {
+       snprintf(buf + n, size - n,
+-               " | glsh %d src %.2fMB tree %.2fMB nir %.2fMB | glprog %d "
++               " | glsh %d src %.2fMB tree %.2fMB nir %.2fMB blob %.2fMB | glprog %d "
+                "tree %.2fMB nir %.2fMB ser %.2fMB | shprog %d %.2fMB",
+                (int)u_memstat_get(U_MEMSTAT_GLSH_OBJ),
+                u_memstat_get(U_MEMSTAT_GLSH_SRC) * M,
+                u_memstat_get(U_MEMSTAT_GLSH_TREE) * M,
+                u_memstat_get(U_MEMSTAT_GLSH_NIR) * M,
++               u_memstat_get(U_MEMSTAT_GLSH_BLOB) * M,
+                (int)u_memstat_get(U_MEMSTAT_PROG_OBJ),
+                u_memstat_get(U_MEMSTAT_PROG_TREE) * M,
+                u_memstat_get(U_MEMSTAT_PROG_NIR) * M,
+diff --git a/src/mesa/main/shader_types.h b/src/mesa/main/shader_types.h
+index f060ec6..c5b9a49 100644
+--- a/src/mesa/main/shader_types.h
++++ b/src/mesa/main/shader_types.h
+@@ -203,7 +203,16 @@ struct gl_shader
+    struct nir_shader *nir;
+    struct ir_exec_list *ir;
+ 
+-   int64_t memstat[4];   /* util/u_memstat.h: obj, src, tree, nir */
++   int64_t memstat[5];   /* util/u_memstat.h: obj, src, tree, nir, blob */
++
++   /* MESA_GLSL_RELEASE_NIR (mac dinh bat): sau khi link, `nir` duoc tuan tu
++    * hoa vao nir_blob va giai phong; link lan sau dung lai tu blob.
++    * nir_from_blob = nir dung lai tu blob ma chua bi bien dich lai.
++    */
++   void *nir_blob;
++   size_t nir_blob_size;
++   const struct nir_shader_compiler_options *nir_options;
++   struct nir_shader *nir_from_blob;
+ 
+    /**
+     * Whether early fragment tests are enabled as defined by
+diff --git a/src/mesa/main/shaderobj.c b/src/mesa/main/shaderobj.c
+index efb9a5a..f4be8b1 100644
+--- a/src/mesa/main/shaderobj.c
++++ b/src/mesa/main/shaderobj.c
+@@ -44,6 +44,10 @@
+ #include "util/ralloc.h"
+ #include "util/u_atomic.h"
+ #include "util/u_memstat.h"
++#include "util/blob.h"
++#include "util/u_debug.h"
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_serialize.h"
+ #include "util/u_range_remap.h"
+ 
+ /**********************************************************************/
+@@ -120,7 +124,7 @@ _mesa_new_shader(GLuint name, mesa_shader_stage stage)
+ void
+ _mesa_shader_memstat(struct gl_shader *sh, bool dead)
+ {
+-   int64_t src = 0, tree = 0, nir = 0;
++   int64_t src = 0, tree = 0, nir = 0, blob = 0;
+    if (!dead) {
+       if (sh->Source)
+          src += strlen(sh->Source) + 1;
+@@ -128,13 +132,79 @@ _mesa_shader_memstat(struct gl_shader *sh, bool dead)
+          src += strlen(sh->FallbackSource) + 1;
+       tree = u_memstat_ralloc_tree(sh, sh->nir);
+       nir = u_memstat_ralloc_tree(sh->nir, NULL);
++      blob = sh->nir_blob ? sh->nir_blob_size : 0;
+    }
++   u_memstat_set(&sh->memstat[4], U_MEMSTAT_GLSH_BLOB, blob);
+    u_memstat_set(&sh->memstat[0], U_MEMSTAT_GLSH_OBJ, dead ? 0 : 1);
+    u_memstat_set(&sh->memstat[1], U_MEMSTAT_GLSH_SRC, src);
+    u_memstat_set(&sh->memstat[2], U_MEMSTAT_GLSH_TREE, tree);
+    u_memstat_set(&sh->memstat[3], U_MEMSTAT_GLSH_NIR, nir);
+ }
+ 
++void
++_mesa_shader_drop_nir_blob(struct gl_shader *sh)
++{
++   free(sh->nir_blob);
++   sh->nir_blob = NULL;
++   sh->nir_blob_size = 0;
++   sh->nir_from_blob = NULL;
++}
++
++static bool
++release_nir_enabled(void)
++{
++   static int v = -1;
++   if (v < 0)
++      v = debug_get_bool_option("MESA_GLSL_RELEASE_NIR", true);
++   return v;
++}
++
++void
++_mesa_shader_release_nir(struct gl_shader *sh)
++{
++   if (!sh->nir || !release_nir_enabled())
++      return;
++
++   /* NIR dung lai tu blob va chua bi bien dich lai: blob van dung. */
++   if (!(sh->nir_blob && sh->nir == sh->nir_from_blob)) {
++      struct blob b;
++      blob_init(&b);
++      /* khong strip: linker can ten bien / interface */
++      nir_serialize(&b, sh->nir, false);
++      if (b.out_of_memory) {
++         blob_finish(&b);
++         return;
++      }
++      _mesa_shader_drop_nir_blob(sh);
++      blob_finish_get_buffer(&b, &sh->nir_blob, &sh->nir_blob_size);
++      sh->nir_options = sh->nir->options;
++   }
++
++   ralloc_free(sh->nir);
++   sh->nir = NULL;
++   sh->nir_from_blob = NULL;
++   _mesa_shader_memstat(sh, false);
++}
++
++bool
++_mesa_shader_restore_nir(struct gl_shader *sh)
++{
++   if (sh->nir || !sh->nir_blob)
++      return true;
++
++   struct blob_reader r;
++   blob_reader_init(&r, sh->nir_blob, sh->nir_blob_size);
++   nir_shader *nir = nir_deserialize(NULL, sh->nir_options, &r);
++   if (!nir || r.overrun) {
++      ralloc_free(nir);
++      return false;
++   }
++   sh->nir = nir;
++   sh->nir_from_blob = nir;
++   _mesa_shader_memstat(sh, false);
++   return true;
++}
++
+ void
+ _mesa_program_memstat(struct gl_program *prog, bool dead)
+ {
+@@ -172,6 +242,7 @@ void
+ _mesa_delete_shader(struct gl_context *ctx, struct gl_shader *sh)
+ {
+    _mesa_shader_memstat(sh, true);
++   _mesa_shader_drop_nir_blob(sh);
+    _mesa_shader_spirv_data_reference(&sh->spirv_data, NULL);
+    free((void *)sh->Source);
+    free((void *)sh->FallbackSource);
+diff --git a/src/mesa/main/shaderobj.h b/src/mesa/main/shaderobj.h
+index ef32fa5..666cd6e 100644
+--- a/src/mesa/main/shaderobj.h
++++ b/src/mesa/main/shaderobj.h
+@@ -125,6 +125,13 @@ _mesa_delete_shader_program(struct gl_context *ctx,
+  * thread GL dang so huu doi tuong.
+  */
+ void _mesa_shader_memstat(struct gl_shader *sh, bool dead);
++
++/* NIR cua shader object chi linker can: cat thanh blob sau link, dung lai
++ * truoc link. drop: bo blob (khi bien dich lai / xoa).
++ */
++void _mesa_shader_release_nir(struct gl_shader *sh);
++bool _mesa_shader_restore_nir(struct gl_shader *sh);
++void _mesa_shader_drop_nir_blob(struct gl_shader *sh);
+ void _mesa_program_memstat(struct gl_program *prog, bool dead);
+ void _mesa_shader_program_memstat(struct gl_shader_program *shProg, bool dead);
+ 
+diff --git a/src/mesa/state_tracker/st_glsl_to_nir.cpp b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+index 07f1344..30ec3b3 100644
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -46,6 +46,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/glsl_types.h"
+ #include "compiler/glsl/glsl_to_nir.h"
++#include "compiler/glsl/glsl_parser_extras.h"
+ #include "compiler/glsl/gl_nir.h"
+ #include "compiler/glsl/gl_nir_linker.h"
+ #include "compiler/glsl/ir.h"
+@@ -768,11 +769,37 @@ st_finalize_nir(struct st_context *st, struct gl_program *prog,
+       NIR_PASS(_, nir, gl_nir_lower_images, NULL, false);
+ }
+ 
++static void st_link_shader_impl(struct gl_context *ctx,
++                                struct gl_shader_program *prog);
++
+ /**
+  * Link a GLSL shader program.  Called via glLinkProgram().
++ *
++ * NIR cua cac shader object co the dang nam trong blob (xem
++ * _mesa_shader_release_nir): dung lai truoc khi link, cat lai sau khi link.
+  */
+ void
+ st_link_shader(struct gl_context *ctx, struct gl_shader_program *prog)
++{
++   for (unsigned i = 0; i < prog->NumShaders; i++) {
++      struct gl_shader *sh = prog->Shaders[i];
++      if (!_mesa_shader_restore_nir(sh)) {
++         /* Blob hong: bien dich lai tu ma nguon (nhu fallback shader cache). */
++         mesa_loge("glsl: nir_deserialize failed for shader %u, recompiling",
++                   sh->Name);
++         _mesa_shader_drop_nir_blob(sh);
++         _mesa_glsl_compile_shader(ctx, sh, NULL, false, false, true);
++      }
++   }
++
++   st_link_shader_impl(ctx, prog);
++
++   for (unsigned i = 0; i < prog->NumShaders; i++)
++      _mesa_shader_release_nir(prog->Shaders[i]);
++}
++
++static void
++st_link_shader_impl(struct gl_context *ctx, struct gl_shader_program *prog)
+ {
+    unsigned int i;
+    bool spirv = false;
+diff --git a/src/util/u_memstat.h b/src/util/u_memstat.h
+index 23888a6..42f3cb6 100644
+--- a/src/util/u_memstat.h
++++ b/src/util/u_memstat.h
+@@ -23,6 +23,7 @@ enum u_memstat_id {
+    U_MEMSTAT_GLSH_SRC,     /* Source + FallbackSource */
+    U_MEMSTAT_GLSH_TREE,    /* cay ralloc cua gl_shader (IR GLSL...), tru nir */
+    U_MEMSTAT_GLSH_NIR,     /* gl_shader::nir */
++   U_MEMSTAT_GLSH_BLOB,    /* gl_shader::nir_blob (NIR da cat sau link) */
+    U_MEMSTAT_PROG_OBJ,     /* gl_program dang song */
+    U_MEMSTAT_PROG_TREE,    /* cay ralloc cua gl_program, tru nir */
+    U_MEMSTAT_PROG_NIR,     /* gl_program::nir (st giu toi bien the dau) */
+-- 
+2.35.1.windows.2
+

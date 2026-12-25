@@ -4,12 +4,12 @@ package android.service.chooser;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ChooserAction implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.chooser.ChooserAction.class);
     public int describeContents() { return 0; }
     public android.app.PendingIntent getAction() { return (android.app.PendingIntent) meglerProps.get("Action"); }
     public android.graphics.drawable.Icon getIcon() { return (android.graphics.drawable.Icon) meglerProps.get("Icon"); }
     public java.lang.CharSequence getLabel() { return (java.lang.CharSequence) meglerProps.get("Label"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ChooserAction() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

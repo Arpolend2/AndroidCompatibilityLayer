@@ -147,6 +147,36 @@ int testLiveGbm(EGLDisplay display, EGLConfig config)
                     }
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
                 producerError.clear();
+                if (i == 1) {
+                    AuroraDmaBufFrame scene;
+                    produced = EmbeddedGpuTransport::copySceneTextureToGbm(texture, width, 64,
+                                                                            &scene, &producerError) &&
+                        scene.sceneResource && !scene.probeOnly && scene.id &&
+                        scene.width == width && scene.height == 64;
+                    QString importError;
+                    const GLuint imported = produced ? aurora_import_dma_buf_texture(scene, display, &importError) : 0;
+                    GLuint fbo = 0;
+                    GLubyte copied[64 * 64 * 4] = {};
+                    if (imported) {
+                        glGenFramebuffers(1, &fbo);
+                        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, imported, 0);
+                        produced = fbo && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                        if (produced) {
+                            glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, copied);
+                            produced = glGetError() == GL_NO_ERROR &&
+                                std::memcmp(copied, pixels, sizeof(copied)) == 0;
+                        }
+                    } else {
+                        produced = false;
+                        if (producerError.isEmpty()) producerError = importError;
+                    }
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    if (fbo) glDeleteFramebuffers(1, &fbo);
+                    if (imported) glDeleteTextures(1, &imported);
+                    glBindTexture(GL_TEXTURE_2D, texture);
+                    if (!produced) break;
+                }
                 const bool accepted = client.presentGbmTexture(texture, width, 64, &producerError);
                 produced = (i < 3) ? accepted : (!accepted && !producerError.isEmpty());
             }

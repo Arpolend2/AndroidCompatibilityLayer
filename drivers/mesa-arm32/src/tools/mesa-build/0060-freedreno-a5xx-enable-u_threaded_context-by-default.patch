@@ -1,0 +1,54 @@
+From 78e2457f53274da67d309346121a6b6c13974fc4 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 17:31:08 +0700
+Subject: [PATCH] freedreno/a5xx: enable u_threaded_context by default
+
+With the constbuf0 fix tc renders correctly (dEQP GLES2 main groups
+clean) and Asphalt 9 gains ~15-20% FPS.  Disable with FD5_TC=0 or the
+file %TEMP%\fd_tc_off.on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_screen.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index 8831ef4..babe166 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -127,9 +127,10 @@ static const enum pc_di_primtype primtypes[] = {
+ /* clang-format on */
+ 
+ 
+-/* u_threaded_context cho a5xx. MAC DINH TAT (Asphalt 9 nhanh hon ~15-20% khi
+- * bat nhung chua kiem tra du). Bat: FD5_TC=1 hoac file %TEMP%\fd_tc_on.on.
+- * Ket qua duoc nho (screen cap va moi context phai thong nhat).
++/* u_threaded_context cho a5xx. MAC DINH BAT tu 2026-11-29 (patch 0059 sua
++ * mat uniform; Asphalt 9 +15-20% FPS, dEQP sach). Tat: FD5_TC=0 hoac file
++ * %TEMP%\fd_tc_off.on (temp cua app). Ket qua duoc nho (screen cap va moi
++ * context phai thong nhat).
+  */
+ bool
+ fd5_tc_enabled(void)
+@@ -138,14 +139,14 @@ fd5_tc_enabled(void)
+    if (tc >= 0)
+       return tc;
+ 
+-   bool on = debug_get_bool_option("FD5_TC", false);
++   bool on = debug_get_bool_option("FD5_TC", true);
+ #ifdef _WIN32
+-   if (!on && !getenv("FD5_TC")) {
++   if (on && !getenv("FD5_TC")) {
+       char p[MAX_PATH];
+       DWORD n = GetTempPathA(MAX_PATH, p);
+       if (n && n + 16 < MAX_PATH) {
+-         strcat(p, "fd_tc_on.on");
+-         on = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++         strcat(p, "fd_tc_off.on");
++         on = GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES;
+       }
+    }
+ #endif
+-- 
+2.35.1.windows.2
+

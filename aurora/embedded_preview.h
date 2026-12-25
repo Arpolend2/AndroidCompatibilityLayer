@@ -28,6 +28,7 @@ class QProcess;
 class QEventLoop;
 class PreviewKeyboard;
 class AuroraPickerHost;
+class StandaloneApkExport;
 
 class EmbeddedChannel : public QObject
 {
@@ -67,6 +68,7 @@ class EmbeddedPreview : public PreviewPlayer, public EmbeddedEndpoint
     Q_PROPERTY(QString status READ remoteStatus NOTIFY remoteStatusChanged)
     Q_PROPERTY(bool showStatus READ remoteShowStatus NOTIFY remoteStatusChanged)
     Q_PROPERTY(bool splashPresented READ splashPresented NOTIFY splashPresentedChanged)
+    Q_PROPERTY(QVariantList storeDownloads READ storeDownloads NOTIFY storeDownloadsChanged)
 public:
     explicit EmbeddedPreview(QObject *parent = nullptr);
     ~EmbeddedPreview() override { cancelWebViewCalls(); }
@@ -106,6 +108,7 @@ public:
     QString remoteStatus() const { return m_status; }
     bool remoteShowStatus() const { return !m_status.isEmpty(); }
     bool splashPresented() const { return m_splashPresented; }
+    QVariantList storeDownloads() const { return m_storeDownloads; }
     void setSurface(PreviewSurface *surface) override;
     QImage frame() const override { return m_frame; }
     QImage backPreview() const override { return m_remoteBackPreview; }
@@ -120,6 +123,8 @@ public:
     Q_INVOKABLE bool requestGestureBack() override;
     Q_INVOKABLE void returnToManagerAfterBack();
     Q_INVOKABLE bool setStorePageActive(bool active);
+    Q_INVOKABLE void closeStoreWhenIdle();
+    Q_INVOKABLE void cancelStoreCloseWhenIdle();
     void setViewport(qreal width, qreal height, qreal ratio, int rotation = -1) override;
     void setDisplayRotation(int rotation) override;
     void expectRestart();
@@ -146,6 +151,8 @@ signals:
     void photoValidated(const QString &token, bool valid);
     void channelError(const QString &reason);
     void shutdownComplete();
+    void storeAutoCloseInterrupted();
+    void storeDownloadsChanged();
 private slots:
     void splashFrameSwapped(int generation);
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
@@ -213,6 +220,7 @@ private:
     bool m_testLegacyGpu = false;
 #endif
     QString m_status;
+    QVariantList m_storeDownloads;
     qreal m_width = 0, m_height = 0, m_ratio = 1;
     bool m_stopping = false;
     bool m_restarting = false;
@@ -227,6 +235,9 @@ private:
     bool m_ignorePendingBackResult = false;
     bool m_remoteWindowPaused = false;
     bool m_storeBackgroundNotified = false;
+    bool m_storeAutoClosePending = false;
+    int m_storeAutoCloseSerial = 0;
+    int m_storeAutoCloseCommit = 0;
     bool m_dark = false;
     QColor m_accent;
 };
@@ -239,6 +250,7 @@ public:
     ~EmbeddedPreviewChild() override;
     bool enableBackFrameHistory();
     bool enableBackgroundNotification();
+    void setStoreExporter(StandaloneApkExport *exporter);
     bool connectTo(const QString &endpoint, QString *error);
     void notifyShutdownComplete();
     megler_keyboard_host keyboardHost();
@@ -278,7 +290,9 @@ private:
     void receive(const QJsonObject &message);
     void sendFrame();
     void sendStatus();
+    void sendStoreDownloads();
     void syncWindowPaused();
+    void checkStoreAutoClose();
     void maybeStart();
     void command(const QString &type, const QJsonObject &values = QJsonObject());
     PreviewPlayer *m_player;
@@ -319,6 +333,12 @@ private:
     bool m_windowPaused = false;
     bool m_windowPauseApplied = false;
     bool m_backgroundObserverRegistered = false;
+    StandaloneApkExport *m_storeExporter = nullptr;
+    int m_storeDownloadCountLogged = -1;
+    QTimer m_storeCloseTimer;
+    int m_storeCloseRequest = 0;
+    int m_storeCloseBlockReason = -1;
+    uint64_t m_storeObservedActivity = UINT64_MAX;
     QString m_lastStatus;
 };
 

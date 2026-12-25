@@ -53,8 +53,12 @@ protected:
             "uniform vec4 firstColor;\n"
             "uniform vec4 lastColor;\n"
             "uniform float opacity;\n"
+            "uniform int tile;\n"
             "void main() {\n"
-            "  vec4 c = mix(firstColor, lastColor, clamp(position, 0.0, 1.0));\n"
+            "  float t = position;\n"
+            "  if (tile == 1) t = fract(t);\n"
+            "  else if (tile == 2) t = 1.0 - abs(mod(t, 2.0) - 1.0);\n"
+            "  vec4 c = mix(firstColor, lastColor, clamp(t, 0.0, 1.0));\n"
             "  float alpha = c.a * opacity;\n"
             "  gl_FragColor = vec4(c.rgb * alpha, alpha);\n"
             "}\n";
@@ -94,6 +98,7 @@ void LinearGradientShader::updateState(const RenderState &state, QSGMaterial *ma
     program()->setUniformValue("lastColor", QVector4D(gradient.last.redF(), gradient.last.greenF(),
                                                        gradient.last.blueF(), gradient.last.alphaF()));
     program()->setUniformValue("opacity", float(state.opacity() * gradient.paintAlpha));
+    program()->setUniformValue("tile", gradient.tile);
 }
 
 bool readCoordinate(const QVector<qreal> &data, int index, qreal *value)

@@ -1,5 +1,12 @@
 package android.os;
 
+/**
+ * As Android's: a receiver made by its owner is local and hands send() to onReceiveResult, on its handler if it has one. Written
+ * into a parcel it is a binder (made once) that carries send() back to it; read from a parcel (CREATOR) it is a receiver that
+ * is not local, whose send() goes through that binder. androidx's credentials library copies the receiver it hands Google Play
+ * services' hidden activity so (CredentialProviderBaseController.toIpcFriendlyResultReceiver: writeToParcel, then
+ * ResultReceiver.CREATOR.createFromParcel), and with the CREATOR left null WhatsApp ended as it offered to make a passkey.
+ */
 public class ResultReceiver implements Parcelable {
     private static final String DESCRIPTOR = "com.android.internal.os.IResultReceiver";
     private final boolean mLocal;

@@ -84,8 +84,8 @@ public abstract class Layout {
         while (e > s) { char c = mText.charAt(e - 1); if (c == '\n') { e--; continue; } if (c != ' ' && c != '\t') break; e--; }
         return e;
     }
-    public final int getLineBottom(int line) { return getLineTop(line + 1); }
-    public final int getLineBottom(int line, boolean includeSpacing) { return getLineTop(line + 1); }
+    public int getLineBottom(int line) { return getLineTop(line + 1); }
+    public int getLineBottom(int line, boolean includeSpacing) { return getLineTop(line + 1); }
     public final int getLineBaseline(int line) { return getLineTop(line + 1) - getLineDescent(line); }
     public final int getLineAscent(int line) { return getLineTop(line) - (getLineTop(line + 1) - getLineDescent(line)); }
     public int getLineForVertical(int v) {
@@ -252,6 +252,8 @@ public abstract class Layout {
     public int getStartHyphenEdit(int p0) { return 0; }
     public boolean getUseBoundsForWidth() { return false; }
     public boolean isFontPaddingIncluded() { return false; }
+    /** Android 13's (StaticLayout and BoringLayout have their own): Compose's text layout asks every Layout on 13 and later. */
+    public boolean isFallbackLineSpacingEnabled() { return false; }
     public boolean primaryIsTrailingPrevious(int p0) { return false; }
     public boolean[] primaryIsTrailingPreviousAllLineOffsets(int p0) { return null; }
     public boolean shouldClampCursor(int p0) { return false; }

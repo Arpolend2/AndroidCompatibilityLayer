@@ -132,7 +132,7 @@ public final class AndroidColorResourcesTest {
         b.putShort((short) 0x0103).putShort((short) 16).putInt(24).putInt(1).putInt(-1).putInt(-1).putInt(0);
         XmlBlock.Parser parser = new XmlBlock(b.array(), "colour-provenance.xml").newParser();
         parser.mRes = resources;
-        parser.mMeglerResourceId = origin;
+        parser.meglerPlatform = origin >>> 24 == 1;
         parser.next();
         return parser;
     }
@@ -162,6 +162,11 @@ public final class AndroidColorResourcesTest {
             check(resources.meglerValue(id, value, true) && value.data == original(id),
                     "internal framework lookup preserves Android 9 table colour");
         }
+        int deviceDefaultAccent = 0x0106002c;
+        check(resources.meglerValue(deviceDefaultAccent, value, true)
+                && value.data == original(deviceDefaultAccent), "DeviceDefault accent resolves as an Android 9 colour");
+        check(resources.getColor(deviceDefaultAccent, null) != value.data,
+                "public lookup of the same ID uses its Material You meaning");
         for (int id = FIRST; id <= LAST; id++) {
             resources.getValue(id, value, true);
             check(value.type == TypedValue.TYPE_INT_COLOR_ARGB8, "all public Material You colours resolve");
@@ -216,6 +221,26 @@ public final class AndroidColorResourcesTest {
                 "platform theme retains Android 9 private colour despite ID collision");
         attrs = platformTheme.obtainStyledAttributes(new int[] {android.R.attr.colorAccent});
         check(attrs.getColor(0, 0) == original(FIRST), "platform styled attribute is not recoloured");
+        attrs.recycle();
+        resources.platform.style(0x01030002, android.R.attr.colorAccent, deviceDefaultAccent);
+        Resources.Theme deviceTheme = resources.newTheme();
+        deviceTheme.applyStyle(0x01030002, true);
+        attrs = deviceTheme.obtainStyledAttributes(new int[] {android.R.attr.colorAccent});
+        TypedValue platformAccent = new TypedValue();
+        boolean platformResolved = (Boolean) Resources.class.getMethod(
+                "meglerValue", int.class, TypedValue.class, boolean.class)
+                .invoke(resources, deviceDefaultAccent, platformAccent, true);
+        check(platformResolved && attrs.getColor(0, 0) == platformAccent.data,
+                "DeviceDefault theme matches its framework resource, not the public colliding colour");
+        attrs.recycle();
+        TypedValue unresolved = new TypedValue();
+        unresolved.type = TypedValue.TYPE_REFERENCE;
+        unresolved.data = FIRST;
+        attrs = new TypedArray(resources, null, 1);
+        attrs.set(0, unresolved);
+        check(attrs.getColor(0, 0) == original(FIRST), "typed array colour lookup retains platform namespace");
+        check(attrs.getColorStateList(0).getDefaultColor() == original(FIRST),
+                "typed array colour-state-list lookup retains platform namespace");
         attrs.recycle();
         attrs = resources.obtainAttributes(attributes(resources, 0x7f020001, TypedValue.TYPE_REFERENCE, FIRST),
                 new int[] {android.R.attr.colorAccent});

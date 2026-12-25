@@ -10,14 +10,14 @@ public final class RecognitionPart implements android.os.Parcelable {
     public static final int CONFIDENCE_LEVEL_MEDIUM_HIGH = 4;
     public static final int CONFIDENCE_LEVEL_MEDIUM_LOW = 2;
     public static int CONFIDENCE_LEVEL_UNKNOWN;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.speech.RecognitionPart.class);
     public static java.lang.String confidenceLevelToString(int p0) { return null; }
     public int describeContents() { return 0; }
     public int getConfidenceLevel() { return (meglerProps.get("ConfidenceLevel") instanceof Integer ? (Integer) meglerProps.get("ConfidenceLevel") : 0); }
     public java.lang.String getFormattedText() { return (java.lang.String) meglerProps.get("FormattedText"); }
     public java.lang.String getRawText() { return (java.lang.String) meglerProps.get("RawText"); }
     public long getTimestampMillis() { return (meglerProps.get("TimestampMillis") instanceof Long ? (Long) meglerProps.get("TimestampMillis") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RecognitionPart() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

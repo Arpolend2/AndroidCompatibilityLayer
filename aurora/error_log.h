@@ -28,7 +28,7 @@ void sendCoreLine(int level, const char *line);
 bool startCollector(QString *error);
 bool startForwarding(QString *error);
 bool startStandaloneSnapshots(const QString &sharedRoot, const QString &applicationId, QString *error);
-bool setStandaloneSnapshotRoot(const QString &sharedRoot, QString *error);
+bool setStandaloneSnapshotRoot(const QString &sharedRoot, QString *error, bool manageCaptureState = false);
 bool flushStandaloneSnapshots();
 QString standaloneSnapshotError();
 bool startPersistence(const QString &privateRoot, QString *error);

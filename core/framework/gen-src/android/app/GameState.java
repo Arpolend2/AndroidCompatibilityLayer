@@ -4,7 +4,7 @@ package android.app;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GameState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.GameState.class);
     public static final int MODE_CONTENT = 4;
     public static final int MODE_GAMEPLAY_INTERRUPTIBLE = 2;
     public static final int MODE_GAMEPLAY_UNINTERRUPTIBLE = 3;
@@ -17,6 +17,6 @@ public final class GameState implements android.os.Parcelable {
     public int getMode() { return (meglerProps.get("Mode") instanceof Integer ? (Integer) meglerProps.get("Mode") : 0); }
     public int getQuality() { return (meglerProps.get("Quality") instanceof Integer ? (Integer) meglerProps.get("Quality") : 0); }
     public boolean isLoading() { return (meglerProps.get("Loading") instanceof Boolean ? (Boolean) meglerProps.get("Loading") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     GameState() { this((boolean) false, (int) 0); }
 }

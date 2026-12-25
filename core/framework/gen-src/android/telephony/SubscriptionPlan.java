@@ -6,7 +6,7 @@ public final class SubscriptionPlan implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final long BYTES_UNKNOWN = -1L;
     public static final long BYTES_UNLIMITED = 9223372036854775807L;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.SubscriptionPlan.class);
     public static final int LIMIT_BEHAVIOR_BILLED = 1;
     public static final int LIMIT_BEHAVIOR_DISABLED = 0;
     public static final int LIMIT_BEHAVIOR_THROTTLED = 2;
@@ -29,7 +29,7 @@ public final class SubscriptionPlan implements android.os.Parcelable {
     public int getSubscriptionStatus() { return (meglerProps.get("SubscriptionStatus") instanceof Integer ? (Integer) meglerProps.get("SubscriptionStatus") : 0); }
     public java.lang.CharSequence getSummary() { return (java.lang.CharSequence) meglerProps.get("Summary"); }
     public java.lang.CharSequence getTitle() { return (java.lang.CharSequence) meglerProps.get("Title"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SubscriptionPlan() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

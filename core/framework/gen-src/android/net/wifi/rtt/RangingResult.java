@@ -4,7 +4,7 @@ package android.net.wifi.rtt;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RangingResult implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.rtt.RangingResult.class);
     public static final int STATUS_FAIL = 1;
     public static final int STATUS_RESPONDER_DOES_NOT_SUPPORT_IEEE80211MC = 2;
     public static final int STATUS_SUCCESS = 0;
@@ -39,7 +39,7 @@ public final class RangingResult implements android.os.Parcelable {
     public boolean isRangingAuthenticated() { return (meglerProps.get("RangingAuthenticated") instanceof Boolean ? (Boolean) meglerProps.get("RangingAuthenticated") : false); }
     public boolean isRangingFrameProtected() { return (meglerProps.get("RangingFrameProtected") instanceof Boolean ? (Boolean) meglerProps.get("RangingFrameProtected") : false); }
     public boolean isSecureHeLtfEnabled() { return (meglerProps.get("SecureHeLtfEnabled") instanceof Boolean ? (Boolean) meglerProps.get("SecureHeLtfEnabled") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RangingResult() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

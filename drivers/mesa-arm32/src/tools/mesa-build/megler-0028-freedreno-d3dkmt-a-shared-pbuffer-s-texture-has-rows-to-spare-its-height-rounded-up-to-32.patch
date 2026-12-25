@@ -1,0 +1,59 @@
+From 4def55ff12cff25a47ee8162c793b85ce6bce3f0 Mon Sep 17 00:00:00 2001
+From: Ilya Vysotsky <il.mohoff2016@yandex.ru>
+Date: Thu, 26 Nov 2026 23:36:54 +0400
+Subject: [PATCH] freedreno/d3dkmt: a shared pbuffer's texture has rows to
+ spare, its height rounded up to 32
+
+Megler's patch on top of OpenGLES-For-Windows-Phone's 63 and megler-0025
+to 0027. The Direct3D 11 texture fd_wgl_create_shared_pbuffer makes for a
+pbuffer had exactly the pbuffer's rows, and Mesa renders into it as a
+linear surface. A5xx works on such surfaces in blocks: fd5_layout aligns
+the last level of every linear surface of Mesa's own to 32 rows, as the
+blits over-fetch past it, and an allocation imported by its share handle
+has no rows to spare. With a window of 888x499 (Asphalt 9 told of a Moto
+G5 Plus) or 1142x642 (Asphalt 9 at a render size of 1280) the GPU hung at
+the first frame the shell took, the kernel reset it 2.5 s later, and every
+frame after flickered: the device lost. The same windows in pbuffers of
+Mesa's own (FD_EGL_PBUFFER_SHARED=0) never hung; 1280x720 and 2560x1440
+never did either way.
+
+The texture is now made with its height rounded up to 32; the resource
+keeps the pbuffer's size. Whoever opens the texture by its share handle
+takes the frame from its first `height` rows (Megler's shell does).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../freedreno/d3dkmt/fd_wgl_framebuffer.cpp       | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/winsys/freedreno/d3dkmt/fd_wgl_framebuffer.cpp b/src/gallium/winsys/freedreno/d3dkmt/fd_wgl_framebuffer.cpp
+index e6f9ae0..66d43a4 100644
+--- a/src/gallium/winsys/freedreno/d3dkmt/fd_wgl_framebuffer.cpp
++++ b/src/gallium/winsys/freedreno/d3dkmt/fd_wgl_framebuffer.cpp
+@@ -765,9 +765,22 @@ fd_wgl_create_shared_pbuffer(struct pipe_screen *screen, HANDLE import,
+       }
+       pb->share = import;
+    } else {
++      /* Megler: the texture's rows go on past the pbuffer's, its height
++       * rounded up to 32. A5xx works on a linear surface in blocks, and
++       * fd5_layout gives the last level of every one of Mesa's own rows to
++       * spare (the blits over-fetch past it); an allocation imported by its
++       * share handle has none. A texture of exactly the pbuffer's rows hung
++       * the GPU at the first frame the shell took with Asphalt 9's windows
++       * of 888x499 and 1142x642 -- the device lost 2.5 s later, every frame
++       * after flickering -- while pbuffers of Mesa's own of those sizes,
++       * and shared ones of 720 and 1440 rows, never did. The resource
++       * keeps the pbuffer's size; only the allocation is taller, and
++       * whoever opens the texture by its share handle takes the frame from
++       * its first `height` rows.
++       */
+       D3D11_TEXTURE2D_DESC td = {};
+       td.Width = width;
+-      td.Height = height;
++      td.Height = align(height, 32);
+       td.MipLevels = 1;
+       td.ArraySize = 1;
+       td.Format = (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+-- 
+2.53.0.windows.2
+

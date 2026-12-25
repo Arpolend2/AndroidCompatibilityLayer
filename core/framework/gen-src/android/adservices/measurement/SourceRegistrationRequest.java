@@ -4,11 +4,11 @@ package android.adservices.measurement;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SourceRegistrationRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.measurement.SourceRegistrationRequest.class);
     public int describeContents() { return 0; }
     public android.view.InputEvent getInputEvent() { return (android.view.InputEvent) meglerProps.get("InputEvent"); }
     public java.util.List getRegistrationUris() { return (meglerProps.get("RegistrationUris") != null ? (java.util.List) meglerProps.get("RegistrationUris") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SourceRegistrationRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

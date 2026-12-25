@@ -483,6 +483,33 @@ std::vector<StorageHost::Link> StorageHost::links() {
     return all;
 }
 
+std::vector<StorageHost::Link> StorageHost::linksGiven() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Link> all;
+    if (given_)
+        for (const Root& root : *given_) all.push_back(root.link);
+    return all;
+}
+
+std::string StorageHost::nameForPicked(const std::string& folderName) {
+    // The folders the layer makes in its own /sdcard (core/src/bionic/mg_libc_io.c, k_standard_dirs), and Android 10's two more.
+    static const char* const own[] = {"Alarms", "DCIM", "Documents", "Download", "Movies", "Music", "Notifications", "Pictures", "Podcasts", "Ringtones",
+                                      "Audiobooks", "Recordings"};
+    const auto usable = [this](const std::string& name) {
+        for (const char* o : own)
+            if (loweredAscii(name) == loweredAscii(o)) return false;
+        return nameFree(name);
+    };
+    std::string base;
+    for (const char c : folderName) base += (c == '/' || c == '\\' || c == ':' || static_cast<unsigned char>(c) < 32) ? '_' : c;
+    while (!base.empty() && (base.back() == ' ' || base.back() == '.')) base.pop_back();
+    while (!base.empty() && base.front() == ' ') base.erase(base.begin());
+    if (base.empty() || !nameAllowed(base)) base = "Folder";
+    std::string candidate = base;
+    for (int n = 2; !usable(candidate) && n < 100; n++) candidate = base + " " + std::to_string(n);
+    return usable(candidate) ? candidate : std::string();
+}
+
 bool StorageHost::nameFree(const std::string& name) {
     if (!nameAllowed(name)) return false;
     const std::string wanted = loweredAscii(name);

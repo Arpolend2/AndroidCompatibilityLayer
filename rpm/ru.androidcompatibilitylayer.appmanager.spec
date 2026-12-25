@@ -1,20 +1,36 @@
 Name:       ru.androidcompatibilitylayer.appmanager
 Summary:    AndroidCompatibilityLayer for Aurora OS
-Version:    0.4.1
-Release:    18
+Version:    0.4.2
+Release:    14
 License:    GPL-3.0-only AND LGPL-2.1-or-later
 URL:        https://github.com/Arpolend2/AndroidCompatibilityLayer
 Source0:    %{name}-%{version}.tar.bz2
 
+%global acl_native_runtime_abi 3
+
 %global __provides_exclude_from ^%{_datadir}/(%{name}/fixtures|common/ru.androidcompatibilitylayer/appmanager/android-runtime)/.*$
 %global __requires_exclude_from ^%{_datadir}/common/ru.androidcompatibilitylayer/appmanager/android-runtime/.*$
-%global __provides_exclude ^libav(codec|format|util)-acl[.]so[.]
-%global __requires_exclude ^libav(codec|format|util)-acl[.]so[.]
+%global __provides_exclude ^(libav(codec|format|util)-acl[.]so[.]|libacl-runtime-abi[0-9]+[.]so)
+%global __requires_exclude ^(libav(codec|format|util)-acl[.]so[.]|libacl-runtime-abi[0-9]+[.]so)
 
 Requires:       sailfishsilica-qt5 >= 0.10.9
 Requires:       qt5-plugin-imageformat-jpeg
 Requires:       nemo-qml-plugin-notifications-qt5
 Requires:       ru.auroraos.webview
+Requires:       /usr/share/fonts/sail-sans-pro/SailSansPro-ExtraLight.ttf
+Requires:       /usr/share/fonts/sail-sans-pro/SailSansPro-Light.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSans-Oblique.ttf
+Requires:       /usr/share/fonts/liberation/LiberationSans-Bold.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSans-BoldOblique.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSansCondensed.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSansCondensed-Oblique.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSansCondensed-Bold.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSansCondensed-BoldOblique.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSerif.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSerif-Italic.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSerif-BoldItalic.ttf
+Requires:       /usr/share/fonts/dejavu/DejaVuSansMono.ttf
 BuildRequires:  cmake
 BuildRequires:  make
 BuildRequires:  patch

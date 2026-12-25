@@ -37,7 +37,7 @@ WebView {
         onThirdPartyCookiesAllowedChanged: browser.enforceThirdPartyCookiePolicy()
     }
     anchors.fill: parent
-    dpr: parent && parent !== parking ? parent.browserDpr : 1
+    dpr: parent && parent !== parking && parent.browserDpr ? parent.browserDpr : 1
     renderRect: Qt.rect(0, 0, width, height)
 
     Timer {

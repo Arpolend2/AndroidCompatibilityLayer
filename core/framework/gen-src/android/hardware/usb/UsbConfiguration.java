@@ -4,7 +4,7 @@ package android.hardware.usb;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class UsbConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.usb.UsbConfiguration.class);
     public UsbConfiguration(int p0, java.lang.String p1, int p2, int p3) {}
     public int describeContents() { return 0; }
     public int getAttributes() { return (meglerProps.get("Attributes") instanceof Integer ? (Integer) meglerProps.get("Attributes") : 0); }
@@ -16,6 +16,6 @@ public class UsbConfiguration implements android.os.Parcelable {
     public boolean isRemoteWakeup() { return (meglerProps.get("RemoteWakeup") instanceof Boolean ? (Boolean) meglerProps.get("RemoteWakeup") : false); }
     public boolean isSelfPowered() { return (meglerProps.get("SelfPowered") instanceof Boolean ? (Boolean) meglerProps.get("SelfPowered") : false); }
     public void setInterfaces(android.os.Parcelable[] p0) { meglerProps.put("Interfaces", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     UsbConfiguration() { this((int) 0, (java.lang.String) null, (int) 0, (int) 0); }
 }

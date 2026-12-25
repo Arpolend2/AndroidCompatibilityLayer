@@ -12,7 +12,11 @@ its object directory:
   2. Every object of libGLESv2.dll that has one of those files in it -- a
      "unified" file of several sources, or a source of its own -- is compiled
      again from the copies, with the compiler and the flags gecko-w10m's build
-     used for it (its directory's backend.mk, config/autoconf.mk).
+     used for it (its directory's backend.mk, config/autoconf.mk). A patched
+     header is found before the tree's by every object compiled (the copies'
+     src and include folders first among the include paths), and every object
+     whose dependencies (gecko-w10m's .deps/<object>.pp) name it is compiled
+     again too.
   3. libGLESv2.dll is linked again from gecko-w10m's objects and these, with
      its static libraries, its .def and .res, mozglue and the system's
      libraries, into build/angle/dist with its map in build/angle/maps
@@ -125,12 +129,39 @@ def apply_patches(check):
                 shutil.copyfile(os.path.join(ANGLE_SRC, rel), dest)
                 changed.append(rel)
         with open(patch, "rb") as f:
-            r = subprocess.run(["git", "apply", "--unidiff-zero", "--directory=", "-p1", "--unsafe-paths", "-"], cwd=src, input=f.read(),
+            r = subprocess.run(["git", "apply", "-v", "--unidiff-zero", "--directory=", "-p1", "--unsafe-paths", "-"], cwd=src, input=f.read(),
                                capture_output=True)
         if r.returncode:
             die("%s does not apply: %s" % (name, r.stderr.decode(errors="replace").strip()))
+        # (A patch with git's own headers, "diff --git", is taken as relative to the repository the copies are in, and its
+        # files, outside this folder, skipped -- with success: what git says of each it skipped.)
+        if b"Skipped patch" in r.stderr + r.stdout:
+            die("%s applied to nothing (a git diff: leave out its \"diff --git\" and \"index\" lines): %s" % (name, r.stderr.decode(errors="replace").strip()))
         print("  applied %s (%s)" % (name, ", ".join(patched_files(patch))))
     return changed
+
+
+def patched_includes():
+    """The copies' folders that ANGLE's includes are relative to, as -I flags first among the include paths: a patched
+    header is found there before the tree's."""
+    return ["-I" + d.replace("\\", "/") for d in (os.path.join(OUT, "src", "src"), os.path.join(OUT, "src", "include")) if os.path.isdir(d)]
+
+
+def depends_on(obj, headers):
+    """Whether gecko-w10m's object (its .deps/<name>.pp, make's dependencies) was compiled with one of `headers` (normed paths)."""
+    pp = os.path.join(os.path.dirname(obj), ".deps", os.path.basename(obj) + ".pp")
+    if not headers or not os.path.exists(pp):
+        return False
+    with open(pp, encoding="utf-8", errors="replace") as f:
+        text = f.read().replace("\\\n", " ")
+    for dep in text.split():
+        if dep.endswith(":"):
+            continue
+        if not os.path.isabs(dep):
+            dep = os.path.join(os.path.dirname(obj), dep)
+        if norm(dep) in headers:
+            return True
+    return False
 
 
 def objects():
@@ -141,6 +172,7 @@ def objects():
 def units_to_build(changed, check):
     """(object as listed, its source in the object directory or the source tree) for each object that has a changed file in it."""
     units = []
+    headers = set(norm(os.path.join(ANGLE_SRC, c)) for c in changed if os.path.splitext(c)[1] in (".h", ".inc", ".inl"))
     for listed in objects():
         obj = os.path.normpath(os.path.join(GLES_OBJ, listed))
         base = os.path.splitext(os.path.basename(obj))[0]
@@ -149,12 +181,19 @@ def units_to_build(changed, check):
             with open(unified, encoding="utf-8") as f:
                 text = f.read()
             includes = [os.path.normpath(os.path.join(os.path.dirname(unified), inc)) for inc in re.findall(r'#include "([^"]+)"', text)]
-            if check and "d3d11_backend" in unified and base.endswith("gn0") or any(norm(i) == norm(os.path.join(ANGLE_SRC, c)) for i in includes for c in changed):
+            if (check and "d3d11_backend" in unified and base.endswith("gn0") or any(norm(i) == norm(os.path.join(ANGLE_SRC, c)) for i in includes for c in changed)
+                    or depends_on(obj, headers)):
                 units.append((listed, unified, True))
         else:
+            source = None
             for c in changed:
                 if os.path.splitext(os.path.basename(c))[0] == base:
-                    units.append((listed, os.path.join(ANGLE_SRC, c), False))
+                    source = os.path.join(ANGLE_SRC, c)
+            # (A source of its own that includes a patched header: compiled again from the tree, as gecko-w10m's build did.)
+            if not source and depends_on(obj, headers):
+                source = source_of(obj, os.path.join(GECKO, "engine", "firefox"))[0]
+            if source:
+                units.append((listed, source, False))
     return units
 
 
@@ -184,7 +223,8 @@ def compile_unit(autoconf, listed, source, unified, changed):
     env = dict(os.environ, INCLUDE=autoconf["INCLUDE"].replace("/", "\\"))
     # The include directories of the unit's own directory first, as the object directory has them.
     # (The flags are make's, quoted for a POSIX shell: split as one would.)
-    cmd = shlex.split(autoconf["CXX"]) + shlex.split(flags) + ["-I" + obj_dir.replace("\\", "/"), "-c", "-Fo" + obj.replace("\\", "/"), cpp.replace("\\", "/")]
+    cmd = shlex.split(autoconf["CXX"]) + patched_includes() + shlex.split(flags) + ["-I" + obj_dir.replace("\\", "/"), "-c", "-Fo" + obj.replace("\\", "/"),
+                                                                                    cpp.replace("\\", "/")]
     r = subprocess.run(cmd, cwd=obj_dir, env=env, capture_output=True, text=True)
     if r.returncode:
         die("compiling %s failed:\n%s%s" % (base, r.stdout[-4000:], r.stderr[-4000:]))
@@ -349,7 +389,7 @@ def desktop_units(arch, objs, changed, topsrc, done):
         else:
             src = patched.get(norm(src), src)
         flags = desktop_flags(os.path.dirname(o), cpp)
-        flags = (["-std:c++20"] if cpp else []) + flags + ["-I" + os.path.dirname(o).replace("\\", "/"), "-I" + ZLIB.replace("\\", "/")]
+        flags = (["-std:c++20"] if cpp else []) + patched_includes() + flags + ["-I" + os.path.dirname(o).replace("\\", "/"), "-I" + ZLIB.replace("\\", "/")]
         if cpp and os.path.basename(os.path.dirname(o)) == "angle_d3d11_backend_gn":
             flags.append("-FI" + windows_h(out_root))
         jobs.append((target, src, obj, flags))
@@ -399,8 +439,13 @@ def desktop_link(arch, autoconf, name, objs, deffile, res, extra):
     # The libraries' folders of the toolset and the SDK gecko-w10m built with, for this processor.
     lib = ";".join(re.sub(r"[/\\]arm[/\\]?$", "/" + vcarch, p) for p in autoconf["LIB"].split(";"))
     rsp = os.path.join(OUT, arch, "obj", name + ".rsp")
+    # (Its map beside the others', build/angle/<arch>/maps/<name>_gn/<name>.map: what tools/profile-names.py names a profile's
+    # addresses in it by, as the phone's is.)
+    maps = os.path.join(OUT, arch, "maps", name + "_gn")
+    os.makedirs(maps, exist_ok=True)
     args = ["-NOLOGO", "-DLL", "-OUT:" + os.path.join(dist, name + ".dll"), "-IMPLIB:" + os.path.join(OUT, arch, "obj", name + ".lib"),
-            "-MACHINE:" + machine, "-SUBSYSTEM:WINDOWS,10.0", "-APPCONTAINER", "-OPT:REF,ICF", "-DEF:" + deffile]
+            "-MACHINE:" + machine, "-SUBSYSTEM:WINDOWS,10.0", "-APPCONTAINER", "-OPT:REF,ICF", "-DEF:" + deffile,
+            "-MAP:" + os.path.join(maps, name + ".map")]
     args += objs + extra + [res] + WINDOWS_LIBS + ["-NODEFAULTLIB:" + l for l in DESKTOP_LIBS]
     with open(rsp, "w", encoding="utf-8") as f:
         f.write("\n".join('"%s"' % a if " " in a else a for a in args) + "\n")

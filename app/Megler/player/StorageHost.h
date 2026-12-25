@@ -92,6 +92,9 @@ public:
     };
     /// Every link found or added, answering or not.
     std::vector<Link> links();
+    /// The links the running app's layer was given (the last callbacks()): those a path of /sdcard reaches now. A folder
+    /// added since is among links() but not here until the next start.
+    std::vector<Link> linksGiven();
 
     /// Whether `name` can be a link's name and no link has it (letters compared without their case).
     bool nameFree(const std::string& name);
@@ -99,6 +102,11 @@ public:
     /// "Download" while no link has them, then the folder's own, changed
     /// until it is free.
     std::vector<std::string> namesFor(const std::string& folderName);
+    /// The name for a folder an app's picker added (ACTION_OPEN_DOCUMENT_TREE): the folder's own, changed until no link
+    /// has it and it is none of the folders the layer's own storage has under /sdcard (Download, Documents, Music...).
+    /// A link of such a name stands where that folder of the layer's stood, and what the app wrote there before would no
+    /// longer be seen; a picked "Documents" made /sdcard/Download so on a PC (issue #108).
+    std::string nameForPicked(const std::string& folderName);
     /// Adds a folder the user picked as /sdcard/<name> and has Windows
     /// remember it. Empty, or why not. On the UI thread.
     std::string add(winrt::Windows::Storage::StorageFolder const& folder, const std::string& name);

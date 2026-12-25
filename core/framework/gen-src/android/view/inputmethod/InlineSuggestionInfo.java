@@ -4,7 +4,7 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class InlineSuggestionInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.InlineSuggestionInfo.class);
     public static final java.lang.String SOURCE_AUTOFILL = "android:autofill";
     public static final java.lang.String SOURCE_PLATFORM = "android:platform";
     public static final java.lang.String TYPE_ACTION = "android:autofill:action";
@@ -19,6 +19,6 @@ public final class InlineSuggestionInfo implements android.os.Parcelable {
     public android.view.inputmethod.InlineSuggestion getTooltip() { return (android.view.inputmethod.InlineSuggestion) meglerProps.get("Tooltip"); }
     public java.lang.String getType() { return (java.lang.String) meglerProps.get("Type"); }
     public boolean isPinned() { return (meglerProps.get("Pinned") instanceof Boolean ? (Boolean) meglerProps.get("Pinned") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     InlineSuggestionInfo() { this((android.widget.inline.InlinePresentationSpec) null, (java.lang.String) null, (java.lang.String[]) null, (java.lang.String) null, (boolean) false, (android.view.inputmethod.InlineSuggestion) null); }
 }

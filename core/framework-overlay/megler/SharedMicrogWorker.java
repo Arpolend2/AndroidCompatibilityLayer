@@ -192,7 +192,9 @@ public final class SharedMicrogWorker {
                 String[] fields = message.split(" ", -1);
                 int type = Integer.parseInt(fields[0]);
                 long channel = Long.parseUnsignedLong(fields[1], 16);
-                if (type == 2) {
+                if (type == 28) {
+                    continue;
+                } else if (type == 2) {
                     int uid = Integer.parseInt(fields[2]);
                     int pid = Integer.parseInt(fields[3]);
                     int fd = Integer.parseInt(fields[4]);

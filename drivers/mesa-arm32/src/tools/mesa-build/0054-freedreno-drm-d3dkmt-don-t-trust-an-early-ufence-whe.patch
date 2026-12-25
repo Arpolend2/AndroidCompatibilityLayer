@@ -1,0 +1,56 @@
+From 90ed51d5a16ecd6410cec309cf5131e996568f47 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 23:06:39 +0700
+Subject: [PATCH] freedreno/drm, d3dkmt: don't trust an early ufence when
+ waiting
+
+fd_pipe_wait_timeout() returned as soon as the CP-written user fence had
+passed, but on a5xx/d3dkmt that fence can signal early (the reason
+fence_signaled() also checks the KMD monitored fence).  Only treat the
+fence as done when fence_signaled() agrees.  d3dkmt_pipe_wait() also waits
+for the submit to have executed (fence->ready) before reading kfence,
+which stays 0 while the submit sits in the threaded submit queue.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/d3dkmt/d3dkmt_pipe.c | 6 ++++++
+ src/freedreno/drm/freedreno_pipe.c     | 6 +++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c b/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
+index 18beb65..5a8cf40 100644
+--- a/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
++++ b/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
+@@ -65,6 +65,12 @@ static int
+ d3dkmt_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence,
+                  uint64_t timeout)
+ {
++   /* Submit co the con nam trong hang doi submit (thread rieng): kfence chi
++    * co sau khi thuc thi. Cho no truoc, khong thi kfence = 0 -> tra ve ngay
++    * (CPU doc staging truoc khi GPU blit xong; lo ra khi bat tc).
++    */
++   if (!util_queue_fence_is_signalled((struct util_queue_fence *)&fence->ready))
++      util_queue_fence_wait((struct util_queue_fence *)&fence->ready);
+    int ret = fd_kmt_fence_wait(to_kmt(pipe->dev), fence->kfence, timeout);
+    if (ret && ret != -ETIMEDOUT)
+       ERROR_MSG("fd_kmt_fence_wait failed: %d", ret);
+diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
+index 53b7228..725b86c 100644
+--- a/src/freedreno/drm/freedreno_pipe.c
++++ b/src/freedreno/drm/freedreno_pipe.c
+@@ -175,7 +175,11 @@ int
+ fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
+                      uint64_t timeout)
+ {
+-   if (!fd_fence_after(fence->ufence, pipe->control->fence))
++   /* ufence (CP ghi vao pipe->control) co the bao xong som tren a5xx (d3dkmt):
++    * neu backend co fence_signaled thi chi coi la xong khi ca no cung xong.
++    */
++   if (!fd_fence_after(fence->ufence, pipe->control->fence) &&
++       (!pipe->funcs->fence_signaled || pipe->funcs->fence_signaled(pipe, fence)))
+       return 0;
+ 
+    if (!timeout)
+-- 
+2.35.1.windows.2
+

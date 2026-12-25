@@ -4,7 +4,7 @@ package android.print;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PrinterInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.print.PrinterInfo.class);
     public static final int STATUS_BUSY = 2;
     public static final int STATUS_IDLE = 1;
     public static final int STATUS_UNAVAILABLE = 3;
@@ -18,7 +18,7 @@ public final class PrinterInfo implements android.os.Parcelable {
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public int getStatus() { return (meglerProps.get("Status") instanceof Integer ? (Integer) meglerProps.get("Status") : 0); }
     public android.graphics.drawable.Drawable loadIcon(android.content.Context p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PrinterInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

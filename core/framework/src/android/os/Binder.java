@@ -11,28 +11,75 @@ public class Binder implements IBinder {
         final int uid, pid;
         Caller(int uid, int pid) { this.uid = uid; this.pid = pid; }
     }
+    private static final ThreadLocal<java.util.HashMap<Long, Caller>> sCleared = new ThreadLocal<>();
+    private static final java.util.concurrent.atomic.AtomicLong sNextIdentity = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.ConcurrentHashMap<Thread, int[]> sMeglerRelayed = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long RELAYED = 0x4D45474C52450001L, RELAYED_CLEARED = 0x4D45474C52450002L;
+
+    /** @hide */
+    public static void meglerCallingUid(int uid) {
+        if (uid < 0) sMeglerRelayed.remove(Thread.currentThread());
+        else sMeglerRelayed.put(Thread.currentThread(), new int[] { uid, 0 });
+    }
     public static final int getCallingPid() { Caller caller = sCaller.get(); return caller == null ? Process.myPid() : caller.pid; }
-    public static final int getCallingUid() { Caller caller = sCaller.get(); return caller == null ? Process.myUid() : caller.uid; }
+    public static final int getCallingUid() {
+        Caller caller = sCaller.get();
+        if (caller != null) return caller.uid;
+        int[] relayed = sMeglerRelayed.get(Thread.currentThread());
+        if (relayed != null) return relayed[1] == 0 ? relayed[0] : Process.myUid();
+        return megler.Callers.callingUid();
+    }
     public static final int getCallingUidOrThrow() { return getCallingUid(); }
     public static final UserHandle getCallingUserHandle() { return UserHandle.getUserHandleForUid(getCallingUid()); }
     public static final long clearCallingIdentity() {
-        long token = ((long) getCallingUid() << 32) | (getCallingPid() & 0xffffffffL);
-        sCaller.remove();
-        return token;
+        Caller caller = sCaller.get();
+        if (caller != null) {
+            java.util.HashMap<Long, Caller> cleared = sCleared.get();
+            if (cleared == null) { cleared = new java.util.HashMap<>(); sCleared.set(cleared); }
+            long token = Long.MIN_VALUE | sNextIdentity.incrementAndGet();
+            cleared.put(token, caller);
+            sCaller.set(new Caller(Process.myUid(), Process.myPid()));
+            return token;
+        }
+        int[] relay = sMeglerRelayed.get(Thread.currentThread());
+        if (relay != null) {
+            boolean alreadyCleared = relay[1] != 0;
+            relay[1] = 1;
+            return alreadyCleared ? RELAYED_CLEARED : RELAYED;
+        }
+        return megler.Callers.clear(false);
     }
     public static final void restoreCallingIdentity(long token) {
-        sCaller.set(new Caller((int) (token >>> 32), (int) token));
+        if (token < 0) {
+            java.util.HashMap<Long, Caller> cleared = sCleared.get();
+            Caller caller = cleared != null ? cleared.remove(token) : null;
+            if (caller == null) throw new IllegalStateException("Unknown calling identity token");
+            if (cleared.isEmpty()) sCleared.remove();
+            sCaller.set(caller);
+        } else if (token == RELAYED || token == RELAYED_CLEARED) {
+            int[] relay = sMeglerRelayed.get(Thread.currentThread());
+            if (relay != null) relay[1] = token == RELAYED_CLEARED ? 1 : 0;
+        } else {
+            megler.Callers.restore(token);
+        }
     }
     /** Dispatch a call using identity supplied by the owner of the authenticated transport. */
     public static boolean meglerTransactWithCaller(IBinder binder, int code, Parcel data, Parcel reply,
                                                     int flags, int uid, int pid) throws RemoteException {
         if (binder == null || uid < 0 || pid <= 0) throw new IllegalArgumentException("Invalid caller");
         Caller previous = sCaller.get();
+        java.util.HashMap<Long, Caller> before = sCleared.get();
+        java.util.Set<Long> saved = before == null ? java.util.Collections.emptySet() : new java.util.HashSet<>(before.keySet());
         sCaller.set(new Caller(uid, pid));
         try { return binder.transact(code, data, reply, flags); }
         finally {
             if (previous == null) sCaller.remove();
             else sCaller.set(previous);
+            java.util.HashMap<Long, Caller> cleared = sCleared.get();
+            if (cleared != null) {
+                cleared.keySet().retainAll(saved);
+                if (cleared.isEmpty()) sCleared.remove();
+            }
         }
     }
     public static final int getThreadStrictModePolicy() { return 0; }

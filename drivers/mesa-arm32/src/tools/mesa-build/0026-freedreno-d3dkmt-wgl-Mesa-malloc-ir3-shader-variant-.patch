@@ -1,0 +1,446 @@
+From c9630699ab3b35e8ae5e7330a3d570c42a76ef78 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 19:02:32 +0700
+Subject: [PATCH] freedreno/d3dkmt, wgl: Mesa malloc + ir3 shader/variant stats
+ in fdkmt mem line
+
+libgallium_wgl.dll defines malloc/calloc/realloc/free/_strdup on top of
+the static UCRT _*_base functions and counts live bytes/blocks/peak
+(_msize_base).  ir3 keeps a global shader list; ir3_shader_mem_stats()
+reports shaders, variants (+binning), NIR bytes and variant bytes via
+ralloc_total_size (non-NDEBUG builds) and binary size.  ir3_cache counts
+live program states.  fd_screen registers a stats callback with the
+fd_kmt core (new fd_kmt_add/remove_stats_cb) so it is appended to the
+periodic 'fdkmt mem:' line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/d3dkmt/fd_kmt.h             |   9 ++
+ src/freedreno/drm/d3dkmt/fd_kmt_stub.c        |  12 ++
+ src/freedreno/ir3/ir3_shader.c                |  43 +++++++
+ src/freedreno/ir3/ir3_shader.h                |  14 +++
+ .../drivers/freedreno/freedreno_screen.c      |  44 +++++++
+ src/gallium/drivers/freedreno/ir3/ir3_cache.c |   8 +-
+ src/gallium/drivers/freedreno/ir3/ir3_cache.h |   2 +
+ src/gallium/targets/wgl/meson.build           |   2 +-
+ src/gallium/targets/wgl/wgl_heap_count.c      | 118 ++++++++++++++++++
+ 9 files changed, 249 insertions(+), 3 deletions(-)
+ create mode 100644 src/gallium/targets/wgl/wgl_heap_count.c
+
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt.h b/src/freedreno/drm/d3dkmt/fd_kmt.h
+index fba0258..a8701be 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt.h
++++ b/src/freedreno/drm/d3dkmt/fd_kmt.h
+@@ -25,6 +25,7 @@
+ #define FD_KMT_H_
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -99,6 +100,14 @@ struct fd_kmt_mem_stats {
+ };
+ void fd_kmt_get_mem_stats(struct fd_kmt *kmt, struct fd_kmt_mem_stats *s);
+ 
++/* Callback them chu vao dong "fdkmt mem:" (toan cuc, toi da 4). cb ghi toi
++ * da size byte vao buf (chuoi ket thuc 0). Goi tu thread thong ke, duoi khoa
++ * cua loi: fd_kmt_remove_stats_cb() xong la cb khong con bi goi.
++ */
++typedef void (*fd_kmt_stats_cb)(char *buf, size_t size, void *data);
++void fd_kmt_add_stats_cb(fd_kmt_stats_cb cb, void *data);
++void fd_kmt_remove_stats_cb(fd_kmt_stats_cb cb, void *data);
++
+ /* Cho BO roi (GPU khong con doc/ghi). op = FD_KMT_PREP_*.
+  * timeout_ns = 0: chi kiem tra (tra -EBUSY neu dang ban).
+  */
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+index 228f252..f9fce43 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
++++ b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+@@ -77,6 +77,18 @@ fd_kmt_get_mem_stats(struct fd_kmt *kmt, struct fd_kmt_mem_stats *s)
+    memset(s, 0, sizeof(*s));
+ }
+ 
++void
++fd_kmt_add_stats_cb(fd_kmt_stats_cb cb, void *data)
++{
++   (void)cb; (void)data;
++}
++
++void
++fd_kmt_remove_stats_cb(fd_kmt_stats_cb cb, void *data)
++{
++   (void)cb; (void)data;
++}
++
+ int
+ fd_kmt_bo_wait(struct fd_kmt *kmt, uint32_t handle, uint32_t op,
+                uint64_t timeout_ns)
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index 70438c1..d794d76 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -740,6 +740,9 @@ ir3_shader_passthrough_tcs(struct ir3_shader *vs, unsigned patch_vertices)
+    return vs->vs.passthrough_tcs[n];
+ }
+ 
++static simple_mtx_t stats_lock = SIMPLE_MTX_INITIALIZER;
++static struct list_head stats_list = { &stats_list, &stats_list };
++
+ void
+ ir3_shader_destroy(struct ir3_shader *shader)
+ {
+@@ -748,6 +751,9 @@ ir3_shader_destroy(struct ir3_shader *shader)
+          ir3_shader_destroy(shader->vs.passthrough_tcs[b]);
+       }
+    }
++   simple_mtx_lock(&stats_lock);
++   list_del(&shader->stats_link);
++   simple_mtx_unlock(&stats_lock);
+    ralloc_free(shader->nir);
+    mtx_destroy(&shader->variants_lock);
+    ralloc_free(shader);
+@@ -941,6 +947,39 @@ translate_xfb_info(nir_shader *nir, struct ir3_stream_output_info *info)
+    }
+ }
+ 
++void
++ir3_shader_mem_stats(struct ir3_shader_mem_stats *s)
++{
++   memset(s, 0, sizeof(*s));
++   simple_mtx_lock(&stats_lock);
++   list_for_each_entry (struct ir3_shader, sh, &stats_list, stats_link) {
++      s->shaders++;
++      mtx_lock(&sh->variants_lock);
++#ifndef NDEBUG
++      if (sh->nir) {
++         s->shaders_with_nir++;
++         s->nir_bytes += ralloc_total_size(sh->nir);
++      }
++#else
++      if (sh->nir)
++         s->shaders_with_nir++;
++#endif
++      for (struct ir3_shader_variant *v = sh->variants; v; v = v->next) {
++         s->variants++;
++         s->bin_bytes += v->info.size;
++         if (v->binning) {
++            s->binning_variants++;
++            s->bin_bytes += v->binning->info.size;
++         }
++#ifndef NDEBUG
++         s->variant_bytes += ralloc_total_size(v);
++#endif
++      }
++      mtx_unlock(&sh->variants_lock);
++   }
++   simple_mtx_unlock(&stats_lock);
++}
++
+ struct ir3_shader *
+ ir3_shader_from_nir(struct ir3_compiler *compiler, nir_shader *nir,
+                     const struct ir3_shader_options *options)
+@@ -959,6 +998,10 @@ ir3_shader_from_nir(struct ir3_compiler *compiler, nir_shader *nir,
+ 
+    ir3_setup_used_key(shader);
+ 
++   simple_mtx_lock(&stats_lock);
++   list_addtail(&shader->stats_link, &stats_list);
++   simple_mtx_unlock(&stats_lock);
++
+    return shader;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index b23bc24..429ce53 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1061,6 +1061,9 @@ struct ir3_shader {
+    struct ir3_shader_variant *variants;
+    mtx_t variants_lock;
+ 
++   /* Danh sach toan cuc cho ir3_shader_mem_stats(). */
++   struct list_head stats_link;
++
+    cache_key cache_key; /* shader disk-cache key */
+ 
+    /* Bitmask of bits of the shader key used by this shader.  Used to avoid
+@@ -1219,6 +1222,17 @@ uint32_t ir3_trim_constlen(const struct ir3_shader_variant **variants,
+ struct ir3_shader *
+ ir3_shader_passthrough_tcs(struct ir3_shader *vs, unsigned patch_vertices);
+ void ir3_shader_destroy(struct ir3_shader *shader);
++
++struct ir3_shader_mem_stats {
++   uint32_t shaders;          /* ir3_shader dang song */
++   uint32_t variants;         /* bien the (khong tinh binning) */
++   uint32_t binning_variants;
++   uint32_t shaders_with_nir;
++   uint64_t nir_bytes;        /* ralloc_total_size(shader->nir), 0 neu NDEBUG */
++   uint64_t variant_bytes;    /* ralloc_total_size(variant) gom binning */
++   uint64_t bin_bytes;        /* ma may (v->info.size) */
++};
++void ir3_shader_mem_stats(struct ir3_shader_mem_stats *s);
+ void ir3_shader_disasm(struct ir3_shader_variant *so, uint32_t *bin, FILE *out);
+ void ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
+                                struct ir3_disasm_options *options);
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 6e1a457..e6d142f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -138,11 +138,52 @@ fd_screen_convert_timestamp(struct pipe_screen *pscreen, uint64_t raw_timestamp)
+    return ticks_to_ns(raw_timestamp);
+ }
+ 
++#ifdef _WIN32
++#include "drm/d3dkmt/fd_kmt.h"
++#include "ir3/ir3_cache.h"
++
++/* Bo dem malloc cua libgallium_wgl.dll (targets/wgl/wgl_heap_count.c); neu
++ * target khong co file do, linker dung ban rong ben duoi.
++ */
++void wgl_heap_count_get(int64_t *bytes, int64_t *peak, int32_t *blocks);
++void fd_wgl_heap_count_none(int64_t *bytes, int64_t *peak, int32_t *blocks);
++void
++fd_wgl_heap_count_none(int64_t *bytes, int64_t *peak, int32_t *blocks)
++{
++   *bytes = -1;
++   *peak = -1;
++   *blocks = -1;
++}
++#pragma comment(linker, "/alternatename:wgl_heap_count_get=fd_wgl_heap_count_none")
++
++static void
++fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
++{
++   (void)data;
++   int64_t hb, hp;
++   int32_t hn;
++   wgl_heap_count_get(&hb, &hp, &hn);
++   struct ir3_shader_mem_stats s;
++   ir3_shader_mem_stats(&s);
++   const double M = 1.0 / (1024 * 1024);
++   snprintf(buf, size,
++            "mesa malloc %d/%.2fMB (peak %.2fMB) | ir3 shader %u (nir %u/%.2fMB) "
++            "variant %u+%ub %.2fMB bin %.2fMB | program %d",
++            hn, hb * M, hp * M, s.shaders, s.shaders_with_nir, s.nir_bytes * M,
++            s.variants, s.binning_variants, s.variant_bytes * M,
++            s.bin_bytes * M, p_atomic_read(&ir3_cache_programs));
++}
++#endif
++
+ static void
+ fd_screen_destroy(struct pipe_screen *pscreen)
+ {
+    struct fd_screen *screen = fd_screen(pscreen);
+ 
++#ifdef _WIN32
++   fd_kmt_remove_stats_cb(fd_screen_mem_stats_cb, screen);
++#endif
++
+    if (screen->aux_ctx)
+       screen->aux_ctx->destroy(screen->aux_ctx);
+ 
+@@ -1175,6 +1216,9 @@ fd_screen_create_dev(struct fd_device *dev,
+ 
+    simple_mtx_init(&screen->aux_ctx_lock, mtx_plain);
+ 
++#ifdef _WIN32
++   fd_kmt_add_stats_cb(fd_screen_mem_stats_cb, screen);
++#endif
+    return pscreen;
+ 
+ fail:
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_cache.c b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+index 3ad3d9c..8278663 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_cache.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+@@ -14,6 +14,9 @@
+ #include "ir3_cache.h"
+ #include "ir3_gallium.h"
+ 
++/* So program state (ir3_cache entry) dang giu, moi context cong lai. */
++int32_t ir3_cache_programs;
++
+ static uint32_t
+ key_hash(const void *_key)
+ {
+@@ -61,7 +64,7 @@ ir3_cache_destroy(struct ir3_cache *cache)
+ 
+    /* _mesa_hash_table_destroy is so *almost* useful.. */
+    hash_table_foreach (cache->ht, entry) {
+-      cache->funcs->destroy_state(cache->data, entry->data);
++      cache->funcs->destroy_state(cache->data, entry->data); p_atomic_dec(&ir3_cache_programs);
+    }
+ 
+    ralloc_free(cache);
+@@ -150,6 +153,7 @@ ir3_cache_lookup(struct ir3_cache *cache, const struct ir3_cache_key *key,
+       variants[MESA_SHADER_GEOMETRY], variants[MESA_SHADER_FRAGMENT],
+       key);
+    state->key = *key;
++   p_atomic_inc(&ir3_cache_programs);
+ 
+    /* NOTE: uses copy of key in state obj, because pointer passed by caller
+     * is probably on the stack
+@@ -172,7 +176,7 @@ ir3_cache_invalidate(struct ir3_cache *cache, void *stobj)
+       const struct ir3_cache_key *key = entry->key;
+       if ((key->fs == stobj) || (key->vs == stobj) || (key->ds == stobj) ||
+           (key->hs == stobj) || (key->gs == stobj)) {
+-         cache->funcs->destroy_state(cache->data, entry->data);
++         cache->funcs->destroy_state(cache->data, entry->data); p_atomic_dec(&ir3_cache_programs);
+          _mesa_hash_table_remove(cache->ht, entry);
+          return;
+       }
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_cache.h b/src/gallium/drivers/freedreno/ir3/ir3_cache.h
+index 7202200..dafbce5 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_cache.h
++++ b/src/gallium/drivers/freedreno/ir3/ir3_cache.h
+@@ -53,6 +53,8 @@ struct ir3_cache_funcs {
+ struct ir3_cache;
+ 
+ /* construct a shader cache.  Free with ralloc_free() */
++extern int32_t ir3_cache_programs;
++
+ struct ir3_cache *ir3_cache_create(const struct ir3_cache_funcs *funcs,
+                                    void *data);
+ void ir3_cache_destroy(struct ir3_cache *cache);
+diff --git a/src/gallium/targets/wgl/meson.build b/src/gallium/targets/wgl/meson.build
+index 5aa452b..1a1d963 100644
+--- a/src/gallium/targets/wgl/meson.build
++++ b/src/gallium/targets/wgl/meson.build
+@@ -13,7 +13,7 @@ wgl_def = custom_target(
+ gallium_wgl_name = get_option('gallium-wgl-dll-name')
+ libgallium_wgl = shared_library(
+   gallium_wgl_name,
+-  ['wgl.c'],
++  ['wgl.c', 'wgl_heap_count.c'],
+   vs_module_defs : wgl_def,
+   include_directories : [
+     inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_wgl, inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers,
+diff --git a/src/gallium/targets/wgl/wgl_heap_count.c b/src/gallium/targets/wgl/wgl_heap_count.c
+new file mode 100644
+index 0000000..7e41648
+--- /dev/null
++++ b/src/gallium/targets/wgl/wgl_heap_count.c
+@@ -0,0 +1,118 @@
++/*
++ * Copyright © 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * Dem byte do chinh libgallium_wgl.dll cap phat (thong ke bo nho d3dkmt).
++ *
++ * CRT tinh (/MT) nen khong dung _CrtSetAllocHook duoc; thay vao do file nay
++ * dinh nghia malloc/calloc/realloc/free/_strdup. Day la object truc tiep cua
++ * DLL nen linker lay ban nay truoc khi xet libucrt.lib (moi ham UCRT nam o
++ * object rieng). Cap phat that van qua _*_base cua UCRT (cung heap process),
++ * nen con tro di qua lai giua module khac khong bi hong; chi so dem co the
++ * lech nhe khi module khac giai phong khoi cua ta hoac nguoc lai.
++ * Khong dem: _aligned_malloc (UCRT goi thang _malloc_base), operator new cua
++ * C++ trong DLL nay neu khong di qua malloc.
++ */
++
++#include <windows.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++void *__cdecl _malloc_base(size_t size);
++void *__cdecl _calloc_base(size_t count, size_t size);
++void *__cdecl _realloc_base(void *block, size_t size);
++void __cdecl _free_base(void *block);
++size_t __cdecl _msize_base(void *block);
++
++static volatile LONG64 heap_bytes;
++static volatile LONG heap_blocks;
++static volatile LONG64 heap_peak;
++
++static inline void
++heap_add(void *p)
++{
++   if (!p)
++      return;
++   LONG64 n = (LONG64)_msize_base(p);
++   LONG64 b = InterlockedExchangeAdd64(&heap_bytes, n) + n;
++   InterlockedIncrement(&heap_blocks);
++   LONG64 pk = heap_peak;
++   while (b > pk) {
++      LONG64 old = InterlockedCompareExchange64(&heap_peak, b, pk);
++      if (old == pk)
++         break;
++      pk = old;
++   }
++}
++
++static inline void
++heap_sub(void *p)
++{
++   if (!p)
++      return;
++   InterlockedExchangeAdd64(&heap_bytes, -(LONG64)_msize_base(p));
++   InterlockedDecrement(&heap_blocks);
++}
++
++void *__cdecl
++malloc(size_t size)
++{
++   void *p = _malloc_base(size);
++   heap_add(p);
++   return p;
++}
++
++void *__cdecl
++calloc(size_t count, size_t size)
++{
++   void *p = _calloc_base(count, size);
++   heap_add(p);
++   return p;
++}
++
++void *__cdecl
++realloc(void *block, size_t size)
++{
++   if (!block)
++      return malloc(size);
++   if (size == 0) {
++      heap_sub(block);
++      _free_base(block);
++      return NULL;
++   }
++   size_t old = _msize_base(block);
++   void *p = _realloc_base(block, size);
++   if (p)
++      InterlockedExchangeAdd64(&heap_bytes,
++                               (LONG64)_msize_base(p) - (LONG64)old);
++   return p;
++}
++
++void __cdecl
++free(void *block)
++{
++   heap_sub(block);
++   _free_base(block);
++}
++
++char *__cdecl
++_strdup(const char *s)
++{
++   if (!s)
++      return NULL;
++   size_t n = strlen(s) + 1;
++   char *p = malloc(n);
++   if (p)
++      memcpy(p, s, n);
++   return p;
++}
++
++/* Doc bo dem (fd_screen.c lay qua /alternatename, xem do). */
++void
++wgl_heap_count_get(int64_t *bytes, int64_t *peak, int32_t *blocks)
++{
++   *bytes = heap_bytes;
++   *peak = heap_peak;
++   *blocks = heap_blocks;
++}
+-- 
+2.35.1.windows.2
+

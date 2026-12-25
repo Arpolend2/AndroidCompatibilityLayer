@@ -9,6 +9,11 @@ public final class Native {
     public static void threadNice(int priority) {}
     public static long uptimeNanos() { return System.nanoTime(); }
     public static String dataDir() { return System.getProperty("fixture.dataDir"); }
+    public static int lockSharedPreference(java.io.RandomAccessFile file) throws java.io.IOException {
+        if (Boolean.getBoolean("fixture.lockFailure")) return 16;
+        file.getChannel().lock(0, 1, false);
+        return 0;
+    }
     public static String packageName() { return "fixture.client"; }
     public static void log(int priority, String tag, String message) {
         if (priority >= 5 && "AccountManager".equals(tag)) accountWarnings.incrementAndGet();

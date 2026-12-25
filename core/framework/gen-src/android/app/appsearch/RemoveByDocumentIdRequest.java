@@ -4,10 +4,10 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class RemoveByDocumentIdRequest extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.RemoveByDocumentIdRequest.class);
     public java.util.Set getIds() { return (meglerProps.get("Ids") != null ? (java.util.Set) meglerProps.get("Ids") : new java.util.HashSet()); }
     public java.lang.String getNamespace() { return (java.lang.String) meglerProps.get("Namespace"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RemoveByDocumentIdRequest() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

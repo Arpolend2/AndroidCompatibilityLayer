@@ -6,7 +6,9 @@
 #include "megler.h"
 #include "player/Session.h"
 #include "player/WindowHost.h"
+#include "shell/Checks.h"
 #include "shell/Platform.h"
+#include "shell/Settings.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
 #include "ui/AppShell.h"
@@ -61,11 +63,19 @@ int lastNumber(const std::wstring& name) {
     return n;
 }
 
-fire_and_forget shoot(std::wstring name) {
+fire_and_forget shoot(AppShell* shell, std::wstring name) {
     try {
         auto content = Window::Current().Content();
         Media::Imaging::RenderTargetBitmap target;
-        co_await target.RenderAsync(content);
+        // (The screen saver's mark, which the compositor moves, held where it is for XAML to render it there: ui/ScreenSaver.h.)
+        shell->holdScreenSaver(true);
+        try {
+            co_await target.RenderAsync(content);
+        } catch (const hresult_error&) {
+            shell->holdScreenSaver(false);
+            throw;
+        }
+        shell->holdScreenSaver(false);
         auto pixels = co_await target.GetPixelsAsync();
         const uint32_t width = uint32_t(target.PixelWidth()), height = uint32_t(target.PixelHeight());
         auto folder = ApplicationData::Current().LocalFolder();
@@ -141,8 +151,16 @@ void poll(AppShell& shell) {
     next = now + 1000;
     for (const std::wstring& flag : newFlags()) {
         shellLog::write("ui: flag " + narrow(flag));
-        if (flag.rfind(L"ui-shot-", 0) == 0) {
-            shoot(flag.substr(8));
+        // A flag that does something stands for the user's doing it: the screen saver's time starts again, and a saver that
+        // is up goes first (ui-back's Back takes it away and does nothing more, as the phone's button). Those that only
+        // look -- a picture of the window or of the app's, the saver itself, a probe -- leave it as it is.
+        const bool looks = flag.rfind(L"ui-shot-", 0) == 0 || flag.rfind(L"ui-frame-", 0) == 0 || flag.rfind(L"ui-saver", 0) == 0 ||
+                           flag.rfind(L"ui-dump-module-", 0) == 0 || flag == L"ui-probe-breakpoints" || flag.rfind(L"ui-stacks-", 0) == 0;
+        if (!looks) shell.flagActed(flag.rfind(L"ui-back-", 0) != 0, "the flag " + narrow(flag));
+        if (flag == L"ui-saver" || flag.rfind(L"ui-saver-", 0) == 0) {
+            shell.showScreenSaver("by the flag " + narrow(flag));
+        } else if (flag.rfind(L"ui-shot-", 0) == 0) {
+            shoot(&shell, flag.substr(8));
         } else if (flag.rfind(L"ui-scroll-up-", 0) == 0) {
             scrollSample(true);
         } else if (flag.rfind(L"ui-scroll-down-", 0) == 0) {
@@ -160,13 +178,29 @@ void poll(AppShell& shell) {
             // (The field being edited has it as the keyboard's text: a tap on the field first, and the keyboard up.)
             std::wstring text = flag.substr(8);
             std::replace(text.begin(), text.end(), L'_', L' ');
-            session::textCommit(narrow(text));
+            // And %XX a byte of the text's UTF-8, as in a URL, for what a file's name cannot hold (/ : ? * \ " < > |) and
+            // for '_' itself (%5F): Chrome's address was to be typed whole, browserbench.org%2FSpeedometer3.1.
+            std::string bytes = narrow(text), typed;
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+                if (bytes[i] == '%' && i + 2 < bytes.size() && hex(bytes[i + 1]) >= 0 && hex(bytes[i + 2]) >= 0) {
+                    typed += char(hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]));
+                    i += 2;
+                } else {
+                    typed += bytes[i];
+                }
+            }
+            session::textCommit(typed);
         } else if (flag.rfind(L"ui-enter-", 0) == 0) {
             session::textKey(MEGLER_TEXT_ENTER);
         } else if (flag.rfind(L"ui-dump-module-", 0) == 0) {
             // A DLL of the system's as it lies in memory (megler_dump_module), to read a fault in its code.
             const std::wstring module = flag.substr(15);
             megler_dump_module(narrow(module).c_str(), narrow(platform::localStateDirectory() + L"\\module-" + module + L".img").c_str());
+        } else if (flag.rfind(L"ui-stacks-", 0) == 0) {
+            // Where every thread of the running app is now (megler_say_stacks): said in the log by a thread of the core's.
+            if (session::snapshot().state == session::State::running) megler_say_stacks();
+            else shellLog::write("ui: no app running to say the threads of");
         } else if (flag == L"ui-probe-breakpoints") {
             // Whether the system stops a thread at a hardware breakpoint (megler_probe_breakpoints): said in the log.
             char out[2048];
@@ -193,10 +227,31 @@ void poll(AppShell& shell) {
             const int n = lastNumber(flag);
             shellLog::write(shell.dialogShown() ? format("ui: the dialog answered with its button %d", n) : std::string("ui: no dialog to answer"));
             if (n >= 0) shell.pressDialog(n);
+        } else if (flag.rfind(L"ui-checks-probe", 0) == 0) {
+            // The device checks' probe, as its button on the Device tab starts it (shell/Checks.h): its lines in
+            // LocalState\megler-probe.log and megler-probe-steps.log -- the latter written out before each step, so that a
+            // step that ends the process or hangs the device (the flag probe-cube's draws) is its last line.
+            shell.selectTab(1);
+            shellLog::write(checks::start(checks::Kind::probe) ? "ui: the probe started (megler-probe.log)" : "ui: the probe did not start: a check is running");
         } else if (flag == L"ui-update-all") {
             separateApps::updateAll(shell);
+        } else if (flag == L"ui-rescan-library") {
+            separateApps::rescanLibrary(shell, false);
         } else if (flag.rfind(L"ui-uninstall-", 0) == 0) {
             separateApps::uninstall(shell, narrow(flag.substr(13)));
+        } else if (flag.rfind(L"ui-gles-", 0) == 0) {
+            // The app's own Graphics, as its page's Settings set it: ui-gles-<package>-<mesa|angle|default>; its package is
+            // made again by its Update (ui-update-<package>).
+            const std::wstring rest = flag.substr(8);
+            const size_t dash = rest.rfind(L'-');
+            const std::string package = dash == std::wstring::npos ? std::string() : narrow(rest.substr(0, dash));
+            const std::string value = dash == std::wstring::npos ? std::string() : narrow(rest.substr(dash + 1));
+            if (package.empty() || (value != "mesa" && value != "angle" && value != "default")) {
+                shellLog::write("ui: ui-gles-<package>-<mesa|angle|default> was meant: " + narrow(flag));
+            } else {
+                settings::setApp(package, settings::gles, value == "default" ? std::nullopt : std::optional<std::string>(value));
+                shellLog::write("ui: the Graphics of " + package + " is " + value + " now; its package is made again by its Update");
+            }
         } else if (flag.rfind(L"ui-update-", 0) == 0) {
             const std::string package = narrow(flag.substr(10));
             bool found = false;

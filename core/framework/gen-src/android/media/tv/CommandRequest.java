@@ -6,13 +6,13 @@ public final class CommandRequest extends android.media.tv.BroadcastInfoRequest 
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String ARGUMENT_TYPE_JSON = "json";
     public static final java.lang.String ARGUMENT_TYPE_XML = "xml";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.CommandRequest.class);
     public CommandRequest(int p0, int p1, java.lang.String p2, java.lang.String p3, java.lang.String p4, java.lang.String p5) { super(); }
     public int describeContents() { return 0; }
     public java.lang.String getArgumentType() { return (java.lang.String) meglerProps.get("ArgumentType"); }
     public java.lang.String getArguments() { return (java.lang.String) meglerProps.get("Arguments"); }
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public java.lang.String getNamespace() { return (java.lang.String) meglerProps.get("Namespace"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CommandRequest() { this((int) 0, (int) 0, (java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (java.lang.String) null); }
 }

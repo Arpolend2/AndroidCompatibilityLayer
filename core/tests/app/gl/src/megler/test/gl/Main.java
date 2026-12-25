@@ -45,6 +45,7 @@ public class Main extends Activity {
     private TextView label;
     private EglThread eglThread;
     private volatile int frames, created;
+    private int resumes;
     private volatile long firstFrameNs;
     private volatile boolean continuousSaid;
 
@@ -83,8 +84,10 @@ public class Main extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        /* From the second time on the context is kept over a pause, as a game keeps it (libGDX asks for that). */
+        if (++resumes == 2) glView.setPreserveEGLContextOnPause(true);
         glView.onResume();
-        Log.i(T, "onResume");
+        Log.i(T, "onResume " + resumes + " keeps-context=" + glView.getPreserveEGLContextOnPause());
     }
 
     @Override
@@ -165,7 +168,65 @@ public class Main extends Activity {
             GLES20.glDeleteTextures(1, tex, 0);
             Log.i(T, "glutils alpha8 format=0x" + Integer.toHexString(android.opengl.GLUtils.getInternalFormat(a8)) + " type=0x"
                     + Integer.toHexString(android.opengl.GLUtils.getType(a8)) + " error=" + uploaded + " align=" + align[0]);
+            if (n == 1) surfaceTexture();
         }
+
+        /*
+         * A SurfaceTexture consumed with OpenGL ES, as WebRTC's SurfaceTextureHelper and Flutter's Texture widgets consume
+         * one: a frame drawn through its Surface's canvas -- its top half cleared to nothing, its bottom half blue -- put on
+         * the external texture by updateTexImage, and read back through a framebuffer the texture is the colour of (the
+         * stand-in's leave: OpenGL ES samples an external texture, it draws into none). Then a second frame, red on top. And
+         * the transform Android gives, the buffer's rows being top first.
+         */
+        private void surfaceTexture() {
+            try {
+                final int OES = 0x8D65;
+                int[] t = new int[1], fb = new int[1];
+                GLES20.glGenTextures(1, t, 0);
+                GLES20.glBindTexture(OES, t[0]);
+                GLES20.glBindTexture(OES, 0);
+                android.graphics.SurfaceTexture st = new android.graphics.SurfaceTexture(t[0]);
+                st.setDefaultBufferSize(4, 4);
+                android.view.Surface surface = new android.view.Surface(st);
+                android.graphics.Paint blue = new android.graphics.Paint();
+                blue.setColor(0xFF0000FF);
+                android.graphics.Canvas c = surface.lockCanvas(null);
+                c.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
+                c.drawRect(0, 2, 4, 4, blue);
+                surface.unlockCanvasAndPost(c);
+                st.updateTexImage();
+                GLES20.glGenFramebuffers(1, fb, 0);
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb[0]);
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, t[0], 0);
+                ByteBuffer px = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder());
+                GLES20.glReadPixels(0, 0, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px);
+                String top = rgba(px, 0), bottom = rgba(px, 3 * 16);
+                android.graphics.Paint red = new android.graphics.Paint();
+                red.setColor(0xFFFF0000);
+                c = surface.lockCanvas(null);
+                c.drawRect(0, 0, 4, 2, red);
+                surface.unlockCanvasAndPost(c);
+                st.updateTexImage();
+                px.position(0);
+                GLES20.glReadPixels(0, 0, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px);
+                String second = rgba(px, 0);
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+                GLES20.glDeleteFramebuffers(1, fb, 0);
+                float[] m = new float[16];
+                st.getTransformMatrix(m);
+                int error = GLES20.glGetError();
+                st.detachFromGLContext();
+                surface.release();
+                st.release();
+                GLES20.glDeleteTextures(1, t, 0);
+                Log.i(T, "surfacetexture top=" + top + " bottom=" + bottom + " second=" + second + " matrix=" + (int) m[0] + "," + (int) m[5] + "," + (int) m[13]
+                        + " error=" + error);
+            } catch (Throwable e) {
+                Log.i(T, "surfacetexture FAILED: " + e);
+            }
+        }
+
+        private String rgba(ByteBuffer px, int at) { return (px.get(at) & 0xFF) + "," + (px.get(at + 1) & 0xFF) + "," + (px.get(at + 2) & 0xFF) + "," + (px.get(at + 3) & 0xFF); }
 
         private int shader(int type, String source) {
             int s = GLES20.glCreateShader(type);

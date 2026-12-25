@@ -174,16 +174,17 @@ Item {
                                         && (command.kind !== 16 || controlLoader.item.panelReady)
             property var command: ({
                 rect: [0, 0, 0, 0], clip: [0, 0, 0, 0], matrix: [1, 0, 0, 1, 0, 0],
-                opacity: 1, kind: 0, flags: 0, value: 0
+                opacity: 1, kind: 0, flags: 0, value: 0, complexClip: false, clipPath: null
             })
             opacity: command.opacity
             transform: SceneMatrixTransform { matrix: control.command.matrix }
-            Item {
+            NativeSceneControlClip {
                 x: control.command.clip[0]
                 y: control.command.clip[1]
                 width: Math.max(0, control.command.clip[2])
                 height: Math.max(0, control.command.clip[3])
-                clip: true
+                clipPath: control.command.clipPath
+                complexClip: control.command.complexClip
                 Item {
                     x: -control.command.clip[0]
                     y: -control.command.clip[1]
@@ -199,8 +200,7 @@ Item {
                         height: Math.max(0, control.command.rect[3])
                         sourceComponent: control.command.kind === 1 ? nativeButton
                                          : control.command.kind === 2 ? nativeSwitch
-                                         : control.command.kind === 3 ? nativeRadio
-                                         : control.command.kind === 4 ? nativeCheckBox
+                                         : control.command.kind === 3 || control.command.kind === 4 ? nativeChoice
                                          : control.command.kind === 5 ? nativeProgress
                                          : control.command.kind === 6 ? nativeSlider
                                          : control.command.kind === 7 ? nativeTextField
@@ -265,20 +265,7 @@ Item {
         }
     }
     Component {
-        id: nativeRadio
-        TextSwitch {
-            anchors.centerIn: parent
-            width: Theme.dp(52)
-            height: Theme.itemSizeSmall
-            leftMargin: 0
-            scale: parent ? Math.min(1, parent.width / width, parent.height / height) : 1
-            automaticCheck: false
-            checked: parent && (parent.itemCommand.flags & 4) !== 0
-            enabled: parent && (parent.itemCommand.flags & 1) !== 0
-        }
-    }
-    Component {
-        id: nativeCheckBox
+        id: nativeChoice
         TextSwitch {
             anchors.centerIn: parent
             width: Theme.dp(52)

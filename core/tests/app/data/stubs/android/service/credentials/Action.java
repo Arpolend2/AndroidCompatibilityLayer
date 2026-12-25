@@ -1,0 +1,9 @@
+package android.service.credentials;
+
+/** Compile-only (tools/build-test-app.sh, "stubs"): what the step credential-provider-values calls of Android 14's class (android.jar 29 has none). */
+public final class Action implements android.os.Parcelable {
+    public Action(android.app.slice.Slice slice) {}
+    public android.app.slice.Slice getSlice() { return null; }
+    public int describeContents() { return 0; }
+    public void writeToParcel(android.os.Parcel dest, int flags) {}
+}

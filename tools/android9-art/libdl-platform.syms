@@ -1,0 +1,8 @@
+# Functions of Android 9's libdl.so that only platform code may call; the NDK's libdl.so stub for API 28 leaves them out.
+# Megler's libdl has them (core/src/bionic/mg_libdl.c). Used as liblog-platform.syms is.
+#
+# dalvik.system.VMRuntime.setTargetSdkVersion: void android_set_application_target_sdk_version(uint32_t version).
+android_set_application_target_sdk_version
+# What tools/android9-natives/libdl-platform.syms has (ojluni's System.c), so that a library linked against this stub
+# links as it would against that one.
+android_get_LD_LIBRARY_PATH

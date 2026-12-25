@@ -8,7 +8,7 @@ public abstract class TextClassifierEvent implements android.os.Parcelable {
     public static final int CATEGORY_LANGUAGE_DETECTION = 4;
     public static final int CATEGORY_LINKIFY = 2;
     public static final int CATEGORY_SELECTION = 1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextClassifierEvent.class);
     public static final int TYPE_ACTIONS_GENERATED = 20;
     public static final int TYPE_ACTIONS_SHOWN = 6;
     public static final int TYPE_AUTO_SELECTION = 5;
@@ -44,7 +44,7 @@ public abstract class TextClassifierEvent implements android.os.Parcelable {
     public java.lang.String getResultId() { return (java.lang.String) meglerProps.get("ResultId"); }
     public float[] getScores() { return (float[]) meglerProps.get("Scores"); }
     public android.view.textclassifier.SelectionEvent toSelectionEvent() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextClassifierEvent() {}
     public static abstract class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -60,7 +60,8 @@ public abstract class TextClassifierEvent implements android.os.Parcelable {
     }
     public static final class ConversationActionsEvent extends android.view.textclassifier.TextClassifierEvent implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextClassifierEvent.ConversationActionsEvent.class);
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected ConversationActionsEvent() { super(); }
         public static final class Builder extends android.view.textclassifier.TextClassifierEvent.Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -71,7 +72,8 @@ public abstract class TextClassifierEvent implements android.os.Parcelable {
     }
     public static final class LanguageDetectionEvent extends android.view.textclassifier.TextClassifierEvent implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextClassifierEvent.LanguageDetectionEvent.class);
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected LanguageDetectionEvent() { super(); }
         public static final class Builder extends android.view.textclassifier.TextClassifierEvent.Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -82,7 +84,8 @@ public abstract class TextClassifierEvent implements android.os.Parcelable {
     }
     public static final class TextLinkifyEvent extends android.view.textclassifier.TextClassifierEvent implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextClassifierEvent.TextLinkifyEvent.class);
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected TextLinkifyEvent() { super(); }
         public static final class Builder extends android.view.textclassifier.TextClassifierEvent.Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -93,12 +96,12 @@ public abstract class TextClassifierEvent implements android.os.Parcelable {
     }
     public static final class TextSelectionEvent extends android.view.textclassifier.TextClassifierEvent implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.TextClassifierEvent.TextSelectionEvent.class);
         public int getRelativeSuggestedWordEndIndex() { return (meglerProps.get("RelativeSuggestedWordEndIndex") instanceof Integer ? (Integer) meglerProps.get("RelativeSuggestedWordEndIndex") : 0); }
         public int getRelativeSuggestedWordStartIndex() { return (meglerProps.get("RelativeSuggestedWordStartIndex") instanceof Integer ? (Integer) meglerProps.get("RelativeSuggestedWordStartIndex") : 0); }
         public int getRelativeWordEndIndex() { return (meglerProps.get("RelativeWordEndIndex") instanceof Integer ? (Integer) meglerProps.get("RelativeWordEndIndex") : 0); }
         public int getRelativeWordStartIndex() { return (meglerProps.get("RelativeWordStartIndex") instanceof Integer ? (Integer) meglerProps.get("RelativeWordStartIndex") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected TextSelectionEvent() { super(); }
         public static final class Builder extends android.view.textclassifier.TextClassifierEvent.Builder {
             private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

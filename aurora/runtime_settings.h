@@ -95,7 +95,7 @@ inline const QString androidUiOnlyKey()
     return QStringLiteral("runtime/androidUiOnly");
 }
 
-// On: Android apps keep their own Android controls and use the Android Chromium WebView instead of Aurora's.
+// On: Android apps keep their own Android controls; the WebView stays the native Aurora one.
 inline bool androidUiOnly()
 {
     return QSettings().value(androidUiOnlyKey(), true).toBool();
@@ -143,6 +143,11 @@ inline bool save(const QString &key, const QVariant &value)
     settings.sync();
     qWarning() << "Could not save runtime setting" << key;
     return false;
+}
+
+inline bool saveNativeUi(bool enabled)
+{
+    return save(androidUiOnlyKey(), !enabled);
 }
 
 }

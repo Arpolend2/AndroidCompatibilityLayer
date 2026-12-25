@@ -1,4 +1,5 @@
 #include "native_webview_gpu.h"
+#include "native_runtime_api.h"
 #include "native_webview_frame_counter.h"
 #include "cef_cookie_store.h"
 #include <extensions/irendering.h>
@@ -85,20 +86,20 @@ static bool sendNativeWebViewTouch(QObject *item, NativeWebViewTouchPhase phase,
     return true;
 }
 
-void installNativeWebViewGpuCheck()
+void installNativeWebViewGpuCheck(NativeWebViewHooks *hooks)
 {
-    nativeWebViewProfileHandler() = requestGlobalCefCookiesAfterStartup;
-    nativeWebViewTouchSender() = sendNativeWebViewTouch;
-    nativeWebViewWheelSender() = [](QObject *item, double x, double y, double vertical, double horizontal) {
+    *hooks->profileHandler = requestGlobalCefCookiesAfterStartup;
+    *hooks->touchSender = sendNativeWebViewTouch;
+    *hooks->wheelSender = [](QObject *item, double x, double y, double vertical, double horizontal) {
         auto *input = inputExtension(item);
         if (!input) return false;
         input->sendWheelEvent(Aurora::WebView::WheelEvent(x, y, qRound(horizontal * 120), qRound(vertical * 120)));
         return true;
     };
-    nativeWebViewInputSource() = [](QObject *item) -> QObject * {
+    *hooks->inputSource = [](QObject *item) -> QObject * {
         return inputExtension(item);
     };
-    nativeWebViewGpuCheck() = [](QObject *item) {
+    *hooks->gpuCheck = [](QObject *item) {
         auto *view = item->property("webViewImpl").value<Aurora::WebView::WebView *>();
         auto *rendering = view ? view->renderingExtension() : nullptr;
         auto *quickItem = qobject_cast<QQuickItem *>(item);

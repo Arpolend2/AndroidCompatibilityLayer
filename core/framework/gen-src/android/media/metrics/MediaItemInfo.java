@@ -4,7 +4,7 @@ package android.media.metrics;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class MediaItemInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.metrics.MediaItemInfo.class);
     public static final long DATA_TYPE_AUDIO = 4L;
     public static final long DATA_TYPE_DEPTH = 16L;
     public static final long DATA_TYPE_GAIN_MAP = 32L;
@@ -40,7 +40,7 @@ public final class MediaItemInfo implements android.os.Parcelable {
     public float getVideoFrameRate() { return (meglerProps.get("VideoFrameRate") instanceof Float ? (Float) meglerProps.get("VideoFrameRate") : 0f); }
     public long getVideoSampleCount() { return (meglerProps.get("VideoSampleCount") instanceof Long ? (Long) meglerProps.get("VideoSampleCount") : 0L); }
     public android.util.Size getVideoSize() { return (android.util.Size) meglerProps.get("VideoSize"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected MediaItemInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

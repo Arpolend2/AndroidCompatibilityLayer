@@ -4,7 +4,7 @@ package android.net.wifi;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WpsInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.WpsInfo.class);
     public static final int DISPLAY = 1;
     public static final int INVALID = 4;
     public static final int KEYPAD = 2;
@@ -16,5 +16,5 @@ public class WpsInfo implements android.os.Parcelable {
     public WpsInfo() {}
     public WpsInfo(android.net.wifi.WpsInfo p0) {}
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

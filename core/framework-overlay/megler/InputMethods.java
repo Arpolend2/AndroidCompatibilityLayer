@@ -25,6 +25,15 @@
 // its keyboard by updateSelection, which ends a composition too; here the keyboard's next replacement would count its
 // Backspaces from the wrong place); a view that is no TextView, whose selection is not known here; the keyboard closed or
 // sent away since.
+//
+// And a restart of the field the keyboard is up for, whose text and cursor are as the keyboard left them once the app is
+// done (asked a turn of the message loop later, when the app has put its cursor back), is Native.showKeyboardAgain too:
+// the app set its own text back. The Google app's Gemini field (RobinTextInputEditText, 17.6.63) does after every
+// character typed: its input controller applies its state to the field, setText of the very text and setSelection, and
+// setText restarts the input. Each character began the host's text afresh, so the phone's keyboard was told after every
+// letter that the text it typed was gone, and Gemini's typed text came out in reverse on an HP Elite x3 (0.1.0.739) --
+// whether this is what reversed it there is not known: no Windows 10 Mobile keyboard can be tried here. The text and the
+// cursor are compared whole (the text itself, not only its length), so a restart for text the app changed is afresh.
 package megler;
 
 import android.view.KeyEvent;
@@ -54,6 +63,12 @@ public final class InputMethods {
        them (a length of -1: no TextView, not known). */
     private static InputConnection sAsked;
     private static int sAskedType, sAskedIme, sLeftStart = -1, sLeftEnd = -1, sLeftLength = -1;
+    /* ... the view that connection is of, and the field's text as the keyboard left it (null: not known); and whether a
+       restart's asking is waiting for the app's turn to end. */
+    private static View sAskedView;
+    private static String sLeftText;
+    private static boolean sRestartAsk;
+    private static android.os.Handler sHandler;
     private InputMethods() {}
     public static View focused() { return sFocused; }
     private static AuroraWebViewSession nativeWebView(View view) {
@@ -130,12 +145,17 @@ public final class InputMethods {
     }
     private static void finish() { if (sConn != null) sConn.finishComposingText(); checkTyped(); sConn = null; sFocused = null; }
     public static void restart(View v) {
-        if (allowed(v) && v == sFocused) {
-            sConn = null;
-            start(v);
-            if (sShown) ask(true);
-            NativeComposeTextOverlay.restart(v, sConn, sInfo);
-        }
+        if (!allowed(v) || v != sFocused) return;
+        sConn = null;
+        start(v);
+        NativeComposeTextOverlay.restart(v, sConn, sInfo);
+        if (!sShown || sRestartAsk) return;
+        /* The host is asked once the app's turn is over: a setText restarts with the cursor at the start, and the app puts it
+           back after (the header says why). */
+        sRestartAsk = true;
+        if (sHandler == null) sHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        final View restarting = v;
+        sHandler.post(new Runnable() { public void run() { sRestartAsk = false; if (sShown && sConn != null && sFocused == restarting && allowed(restarting)) ask(true, true); } });
     }
     public static boolean show(View v) {
         if (v == null || !allowed(v)) return false;
@@ -184,6 +204,7 @@ public final class InputMethods {
         if (shown()) hide(); else show(focused());
     }
     private static boolean hideAllowed() {
+        sAskedView = null;
         AuroraWebViewSession browser = nativeWebView(sFocused);
         if (browser != null) {
             boolean was = sShown;
@@ -204,31 +225,36 @@ public final class InputMethods {
     /**
      * The host is asked for its keyboard, for the field being edited (`up`: it was up already, as far as is known here). Once
      * more as it is, when it is up for this very connection and kind and the field's selection and length are as the
-     * keyboard left them: what the keyboard is composing is still good. Afresh otherwise (the header says which and why).
+     * keyboard left them: what the keyboard is composing is still good. A restart (`restarted`) makes a new connection of the
+     * same view: the same so far as the view and its text and cursor are. Afresh otherwise (the header says which and why).
      */
-    private static void ask(boolean up) {
+    private static void ask(boolean up) { ask(up, false); }
+    private static void ask(boolean up, boolean restarted) {
         AuroraWebViewSession browser = nativeWebView(sFocused);
         if (browser != null) { browser.keyboard(true); return; }
         if (sFocused == sNativeEditor && sNativeEditor != null) return;
         int type = sInfo != null ? sInfo.inputType : 1, ime = sInfo != null ? sInfo.imeOptions : 0;
-        boolean again = up && sConn != null && sAsked == sConn && sAskedType == type && sAskedIme == ime && asLeft();
-        sAsked = sConn; sAskedType = type; sAskedIme = ime;
+        boolean same = sAsked == sConn || (restarted && sAskedView != null && sAskedView == sFocused);
+        boolean again = up && sConn != null && same && sAskedType == type && sAskedIme == ime && asLeft();
+        sAsked = sConn; sAskedView = sFocused; sAskedType = type; sAskedIme = ime;
         if (again) { Native.showKeyboardAgain(type, ime); return; }
         left();
         Native.showKeyboard(true, type, ime);
     }
-    /** The edited field's selection and length, noted: what the host's keyboard knows of the field from now on. */
+    /** The edited field's selection, length and text, noted: what the host's keyboard knows of the field from now on. */
     private static void left() {
         if (sFocused instanceof android.widget.TextView) {
             android.widget.TextView t = (android.widget.TextView) sFocused;
             sLeftStart = t.getSelectionStart(); sLeftEnd = t.getSelectionEnd(); sLeftLength = t.length();
-        } else sLeftLength = -1;
+            sLeftText = String.valueOf(t.getText());
+        } else { sLeftLength = -1; sLeftText = null; }
     }
     /** Whether they are still that. */
     private static boolean asLeft() {
         if (sLeftLength < 0 || !(sFocused instanceof android.widget.TextView)) return false;
         android.widget.TextView t = (android.widget.TextView) sFocused;
-        return sLeftStart == t.getSelectionStart() && sLeftEnd == t.getSelectionEnd() && sLeftLength == t.length();
+        return sLeftStart == t.getSelectionStart() && sLeftEnd == t.getSelectionEnd() && sLeftLength == t.length()
+            && sLeftText != null && sLeftText.contentEquals(t.getText());
     }
     /** The host has text for us (an event in the input queue said so). */
     public static void deliverPending() {
@@ -244,7 +270,7 @@ public final class InputMethods {
         for (String it : items) {
             if (it.isEmpty()) continue;
             char k = it.charAt(0);
-            if (k == 'h') { sShown = false; sAsked = null; continue; }   /* the host closed the keyboard */
+            if (k == 'h') { sShown = false; sAsked = null; sAskedView = null; continue; }   /* the host closed the keyboard */
             if (sNativeEditor != null || nativeWebView(sFocused) != null) {
                 android.util.Log.w("NativeText", "ACL native-ime: legacy keyboard input ignored while native editor owns input");
                 continue;
@@ -256,8 +282,9 @@ public final class InputMethods {
             if (state == 1) typed(k, it);
             if (state != sSaid) tell(state, k, it, target, before, took);
         }
-        /* The field is as the keyboard left it now (and as the field's own watchers made that), while it is still the one the keyboard is up for. */
-        if (sAsked != null && sAsked == sConn) left();
+        /* The field is as the keyboard left it now (and as the field's own watchers made that), while it is still the one the
+           keyboard is up for -- through a new connection too, when the watchers set the text and so restarted it. */
+        if (sAsked != null && (sAsked == sConn || (sAskedView != null && sAskedView == sFocused))) left();
     }
     /** One thing the keyboard sent, as the original's deliverPending handles it; false when a commit was refused. */
     private static boolean apply(char k, String it) {
@@ -279,14 +306,27 @@ public final class InputMethods {
             return true;
         }
         case 'e': {
-            int action = sInfo != null ? sInfo.imeOptions & EditorInfo.IME_MASK_ACTION : EditorInfo.IME_ACTION_DONE;
-            boolean multi = sInfo != null && (sInfo.inputType & android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0 && (sInfo.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0;
-            if (multi) sConn.commitText("\n", 1);
-            else sConn.performEditorAction(action == EditorInfo.IME_ACTION_UNSPECIFIED ? EditorInfo.IME_ACTION_DONE : action);
+            int action = enterAction(sInfo);
+            if (action == EditorInfo.IME_ACTION_NONE) sConn.commitText("\n", 1);
+            else sConn.performEditorAction(action);
             return true;
         }
         }
         return true;
+    }
+    /**
+     * What Enter does in the field, as Android's own keyboard decides it (LatinIME's InputLogic, CODE_ENTER, with
+     * InputTypeUtils.getImeOptionsActionIdFromEditorInfo): IME_ACTION_NONE, a new line, where the field says Enter is no
+     * action there (IME_FLAG_NO_ENTER_ACTION, which a text view of several lines sets) or that it has none (IME_ACTION_NONE,
+     * a web page's text area); the id of the field's own label for the key, where it has one; else its action, an action
+     * not named being Done. Whether the field has lines does not decide it: Google Play's search box (54.3) has lines and
+     * Search as its action, and until 0.1.0.794 Enter typed a new line there instead of searching.
+     */
+    private static int enterAction(EditorInfo info) {
+        if (info == null) return EditorInfo.IME_ACTION_DONE;
+        if ((info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) return EditorInfo.IME_ACTION_NONE;
+        int action = info.actionLabel != null && info.actionId != EditorInfo.IME_ACTION_NONE ? info.actionId : info.imeOptions & EditorInfo.IME_MASK_ACTION;
+        return action == EditorInfo.IME_ACTION_UNSPECIFIED ? EditorInfo.IME_ACTION_DONE : action;
     }
     /** A line in the log: where what the keyboard sent went, the first time and whenever that changes (see the header). */
     private static void tell(int state, char k, String it, View target, int before, boolean took) {

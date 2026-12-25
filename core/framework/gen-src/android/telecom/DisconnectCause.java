@@ -9,7 +9,7 @@ public final class DisconnectCause implements android.os.Parcelable {
     public static final int CALL_PULLED = 12;
     public static final int CANCELED = 4;
     public static final int CONNECTION_MANAGER_NOT_SUPPORTED = 10;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.DisconnectCause.class);
     public static final int ERROR = 1;
     public static final int LOCAL = 2;
     public static final int MISSED = 5;
@@ -36,7 +36,7 @@ public final class DisconnectCause implements android.os.Parcelable {
     public int getTelephonyDisconnectCause() { return (meglerProps.get("TelephonyDisconnectCause") instanceof Integer ? (Integer) meglerProps.get("TelephonyDisconnectCause") : 0); }
     public int getTelephonyPreciseDisconnectCause() { return (meglerProps.get("TelephonyPreciseDisconnectCause") instanceof Integer ? (Integer) meglerProps.get("TelephonyPreciseDisconnectCause") : 0); }
     public int getTone() { return (meglerProps.get("Tone") instanceof Integer ? (Integer) meglerProps.get("Tone") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DisconnectCause() { this((int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

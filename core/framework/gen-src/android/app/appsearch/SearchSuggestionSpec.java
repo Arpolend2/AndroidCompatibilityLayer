@@ -4,7 +4,7 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class SearchSuggestionSpec extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SearchSuggestionSpec.class);
     public static final int SUGGESTION_RANKING_STRATEGY_DOCUMENT_COUNT = 0;
     public static final int SUGGESTION_RANKING_STRATEGY_NONE = 2;
     public static final int SUGGESTION_RANKING_STRATEGY_TERM_FREQUENCY = 1;
@@ -16,7 +16,7 @@ public abstract class SearchSuggestionSpec extends android.app.appsearch.safepar
     public int getMaximumResultCount() { return (meglerProps.get("MaximumResultCount") instanceof Integer ? (Integer) meglerProps.get("MaximumResultCount") : 0); }
     public int getRankingStrategy() { return (meglerProps.get("RankingStrategy") instanceof Integer ? (Integer) meglerProps.get("RankingStrategy") : 0); }
     public java.util.List getSearchStringParameters() { return (meglerProps.get("SearchStringParameters") != null ? (java.util.List) meglerProps.get("SearchStringParameters") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SearchSuggestionSpec() { this((java.util.List) null, (java.util.List) null, (android.os.Bundle) null, (android.os.Bundle) null, (int) 0, (int) 0, (java.util.List) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

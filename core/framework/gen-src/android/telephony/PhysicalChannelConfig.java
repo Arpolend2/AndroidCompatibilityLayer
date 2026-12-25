@@ -10,7 +10,7 @@ public final class PhysicalChannelConfig implements android.os.Parcelable {
     public static final int CONNECTION_PRIMARY_SERVING = 1;
     public static final int CONNECTION_SECONDARY_SERVING = 2;
     public static final int CONNECTION_UNKNOWN = -1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.PhysicalChannelConfig.class);
     public static final int FREQUENCY_UNKNOWN = -1;
     public static final int PHYSICAL_CELL_ID_MAXIMUM_VALUE = 1007;
     public static final int PHYSICAL_CELL_ID_UNKNOWN = -1;
@@ -28,7 +28,7 @@ public final class PhysicalChannelConfig implements android.os.Parcelable {
     public int getPhysicalCellId() { return (meglerProps.get("PhysicalCellId") instanceof Integer ? (Integer) meglerProps.get("PhysicalCellId") : 0); }
     public int getUplinkChannelNumber() { return (meglerProps.get("UplinkChannelNumber") instanceof Integer ? (Integer) meglerProps.get("UplinkChannelNumber") : 0); }
     public int getUplinkFrequencyKhz() { return (meglerProps.get("UplinkFrequencyKhz") instanceof Integer ? (Integer) meglerProps.get("UplinkFrequencyKhz") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PhysicalChannelConfig() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

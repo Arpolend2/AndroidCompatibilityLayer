@@ -12,7 +12,15 @@
 // learned the same from Unity, which played a film's whole sound in its first seconds. It differs too in where a video
 // frame goes for a SurfaceTexture's Surface (drawSurfaceTexture: the texture's front buffer at the picture's own size, or,
 // for a picture decoded on the graphics processor, the texture's frame there, MediaCodecNative.showFrame), and in saying
-// INFO_OUTPUT_BUFFERS_CHANGED when its output slots grow (mBuffersChanged). Everything else is the original's, unchanged.
+// INFO_OUTPUT_BUFFERS_CHANGED when its output slots grow (mBuffersChanged), and in handing AAC's DRC keys to the decoder
+// (MediaCodecNative.setDrc, for libxaac's: core/src/xaac/mg_xaac.h), and in saying each decoder's hand-overs in the log
+// (meglerSay: configured, started, flushed, its output surface changed, stopped, released), and in keeping which buffers
+// are the app's, as Android's MediaCodec does (BufferInfo.mOwnedByClient there): an input buffer is the app's from
+// dequeueInputBuffer or onInputBufferAvailable until it queues it, an output from dequeueOutputBuffer or
+// onOutputBufferAvailable until it releases it, and a flush or a stop makes every buffer the codec's again -- one the app
+// queues or releases that is not its own is refused (CodecException, -EACCES), and a flush waits for a sample being
+// decoded and lets nothing queued before it reach the decoder or the app after it. Everything else is the original's,
+// unchanged.
 package android.media;
 
 import android.graphics.Bitmap;
@@ -64,12 +72,26 @@ public final class MediaCodec {
     public static final java.lang.String PARAMETER_KEY_VIDEO_BITRATE = "video-bitrate";
     public static final int VIDEO_SCALING_MODE_SCALE_TO_FIT = 1;
     public static final int VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING = 2;
-    private static final int INPUTS = 8, ST_UNINITIALIZED = 0, ST_CONFIGURED = 1, ST_RUNNING = 2, ST_RELEASED = 3;
+    /* ST_FLUSHED: flushed in the asynchronous mode, until start() (Android's FLUSHED): no callbacks, no buffer the app's. */
+    private static final int INPUTS = 8, ST_UNINITIALIZED = 0, ST_CONFIGURED = 1, ST_RUNNING = 2, ST_RELEASED = 3, ST_FLUSHED = 4;
+    /** Android's status for a buffer that is not the app's (MediaCodec::onQueueInputBuffer, onReleaseOutputBuffer): -EACCES. */
+    private static final int ERROR_NOT_OWNED = -13;
     /** Outputs that may wait to be released before input buffers are held back: what a phone's decoders have buffers for. */
     private static final int PENDING_VIDEO = 8, PENDING_AUDIO = 16;
     /** Input buffers decoded while too many outputs waited: handed back as outputs are released. */
     private final ArrayDeque<Integer> mHeldInputs = new ArrayDeque<>();
-    private static final class Out { int index = -1; long pts; int flags, size; long frame; ByteBuffer data; }
+    private static final class Out { int index = -1; long pts; int flags, size; long frame; ByteBuffer data; boolean owned; }
+    /* Which input buffers are the app's now (dequeued, or handed to onInputBufferAvailable, and not queued since). */
+    private final boolean[] mInOwned = new boolean[INPUTS];
+    /*
+     * Held while a sample is decoded (queueInputBuffer) and while the decoder is flushed, stopped, reset or let go: a flush
+     * waits for a sample being decoded, and a sample queued before a flush (from another thread, with a buffer that was the
+     * app's then) is not given to the decoder after it. TikTok Lite's player flushes its H.265 decoder on one thread to play
+     * the next clip on it while its other threads still queue and release; here the flush made the shell's decoder anew
+     * (some 100 ms to 1 s), and a sample of the clip before, or one of its outputs released late, could land on the next
+     * clip's decoder -- the next clip then never showed a picture (0.1.0.916, at a swipe).
+     */
+    private final Object mDecodeLock = new Object();
     private final String mName, mMime;
     private final boolean mVideo;
     private long mNative;
@@ -85,7 +107,7 @@ public final class MediaCodec {
        getOutputBuffers()'s array (TikTok Lite's player, which held more than sixteen outputs and indexed its array of
        sixteen with 16 and 17: ArrayIndexOutOfBoundsException, and its next video never played). */
     private boolean mBuffersChanged;
-    private boolean mFormatPending, mStartPending;
+    private boolean mFormatPending;
     private CodecException mError;
     private int mOutW, mOutH, mRate, mChannels;
     private Callback mCallback; private Handler mCallbackHandler;
@@ -107,6 +129,40 @@ public final class MediaCodec {
     }
     private final VideoPostStats mSurfacePost = new VideoPostStats(), mTexturePost = new VideoPostStats();
     private final VideoStageStats mSurfaceStages = new VideoStageStats();
+    /*
+     * Each decoder's hand-overs said in the log (MeglerMedia): configured (where its output goes, sync or async), started,
+     * flushed, its output surface changed, stopped, released -- with what it holds then: outputs the app has not released,
+     * input buffers held back for them, the samples and outputs so far. A player that stops for good at a swipe (TikTok Lite,
+     * 0.1.0.916: the next clip never started, nothing said why) shows there which decoder was handed what, and what it was
+     * still waiting for. A few lines a clip; at most 3000 a run.
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger sMeglerNo = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger sMeglerSaid = new java.util.concurrent.atomic.AtomicInteger();
+    private final int mMeglerNo = sMeglerNo.incrementAndGet();
+    private long mMeglerQueued, mMeglerOut, mMeglerRendered;
+    private void meglerSay(String what) {
+        if (sMeglerSaid.incrementAndGet() > 3000) return;
+        int pending, held;
+        long queued, out, rendered;
+        synchronized (mLock) { pending = pendingOutputs(); held = mHeldInputs.size(); queued = mMeglerQueued; out = mMeglerOut; rendered = mMeglerRendered; }
+        android.util.Log.i("MeglerMedia", "codec #" + mMeglerNo + " (" + mMime + "): " + what + "; " + queued + " samples in, " + out + " outputs out ("
+            + rendered + " rendered), " + pending + " not released by the app, " + held + " input buffers held back for them; on "
+            + Thread.currentThread().getName());
+    }
+    /** What a surface is, for the log: a TextureView's texture, a SurfaceView's, another texture of the app's (and its class), or none. */
+    static String meglerSurface(Surface s) {
+        if (s == null) return "no surface";
+        String own = s.getClass() == Surface.class ? "" : " (a " + s.getClass().getName() + ")";
+        String valid = s.isValid() ? "" : ", not valid";
+        android.graphics.SurfaceTexture t = s.meglerTexture;
+        if (t != null) {
+            android.view.View v = t.meglerView;
+            return "the surface of texture @" + Integer.toHexString(System.identityHashCode(t)) + own + (v != null ? ", shown by a " + v.getClass().getName() : ", shown by no view")
+                + valid;
+        }
+        if (s.meglerView != null) return "the surface of a " + s.meglerView.getClass().getName() + own + valid;
+        return "a surface of no view" + own + valid;
+    }
 
     private MediaCodec(String name, String mime) throws IOException {
         mName = name; mMime = mime; mVideo = mime.startsWith("video/");
@@ -144,6 +200,13 @@ public final class MediaCodec {
             mInputFormat = f; mSurface = surface;
             int w = f.getInteger(MediaFormat.KEY_WIDTH, 0), h = f.getInteger(MediaFormat.KEY_HEIGHT, 0);
             int rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE, 0), ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT, 0);
+            if (MediaFormat.MIMETYPE_AUDIO_AAC.equalsIgnoreCase(mMime)) {
+                // AAC's DRC keys, as Android's AAC decoders take them (libxaac's applies them: core/src/xaac/mg_xaac.h).
+                int none = Integer.MIN_VALUE;
+                megler.MediaCodecNative.setDrc(mNative, f.getInteger("aac-target-ref-level", none), f.getInteger("aac-encoded-target-level", none),
+                    f.getInteger("aac-drc-cut-level", none), f.getInteger("aac-drc-boost-level", none), f.getInteger("aac-drc-heavy-compression", none),
+                    f.getInteger("aac-drc-effect-type", none));
+            }
             if (!megler.MediaCodecNative.configure(mNative, w, h, rate, ch, bytes(f.getByteBuffer("csd-0")), bytes(f.getByteBuffer("csd-1")), bytes(f.getByteBuffer("csd-2"))))
                 throw new CodecException(0x80001000, "the codec refused the format " + format);
             int max = f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 0);
@@ -160,6 +223,13 @@ public final class MediaCodec {
             }
             mState = ST_CONFIGURED;
         }
+        meglerSay("configured, " + (mVideo ? mOutW + "x" + mOutH + ", its pictures to " + meglerSurface(surface) : mRate + " Hz, " + mChannels + " channels")
+            + (mCallback != null ? ", its buffers through a callback on " + meglerLooperName(mCallbackHandler) : ""));
+    }
+    private static String meglerLooperName(Handler h) {
+        Looper l = h != null ? h.getLooper() : null;
+        Thread t = l != null ? l.getThread() : null;
+        return t != null ? "\"" + t.getName() + "\"" : "no thread";
     }
     public void configure(MediaFormat format, Surface surface, int flags, MediaDescrambler d) { configure(format, surface, (MediaCrypto) null, flags); }
     private static MediaFormat videoFormat(int w, int h) {
@@ -176,21 +246,27 @@ public final class MediaCodec {
     }
     public void start() {
         int gen; Integer[] inputs;
+        boolean fresh;
         synchronized (mLock) {
             if (mState == ST_UNINITIALIZED || mState == ST_RELEASED) throw new IllegalStateException("start in state " + mState);
-            boolean fresh = mState == ST_CONFIGURED;
+            fresh = mState == ST_CONFIGURED;
+            if (!fresh && mState != ST_FLUSHED) { meglerSay("started while it ran (nothing done)"); return; }
             mState = ST_RUNNING;
-            if (fresh) { mFreeInputs.clear(); mHeldInputs.clear(); for (int i = 0; i < INPUTS; i++) mFreeInputs.add(i); }
-            else if (!mStartPending) return;
-            mStartPending = false;
-            if (mCallback == null) return;
+            if (fresh) giveAllBack();
+            if (mCallback == null) { meglerSay(fresh ? "started" : "started again after a flush"); return; }
             gen = mGeneration; inputs = mFreeInputs.toArray(new Integer[0]);
         }
+        meglerSay((fresh ? "started" : "started again after a flush") + ", " + inputs.length + " input buffers handed to the callback");
         for (Integer i : inputs) postInput(gen, i);
     }
     private void requireRunning() {
         if (mState != ST_RUNNING) throw new IllegalStateException("not executing (state " + mState + ")");
         if (mError != null) throw mError;
+    }
+    /** Every buffer the codec's again, none waiting (a start, a flush, a stop), with mLock held. */
+    private void giveAllBack() {
+        mFreeInputs.clear(); mHeldInputs.clear();
+        for (int i = 0; i < INPUTS; i++) { mFreeInputs.add(i); mInOwned[i] = false; }
     }
     public int dequeueInputBuffer(long timeoutUs) {
         synchronized (mLock) {
@@ -204,7 +280,9 @@ public final class MediaCodec {
                 try { mLock.wait(left); } catch (InterruptedException e) { return INFO_TRY_AGAIN_LATER; }
                 requireRunning();
             }
-            return mFreeInputs.poll();
+            int i = mFreeInputs.poll();
+            mInOwned[i] = true;
+            return i;
         }
     }
     public ByteBuffer getInputBuffer(int i) { if (mInputs == null || i < 0 || i >= mInputs.length) return null; ByteBuffer b = mInputs[i]; b.clear(); return b; }
@@ -212,16 +290,31 @@ public final class MediaCodec {
     public android.media.Image getInputImage(int i) { return null; }
     public void queueInputBuffer(int index, int offset, int size, long ptsUs, int flags) {
         if (index < 0 || index >= INPUTS) throw new IllegalArgumentException("bad input index " + index);
-        int decodeGeneration;
-        synchronized (mLock) { requireRunning(); decodeGeneration = mGeneration; }
+        int gen;
+        synchronized (mLock) {
+            requireRunning();
+            if (!mInOwned[index]) {
+                meglerSay("input buffer " + index + " queued that is not the app's (refused, as Android does)");
+                throw new CodecException(ERROR_NOT_OWNED, "input buffer " + index + " is not the app's: queued already, or handed out before a flush or a stop");
+            }
+            if (offset < 0 || size < 0 || offset > mInputs[index].capacity() - size)
+                throw new IllegalArgumentException("invalid input range");
+            mInOwned[index] = false;
+            gen = mGeneration;
+        }
         byte[] data = new byte[Math.max(0, size)];
         if (size > 0) { ByteBuffer d = mInputs[index].duplicate(); d.clear(); d.position(offset); d.get(data, 0, size); }
-        if (!decode(data, size, ptsUs, flags, decodeGeneration)) return;
-        int gen;
+        synchronized (mDecodeLock) {
+            boolean now;
+            synchronized (mLock) { now = gen == mGeneration && mState == ST_RUNNING && mError == null; }
+            // (A flush or a stop came between: the sample is of what came before it, and goes nowhere, as Android's would.)
+            if (!now || !decode(data, size, ptsUs, flags, gen)) return;
+        }
         boolean back;
         synchronized (mLock) {
-            if (decodeGeneration != mGeneration || mError != null || mState != ST_RUNNING) return;
-            gen = mGeneration;
+            // (A flush or a stop since gave every buffer back to the codec, this one too.)
+            if (gen != mGeneration || mState != ST_RUNNING || mError != null) return;
+            mMeglerQueued++;
             back = pendingOutputs() < (mVideo ? PENDING_VIDEO : PENDING_AUDIO);
             if (back) { mFreeInputs.add(index); mLock.notifyAll(); } else mHeldInputs.add(index);
         }
@@ -266,11 +359,11 @@ public final class MediaCodec {
             postCallback(gen, () -> mCallback.onError(this, error));
             return false;
         }
-        collect();
-        if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) { Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false); }
+        collect(generation);
+        if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) { Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false, generation); }
         return true;
     }
-    private void collect() {
+    private void collect(int gen) {
         for (;;) {
             Out o = new Out();
             boolean changed = false;
@@ -280,7 +373,11 @@ public final class MediaCodec {
                 o.frame = f; o.pts = mInfo[0];
                 int w = (int) mInfo[1], h = (int) mInfo[2];
                 o.size = Math.max(1, w * h * 3 / 2);
-                if (w != mOutW || h != mOutH || mFormatPendingFirst) { mOutW = w; mOutH = h; mOutputFormat = videoFormat(w, h); changed = true; }
+                if (w != mOutW || h != mOutH || mFormatPendingFirst) {
+                    // (Said: the size the app learns from the format, its crop the whole picture -- how a player sizes its view.)
+                    if (w != mOutW || h != mOutH) meglerSay("its output format now " + w + "x" + h + " (crop 0,0 to " + (w - 1) + "," + (h - 1) + "), from " + mOutW + "x" + mOutH);
+                    mOutW = w; mOutH = h; mOutputFormat = videoFormat(w, h); changed = true;
+                }
             } else {
                 byte[] p = megler.MediaCodecNative.nextPcm(mNative, mInfo);
                 if (p == null) return;
@@ -289,30 +386,52 @@ public final class MediaCodec {
                 if ((int) mInfo[1] != mRate || (int) mInfo[2] != mChannels || mFormatPendingFirst) { mRate = (int) mInfo[1]; mChannels = (int) mInfo[2]; mOutputFormat = audioFormat(mRate, mChannels); changed = true; }
             }
             mFormatPendingFirst = false;
-            emit(o, changed);
+            emit(o, changed, gen);
         }
     }
     /* Android reports the output format once before the first output */
     private boolean mFormatPendingFirst = true;
-    private void emit(Out o, boolean formatChanged) {
-        int gen; MediaFormat fmt;
+    private void emit(Out o, boolean formatChanged, int gen) {
+        MediaFormat fmt;
         synchronized (mLock) {
-            if (mError != null) {
+            if (gen != mGeneration || mError != null || mState != ST_RUNNING) {
+                // (Made from a sample queued before a flush or a stop: not the app's to see.)
                 if (o.frame != 0) megler.MediaCodecNative.freeFrame(o.frame);
                 return;
             }
             int i = 0; while (i < mSlots.length && mSlots[i] != null) i++;
             if (i == mSlots.length) { mSlots = java.util.Arrays.copyOf(mSlots, mSlots.length * 2); if (mCallback == null) mBuffersChanged = true; }
             o.index = i; mSlots[i] = o;
+            mMeglerOut++;
             if (formatChanged && mCallback == null) mFormatPending = true;
             if (mCallback == null) { mQueue.add(o); mLock.notifyAll(); return; }
-            gen = mGeneration; fmt = mOutputFormat;
+            fmt = mOutputFormat;
         }
         final MediaFormat f = fmt; final Out out = o; final int g = gen;
         if (formatChanged) postCallback(g, () -> mCallback.onOutputFormatChanged(this, f));
-        postCallback(g, () -> { BufferInfo bi = new BufferInfo(); bi.set(0, out.size, out.pts, out.flags); mCallback.onOutputBufferAvailable(this, out.index, bi); });
+        Handler h = mCallbackHandler;
+        if (h == null) return;
+        // The output is the app's once the callback has it, as on Android; one flushed meanwhile is never told.
+        h.post(() -> {
+            synchronized (mLock) {
+                if (g != mGeneration || mState != ST_RUNNING || mCallback == null || out.index >= mSlots.length || mSlots[out.index] != out) return;
+                out.owned = true;
+            }
+            BufferInfo bi = new BufferInfo(); bi.set(0, out.size, out.pts, out.flags); mCallback.onOutputBufferAvailable(this, out.index, bi);
+        });
     }
-    private void postInput(int gen, int index) { postCallback(gen, () -> mCallback.onInputBufferAvailable(this, index)); }
+    /** An input buffer to the callback: the app's once it is told, if it is still the codec's to give then. */
+    private void postInput(int gen, int index) {
+        Handler h = mCallbackHandler;
+        if (h == null) return;
+        h.post(() -> {
+            synchronized (mLock) {
+                if (gen != mGeneration || mState != ST_RUNNING || mCallback == null || mInOwned[index] || !mFreeInputs.remove((Integer) index)) return;
+                mInOwned[index] = true;
+            }
+            mCallback.onInputBufferAvailable(this, index);
+        });
+    }
     private void postCallback(int gen, Runnable r) {
         Handler h = mCallbackHandler;
         if (h == null) return;
@@ -327,7 +446,7 @@ public final class MediaCodec {
                 if (mFormatPending) { mFormatPending = false; return INFO_OUTPUT_FORMAT_CHANGED; }
                 if (mBuffersChanged) { mBuffersChanged = false; return INFO_OUTPUT_BUFFERS_CHANGED; }
                 Out o = mQueue.poll();
-                if (o != null) { info.set(0, o.size, o.pts, o.flags); return o.index; }
+                if (o != null) { o.owned = true; info.set(0, o.size, o.pts, o.flags); return o.index; }
                 if (timeoutUs == 0) return INFO_TRY_AGAIN_LATER;
                 long left = timeoutUs < 0 ? 100 : (end - System.nanoTime()) / 1000000;
                 if (left <= 0) return INFO_TRY_AGAIN_LATER;
@@ -357,8 +476,13 @@ public final class MediaCodec {
     private void release(int index, boolean render, long whenNs, boolean hasWhen) {
         Out o;
         synchronized (mLock) {
-            if (mState != ST_RUNNING) throw new IllegalStateException("releaseOutputBuffer when not executing");
-            if (index < 0 || index >= mSlots.length || mSlots[index] == null) throw new IllegalStateException("output buffer " + index + " is not dequeued");
+            if (mState != ST_RUNNING && mState != ST_FLUSHED) throw new IllegalStateException("releaseOutputBuffer when not executing");
+            if (index < 0 || index >= mSlots.length || mSlots[index] == null || !mSlots[index].owned) {
+                // (One from before a flush or a stop, or released already: Android refuses it, and the output now in that place,
+                // which the app has not been given yet, is not let go in its stead.)
+                meglerSay("output buffer " + index + " released that is not the app's (refused, as Android does)");
+                throw new CodecException(ERROR_NOT_OWNED, "output buffer " + index + " is not the app's: released already, or dequeued before a flush or a stop");
+            }
             o = mSlots[index]; mSlots[index] = null;
         }
         if (o.frame != 0) {
@@ -516,6 +640,7 @@ public final class MediaCodec {
         finally { logVideoPost(mTexturePost, "texture", postStart); }
     }
     private void rendered(Out o) {
+        mMeglerRendered++;
         OnFrameRenderedListener l = mRendered;
         if (l != null) {
             final long pts = o.pts, now = System.nanoTime();
@@ -531,38 +656,59 @@ public final class MediaCodec {
         }
         for (Out o : drop) if (o.frame != 0) megler.MediaCodecNative.freeFrame(o.frame);
     }
+    /*
+     * A flush as Android's: at once every buffer is the codec's again and every output not yet released is gone, nothing
+     * told before it reaches the app after it; in the asynchronous mode the codec then waits for start() (ST_FLUSHED), and
+     * hands every input buffer to the callback again. It waits for a sample being decoded on another thread
+     * (mDecodeLock), and the decoder is flushed before anything is queued after it.
+     */
     public void flush() {
-        synchronized (mLock) {
-            if (mState != ST_RUNNING) throw new IllegalStateException("flush when not executing");
-            mGeneration++;
-        }
-        megler.MediaCodecNative.flush(mNative);
-        dropOutputs();
-        synchronized (mLock) {
-            mFreeInputs.clear(); mHeldInputs.clear(); for (int i = 0; i < INPUTS; i++) mFreeInputs.add(i);
-            mError = null;
-            if (mCallback != null) mStartPending = true;
-            mLock.notifyAll();
+        synchronized (mDecodeLock) {
+            synchronized (mLock) {
+                if (mState != ST_RUNNING && mState != ST_FLUSHED) throw new IllegalStateException("flush when not executing");
+                mGeneration++;
+                giveAllBack();
+                mError = null;
+                if (mCallback != null) mState = ST_FLUSHED;
+                mLock.notifyAll();
+            }
+            meglerSay("flushed (what it held let go)");
+            dropOutputs();
+            megler.MediaCodecNative.flush(mNative);
         }
     }
     public void stop() {
-        synchronized (mLock) { if (mState == ST_RELEASED) throw new IllegalStateException(); mGeneration++; }
-        if (mNative != 0) megler.MediaCodecNative.flush(mNative);
-        dropOutputs();
-        synchronized (mLock) { if (mState == ST_RUNNING) mState = ST_CONFIGURED; mStartPending = false; mError = null; mLock.notifyAll(); }
+        synchronized (mDecodeLock) {
+            synchronized (mLock) {
+                if (mState == ST_RELEASED) throw new IllegalStateException();
+                mGeneration++;
+                giveAllBack();
+                mError = null;
+                if (mState == ST_RUNNING || mState == ST_FLUSHED) mState = ST_CONFIGURED;
+                mLock.notifyAll();
+            }
+            meglerSay("stopped (what it held let go)");
+            dropOutputs();
+            if (mNative != 0) megler.MediaCodecNative.flush(mNative);
+        }
     }
     public void reset() {
         stop();
-        synchronized (mLock) {
-            if (mNative != 0) megler.MediaCodecNative.destroy(mNative);
-            mNative = megler.MediaCodecNative.create(mMime);
-            mState = ST_UNINITIALIZED; mCallback = null; mCallbackHandler = null; mFormatPending = false; mFormatPendingFirst = true;
+        synchronized (mDecodeLock) {
+            synchronized (mLock) {
+                if (mNative != 0) megler.MediaCodecNative.destroy(mNative);
+                mNative = megler.MediaCodecNative.create(mMime);
+                mState = ST_UNINITIALIZED; mCallback = null; mCallbackHandler = null; mFormatPending = false; mFormatPendingFirst = true;
+            }
         }
     }
     public void release() {
         synchronized (mLock) { if (mState == ST_RELEASED) return; mGeneration++; mState = ST_RELEASED; mLock.notifyAll(); }
+        meglerSay("released");
         dropOutputs();
-        long n; synchronized (mLock) { n = mNative; mNative = 0; }
+        // (Not under a sample being decoded on another thread: the decoder goes once it has given it back.)
+        long n;
+        synchronized (mDecodeLock) { synchronized (mLock) { n = mNative; mNative = 0; } }
         if (n != 0) megler.MediaCodecNative.destroy(n);
         mFrame = null;
     }
@@ -577,8 +723,12 @@ public final class MediaCodec {
     public void setCallback(Callback cb) { setCallback(cb, null); }
     public void setOnFrameRenderedListener(OnFrameRenderedListener l, Handler h) { mRendered = l; mRenderedHandler = h; }
     public void setOnFirstTunnelFrameReadyListener(Handler h, OnFirstTunnelFrameReadyListener l) {}
-    public void setOutputSurface(Surface s) { if (!mVideo) throw new IllegalStateException("not a video codec"); mSurface = s; }
-    public void detachOutputSurface() { mSurface = null; }
+    public void setOutputSurface(Surface s) {
+        if (!mVideo) throw new IllegalStateException("not a video codec");
+        mSurface = s;
+        meglerSay("its pictures to " + meglerSurface(s) + " now");
+    }
+    public void detachOutputSurface() { mSurface = null; meglerSay("its output surface let go"); }
     public void setVideoScalingMode(int mode) { mScaling = mode; }
     public void setParameters(android.os.Bundle b) {}
     public void setAudioPresentation(AudioPresentation p) {}

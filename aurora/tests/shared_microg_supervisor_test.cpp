@@ -97,6 +97,38 @@ bool sendKeyboardShow(int fd, quint64 channelId, quint32 enter)
     return ::send(fd, packet, sizeof(packet), MSG_NOSIGNAL) == sizeof(packet);
 }
 
+bool sendWebViewRequest(int fd, quint64 channelId, quint64 generation,
+                        quint32 id, quint32 operation, const QByteArray &payload)
+{
+    QByteArray packet(HeaderSize + 8 + payload.size(), '\0');
+    std::memcpy(packet.data(), "MGR1", 4);
+    write32(packet.data() + 4, 22);
+    write64(packet.data() + 8, channelId);
+    write32(packet.data() + 16, id);
+    write32(packet.data() + 20, operation);
+    write32(packet.data() + 24, quint32(8 + payload.size()));
+    write64(packet.data() + HeaderSize, generation);
+    std::memcpy(packet.data() + HeaderSize + 8, payload.constData(),
+                static_cast<size_t>(payload.size()));
+    return ::send(fd, packet.constData(), size_t(packet.size()), MSG_NOSIGNAL) == packet.size();
+}
+
+bool sendWebViewCallResult(int fd, quint64 channelId, quint64 generation,
+                           quint32 token, const QByteArray &payload)
+{
+    QByteArray packet(HeaderSize + 8 + payload.size(), '\0');
+    std::memcpy(packet.data(), "MGR1", 4);
+    write32(packet.data() + 4, 24);
+    write64(packet.data() + 8, channelId);
+    write32(packet.data() + 16, token);
+    write32(packet.data() + 20, 1);
+    write32(packet.data() + 24, quint32(8 + payload.size()));
+    write64(packet.data() + HeaderSize, generation);
+    std::memcpy(packet.data() + HeaderSize + 8, payload.constData(),
+                static_cast<size_t>(payload.size()));
+    return ::send(fd, packet.constData(), size_t(packet.size()), MSG_NOSIGNAL) == packet.size();
+}
+
 bool sendFrame(int fd, quint64 channelId, quint64 sequence, bool nonzero)
 {
     const quint32 width = 800, height = 480, stride = width * 4;
@@ -202,7 +234,7 @@ int gpuFixtureWorker()
 
 int fakeWorker(bool rejectOpen, bool disconnectOpen, bool disconnectOnClose, bool exitAfterReady,
                bool sendFrames, bool sendFrameBeforeUi, bool sendKeyboard, bool receiveResize,
-               bool sendBurst, bool sendStaleFrame)
+               bool sendBurst, bool sendStaleFrame, bool webViewBridge)
 {
     struct Channel {
         quint64 id;
@@ -273,6 +305,10 @@ int fakeWorker(bool rejectOpen, bool disconnectOpen, bool disconnectOnClose, boo
                     !sendReply(3, 8, channelId)) return 51;
             }
             if (!sendReply(3, Ack, channelId)) return 27;
+            if (webViewBridge &&
+                (!sendReply(3, 8, channelId) ||
+                 !sendWebViewRequest(3, channelId, 1, 77, 9,
+                                     QByteArray("{\"userAgent\":\"test\"}")))) return 70;
             if (sendStaleFrame &&
                 (!sendSmallFrame(4, channelId, 1, 1, 17) ||
                  !sendSmallFrame(4, channelId, 2, 2, 33))) return 52;
@@ -299,8 +335,30 @@ int fakeWorker(bool rejectOpen, bool disconnectOpen, bool disconnectOnClose, boo
             }
             if ((sendKeyboard || receiveResize) && !sendReply(3, 9, channelId)) return 46;
             if (disconnectOnClose && !sendReply(3, Disconnected, channelId)) return 34;
+            if (webViewBridge && !sendReply(3, 9, channelId)) return 76;
             if (!sendReply(3, Ack, channelId)) return 30;
             if (disconnectOnClose && !sendReply(3, Disconnected, channelId)) return 35;
+        } else if (type == 25 && webViewBridge) {
+            if (count != HeaderSize + 8 || receivedCount || packageLength != 8 ||
+                channelId != 16 || uid != 77 || pid != ((6u << 16) | 7u) ||
+                read64(packet + HeaderSize) != 1) return 71;
+        } else if (type == 26 && webViewBridge) {
+            const QByteArray expected("{\"operation\":\"editorState\"}");
+            if (count != HeaderSize + 8 + expected.size() || receivedCount ||
+                packageLength != quint32(8 + expected.size()) || channelId != 16 || uid != 77 ||
+                read64(packet + HeaderSize) != 1 ||
+                std::memcmp(packet + HeaderSize + 8, expected.constData(), size_t(expected.size())) != 0)
+                return 72;
+        } else if (type == 27 && webViewBridge) {
+            if (count != HeaderSize + 8 + 11 || receivedCount || packageLength != 19 ||
+                channelId != 16 || uid != 77 || read64(packet + HeaderSize) != 1 ||
+                std::memcmp(packet + HeaderSize + 8, "{\"ok\":true}", 11) != 0) return 73;
+        } else if (type == 23 && webViewBridge) {
+            if (count != HeaderSize + 8 + 13 || receivedCount || packageLength != 21 ||
+                channelId != 16 || uid != 77 || !pid ||
+                read64(packet + HeaderSize) != 1 ||
+                std::memcmp(packet + HeaderSize + 8, "{\"call\":true}", 13) != 0) return 74;
+            if (!sendWebViewCallResult(3, channelId, 1, pid, QByteArray("{\"ok\":true}"))) return 75;
         } else if (type == 21 && receiveResize) {
             if (count != HeaderSize + 16 || receivedCount || packageLength != 16 ||
                 read64(packet + HeaderSize) != 1 ||
@@ -410,7 +468,7 @@ int main(int argc, char **argv)
 {
     bool workerMode = false, rejectOpen = false, disconnectOpen = false, disconnectOnClose = false;
     bool sendFrames = false, sendFrameBeforeUi = false, sendKeyboard = false, receiveResize = false, sendBurst = false, sendStaleFrame = false;
-    bool exitAfterReady = false, gpu = false, failGpu = false;
+    bool exitAfterReady = false, gpu = false, failGpu = false, webViewBridge = false;
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     bool gpuOwnerFixture = false;
 #endif
@@ -426,6 +484,7 @@ int main(int argc, char **argv)
         else if (std::strcmp(argv[i], "--fake-worker-resize") == 0) receiveResize = true;
         else if (std::strcmp(argv[i], "--fake-worker-burst") == 0) sendBurst = true;
         else if (std::strcmp(argv[i], "--fake-worker-stale-frame") == 0) sendStaleFrame = true;
+        else if (std::strcmp(argv[i], "--fake-worker-webview") == 0) webViewBridge = true;
         else if (std::strcmp(argv[i], "--gpu-canvas") == 0) gpu = true;
         else if (std::strcmp(argv[i], "--fake-worker-gpu-fails") == 0) failGpu = true;
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
@@ -442,7 +501,8 @@ int main(int argc, char **argv)
         if (gpuOwnerFixture) return gpu ? gpuFixtureWorker() : 66;
 #endif
         return fakeWorker(rejectOpen, disconnectOpen, disconnectOnClose, exitAfterReady,
-                                      sendFrames, sendFrameBeforeUi, sendKeyboard, receiveResize, sendBurst, sendStaleFrame);
+                          sendFrames, sendFrameBeforeUi, sendKeyboard, receiveResize,
+                          sendBurst, sendStaleFrame, webViewBridge);
     }
 
     QCoreApplication app(argc, argv);
@@ -859,6 +919,43 @@ int main(int argc, char **argv)
         if (clientFd >= 0) {
             supervisor.closeChannel(41);
             ::close(clientFd);
+        }
+    }
+    {
+        SharedMicrogSupervisor supervisor;
+        ok &= check(supervisor.configure(program, QStringList() << QStringLiteral("--fake-worker-webview"),
+                                         &error), "configure WebView bridge fixture");
+        bool completed = false, sendsAccepted = false;
+        QObject::connect(&supervisor, &SharedMicrogSupervisor::webViewRequest, &supervisor,
+                         [&](quint64 channel, quint64 generation, int operation,
+                             int id, const QString &payload) {
+            if (channel != 16 || generation != 1 || operation != 9 || id != 77 ||
+                payload != QStringLiteral("{\"userAgent\":\"test\"}")) return;
+            sendsAccepted = supervisor.sendWebViewAction(channel, id, 6, 7) &&
+                    supervisor.sendWebViewText(channel, id,
+                                               QStringLiteral("{\"operation\":\"editorState\"}")) &&
+                    supervisor.sendWebViewProfileResult(channel, id,
+                                                        QStringLiteral("{\"ok\":true}")) &&
+                    supervisor.webViewCall(channel, id, QStringLiteral("{\"call\":true}")) ==
+                        QStringLiteral("{\"ok\":true}");
+            completed = true;
+        });
+        int client = -1;
+        ok &= check(openTestChannel(&supervisor, 16, &client, &error),
+                    "open WebView bridge fixture channel");
+        if (client >= 0) {
+            QEventLoop loop;
+            QTimer timeout;
+            timeout.setSingleShot(true);
+            QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+            QObject::connect(&supervisor, &SharedMicrogSupervisor::webViewRequest,
+                             &loop, &QEventLoop::quit);
+            timeout.start(5000);
+            loop.exec();
+            ok &= check(completed && sendsAccepted,
+                        "WebView requests, actions, profile replies, and synchronous bridge calls round-trip");
+            supervisor.closeChannel(16);
+            ::close(client);
         }
     }
     return ok ? 0 : 1;

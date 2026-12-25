@@ -66,6 +66,7 @@ class FakeMicrog : public QObject
     Q_PROPERTY(int nativeSceneWidth READ sceneDimension CONSTANT)
     Q_PROPERTY(int nativeSceneHeight READ sceneDimension CONSTANT)
     Q_PROPERTY(bool splashPresented READ yes CONSTANT)
+    Q_PROPERTY(QVariantList storeDownloads MEMBER downloads NOTIFY storeDownloadsChanged)
 public:
     bool showStatus() const { return false; }
     QString status() const { return QString(); }
@@ -78,6 +79,8 @@ public:
     void setBackPreview(bool available) { previousFrame = available; emit backPreviewChanged(); }
     void setBlurredCurrentFrame(bool available) { blurredFrame = available; emit backPreviewChanged(); }
     Q_INVOKABLE bool setStorePageActive(bool active) { paused = !active; ++activityChanges; return true; }
+    Q_INVOKABLE void closeStoreWhenIdle() { ++autoCloseRequests; }
+    Q_INVOKABLE void cancelStoreCloseWhenIdle() { ++autoCloseCancels; }
     Q_INVOKABLE bool requestGestureBack() { ++backs; return true; }
     Q_INVOKABLE bool captureBackBlurFade() { return blurredFrame && !previousFrame; }
     Q_INVOKABLE bool hasBackBlurFade() const { return blurredFrame && !previousFrame; }
@@ -94,24 +97,30 @@ public:
     int stops = 0;
     int backs = 0;
     int activityChanges = 0;
+    int autoCloseRequests = 0;
+    int autoCloseCancels = 0;
     bool paused = false;
     QString canceledToken;
     bool previousFrame = false;
     bool blurredFrame = false;
+    QVariantList downloads;
 signals:
+    void storeDownloadsChanged();
     void backPreviewChanged();
     void showPicker(const QString &token, const QStringList &filters, bool multiple);
     void frameChanged();
     void gestureBackResult(int result);
     void appBackgrounded();
+    void storeAutoCloseInterrupted();
 };
 
 class FakeProbe : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool previewRunning READ previewRunning NOTIFY previewRunningChanged)
-    Q_PROPERTY(bool externalInstallBusy READ busy NOTIFY busyChanged)
-    Q_PROPERTY(QVariantList installedApps READ apps CONSTANT)
+    Q_PROPERTY(bool externalInstallBusy READ busy NOTIFY externalInstallBusyChanged)
+    Q_PROPERTY(bool libraryImportActive READ busy NOTIFY externalInstallBusyChanged)
+    Q_PROPERTY(QVariantList installedApps READ apps NOTIFY installedAppsChanged)
     Q_PROPERTY(QString result READ text CONSTANT)
     Q_PROPERTY(QString appResult READ empty CONSTANT)
     Q_PROPERTY(bool installConfirmationVisible READ visible NOTIFY visibilityChanged)
@@ -132,10 +141,11 @@ class FakeProbe : public QObject
     Q_PROPERTY(QString androidLocale READ androidLocale NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString systemAndroidLocale READ systemAndroidLocale CONSTANT)
     Q_PROPERTY(QString androidTheme READ androidTheme NOTIFY runtimeSettingsChanged)
-    Q_PROPERTY(bool androidUiOnly READ androidUiOnly NOTIFY runtimeSettingsChanged)
+    Q_PROPERTY(bool nativeUiEnabled READ nativeUiEnabled NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString androidLocation READ androidLocation NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesProvider READ googleServicesProvider NOTIFY runtimeSettingsChanged)
     Q_PROPERTY(QString googleServicesGmsApkPath READ googleServicesGmsApkPath NOTIFY runtimeSettingsChanged)
+    Q_PROPERTY(QString googleServicesCompanionApkPath READ empty CONSTANT)
     Q_PROPERTY(bool googleServicesBundled READ disabled CONSTANT)
     Q_PROPERTY(bool microgBusy READ disabled CONSTANT)
     Q_PROPERTY(QString microgStatus READ empty CONSTANT)
@@ -162,7 +172,7 @@ public:
     void setPreviewRunning(bool running) { m_previewRunning = running; emit previewRunningChanged(); }
     Q_INVOKABLE bool isAppRunning(const QString &package) const { return package == QLatin1String("org.example.other"); }
     bool busy() const { return m_busy; }
-    void setBusy(bool busy) { m_busy = busy; emit busyChanged(); }
+    void setBusy(bool busy) { m_busy = busy; emit externalInstallBusyChanged(); }
     bool yes() const { return true; }
     bool disabled() const { return false; }
     bool managerUpdateBusy() const { return m_managerUpdateBusy; }
@@ -196,7 +206,7 @@ public:
     QString androidLocale() const { return m_androidLocale; }
     QString systemAndroidLocale() const { return QStringLiteral("ru-RU"); }
     QString androidTheme() const { return m_androidTheme; }
-    bool androidUiOnly() const { return m_androidUiOnly; }
+    bool nativeUiEnabled() const { return !m_androidUiOnly; }
     QString androidLocation() const { return m_androidLocation; }
     QString googleServicesProvider() const { return m_googleServicesProvider; }
     QString googleServicesGmsApkPath() const { return m_googleServicesGmsApkPath; }
@@ -227,7 +237,7 @@ public:
     bool visible() const { return m_visible; }
     void setVisible(bool visible) { m_visible = visible; emit visibilityChanged(); }
     QVariantList apps() const {
-        return {QVariantMap{{QStringLiteral("label"), QStringLiteral("Example")},
+        QVariantList result = {QVariantMap{{QStringLiteral("label"), QStringLiteral("Example")},
                             {QStringLiteral("package"), QStringLiteral("org.example.other")},
                             {QStringLiteral("permissions"), QVariantList{QStringLiteral("android.permission.CAMERA")}},
                             {QStringLiteral("permissionMaxSdk"), QVariantList{0}},
@@ -254,6 +264,13 @@ public:
                 QVariantMap{{QStringLiteral("label"), QStringLiteral("Aurora Store")},
                             {QStringLiteral("package"), QStringLiteral("com.aurora.store")},
                             {QStringLiteral("launchCount"), 100}}};
+        return result + addedApps;
+    }
+    void addApp(const QString &package) {
+        addedApps.append(QVariantMap{{QStringLiteral("label"), QStringLiteral("New app")},
+                                    {QStringLiteral("package"), package},
+                                    {QStringLiteral("launchCount"), 0}});
+        emit installedAppsChanged();
     }
     QString text() const { return QStringLiteral("test"); }
     quint32 version() const { return 1; }
@@ -279,7 +296,7 @@ public:
     }
     Q_INVOKABLE void setAndroidLocale(const QString &value) { m_androidLocale = value; emit runtimeSettingsChanged(); }
     Q_INVOKABLE void setAndroidTheme(const QString &value) { m_androidTheme = value; emit runtimeSettingsChanged(); }
-    Q_INVOKABLE void setAndroidUiOnly(bool enabled) { m_androidUiOnly = enabled; emit runtimeSettingsChanged(); }
+    Q_INVOKABLE void setNativeUiEnabled(bool enabled) { m_androidUiOnly = !enabled; emit runtimeSettingsChanged(); }
     Q_INVOKABLE bool validAndroidLocation(const QString &value) const {
         return RuntimeSettings::parseLocation(value.trimmed(), nullptr, nullptr);
     }
@@ -288,6 +305,7 @@ public:
     Q_INVOKABLE void setGoogleServicesGmsApkPath(const QString &value) { m_googleServicesGmsApkPath = value; emit runtimeSettingsChanged(); }
     Q_INVOKABLE void openMicrog() { ++microgOpenCount; setGoogleServicesProvider(QStringLiteral("microg")); }
     Q_INVOKABLE void updateMicrog(const QString &path) { updatePath = path; updateCalled = true; }
+    Q_INVOKABLE void installGoogleServicesApk(const QString &path) { updatePath = path; updateCalled = true; }
     Q_INVOKABLE void openOfficialStore() { ++storeOpenCount; activationAtStoreOpen = activationCount; }
     Q_INVOKABLE void activateManager() { ++activationCount; }
     Q_INVOKABLE void updateOfficialStore() {}
@@ -312,7 +330,9 @@ public:
     int storeOpenCount = 0;
     int activationCount = 0;
     int activationAtStoreOpen = 0;
+    QVariantList addedApps;
 signals:
+    void installedAppsChanged();
     void standaloneRpmError(const QString &appPackage, const QString &message);
     void standaloneInstallOffered(const QString &appPackage, const QString &message);
     void libraryAppAddedNotice(const QString &appPackage);
@@ -320,7 +340,7 @@ signals:
     void visibilityChanged();
     void externalInstallNotice();
     void controllerCloseBlocked();
-    void busyChanged();
+    void externalInstallBusyChanged();
     void coreLogChanged();
     void detailedLogChanged();
     void runtimeSettingsChanged();
@@ -547,6 +567,7 @@ int main(int argc, char **argv)
     qmlRegisterType<SideMouseButtons>("AndroidCompatibilityLayer.Navigation", 1, 0, "SideMouseButtons");
     qmlRegisterType<FakeSurface>("AndroidCompatibilityLayer.Preview", 1, 0, "PreviewSurface");
     qmlRegisterType<PreviewSceneComposition>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneComposition");
+    qmlRegisterType<PreviewSceneClipMask>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneClipMask");
     qmlRegisterType<PreviewSceneTransform>("AndroidCompatibilityLayer.Preview", 1, 0, "SceneMatrixTransform");
     qmlRegisterType<FakeAuthSurface>("AndroidCompatibilityLayer.MicroG", 1, 0, "SharedMicrogAuthSurface");
     if (argc != 2 && !(argc == 3 && (QByteArray(argv[2]) == "--permissions-only" ||
@@ -589,17 +610,26 @@ int main(int argc, char **argv)
         QObject *root = view.rootObject();
         if (argc == 3 && QByteArray(argv[2]) == "--android-ui-only") {
             auto *prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
-            if (!prompt || !prompt->parentItem() || !prompt->parentItem()->setProperty("section", 3)) return 1;
+            if (!prompt || !prompt->parentItem() || !prompt->parentItem()->setProperty("section", 2)) return 1;
             QCoreApplication::processEvents();
-            auto *toggle = root->findChild<QQuickItem *>(QStringLiteral("androidUiOnly"));
-            if (!toggle || !toggle->property("checked").toBool() || !probe.androidUiOnly() ||
-                !click(toggle) || probe.androidUiOnly() || toggle->property("checked").toBool() ||
-                !click(toggle) || !probe.androidUiOnly() || !toggle->property("checked").toBool()) return 1;
+            auto *toggle = root->findChild<QQuickItem *>(QStringLiteral("nativeUiEnabled"));
+            auto *settings = root->findChild<QQuickItem *>(QStringLiteral("settingsContent"));
+            if (!toggle || !settings ||
+                toggle->property("text").toString() != QStringLiteral("Additional Aurora elements") ||
+                toggle->property("description").toString().contains(QStringLiteral("WebView"))) return 1;
+            for (const QSize size : {QSize(480, 854), QSize(854, 480)}) {
+                view.resize(size);
+                QCoreApplication::processEvents();
+                if (!fitsHorizontally(toggle, settings) ||
+                    toggle->property("checked").toBool() || probe.nativeUiEnabled() ||
+                    !click(toggle) || !probe.nativeUiEnabled() || !toggle->property("checked").toBool() ||
+                    !click(toggle) || probe.nativeUiEnabled() || toggle->property("checked").toBool()) return 1;
+            }
             return 0;
         }
         if (argc == 3 && QByteArray(argv[2]) == "--log-search-only") {
             auto *prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
-            if (!prompt || !prompt->parentItem() || !prompt->parentItem()->setProperty("section", 2)) return 1;
+            if (!prompt || !prompt->parentItem() || !prompt->parentItem()->setProperty("section", 1)) return 1;
             probe.setDetailedLogEnabled(true);
             probe.setCoreLog(QStringLiteral("Manager first line\nStandalone second line\n"));
             QCoreApplication::processEvents();
@@ -810,6 +840,7 @@ int main(int argc, char **argv)
             QQuickItem *header = root->findChild<QQuickItem *>(QStringLiteral("managerAboutHeader"));
             QQuickItem *updateHeading = root->findChild<QQuickItem *>(QStringLiteral("managerUpdateHeading"));
             QQuickItem *updateDescription = root->findChild<QQuickItem *>(QStringLiteral("managerUpdateDescription"));
+            QQuickItem *googleServices = root->findChild<QQuickItem *>(QStringLiteral("googleServicesSettings"));
             QQuickItem *aboutHeading = root->findChild<QQuickItem *>(QStringLiteral("managerAboutHeading"));
             QQuickItem *notes = root->findChild<QQuickItem *>(QStringLiteral("managerReleaseNotes"));
             QQuickItem *icon = root->findChild<QQuickItem *>(QStringLiteral("managerAboutIcon"));
@@ -819,16 +850,18 @@ int main(int argc, char **argv)
                 coverItemsNamed(page, QStringLiteral("optionalProjectLink"), &optionalLinks);
             }
             if (!page || !action || !progress || !automatic || !about || !description || !header || !notes || !icon ||
-                !updateHeading || !updateDescription || !aboutHeading ||
+                !updateHeading || !updateDescription || !googleServices || !aboutHeading ||
                 !root->findChild<QObject *>(QStringLiteral("managerProjectLink")) ||
                 usedLinks.size() != 16 || optionalLinks.size() != 2 ||
-                !page->setProperty("section", 3) ||
+                !page->setProperty("section", 2) ||
                 !about->property("text").toString().contains(QStringLiteral("0.3.2-1")) ||
                 !notes->property("visible").toBool() ||
                 icon->property("status").toInt() != 1 ||
                 icon->property("sourceSize").toSize() != QSize(512, 512) ||
-                !notes->property("text").toString().contains(QStringLiteral("GPU acceleration for Aurora Store and microG settings")) ||
-                notes->property("text").toString().count(QLatin1Char('\n')) != 2) {
+                !notes->property("text").toString().contains(QStringLiteral("integrated Megler updates")) ||
+                !notes->property("text").toString().contains(QStringLiteral("reduced the package size by about 5 times")) ||
+                !notes->property("text").toString().startsWith(QStringLiteral("- games work!!!1!;")) ||
+                notes->property("text").toString().count(QLatin1Char('\n')) != 5) {
                 std::fprintf(stderr, "Update or about section missing: page=%d action=%d progress=%d auto=%d about=%d project=%d used=%d optional=%d\n",
                              bool(page), bool(action), bool(progress), bool(automatic), bool(about),
                              bool(root->findChild<QObject *>(QStringLiteral("managerProjectLink"))),
@@ -837,10 +870,12 @@ int main(int argc, char **argv)
             }
             const QList<QQuickItem *> settingsItems = updateHeading->parentItem()->childItems();
             if (updateDescription->parentItem() != updateHeading->parentItem() ||
+                googleServices->parentItem() != updateHeading->parentItem() ||
                 aboutHeading->parentItem() != updateHeading->parentItem() ||
                 settingsItems.indexOf(updateHeading) >= settingsItems.indexOf(updateDescription) ||
-                settingsItems.indexOf(updateDescription) + 1 != settingsItems.indexOf(aboutHeading)) {
-                std::fprintf(stderr, "Update section is not directly before About\n");
+                settingsItems.indexOf(updateDescription) + 1 != settingsItems.indexOf(googleServices) ||
+                settingsItems.indexOf(googleServices) >= settingsItems.indexOf(aboutHeading)) {
+                std::fprintf(stderr, "Update section is not directly before Google services\n");
                 return 1;
             }
             if (!click(automatic) || !probe.autoCheckManagerUpdate()) {
@@ -896,7 +931,7 @@ int main(int argc, char **argv)
                              bool(page), bool(toggle), bool(banner));
                 return 1;
             }
-            const bool sectionSet = page->setProperty("section", 3);
+            const bool sectionSet = page->setProperty("section", 2);
             const bool initiallyChecked = toggle->property("checked").toBool();
             const bool invoked = click(toggle);
             if (!sectionSet || initiallyChecked || !invoked || !probe.autoInstallRpm() ||
@@ -929,14 +964,49 @@ int main(int argc, char **argv)
             emit probe.microgPreviewRequested();
             QTest::qWait(700);
             QQmlExpression check(qmlContext(root), root,
-                                 QStringLiteral("microgPage && pageStack.currentPage === microgPage && pageStack.depth === 2"));
-            if (!check.evaluate().toBool() || check.hasError()) return 1;
+                                 QStringLiteral("microgPage && microgBackPage && pageStack.currentPage === microgPage"));
+            if (!check.evaluate().toBool() || check.hasError()) {
+                std::fprintf(stderr, "microG preview did not open: %s\n", qPrintable(check.error().toString()));
+                return 1;
+            }
+            view.resize(854, 480);
+            if (QQuickItem *rootItem = qobject_cast<QQuickItem *>(root))
+                rootItem->setSize(QSizeF(854, 480));
+            QTest::qWait(200);
+            QQmlExpression landscape(qmlContext(root), root,
+                                     QStringLiteral("microgPage.width > microgPage.height"));
+            if (!landscape.evaluate().toBool() || landscape.hasError()) {
+                std::fprintf(stderr, "microG page is not landscape: %s\n", qPrintable(landscape.error().toString()));
+                return 1;
+            }
             QQmlExpression back(qmlContext(root), root, QStringLiteral("pageStack.navigateBack(PageStackAction.Animated)"));
             back.evaluate();
             if (back.hasError() || microg.stops) return 1;
             QTest::qWait(800);
-            QQmlExpression returned(qmlContext(root), root, QStringLiteral("!microgPage && pageStack.depth === 1"));
-            if (!returned.evaluate().toBool() || returned.hasError() || microg.stops != 1) return 1;
+            if (microg.backs != 1 || microg.stops) {
+                std::fprintf(stderr, "microG first Back: backs=%d stops=%d\n", microg.backs, microg.stops);
+                return 1;
+            }
+            emit microg.gestureBackResult(0);
+            QTest::qWait(800);
+            if (!check.evaluate().toBool() || microg.stops) {
+                std::fprintf(stderr, "Handled microG Back did not return to preview\n");
+                return 1;
+            }
+            back.evaluate();
+            QTest::qWait(800);
+            if (microg.backs != 2 || microg.stops) {
+                std::fprintf(stderr, "microG second Back: backs=%d stops=%d\n", microg.backs, microg.stops);
+                return 1;
+            }
+            emit microg.gestureBackResult(1);
+            QTest::qWait(800);
+            QQmlExpression returned(qmlContext(root), root, QStringLiteral("!microgPage && !microgBackPage && pageStack.depth === 1"));
+            if (!returned.evaluate().toBool() || returned.hasError() || microg.stops != 1) {
+                std::fprintf(stderr, "microG did not return to manager: stops=%d %s\n",
+                             microg.stops, qPrintable(returned.error().toString()));
+                return 1;
+            }
             return 0;
         }
         if (argc == 3 && QByteArray(argv[2]) == "--store-only") {
@@ -1076,15 +1146,116 @@ int main(int argc, char **argv)
             QTest::qWait(800);
             QQmlExpression returned(qmlContext(root), root,
                                     QStringLiteral("!storePage && !storeBackPage && pageStack.depth === 1"));
-            if (!returned.evaluate().toBool() || returned.hasError() || store.stops || !store.paused) {
+            if (!returned.evaluate().toBool() || returned.hasError() || store.stops || !store.paused ||
+                store.autoCloseRequests != 1) {
                 std::fprintf(stderr, "Store did not return to manager: %s, stops=%d paused=%d\n",
                              qPrintable(returned.error().toString()), store.stops, store.paused);
                 return 1;
             }
+            store.downloads = {QVariantMap{{QStringLiteral("title"), QStringLiteral("Example")},
+                                           {QStringLiteral("text"), QStringLiteral("Downloading")},
+                                           {QStringLiteral("max"), 100}, {QStringLiteral("progress"), 25},
+                                           {QStringLiteral("indeterminate"), false}}};
+            emit store.storeDownloadsChanged();
+            QCoreApplication::processEvents();
+            QObject *repeater = root->findChild<QObject *>(QStringLiteral("storeDownloadsRepeater"));
+            QQuickItem *download = nullptr;
+            if (!repeater || !QMetaObject::invokeMethod(repeater, "itemAt",
+                    Q_RETURN_ARG(QQuickItem *, download), Q_ARG(int, 0))) return 1;
+            auto *progress = download ? download->findChild<QQuickItem *>(QStringLiteral("libraryDownloadProgress")) : nullptr;
+            if (!download || !progress || qAbs(progress->property("value").toReal() - 0.25) > 0.001 ||
+                download->width() <= 0 || !download->parentItem() || download->width() > download->parentItem()->width()) {
+                std::fprintf(stderr, "Download card or landscape progress is invalid: repeater=%p count=%d item=%p progress=%p value=%f width=%f parent=%f\n",
+                             static_cast<void *>(repeater), repeater ? repeater->property("count").toInt() : -1,
+                             static_cast<void *>(download), static_cast<void *>(progress),
+                             progress ? progress->property("value").toReal() : -1,
+                             download ? download->width() : -1,
+                             download && download->parentItem() ? download->parentItem()->width() : -1);
+                return 1;
+            }
+            store.downloads = {QVariantMap{{QStringLiteral("title"), QStringLiteral("Example")},
+                                           {QStringLiteral("text"), QString()},
+                                           {QStringLiteral("max"), 0}, {QStringLiteral("progress"), 0},
+                                           {QStringLiteral("indeterminate"), true}}};
+            emit store.storeDownloadsChanged();
+            QCoreApplication::processEvents();
+            download = nullptr;
+            if (!QMetaObject::invokeMethod(repeater, "itemAt",
+                    Q_RETURN_ARG(QQuickItem *, download), Q_ARG(int, 0))) return 1;
+            auto *spinner = download ? download->findChild<QQuickItem *>(QStringLiteral("libraryDownloadSpinner")) : nullptr;
+            if (!spinner || !spinner->property("running").toBool()) {
+                std::fprintf(stderr, "Indeterminate download did not show a spinner\n");
+                return 1;
+            }
+            store.downloads = {QVariantMap{{QStringLiteral("title"), QStringLiteral("Example")},
+                                           {QStringLiteral("text"), QStringLiteral("Complete")},
+                                           {QStringLiteral("max"), 100}, {QStringLiteral("progress"), 100},
+                                           {QStringLiteral("indeterminate"), false}}};
+            emit store.storeDownloadsChanged();
+            store.downloads.clear();
+            emit store.storeDownloadsChanged();
+            QCoreApplication::processEvents();
+            if (repeater->property("count").toInt() != 1) {
+                std::fprintf(stderr, "Download card disappeared before import began\n");
+                return 1;
+            }
+            download = nullptr;
+            if (!QMetaObject::invokeMethod(repeater, "itemAt",
+                    Q_RETURN_ARG(QQuickItem *, download), Q_ARG(int, 0))) return 1;
+            spinner = download ? download->findChild<QQuickItem *>(QStringLiteral("libraryDownloadSpinner")) : nullptr;
+            if (!spinner || !spinner->property("running").toBool()) {
+                std::fprintf(stderr, "Completed download did not show import spinner\n");
+                return 1;
+            }
+            probe.setBusy(true);
+            QCoreApplication::processEvents();
+            if (repeater->property("count").toInt() != 1) return 1;
+            QObject *installedRepeater = root->findChild<QObject *>(QStringLiteral("installedAppsRepeater"));
+            if (!installedRepeater) return 1;
+            const int installedBefore = installedRepeater->property("count").toInt();
+            probe.addApp(QStringLiteral("org.example.new"));
+            if (installedRepeater->property("count").toInt() != installedBefore + 1 ||
+                repeater->property("count").toInt() != 1) {
+                std::fprintf(stderr, "Installed card did not appear before the loading card was removed\n");
+                return 1;
+            }
+            emit probe.libraryAppAddedNotice(QStringLiteral("org.example.new"));
+            if (installedRepeater->property("count").toInt() != installedBefore + 1 ||
+                repeater->property("count").toInt() != 0) {
+                std::fprintf(stderr, "Loading card did not transition to the installed card\n");
+                return 1;
+            }
+            probe.setBusy(false);
+            QCoreApplication::processEvents();
+            if (repeater->property("count").toInt() != 0) return 1;
+            QObject *importRepeater = root->findChild<QObject *>(QStringLiteral("libraryImportRepeater"));
+            probe.setBusy(true);
+            QCoreApplication::processEvents();
+            if (!importRepeater || importRepeater->property("count").toInt() != 1) {
+                std::fprintf(stderr, "Local APK import did not show a loading card\n");
+                return 1;
+            }
+            emit probe.libraryAppAddedNotice(QStringLiteral("org.example.local"));
+            probe.setBusy(false);
+            QCoreApplication::processEvents();
+            if (importRepeater->property("count").toInt() != 0) return 1;
+            probe.setBusy(true);
+            QCoreApplication::processEvents();
+            if (importRepeater->property("count").toInt() != 1) return 1;
+            probe.setBusy(false);
+            QCoreApplication::processEvents();
+            if (importRepeater->property("count").toInt() != 0) return 1;
             emit probe.officialStorePreviewRequested();
             QTest::qWait(700);
-            if (!check.evaluate().toBool() || store.stops || store.paused) {
+            if (!check.evaluate().toBool() || store.stops || store.paused || store.autoCloseCancels < 2) {
                 std::fprintf(stderr, "Store did not resume after returning to manager\n");
+                return 1;
+            }
+            const int opensBeforeRestart = probe.storeOpenCount;
+            emit store.storeAutoCloseInterrupted();
+            probe.setPreviewRunning(false);
+            if (probe.storeOpenCount != opensBeforeRestart + 1) {
+                std::fprintf(stderr, "Reopening Store during shutdown did not restart it\n");
                 return 1;
             }
             back.evaluate();
@@ -1107,9 +1278,25 @@ int main(int argc, char **argv)
             QTest::qWait(700);
             emit store.appBackgrounded();
             QTest::qWait(800);
-            if (!returned.evaluate().toBool() || store.stops || !store.paused ||
+            if (!returned.evaluate().toBool() || store.stops || !store.paused || store.autoCloseRequests != 2 ||
                 store.canceledToken != QLatin1String("background-picker")) {
                 std::fprintf(stderr, "Late Store background did not dismiss picker and return to manager\n");
+                return 1;
+            }
+            QObject *launcher = root->findChild<QObject *>(QStringLiteral("launcherPage"));
+            if (!launcher || !launcher->setProperty("section", 1)) return 1;
+            emit probe.officialStorePreviewRequested();
+            QTest::qWait(700);
+            emit store.appBackgrounded();
+            QTest::qWait(800);
+            if (!returned.evaluate().toBool() || store.autoCloseRequests != 2) {
+                std::fprintf(stderr, "Store close was requested outside the library\n");
+                return 1;
+            }
+            if (!launcher->setProperty("section", 0)) return 1;
+            QTest::qWait(100);
+            if (store.autoCloseRequests != 3) {
+                std::fprintf(stderr, "Store close was not requested after opening the library\n");
                 return 1;
             }
             return 0;
@@ -1118,16 +1305,24 @@ int main(int argc, char **argv)
             auto prompt = root->findChild<QQuickItem *>(QStringLiteral("installConfirmation"));
             if (!prompt || !prompt->parentItem()) return 1;
             probe.setVisible(false);
-            if (!prompt->parentItem()->setProperty("section", 2)) return 1;
+            if (!prompt->parentItem()->setProperty("section", 1)) return 1;
             return checkDetailedLog(root, probe, view) ? 0 : 1;
         }
         if (argc == 3 && QByteArray(argv[2]) == "--translation-only") {
             QObject *button = root->findChild<QObject *>(QStringLiteral("installApk"));
             QObject *notes = root->findChild<QObject *>(QStringLiteral("managerReleaseNotes"));
+            QObject *nativeUi = root->findChild<QObject *>(QStringLiteral("nativeUiEnabled"));
             if (!button || button->property("text").toString() !=
-                QString::fromUtf8("Добавить установочный пакет") || !notes ||
+                QString::fromUtf8("Добавить установочный пакет") || !nativeUi ||
+                nativeUi->property("text").toString() != QString::fromUtf8("Дополнительные элементы Авроры") ||
+                !nativeUi->property("description").toString().startsWith(
+                    QString::fromUtf8("Использовать дополнительные элементы управления")) ||
+                nativeUi->property("description").toString().contains(QStringLiteral("WebView")) || !notes ||
                 !notes->property("text").toString().contains(
-                    QString::fromUtf8("Добавлена новая GPU-сцена")) ||
+                    QString::fromUtf8("интегрировали обновления Megler")) ||
+                !notes->property("text").toString().endsWith(
+                    QString::fromUtf8("уменьшили пакет в ~5 раз")) ||
+                !notes->property("text").toString().startsWith(QString::fromUtf8("- работают игры!!!1!;")) ||
                 notes->property("text").toString().count(QLatin1Char('\n')) != 5) return 1;
             return 0;
         }
@@ -1435,8 +1630,8 @@ int main(int argc, char **argv)
         }
         QQuickItem *mainMenu = root->findChild<QQuickItem *>(QStringLiteral("mainPulleyMenu"));
         if (!mainMenu || !mainMenu->isVisible() ||
-            !page->setProperty("section", 1) || mainMenu->isVisible() ||
-            !page->setProperty("section", 3) || mainMenu->isVisible()) {
+            !page->setProperty("section", 1) || !mainMenu->isVisible() ||
+            !page->setProperty("section", 2) || mainMenu->isVisible()) {
             std::fprintf(stderr, "Page menu visibility is incorrect\n");
             return 1;
         }
@@ -1446,30 +1641,22 @@ int main(int argc, char **argv)
         if (!click(autoRpm) || !probe.autoInstallRpm()) return 1;
         emit probe.libraryAppAddedNotice(QStringLiteral("org.example.new"));
         if (addedBanner->property("previewBody").toString() != QStringLiteral("Added org.example.new to the library.")) return 1;
-        QObject *cap = root->findChild<QObject *>(QStringLiteral("renderSize960"));
-        QObject *resolution = root->findChild<QObject *>(QStringLiteral("renderSize"));
-        QObject *localeCombo = root->findChild<QObject *>(QStringLiteral("androidLocale"));
-        QObject *systemLocale = root->findChild<QObject *>(QStringLiteral("localeSystem"));
-        QObject *otherLocale = root->findChild<QObject *>(QStringLiteral("localeOther"));
-        QObject *themeDark = root->findChild<QObject *>(QStringLiteral("themeDark"));
-        const bool capClicked = cap && QMetaObject::invokeMethod(cap, "clicked");
-        if (!resolution || resolution->property("label").toString() != QStringLiteral("Resolution") ||
-            !capClicked || !systemLocale || !QMetaObject::invokeMethod(systemLocale, "clicked") ||
-            probe.renderSizeCap() != 960 || !probe.androidLocale().isEmpty() || !localeCombo ||
-            localeCombo->property("currentIndex").toInt() != 0 ||
-            !themeDark || !QMetaObject::invokeMethod(themeDark, "clicked") ||
-            probe.androidTheme() != QStringLiteral("dark") ||
-            !otherLocale || !QMetaObject::invokeMethod(otherLocale, "clicked")) {
-            std::fprintf(stderr, "Settings controls failed\n");
+        if (root->findChild<QObject *>(QStringLiteral("renderSize")) ||
+            root->findChild<QObject *>(QStringLiteral("androidLocation")) ||
+            root->findChild<QObject *>(QStringLiteral("androidLocale")) ||
+            root->findChild<QObject *>(QStringLiteral("androidTheme"))) {
+            std::fprintf(stderr, "Removed settings are still present\n");
             return 1;
         }
-        QQuickItem *androidUiOnly = root->findChild<QQuickItem *>(QStringLiteral("androidUiOnly"));
-        if (!androidUiOnly || !androidUiOnly->property("checked").toBool() || !probe.androidUiOnly() ||
-            !click(androidUiOnly) || probe.androidUiOnly() ||
-            androidUiOnly->property("checked").toBool() ||
-            !click(androidUiOnly) || !probe.androidUiOnly() ||
-            !androidUiOnly->property("checked").toBool()) {
-            std::fprintf(stderr, "Android elements only switch failed\n");
+        probe.setAndroidTheme(QStringLiteral("dark"));
+        QCoreApplication::processEvents();
+        QQuickItem *nativeUi = root->findChild<QQuickItem *>(QStringLiteral("nativeUiEnabled"));
+        if (!nativeUi || nativeUi->property("checked").toBool() || probe.nativeUiEnabled() ||
+            !click(nativeUi) || !probe.nativeUiEnabled() ||
+            !nativeUi->property("checked").toBool() ||
+            !click(nativeUi) || probe.nativeUiEnabled() ||
+            nativeUi->property("checked").toBool()) {
+            std::fprintf(stderr, "Additional Aurora elements switch failed\n");
             return 1;
         }
         QQmlExpression darkTheme(qmlContext(page), page,
@@ -1484,17 +1671,6 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "Dark theme does not set an opaque dialog and page background\n");
             return 1;
         }
-        QTest::qWait(500);
-        QObject *localeInput = root->findChild<QObject *>(QStringLiteral("androidLocaleInput"));
-        QObject *localeDialog = root->findChild<QObject *>(QStringLiteral("androidLocaleDialog"));
-        if (!localeInput || localeInput->property("text").toString() != QStringLiteral("ru-RU") ||
-            !localeInput->setProperty("text", QStringLiteral("de-DE")) ||
-            !localeDialog || !QMetaObject::invokeMethod(localeDialog, "accept") ||
-            probe.androidLocale() != QStringLiteral("de-DE")) {
-            std::fprintf(stderr, "Custom locale dialog failed\n");
-            return 1;
-        }
-        QTest::qWait(500);
         probe.setAndroidTheme(QStringLiteral("light"));
         QCoreApplication::processEvents();
         const QColor lightBackground = page->property("backgroundColor").value<QColor>();
@@ -1509,43 +1685,9 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "System theme did not retain the transparent background\n");
             return 1;
         }
-        if (localeCombo->property("currentIndex").toInt() != 2) return 1;
-        QObject *fixedLocation = root->findChild<QObject *>(QStringLiteral("locationFixed"));
-        if (!fixedLocation || !QMetaObject::invokeMethod(fixedLocation, "clicked")) return 1;
-        QTest::qWait(500);
-        QObject *locationInput = root->findChild<QObject *>(QStringLiteral("androidLocationInput"));
-        QObject *locationDialog = root->findChild<QObject *>(QStringLiteral("androidLocationDialog"));
-        QObject *locationError = root->findChild<QObject *>(QStringLiteral("androidLocationValidationError"));
-        if (!locationInput || !locationDialog || !locationError ||
-            !locationInput->setProperty("text", QStringLiteral("100, 100")) ||
-            locationDialog->property("canAccept").toBool() || !locationError->property("visible").toBool() ||
-            !locationInput->setProperty("text", QStringLiteral("55.5, 37.5")) ||
-            !locationDialog->property("canAccept").toBool() || locationError->property("visible").toBool() ||
-            !QMetaObject::invokeMethod(locationDialog, "accept") ||
-            probe.androidLocation() != QStringLiteral("55.5, 37.5")) return 1;
-        QTest::qWait(500);
         probe.setAndroidTheme(QStringLiteral("dark"));
         probe.setAndroidLocale(QStringLiteral("fr-FR"));
         QTest::qWait(100);
-        QObject *locationCombo = root->findChild<QObject *>(QStringLiteral("androidLocation"));
-        if (probe.androidLocation() != QStringLiteral("55.5, 37.5") ||
-            !locationCombo || locationCombo->property("currentIndex").toInt() != 1 ||
-            locationCombo->property("value").toString() != QStringLiteral("55.5, 37.5")) {
-            std::fprintf(stderr, "Fixed location did not remain selected or displayed: %s\n",
-                         locationCombo ? qPrintable(locationCombo->property("value").toString()) : "(missing)");
-            return 1;
-        }
-        if (!QMetaObject::invokeMethod(fixedLocation, "clicked")) return 1;
-        QTest::qWait(500);
-        locationInput = root->findChild<QObject *>(QStringLiteral("androidLocationInput"));
-        locationDialog = root->findChild<QObject *>(QStringLiteral("androidLocationDialog"));
-        if (!locationInput || locationInput->property("text").toString() != QStringLiteral("55.5, 37.5") ||
-            !locationDialog || !QMetaObject::invokeMethod(locationDialog, "reject")) return 1;
-        QTest::qWait(500);
-        if (probe.androidLocation() != QStringLiteral("55.5, 37.5")) return 1;
-        QObject *deviceLocation = root->findChild<QObject *>(QStringLiteral("locationDevice"));
-        if (!deviceLocation || !QMetaObject::invokeMethod(deviceLocation, "clicked") ||
-            !probe.androidLocation().isEmpty()) return 1;
         QQuickItem *storeEdgeSwitch = root->findChild<QQuickItem *>(QStringLiteral("storeEdgeOnlyBack"));
         if (storeEdgeSwitch) {
             std::fprintf(stderr, "Aurora Store must not expose an edge navigation setting\n");
@@ -1559,16 +1701,11 @@ int main(int argc, char **argv)
         view.resize(480, 854);
         QTest::qWait(100);
         QQuickItem *microgSection = root->findChild<QQuickItem *>(QStringLiteral("microgSection"));
-        QQuickItem *provider = root->findChild<QQuickItem *>(QStringLiteral("googleServicesProvider"));
-        if (!microgSection || microgSection->isVisible() || !provider || !provider->isVisible()) {
-            std::fprintf(stderr, "Disabled microG section or provider visibility is incorrect\n");
-            return 1;
-        }
-        QObject *microgOption = root->findChild<QObject *>(QStringLiteral("microgProviderOption"));
-        if (!microgOption || !QMetaObject::invokeMethod(microgOption, "clicked") ||
-            probe.googleServicesProvider() != QStringLiteral("microg") || !microgSection->isVisible() ||
+        if (!microgSection || !microgSection->isVisible() ||
+            root->findChild<QObject *>(QStringLiteral("googleServicesProvider")) ||
+            root->findChild<QObject *>(QStringLiteral("selectGoogleServicesCompanionApk")) ||
             probe.microgOpenCount != 0 || probe.updateCalled) {
-            std::fprintf(stderr, "microG provider selection did not persist\n");
+            std::fprintf(stderr, "microG settings visibility is incorrect\n");
             return 1;
         }
         QQuickItem *updateMicrog = root->findChild<QQuickItem *>(QStringLiteral("downloadGoogleServices"));
@@ -1636,14 +1773,9 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "microG actions have different sizes\n");
             return 1;
         }
-        probe.setGoogleServicesProvider(QStringLiteral("none"));
-        if (microgSection->isVisible() || !provider->isVisible()) {
-            std::fprintf(stderr, "microG section remained visible after disabling provider\n");
-            return 1;
-        }
         view.resize(480, 854);
         QCoreApplication::processEvents();
-        if (!page->setProperty("section", 2)) return 1;
+        if (!page->setProperty("section", 1)) return 1;
         if (!mainMenu->isVisible()) {
             std::fprintf(stderr, "Log menu visibility is incorrect\n");
             return 1;

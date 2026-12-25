@@ -4,7 +4,7 @@ package android.app.assist;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class AssistContent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.assist.AssistContent.class);
     public static final java.lang.String EXTRA_APP_FUNCTION_DATA = "android.app.assist.extra.APP_FUNCTION_DATA";
     public AssistContent() {}
     public AssistContent(android.os.Bundle p0) {}
@@ -23,5 +23,5 @@ public class AssistContent implements android.os.Parcelable {
     public void setSessionTransferUri(android.net.Uri p0) { meglerProps.put("SessionTransferUri", p0); }
     public void setStructuredData(java.lang.String p0) { meglerProps.put("StructuredData", p0); }
     public void setWebUri(android.net.Uri p0) { meglerProps.put("WebUri", p0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

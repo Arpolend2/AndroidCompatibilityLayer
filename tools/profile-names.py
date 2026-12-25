@@ -6,7 +6,7 @@ PROFILE is a profile.txt pulled from the phone; without it the phone's is
 fetched (tools/phone.py's Device Portal). Each sample is an address in a
 module (module, offset); the offsets are put to functions with:
 
-  Megler.exe       build/maps/Megler_<version>.map (--version), else the last
+  Megler.exe       build/maps/Megler_<version>_ARM.map (--version), else the last
                  build's build/appx-arm/link/Megler.map
   libGLESv2.dll  build/angle/maps/... when Megler's own ANGLE is built
   libEGL.dll     (build/angle/dist), else gecko-w10m's (C:/rw-obj)
@@ -16,6 +16,16 @@ module (module, offset); the offsets are put to functions with:
   MODULE=FILE    any other MSVC/lld-link map (--map)
 
 The system's DLLs and the driver have no names here: they are said by module.
+
+    python tools/profile-names.py --stacks PROFILE-STACKS [--map ...] [--top N] [--skip SECONDS]
+
+The flag trace-profile-stacks' LocalState\profile-stacks.txt instead: every
+sample with its callers, unwound (a line each, innermost first). For the
+busiest threads: where they ran, by module; the time in and below each
+function of OpenGL ES's and EGL's the app called (ANGLE's entry points, its
+outermost frame), each of ANGLE's functions with all below it, and its own
+time (the innermost of ANGLE's frames: Direct3D's and the driver's below it
+put to it); --skip leaves out a share of the first samples (a game's loading).
 The file counts from the profiler's start; --base, a profile.txt fetched
 earlier in the same run, is taken away from it: what came between the two
 (a race, without the menus before it).
@@ -103,8 +113,14 @@ def demangle_itanium(names):
 
 def default_maps(version):
     maps = {}
-    megler = os.path.join(ROOT, "build", "maps", "Megler_0.1.0.%s.map" % version) if version else None
-    maps["Megler.exe"] = megler if megler and os.path.exists(megler) else os.path.join(ROOT, "build", "appx-arm", "link", "Megler.map")
+    # (The phone's package's map, Megler_<version>_ARM.map; Megler_<version>.map before the maps were kept per package.)
+    megler = None
+    for name in ("Megler_0.1.0.%s_ARM.map", "Megler_0.1.0.%s.map"):
+        path = os.path.join(ROOT, "build", "maps", name % version) if version else None
+        if path and os.path.exists(path):
+            megler = path
+            break
+    maps["Megler.exe"] = megler or os.path.join(ROOT, "build", "appx-arm", "link", "Megler.map")
     own = os.path.isdir(os.path.join(ROOT, "build", "angle", "dist")) and not os.environ.get("MEGLER_ANGLE")
     for name, sub in (("libGLESv2.dll", "libGLESv2_gn/libGLESv2.map"), ("libEGL.dll", "libEGL_gn/libEGL.map")):
         path = os.path.join(ROOT, "build", "angle", "maps", sub) if own else os.path.join("C:/rw-obj/third_party/angle", sub)
@@ -158,6 +174,53 @@ def fetch_profile():
     return data.decode("utf-8", "replace")
 
 
+def stacks_report(path, tables, top, skip):
+    """--stacks: profile-stacks.txt by function, each sample put to every function on its stack once."""
+    def fn(module, off):
+        t = tables.get(module.lower())
+        if not t:
+            return module
+        i = bisect.bisect_right(t[0], off) - 1
+        return "%s %s" % (module, t[1][i]) if i >= 0 else module
+
+    samples = collections.defaultdict(list)
+    for line in open(path, encoding="utf-8", errors="replace"):
+        if line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 3 or len(parts) % 2 == 0:
+            continue
+        frames = [(parts[k], int(parts[k + 1], 16)) for k in range(1, len(parts), 2)]
+        samples[parts[0]].append(frames)
+    for tid, rows in sorted(samples.items(), key=lambda kv: -len(kv[1]))[:3]:
+        rows = rows[int(len(rows) * skip):] if skip < 1 else rows
+        n = len(rows)
+        if not n:
+            continue
+        mods, entries, incl, own, deep = (collections.Counter() for _ in range(5))
+        for frames in rows:
+            mods[frames[0][0]] += 1
+            gl = [(m, o) for m, o in frames if m.lower() in ("libglesv2.dll", "libegl.dll")]
+            if gl:
+                entries[fn(*gl[-1])] += 1
+                own[fn(*gl[0])] += 1
+                for name in set(fn(m, o) for m, o in gl):
+                    incl[name] += 1
+            if len(frames) > 1:
+                deep[len(frames)] += 1
+        print("\n== thread %s: %d samples (%.0f%% of them unwound past their first frame)" % (tid, n, 100.0 * sum(deep.values()) / n))
+        print("   where it ran, by module: " + ", ".join("%s %.1f%%" % (m, 100.0 * c / n) for m, c in mods.most_common(12)))
+        print("   under each call of OpenGL ES and EGL (ANGLE's entry point, with all below it), %.1f%% of its samples:" % (100.0 * sum(entries.values()) / n))
+        for name, c in entries.most_common(top):
+            print("   %5.1f%%  %s" % (100.0 * c / n, name))
+        print("   ANGLE's functions with all below them:")
+        for name, c in incl.most_common(top):
+            print("   %5.1f%%  %s" % (100.0 * c / n, name))
+        print("   ANGLE's functions' own time (Direct3D's and the driver's below them put to them):")
+        for name, c in own.most_common(top):
+            print("   %5.1f%%  %s" % (100.0 * c / n, name))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("profile", nargs="?")
@@ -166,7 +229,19 @@ def main():
     ap.add_argument("--map", action="append", default=[], help="MODULE=FILE")
     ap.add_argument("--lib", action="append", default=[], help="an app's .so, named as the module of its file name")
     ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--stacks", help="a profile-stacks.txt (the flag trace-profile-stacks) instead of a profile.txt")
+    ap.add_argument("--skip", type=float, default=0.0, help="with --stacks: the share of each thread's first samples left out")
     a = ap.parse_args()
+    if a.stacks:
+        tables = {}
+        for module, path in default_maps(a.version).items():
+            if os.path.exists(path):
+                tables[module.lower()] = read_map(path)
+        for item in a.map:
+            module, _, path = item.partition("=")
+            tables[module.lower()] = read_map(path)
+        stacks_report(a.stacks, tables, a.top, a.skip)
+        return
 
     text = open(a.profile, encoding="utf-8", errors="replace").read() if a.profile else fetch_profile()
     if a.base:

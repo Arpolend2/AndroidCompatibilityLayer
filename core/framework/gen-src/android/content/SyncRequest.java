@@ -4,7 +4,7 @@ package android.content;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class SyncRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.SyncRequest.class);
     protected SyncRequest(android.content.SyncRequest.Builder p0) {}
     public int describeContents() { return 0; }
     public android.accounts.Account getAccount() { return (android.accounts.Account) meglerProps.get("Account"); }
@@ -15,7 +15,7 @@ public class SyncRequest implements android.os.Parcelable {
     public boolean isExpedited() { return (meglerProps.get("Expedited") instanceof Boolean ? (Boolean) meglerProps.get("Expedited") : false); }
     public boolean isPeriodic() { return (meglerProps.get("Periodic") instanceof Boolean ? (Boolean) meglerProps.get("Periodic") : false); }
     public boolean isScheduledAsExpeditedJob() { return (meglerProps.get("ScheduledAsExpeditedJob") instanceof Boolean ? (Boolean) meglerProps.get("ScheduledAsExpeditedJob") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SyncRequest() { this((android.content.SyncRequest.Builder) null); }
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -15,6 +15,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../bionic/mg_bionic.h"
 #include "../dvm/mg_dvm.h"
@@ -320,7 +321,7 @@ static MG_HOSTCB void unity_main(void *arg)
                         calls, (unsigned)mg_run_frames(), (unsigned)(mg_mem_usage() >> 20), (unsigned)(mg_mem_limit() >> 20), (unsigned)free_mb,
                         (unsigned)largest, (unsigned)reserved, (unsigned)committed);
                 {
-                    char textures[320];
+                    char textures[800];
                     mg_gltex_report(textures, sizeof(textures));
                     mg_info("unity: %s", textures);
                 }
@@ -422,10 +423,15 @@ static void dialog_text(mg_jcall *c)
 static void player_load_library(mg_jcall *c)
 {
     const char *name = c->args ? mg_jni_string(c->args[0].l) : NULL;
-    c->ret.z = mg_jni_android_load_library(name);
+    size_t len = name ? strlen(name) : 0;
+    char why[700] = "";
+    if (name && (strchr(name, '/') || (len >= 3 && !strcmp(name + len - 3, ".so"))))
+        c->ret.z = mg_dvm_load_app_library(name, why, sizeof(why));
+    else
+        c->ret.z = mg_jni_android_load_library(name);
     if (!c->ret.z) {
         mg_jni_exception_clear();
-        mg_warn("unity: Unable to find %s", name ? name : "null");
+        mg_warn("unity: Unable to load %s%s%s", name ? name : "null", why[0] ? ": " : "", why);
     }
 }
 
@@ -1000,8 +1006,9 @@ static void unity_java_setup(const mg_apk_info *info)
 enum { IN_MAX_POINTERS = 10, IN_QUEUE = 256, IN_RING = 256 };
 
 typedef struct in_event {
-    bool is_key;
-    int action;                        /* MotionEvent's or KeyEvent's */
+    bool is_key, gamepad;
+    float axes[8];
+    int action, device_id;             /* MotionEvent's or KeyEvent's action and controller id */
     int keycode;
     int count, ids[IN_MAX_POINTERS];
     float xs[IN_MAX_POINTERS], ys[IN_MAX_POINTERS];
@@ -1054,7 +1061,8 @@ static void in_push(const in_event *e)
     /* A move that the engine has not taken yet is brought up to date, as Android batches them. */
     if (!e->is_key && e->action == 2 && IN.count) {
         in_event *last = &IN.queue[(IN.head + IN.count - 1) % IN_QUEUE];
-        if (!last->is_key && last->action == 2 && last->count == e->count) {
+        if (!last->is_key && last->action == 2 && last->count == e->count &&
+            last->gamepad == e->gamepad && (!e->gamepad || last->device_id == e->device_id)) {
             *last = *e;
             return;
         }
@@ -1115,14 +1123,34 @@ static void un_touch(int phase, int pointer_id, float x, float y)
     mg_lock_release(&IN.lock);
 }
 
-static void un_key(int keycode, bool down)
+static void un_input_key(int keycode, bool down, int device_id, bool gamepad)
 {
     in_event e;
     memset(&e, 0, sizeof(e));
     e.is_key = true;
     e.action = down ? 0 : 1;
     e.keycode = keycode;
+    e.gamepad = gamepad;
+    e.device_id = device_id;
     e.down_ms = e.event_ms = uptime_ms();
+    mg_lock_acquire(&IN.lock);
+    in_push(&e);
+    mg_lock_release(&IN.lock);
+}
+
+static void un_key(int keycode, bool down) { un_input_key(keycode, down, 0, false); }
+static void un_gamepad_key(int id, int keycode, bool down) { un_input_key(keycode, down, id, true); }
+static void un_gamepad_motion(int id, const float axes[8])
+{
+    in_event e = {0};
+    e.gamepad = true;
+    e.device_id = id;
+    e.action = 2; /* ACTION_MOVE */
+    e.count = 1;
+    e.xs[0] = axes[0];
+    e.ys[0] = axes[1];
+    e.down_ms = e.event_ms = uptime_ms();
+    memcpy(e.axes, axes, sizeof(e.axes));
     mg_lock_acquire(&IN.lock);
     in_push(&e);
     mg_lock_release(&IN.lock);
@@ -1181,12 +1209,22 @@ static void ev_one(mg_jcall *c) { c->ret.f = 1.0f; }
 static void ev_fzero(mg_jcall *c) { c->ret.f = 0.0f; }
 static void ev_event_time(mg_jcall *c) { c->ret.j = SAID->event_ms; }
 static void ev_down_time(mg_jcall *c) { c->ret.j = SAID->down_ms; }
-static void ev_source(mg_jcall *c) { c->ret.i = SAID->is_key ? 0x101 : 0x1002; }          /* SOURCE_KEYBOARD, SOURCE_TOUCHSCREEN */
-static void ev_device(mg_jcall *c) { c->ret.i = SAID->is_key ? -1 : 1; }                /* the virtual keyboard; a touch screen */
+static void ev_source(mg_jcall *c)
+{
+    const in_event *e = SAID;
+    c->ret.i = e->gamepad ? (e->is_key ? 0x401 : 0x1000010) : (e->is_key ? 0x101 : 0x1002);
+}
+static void ev_device(mg_jcall *c) { c->ret.i = SAID->gamepad ? SAID->device_id : (SAID->is_key ? -1 : 1); }
 static void ev_tool(mg_jcall *c) { c->ret.i = 1; }                                       /* TOOL_TYPE_FINGER */
 static void ev_axis(mg_jcall *c)
 {
     int axis = c->args[0].i, i = !strcmp(c->sig, "(II)F") && c->args[1].i >= 0 && c->args[1].i < SAID->count ? c->args[1].i : 0;
+    if (SAID->gamepad) {
+        c->ret.f = 0;
+        for (size_t k = 0; k < MG_COUNT(mg_gamepad_axis_ids); ++k)
+            if (mg_gamepad_axis_ids[k] == axis) c->ret.f = SAID->axes[k];
+        return;
+    }
     c->ret.f = axis == 0 ? SAID->xs[i] : axis == 1 ? SAID->ys[i] : axis == 2 ? 1.0f : 0.0f;
 }
 static void ev_keycode(mg_jcall *c) { c->ret.i = SAID->keycode; }
@@ -1309,6 +1347,17 @@ static bool un_start(const megler_run_config *config, const mg_apk_info *info)
 
     U.player = mg_jni_new_object(PLAYER);
     U.player->permanent = true;
+    {
+        /*
+         * UnityPlayer's constructor keeps the activity it is made for in its public static field currentActivity, where the
+         * game's plugins find it, and Firebase's C++ App (UnityGetActivity) before it asks Java anything: with null there it
+         * has no activity to ask through ("Failed to get a reference to the activity from ...UnityPlayer.currentActivity").
+         */
+        mg_jvalue v;
+        v.j = 0;
+        v.l = U.activity;
+        mg_jni_set_static(PLAYER, "currentActivity", 'L', v);
+    }
     /* The Surface is the window: ANativeWindow_fromSurface gives the engine the one inside. */
     U.window = mg_nwindow_create(config->width, config->height);
     U.surface = mg_jni_new_object("android/view/Surface");
@@ -1331,6 +1380,20 @@ static void un_set_focused(bool focused) { mg_atomic_xchg(&U.focused, focused ? 
 static void un_stop(void) { mg_atomic_xchg(&U.stop, 1); }
 static void un_resize(void) { mg_atomic_xchg(&U.resized, 1); }
 
+static void un_device_key(int id, int code, bool down, int meta)
+{
+    (void)meta;
+    if (id >= MEGLER_DEVICE_ID_GAMEPADS) un_gamepad_key(id, code, down);
+    else un_key(code, down);
+}
+static void un_device_axes(int id)
+{
+    float axes[MEGLER_GAMEPAD_AXES];
+    if (mg_run_gamepad_axes_now(id, axes)) un_gamepad_motion(id, axes);
+}
+
 const mg_driver mg_driver_unity = {
-    "unity", un_start, un_touch, un_key, un_set_paused, un_set_focused, un_stop, NULL, un_resize, NULL, NULL, NULL, NULL,
+    .name = "unity", .start = un_start, .touch = un_touch, .key = un_key,
+    .set_paused = un_set_paused, .set_focused = un_set_focused, .stop = un_stop, .resize = un_resize,
+    .device_key = un_device_key, .gamepad_axes = un_device_axes,
 };

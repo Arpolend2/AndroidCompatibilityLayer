@@ -180,7 +180,7 @@ public final class ImsReasonInfo implements android.os.Parcelable {
     public static final int CODE_UT_SS_MODIFIED_TO_USSD = 823;
     public static final int CODE_WFC_SERVICE_NOT_AVAILABLE_IN_THIS_LOCATION = 1623;
     public static final int CODE_WIFI_LOST = 1407;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.ims.ImsReasonInfo.class);
     public static final int EXTRA_CODE_CALL_RETRY_BY_SETTINGS = 3;
     public static final int EXTRA_CODE_CALL_RETRY_EMERGENCY = 4;
     public static final int EXTRA_CODE_CALL_RETRY_NORMAL = 1;
@@ -196,5 +196,5 @@ public final class ImsReasonInfo implements android.os.Parcelable {
     public int getCode() { return (meglerProps.get("Code") instanceof Integer ? (Integer) meglerProps.get("Code") : 0); }
     public int getExtraCode() { return (meglerProps.get("ExtraCode") instanceof Integer ? (Integer) meglerProps.get("ExtraCode") : 0); }
     public java.lang.String getExtraMessage() { return (java.lang.String) meglerProps.get("ExtraMessage"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

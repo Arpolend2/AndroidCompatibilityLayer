@@ -1,0 +1,169 @@
+From 305786ae3d41234666b37f2375b6ff5eefb9cef1 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 21:02:18 +0700
+Subject: [PATCH] freedreno/d3dkmt: suballocate small BOs from 4 MiB heap
+ blocks
+
+The Qualcomm KMD on W10M refuses CreateAllocation2 with
+STATUS_GRAPHICS_NO_VIDEO_MEMORY (0xc01e0100) at ~3000 allocations per
+process while most of the budget is still free (Asphalt 9).  Enable the
+existing fd_bo_heap for d3dkmt (FD_D3DKMT_HEAP=0 disables): unflagged
+BOs and ring buffers under 4 MiB share 4 MiB blocks.
+
+Upstream limits heaps to a6xx+ because the a5xx userspace fence may
+signal early; add an optional fd_pipe_funcs::fence_signaled that
+cleanup_fences() also requires, implemented by d3dkmt with the KMD
+monitored fence (fd_kmt_fence_signaled).  fd_bo_heap_alloc() now
+handles a failed block allocation instead of dereferencing NULL.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/d3dkmt/d3dkmt_pipe.c | 14 ++++++++++++++
+ src/freedreno/drm/d3dkmt/fd_kmt.h      |  3 +++
+ src/freedreno/drm/d3dkmt/fd_kmt_stub.c |  7 +++++++
+ src/freedreno/drm/freedreno_bo.c       |  4 ++++
+ src/freedreno/drm/freedreno_bo_heap.c  |  9 +++++++++
+ src/freedreno/drm/freedreno_device.c   |  9 ++++++++-
+ src/freedreno/drm/freedreno_priv.h     |  7 +++++++
+ 7 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c b/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
+index bcec3ea..18beb65 100644
+--- a/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
++++ b/src/freedreno/drm/d3dkmt/d3dkmt_pipe.c
+@@ -71,6 +71,19 @@ d3dkmt_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence,
+    return ret;
+ }
+ 
++/* Fence nguoi dung (CP_EVENT_WRITE vao pipe->control) tren a5xx co the bao
++ * xong som (upstream chi bat heap cho a6xx+ vi ly do nay). Kiem them monitored
++ * fence cua KMD truoc khi coi BO la ranh / tai dung vung heap.
++ * kfence = 0: submit chua tra so fence (hoac loi) -> chi dua vao ufence.
++ */
++static bool
++d3dkmt_pipe_fence_signaled(struct fd_pipe *pipe, const struct fd_fence *fence)
++{
++   if (!fence->kfence)
++      return true;
++   return fd_kmt_fence_signaled(to_kmt(pipe->dev), fence->kfence);
++}
++
+ static void
+ d3dkmt_pipe_destroy(struct fd_pipe *pipe)
+ {
+@@ -86,6 +99,7 @@ static const struct fd_pipe_funcs funcs = {
+    .set_param = d3dkmt_pipe_set_param,
+    .wait = d3dkmt_pipe_wait,
+    .destroy = d3dkmt_pipe_destroy,
++   .fence_signaled = d3dkmt_pipe_fence_signaled,
+ };
+ 
+ struct fd_pipe *
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt.h b/src/freedreno/drm/d3dkmt/fd_kmt.h
+index a8701be..5193c17 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt.h
++++ b/src/freedreno/drm/d3dkmt/fd_kmt.h
+@@ -148,6 +148,9 @@ int fd_kmt_submit(struct fd_kmt *kmt,
+  */
+ int fd_kmt_fence_wait(struct fd_kmt *kmt, uint32_t fence, uint64_t timeout_ns);
+ 
++/* Kiem tra nhanh (khong cho, khong khoa): fence da xong chua. */
++bool fd_kmt_fence_signaled(struct fd_kmt *kmt, uint32_t fence);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+index f9fce43..7a082ab 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
++++ b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+@@ -77,6 +77,13 @@ fd_kmt_get_mem_stats(struct fd_kmt *kmt, struct fd_kmt_mem_stats *s)
+    memset(s, 0, sizeof(*s));
+ }
+ 
++bool
++fd_kmt_fence_signaled(struct fd_kmt *kmt, uint32_t fence)
++{
++   (void)kmt; (void)fence;
++   return true;
++}
++
+ void
+ fd_kmt_add_stats_cb(fd_kmt_stats_cb cb, void *data)
+ {
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 297f671..d48573d 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -790,6 +790,10 @@ cleanup_fences(struct fd_bo *bo)
+       if (fd_fence_before(f->pipe->control->fence, f->ufence))
+          continue;
+ 
++      if (f->pipe->funcs->fence_signaled &&
++          !f->pipe->funcs->fence_signaled(f->pipe, f))
++         continue;
++
+       bo->nr_fences--;
+ 
+       if (bo->nr_fences > 0) {
+diff --git a/src/freedreno/drm/freedreno_bo_heap.c b/src/freedreno/drm/freedreno_bo_heap.c
+index 7439e49..61a4eb4 100644
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -233,6 +233,15 @@ fd_bo_heap_alloc(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
+       heap->blocks[idx] = fd_bo_new(
+             heap->dev, FD_BO_HEAP_BLOCK_SIZE, heap->flags | _FD_BO_HINT_HEAP,
+             "heap-%x-block-%u", heap->flags, idx);
++      if (!heap->blocks[idx]) {
++         /* Out of GPU memory: give the range back, caller falls back to a
++          * dedicated BO (which reports the error if that fails too).
++          */
++         util_vma_heap_free(&heap->heap, s->offset, size);
++         simple_mtx_unlock(&heap->lock);
++         free(s);
++         return NULL;
++      }
+       if (heap->flags == RING_FLAGS)
+          fd_bo_mark_for_dump(heap->blocks[idx]);
+    }
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index 70d0a24..d3becef 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -164,7 +164,14 @@ fd_device_new_d3dkmt(struct fd_kmt *kmt)
+    if (!dev)
+       return NULL;
+ 
+-   return fd_device_init_common(dev, -1, false);
++   /* Gop BO nho (< 4 MiB) vao khoi 4 MiB (fd_bo_heap): KMD Qualcomm tu choi
++    * CreateAllocation2 (STATUS_GRAPHICS_NO_VIDEO_MEMORY) quanh ~3000
++    * allocation/tien trinh du ngan sach con nhieu (Asphalt 9). Upstream chi
++    * bat cho a6xx+ vi fence nguoi dung a5xx; d3dkmt kiem them fence KMD
++    * (d3dkmt_pipe_fence_signaled). FD_D3DKMT_HEAP=0 de tat.
++    */
++   bool heap = debug_get_bool_option("FD_D3DKMT_HEAP", true);
++   return fd_device_init_common(dev, -1, heap);
+ }
+ #endif
+ 
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 8fe92cb..a2cf261 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -315,6 +315,13 @@ struct fd_pipe_funcs {
+    int (*wait)(struct fd_pipe *pipe, const struct fd_fence *fence,
+                uint64_t timeout);
+    void (*destroy)(struct fd_pipe *pipe);
++
++   /**
++    * Optional: kernel-side check that the fence has signaled, in addition to
++    * the userspace fence in pipe->control (used by cleanup_fences(), so that
++    * suballocated heap ranges are not reused early).  Must be cheap.
++    */
++   bool (*fence_signaled)(struct fd_pipe *pipe, const struct fd_fence *fence);
+ };
+ 
+ struct fd_pipe_control {
+-- 
+2.35.1.windows.2
+

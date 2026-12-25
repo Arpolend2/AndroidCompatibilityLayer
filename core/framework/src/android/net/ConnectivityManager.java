@@ -141,9 +141,9 @@ public class ConnectivityManager {
         long snapshot = megler.NetworkNative.snapshot();
         if (r != null && ((int) snapshot & 3) == 3) {
             android.os.Handler handler = h != null ? h : connectivityThread();
-            if (!r.canBeSatisfiedBy(new NetworkCapabilities())) { handler.post(cb::onUnavailable); return; }
+            if (!r.canBeSatisfiedBy(new NetworkCapabilities((int) snapshot))) { handler.post(cb::onUnavailable); return; }
             Network network = new Network(networkId(snapshot));
-            handler.post(() -> { cb.onAvailable(network); cb.onCapabilitiesChanged(network, new NetworkCapabilities()); cb.onLinkPropertiesChanged(network, LinkProperties.forNetwork(snapshot)); cb.onBlockedStatusChanged(network, false); });
+            handler.post(() -> { cb.onAvailable(network); cb.onCapabilitiesChanged(network, new NetworkCapabilities((int) snapshot)); cb.onLinkPropertiesChanged(network, LinkProperties.forNetwork(snapshot)); cb.onBlockedStatusChanged(network, false); });
             return;
         }
         synchronized (sCallbacks) {

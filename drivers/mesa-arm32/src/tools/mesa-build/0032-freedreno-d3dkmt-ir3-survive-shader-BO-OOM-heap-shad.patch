@@ -1,0 +1,486 @@
+From 3f6ebaceeb52e59e1344a7258ced2e1f3ae40325 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 21:16:26 +0700
+Subject: [PATCH] freedreno/d3dkmt, ir3: survive shader BO OOM, heap shader
+ BOs, more stats
+
+- upload_shader_variant(): handle fd_bo_new() failure; ir3_shader_get_
+  variant() drops a variant whose binary could not be uploaded instead of
+  crashing in fd_bo_mark_for_dump(NULL) (Asphalt 9, compile thread).
+- fd_device::heap_ignore_flags: d3dkmt lets NOMAP/GPUREADONLY/
+  CACHED_COHERENT BOs into the default heap, so shader binaries (one NOMAP
+  BO per variant) no longer each take a KMD allocation.  Ring BOs are
+  matched first so they keep using the ring heap.
+- fd_device_heap_stats(): heap blocks, live sub-BOs, used bytes; shown in
+  the 'fdkmt mem:' line with the free space inside blocks.
+- ir3_shader_mem_stats() uses trylock on variants_lock so the stats thread
+  never waits behind a compile.
+- util/u_memstat: per-category time counters; time spent in
+  glCompileShader, glLinkProgram, NIR->ir3 variant compiles and
+  glTex(Sub)Image/glCompressedTex(Sub)Image is appended to the stats line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/d3dkmt/fd_kmt.h             |  3 ++
+ src/freedreno/drm/freedreno_bo.c              |  8 ++--
+ src/freedreno/drm/freedreno_bo_heap.c         | 20 +++++++++
+ src/freedreno/drm/freedreno_device.c          |  4 ++
+ src/freedreno/drm/freedreno_drmif.h           |  9 ++++
+ src/freedreno/drm/freedreno_priv.h            | 12 +++++
+ src/freedreno/ir3/ir3_shader.c                | 31 ++++++++++---
+ src/freedreno/ir3/ir3_shader.h                |  1 +
+ .../drivers/freedreno/freedreno_screen.c      | 26 ++++++++++-
+ .../drivers/freedreno/ir3/ir3_gallium.c       |  6 +++
+ src/mesa/main/shaderapi.c                     |  6 +++
+ src/mesa/state_tracker/st_cb_texture.c        | 45 +++++++++++++++++++
+ src/util/u_memstat.c                          |  2 +
+ src/util/u_memstat.h                          | 19 ++++++++
+ 14 files changed, 181 insertions(+), 11 deletions(-)
+
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt.h b/src/freedreno/drm/d3dkmt/fd_kmt.h
+index 5193c17..3cc8b39 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt.h
++++ b/src/freedreno/drm/d3dkmt/fd_kmt.h
+@@ -97,6 +97,9 @@ struct fd_kmt_mem_stats {
+    uint32_t heap_used_count;
+    uint64_t heap_used_bytes, heap_free_bytes;
+    bool heap_ok;
++   uint32_t heap_walk_ms;   /* thoi gian duyet heap (FDKMT_HEAPWALK=0: tat) */
++   uint32_t alloc_fails;    /* so lan cap phat that bai (sau thu lai) */
++   uint32_t last_fail_status;  /* NTSTATUS lan that bai gan nhat */
+ };
+ void fd_kmt_get_mem_stats(struct fd_kmt *kmt, struct fd_kmt_mem_stats *s);
+ 
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index d48573d..a2b862f 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -126,11 +126,11 @@ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
+    struct fd_bo *bo = NULL;
+ 
+    if (size < FD_BO_HEAP_BLOCK_SIZE) {
+-      uint32_t alloc_flags = flags & ~_FD_BO_HINTS;
+-      if ((alloc_flags == 0) && dev->default_heap)
+-         bo = fd_bo_heap_alloc(dev->default_heap, size, flags);
+-      else if ((flags == RING_FLAGS) && dev->ring_heap)
++      uint32_t alloc_flags = flags & ~(_FD_BO_HINTS | dev->heap_ignore_flags);
++      if ((flags == RING_FLAGS) && dev->ring_heap)
+          bo = fd_bo_heap_alloc(dev->ring_heap, size, flags);
++      else if ((alloc_flags == 0) && dev->default_heap)
++         bo = fd_bo_heap_alloc(dev->default_heap, size, flags);
+       if (bo)
+          return bo;
+    }
+diff --git a/src/freedreno/drm/freedreno_bo_heap.c b/src/freedreno/drm/freedreno_bo_heap.c
+index 61a4eb4..6dc8e92 100644
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -117,6 +117,8 @@ sa_release(struct fd_bo *bo)
+       mesa_logi("release: %08x-%x idx=%d", s->offset, bo->size, block_idx(s));
+ 
+    util_vma_heap_free(&s->heap->heap, s->offset, bo->size);
++   s->heap->nr_sub--;
++   s->heap->used_bytes -= bo->size;
+ 
+    /* The BO has already been moved ACTIVE->NONE, now move it back to heap: */
+    fd_alloc_log(bo, FD_ALLOC_NONE, FD_ALLOC_HEAP);
+@@ -244,7 +246,10 @@ fd_bo_heap_alloc(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
+       }
+       if (heap->flags == RING_FLAGS)
+          fd_bo_mark_for_dump(heap->blocks[idx]);
++      heap->nr_blocks++;
+    }
++   heap->nr_sub++;
++   heap->used_bytes += size;
+    /* Take a reference to the backing obj: */
+    fd_bo_ref(heap->blocks[idx]);
+    simple_mtx_unlock(&heap->lock);
+@@ -267,3 +272,18 @@ fd_bo_heap_alloc(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
+ 
+    return bo;
+ }
++
++void
++fd_device_heap_stats(struct fd_device *dev, struct fd_heap_stats *st)
++{
++   memset(st, 0, sizeof(*st));
++   struct fd_bo_heap *heaps[2] = { dev->default_heap, dev->ring_heap };
++   for (unsigned i = 0; i < 2; i++) {
++      if (!heaps[i])
++         continue;
++      st->blocks += heaps[i]->nr_blocks;
++      st->subs += heaps[i]->nr_sub;
++      st->used_bytes += heaps[i]->used_bytes;
++   }
++   st->block_bytes = (uint64_t)st->blocks * FD_BO_HEAP_BLOCK_SIZE;
++}
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index d3becef..91c6554 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -171,6 +171,10 @@ fd_device_new_d3dkmt(struct fd_kmt *kmt)
+     * (d3dkmt_pipe_fence_signaled). FD_D3DKMT_HEAP=0 de tat.
+     */
+    bool heap = debug_get_bool_option("FD_D3DKMT_HEAP", true);
++   /* KMD khong dung NOMAP/GPUREADONLY, CACHED_COHERENT bi ha cap: BO shader
++    * (NOMAP, moi bien the mot BO) cung vao heap.
++    */
++   dev->heap_ignore_flags = FD_BO_NOMAP | FD_BO_GPUREADONLY | FD_BO_CACHED_COHERENT;
+    return fd_device_init_common(dev, -1, heap);
+ }
+ #endif
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 17242cc..e3e0748 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -290,6 +290,15 @@ struct fd_bo *fd_bo_from_name(struct fd_device *dev, uint32_t name);
+ struct fd_bo *fd_bo_from_dmabuf(struct fd_device *dev, int fd);
+ void fd_bo_mark_for_dump(struct fd_bo *bo);
+ 
++/* Thong ke heap gop BO (default + ring). */
++struct fd_heap_stats {
++   uint32_t blocks;       /* khoi FD_BO_HEAP_BLOCK_SIZE da cap */
++   uint32_t subs;         /* BO con dang song */
++   uint64_t block_bytes;
++   uint64_t used_bytes;   /* block_bytes - used_bytes = trong/lang phi */
++};
++void fd_device_heap_stats(struct fd_device *dev, struct fd_heap_stats *st);
++
+ static inline uint64_t
+ fd_bo_get_iova(struct fd_bo *bo)
+ {
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index a2cf261..cd34c9f 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -148,6 +148,13 @@ struct fd_bo_heap {
+ 
+    int cnt;
+ 
++   /* Thong ke (doc khong khoa, xap xi): khoi da cap, BO con dang song (gom
++    * ca BO da huy cho GPU xong), byte con da dung.
++    */
++   uint32_t nr_blocks;
++   uint32_t nr_sub;
++   uint64_t used_bytes;
++
+    /**
+     * Buffer allocation flags for buffers allocated from this heap.
+     */
+@@ -224,6 +231,11 @@ struct fd_device {
+ 
+    bool has_cached_coherent;
+ 
++   /* Co BO ma backend khong phan biet: van cho vao default_heap (d3dkmt:
++    * NOMAP | GPUREADONLY | CACHED_COHERENT).
++    */
++   uint32_t heap_ignore_flags;
++
+    bool closefd; /* call close(fd) upon destruction */
+ 
+    bool disable_explicit_sync_heuristic;
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index 6883d9a..5d48b8a 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -9,6 +9,8 @@
+ #include "util/memstream.h"
+ #include "util/format/u_format.h"
+ #include "util/u_atomic.h"
++#include "util/u_memstat.h"
++#include "util/os_time.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
+@@ -737,18 +739,29 @@ ir3_shader_get_variant(struct ir3_shader *shader, const struct ir3_shader_key *k
+ 
+    if (!v) {
+       /* compile new variant if it doesn't exist already: */
++      int64_t t0 = os_time_get_nano();
+       if (ir3_shader_acquire_nir(shader))
+          v = create_variant(shader, key, write_disasm, shader);
+       ir3_shader_release_nir(shader);
++      if (v && upload) {
++         upload(v, arg);
++         if (v->bo && v->binning)
++            upload(v->binning, arg);
++         if (!v->bo || (v->binning && !v->binning->bo)) {
++            /* Khong cap duoc BO cho ma may (het bo nho GPU): coi nhu bien
++             * dich loi thay vi crash; lan sau thu lai.
++             */
++            if (v->bo)
++               fd_bo_del(v->bo);
++            ralloc_free(v);   /* binning la con cua v */
++            v = NULL;
++         }
++      }
+       if (v) {
+          v->next = shader->variants;
+          shader->variants = v;
+-         if (upload) {
+-            upload(v, arg);
+-            if (v->binning)
+-               upload(v->binning, arg);
+-         }
+       }
++      u_timestat_add(U_TIMESTAT_IR3_COMPILE, os_time_get_nano() - t0);
+    }
+ 
+    if (v && binning_pass) {
+@@ -1024,7 +1037,13 @@ ir3_shader_mem_stats(struct ir3_shader_mem_stats *s)
+    simple_mtx_lock(&stats_lock);
+    list_for_each_entry (struct ir3_shader, sh, &stats_list, stats_link) {
+       s->shaders++;
+-      mtx_lock(&sh->variants_lock);
++      /* Khong cho bien dich (co the lau, va thread bien dich co the dang
++       * cho khoa log cua loi): bo qua shader dang ban.
++       */
++      if (mtx_trylock(&sh->variants_lock) != thrd_success) {
++         s->busy++;
++         continue;
++      }
+       if (sh->nir && !sh->nir_released)
+          s->shaders_with_nir++;
+       if (sh->nir_released)
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index e2c18b8..feb4e6d 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1236,6 +1236,7 @@ void ir3_shader_destroy(struct ir3_shader *shader);
+ 
+ struct ir3_shader_mem_stats {
+    uint32_t shaders;          /* ir3_shader dang song */
++   uint32_t busy;             /* dang bien dich, khong dem bien the */
+    uint32_t variants;         /* bien the (khong tinh binning) */
+    uint32_t binning_variants;
+    uint32_t shaders_with_nir;  /* NIR day du (chua giai phong) */
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 18ef2da..d49f02c 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -160,7 +160,9 @@ fd_wgl_heap_count_none(int64_t *bytes, int64_t *peak, int32_t *blocks)
+ static void
+ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+ {
+-   (void)data;
++   struct fd_screen *screen = data;
++   struct fd_heap_stats hs;
++   fd_device_heap_stats(screen->dev, &hs);
+    int64_t hb, hp;
+    int32_t hn;
+    wgl_heap_count_get(&hb, &hp, &hn);
+@@ -175,6 +177,13 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+             s.variants, s.binning_variants, s.variant_bytes * M,
+             s.bin_bytes * M, p_atomic_read(&ir3_cache_programs));
+    size_t n = strlen(buf);
++   if (n + 1 < size) {
++      snprintf(buf + n, size - n,
++               " | heap blk %u/%.0fMB sub %u used %.2fMB free %.2fMB",
++               hs.blocks, hs.block_bytes * M, hs.subs, hs.used_bytes * M,
++               (double)(hs.block_bytes - hs.used_bytes) * M);
++      n = strlen(buf);
++   }
+    if (n + 1 < size) {
+       snprintf(buf + n, size - n,
+                " | glsh %d src %.2fMB tree %.2fMB nir %.2fMB blob %.2fMB | glprog %d "
+@@ -190,6 +199,21 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+                u_memstat_get(U_MEMSTAT_PROG_SER) * M,
+                (int)u_memstat_get(U_MEMSTAT_SHPROG_OBJ),
+                u_memstat_get(U_MEMSTAT_SHPROG_TREE) * M);
++      n = strlen(buf);
++   }
++   if (n + 1 < size) {
++      /* Tong thoi gian tu luc khoi dong (cong moi thread): lan/giay. */
++      const double S = 1e-9;
++      snprintf(buf + n, size - n,
++               " | time glsl %d/%.2fs link %d/%.2fs ir3 %d/%.2fs tex %d/%.2fs",
++               (int)p_atomic_read(&u_timestat_cnt[U_TIMESTAT_GLSL_COMPILE]),
++               p_atomic_read(&u_timestat_ns[U_TIMESTAT_GLSL_COMPILE]) * S,
++               (int)p_atomic_read(&u_timestat_cnt[U_TIMESTAT_GLSL_LINK]),
++               p_atomic_read(&u_timestat_ns[U_TIMESTAT_GLSL_LINK]) * S,
++               (int)p_atomic_read(&u_timestat_cnt[U_TIMESTAT_IR3_COMPILE]),
++               p_atomic_read(&u_timestat_ns[U_TIMESTAT_IR3_COMPILE]) * S,
++               (int)p_atomic_read(&u_timestat_cnt[U_TIMESTAT_TEX_UPLOAD]),
++               p_atomic_read(&u_timestat_ns[U_TIMESTAT_TEX_UPLOAD]) * S);
+    }
+ }
+ #endif
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+index 1651cf9..1d5602c 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -96,6 +96,12 @@ upload_shader_variant(struct ir3_shader_variant *v, void *arg)
+    v->bo =
+       fd_bo_new(compiler->dev, v->info.size, FD_BO_NOMAP,
+                 "%s:%s", ir3_shader_stage(v), v->name);
++   if (!v->bo) {
++      /* Het bo nho GPU: ir3_shader_get_variant() bo bien the nay. */
++      mesa_loge("ir3: out of memory uploading %u byte %s shader",
++                v->info.size, ir3_shader_stage(v));
++      return;
++   }
+ 
+    /* Always include shaders in kernel crash dumps. */
+    fd_bo_mark_for_dump(v->bo);
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+index a2f4326..6bac80a 100644
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -36,6 +36,8 @@
+ #include <stdbool.h>
+ #include <c99_alloca.h>
+ 
++#include "util/u_memstat.h"
++#include "util/os_time.h"
+ #include "util/glheader.h"
+ #include "main/context.h"
+ #include "draw_validate.h"
+@@ -1270,7 +1272,9 @@ _mesa_compile_shader(struct gl_context *ctx, struct gl_shader *sh)
+       /* this call will set the shader->CompileStatus field to indicate if
+        * compilation was successful.
+        */
++      int64_t t0 = os_time_get_nano();
+       _mesa_glsl_compile_shader(ctx, sh, NULL, false, false, false);
++      u_timestat_add(U_TIMESTAT_GLSL_COMPILE, os_time_get_nano() - t0);
+       _mesa_shader_memstat(sh, false);
+ 
+       if (ctx->_Shader->Flags & GLSL_LOG) {
+@@ -1410,7 +1414,9 @@ link_program(struct gl_context *ctx, struct gl_shader_program *shProg,
+    ensure_builtin_types(ctx);
+ 
+    FLUSH_VERTICES(ctx, 0, 0);
++   int64_t link_t0 = os_time_get_nano();
+    st_link_shader(ctx, shProg);
++   u_timestat_add(U_TIMESTAT_GLSL_LINK, os_time_get_nano() - link_t0);
+ 
+    /* From section 7.3 (Program Objects) of the OpenGL 4.5 spec:
+     *
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index 99249aa..d488a07 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -73,6 +73,8 @@
+ #include "pipe/p_context.h"
+ #include "pipe/p_defines.h"
+ #include "util/log.h"
++#include "util/u_memstat.h"
++#include "util/os_time.h"
+ #include "util/u_inlines.h"
+ #include "util/u_upload_mgr.h"
+ #include "pipe/p_shader_tokens.h"
+@@ -2138,6 +2140,15 @@ fail:
+ }
+ 
+ 
++static void
++st_TexSubImage_impl(struct gl_context *ctx, GLuint dims,
++                    struct gl_texture_image *texImage,
++                    GLint xoffset, GLint yoffset, GLint zoffset,
++                    GLint width, GLint height, GLint depth,
++                    GLenum format, GLenum type, const void *pixels,
++                    const struct gl_pixelstore_attrib *unpack);
++
++/* Do thoi gian tai texture (st_TexImage cung goi vao day). */
+ void
+ st_TexSubImage(struct gl_context *ctx, GLuint dims,
+                struct gl_texture_image *texImage,
+@@ -2145,6 +2156,20 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
+                GLint width, GLint height, GLint depth,
+                GLenum format, GLenum type, const void *pixels,
+                const struct gl_pixelstore_attrib *unpack)
++{
++   int64_t t0 = os_time_get_nano();
++   st_TexSubImage_impl(ctx, dims, texImage, xoffset, yoffset, zoffset,
++                       width, height, depth, format, type, pixels, unpack);
++   u_timestat_add(U_TIMESTAT_TEX_UPLOAD, os_time_get_nano() - t0);
++}
++
++static void
++st_TexSubImage_impl(struct gl_context *ctx, GLuint dims,
++                    struct gl_texture_image *texImage,
++                    GLint xoffset, GLint yoffset, GLint zoffset,
++                    GLint width, GLint height, GLint depth,
++                    GLenum format, GLenum type, const void *pixels,
++                    const struct gl_pixelstore_attrib *unpack)
+ {
+    struct st_context *st = st_context(ctx);
+    struct gl_texture_object *stObj = texImage->TexObject;
+@@ -2465,12 +2490,32 @@ st_try_pbo_compressed_texsubimage(struct gl_context *ctx,
+    return try_pbo_upload_common(ctx, surface_templ, &addr, surface_templ->format);
+ }
+ 
++static void
++st_CompressedTexSubImage_impl(struct gl_context *ctx, GLuint dims,
++                              struct gl_texture_image *texImage,
++                              GLint x, GLint y, GLint z,
++                              GLsizei w, GLsizei h, GLsizei d,
++                              GLenum format, size_t imageSize, const void *data);
++
+ void
+ st_CompressedTexSubImage(struct gl_context *ctx, GLuint dims,
+                          struct gl_texture_image *texImage,
+                          GLint x, GLint y, GLint z,
+                          GLsizei w, GLsizei h, GLsizei d,
+                          GLenum format, size_t imageSize, const void *data)
++{
++   int64_t t0 = os_time_get_nano();
++   st_CompressedTexSubImage_impl(ctx, dims, texImage, x, y, z, w, h, d,
++                                 format, imageSize, data);
++   u_timestat_add(U_TIMESTAT_TEX_UPLOAD, os_time_get_nano() - t0);
++}
++
++static void
++st_CompressedTexSubImage_impl(struct gl_context *ctx, GLuint dims,
++                              struct gl_texture_image *texImage,
++                              GLint x, GLint y, GLint z,
++                              GLsizei w, GLsizei h, GLsizei d,
++                              GLenum format, size_t imageSize, const void *data)
+ {
+    struct st_context *st = st_context(ctx);
+    struct gl_texture_image *stImage = texImage;
+diff --git a/src/util/u_memstat.c b/src/util/u_memstat.c
+index facbe0f..bd3a3d5 100644
+--- a/src/util/u_memstat.c
++++ b/src/util/u_memstat.c
+@@ -7,6 +7,8 @@
+ #include "util/ralloc.h"
+ 
+ int64_t u_memstat[U_MEMSTAT_COUNT];
++int64_t u_timestat_ns[U_TIMESTAT_COUNT];
++int64_t u_timestat_cnt[U_TIMESTAT_COUNT];
+ 
+ size_t
+ u_memstat_ralloc_tree(const void *ptr, const void *excl)
+diff --git a/src/util/u_memstat.h b/src/util/u_memstat.h
+index 42f3cb6..e90f05f 100644
+--- a/src/util/u_memstat.h
++++ b/src/util/u_memstat.h
+@@ -35,6 +35,25 @@ enum u_memstat_id {
+ 
+ extern int64_t u_memstat[U_MEMSTAT_COUNT];
+ 
++/* Tong thoi gian (ns) + so lan, cong don tu moi thread. */
++enum u_timestat_id {
++   U_TIMESTAT_GLSL_COMPILE,  /* glCompileShader: GLSL -> IR -> NIR */
++   U_TIMESTAT_GLSL_LINK,     /* glLinkProgram (link NIR + st finalize) */
++   U_TIMESTAT_IR3_COMPILE,   /* NIR -> ir3 (moi bien the, gom upload) */
++   U_TIMESTAT_TEX_UPLOAD,    /* glTex(Sub)Image / glCompressedTex(Sub)Image */
++   U_TIMESTAT_COUNT
++};
++
++extern int64_t u_timestat_ns[U_TIMESTAT_COUNT];
++extern int64_t u_timestat_cnt[U_TIMESTAT_COUNT];
++
++static inline void
++u_timestat_add(enum u_timestat_id id, int64_t ns)
++{
++   p_atomic_add(&u_timestat_ns[id], ns);
++   p_atomic_inc(&u_timestat_cnt[id]);
++}
++
+ static inline void
+ u_memstat_set(int64_t *slot, enum u_memstat_id id, int64_t v)
+ {
+-- 
+2.35.1.windows.2
+

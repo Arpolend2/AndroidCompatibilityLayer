@@ -67,6 +67,31 @@ int main(void)
     assert(J.events[1] == MEGLER_BUTTON_PRIMARY && J.events[5] == 0);
 
     J.nevents = 0;
+    java_mouse(MEGLER_MOUSE_HOVER, 1.5f, 2.5f, 0);
+    java_mouse(MEGLER_MOUSE_LEAVE, 3.5f, 4.5f, 0);
+    java_mouse(MEGLER_MOUSE_WHEEL, 5.5f, 6.5f, -1.25f);
+    java_mouse(MEGLER_MOUSE_HWHEEL, 7.5f, 8.5f, 0.125f);
+    java_mouse(MEGLER_MOUSE_BUTTONS, 9.5f, 10.5f, MEGLER_BUTTON_PRIMARY | MEGLER_BUTTON_SECONDARY);
+    assert(J.nevents == 5);
+    assert(J.events[0] == EV_HOVER_MOVE && J.events[1] == -1);
+    assert(J.events[2] == bits_of(1.5f) && J.events[3] == bits_of(2.5f));
+    assert(J.events[4] == EV_HOVER_EXIT && J.events[5] == -1);
+    assert(J.events[8] == EV_WHEEL && J.events[9] == -1);
+    assert(J.event_axes[2][0] == bits_of(-1.25f) && J.event_axes[2][1] == 0);
+    assert(J.events[12] == EV_WHEEL && J.events[13] == -1);
+    assert(J.event_axes[3][0] == 0 && J.event_axes[3][1] == bits_of(0.125f));
+    assert(J.events[16] == EV_MOUSE_BUTTONS);
+    assert(J.events[17] == (MEGLER_BUTTON_PRIMARY | MEGLER_BUTTON_SECONDARY));
+
+    J.nevents = 0;
+    java_scroll(1.0f, 2.0f, 0.75f, -0.5f, MEGLER_META_SHIFT | MEGLER_META_CTRL);
+    java_hover(false, 3.0f, 4.0f, MEGLER_META_CTRL);
+    assert(J.nevents == 2 && J.events[0] == EV_WHEEL);
+    assert(J.events[1] == (MEGLER_META_SHIFT | MEGLER_META_CTRL));
+    assert(J.event_axes[0][0] == bits_of(0.75f) && J.event_axes[0][1] == bits_of(-0.5f));
+    assert(J.events[4] == EV_HOVER_MOVE && J.events[5] == MEGLER_META_CTRL);
+
+    J.nevents = 0;
     java_key_event(30, true, 2, MEGLER_META_CTRL, 48);
     assert(J.nevents == 1 && J.events[0] == EV_KEY);
     assert(J.events[1] == 30 && J.events[2] == 1 && J.events[3] == 2);

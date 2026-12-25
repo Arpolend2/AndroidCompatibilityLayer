@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TelephonyDisplayInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.TelephonyDisplayInfo.class);
     public static final int OVERRIDE_NETWORK_TYPE_LTE_ADVANCED_PRO = 2;
     public static final int OVERRIDE_NETWORK_TYPE_LTE_CA = 1;
     public static final int OVERRIDE_NETWORK_TYPE_NONE = 0;
@@ -22,6 +22,6 @@ public final class TelephonyDisplayInfo implements android.os.Parcelable {
     public boolean isNtn() { return (meglerProps.get("Ntn") instanceof Boolean ? (Boolean) meglerProps.get("Ntn") : false); }
     public boolean isRoaming() { return (meglerProps.get("Roaming") instanceof Boolean ? (Boolean) meglerProps.get("Roaming") : false); }
     public boolean isSatelliteConstrainedData() { return (meglerProps.get("SatelliteConstrainedData") instanceof Boolean ? (Boolean) meglerProps.get("SatelliteConstrainedData") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TelephonyDisplayInfo() { this((android.os.Parcel) null); }
 }

@@ -69,7 +69,22 @@ mkdir -p "$WORK/stubs" "$WORK/classes" "$WORK/dex"
 # javac is a Windows program: it is given the lists as files, with drive letters and forward slashes.
 m() { cygpath -m "$1"; }
 cache() { python "$ROOT/tools/framework-cache.py" "$@"; }
-key() { cache key "$(m "$ROOT")" "$(m "$JDK")" "$(m "$D8")" "$(m "$LIB")"; }
+key() {
+  cache key "$(m "$ROOT")" "$(m "$JDK")" "$(m "$D8")" "$(m "$LIB")" \
+    "$(m "$SDK/build-tools/$BUILD_TOOLS/dexdump.exe")" "$(m "$SDK/build-tools/$BUILD_TOOLS/dexdump")" \
+    "$(m "$SDK/platforms/android-35/android.jar")" "$(m "$SDK/platforms/android-29/android.jar")"
+}
+check_finals() {
+  local dir="$1" dexdump sdkjar
+  dexdump="$SDK/build-tools/$BUILD_TOOLS/dexdump.exe"; [ -x "$dexdump" ] || dexdump="${dexdump%.exe}"
+  sdkjar="$SDK/platforms/android-35/android.jar"; [ -f "$sdkjar" ] || sdkjar="$SDK/platforms/android-29/android.jar"
+  if [ -x "$dexdump" ] && [ -f "$sdkjar" ]; then
+    "${MEGLER_PYTHON:-python}" -I "$ROOT/tools/framework-finals.py" "$dexdump" "$sdkjar" "$dir"/megler-framework*.dex > "$OUT/finals.txt" ||
+      { cat "$OUT/finals.txt"; echo "the framework makes final what Android leaves open (tools/framework-finals.py)" >&2; return 1; }
+  else
+    echo "framework final-method check skipped: dexdump or Android SDK jar unavailable" >&2
+  fi
+}
 START=$SECONDS
 KEY="$(key)"
 echo "framework timing: fingerprint=$((SECONDS - START))s"
@@ -80,9 +95,11 @@ echo "framework timing: sources=$((SECONDS - START))s"
 if [ "$FORCE" = 0 ]; then
   START=$SECONDS
   status=0
-  cache restore "$(m "$CACHE")" "$KEY" "$(m "$OUT")" || status=$?
+  cache restore "$(m "$CACHE")" "$KEY" "$(m "$WORK")" || status=$?
   if [ "$status" = 0 ]; then
+    check_finals "$WORK"
     [ "$KEY" = "$(key)" ] || { echo "Framework inputs changed during cache restore" >&2; exit 1; }
+    cache install "$(m "$WORK")" "$(m "$OUT")"
     echo "framework timing: cache_restore=$((SECONDS - START))s"
     exit 0
   fi
@@ -123,6 +140,8 @@ while [ -f "$WORK/dex/classes$((PARTS + 1)).dex" ]; do
 done
 START=$SECONDS
 [ "$KEY" = "$(key)" ] || { echo "Framework inputs changed during build; refusing to publish" >&2; exit 1; }
+check_finals "$WORK"
+[ "$KEY" = "$(key)" ] || { echo "Framework inputs changed during final-method check; refusing to publish" >&2; exit 1; }
 cache publish "$(m "$CACHE")" "$KEY" "$(m "$WORK")" "$(m "$OUT")"
 echo "framework timing: publish=$((SECONDS - START))s"
 MORE=""

@@ -58,8 +58,12 @@
     /**
      * A frame of the window to the render thread (core/src/drivers/mg_java_gfx.c): what the recording canvas `rec` recorded
      * (its recording ends here) drawn onto the screen's canvas `cv` over its bitmap `bm`, and the screen shown, (l, t, r, b)
-     * the part of it the frame changes (r 0: all of it; -1: drawn, not shown); the call returns once the frame before has been shown. And until
-     * the last frame handed over has been shown, before the screen's bitmap is let go of or read.
+     * the part of it the frame changes (r 0: all of it; -1: drawn, not shown); the call returns once the frame before has been drawn. And until
+     * the last frame handed over has been shown, before the screen's bitmap is let go of or read; and until it has been drawn, its showing
+     * perhaps still under way, before the nodes are given the next frame's properties (ViewRoot.handOver).
      */
     public static native void frame(long cv, long bm, long rec, int l, int t, int r, int b);
     public static native void frameWait();
+    public static native void frameWaitDrawn();
+    /** Whether the render thread is still drawing the frame handed over last (no wait). */
+    public static native boolean frameDrawing();

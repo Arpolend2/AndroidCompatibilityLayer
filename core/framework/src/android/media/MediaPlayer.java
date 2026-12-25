@@ -233,7 +233,7 @@ public class MediaPlayer implements AudioRouting {
     public void setOnBufferingUpdateListener(OnBufferingUpdateListener l) {}
     public void setOnVideoSizeChangedListener(OnVideoSizeChangedListener l) {}
     public void setOnTimedTextListener(OnTimedTextListener l) {}
-    public AudioDeviceInfo getRoutedDevice() { return AudioDeviceInfo.meglerSpeaker(); }
+    public AudioDeviceInfo getRoutedDevice() { return megler.AudioOutput.current(); }
     public boolean setPreferredDevice(AudioDeviceInfo d) { return true; }
     public AudioDeviceInfo getPreferredDevice() { return null; }
     public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener l, android.os.Handler h) {}

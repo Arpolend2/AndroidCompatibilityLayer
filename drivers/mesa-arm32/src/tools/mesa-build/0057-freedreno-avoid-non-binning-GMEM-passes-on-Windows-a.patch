@@ -1,0 +1,69 @@
+From b2217a0acfef52ba1d2eecd3236e7dc5caf768bc Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 00:48:17 +0700
+Subject: [PATCH] freedreno: avoid non-binning GMEM passes on Windows a5xx
+
+On the Qualcomm KMD a GMEM pass with draws but without HW binning hangs
+the GPU.  fd5 use_hw_binning() disables binning when the scissor
+optimization makes minx/miny non-zero (Asphalt 9 at 1280x720 renders
+1198x674) or when there are too many bins per VSC pipe; the hang then
+stalls fences, nothing is freed and the process runs out of GPU memory.
+On Windows a5xx skip the scissor optimization, and send GMEM batches with
+draws that still cannot be binned (and have no fast clear) to sysmem.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/freedreno_gmem.c        | 30 +++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index 84fcb47..f1b2862 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -513,6 +513,14 @@ gmem_key_init(struct fd_batch *batch, bool assume_zs, bool no_scis_opt)
+    /* NOTE: on a6xx, the max-scissor-rect is handled in fd6_gmem, and
+     * we just rely on CP_COND_EXEC to skip bins with no geometry.
+     */
++   /* Windows/d3dkmt a5xx: scissor optimization (minx/miny != 0) tat HW
++    * binning (fd5 use_hw_binning), ma pass GMEM khong binning lam GPU treo
++    * tren KMD Qualcomm -> khong dung (Asphalt 9 o 1280x720 ve 1198x674).
++    */
++#ifdef _WIN32
++   if (screen->gen == 5)
++      no_scis_opt = true;
++#endif
+    if (no_scis_opt || is_a6xx(screen)) {
+       key->minx = 0;
+       key->miny = 0;
+@@ -812,6 +820,28 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+                    (int64_t)pfb->width * pfb->height);
+    } else {
+       struct fd_gmem_stateobj *gmem = lookup_gmem_state(batch, false, false);
++#ifdef _WIN32
++      /* a5xx/d3dkmt: GMEM co draw ma khong HW binning duoc (qua nhieu bin
++       * moi pipe, xem fd5 use_hw_binning) -> GPU treo; batch khong co clear
++       * nhanh thi chay sysmem thay vi GMEM khong binning.
++       */
++      if (ctx->screen->gen == 5 && batch->num_draws > 0 &&
++          !batch->fast_cleared &&
++          ((gmem->maxpw * gmem->maxph) > 32 || gmem->maxpw > 15 ||
++           gmem->maxph > 15)) {
++         fd_screen_lock(ctx->screen);
++         fd_gmem_reference(&gmem, NULL);
++         fd_screen_unlock(ctx->screen);
++         if (ctx->query_prepare)
++            ctx->query_prepare(batch, 1);
++         render_sysmem(batch);
++         ctx->stats.batch_sysmem++;
++         p_atomic_inc(&fd_gmem_counters.batch_sysmem);
++         flush_ring(batch);
++         u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
++         return;
++      }
++#endif
+       batch->gmem_state = gmem;
+       trace_render_gmem(&batch->trace, batch->gmem, gmem->nbins_x, gmem->nbins_y,
+                         gmem->bin_w, gmem->bin_h);
+-- 
+2.35.1.windows.2
+

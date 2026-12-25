@@ -1,0 +1,242 @@
+From b0bb51e36885b8e423c3b700de7f83319d167c00 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 19:42:35 +0700
+Subject: [PATCH] ir3, freedreno/d3dkmt: release NIR after compiling, unmap
+ texture BOs by default
+
+After a variant is compiled, ir3_shader keeps only a serialized copy of
+its (finalized) NIR and swaps shader->nir in place (nir_shader_replace)
+for a body-less shader carrying shader_info, so pointers held by other
+threads stay valid.  A later variant compile deserializes it again under
+variants_lock.  IR3_RELEASE_NIR=0 restores the old behaviour.  Shader
+name/label strings now live on the ir3_shader so they survive the swap.
+
+Asphalt 9 kept ~210 MB of NIR for 674 shaders on a 2 GB 32-bit process.
+
+FD_D3DKMT_UNMAP_TEX now defaults to on (142 MB of texture BOs stayed
+Lock2-mapped); set it to 0 to keep mappings.  Stats line reports
+released shaders and blob bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_shader.c                | 90 +++++++++++++++++--
+ src/freedreno/ir3/ir3_shader.h                | 15 +++-
+ .../drivers/freedreno/freedreno_resource.c    |  7 +-
+ .../drivers/freedreno/freedreno_screen.c      |  5 +-
+ 4 files changed, 104 insertions(+), 13 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index d794d76..6883d9a 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -23,6 +23,9 @@
+ 
+ #include "nir/nir.h"
+ #include "nir/nir_xfb_info.h"
++#include "nir/nir_serialize.h"
++#include "util/blob.h"
++#include "util/u_debug.h"
+ 
+ #include "freedreno/isa/ir3-isa.h"
+ #include "isa/isa.h"
+@@ -657,6 +660,70 @@ shader_variant(struct ir3_shader *shader, const struct ir3_shader_key *key)
+    return NULL;
+ }
+ 
++static bool
++release_nir_enabled(void)
++{
++   static int v = -1;
++   if (v < 0)
++      v = debug_get_bool_option("IR3_RELEASE_NIR", true);
++   return v;
++}
++
++/* Goi khi giu variants_lock. */
++static void
++ir3_shader_release_nir(struct ir3_shader *shader)
++{
++   if (!release_nir_enabled() || shader->nir_released ||
++       !shader->nir_finalized || !shader->nir)
++      return;
++
++   if (!shader->nir_blob) {
++      struct blob b;
++      blob_init(&b);
++      nir_serialize(&b, shader->nir, false);
++      if (b.out_of_memory) {
++         blob_finish(&b);
++         return;
++      }
++      blob_finish_get_buffer(&b, &shader->nir_blob, &shader->nir_blob_size);
++   }
++
++   nir_shader *stub = nir_shader_create(NULL, shader->nir->info.stage,
++                                        shader->nir->options);
++   if (!stub)
++      return;
++   stub->info = shader->nir->info;
++   stub->info.name = shader->nir_name;
++   stub->info.label = shader->nir_label;
++   stub->num_inputs = shader->nir->num_inputs;
++   stub->num_outputs = shader->nir->num_outputs;
++   stub->num_uniforms = shader->nir->num_uniforms;
++   stub->scratch_size = shader->nir->scratch_size;
++   nir_shader_replace(shader->nir, stub);
++   shader->nir_released = true;
++}
++
++/* Goi khi giu variants_lock. */
++static bool
++ir3_shader_acquire_nir(struct ir3_shader *shader)
++{
++   if (!shader->nir_released)
++      return true;
++
++   struct blob_reader r;
++   blob_reader_init(&r, shader->nir_blob, shader->nir_blob_size);
++   nir_shader *full = nir_deserialize(NULL, shader->nir_options, &r);
++   if (!full) {
++      mesa_loge("ir3: nir_deserialize failed (%s)", shader->nir_name);
++      return false;
++   }
++   full->info.name = shader->nir_name;
++   full->info.label = shader->nir_label;
++   nir_shader_replace(shader->nir, full);
++   shader->nir_released = false;
++   return true;
++}
++
+ struct ir3_shader_variant *
+ ir3_shader_get_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+                        bool binning_pass, bool write_disasm,
+@@ -670,7 +737,9 @@ ir3_shader_get_variant(struct ir3_shader *shader, const struct ir3_shader_key *k
+ 
+    if (!v) {
+       /* compile new variant if it doesn't exist already: */
+-      v = create_variant(shader, key, write_disasm, shader);
++      if (ir3_shader_acquire_nir(shader))
++         v = create_variant(shader, key, write_disasm, shader);
++      ir3_shader_release_nir(shader);
+       if (v) {
+          v->next = shader->variants;
+          shader->variants = v;
+@@ -755,6 +824,7 @@ ir3_shader_destroy(struct ir3_shader *shader)
+    list_del(&shader->stats_link);
+    simple_mtx_unlock(&stats_lock);
+    ralloc_free(shader->nir);
++   free(shader->nir_blob);
+    mtx_destroy(&shader->variants_lock);
+    ralloc_free(shader);
+ }
+@@ -955,14 +1025,15 @@ ir3_shader_mem_stats(struct ir3_shader_mem_stats *s)
+    list_for_each_entry (struct ir3_shader, sh, &stats_list, stats_link) {
+       s->shaders++;
+       mtx_lock(&sh->variants_lock);
+-#ifndef NDEBUG
+-      if (sh->nir) {
++      if (sh->nir && !sh->nir_released)
+          s->shaders_with_nir++;
+-         s->nir_bytes += ralloc_total_size(sh->nir);
+-      }
+-#else
++      if (sh->nir_released)
++         s->nir_released++;
++      if (sh->nir_blob)
++         s->nir_blob_bytes += sh->nir_blob_size;
++#ifndef NDEBUG
+       if (sh->nir)
+-         s->shaders_with_nir++;
++         s->nir_bytes += ralloc_total_size(sh->nir);
+ #endif
+       for (struct ir3_shader_variant *v = sh->variants; v; v = v->next) {
+          s->variants++;
+@@ -993,6 +1064,11 @@ ir3_shader_from_nir(struct ir3_compiler *compiler, nir_shader *nir,
+    translate_xfb_info(nir, &shader->stream_output);
+    shader->options = *options;
+    shader->nir = nir;
++   shader->nir_options = nir->options;
++   shader->nir_name = nir->info.name ? ralloc_strdup(shader, nir->info.name) : NULL;
++   shader->nir_label = nir->info.label ? ralloc_strdup(shader, nir->info.label) : NULL;
++   nir->info.name = shader->nir_name;
++   nir->info.label = shader->nir_label;
+ 
+    ir3_disk_cache_init_shader_key(compiler, shader);
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 429ce53..e2c18b8 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1064,6 +1064,17 @@ struct ir3_shader {
+    /* Danh sach toan cuc cho ir3_shader_mem_stats(). */
+    struct list_head stats_link;
+ 
++   /* IR3_RELEASE_NIR (mac dinh bat): sau khi bien dich bien the, than NIR
++    * duoc giai phong va chi giu ban tuan tu hoa (nir_blob). shader->nir van
++    * la cung con tro (nir_shader_replace tai cho) nhung chi con shader_info;
++    * tao bien the moi thi giai tuan tu hoa lai. Doi bang variants_lock.
++    */
++   void *nir_blob;
++   size_t nir_blob_size;
++   bool nir_released;
++   const nir_shader_compiler_options *nir_options;
++   const char *nir_name, *nir_label;  /* ben vung (cha = shader) */
++
+    cache_key cache_key; /* shader disk-cache key */
+ 
+    /* Bitmask of bits of the shader key used by this shader.  Used to avoid
+@@ -1227,7 +1238,9 @@ struct ir3_shader_mem_stats {
+    uint32_t shaders;          /* ir3_shader dang song */
+    uint32_t variants;         /* bien the (khong tinh binning) */
+    uint32_t binning_variants;
+-   uint32_t shaders_with_nir;
++   uint32_t shaders_with_nir;  /* NIR day du (chua giai phong) */
++   uint32_t nir_released;      /* chi con blob */
++   uint64_t nir_blob_bytes;
+    uint64_t nir_bytes;        /* ralloc_total_size(shader->nir), 0 neu NDEBUG */
+    uint64_t variant_bytes;    /* ralloc_total_size(variant) gom binning */
+    uint64_t bin_bytes;        /* ma may (v->info.size) */
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 1dab78f..00c83d9 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -727,15 +727,16 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+                   ptrans->box.x + ptrans->box.width);
+ 
+ #ifdef _WIN32
+-   /* Thu nghiem bo nho (d3dkmt): FD_D3DKMT_UNMAP_TEX=1 bo map CPU cua BO
+-    * texture sau khi tai len (khong giu bo->map / Lock2 suot doi BO).
++   /* d3dkmt: bo map CPU cua BO texture sau khi tai len (khong giu bo->map /
++    * Lock2 suot doi BO) de tiet kiem khong gian dia chi 32-bit. Mac dinh bat
++    * tu 2026-11-24 (Asphalt 9: 142 MB BO dang map); FD_D3DKMT_UNMAP_TEX=0 tat.
+     */
+    if (ptrans->resource->target != PIPE_BUFFER &&
+        (ptrans->usage & PIPE_MAP_WRITE) &&
+        !(ptrans->usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))) {
+       static int unmap_tex = -1;
+       if (unmap_tex < 0)
+-         unmap_tex = debug_get_bool_option("FD_D3DKMT_UNMAP_TEX", false);
++         unmap_tex = debug_get_bool_option("FD_D3DKMT_UNMAP_TEX", true);
+       if (unmap_tex)
+          fd_bo_unmap(rsc->bo);
+    }
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index e6d142f..265b1d2 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -167,9 +167,10 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+    ir3_shader_mem_stats(&s);
+    const double M = 1.0 / (1024 * 1024);
+    snprintf(buf, size,
+-            "mesa malloc %d/%.2fMB (peak %.2fMB) | ir3 shader %u (nir %u/%.2fMB) "
+-            "variant %u+%ub %.2fMB bin %.2fMB | program %d",
++            "mesa malloc %d/%.2fMB (peak %.2fMB) | ir3 shader %u (nir %u/%.2fMB, "
++            "blob %u/%.2fMB) variant %u+%ub %.2fMB bin %.2fMB | program %d",
+             hn, hb * M, hp * M, s.shaders, s.shaders_with_nir, s.nir_bytes * M,
++            s.nir_released, s.nir_blob_bytes * M,
+             s.variants, s.binning_variants, s.variant_bytes * M,
+             s.bin_bytes * M, p_atomic_read(&ir3_cache_programs));
+ }
+-- 
+2.35.1.windows.2
+

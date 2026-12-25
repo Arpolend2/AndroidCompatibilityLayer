@@ -503,6 +503,22 @@ public final class AuroraThemeIconsTest {
         };
         check(AuroraThemeIcons.replace(plainResources, android.R.drawable.ic_menu_search, original, source) != original,
                 "plain resources replace public platform drawable");
+        Field uiState = megler.NativeUi.class.getDeclaredField("sState");
+        uiState.setAccessible(true);
+        int previousUiState = uiState.getInt(null);
+        try {
+            uiState.setInt(null, 2);
+            check(!megler.NativeUi.enabled(), "Android-only UI mode");
+            boolean reachedNativeIconSource = false;
+            try {
+                AuroraThemeIcons.replace(plainResources, android.R.drawable.ic_menu_search, original);
+            } catch (UnsatisfiedLinkError expected) {
+                reachedNativeIconSource = expected.getMessage().contains("SystemThemeIcons.read");
+            }
+            check(reachedNativeIconSource, "Android-only UI mode tries the system icon source");
+        } finally {
+            uiState.setInt(null, previousUiState);
+        }
         plainResources.addLoaders(loader);
         requested[0] = null;
         check(AuroraThemeIcons.replace(plainResources, android.R.drawable.ic_menu_search, original, source) == original

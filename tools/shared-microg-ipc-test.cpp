@@ -310,7 +310,7 @@ int main(int argc, char **argv)
         bool refuseChannel = false, releaseDuringHandoff = false;
         SharedMicrogProviderObject *providerObject = nullptr;
         SharedMicrogProviderObject object(bus, nullptr, {}, identityDirectory,
-            [&](const QString &sender, const QString &package, int uid, int pid, quint64 id,
+            [&](const QString &sender, const QString &package, const QByteArray &, int uid, int pid, quint64 id,
                 const QDBusUnixFileDescriptor &server, QString *channelError) {
                 ++channelCalls;
                 channelSender = sender;
@@ -334,6 +334,7 @@ int main(int argc, char **argv)
                 return true;
             }, packageResolver);
         providerObject = &object;
+        object.setAndroidRoot(temporary.path());
         check(object.start(&error), "register provider object");
         check(!object.start(&error) && !error.isEmpty(), "reject duplicate object registration");
         {
@@ -383,13 +384,29 @@ int main(int argc, char **argv)
             bus.unregisterObject(QStringLiteral("/test/microg/stream"));
         }
         check(readSharedMicrogProvider(request(other), &provider, &error) &&
-              provider == QLatin1String("none"), "default provider is none");
+              provider == QLatin1String("none"), "missing microg reports none");
+        const QString testApk = QDir(temporary.path()).filePath(QStringLiteral("microg.apk"));
+        QSettings settings;
+        settings.setValue(QStringLiteral("googleServices/gmsApkPath"), testApk);
+        settings.sync();
+        check(readSharedMicrogProvider(request(other), &provider, &error) &&
+              provider == QLatin1String("none"), "missing selected APK reports none");
+        QFile apk(testApk);
+        check(apk.open(QIODevice::WriteOnly), "create selected APK");
+        apk.close();
         setProvider(QStringLiteral("microg"));
         check(readSharedMicrogProvider(request(other), &provider, &error) &&
               provider == QLatin1String("microg"), "read microg from manager settings");
         setProvider(QStringLiteral("none"));
         check(readSharedMicrogProvider(request(other), &provider, &error) &&
-              provider == QLatin1String("none"), "read updated provider");
+              provider == QLatin1String("microg"), "legacy none selects microg");
+        check(QFile::remove(testApk), "remove selected APK");
+        check(readSharedMicrogProvider(request(other), &provider, &error) &&
+              provider == QLatin1String("none"), "removed APK reports none");
+        check(apk.open(QIODevice::WriteOnly), "restore selected APK");
+        apk.close();
+        check(readSharedMicrogProvider(request(other), &provider, &error) &&
+              provider == QLatin1String("microg"), "restored APK reports microg");
         setProvider(QStringLiteral("invalid"));
         check(!readSharedMicrogProvider(request(other), &provider, &error) && !error.isEmpty(),
               "unknown provider returns an error");
@@ -446,20 +463,16 @@ int main(int argc, char **argv)
               !secondCaller.isError() && secondCaller.value().at(2) == resolved.value().at(2) &&
               secondCaller.value().at(3) != resolved.value().at(3),
               "UID is per package and virtual PID is per sender");
-        setProvider(QStringLiteral("none"));
-        QDBusPendingReply<QDBusUnixFileDescriptor> disabledChannel(waitFor(openChannel(other2)));
-        check(disabledChannel.isError() && disabledChannel.error().type() == QDBusError::AccessDenied &&
-              channelCalls == 0, "disabled provider cannot open a channel");
         setProvider(QStringLiteral("invalid"));
         QDBusPendingReply<QDBusUnixFileDescriptor> invalidProviderChannel(waitFor(openChannel(other2)));
         check(invalidProviderChannel.isError() && channelCalls == 0,
               "invalid provider setting cannot open a channel");
         setProvider(QStringLiteral("microg"));
         identity.delayMs = 100;
-        identity.onIdentify = []() { setProvider(QStringLiteral("none")); };
+        identity.onIdentify = []() { setProvider(QStringLiteral("invalid")); };
         QDBusPendingReply<QDBusUnixFileDescriptor> switchedProvider(waitFor(openChannel(other2)));
-        check(switchedProvider.isError() && switchedProvider.error().type() == QDBusError::AccessDenied &&
-              channelCalls == 0, "provider is checked after asynchronous identification");
+        check(switchedProvider.isError() && channelCalls == 0,
+              "provider is checked after asynchronous identification");
         identity.onIdentify = {};
         identity.delayMs = 0;
         setProvider(QStringLiteral("microg"));
@@ -530,7 +543,7 @@ int main(int argc, char **argv)
         QDBusUnixFileDescriptor otherReceived = otherOpened.value();
         const int otherClientFd = takeSharedMicrogStream(&otherReceived, &error);
         check(otherClientFd >= 0 && serverFd >= 0, "receive second caller channel");
-        setProvider(QStringLiteral("none"));
+        setProvider(QStringLiteral("invalid"));
         object.refreshProviderSetting();
         check(::read(clientFd, &byte, 1) == 0 && ::read(otherClientFd, &byte, 1) == 0,
               "manager setting change revokes all active channels");
@@ -569,6 +582,20 @@ int main(int argc, char **argv)
         received = reopened.value();
         clientFd = takeSharedMicrogStream(&received, &error);
         check(clientFd >= 0, "receive channel for disconnect test");
+        check(QFile::remove(testApk), "remove APK while channel is open");
+        object.refreshProviderSetting();
+        check(::read(clientFd, &byte, 1) == 0, "removing APK revokes active channel");
+        ::close(clientFd);
+        ::close(serverFd);
+        QDBusPendingReply<QDBusUnixFileDescriptor> absentChannel(waitFor(openChannel(other2)));
+        check(absentChannel.isError(), "missing APK cannot open a channel");
+        check(apk.open(QIODevice::WriteOnly), "restore APK after channel revocation");
+        apk.close();
+        reopened = QDBusPendingReply<QDBusUnixFileDescriptor>(waitFor(openChannel(other2)));
+        check(!reopened.isError(), "restored APK allows a channel");
+        received = reopened.value();
+        clientFd = takeSharedMicrogStream(&received, &error);
+        check(clientFd >= 0, "receive restored channel for disconnect test");
         QDBusServiceWatcher *senderWatcher = object.findChild<QDBusServiceWatcher *>();
         check(senderWatcher && senderWatcher->watchedServices().contains(other2.baseService()),
               "resolved caller is watched");
@@ -580,7 +607,7 @@ int main(int argc, char **argv)
             QObject::connect(senderWatcher, &QDBusServiceWatcher::serviceUnregistered, &loop,
                              [&loop, disconnectedSender](const QString &name) {
                 if (name == disconnectedSender) loop.quit();
-            }, packageResolver);
+            });
             QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
             timeout.start(3000);
             QDBusConnection::disconnectFromBus(QStringLiteral("microg-test-other2"));
@@ -727,7 +754,7 @@ int main(int argc, char **argv)
         setProvider(QStringLiteral("microg"));
         {
             SharedMicrogProviderObject object(bus, nullptr, {}, identityDirectory,
-                [&serverFd](const QString &, const QString &, int, int, quint64,
+                [&serverFd](const QString &, const QString &, const QByteArray &, int, int, quint64,
                             const QDBusUnixFileDescriptor &server, QString *channelError) {
                     serverFd = ::fcntl(server.fileDescriptor(), F_DUPFD_CLOEXEC, 0);
                     if (serverFd >= 0) return true;

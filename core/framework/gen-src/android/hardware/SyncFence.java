@@ -4,7 +4,7 @@ package android.hardware;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SyncFence implements java.lang.AutoCloseable, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.hardware.SyncFence.class);
     public static final long SIGNAL_TIME_INVALID = -1L;
     public static final long SIGNAL_TIME_PENDING = 9223372036854775807L;
     public SyncFence(long p0) {}
@@ -21,6 +21,6 @@ public final class SyncFence implements java.lang.AutoCloseable, android.os.Parc
     public long getNativeFence() { return (meglerProps.get("NativeFence") instanceof Long ? (Long) meglerProps.get("NativeFence") : 0L); }
     public long getSignalTime() { return (meglerProps.get("SignalTime") instanceof Long ? (Long) meglerProps.get("SignalTime") : 0L); }
     public boolean isValid() { return (meglerProps.get("Valid") instanceof Boolean ? (Boolean) meglerProps.get("Valid") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SyncFence() { this((long) 0L); }
 }

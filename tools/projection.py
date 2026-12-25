@@ -1,5 +1,6 @@
 r"""The phone's screen, and taps on it, through the WP8.1 projection client (MyProjectionClient.exe) running on this PC.
 
+    python tools/projection.py look OUT.png            the client area as the screen shows it, with no input and no focus change (use this)
     python tools/projection.py shot OUT.png            the client area (the phone's screen) as a PNG; says if it is dark
     python tools/projection.py tap X Y [--post]        a tap at X, Y of that picture (SendInput; --post: window messages)
     python tools/projection.py swipe X1 Y1 X2 Y2 [MS]  a drag from one point to another over MS milliseconds (default 300)
@@ -66,6 +67,21 @@ def to_foreground(hwnd):
     time.sleep(0.15)
 
 
+def look(path):
+    """The client area as the screen shows it now, without bringing the window forward or sending any input: the owner
+    keeps the projection window on top of his own, and his mouse and keyboard stay his (no Alt press, no focus change)."""
+    from PIL import ImageGrab
+    hwnd, _ = find_window()
+    if user32.IsIconic(hwnd):
+        sys.exit("the projection window is minimized: nothing to look at")
+    ox, oy = client_origin(hwnd)
+    cw, ch = client_size(hwnd)
+    picture = ImageGrab.grab(bbox=(ox, oy, ox + cw, oy + ch), all_screens=True)
+    picture.save(path)
+    dark = picture.crop((4, 4, cw - 4, ch - 4)).convert("L").getextrema()[1] < 16
+    print(f"{path}: {cw}x{ch}" + (" (dark: the phone's screen is off, or the window is covered)" if dark else ""))
+
+
 def shot(path):
     """The client area as the screen shows it, the window brought forward first: PrintWindow gives black, as the
     client draws with Direct2D."""
@@ -121,7 +137,9 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
         sys.exit(__doc__)
-    if a[0] == "shot":
+    if a[0] == "look":
+        look(a[1])
+    elif a[0] == "shot":
         shot(a[1])
     elif a[0] == "tap":
         tap(float(a[1]), float(a[2]), post="--post" in a)

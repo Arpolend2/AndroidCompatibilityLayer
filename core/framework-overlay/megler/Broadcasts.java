@@ -19,8 +19,18 @@
 // for it heard nothing until the network changed, which under Megler is never. Asphalt 9 registers one in its activity's
 // onResume and tells its native code the connection's type from that receiver's onReceive and from nowhere else: its native
 // code, never told, took the phone to have no network, never opened a socket, and said "no network" over a loading screen that
-// stood still (package 275), while the game's Java side, which asks ConnectivityManager, reached its server. The intent and
-// Wi-Fi association broadcast now follow the known default bearer, without treating validation as a change of identity.
+// stood still (package 275), while the game's Java side, which asks ConnectivityManager, reached its server. The intent says
+// what ConnectivityManager says, with the extras Android's has: the network there is, or with none the one that went and no
+// connectivity (megler.Connectivity, which also sends it when the network changes: to the receivers registered while the app
+// runs, and to the manifest's only for an app that targets Android 6 or older, as Android 7 sends it -- sendSystem). And the
+// Wi-Fi's state likewise:
+// WIFI_STATE_CHANGED_ACTION, sticky on Android, as WifiManager says it is. Android's own Settings (AOSP 9) learns whether the
+// Wi-Fi is on from it alone (settingslib's WifiStatusTracker), and said "Off" under Wi-Fi beside a switch that was on. And
+// the Wi-Fi network's, NETWORK_STATE_CHANGED_ACTION, which Android 9's Wi-Fi service sends sticky with the network's
+// NetworkInfo alone (WifiStateMachine.sendNetworkStateChangeBroadcast): Settings learns from it whether the Wi-Fi is
+// connected, and so whether to show the network's name, and said "Not connected" under Wi-Fi. And the jack's,
+// ACTION_HEADSET_PLUG, which Android's audio service keeps sticky with whether headphones are in it (megler.AudioOutput, which
+// sends it again when they come or go): an app that registers for it hears at once what is plugged in.
 //
 // And it differs in who receives a broadcast (send). An intent that names a component goes to that component alone, as on
 // Android: not to the receivers registered at run time, not to the manifest's receivers whose filters list its action.
@@ -46,6 +56,8 @@
 // And each receiver hears a broadcast with a PendingResult of its own, which says who sent it (Android 14's getSentFromUid
 // and getSentFromPackage) where the sender's options share its identity (BroadcastOptions.setShareIdentityEnabled):
 // Messenger's own receivers refuse a broadcast of its own that comes from no one (sharedSender).
+// And a receiver an isolated split declares is made by the split's class loader and given the split's context (megler.Splits).
+//
 // Everything else is the original's, unchanged.
 package megler;
 
@@ -64,7 +76,8 @@ public final class Broadcasts {
     private static final ArrayList<Object[]> sReceivers = new ArrayList<>();
     /** The sticky broadcasts Megler keeps, as Android keeps them: one intent for each, the last that was sent. */
     private static final String[] STICKY = { Intent.ACTION_BATTERY_CHANGED, ConnectivityManager.CONNECTIVITY_ACTION,
-            WifiManager.NETWORK_STATE_CHANGED_ACTION, WifiManager.WIFI_STATE_CHANGED_ACTION };
+            WifiManager.NETWORK_STATE_CHANGED_ACTION, WifiManager.WIFI_STATE_CHANGED_ACTION,
+            android.media.AudioManager.ACTION_HEADSET_PLUG };
     private static volatile int sLastConnectedType = ConnectivityManager.TYPE_NONE;
     private static boolean sReportedNetworkChange;
     private Broadcasts() {}
@@ -91,6 +104,7 @@ public final class Broadcasts {
             final Intent b = action.equals(Intent.ACTION_BATTERY_CHANGED) ? battery()
                     : action.equals(ConnectivityManager.CONNECTIVITY_ACTION) ? connectivity()
                     : action.equals(WifiManager.WIFI_STATE_CHANGED_ACTION) ? wifiState(context)
+                    : action.equals(android.media.AudioManager.ACTION_HEADSET_PLUG) ? AudioOutput.headsetPlug()
                     : wifiNetwork(ConnectivityManager.meglerNetworkInfo(NetworkNative.snapshot(), ConnectivityManager.TYPE_NONE));
             /* A sticky broadcast reaches the receiver it was registered with as any broadcast does: later, on its thread, if it is still registered then. Each the filter takes; the first is the value. */
             if (r != null) {
@@ -257,6 +271,17 @@ public final class Broadcasts {
         AppRunner.backgroundWorkChanged();
     }
     public static void send(Context from, Intent i) { send(from, i, null, null, false, null); }
+    /**
+     * A broadcast of the system's own, as Android sends it to an app: to its receivers registered while it runs, and to its
+     * manifest's only while it targets an Android older than `manifestBelow` -- 24 for CONNECTIVITY_ACTION (Android 7 sends
+     * it to no manifest's receiver of an app that targets 7 or later), 26 for an implicit broadcast that Android 8 keeps from
+     * the manifests. Not before the app has its Application: no receiver of it is registered then.
+     */
+    public static void sendSystem(Intent i, int manifestBelow) {
+        Context app = AppRunner.application();
+        if (app != null) deliver(app, i,
+                targets(app, i, null, null, false, false, true, false, false, Manifest.targetSdk < manifestBelow), null);
+    }
     /** To the receivers that hold `permission`. */
     public static void send(Context from, Intent i, String permission) { send(from, i, permission, null, false, null); }
     /** To the receivers that hold `permission`, with the sender's options (BroadcastOptions.toBundle, or null). */
@@ -278,7 +303,19 @@ public final class Broadcasts {
         if (MicroG.send(from, i)) return;
         // And one of the implicit broadcasts Google's system configuration lets through (CHECKIN_COMPLETE) to its receivers too.
         MicroG.sendImplicit(from, i);
-        ArrayList<Object[]> targets = targets(from, i, permission, also, holdsAlso);
+        // The Play Store's word to another app of the feature modules that app asked it for goes to that app (megler.PlaySplits).
+        if (PlaySplits.broadcast(i)) return;
+        if (Ipc.hasClientTarget(i)) {
+            if (permission != null || also != null || options != null)
+                throw new UnsupportedOperationException("IPC broadcasts do not support permission filters or sender options across runtime versions.");
+            if (Ipc.deliverToClient(i, permission, also, holdsAlso)) return;
+            throw new IllegalStateException("IPC broadcast target disconnected.");
+        }
+        deliver(from, i, targets(from, i, permission, also, holdsAlso), options);
+    }
+    /** `i` to each of `targets` on its thread (the main thread for one that gave none), with the sender's options. */
+    private static void deliver(Context from, Intent i, ArrayList<Object[]> targets, Bundle options) {
+        Handler main = new Handler(Looper.getMainLooper());
         final Object[] sender = sharedSender(from, options);
         deliverTargets(i, targets, sender, null);
     }
@@ -401,6 +438,8 @@ public final class Broadcasts {
         rejectSharedOrdered(i);
         final Context ctx = AppRunner.application() != null ? AppRunner.application() : from;
         ArrayList<Object[]> targets;
+        if (Ipc.hasClientTarget(i))
+            throw new UnsupportedOperationException("IPC ordered broadcasts are not supported.");
         if (MicroG.send(from, i)) targets = new ArrayList<>();
         else {
             MicroG.sendImplicit(from, i);
@@ -555,12 +594,17 @@ public final class Broadcasts {
                 for (Object[] e : sReceivers) {
                     IntentFilter filter = (IntentFilter) e[1];
                     if (filter == null || !filter.hasAction(i.getAction()) || !allowed((Context) e[2], permission, also, holdsAlso)) continue;
-                    if (actionOnly) {
+                    if (exportedOnly) {
                         ReceiverAccess access = (ReceiverAccess) e[4];
                         if ((access.flags & Context.RECEIVER_NOT_EXPORTED) != 0 ||
                                 access.permission != null && !access.permission.isEmpty()) continue;
-                        if ((access.flags & Context.RECEIVER_EXPORTED) == 0)
-                            throw new UnsupportedOperationException("Shared microG dynamic receiver export status is unknown.");
+                        if ((access.flags & Context.RECEIVER_EXPORTED) == 0) {
+                            if (actionOnly)
+                                throw new UnsupportedOperationException("Shared microG dynamic receiver export status is unknown.");
+                            continue;
+                        }
+                    }
+                    if (actionOnly) {
                         if (filter.countDataSchemes() != 0 || filter.countDataTypes() != 0) continue;
                         if (filter.meglerHasComplexDataConstraints())
                             throw new UnsupportedOperationException("Shared microG dynamic receiver data constraints are unsupported.");
@@ -581,9 +625,10 @@ public final class Broadcasts {
             // empty name is the app's own (Play Store's AccountRemovedBroadcastReceiver says
             // ""). GmsCore's components of its other processes (persistent, ui: nearly all
             // of them) run in its one process here, as in every client that hosts it
-            // (megler.MicroG).
+            // (megler.MicroG). The app's own process is the one of the activity it was started for (megler.Processes.own): the
+            // Google app's ":googleapp", whose receivers are dispatched there, and those of the package's own are not.
             String process = Manifest.processOf(c);
-            if (!process.equals(ctx.getPackageName()) && !GooglePackages.GMS.equals(ctx.getPackageName())) {
+            if (!process.equals(Processes.own()) && !GooglePackages.GMS.equals(ctx.getPackageName())) {
                 android.util.Log.i("Megler", "receiver " + c.name + " belongs to process " + c.process + "; not dispatched in the main process");
                 continue;
             }
@@ -659,5 +704,19 @@ public final class Broadcasts {
         ArrayList<Object[]> targets = targets(context, intent, permission, also, holdsAlso, true, true, false, trustedFcm);
         final Object[] sender = uid == -1 ? null : new Object[] { uid, packageName };
         deliverTargets(intent, targets, sender, completion);
+    }
+
+    static void sendFromIpc(Intent intent, String permission, String also, boolean holdsAlso) {
+        String ownPackage = Native.packageName();
+        if (intent == null || permission != null && permission.length() > 4096 ||
+                also != null && also.length() > 4096 ||
+                intent.getPackage() != null && !ownPackage.equals(intent.getPackage()) ||
+                intent.getComponent() != null && !ownPackage.equals(intent.getComponent().getPackageName()) ||
+                intent.getPackage() == null && intent.getComponent() == null ||
+                SharedMicrogProtectedBroadcasts.contains(intent.getAction()))
+            throw new SecurityException("Invalid IPC broadcast target or protected action.");
+        Context context = AppRunner.application();
+        if (context == null) throw new IllegalStateException("IPC broadcast Application is unavailable.");
+        deliverTargets(intent, targets(context, intent, permission, also, holdsAlso, true, true, false), null, null);
     }
 }

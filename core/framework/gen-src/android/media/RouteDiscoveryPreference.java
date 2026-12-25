@@ -4,7 +4,7 @@ package android.media;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RouteDiscoveryPreference implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.RouteDiscoveryPreference.class);
     public static android.media.RouteDiscoveryPreference EMPTY;
     public int describeContents() { return 0; }
     public void dump(java.io.PrintWriter p0, java.lang.String p1) {}
@@ -14,7 +14,7 @@ public final class RouteDiscoveryPreference implements android.os.Parcelable {
     public java.util.List getPreferredFeatures() { return (meglerProps.get("PreferredFeatures") != null ? (java.util.List) meglerProps.get("PreferredFeatures") : new java.util.ArrayList()); }
     public boolean shouldPerformActiveScan() { return false; }
     public boolean shouldRemoveDuplicates() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RouteDiscoveryPreference() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

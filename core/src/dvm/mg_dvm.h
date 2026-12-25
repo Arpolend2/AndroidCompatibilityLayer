@@ -58,6 +58,11 @@ bool mg_dvm_start(const char *const *boot, int nboot);
  */
 bool mg_dvm_start_android(const char *root);
 /*
+ * What the JIT has done so far (mg_dvm_jit.c): methods compiled in this run, and those whose code it took from its caches
+ * of earlier runs, the framework's and the app's (mg_dvm_jit_cache.c, docs/JIT.md "Kept between runs").
+ */
+void mg_dvm_jit_counts(u32 *compiled, u32 *from_framework, u32 *from_app);
+/*
  * The framework's methods that are signatures alone (tools/list-stubs.py: "<class> <name> <descriptor>" a line, sorted),
  * read from `path` before the framework's classes are linked: each is marked as it is linked, and its first call is said
  * in the log ("api: ... is a stub here"), so that what an app needs of Android 14 that Megler does not do shows. False
@@ -76,6 +81,17 @@ bool mg_dvm_stubs_load(const char *path);
 void mg_dvm_app_follows(void);
 void mg_dvm_set_app_loader(mg_jobj *loader);
 /*
+ * A string constant of the app's DEX files given to its code as another: `from_to` is "<old>=<new>", both of printable
+ * ASCII, `why` what asks for it in the log ("the flag string-swap-...", a compatibility profile). A constant that is `old`
+ * exactly, in a DEX file of the app's own (not the boot class path's or the framework's), is `new` from its first use on,
+ * in Megler's runtime (mg_dvm_const_string) and in ART's class linker (artvm/mg_artvm.c, patch-art.py "swaphelpers"); the
+ * APK and its DEX files are not touched. The first time each is given, the log says so. At most 4; false for one refused.
+ * Before the app's code first runs (under ART, before ART starts).
+ */
+bool mg_dvm_string_swap_add(const char *from_to, const char *why);
+/* The i-th swap so far (from 0): its old text, new text and why; false past the last. */
+bool mg_dvm_string_swap_at(int i, const char **from, const char **to, const char **why);
+/*
  * Says that a file whose classes are on the class path already is known to
  * the app under this (guest) path: when one of the app's class loaders opens
  * it (dalvik.system.DexFile), nothing is read again. A file the app opens
@@ -86,7 +102,6 @@ void mg_dvm_dex_source_added(const char *guest_path);
 bool mg_dvm_register_isolated_apk(int index, const char *guest_path, const char *host_path, bool feature, int parent);
 bool mg_dvm_isolated_apk_loaded(int index, mg_jobj *loader);
 int mg_dvm_library_scope(int class_scope);
-
 /* Whether libcore's own native libraries are loaded (mg_dvm_start_android loads them where they are and can run). */
 bool mg_dvm_libcore_natives(void);
 /*
@@ -97,7 +112,12 @@ bool mg_dvm_libcore_natives(void);
  * not be loaded, or on a host that cannot run it.
  */
 bool mg_dvm_load_library(const char *name_or_path);
-/* As above, with the failure reason returned for a native-only JNI caller. */
+/*
+ * The same, with no runtime needed, and the reason it could not be loaded, in ART's words, in `why` (as
+ * Runtime.nativeLoad answers it, for the UnsatisfiedLinkError): what System.load and System.loadLibrary come to in the
+ * Unity driver's JNI (jni/mg_jni_android.c), whose Java is the layer's own. A library whose JNI_OnLoad has run for one of
+ * these is not given it again.
+ */
 bool mg_dvm_load_app_library(const char *name_or_path, char *why, size_t why_size);
 bool mg_dvm_running(void);
 
@@ -111,8 +131,14 @@ bool mg_dvm_running(void);
 bool mg_dvm_add_dex(const void *data, size_t size, const char *label);
 /* The same for a .dex file read whole. */
 bool mg_dvm_add_dex_file(const char *path);
-/* Add an app class-path library and retain its bytes for the app's process scopes. */
+/* The same for a shared library's .dex file the app has on its class path (android.test.base), which the class scopes of the
+   app's other processes then have too (mg_dvm_add_app_libraries_scope). */
 bool mg_dvm_add_app_library_file(const char *path);
+/* While on, a DEX file added gives its interfaces the place of earlier ones of their names that declare no method (Megler's
+   generated stand-ins), and its classes that are not abstract the place of earlier abstract ones with no instance field,
+   where those are not linked yet: for an app of the platform's own, whose Android 9 framework's interfaces and hidden
+   classes Megler's framework has empty (mg_dvm_class.c). */
+void mg_dvm_fill_empty_interfaces(bool on);
 /* Every classesN.dex of an APK or a jar (mg_dvm_apk.c; needs zip/mg_zip.c). Returns how many were added. */
 int mg_dvm_add_apk(const char *path);
 
@@ -202,10 +228,13 @@ typedef struct mg_dvm_gc_result {
     u64 conservative, conservative_bytes;    /* reached first through a conservative root: a stack or a frame's register */
     u64 freed_objects, freed_bytes;
     u32 cleared, enqueued, to_finalize;      /* references cleared, of them enqueued; objects found to finalize */
-    u32 threads_stopped, threads_held;       /* of them, held where they waited in a safe region, no signal sent (mg_dvm_gc_blocking) */
+    u32 threads_stopped;
+    u32 threads_held;                       /* threads held in a safe wait without a stop signal */
     u32 markers, sweepers;                   /* threads that marked at once, at the most; that swept */
     u64 stop_ns, mark_ns, sweep_ns;
     u64 to_stop_ns, resume_ns;               /* of stop_ns: from the first ask to the last thread stopped; of mark_ns: the resume */
+    u64 locks_ns;                            /* before the stop, the wait for the runtime's locks (the app running) */
+    u64 frozen_ns;                           /* of the time stopped, what Windows kept the app suspended (mg_dvm_gc_app_frozen) */
     u64 roots_ns, stacks_ns;                 /* of the mark: the exact roots, and the conservative scan of the stacks */
     u64 classes_ns, strings_ns, jni_ns;      /* of the exact roots: the classes', the interned strings', the JNI layer's */
     u32 classes, strings, jni_roots;         /* how many of each were read */
@@ -215,6 +244,7 @@ typedef struct mg_dvm_gc_result {
     u32 arenas_released;                     /* the heap's arenas left empty and given back to the host after the sweep */
     char makers[200];                        /* the threads that made the most since the last collection, and what: "\"GLThread 1\" 30.1 MB, ..." */
     char not_collected[120];                 /* why, when nothing was collected */
+    char compacted[600];                     /* the line of the compaction that followed it, if one did ("" none) */
 } mg_dvm_gc_result;
 /* A collection that marks only: what is reachable, counted, nothing freed. False when not every thread could be stopped. */
 bool mg_dvm_gc_census(mg_dvm_gc_result *out);
@@ -241,10 +271,28 @@ void mg_dvm_gc_set_address_probe(u64 (*free_bytes)(void));
  * millisecond, as a phone's busy cores leave it (0: not so). A collection that falls behind takes its markers off it.
  */
 void mg_dvm_gc_set_marker_pace(u32 pace);
+/*
+ * For the tests, the stops of a collection (mg_dvm_gc.c, "the stop's watch"): a call made by each helper thread woken for
+ * a round before it joins it, and one made by the collecting thread with the threads stopped (`stop`: 0 a collection that
+ * stops the app while it marks, 1 and 2 the stops of one alongside the app) -- where a test takes a lock that a stopped
+ * thread holds; after how many looks of the watch that find nothing moved a stop is given up (0: as built, 20 looks,
+ * 5 s); and how many stops have been given up so far.
+ */
+void mg_dvm_gc_set_helper_wakes(void (*fn)(void));
+void mg_dvm_gc_set_in_stop(void (*fn)(int stop));
+void mg_dvm_gc_set_stop_watch(u32 ticks);
+u32 mg_dvm_gc_stops_given_up(void);
+/*
+ * Windows suspends the app (frozen: true) or resumes it (false), as the shell tells the core (mg_api.c): a stop's clock goes
+ * on meanwhile, and the collector says that time apart and does not count it as its own.
+ */
+void mg_dvm_gc_app_frozen(bool frozen);
 /* Native memory an object keeps alive (VMRuntime.registerNativeAllocation, a bitmap's pixels): it counts toward the next collection. */
 void mg_dvm_gc_native(i64 bytes);
 /* Collections made so far and the time they took, for the frame meter. */
 void mg_dvm_gc_totals(u64 *collections, u64 *pause_ns);
+/* The collections that marked alongside the app so far (tests). */
+u64 mg_dvm_gc_alongside_count(void);
 /* Whether a collection is under way now (the world stopped, or the heap being swept): for the main thread's sampler. */
 bool mg_dvm_gc_busy(void);
 /*
@@ -254,14 +302,66 @@ bool mg_dvm_gc_busy(void);
  */
 void mg_dvm_gc_set_alongside(bool on);
 void mg_dvm_gc_alongside_wait(void);
+/*
+ * What the stops of the collections alongside the app took, part by part, summed over every one since the start (the
+ * collection's line in the log says them for each): for the tests' measurements, which take the difference of two reads.
+ */
+typedef struct mg_dvm_gc_stops {
+    u32 collections;
+    u64 first_ns, second_ns;                 /* the two stops (what Windows froze of them not counted) */
+    u64 first_most_ns, second_most_ns;       /* the longest of each since the last call (not summed) */
+    u64 first_roots_ns, second_roots_ns;     /* the classes' statics and the interned strings at the first, the classes' at the second */
+    u64 stacks_ns;                           /* the stacks' scans at both */
+    u64 written_ns, written_pages;           /* at the second: the marked objects on the pages written meanwhile, and the pages */
+    u64 references_ns;                       /* at the second: the references decided about */
+    u64 alongside_roots_ns;                  /* between them, the app running: the classes and strings read (and what they reach marked) */
+    u64 precleaned_pages, preclean_ns;       /* the written pages looked at again before the second stop, the app running */
+    u32 preclean_passes;
+    u64 references_ahead;                    /* references decided about before the second stop, the app running */
+} mg_dvm_gc_stops;
+void mg_dvm_gc_stops_sum(mg_dvm_gc_stops *out);
+/*
+ * For the tests: whether the classes' statics and the interned strings are read alongside the app instead of at the first
+ * stop, and whether the pages written while it marks are looked at again, and the references found decided about, before
+ * the second stop (-1 as the flags gc-roots-at-stop and no-gc-preclean say, 0 not, 1 so).
+ */
+void mg_dvm_gc_set_stop_ways(int roots_alongside, int preclean);
+/* How long the calling thread has waited so far for collections alongside the app to end (an allocation that made too much). */
+u64 mg_dvm_gc_waited_self(void);
 /* The calling thread is the app's main thread (megler.Native.mainStarted): it waits for a collection alongside the app later. */
 void mg_dvm_gc_main_thread(void);
 /* Where objects were made since the last call, sampled every 256 KB each thread makes: a line in the log, and the samples forgotten. */
 void mg_dvm_made_say(void);
+/*
+ * The threads Java started since the last call (Thread.start): how many, how long from start() to their run(), and the
+ * slowest's steps and what held it up -- a line in the log ("threads: ... started by Java"), nothing when none started.
+ */
+void mg_dvm_thread_starts_say(void);
 /* Bytes of the objects in the heap now (live since the last collection, and what was made after it). */
 u64 mg_dvm_live_bytes(void);
 /* Returns once the objects found to finalize so far have been finalized (Runtime.runFinalization), or after ten seconds. */
 void mg_dvm_gc_run_finalization(void);
+/*
+ * The compaction after a collection's sweep (mg_dvm_gc.c, "the compaction"): 0 never; 1 where it pays (arenas less than
+ * half in use, four or more of them, at most every 10 s; more readily short of addresses); 2 after every collection, every
+ * arena below 95% in use (the tests); 3 as 1 but only short of addresses (a 32-bit process with under 256 MB of them free:
+ * the default). Until set, MEGLER_GC_COMPACT (0 to 3), else the flags compact-gc (1) and no-compact-gc (0), else the
+ * default. And what the last one did.
+ */
+void mg_dvm_gc_set_compact(int mode);
+int mg_dvm_gc_compact_mode(void);
+typedef struct mg_dvm_gc_compaction {
+    u32 count;                               /* compactions so far that moved anything */
+    u64 objects, bytes;                      /* the last one's: moved */
+    u32 arenas, blocks;                      /* arenas chosen to be emptied; blocks objects moved out of */
+    u32 pinned_blocks, kept;                 /* blocks that stayed (something held an object of theirs), objects that stayed */
+    u32 hashes;                              /* identity hashes kept for moved objects, in all */
+    u32 arenas_before, arenas_after, released;
+    u64 stop_ns, references_ns;              /* the world stopped; of it, the references rewritten */
+} mg_dvm_gc_compaction;
+void mg_dvm_gc_last_compaction(mg_dvm_gc_compaction *out);
+/* How many compactions have moved anything, and the bytes they moved in all: for the memory line, read without a lock. */
+void mg_dvm_gc_compacted(u32 *count, u64 *bytes);
 
 /* ------------------------------------------------------------ diagnostics */
 
@@ -283,12 +383,23 @@ u64 mg_dvm_executed_all(void);
  * address -- and the most any one thread's host stack has been seen to use.
  */
 void mg_dvm_thread_census(u32 *threads, u32 *attached, u64 *frame_bytes, u64 *c_reserved, u64 *c_peak);
+/*
+ * Each of the runtime's threads by its name (its java.lang.Thread's, quoted, or "thread <id>"), and whether native code
+ * attached it: `fn` is called under the runtime's lock, and must take no lock of its own nor call the runtime.
+ */
+void mg_dvm_thread_names(void (*fn)(const char *name, bool attached, void *user), void *user);
 /* The runtime's frame stacks: the bytes their segments reserve, the bytes of it committed, and the most any thread's frames take now. */
 void mg_dvm_frame_census(u64 *reserved, u64 *committed, u64 *deepest);
 typedef struct mg_dvm_costs {
     u64 executed, waited_ns, native_ns, natives, alloc_ns, allocs, blocked_ns;
 } mg_dvm_costs;
 void mg_dvm_thread_costs(mg_dvm_costs *out);
+/*
+ * For the processor's profile (run/mg_cpu.c): the calling thread, where it is one of the runtime's, is in the shell's drawing
+ * from mg_dvm_drawing_begins to mg_dvm_drawing_ends (drivers/mg_java_gfx.c), which puts back what it did before.
+ */
+int mg_dvm_drawing_begins(void);
+void mg_dvm_drawing_ends(int was);
 
 /* 0: quiet. 1: classes linked and initialised, natives bound, exceptions thrown. 2: every call. 3: every instruction. */
 void mg_dvm_set_trace(int level);
@@ -325,7 +436,8 @@ typedef struct mg_dvm_stats {
        vtables, the DEX files' own tables (each index's cache), and names (interned, and the lazily viewed files' pools). */
     u64 meta_classes, meta_methods, meta_fields, meta_vtables, meta_dex, meta_names;
     u64 meta_pools;                    /* the class names of DEX files registered and not viewed yet, copied */
-    u64 meta_dex_caches;               /* of meta_dex, the caches' tables and pages */
+    u64 meta_dex_caches;               /* of meta_dex, the caches of what each index resolved to (their tables and pages) */
+    u32 meta_chunks, meta_chunks_fitted; /* the runtime's own chunks of 1 MB its tables are laid in (mg_dvm_dex.c), and those in the smaller free stretches */
     u32 strings_interned;
 } mg_dvm_stats;
 void mg_dvm_get_stats(mg_dvm_stats *out);

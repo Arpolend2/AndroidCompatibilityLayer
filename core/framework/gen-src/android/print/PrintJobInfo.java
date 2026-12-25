@@ -4,7 +4,7 @@ package android.print;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PrintJobInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.print.PrintJobInfo.class);
     public static final int STATE_ANY = -1;
     public static final int STATE_ANY_ACTIVE = -3;
     public static final int STATE_ANY_SCHEDULED = -4;
@@ -57,7 +57,7 @@ public final class PrintJobInfo implements android.os.Parcelable {
     public void setStatus(java.lang.CharSequence p0) { meglerProps.put("Status", p0); }
     public void setTag(java.lang.String p0) { meglerProps.put("Tag", p0); }
     public boolean shouldStayAwake() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder(android.print.PrintJobInfo p0) {}

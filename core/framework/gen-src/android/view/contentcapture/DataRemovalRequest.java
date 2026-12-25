@@ -4,13 +4,13 @@ package android.view.contentcapture;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DataRemovalRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.contentcapture.DataRemovalRequest.class);
     public static final int FLAG_IS_PREFIX = 1;
     public int describeContents() { return 0; }
     public java.util.List getLocusIdRequests() { return (meglerProps.get("LocusIdRequests") != null ? (java.util.List) meglerProps.get("LocusIdRequests") : new java.util.ArrayList()); }
     public java.lang.String getPackageName() { return (java.lang.String) meglerProps.get("PackageName"); }
     public boolean isForEverything() { return (meglerProps.get("ForEverything") instanceof Boolean ? (Boolean) meglerProps.get("ForEverything") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected DataRemovalRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

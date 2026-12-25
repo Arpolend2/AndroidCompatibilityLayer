@@ -219,7 +219,12 @@ const std::vector<std::wstring>& names() {
     static const std::vector<std::wstring> list = {L"megler.log",          L"megler.prev.log",           L"megler.prev2.log",
                                                    L"megler-boot.txt",     L"megler-selftest.log",       L"megler-selftest-steps.log",
                                                    L"megler-probe.log",    L"settings.ini",              L"flags-from-pictures.txt",
-                                                   L"storage-in-shared.txt", L"install-refusal.txt"};
+                                                   L"storage-in-shared.txt", L"install-refusal.txt", L"fdkmt.log",
+                                                   L"fd_egl_share.log",    L"fdkmt_hang_1.bin",          L"fdkmt_hang_2.bin",
+                                                   L"fdkmt-steps.txt",     L"fdkmt-steps.prev.txt",      L"fdkmt-submit-1.bin",
+                                                   L"fdkmt-submit-2.bin",  L"fdkmt-submit-3.bin",        L"fdkmt-submit-4.bin",
+                                                   L"fdkmt-submit-5.bin",  L"fdkmt-submit-6.bin",        L"mesa-probe.txt",
+                                                   L"fdkmt-steps-probe.txt"};
     return list;
 }
 
@@ -316,7 +321,13 @@ void removeUninstalled(const std::vector<appPackage::InstalledApp>& installed) {
     const std::wstring logs = root();
     if (logs.empty() || appPackage::isSingleApp()) return;
     int removed = 0, left = 0;
-    for (const auto& name : files::listFolders(logs, L"MeglerApp.*")) {
+    auto folders = files::listFolders(logs, L"MeglerApp.*");
+#if defined(MEGLER_XBOX) && defined(MEGLER_XBOX_EDGE_IDENTITY)
+    // (Microsoft Edge's identity, docs/XBOX.md: the apps' own packages are Microsoft.MicrosoftEdge.*.)
+    for (const auto& name : files::listFolders(logs, L"Microsoft.MicrosoftEdge.*"))
+        if (name.size() == 50) folders.push_back(name);
+#endif
+    for (const auto& name : folders) {
         const std::string identityName = narrow(name);
         if (std::any_of(installed.begin(), installed.end(), [&](const appPackage::InstalledApp& a) { return a.identity == identityName; }))
             continue;

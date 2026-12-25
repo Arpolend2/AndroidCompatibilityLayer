@@ -21,6 +21,7 @@ import android.os.Bundle;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -54,33 +55,40 @@ public final class Accounts {
     /** The accounts as the file has them now: read again when another process wrote it since. True when they changed. */
     private static boolean refresh() {
         File f = file();
+        if (sLease == null && new File(f.getParentFile(), GOOGLE_SIGNED_OUT).exists()) {
+            begin();
+            try { return true; } finally { end(); }
+        }
         long time = f.lastModified(), length = f.length();
         if (time == sTime && length == sLength) return false;
-        sTime = time;
-        sLength = length;
         ArrayList<Entry> read = new ArrayList<>();
+        if (f.exists() && !f.isFile())
+            throw new IllegalStateException("Accounts path is not a file: " + f);
         if (f.isFile()) {
             try (FileInputStream in = new FileInputStream(f)) {
                 byte[] b = new byte[(int) Math.max(0, length)];
                 int n = 0, got;
                 while (n < b.length && (got = in.read(b, n, b.length - n)) > 0) n += got;
-                JSONArray list = new JSONObject(new String(b, 0, n, "UTF-8")).optJSONArray("accounts");
-                for (int i = 0; list != null && i < list.length(); i++) {
+                JSONArray list = new JSONObject(new String(b, 0, n, "UTF-8")).getJSONArray("accounts");
+                for (int i = 0; i < list.length(); i++) {
                     JSONObject o = list.getJSONObject(i);
                     Entry e = new Entry();
                     e.name = o.getString("name");
                     e.type = o.getString("type");
                     e.password = o.has("password") ? o.getString("password") : null;
                     e.previousName = o.has("previousName") ? o.getString("previousName") : null;
-                    map(o.optJSONObject("data"), e.data);
-                    map(o.optJSONObject("tokens"), e.tokens);
+                    map(!o.has("data") || o.isNull("data") ? null : o.getJSONObject("data"), e.data);
+                    map(!o.has("tokens") || o.isNull("tokens") ? null : o.getJSONObject("tokens"), e.tokens);
                     read.add(e);
                 }
             } catch (Exception ex) {
                 android.util.Log.w("Megler", "accounts: " + f + " cannot be read: " + ex);
+                if (sLease != null) throw new IllegalStateException("Cannot read accounts before update", ex);
                 return false;
             }
         }
+        sTime = time;
+        sLength = length;
         sEntries.clear();
         sEntries.addAll(read);
         signOutIfDataCleared(f);
@@ -116,9 +124,14 @@ public final class Accounts {
             sEntries.addAll(before);
             sTime = -1;
             sLength = -1;
+            throw new IllegalStateException("Cannot persist account sign-out");
+        }
+        if (!mark.delete() && mark.exists()) {
+            android.util.Log.w("Megler", "accounts: could not remove sign-out marker");
+            sTime = -1;
+            sLength = -1;
             return;
         }
-        mark.delete();
         android.util.Log.i("Megler", "accounts: Google Play services' data was cleared: " + n + " Google account(s) signed out with it");
     }
     private static void map(JSONObject o, Map<String, String> into) throws org.json.JSONException {
@@ -131,7 +144,7 @@ public final class Accounts {
     /** Writes the accounts out, and says they changed. */
     private static boolean save() {
         if (!write()) return false;
-        changed();
+        sNotifyPending = true;
         return true;
     }
     /** Writes the accounts out: false when their file could not be written. */
@@ -170,6 +183,41 @@ public final class Accounts {
         return null;
     }
 
+    private static RandomAccessFile sLease;
+    private static boolean sNotifyPending;
+    private static void begin() {
+        File path = new File(file().getParentFile(), "accounts.lock");
+        if (!path.getParentFile().isDirectory() && !path.getParentFile().mkdirs() && !path.getParentFile().isDirectory())
+            throw new IllegalStateException("Cannot create accounts directory");
+        try {
+            RandomAccessFile lease = new RandomAccessFile(path, "rw");
+            try {
+                int error = Native.lockSharedPreference(lease);
+                if (error != 0) throw new java.io.IOException("accounts lock failed: errno " + error);
+                sLease = lease;
+                sTime = -1;
+                sLength = -1;
+                refresh();
+            } catch (RuntimeException | java.io.IOException failure) {
+                sLease = null;
+                try { lease.close(); } catch (java.io.IOException close) { failure.addSuppressed(close); }
+                throw failure;
+            }
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Cannot lock accounts", failure);
+        }
+    }
+    private static void end() {
+        RandomAccessFile lease = sLease;
+        sLease = null;
+        try { lease.close(); }
+        catch (java.io.IOException failure) { throw new IllegalStateException("Cannot release accounts lock", failure); }
+        if (sNotifyPending) {
+            sNotifyPending = false;
+            changed();
+        }
+    }
+
     // ---- the accounts
 
     public static synchronized Account[] accounts(String type) {
@@ -180,108 +228,136 @@ public final class Accounts {
     }
     public static synchronized boolean exists(Account a) { return find(a) != null; }
     public static synchronized boolean add(Account a, String password, Bundle userData) {
-        if (a == null || find(a) != null) return false;
-        Entry e = new Entry();
-        e.name = a.name;
-        e.type = a.type;
-        e.password = password;
-        if (userData != null) for (String k : userData.keySet()) e.data.put(k, userData.getString(k));
-        sEntries.add(e);
-        if (!save()) {
-            sEntries.remove(e);
-            return false;
-        }
-        android.util.Log.i("Megler", "accounts: added " + a.type + " account");
-        return true;
+        if (a == null) return false;
+        try { begin(); }
+        catch (IllegalStateException failure) { android.util.Log.e("Megler", "accounts: cannot begin add", failure); return false; }
+        try {
+            if (find(a) != null) return false;
+            Entry e = new Entry();
+            e.name = a.name;
+            e.type = a.type;
+            e.password = password;
+            if (userData != null) for (String k : userData.keySet()) e.data.put(k, userData.getString(k));
+            sEntries.add(e);
+            if (!save()) {
+                sEntries.remove(e);
+                return false;
+            }
+            android.util.Log.i("Megler", "accounts: added " + a.type + " account");
+            return true;
+        } finally { end(); }
     }
     public static synchronized boolean remove(Account a) {
-        Entry e = find(a);
-        if (e == null) return false;
-        int index = sEntries.indexOf(e);
-        sEntries.remove(index);
-        if (!save()) {
-            sEntries.add(index, e);
-            return false;
-        }
-        android.util.Log.i("Megler", "accounts: removed " + a.type + " account");
-        return true;
+        try { begin(); }
+        catch (IllegalStateException failure) { android.util.Log.e("Megler", "accounts: cannot begin removal", failure); return false; }
+        try {
+            Entry e = find(a);
+            if (e == null) return false;
+            int index = sEntries.indexOf(e);
+            sEntries.remove(index);
+            if (!save()) {
+                sEntries.add(index, e);
+                return false;
+            }
+            android.util.Log.i("Megler", "accounts: removed " + a.type + " account");
+            return true;
+        } finally { end(); }
     }
     public static synchronized Account rename(Account a, String newName) {
-        Entry e = find(a);
-        if (e == null || newName == null || find(new Account(newName, a.type)) != null) return null;
-        String oldName = e.name, oldPreviousName = e.previousName;
-        LinkedHashMap<String, String> oldTokens = new LinkedHashMap<>(e.tokens);
-        e.previousName = e.name;
-        e.name = newName;
-        e.tokens.clear();
-        if (!save()) {
-            e.name = oldName;
-            e.previousName = oldPreviousName;
-            e.tokens.putAll(oldTokens);
-            return null;
-        }
-        return new Account(newName, a.type);
+        try { begin(); }
+        catch (IllegalStateException failure) { android.util.Log.e("Megler", "accounts: cannot begin rename", failure); return null; }
+        try {
+            Entry e = find(a);
+            if (e == null || newName == null || find(new Account(newName, a.type)) != null) return null;
+            String oldName = e.name, oldPreviousName = e.previousName;
+            LinkedHashMap<String, String> oldTokens = new LinkedHashMap<>(e.tokens);
+            e.previousName = e.name;
+            e.name = newName;
+            e.tokens.clear();
+            if (!save()) {
+                e.name = oldName;
+                e.previousName = oldPreviousName;
+                e.tokens.putAll(oldTokens);
+                return null;
+            }
+            return new Account(newName, a.type);
+        } finally { end(); }
     }
     public static synchronized String previousName(Account a) { Entry e = find(a); return e == null ? null : e.previousName; }
     public static synchronized String password(Account a) { Entry e = find(a); return e == null ? null : e.password; }
     public static synchronized void setPassword(Account a, String password) {
-        Entry e = find(a);
-        if (e == null) return;
-        String oldPassword = e.password;
-        LinkedHashMap<String, String> oldTokens = new LinkedHashMap<>(e.tokens);
-        e.password = password;
-        e.tokens.clear();
-        if (!save()) {
-            e.password = oldPassword;
-            e.tokens.putAll(oldTokens);
-            throw new IllegalStateException("Cannot persist account password");
-        }
+        begin();
+        try {
+            Entry e = find(a);
+            if (e == null) return;
+            String oldPassword = e.password;
+            LinkedHashMap<String, String> oldTokens = new LinkedHashMap<>(e.tokens);
+            e.password = password;
+            e.tokens.clear();
+            if (!save()) {
+                e.password = oldPassword;
+                e.tokens.putAll(oldTokens);
+                throw new IllegalStateException("Cannot persist account password");
+            }
+            if (password == null && oldPassword != null)
+                android.util.Log.w("Megler", "accounts: password cleared for a " + a.type + " account");
+        } finally { end(); }
     }
     public static synchronized String userData(Account a, String key) { Entry e = find(a); return e == null ? null : e.data.get(key); }
     public static synchronized void setUserData(Account a, String key, String value) {
-        Entry e = find(a);
-        if (e == null || key == null) return;
-        boolean present = e.data.containsKey(key);
-        String oldValue = e.data.get(key);
-        if (value == null) e.data.remove(key); else e.data.put(key, value);
-        if (!save()) {
-            if (present) e.data.put(key, oldValue); else e.data.remove(key);
-            throw new IllegalStateException("Cannot persist account user data");
-        }
+        if (key == null) return;
+        begin();
+        try {
+            Entry e = find(a);
+            if (e == null) return;
+            boolean present = e.data.containsKey(key);
+            String oldValue = e.data.get(key);
+            if (value == null) e.data.remove(key); else e.data.put(key, value);
+            if (!save()) {
+                if (present) e.data.put(key, oldValue); else e.data.remove(key);
+                throw new IllegalStateException("Cannot persist account user data");
+            }
+        } finally { end(); }
     }
     public static synchronized String token(Account a, String type) { Entry e = find(a); return e == null ? null : e.tokens.get(type); }
     public static synchronized void setToken(Account a, String type, String token) {
-        Entry e = find(a);
-        if (e == null || type == null) return;
-        boolean present = e.tokens.containsKey(type);
-        String oldValue = e.tokens.get(type);
-        if (token == null) e.tokens.remove(type); else e.tokens.put(type, token);
-        if (!save()) {
-            if (present) e.tokens.put(type, oldValue); else e.tokens.remove(type);
-            throw new IllegalStateException("Cannot persist account token");
-        }
+        if (type == null) return;
+        begin();
+        try {
+            Entry e = find(a);
+            if (e == null) return;
+            boolean present = e.tokens.containsKey(type);
+            String oldValue = e.tokens.get(type);
+            if (token == null) e.tokens.remove(type); else e.tokens.put(type, token);
+            if (!save()) {
+                if (present) e.tokens.put(type, oldValue); else e.tokens.remove(type);
+                throw new IllegalStateException("Cannot persist account token");
+            }
+        } finally { end(); }
     }
     /** Forgets a token wherever accounts of the type keep it. */
     public static synchronized void invalidateToken(String accountType, String token) {
         if (token == null) return;
-        refresh();
-        boolean any = false;
-        LinkedHashMap<Entry, LinkedHashMap<String, String>> previous = new LinkedHashMap<>();
-        for (Entry e : sEntries) {
-            if (accountType != null && !accountType.equals(e.type)) continue;
-            if (e.tokens.containsValue(token)) {
-                previous.put(e, new LinkedHashMap<>(e.tokens));
-                e.tokens.values().removeIf(token::equals);
-                any = true;
+        begin();
+        try {
+            boolean any = false;
+            LinkedHashMap<Entry, LinkedHashMap<String, String>> previous = new LinkedHashMap<>();
+            for (Entry e : sEntries) {
+                if (accountType != null && !accountType.equals(e.type)) continue;
+                if (e.tokens.containsValue(token)) {
+                    previous.put(e, new LinkedHashMap<>(e.tokens));
+                    e.tokens.values().removeIf(token::equals);
+                    any = true;
+                }
             }
-        }
-        if (any && !save()) {
-            for (Map.Entry<Entry, LinkedHashMap<String, String>> old : previous.entrySet()) {
-                old.getKey().tokens.clear();
-                old.getKey().tokens.putAll(old.getValue());
+            if (any && !save()) {
+                for (Map.Entry<Entry, LinkedHashMap<String, String>> old : previous.entrySet()) {
+                    old.getKey().tokens.clear();
+                    old.getKey().tokens.putAll(old.getValue());
+                }
+                throw new IllegalStateException("Cannot persist account token invalidation");
             }
-            throw new IllegalStateException("Cannot persist account token invalidation");
-        }
+        } finally { end(); }
     }
 
     // ---- who hears that they changed

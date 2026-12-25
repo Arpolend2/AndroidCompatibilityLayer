@@ -36,7 +36,7 @@ public final class MediaBrowser {
     }
     public static class MediaItem implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.browse.MediaBrowser.MediaItem.class);
         public static final int FLAG_BROWSABLE = 1;
         public static final int FLAG_PLAYABLE = 2;
         public MediaItem(android.media.MediaDescription p0, int p1) {}
@@ -46,7 +46,7 @@ public final class MediaBrowser {
         public java.lang.String getMediaId() { return (java.lang.String) meglerProps.get("MediaId"); }
         public boolean isBrowsable() { return (meglerProps.get("Browsable") instanceof Boolean ? (Boolean) meglerProps.get("Browsable") : false); }
         public boolean isPlayable() { return (meglerProps.get("Playable") instanceof Boolean ? (Boolean) meglerProps.get("Playable") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         MediaItem() { this((android.media.MediaDescription) null, (int) 0); }
     }
     public static abstract class SubscriptionCallback {

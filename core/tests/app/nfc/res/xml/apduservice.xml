@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two AID groups, as a payment app declares them: one of the category other (a loyalty card), and a payment one with the
+     PPSE's AID (2PAY.SYS.DDF01) and a payment network's, from string resources as Mir Pay's are. -->
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android" android:description="@string/service" android:requireDeviceUnlock="false">
+    <aid-group android:description="@string/loyalty" android:category="other">
+        <aid-filter android:name="F0010203040506" />
+    </aid-group>
+    <aid-group android:description="@string/card" android:category="payment">
+        <aid-filter android:name="@string/aid_ppse" />
+        <aid-filter android:name="A0000006581010" />
+    </aid-group>
+</host-apdu-service>

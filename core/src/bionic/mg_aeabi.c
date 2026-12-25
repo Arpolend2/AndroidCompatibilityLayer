@@ -15,10 +15,10 @@
 #include "mg_bionic.h"
 
 /* __aeabi_memset's arguments are (dest, n, c): not memset's order. */
-static void g_aeabi_memcpy(void *d, const void *s, size_t n) { memcpy(d, s, n); }
-static void g_aeabi_memmove(void *d, const void *s, size_t n) { memmove(d, s, n); }
-static void g_aeabi_memset(void *d, size_t n, int c) { memset(d, c, n); }
-static void g_aeabi_memclr(void *d, size_t n) { memset(d, 0, n); }
+static void g_aeabi_memcpy(void *d, const void *s, size_t n) { mg_guest_memcpy(d, s, n); }
+static void g_aeabi_memmove(void *d, const void *s, size_t n) { mg_guest_memmove(d, s, n); }
+static void g_aeabi_memset(void *d, size_t n, int c) { mg_guest_memset(d, c, n); }
+static void g_aeabi_memclr(void *d, size_t n) { mg_guest_memset(d, 0, n); }
 
 static int g_aeabi_idiv(int a, int b) { return b ? (a == (int)0x80000000 && b == -1 ? a : a / b) : 0; }
 static unsigned g_aeabi_uidiv(unsigned a, unsigned b) { return b ? a / b : 0; }

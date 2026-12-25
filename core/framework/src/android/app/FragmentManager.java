@@ -47,6 +47,7 @@ public class FragmentManager {
         if (state > old) {
             executePendingTransactions();
             for (Fragment f : new ArrayList<>(mAdded)) raise(f);
+            if (state == HOST_RESUMED && mNeedMenuInvalidate) { mNeedMenuInvalidate = false; invalidateOptionsMenu(); }
         } else if (state < old) {
             for (Fragment f : new ArrayList<>(mAdded)) {
                 if (state < HOST_RESUMED && f.mResumed) { f.onPause(); f.mResumed = false; }
@@ -64,6 +65,7 @@ public class FragmentManager {
             f.mMeglerActivityCreated = true;
             Bundle saved = f.mMeglerRestored;
             f.mMeglerRestored = null;
+            if (f.mView == null) createView(f, saved);
             f.onActivityCreated(saved);
             if (saved != null && f.mView != null) {
                 android.util.SparseArray<android.os.Parcelable> views = saved.getSparseParcelableArray(VIEW_STATE);
@@ -102,6 +104,61 @@ public class FragmentManager {
         return out.isEmpty() ? null : new Fragment.SavedState(out);
     }
     static final String VIEW_STATE = "android:view_state";
+    /*
+     * The fragments' state, saved with their activity's (Activity.onSaveInstanceState, under "android:fragments") and given
+     * to the activity made again in its place -- a configuration change: the screen turned, the night mode, the font size,
+     * the languages -- as Android's saveAllState and restoreAllState carry them: each fragment added (not one of a layout's
+     * <fragment> tags, which its layout makes again) by its class, arguments, container, tag and whether it is hidden, with
+     * what its onSaveInstanceState and its views saved. The new activity has them again from its onCreate, each made with
+     * that state (its onCreate, onCreateView, onActivityCreated and onViewStateRestored see it), in the order they were
+     * added. A screen of framework fragments had none after such a change: Android's own Settings (AOSP 9), whose onCreate
+     * leaves its fragment to be restored when it has a saved state, came back with its title and nothing under it after
+     * Font size changed. The back stack is not kept: Back after the change leaves the activity.
+     */
+    static final String FRAGMENTS_TAG = "android:fragments";
+    Bundle meglerSaveAllState() {
+        ArrayList<Bundle> list = new ArrayList<>();
+        for (Fragment f : mAdded) {
+            if (f.mInLayout || f.mRemoving) continue;
+            Bundle b = new Bundle();
+            b.putString("class", f.getClass().getName());
+            if (f.mArguments != null) b.putBundle("arguments", f.mArguments);
+            b.putInt("id", f.mFragmentId);
+            b.putInt("container", f.mContainerId);
+            if (f.mTag != null) b.putString("tag", f.mTag);
+            b.putBoolean("hidden", f.mHidden);
+            Bundle state = new Bundle();
+            f.onSaveInstanceState(state);
+            if (f.mView != null) {
+                android.util.SparseArray<android.os.Parcelable> views = new android.util.SparseArray<>();
+                f.mView.saveHierarchyState(views);
+                if (views.size() > 0) state.putSparseParcelableArray(VIEW_STATE, views);
+            }
+            b.putBundle("state", state);
+            list.add(b);
+        }
+        if (list.isEmpty()) return null;
+        Bundle out = new Bundle();
+        out.putParcelableArrayList("added", list);
+        return out;
+    }
+    void meglerRestoreAllState(Bundle in) {
+        ArrayList<Bundle> list = in != null ? in.getParcelableArrayList("added") : null;
+        if (list == null) return;
+        for (Bundle b : list) {
+            Fragment f;
+            try {
+                f = Fragment.instantiate(mActivity, b.getString("class"), b.getBundle("arguments"));
+            } catch (RuntimeException e) {
+                android.util.Log.w("Megler", "the fragment " + b.getString("class") + " was not made again with its activity: " + e);
+                continue;
+            }
+            f.mSavedFragmentState = b.getBundle("state");
+            f.mHidden = b.getBoolean("hidden");
+            f.mFragmentId = b.getInt("id");
+            addFragment(f, b.getInt("container"), b.getString("tag"));
+        }
+    }
     public boolean isDestroyed() { return mActivity.isDestroyed(); }
     public boolean isStateSaved() { return false; }
     public void registerFragmentLifecycleCallbacks(FragmentLifecycleCallbacks c, boolean r) {}
@@ -145,20 +202,33 @@ public class FragmentManager {
         f.mSavedFragmentState = null;
         f.mMeglerRestored = saved;
         f.onCreate(saved);
+        /*
+         * Its view is made as the host's activity is created (raise), as Android's FragmentManager makes it on the way to
+         * ACTIVITY_CREATED: a fragment added in the activity's onCreate, even with executePendingTransactions, has its
+         * onCreateView and onViewCreated after that onCreate returns. Android's Settings (AOSP 9) adds its fragment so and
+         * finds its switch bar only afterwards, which Wi-Fi's onViewCreated reads: made at once, it found none and the app
+         * ended as Wi-Fi opened.
+         */
+        raise(f);
+        menuChanged(f);
+    }
+    /** The fragment's view, made and put in its container (onCreateView, onViewCreated). */
+    private void createView(Fragment f, Bundle saved) {
+        int containerId = f.mContainerId;
         ViewGroup container = containerId != 0 ? (ViewGroup) mActivity.findViewById(containerId) : null;
         f.mContainer = container;
-        View v = f.onCreateView(mActivity.getLayoutInflater(), container, saved);
+        View v = f.onCreateView(f.performGetLayoutInflater(saved), container, saved);
         f.mView = v;
         if (v != null) {
             if (container != null && v.getParent() == null) container.addView(v);
             f.onViewCreated(v, saved);
             if (f.mHidden) v.setVisibility(View.GONE);
         }
-        raise(f);
     }
     void removeFragment(Fragment f) {
         if (!mAdded.remove(f)) return;
         f.mRemoving = true;
+        menuChanged(f);
         if (f.mResumed) { f.onPause(); f.mResumed = false; }
         if (f.mStarted) { f.onStop(); f.mStarted = false; }
         if (f.mView != null) { f.onDestroyView(); if (f.mView.getParent() instanceof ViewGroup) ((ViewGroup) f.mView.getParent()).removeView(f.mView); f.mView = null; }
@@ -184,7 +254,7 @@ public class FragmentManager {
         mAdded.add(f);
         f.onAttach((Context) mActivity); f.onAttach(mActivity);
         f.onCreate(null);
-        View v = f.onCreateView(mActivity.getLayoutInflater(), parent instanceof ViewGroup ? (ViewGroup) parent : null, null);
+        View v = f.onCreateView(f.performGetLayoutInflater(null), parent instanceof ViewGroup ? (ViewGroup) parent : null, null);
         if (v == null) throw new IllegalStateException("Fragment " + cls + " did not create a view.");
         if (id != 0) v.setId(id);
         if (tag != null && v.getTag() == null) v.setTag(tag);
@@ -273,8 +343,8 @@ public class FragmentManager {
                         break;
                     }
                     case 2: removeFragment(f); break;
-                    case 3: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); f.onHiddenChanged(true); break;
-                    case 4: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); f.onHiddenChanged(false); break;
+                    case 3: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); f.onHiddenChanged(true); menuChanged(f); break;
+                    case 4: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); f.onHiddenChanged(false); menuChanged(f); break;
                     case 9: ((Runnable) o[4]).run(); break;
                     }
                 }
@@ -299,8 +369,8 @@ public class FragmentManager {
                     case 0: removeFragment(f); break;
                     case 1: removeFragment(f); if (o[4] != null) for (Fragment old : (ArrayList<Fragment>) o[4]) { old.mView = null; addFragment(old, old.mContainerId, old.mTag); } break;
                     case 2: addFragment(f, f.mContainerId, f.mTag); break;
-                    case 3: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); break;
-                    case 4: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); break;
+                    case 3: f.mHidden = false; if (f.mView != null) f.mView.setVisibility(View.VISIBLE); menuChanged(f); break;
+                    case 4: f.mHidden = true; if (f.mView != null) f.mView.setVisibility(View.GONE); menuChanged(f); break;
                     }
                 }
                 reversed = true;
@@ -313,11 +383,44 @@ public class FragmentManager {
         public int getBreadCrumbTitleRes() { return 0; } public int getBreadCrumbShortTitleRes() { return 0; }
         public CharSequence getBreadCrumbTitle() { return null; } public CharSequence getBreadCrumbShortTitle() { return null; }
     }
+    /*
+     * The fragments' part of the activity's options menu, as Android's FragmentManager dispatches it from the activity's
+     * onCreatePanelMenu, onPreparePanel and onMenuItemSelected: each fragment added and not hidden that has a menu
+     * (setHasOptionsMenu) and shows it (setMenuVisibility), in the order they were added. The fragments' menus were never asked
+     * for, and a screen of framework fragments had no actions on its bar: Android's own Settings (AOSP 9) has its VPN's "+",
+     * its apps' "Show system" and "Reset app preferences", App info's "Uninstall updates" so.
+     */
+    boolean meglerCreateOptionsMenu(android.view.Menu m, android.view.MenuInflater inflater) {
+        boolean show = false;
+        for (Fragment f : new ArrayList<>(mAdded)) if (!f.mHidden && f.mHasMenu && f.mMenuVisible) { f.onCreateOptionsMenu(m, inflater); show = true; }
+        return show;
+    }
+    boolean meglerPrepareOptionsMenu(android.view.Menu m) {
+        boolean show = false;
+        for (Fragment f : new ArrayList<>(mAdded)) if (!f.mHidden && f.mHasMenu && f.mMenuVisible) { f.onPrepareOptionsMenu(m); show = true; }
+        return show;
+    }
+    boolean meglerOptionsItemSelected(android.view.MenuItem item) {
+        for (Fragment f : new ArrayList<>(mAdded)) if (!f.mHidden && f.mHasMenu && f.mMenuVisible && f.onOptionsItemSelected(item)) return true;
+        return false;
+    }
+    private boolean mNeedMenuInvalidate;
+    /* A fragment with a menu came, went, or was shown or hidden: the menu is made again (Android's mNeedMenuInvalidate). */
+    private void menuChanged(Fragment f) { if (f.mHasMenu && f.mMenuVisible) invalidateOptionsMenu(); }
+    private boolean mMenuInvalidatePosted;
+    /* The activity's options menu made again, on the main thread's next turn if the activity is resumed (Android's bar makes it
+       again at its next frame: a fragment that asks for a menu in its onCreate is not asked for it inside that onCreate), else
+       when it is resumed (as Android's). */
+    public void invalidateOptionsMenu() {
+        if (mHostState != HOST_RESUMED) { mNeedMenuInvalidate = true; return; }
+        if (mMenuInvalidatePosted) return;
+        mMenuInvalidatePosted = true;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> { mMenuInvalidatePosted = false; mActivity.invalidateOptionsMenu(); });
+    }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static void enableDebugLogging(boolean p0) {}
     public void dump(java.lang.String p0, java.io.FileDescriptor p1, java.io.PrintWriter p2, java.lang.String[] p3) {}
     public android.app.Fragment getPrimaryNavigationFragment() { return null; }
-    public void invalidateOptionsMenu() {}
     public android.app.FragmentTransaction openTransaction() { return null; }
     // ---- end of generated members
 }

@@ -4,7 +4,7 @@ package android.view.textclassifier;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ConversationAction implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textclassifier.ConversationAction.class);
     public static final java.lang.String TYPE_ADD_CONTACT = "add_contact";
     public static final java.lang.String TYPE_CALL_PHONE = "call_phone";
     public static final java.lang.String TYPE_COPY = "copy";
@@ -24,7 +24,7 @@ public final class ConversationAction implements android.os.Parcelable {
     public java.lang.CharSequence getTextReply() { return (java.lang.CharSequence) meglerProps.get("TextReply"); }
     public java.lang.String getType() { return (java.lang.String) meglerProps.get("Type"); }
     public android.view.textclassifier.ConversationAction.Builder toBuilder() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected ConversationAction() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

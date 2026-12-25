@@ -4,7 +4,7 @@ package android.telecom;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class VideoProfile implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.VideoProfile.class);
     public static final int QUALITY_DEFAULT = 4;
     public static final int QUALITY_HIGH = 1;
     public static final int QUALITY_LOW = 3;
@@ -27,11 +27,11 @@ public class VideoProfile implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public int getQuality() { return (meglerProps.get("Quality") instanceof Integer ? (Integer) meglerProps.get("Quality") : 0); }
     public int getVideoState() { return (meglerProps.get("VideoState") instanceof Integer ? (Integer) meglerProps.get("VideoState") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     VideoProfile() { this((int) 0); }
     public static final class CameraCapabilities implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.VideoProfile.CameraCapabilities.class);
         public CameraCapabilities(int p0, int p1) {}
         public CameraCapabilities(int p0, int p1, boolean p2, float p3) {}
         public int describeContents() { return 0; }
@@ -39,7 +39,7 @@ public class VideoProfile implements android.os.Parcelable {
         public float getMaxZoom() { return (meglerProps.get("MaxZoom") instanceof Float ? (Float) meglerProps.get("MaxZoom") : 0f); }
         public int getWidth() { return (meglerProps.get("Width") instanceof Integer ? (Integer) meglerProps.get("Width") : 0); }
         public boolean isZoomSupported() { return (meglerProps.get("ZoomSupported") instanceof Boolean ? (Boolean) meglerProps.get("ZoomSupported") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         CameraCapabilities() { this((int) 0, (int) 0); }
     }
 }

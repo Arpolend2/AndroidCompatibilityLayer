@@ -1,17 +1,29 @@
 package android.media;
+/**
+ * A device sound goes to or comes from. The phone's own -- its earpiece, its loudspeaker, its microphone -- are always there,
+ * numbered by their type; what is plugged in or connected (megler.AudioOutput: the output Windows plays to, as the shell says
+ * it) has an id of its own from the core, a new one each time it comes, and the name Windows gives it. Android's
+ * getProductName of a device of the phone's own is the phone's model.
+ */
 public final class AudioDeviceInfo {
     public static final int TYPE_UNKNOWN = 0, TYPE_BUILTIN_EARPIECE = 1, TYPE_BUILTIN_SPEAKER = 2, TYPE_WIRED_HEADSET = 3, TYPE_WIRED_HEADPHONES = 4, TYPE_BLUETOOTH_SCO = 7, TYPE_BLUETOOTH_A2DP = 8, TYPE_HDMI = 9, TYPE_USB_DEVICE = 11, TYPE_USB_HEADSET = 22, TYPE_BUILTIN_MIC = 15, TYPE_BLE_HEADSET = 26;
-    private final int mType;
-    private AudioDeviceInfo(int t) { mType = t; }
-    static AudioDeviceInfo meglerSpeaker() { return new AudioDeviceInfo(TYPE_BUILTIN_SPEAKER); }
-    static AudioDeviceInfo meglerEarpiece() { return new AudioDeviceInfo(TYPE_BUILTIN_EARPIECE); }
-    @Override public boolean equals(Object o) { return o instanceof AudioDeviceInfo && ((AudioDeviceInfo) o).mType == mType; }
-    @Override public int hashCode() { return mType; }
-    public int getId() { return mType; }
-    public CharSequence getProductName() { return "iPhone"; }
+    private final int mType, mId;
+    private final boolean mSink;
+    private final String mName;
+    private AudioDeviceInfo(int t) { this(t, t, t != TYPE_BUILTIN_MIC, null); }
+    private AudioDeviceInfo(int type, int id, boolean sink, String name) { mType = type; mId = id; mSink = sink; mName = name; }
+    public static AudioDeviceInfo meglerSpeaker() { return new AudioDeviceInfo(TYPE_BUILTIN_SPEAKER); }
+    public static AudioDeviceInfo meglerEarpiece() { return new AudioDeviceInfo(TYPE_BUILTIN_EARPIECE); }
+    public static AudioDeviceInfo meglerMicrophone() { return new AudioDeviceInfo(TYPE_BUILTIN_MIC); }
+    /** One plugged in or connected (megler.AudioOutput): its type, the id the core gave it, sound's way through it, its name. */
+    public static AudioDeviceInfo meglerDevice(int type, int id, boolean sink, String name) { return new AudioDeviceInfo(type, id, sink, name); }
+    @Override public boolean equals(Object o) { return o instanceof AudioDeviceInfo && ((AudioDeviceInfo) o).mId == mId && ((AudioDeviceInfo) o).mSink == mSink; }
+    @Override public int hashCode() { return mId * 2 + (mSink ? 1 : 0); }
+    public int getId() { return mId; }
+    public CharSequence getProductName() { return mName != null && !mName.isEmpty() ? mName : android.os.Build.MODEL; }
     public String getAddress() { return ""; }
-    public boolean isSource() { return mType == TYPE_BUILTIN_MIC; }
-    public boolean isSink() { return !isSource(); }
+    public boolean isSource() { return !mSink; }
+    public boolean isSink() { return mSink; }
     public int[] getSampleRates() { return new int[] { 44100, 48000 }; }
     public int[] getChannelMasks() { return new int[] { AudioFormat.CHANNEL_OUT_STEREO }; }
     public int[] getChannelIndexMasks() { return new int[0]; }

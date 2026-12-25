@@ -11,7 +11,7 @@ public final class ShortcutInfo implements android.os.Parcelable {
     public static final int CLONE_REMOVE_NON_KEY_INFO = 4;
     public static final int CLONE_REMOVE_PERSON = 16;
     public static final int CLONE_REMOVE_RES_NAMES = 8;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.ShortcutInfo.class);
     public static final int DISABLED_REASON_APP_CHANGED = 2;
     public static final int DISABLED_REASON_BACKUP_NOT_SUPPORTED = 101;
     public static final int DISABLED_REASON_BY_APP = 1;
@@ -172,7 +172,7 @@ public final class ShortcutInfo implements android.os.Parcelable {
     public java.lang.String toSimpleString() { return null; }
     public void updateTimestamp() {}
     public boolean usesQuota() { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ShortcutInfo() { this((int) 0, (java.lang.String) null, (java.lang.String) null, (android.content.ComponentName) null, (android.graphics.drawable.Icon) null, (java.lang.CharSequence) null, (int) 0, (java.lang.String) null, (java.lang.CharSequence) null, (int) 0, (java.lang.String) null, (java.lang.CharSequence) null, (int) 0, (java.lang.String) null, (java.util.Set) null, (android.content.Intent[]) null, (int) 0, (android.os.PersistableBundle) null, (long) 0L, (int) 0, (int) 0, (java.lang.String) null, (java.lang.String) null, (java.lang.String) null, (int) 0, (android.app.Person[]) null, (android.content.LocusId) null, (java.lang.String) null, (java.util.Map) null); }
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

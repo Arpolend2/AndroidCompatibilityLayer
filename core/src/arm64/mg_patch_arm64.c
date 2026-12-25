@@ -10,10 +10,16 @@
  * block that holds the guest's thread pointer (mg_guest_tp_where), and the canary then comes from slot 5 of the guest's
  * own block, as on the phone:
  *
- *   - on Windows the slot is in the TEB, which x18 points to in user mode: `ldr xN, [x18, #0x1480+8*slot]`, one
- *     instruction for one, in its place. Android's compilers leave x18 alone since Android 10 (it is the platform
- *     register there, kept for the shadow call stack), and code that wrote it would break Windows' own functions,
- *     patched or not: Android 9's did not, and the loader counts and says what writes it (writes_x18, below);
+ *   - on Windows ARM64, where the kernel keeps TPIDR_EL0 with each thread (mg_guest_tp_native), the register itself
+ *     holds the guest's thread pointer, as on Android, and nothing is rewritten (tp_native, `where` 1). Until then, and
+ *     still with the flag tp-in-x18 or where Windows did not keep the register: the slot is in the TEB, which x18
+ *     points to in user mode, `ldr xN, [x18, #0x1480+8*slot]`, one instruction for one, in its place. Android's
+ *     compilers leave x18 alone since Android 10 (it is the platform register there, kept for the shadow call stack);
+ *     before, they used it as any other register, and the loader counts and says what writes it (writes_x18, below).
+ *     Such code leaves its own value in x18 until the thread next enters the kernel, which puts the TEB back (15254's
+ *     does at every return to user mode: mg_host_win32.c, tpidr_kept), and a read of the slot through x18 in between
+ *     -- in any library's next function with an array on its stack -- read through that value: Unity 6's FMOD did it
+ *     on the Lumia 950 XL, a read of the stack guard faulting at 0x2980000003d;
  *   - on Linux (the tests) the slot is glibc's initial-exec variable, at an offset from TPIDR_EL0, which needs two
  *     instructions: a branch to the library's island, `mrs xN, tpidr_el0; ldr xN, [xN, #offset]`, and back.
  *
@@ -24,8 +30,9 @@
  * core: each becomes a branch to a piece of the library's island,
  *
  *         stp   x16, x30, [sp, #-16]!       ; the two the piece uses, below the guest's sp
- *         ldr   x16, [x18, #<the guest's thread pointer's slot>]
- *                                           ; (Linux: mrs x16, tpidr_el0; ldr x16, [x16, #<its offset>])
+ *         mrs   x16, tpidr_el0              ; the guest's thread pointer (Windows ARM64, tp_native)
+ *                                           ; (tp-in-x18: ldr x16, [x18, #<its slot>];
+ *                                           ;  Linux: mrs x16, tpidr_el0; ldr x16, [x16, #<its offset>])
  *         ldr   x30, 1f
  *         blr   x30                         ; mg_arm64_syscall_entry, below
  *         udf   #0xa6                       ; the trap, where the entry sends a thread it cannot make the call for
@@ -34,7 +41,8 @@
  *     1:  .quad mg_arm64_syscall_entry
  *
  * and the entry makes the call (mg_bionic_syscall, by the guest's number) with every register but x0 as the kernel
- * keeps them: x1..x30, the flags, q0..q31, FPSR and FPCR -- and x18, which nothing on the way writes. Not a trap, as it
+ * keeps them: x1..x30, the flags, q0..q31, FPSR and FPCR -- and x18, which on Windows the entry makes the thread's TEB
+ * while the call is made (the guest's code may have had a value of its own there) and gives back. Not a trap, as it
  * was: on Windows a trap is an exception, laid on the guest's stack below its sp -- a CONTEXT of 0x390 bytes and the
  * record, RtlDispatchException's 0x2a0, the vectored handlers' frames and the core's fault handler's 5.6 KB, some 8 KB in
  * all for every system call of an app's own -- and dispatched by ntdll's code, which reads the TEB through x18 before any
@@ -94,6 +102,19 @@ static volatile i32 g_trap_svc = -1;
 
 void mg_patch_set_trap_svc(bool on) { g_trap_svc = on ? 1 : 0; }
 
+/*
+ * Whether TPIDR_EL0 itself holds the guest's thread pointer here, as on Android (mg_guest_tp_native: Windows ARM64, whose
+ * kernel keeps the register with each thread): then the code's accesses of it are left as they are, and a system call's
+ * piece reads it as they do. The flag tp-in-x18 keeps the way of before, the TEB's slot through x18.
+ */
+static volatile i32 g_tp_native = -1;
+
+static bool tp_native(void)
+{
+    if (g_tp_native < 0) g_tp_native = mg_guest_tp_native() && !mg_flag("tp-in-x18") ? 1 : 0;
+    return g_tp_native > 0;
+}
+
 /* 64-bit LDR/STR (unsigned offset): Rt, [Rn, #offset], offset a multiple of 8 below 32768. */
 static u32 ldr_x(int rt, int rn, u32 offset) { return 0xF9400000u | ((offset / 8) << 10) | ((u32)rn << 5) | (u32)rt; }
 static u32 str_x(int rt, int rn, u32 offset) { return 0xF9000000u | ((offset / 8) << 10) | ((u32)rn << 5) | (u32)rt; }
@@ -118,10 +139,19 @@ u32 mg_patch_count_tp_reads(const u8 *bytes, size_t size)
 {
     size_t i;
     u32 n = 0;
+    bool x18 = mg_x18_on();
     for (i = 0; i + 4 <= size; i += 4) {
         u32 w = mg_rd32(bytes + i);
         if ((w & ~31u) == MRS_TPIDR_EL0 || (w & ~31u) == MSR_TPIDR_EL0 || (w & ~31u) == MRS_CTR_EL0) n++;
         else if (w == SVC_0) n += SC_PIECE / 16;
+        /*
+         * A word with 18 in a field a general register can be in (bits 0, 5, 10, 16): where it names x18 and the virtual x18
+         * is made (arm64/mg_x18_arm64.c), a piece of up to 22 words; br x18 a jump table's dispatch of up to 128 targets. Not
+         * decoded here, for every library's every word as it is mapped: what is reserved for those that do not name x18 is
+         * address space, which a 64-bit process has plenty of, and is never committed.
+         */
+        if (x18 && ((w & 31u) == 18u || ((w >> 5) & 31u) == 18u || ((w >> 10) & 31u) == 18u || ((w >> 16) & 31u) == 18u))
+            n += w == 0xD61F0240u ? 192u : 6u;
     }
     return n;
 }
@@ -237,6 +267,8 @@ static mg_svc_site *record_svc_site(mg_lib *lib, u8 *at)
     site->pc = (mg_addr)at;
     site->watched = false;
     site->tp_reg = -1;
+    site->use = 0;
+    site->use_offset = 0;
     site->next = lib->svc_sites;
     lib->svc_sites = site;
     return site;
@@ -269,11 +301,13 @@ enum {
     SC_OWN_LO, SC_OWN_HI,              /* the thread's own stack, where the TEB does not say it (the tests' Linux) */
     SC_LIMIT,                          /* the lowest address of the stack for system calls, below it the guard */
     SC_BASE,                           /* its reservation */
+    SC_X18,                            /* Windows: the guest's x18 while x18 holds the TEB, before the frame has it */
+    SC_TEB,                            /* Windows: the thread's TEB (MG_TCB_HOST), 0 where it is not known */
     SC_WORDS = 16
 };
 
 /*
- * The entry's frame, in words: x0..x30 at their numbers (x18 read, never written), the guest's sp at the svc, its flags,
+ * The entry's frame, in words: x0..x30 at their numbers (x18 the guest's, put back on the way out), the guest's sp at the svc, its flags,
  * FPSR and FPCR, the way back, the block, whether the call is on the block's stack, the TEB's three words of its stack
  * while it says the block's (Windows), and q0..q31 at 16-byte alignment. 848 bytes.
  */
@@ -286,9 +320,9 @@ _Static_assert(F_SP * 8 == 248 && F_NZCV * 8 == 256 && F_FPSR * 8 == 264 && F_FP
                F_BLOCK * 8 == 288 && F_ON_BLOCK * 8 == 296 && F_TEB_BASE * 8 == 304 && F_TEB_DEALLOC * 8 == 320 && F_Q * 8 == 336 &&
                F_WORDS * 8 == 848, "the entry's frame, by its offsets");
 _Static_assert(SC_X17 == 0 && SC_BACK == 1 && SC_SP == 2 && SC_NZCV == 3 && SC_OWN_LO == 4 && SC_OWN_HI == 5 && SC_LIMIT == 6 &&
-               SC_BASE == 7, "the block's words, by the entry's offsets");
+               SC_BASE == 7 && SC_X18 == 8 && SC_TEB == 9, "the block's words, by the entry's offsets");
 
-void *mg_patch_syscall_stack_new(void *own_lo, void *own_hi)
+void *mg_patch_syscall_stack_new(void *own_lo, void *own_hi, void *host_block)
 {
     u8 *base = (u8 *)mg_mem_reserve(SC_STACK);
     mg_addr *block;
@@ -302,6 +336,7 @@ void *mg_patch_syscall_stack_new(void *own_lo, void *own_hi)
     block[SC_OWN_HI] = (mg_addr)own_hi;
     block[SC_LIMIT] = (mg_addr)(base + MG_PAGE);
     block[SC_BASE] = (mg_addr)base;
+    block[SC_TEB] = (mg_addr)host_block;
     return block;
 }
 
@@ -357,6 +392,14 @@ long mg_arm64_syscall_call(const mg_addr *frame, mg_addr back, mg_addr *block, l
  * with every register but x16 as at the svc.
  */
 #if defined(MG_CORE_ELF)
+/*
+ * x18 made the thread's TEB (SC_TEB, where it is known) for the code below, which reads it -- this entry's and every
+ * function of Windows' under the call -- and the guest's own kept (SC_X18, then the frame's word for it) to be put back on
+ * the way out: code of before Android 10 uses x18 as a register of its own and may make a call with something else in it.
+ */
+#define A64_X18_IN "str x18, [x16, #64]\n ldr x17, [x16, #72]\n cbz x17, 7f\n mov x18, x17\n 7:\n"
+#define A64_X18_FRAME "ldr x0, [x16, #64]\n"
+#define A64_X18_OUT "ldr x18, [sp, #144]\n"
 #define A64_OWN_STACK "ldr x30, [x18, #0x1478]\n cmp x17, x30\n b.lo 1f\n ldr x30, [x18, #8]\n cmp x17, x30\n b.hs 1f\n"
 #define A64_TEB_IN                                                                                                     \
     "cbz x30, 5f\n"                                                                                                    \
@@ -368,6 +411,9 @@ long mg_arm64_syscall_call(const mg_addr *frame, mg_addr back, mg_addr *block, l
     "ldp x2, x3, [sp, #304]\n str x2, [x18, #8]\n str x3, [x18, #16]\n ldr x2, [sp, #320]\n str x2, [x18, #0x1478]\n"    \
     "6:\n"
 #else
+#define A64_X18_IN ""
+#define A64_X18_FRAME "mov x0, x18\n"
+#define A64_X18_OUT ""
 #define A64_OWN_STACK "ldr x30, [x16, #32]\n cmp x17, x30\n b.lo 1f\n ldr x30, [x16, #40]\n cmp x17, x30\n b.hs 1f\n"
 #define A64_TEB_IN ""
 #define A64_TEB_OUT ""
@@ -382,6 +428,7 @@ __asm__(".text\n"
         "ldr x16, [x16, #120]\n"                    /* the thread's block, its slot MG_TCB_SYSCALL */
         "cbz x16, 9f\n"
         "stp x17, x30, [x16, #0]\n"                 /* SC_X17, SC_BACK: a second register to work with, and the way back */
+        A64_X18_IN                                  /* (Windows: x18 the TEB, the guest's kept; no flags set) */
         "mrs x17, nzcv\n"
         "str x17, [x16, #24]\n"                     /* SC_NZCV: the flags, before anything here sets them */
         "mov x17, sp\n"
@@ -413,7 +460,7 @@ __asm__(".text\n"
         "ldr x0, [x17]\n"                           /* x16, where the piece put it */
         "ldr x1, [x16, #0]\n"                       /* x17 */
         "stp x0, x1, [sp, #128]\n"
-        "mov x0, x18\n"                             /* (read, for the frame to be whole: x18 is never written) */
+        A64_X18_FRAME                               /* the guest's x18, for the frame to be whole and for the way out */
         "stp x0, x19, [sp, #144]\n"
         "stp x20, x21, [sp, #160]\n"
         "stp x22, x23, [sp, #176]\n"
@@ -489,6 +536,7 @@ __asm__(".text\n"
         "ldp x24, x25, [sp, #192]\n"
         "ldp x26, x27, [sp, #208]\n"
         "ldp x28, x29, [sp, #224]\n"
+        A64_X18_OUT                                 /* (Windows: the guest's x18 back, after the TEB's last use) */
         "ldr x30, [sp, #280]\n"
         "add x30, x30, #4\n"                        /* the way back: past the piece's trap */
         "ldr x16, [sp, #248]\n"
@@ -518,6 +566,9 @@ static bool lead_out(mg_lib *lib, u8 *at, u32 where, u32 offset)
     q += 4;
     if (where == 18) {
         mg_wr32(q, ldr_x(16, 18, offset));                           /* ldr x16, [x18, #offset] */
+        q += 4;
+    } else if (where == 1) {
+        mg_wr32(q, MRS_TPIDR_EL0 | 16u);                             /* mrs x16, tpidr_el0: the guest's own (tp_native) */
         q += 4;
     } else {
         mg_wr32(q, MRS_TPIDR_EL0 | 16u);                             /* mrs x16, tpidr_el0 */
@@ -594,8 +645,77 @@ static bool writes_x18(u32 w)
     return false;
 }
 
+#if defined(MG_CORE_ELF)
+/*
+ * Whether this Windows keeps a value user code puts in x18 across interrupts, tried once (on the thread that loads the
+ * first library writing it): x18 given a mark, then a loop of 40 million turns that calls nothing, makes no system call
+ * and touches no memory -- time enough for the clock's interrupts, 64 a second at the least -- watching for the mark to go.
+ * 1: it stayed (the kernel keeps the user's x18); 0: the TEB came back under the loop (15254's does at every return to
+ * user mode: host/mg_host_win32.c, tpidr_kept); -1: something else. The TEB is put back either way. *ms the time it took.
+ */
+static int x18_kept_by_kernel(u64 *ms, u64 *seen_out)
+{
+    u64 changed = 0, seen = 0, t0 = mg_time_monotonic_ns();
+    __asm__ volatile("mov x9, x18\n"
+                     "mov x18, #0x5a17\n"
+                     "movk x18, #0xc0de, lsl #16\n"
+                     "movk x18, #0x18, lsl #32\n"
+                     "mov x10, #0x5a00\n"
+                     "movk x10, #0x262, lsl #16\n"       /* 40,000,000 turns */
+                     "1:\n"
+                     "mov x11, #0x5a17\n"
+                     "movk x11, #0xc0de, lsl #16\n"
+                     "movk x11, #0x18, lsl #32\n"
+                     "cmp x18, x11\n"
+                     "b.ne 2f\n"
+                     "subs x10, x10, #1\n"
+                     "b.ne 1b\n"
+                     "mov %[changed], #0\n"
+                     "b 3f\n"
+                     "2:\n"
+                     "mov %[changed], #1\n"
+                     "3:\n"
+                     "mov %[seen], x18\n"
+                     "mov x18, x9\n"
+                     : [changed] "=&r"(changed), [seen] "=&r"(seen)
+                     :
+                     : "x9", "x10", "x11", "cc", "memory");
+    *ms = (mg_time_monotonic_ns() - t0) / 1000000ull;
+    *seen_out = seen;
+    if (!changed) return 1;
+    {
+        u64 teb;
+        __asm__ volatile("mov %0, x18" : "=r"(teb));
+        return seen == teb ? 0 : -1;
+    }
+}
+#endif
+
+/* What this Windows does with a library's own x18, for the loader's warning: tried once. */
+static const char *x18_kernel_said(void)
+{
+#if defined(MG_CORE_ELF)
+    static volatile i32 kept = -2;
+    static u64 ms, seen;
+    static char said[200];
+    if (kept == -2) {
+        kept = x18_kept_by_kernel(&ms, &seen);
+        snprintf(said, sizeof(said),
+                 kept > 0 ? "this Windows kept a value of user code's own in x18 across %llu ms of interrupts; a call into Windows "
+                            "or an exception with it there still ends the thread"
+                 : !kept ? "this Windows put the TEB back into x18 under a loop of user code's within %llu ms (at an interrupt): such "
+                           "code's own value there is replaced at any moment, and it goes wrong"
+                         : "x18 changed under a loop of user code's within %llu ms, to %016llx, neither its value nor the TEB",
+                 (unsigned long long)ms, (unsigned long long)seen);
+    }
+    return said;
+#else
+    return "on Windows the thread's TEB, which Windows' functions and the dispatch of an exception read";
+#endif
+}
+
 /* Whether `at` (from the library's base) is in one of the spans of data among its code that its mapping symbols mark. */
-static bool in_data(const mg_lib *lib, mg_addr at)
+bool mg_patch_in_data(const mg_lib *lib, mg_addr at)
 {
     int lo = 0, hi = lib->ndata;
     while (lo < hi) {
@@ -607,24 +727,31 @@ static bool in_data(const mg_lib *lib, mg_addr at)
     return false;
 }
 
-/* Walks [lo, hi) of the library's code, a word at a time. */
+/*
+ * Walks [lo, hi) of the library's code, a word at a time. With `vx` (the virtual x18 made: arm64/mg_x18_arm64.c), each word
+ * that may name x18 is shown to it first, as the file has it: what of it the walk patches here (a read of CTR_EL0 or an
+ * access of TPIDR_EL0 into x18) the virtual x18's rewriting overwrites after, from that word.
+ */
 static void patch_range(mg_lib *lib, u8 *lo, u8 *hi, bool have, u32 where, u32 offset, bool trap, u32 *svc, u32 *failed, mg_addr *x18_first,
-                        u32 *ctr_failed)
+                        u32 *ctr_failed, mg_x18_pass *vx)
 {
     u8 *p = lib->base + MG_ALIGN_UP((mg_addr)(lo - lib->base), 4);
     for (; p + 4 <= hi; p += 4) {
         u32 w = mg_rd32(p);
-        if (writes_x18(w) && !in_data(lib, (mg_addr)(p - lib->base))) {
+        if (vx && mg_x18_maybe(w)) mg_x18_see(vx, (u32)(p - lib->base), w, (u32)(lo - lib->base), (u32)(hi - lib->base));
+        if (x18_first && writes_x18(w) && !mg_patch_in_data(lib, (mg_addr)(p - lib->base))) {
             if (!*x18_first) *x18_first = (mg_addr)(p - lib->base);
             lib->stats.x18_writes++;
         }
         if ((w & ~31u) == MRS_CTR_EL0) {
             /* (A word its mapping symbols mark as data is left as it is.) */
-            if (in_data(lib, (mg_addr)(p - lib->base))) continue;
+            if (mg_patch_in_data(lib, (mg_addr)(p - lib->base))) continue;
             if (patch_ctr_read(lib, p, (int)(w & 31u))) lib->stats.ctr_reads++;
             else (*ctr_failed)++;
         } else if ((w & ~31u) == MRS_TPIDR_EL0 || (w & ~31u) == MSR_TPIDR_EL0) {
-            if (!have || !patch_tp_access(lib, p, (w & ~31u) == MSR_TPIDR_EL0, (int)(w & 31u), where, offset)) {
+            /* (TPIDR_EL0 the guest's own: the access is Android's as it is.) */
+            if (where == 1) lib->stats.tp_native++;
+            else if (!have || !patch_tp_access(lib, p, (w & ~31u) == MSR_TPIDR_EL0, (int)(w & 31u), where, offset)) {
                 lib->stats.tp_reads_failed++;
                 if ((*failed)++ < 4)
                     mg_warn("ld: %s+0x%x: an access of the thread pointer is left as it is", lib->name, (unsigned)(p - lib->base));
@@ -643,38 +770,64 @@ static void patch_range(mg_lib *lib, u8 *lo, u8 *hi, bool have, u32 where, u32 o
     }
 }
 
+/* What the patch of a library depends on beside its bytes (ld/mg_ld_text.c: copies share it only where it is the same). */
+u32 mg_patch_env(const mg_lib *lib)
+{
+    (void)lib;
+    if (g_trap_svc < 0) g_trap_svc = mg_flag("trap-svc") ? 1 : 0;
+    return (g_trap_svc > 0 ? 1u : 0u) | (tp_native() ? 2u : 0u) | (mg_x18_on() ? 4u : 0u);
+}
+
 void mg_patch_segment(mg_lib *lib, u8 *seg, size_t size)
 {
     u32 where = 0, offset = 0, svc = 0, failed = 0, led = lib->stats.svc_led_out, x18 = lib->stats.x18_writes, ctr = lib->stats.ctr_reads,
         ctr_failed = 0;
     mg_addr x18_first = 0;
-    bool have = mg_guest_tp_where(&where, &offset) && (where == 18 || where == 0) && offset % 8 == 0 && offset < 32768;
-    bool trap;
+    mg_x18_pass *vx18;
+    bool have, trap, rewrite;
     int k;
+    /* `where` 1: TPIDR_EL0 is the guest's own (tp_native), nothing to rewrite; 18 the TEB's slot through x18; 0 Linux's. */
+    if (tp_native()) {
+        where = 1;
+        have = true;
+    } else {
+        have = mg_guest_tp_where(&where, &offset) && (where == 18 || where == 0) && offset % 8 == 0 && offset < 32768;
+    }
     if (g_trap_svc < 0) g_trap_svc = mg_flag("trap-svc") ? 1 : 0;
     trap = g_trap_svc > 0;
     if (!have) mg_err("ld: %s: the host has no place for the guest's thread pointer; its reads are left as they are", lib->name);
+    /* The x64 translator owns the guest's x18. Native Windows ARM64 uses it for the TEB. */
+    const bool guest_x18 = !strcmp(mg_host_name(), "win32-x64-arm64-translated");
+    mg_addr *const x18_site = guest_x18 ? NULL : &x18_first;
+    /* The instructions that name x18, found by the walk as it goes (arm64/mg_x18_arm64.c): rewritten after, where some write it. */
+    vx18 = have && !guest_x18 ? mg_x18_begin(lib) : NULL;
     if (!lib->ncode) {
-        patch_range(lib, seg, seg + size, have, where, offset, trap, &svc, &failed, &x18_first, &ctr_failed);
+        patch_range(lib, seg, seg + size, have, where, offset, trap, &svc, &failed, x18_site, &ctr_failed, vx18);
     } else {
         for (k = 0; k < lib->ncode; k++) {
             u8 *lo = lib->base + lib->code[k][0], *hi = lib->base + lib->code[k][1];
             if (lo < seg) lo = seg;
             if (hi > seg + size) hi = seg + size;
-            if (lo < hi) patch_range(lib, lo, hi, have, where, offset, trap, &svc, &failed, &x18_first, &ctr_failed);
+            if (lo < hi) patch_range(lib, lo, hi, have, where, offset, trap, &svc, &failed, x18_site, &ctr_failed, vx18);
         }
     }
+    rewrite = vx18 && mg_x18_writes(vx18) > 0;
     ctr = lib->stats.ctr_reads - ctr;
     if (ctr || ctr_failed)
         mg_log(ctr_failed ? MG_LOG_WARN : MG_LOG_INFO,
                "ld: %s: %u reads of CTR_EL0, the cache's type, which Windows refuses in user mode, made an ARMv8 core's value "
                "(64-byte lines)%s", lib->name, (unsigned)ctr, ctr_failed ? ", and some out of an island's reach: the fault handler answers those" : "");
     x18 = lib->stats.x18_writes - x18;
-    if (x18)
+    if (x18 && rewrite)
+        mg_info("ld: %s: %u instructions write x18, the first at +0x%x: on Windows the thread's TEB, which Windows' functions and "
+                "the dispatch of an exception read -- made a virtual x18 (the next line)", lib->name, (unsigned)x18, (unsigned)x18_first);
+    else if (x18)
         mg_log(MG_HOST_WINDOWS ? MG_LOG_WARN : MG_LOG_INFO,
                "ld: %s: %u instructions write x18, the first at +0x%x: on Windows the thread's TEB, which Windows' functions and the "
-               "dispatch of an exception read -- a thread that has run one ends at the next of them", lib->name, (unsigned)x18,
-               (unsigned)x18_first);
+               "dispatch of an exception read%s%s", lib->name, (unsigned)x18, (unsigned)x18_first, MG_HOST_WINDOWS ? " -- " : "",
+               MG_HOST_WINDOWS ? x18_kernel_said() : "");
+    if (rewrite) mg_x18_rewrite(vx18, where, offset);
+    mg_x18_free(vx18);
     led = lib->stats.svc_led_out - led;
 #if MG_GUEST_CODE
     /* Every thread a stack for them from now on: those there already, and each one made later (ld/mg_tls.c). */
@@ -700,6 +853,11 @@ bool mg_patch_svc_target(mg_addr pc, mg_addr *target)
     }
     return false;
 }
+
+/* (Code an app writes into anonymous memory of its own is walked on 32-bit ARM alone, arm/mg_patch.c; not yet here.) */
+u32 mg_patch_code_written(u8 *p, size_t size) { (void)p; (void)size; return 0; }
+void mg_patch_code_forget(const u8 *p, size_t size) { (void)p; (void)size; }
+void mg_patch_set_written_svc(int mode) { (void)mode; }
 
 /* (Every access is rewritten where it is: none is left behind a breakpoint, as some are on 32-bit ARM.) */
 bool mg_patch_tp_target(mg_addr pc, int *reg, mg_addr *target)

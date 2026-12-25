@@ -34,8 +34,19 @@ public final class CameraNative {
     public static native int frameBytes(int width, int height, int format);
     /** The picture held into dst in an ImageFormat (NV21, YV12): the bytes written, -1 when dst is too small. */
     public static native int copyFrame(long h, byte[] dst, int format);
+    /** The picture held into a direct buffer, from its start, in an ImageFormat (NV21, YV12): the bytes written, -1 when it cannot be. */
+    public static native int copyFrameTo(long h, java.nio.ByteBuffer dst, int format);
     /** The picture held into dst, mirrored first if asked and turned `rotation` degrees clockwise: dst is of the turned size. */
     public static native boolean render(long h, android.graphics.Bitmap dst, int rotation, boolean mirror);
+    /**
+     * The picture held copied for a view, which a preview's own thread then draws (renderView, as render draws the one held)
+     * while the camera's thread goes on with the next; viewSize is that copy's width << 16 | height. Not two at once.
+     */
+    public static native boolean holdView(long h);
+    public static native int viewSize(long h);
+    public static native boolean renderView(long h, android.graphics.Bitmap dst, int rotation, boolean mirror);
+    /** out = { the pictures kept since start, those dropped for coming sooner than the rate it was started at }. */
+    public static native void counts(long h, long[] out);
     public static native boolean focus(long h, int mode);
     public static native void torch(long h, boolean on);
     public static native void close(long h);

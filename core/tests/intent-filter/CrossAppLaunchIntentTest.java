@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Map;
 
 public final class CrossAppLaunchIntentTest {
     public static final class Note implements Parcelable {
@@ -86,8 +87,26 @@ public final class CrossAppLaunchIntentTest {
 
     public static void main(String[] args) throws Exception {
         boolean reader = args.length == 2 && "read".equals(args[0]);
-        File shared = new File(reader ? args[1] : args[0]);
+        boolean missing = args.length == 2 && "missing".equals(args[0]);
+        File shared = new File(reader || missing ? args[1] : args[0]);
         System.setProperty("acl.crossapp.results", shared.getPath());
+        if (missing) {
+            Native.apps = "example.other\texample.other.Main\tOther\t1\t1\n";
+            boolean rejected = false;
+            try {
+                PhoneApps.start(new Intent().setComponent(new ComponentName("example.other", "example.other.Main")));
+            } catch (android.content.ActivityNotFoundException expected) { rejected = true; }
+            check(rejected && Native.launchedPackage == null, "unwritten intent does not launch");
+            return;
+        }
+        Intent confirmation = new Intent().putExtra(PlaySplits.CONFIRM_EXTRA, "/data/megler-play-splits/../outside");
+        check(PlaySplits.confirmation(null, getLoader()) == null, "null confirmation preserved");
+        check(PlaySplits.confirmation(confirmation, getLoader()) == confirmation, "confirmation unchanged outside Play Store");
+        Native.currentPackage = "com.android.vending";
+        check(PlaySplits.confirmation(confirmation, getLoader()) == confirmation, "unsafe confirmation path rejected");
+        check(PlaySplits.confirming(confirmation), "confirmation request recognized");
+        check(!PlaySplits.confirming(new Intent()), "ordinary request is not confirmation");
+        Native.currentPackage = "example.caller";
         String cls = TargetActivity.class.getName();
         File requestFile = new File(shared, "request");
         if (reader) {
@@ -118,7 +137,9 @@ public final class CrossAppLaunchIntentTest {
         Native.apps = "example.other\texample.other.Main\tOther\t1\t1\n";
         Native.activities = "{\"activities\":[{\"name\":\"example.other.Alias\",\"target\":\"" + cls +
             "\",\"enabled\":true,\"exported\":true,\"filters\":[{\"actions\":[\"" + Intent.ACTION_SEND_MULTIPLE +
-            "\"],\"categories\":[\"" + Intent.CATEGORY_DEFAULT + "\"],\"types\":[\"text/plain\"]}]}]}";
+            "\"],\"categories\":[\"" + Intent.CATEGORY_DEFAULT + "\"],\"types\":[\"text/plain\"],\"autoVerify\":true}]}]}";
+        check(PhoneApps.activities(PhoneApps.find("example.other")).get(0).filters().get(0).autoVerify,
+                "autoVerify survives exported activity metadata");
         Intent original = fixture();
         Intent copy = new Intent(original);
         check(copy.getSelector() != original.getSelector() && copy.getSelector() != null, "selector copied independently");
@@ -150,6 +171,42 @@ public final class CrossAppLaunchIntentTest {
         boolean rejected = false;
         try { PhoneApps.start(main); } catch (android.content.ActivityNotFoundException expected) { rejected = true; }
         check(rejected, "shell refusal is not reported as success");
+        Map<String, Object> confirmable = confirmable();
+        Class<?> followClass = Class.forName("megler.PlaySplits$Follow");
+        java.lang.reflect.Constructor<?> follow = followClass.getDeclaredConstructors()[0];
+        follow.setAccessible(true);
+        File events = new File(shared, "events");
+        Files.write(events.toPath(), "{}\n{}\n".getBytes(StandardCharsets.UTF_8));
+        Object pending = follow.newInstance("example.caller", "module", events, 123, false, false);
+        java.lang.reflect.Field position = followClass.getDeclaredField("at");
+        position.setAccessible(true);
+        position.setInt(pending, 1);
+        confirmable.put("confirmation", pending);
+        Intent confirmLaunch = new Intent(fixture()).putExtra(PlaySplits.CONFIRM_EXTRA, "/unused/confirmation");
+        rejected = false;
+        try { PhoneApps.start(confirmLaunch); } catch (android.content.ActivityNotFoundException expected) { rejected = true; }
+        check(rejected && confirmable.get("confirmation") == pending, "failed confirmation launch remains retryable");
+        android.os.Looper.prepareMainLooper();
+        Native.acceptLaunch = true;
+        check(PhoneApps.start(confirmLaunch), "confirmation launch succeeds on retry");
+        java.lang.reflect.Field followedField = PlaySplits.class.getDeclaredField("sFollowed");
+        followedField.setAccessible(true);
+        Object resumed = ((Map<?, ?>) followedField.get(null)).get(123);
+        check(!confirmable.containsKey("confirmation") && resumed != null && position.getInt(resumed) == 1,
+            "confirmation resumes at the first unread event");
+        Process unavailable = new ProcessBuilder(new File(System.getProperty("java.home"), "bin/java").getPath(),
+            "-cp", System.getProperty("java.class.path"), CrossAppLaunchIntentTest.class.getName(),
+            "missing", new File(shared, "missing-shared").getPath()).inheritIO().start();
+        check(unavailable.waitFor() == 0, "intent write failure rejected");
         System.out.println("CrossAppLaunchIntentTest: PASS (two JVMs, files and full result)");
+    }
+
+    private static ClassLoader getLoader() { return CrossAppLaunchIntentTest.class.getClassLoader(); }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> confirmable() throws Exception {
+        java.lang.reflect.Field field = PlaySplits.class.getDeclaredField("sConfirmable");
+        field.setAccessible(true);
+        return (Map<String, Object>) field.get(null);
     }
 }

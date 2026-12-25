@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The data app's step "system-colors-v31": a colour and a style kept as Compose's Material 3 keeps its palette (mc3_palette)
+     and an app its dynamic colours, a stand-in at Android 9's level and Android 12's system colours in values-v31 (where the
+     step makes holo_purple's number system_accent1_100's: this SDK has not the name); and a colour whose values-v31 names
+     no system colour. And a style kept as Material Components keeps its DynamicColors overlays: at Android 9's level its
+     parent alone, in values-v31 a colour of its own that names a system colour. -->
+<resources>
+    <color name="loader_dynamic">@android:color/black</color>
+    <color name="loader_plain">#FF111111</color>
+    <style name="loader_palette">
+        <item name="android:colorAccent">@android:color/black</item>
+    </style>
+    <style name="loader_base">
+        <item name="android:colorAccent">@android:color/black</item>
+    </style>
+    <style name="loader_overlay" parent="loader_base" />
+</resources>

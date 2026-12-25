@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the plug-in tells of itself in an XML of its own, which another app reads by the plug-in's resource number as
+     Android's Settings reads Google Play services' injected settings (PackageItemInfo.loadXmlMetaData, PackageManager.getXml):
+     the test app crossapp's step "resources". -->
+<plugin-info xmlns:android="http://schemas.android.com/apk/res/android" kind="transfer" android:label="@string/service" />

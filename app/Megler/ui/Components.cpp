@@ -3,13 +3,16 @@
 #include "ui/Components.h"
 
 #include "shell/AppPackage.h"
+#include "shell/Arm64Runtime.h"
 #include "shell/Platform.h"
 #include "shell/Strings.h"
+#include "shell/Text.h"
 
 #include <map>
 
 namespace megler::app::ui {
 
+using i18n::t;
 using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
@@ -96,10 +99,15 @@ FrameworkElement apkIcon(const ApkEntry& entry, double size) {
 
 TextBlock apkStatus(const ApkEntry& entry, double size) {
     const auto& p = palette();
-    if (!entry.analysed) return text("Reading…", size, weightNormal(), p.secondaryLabel);
+    if (!entry.analysed) return text(t("library.reading"), size, weightNormal(), p.secondaryLabel);
+    if (arm64Runtime::needsTranslation(entry)) {
+        if (arm64Runtime::canRun(entry))
+            return text("Ready with ARM64 translation", size, weightMedium(), p.green);
+        const auto problem = arm64Runtime::packagingProblem(entry);
+        return text(problem.empty() ? "The ARM64 APK could not be read." : problem, size, weightMedium(), p.orange);
+    }
     const bool ready = entry.report.ready();
-    auto t = text(entry.report.status(), size, weightMedium(), ready ? p.green : p.orange);
-    return t;
+    return text(entry.report.status(), size, weightMedium(), ready ? p.green : p.orange);
 }
 
 Border warningCard(std::string_view message) {
@@ -112,10 +120,10 @@ Border warningCard(std::string_view message) {
     g.ColumnDefinitions().Append(c0);
     g.ColumnDefinitions().Append(c1);
     g.Children().Append(mark);
-    auto t = text(message, font::bodyMedium, weightNormal(), palette().onSurface);
-    t.Margin(ThicknessHelper::FromLengths(16, 2, 0, 0));
-    Grid::SetColumn(t, 1);
-    g.Children().Append(t);
+    auto words = text(message, font::bodyMedium, weightNormal(), palette().onSurface);
+    words.Margin(ThicknessHelper::FromLengths(16, 2, 0, 0));
+    Grid::SetColumn(words, 1);
+    g.Children().Append(words);
     auto c = card(g, 12, 16);
     c.Margin(ThicknessHelper::FromLengths(0, 8, 0, 8));
     return c;
@@ -131,21 +139,15 @@ UIElement platformWarnings() {
     if (!onCard.empty()) column.Children().Append(warningCard(onCard));
     if (!canRun) {
 #if defined(_M_ARM)
-        column.Children().Append(warningCard(
-            "This phone has not let Megler make code executable (the codeGeneration capability, which an "
-            "interop-unlocked phone grants). APKs can be added and looked at, but none can run."));
+        column.Children().Append(warningCard(t("warning.noCodeGeneration.phone")));
 #elif defined(MG_ELF_HOST)
-        column.Children().Append(warningCard(
-            "Megler's core did not load, or Windows has not let it make code executable (the codeGeneration "
-            "capability): the log says which. APKs can be added and looked at, but none can run."));
+        column.Children().Append(warningCard(t("warning.noCodeGeneration.desktop")));
 #else
-        column.Children().Append(warningCard(
-            "This build is not for an ARM phone: Android code cannot run in it. APKs can be added and looked at."));
+        column.Children().Append(warningCard(t("warning.notArm")));
 #endif
     }
     if (!angle)
-        column.Children().Append(warningCard(platform::angle().summary +
-                                             ". This build has nothing to turn OpenGL ES into Direct3D with, so no app can draw."));
+        column.Children().Append(warningCard(t("warning.noAngle", {{"why", platform::angle().summary}})));
     return column;
 }
 

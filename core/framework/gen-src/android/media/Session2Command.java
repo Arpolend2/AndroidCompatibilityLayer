@@ -5,14 +5,14 @@ package android.media;
 public final class Session2Command implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static int COMMAND_CODE_CUSTOM;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.Session2Command.class);
     public Session2Command(int p0) {}
     public Session2Command(java.lang.String p0, android.os.Bundle p1) {}
     public int describeContents() { return 0; }
     public int getCommandCode() { return (meglerProps.get("CommandCode") instanceof Integer ? (Integer) meglerProps.get("CommandCode") : 0); }
     public java.lang.String getCustomAction() { return (java.lang.String) meglerProps.get("CustomAction"); }
     public android.os.Bundle getCustomExtras() { return (android.os.Bundle) meglerProps.get("CustomExtras"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Session2Command() { this((int) 0); }
     public static final class Result {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

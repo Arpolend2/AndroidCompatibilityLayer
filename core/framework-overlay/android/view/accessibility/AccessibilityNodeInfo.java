@@ -4,6 +4,7 @@ package android.view.accessibility;
 
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class AccessibilityNodeInfo implements android.os.Parcelable {
+    private static final int ACTION_TYPE_MASK = 0xFF000000;
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     private final java.util.ArrayList<Child> meglerChildren = new java.util.ArrayList<>();
     private final java.util.ArrayList<AccessibilityAction> meglerActions = new java.util.ArrayList<>();
@@ -53,7 +54,7 @@ public class AccessibilityNodeInfo implements android.os.Parcelable {
     public static final int CHECKED_STATE_FALSE = 0;
     public static final int CHECKED_STATE_PARTIAL = 2;
     public static final int CHECKED_STATE_TRUE = 1;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator<AccessibilityNodeInfo> CREATOR = megler.Parcels.kept(AccessibilityNodeInfo.class);
     public static final int EXPANDED_STATE_COLLAPSED = 1;
     public static final int EXPANDED_STATE_FULL = 3;
     public static final int EXPANDED_STATE_PARTIAL = 2;
@@ -428,65 +429,80 @@ public class AccessibilityNodeInfo implements android.os.Parcelable {
     public void setUniqueId(java.lang.String p0) { meglerProps.put("UniqueId", p0); }
     public void setViewIdResourceName(java.lang.String p0) { meglerProps.put("ViewIdResourceName", p0); }
     public void setVisibleToUser(boolean p0) { meglerProps.put("VisibleToUser", Boolean.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public void writeToParcelNoRecycle(android.os.Parcel p0, int p1) {}
     public static final class AccessibilityAction implements android.os.Parcelable {
-        private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_ACCESSIBILITY_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_CLEAR_ACCESSIBILITY_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_CLEAR_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_CLEAR_SELECTION = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_SELECTION, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_CLICK = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_COLLAPSE = new AccessibilityAction(AccessibilityNodeInfo.ACTION_COLLAPSE, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_CONTEXT_CLICK;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_COPY = new AccessibilityAction(AccessibilityNodeInfo.ACTION_COPY, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_CUT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CUT, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_DISMISS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_DISMISS, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_DRAG_CANCEL;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_DRAG_DROP;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_DRAG_START;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_EXPAND = new AccessibilityAction(AccessibilityNodeInfo.ACTION_EXPAND, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_HIDE_TOOLTIP;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_IME_ENTER =
-                new AccessibilityAction(android.R.id.accessibilityActionImeEnter, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_LONG_CLICK = new AccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_MOVE_WINDOW;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_NEXT_AT_MOVEMENT_GRANULARITY = new AccessibilityAction(AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_NEXT_HTML_ELEMENT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_NEXT_HTML_ELEMENT, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PAGE_DOWN;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PAGE_LEFT;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PAGE_RIGHT;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PAGE_UP;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PASTE = new AccessibilityAction(AccessibilityNodeInfo.ACTION_PASTE, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PRESS_AND_HOLD;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY = new AccessibilityAction(AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_PREVIOUS_HTML_ELEMENT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_PREVIOUS_HTML_ELEMENT, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_BACKWARD = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_DOWN;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_FORWARD = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_IN_DIRECTION;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_LEFT;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_RIGHT;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_TO_POSITION;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SCROLL_UP;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SELECT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SELECT, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SET_EXTENDED_SELECTION;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SET_PROGRESS;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SET_SELECTION = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SET_TEXT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, null);
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SHOW_ON_SCREEN;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SHOW_TEXT_SUGGESTIONS;
-        public static android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction ACTION_SHOW_TOOLTIP;
-        public static android.os.Parcelable.Creator CREATOR;
-        public static android.util.ArraySet sStandardActions;
-        public long mSerializationFlag;
-        public AccessibilityAction(int p0, java.lang.CharSequence p1) { meglerProps.put("Id", p0); meglerProps.put("Label", p1); }
+        public static final android.util.ArraySet<AccessibilityAction> sStandardActions = new android.util.ArraySet<>();
+        public static final AccessibilityAction ACTION_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        public static final AccessibilityAction ACTION_CLEAR_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS);
+        public static final AccessibilityAction ACTION_SELECT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SELECT);
+        public static final AccessibilityAction ACTION_CLEAR_SELECTION = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_SELECTION);
+        public static final AccessibilityAction ACTION_CLICK = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK);
+        public static final AccessibilityAction ACTION_LONG_CLICK = new AccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+        public static final AccessibilityAction ACTION_ACCESSIBILITY_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+        public static final AccessibilityAction ACTION_CLEAR_ACCESSIBILITY_FOCUS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+        public static final AccessibilityAction ACTION_NEXT_AT_MOVEMENT_GRANULARITY = new AccessibilityAction(AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY);
+        public static final AccessibilityAction ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY = new AccessibilityAction(AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
+        public static final AccessibilityAction ACTION_NEXT_HTML_ELEMENT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_NEXT_HTML_ELEMENT);
+        public static final AccessibilityAction ACTION_PREVIOUS_HTML_ELEMENT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_PREVIOUS_HTML_ELEMENT);
+        public static final AccessibilityAction ACTION_SCROLL_FORWARD = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+        public static final AccessibilityAction ACTION_SCROLL_BACKWARD = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+        public static final AccessibilityAction ACTION_COPY = new AccessibilityAction(AccessibilityNodeInfo.ACTION_COPY);
+        public static final AccessibilityAction ACTION_PASTE = new AccessibilityAction(AccessibilityNodeInfo.ACTION_PASTE);
+        public static final AccessibilityAction ACTION_CUT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_CUT);
+        public static final AccessibilityAction ACTION_SET_SELECTION = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SET_SELECTION);
+        public static final AccessibilityAction ACTION_EXPAND = new AccessibilityAction(AccessibilityNodeInfo.ACTION_EXPAND);
+        public static final AccessibilityAction ACTION_COLLAPSE = new AccessibilityAction(AccessibilityNodeInfo.ACTION_COLLAPSE);
+        public static final AccessibilityAction ACTION_DISMISS = new AccessibilityAction(AccessibilityNodeInfo.ACTION_DISMISS);
+        public static final AccessibilityAction ACTION_SET_TEXT = new AccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT);
+        public static final AccessibilityAction ACTION_SHOW_ON_SCREEN = new AccessibilityAction(android.R.id.accessibilityActionShowOnScreen);
+        public static final AccessibilityAction ACTION_SCROLL_TO_POSITION = new AccessibilityAction(android.R.id.accessibilityActionScrollToPosition);
+        public static final AccessibilityAction ACTION_SCROLL_UP = new AccessibilityAction(android.R.id.accessibilityActionScrollUp);
+        public static final AccessibilityAction ACTION_SCROLL_LEFT = new AccessibilityAction(android.R.id.accessibilityActionScrollLeft);
+        public static final AccessibilityAction ACTION_SCROLL_DOWN = new AccessibilityAction(android.R.id.accessibilityActionScrollDown);
+        public static final AccessibilityAction ACTION_SCROLL_RIGHT = new AccessibilityAction(android.R.id.accessibilityActionScrollRight);
+        public static final AccessibilityAction ACTION_PAGE_UP = new AccessibilityAction(android.R.id.accessibilityActionPageUp);
+        public static final AccessibilityAction ACTION_PAGE_DOWN = new AccessibilityAction(android.R.id.accessibilityActionPageDown);
+        public static final AccessibilityAction ACTION_PAGE_LEFT = new AccessibilityAction(android.R.id.accessibilityActionPageLeft);
+        public static final AccessibilityAction ACTION_PAGE_RIGHT = new AccessibilityAction(android.R.id.accessibilityActionPageRight);
+        public static final AccessibilityAction ACTION_CONTEXT_CLICK = new AccessibilityAction(android.R.id.accessibilityActionContextClick);
+        public static final AccessibilityAction ACTION_SET_PROGRESS = new AccessibilityAction(android.R.id.accessibilityActionSetProgress);
+        public static final AccessibilityAction ACTION_MOVE_WINDOW = new AccessibilityAction(android.R.id.accessibilityActionMoveWindow);
+        public static final AccessibilityAction ACTION_SHOW_TOOLTIP = new AccessibilityAction(android.R.id.accessibilityActionShowTooltip);
+        public static final AccessibilityAction ACTION_HIDE_TOOLTIP = new AccessibilityAction(android.R.id.accessibilityActionHideTooltip);
+        public static final AccessibilityAction ACTION_PRESS_AND_HOLD = new AccessibilityAction(android.R.id.accessibilityActionPressAndHold);
+        public static final AccessibilityAction ACTION_IME_ENTER = new AccessibilityAction(android.R.id.accessibilityActionImeEnter);
+        public static final AccessibilityAction ACTION_DRAG_START = new AccessibilityAction(android.R.id.accessibilityActionDragStart);
+        public static final AccessibilityAction ACTION_DRAG_DROP = new AccessibilityAction(android.R.id.accessibilityActionDragDrop);
+        public static final AccessibilityAction ACTION_DRAG_CANCEL = new AccessibilityAction(android.R.id.accessibilityActionDragCancel);
+        public static final AccessibilityAction ACTION_SHOW_TEXT_SUGGESTIONS = new AccessibilityAction(android.R.id.accessibilityActionShowTextSuggestions);
+        public static final AccessibilityAction ACTION_SCROLL_IN_DIRECTION = new AccessibilityAction(android.R.id.accessibilityActionScrollInDirection);
+        public static final AccessibilityAction ACTION_SET_EXTENDED_SELECTION = new AccessibilityAction(android.R.id.accessibilityActionSetExtendedSelection);
+        public static final android.os.Parcelable.Creator<AccessibilityAction> CREATOR = new android.os.Parcelable.Creator<AccessibilityAction>() {
+            public AccessibilityAction createFromParcel(android.os.Parcel in) { return new AccessibilityAction(in.readInt(), in.readString()); }
+            public AccessibilityAction[] newArray(int size) { return new AccessibilityAction[size]; }
+        };
+        private final int mActionId;
+        private final java.lang.CharSequence mLabel;
+        public long mSerializationFlag = -1L;
+        public AccessibilityAction(int actionId, java.lang.CharSequence label) {
+            if ((actionId & ACTION_TYPE_MASK) == 0 && Integer.bitCount(actionId) != 1)
+                throw new IllegalArgumentException("Invalid standard action id");
+            mActionId = actionId;
+            mLabel = label;
+        }
+        private AccessibilityAction(int standardActionId) {
+            this(standardActionId, null);
+            mSerializationFlag = 1L << sStandardActions.size();
+            sStandardActions.add(this);
+        }
         public int describeContents() { return 0; }
-        public int getId() { return (meglerProps.get("Id") instanceof Integer ? (Integer) meglerProps.get("Id") : 0); }
-        public java.lang.CharSequence getLabel() { return (java.lang.CharSequence) meglerProps.get("Label"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
-        AccessibilityAction() { this((int) 0, (java.lang.CharSequence) null); }
+        public int getId() { return mActionId; }
+        public java.lang.CharSequence getLabel() { return mLabel; }
+        public void writeToParcel(android.os.Parcel out, int flags) { out.writeInt(mActionId); out.writeString(mLabel == null ? null : mLabel.toString()); }
+        @Override public int hashCode() { return mActionId; }
+        @Override public boolean equals(Object other) { return other == this || (other instanceof AccessibilityAction && mActionId == ((AccessibilityAction) other).mActionId); }
+        @Override public String toString() { return "AccessibilityAction: " + mActionId + " - " + mLabel; }
     }
     public static final class CollectionInfo {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -608,36 +624,36 @@ public class AccessibilityNodeInfo implements android.os.Parcelable {
     }
     public static final class Selection implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator<Selection> CREATOR = megler.Parcels.kept(Selection.class);
         public Selection(android.view.accessibility.AccessibilityNodeInfo.SelectionPosition p0, android.view.accessibility.AccessibilityNodeInfo.SelectionPosition p1) {}
         public int describeContents() { return 0; }
         public android.view.accessibility.AccessibilityNodeInfo.SelectionPosition getEnd() { return (android.view.accessibility.AccessibilityNodeInfo.SelectionPosition) meglerProps.get("End"); }
         public android.view.accessibility.AccessibilityNodeInfo.SelectionPosition getStart() { return (android.view.accessibility.AccessibilityNodeInfo.SelectionPosition) meglerProps.get("Start"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         Selection() { this((android.view.accessibility.AccessibilityNodeInfo.SelectionPosition) null, (android.view.accessibility.AccessibilityNodeInfo.SelectionPosition) null); }
     }
     public static final class SelectionPosition implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator<SelectionPosition> CREATOR = megler.Parcels.kept(SelectionPosition.class);
         public SelectionPosition(android.view.View p0, int p1) {}
         public SelectionPosition(android.view.View p0, int p1, int p2) {}
         public SelectionPosition(android.view.accessibility.AccessibilityNodeInfo p0, int p1) {}
         public int describeContents() { return 0; }
         public android.view.accessibility.AccessibilityNodeInfo getNode() { return (android.view.accessibility.AccessibilityNodeInfo) meglerProps.get("Node"); }
         public int getOffset() { return (meglerProps.get("Offset") instanceof Integer ? (Integer) meglerProps.get("Offset") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         SelectionPosition() { this((android.view.View) null, (int) 0); }
     }
     public static final class TouchDelegateInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator<TouchDelegateInfo> CREATOR = megler.Parcels.kept(TouchDelegateInfo.class);
         public TouchDelegateInfo(java.util.Map p0) {}
         public int describeContents() { return 0; }
         public long getAccessibilityIdForRegion(android.graphics.Region p0) { return 0L; }
         public android.graphics.Region getRegionAt(int p0) { return null; }
         public int getRegionCount() { return (meglerProps.get("RegionCount") instanceof Integer ? (Integer) meglerProps.get("RegionCount") : 0); }
         public android.view.accessibility.AccessibilityNodeInfo getTargetForRegion(android.graphics.Region p0) { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         TouchDelegateInfo() { this((java.util.Map) null); }
     }
 }

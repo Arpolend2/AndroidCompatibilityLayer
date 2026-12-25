@@ -4,7 +4,7 @@ package android.telecom;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CallAudioState implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.CallAudioState.class);
     public static final int ROUTE_ALL = 31;
     public static final int ROUTE_BLUETOOTH = 2;
     public static final int ROUTE_EARPIECE = 1;
@@ -24,6 +24,6 @@ public final class CallAudioState implements android.os.Parcelable {
     public java.util.Collection getSupportedBluetoothDevices() { return (meglerProps.get("SupportedBluetoothDevices") != null ? (java.util.Collection) meglerProps.get("SupportedBluetoothDevices") : new java.util.ArrayList()); }
     public int getSupportedRouteMask() { return (meglerProps.get("SupportedRouteMask") instanceof Integer ? (Integer) meglerProps.get("SupportedRouteMask") : 0); }
     public boolean isMuted() { return (meglerProps.get("Muted") instanceof Boolean ? (Boolean) meglerProps.get("Muted") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CallAudioState() { this((android.telecom.AudioState) null); }
 }

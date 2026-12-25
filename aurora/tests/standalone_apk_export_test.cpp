@@ -338,6 +338,23 @@ int main(int argc, char **argv)
         StandaloneApkExport storeExporter(root.path(), root.path(), other, nullptr, QString(),
                                          StandaloneApkExport::QueueLaunch);
         const auto storeCallbacks = storeExporter.host();
+        const QByteArray failedRequest("request_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apk");
+        const QString failedResult = QDir(storeExporter.appsDir()).filePath(
+                    QStringLiteral("installs/") + QString::fromLatin1(failedRequest) + QStringLiteral(".txt"));
+        if (!storeCallbacks.install_apk(storeCallbacks.user, "/outside.apk", failedRequest.constData()) ||
+            !storeExporter.hasPendingRequests() ||
+            !waitUntil([&]() { return QFile::exists(failedResult); }) ||
+            !storeExporter.hasPendingRequests()) {
+            std::fprintf(stderr, "Store import did not wait for the guest to receive the error\n");
+            return 1;
+        }
+        QFile acknowledgement(failedResult.left(failedResult.size() - 4) + QStringLiteral(".ack"));
+        if (!acknowledgement.open(QIODevice::WriteOnly)) return 1;
+        acknowledgement.close();
+        if (storeExporter.hasPendingRequests()) {
+            std::fprintf(stderr, "Acknowledged Store import remained pending\n");
+            return 1;
+        }
         manager.launched.clear();
         const char *activity = "org.example.library.Other~abc-12-1";
         if (!storeCallbacks.launch_app(storeCallbacks.user, "org.example.library", activity) ||

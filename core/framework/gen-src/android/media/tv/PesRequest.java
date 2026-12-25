@@ -4,11 +4,11 @@ package android.media.tv;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PesRequest extends android.media.tv.BroadcastInfoRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.PesRequest.class);
     public PesRequest(int p0, int p1, int p2, int p3) { super(); }
     public int describeContents() { return 0; }
     public int getStreamId() { return (meglerProps.get("StreamId") instanceof Integer ? (Integer) meglerProps.get("StreamId") : 0); }
     public int getTsPid() { return (meglerProps.get("TsPid") instanceof Integer ? (Integer) meglerProps.get("TsPid") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PesRequest() { this((int) 0, (int) 0, (int) 0, (int) 0); }
 }

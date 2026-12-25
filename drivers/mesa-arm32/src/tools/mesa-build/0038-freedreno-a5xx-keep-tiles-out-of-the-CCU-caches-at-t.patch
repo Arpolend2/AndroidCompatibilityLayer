@@ -1,0 +1,120 @@
+From 0bddcabf33f2c2dcdc5ebb37925fe7436984d90a Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Thu, 26 Nov 2026 00:49:59 +0700
+Subject: [PATCH] freedreno/a5xx: keep tiles out of the CCU caches at the top
+ of GMEM
+
+In GMEM mode RB_CCU_CNTL places the CCU depth and color caches in GMEM
+(0x7c13c080: depth at 960 KiB, color at 992 KiB, 32 KiB each), but the tile
+layout could use the whole 1 MiB, so large bins (e.g. 1080x1920) overlapped
+the caches.  The blob reserves that range (HwGmemReservedForCache).
+
+- fd5_screen_init: subtract 2 * FD5_CCU_CACHE_SIZE (64 KiB) from the GMEM
+  size used for tiles.
+- fd5_gmem_ccu_cntl(): build RB_CCU_CNTL from the GMEM size (depth cache
+  right above the tile range, color above it, both in 1/4 mode).  Same
+  0x7c13c080 for 1 MiB; also correct when FD_MESA_GMEM shrinks GMEM.
+
+dEQP GLES2/GLES3 (color_clear, depth_stencil_clear, read_pixels, fbo,
+fragment_ops, texture, transform_feedback): no change vs before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_gmem.c | 26 +++++++++++++++++--
+ src/gallium/drivers/freedreno/a5xx/fd5_gmem.h |  6 +++++
+ .../drivers/freedreno/a5xx/fd5_screen.c       |  9 +++++++
+ 3 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index df1cb8b..dc45dcf 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -240,6 +240,26 @@ emit_msaa(struct fd_ringbuffer *ring, uint32_t nr_samples)
+                           A5XX_GRAS_SC_DEST_MSAA_CNTL_MSAA_DISABLE));
+ }
+ 
++/* RB_CCU_CNTL for GMEM rendering, same layout as the blob (A5xContext::HwInit):
++ *   [31:21] color cache offset in GMEM, KiB
++ *   [20:19] color cache size mode (0: full, 1: 1/2, 2: 1/4)
++ *   [18:8]  depth cache offset in GMEM, KiB
++ *   [7:6]   depth cache size mode
++ * Both caches use 1/4 mode (FD5_CCU_CACHE_SIZE each) and sit right above the
++ * GMEM range used for tiles (fd5_screen_init() reserves it): depth first,
++ * then color.  With a 1 MiB GMEM this gives the 0x7c13c080 seen in blob
++ * traces.
++ */
++uint32_t
++fd5_gmem_ccu_cntl(const struct fd_screen *screen)
++{
++   uint32_t depth_off = screen->gmemsize_bytes / 1024;
++   uint32_t color_off = depth_off + FD5_CCU_CACHE_SIZE / 1024;
++
++   return ((color_off & 0x7ff) << 21) | (2 << 19) |
++          ((depth_off & 0x7ff) << 8) | (2 << 6);
++}
++
+ static bool
+ use_hw_binning(struct fd_batch *batch)
+ {
+@@ -413,10 +433,12 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+    OUT_PKT4(ring, REG_A5XX_VFD_POWER_CNTL, 1);
+    OUT_RING(ring, ctx->screen->info->num_sp_cores - 1); /* VFD_POWER_CNTL */
+ 
+-   /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
++   /* 0x10000000 for BYPASS.. fd5_gmem_ccu_cntl() (0x7c13c080 with 1 MiB
++    * GMEM) for GMEM:
++    */
+    fd_wfi(batch, ring);
+    OUT_PKT4(ring, REG_A5XX_RB_CCU_CNTL, 1);
+-   OUT_RING(ring, 0x7c13c080); /* RB_CCU_CNTL */
++   OUT_RING(ring, fd5_gmem_ccu_cntl(batch->ctx->screen)); /* RB_CCU_CNTL */
+ 
+    emit_zs(ring, &pfb->zsbuf, batch->gmem_state);
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, batch->gmem_state);
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.h b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.h
+index 3dbfc3c..ce11409 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.h
+@@ -11,6 +11,12 @@
+ 
+ #include "pipe/p_context.h"
+ 
++struct fd_screen;
++
++/* Size of each CCU cache (color, depth) kept at the top of GMEM. */
++#define FD5_CCU_CACHE_SIZE (32 * 1024)
++
+ void fd5_gmem_init(struct pipe_context *pctx);
++uint32_t fd5_gmem_ccu_cntl(const struct fd_screen *screen);
+ 
+ #endif /* FD5_GMEM_H_ */
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index dddf15c..2a33320 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -15,6 +15,7 @@
+ #include "fd5_format.h"
+ #include "fd5_resource.h"
+ #include "fd5_screen.h"
++#include "fd5_gmem.h"
+ 
+ #include "ir3/ir3_compiler.h"
+ 
+@@ -133,6 +134,14 @@ fd5_screen_init(struct pipe_screen *pscreen)
+     */
+    screen->tile_mode = fd5_tile_mode;
+ 
++   /* The CCU color and depth caches live at the top of GMEM while rendering
++    * in GMEM mode (RB_CCU_CNTL, see fd5_gmem_ccu_cntl()).  Keep tiles out of
++    * that range, like the blob (A5xContext::HwGmemReservedForCache): with a
++    * 1 MiB GMEM the caches use the last 64 KiB.
++    */
++   if (screen->gmemsize_bytes > 2 * FD5_CCU_CACHE_SIZE)
++      screen->gmemsize_bytes -= 2 * FD5_CCU_CACHE_SIZE;
++
+    fd5_emit_init_screen(pscreen);
+    ir3_screen_init(pscreen);
+ 
+-- 
+2.35.1.windows.2
+

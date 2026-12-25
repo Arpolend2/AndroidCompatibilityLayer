@@ -41,6 +41,8 @@ public class Surface implements android.os.Parcelable {
     }
     public boolean isValid() { return !mReleased && (mProducer == null || mProducer.valid()); }
     public void release() { mReleased = true; }
+    /** A SurfaceView's own surface made again (its surfaceCreated): valid again after an app's release(), as Android's
+     *  SurfaceView gives its Surface the new surface (copyFrom) -- Facebook releases its full-screen SurfaceView's own. */
     void meglerRevive() { mReleased = false; }
     public Canvas lockCanvas(Rect dirty) throws OutOfResourcesException, IllegalArgumentException { if (mProducer == null) throw new IllegalStateException("Surface has no buffer to draw into"); return mProducer.lock(dirty); }
     public Canvas lockHardwareCanvas() { return lockCanvas(null); }

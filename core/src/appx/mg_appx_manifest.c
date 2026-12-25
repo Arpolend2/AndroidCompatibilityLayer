@@ -3,7 +3,8 @@
  *
  * Everything Megler's manifest says stays, its capabilities, dependencies, entry point and the publisher cache folder
  * among them, so that an app's package runs Megler as Megler runs; what makes it a package of its own is changed:
- *   - Identity's Name: "MeglerApp." and the Android package, which has only letters, digits, '.' and '_' (Android's rule),
+ *   - Identity's Name: "MeglerApp." ("Microsoft.MicrosoftEdge." in an Xbox build with MEGLER_XBOX_EDGE_IDENTITY, which is
+ *     never a release's: docs/XBOX.md) and the Android package, which has only letters, digits, '.' and '_' (Android's rule),
  *     '_' made '-' (an identity name has no '_'), always 50 characters long, the most a name may have: one longer is cut
  *     and given a hash of the whole at its end, one shorter is filled with a dot and a hash of the package (its
  *     resources.pri is made from one for a placeholder as long, mg_appx_pri.c);
@@ -39,8 +40,15 @@ bool mg_appx_app_identity(const char *android_package, char *out, size_t outlen)
     size_t n = 0;
     const char *s;
     if (!android_package[0] || outlen < 51) return false;
-    memcpy(name, "MeglerApp.", 10);
-    n = 10;
+#if defined(MG_APPX_XBOX) && defined(MEGLER_XBOX_EDGE_IDENTITY)
+    static const char prefix[] = "Microsoft.MicrosoftEdge.";
+    const size_t limit = 41; /* Always reserve a dot and at least eight hash digits on Xbox. */
+#else
+    static const char prefix[] = "MeglerApp.";
+    const size_t limit = 50;
+#endif
+    n = sizeof(prefix) - 1;
+    memcpy(name, prefix, n);
     for (s = android_package; *s && n < sizeof(name) - 1; s++) {
         char c = *s;
         if (c == '_') c = '-';
@@ -48,7 +56,7 @@ bool mg_appx_app_identity(const char *android_package, char *out, size_t outlen)
         name[n++] = c;
     }
     name[n] = 0;
-    if (*s || n > 50) {
+    if (*s || n > limit) {
         /* Cut to 41 and a hash of the whole: "MeglerApp.com.example.a-very-long-nam.1a2b3c4d" */
         if (name[40] == '.') name[40] = '-';
         snprintf(name + 41, sizeof(name) - 41, ".%08x", (unsigned)(fnv64(android_package, 0xcbf29ce484222325ull) >> 32));
@@ -219,6 +227,21 @@ static const struct {
     { "android.permission.BLUETOOTH_ADVERTISE", MG_APPX_CAP_BLUETOOTH },
     { "android.permission.BLUETOOTH", MG_APPX_CAP_BLUETOOTH },
     { "android.permission.BLUETOOTH_ADMIN", MG_APPX_CAP_BLUETOOTH },
+    /*
+     * Where a call's sound goes (player/AudioHost.cpp, Windows.Phone.Media.Devices' AudioRoutingManager): Android lets an app
+     * say so, with AudioManager's setMode and setSpeakerphoneOn, only with MODIFY_AUDIO_SETTINGS. The phone's audio policy
+     * service (AudioSrvPolicyManager.dll) answers SetAudioEndpoint with 0x80070005 to a package that declares no voipCall:
+     * imo Lite's call was refused the earpiece, and the loudspeaker its speaker button asked for.
+     */
+    { "android.permission.MODIFY_AUDIO_SETTINGS", MG_APPX_CAP_VOIP },
+    /*
+     * The phone's NFC (player/NfcHost.cpp, docs/NFC.md): tags' NDEF messages come from Windows' ProximityDevice, which a
+     * package without the device capability proximity is not given -- on the HP Elite x3 Mir Pay's package had the NFC
+     * smart card reader and the card emulator without it, and no ProximityDevice (package 764). Android 11's
+     * NFC_PREFERRED_PAYMENT_INFO is a payment app's too.
+     */
+    { "android.permission.NFC", MG_APPX_CAP_NFC },
+    { "android.permission.NFC_PREFERRED_PAYMENT_INFO", MG_APPX_CAP_NFC },
 };
 
 unsigned mg_appx_capabilities(const char *const *permissions, int count, bool sms_retriever)
@@ -250,13 +273,18 @@ static const struct {
     { "picturesLibrary", MG_APPX_CAP_PICTURES },
     { "videosLibrary", MG_APPX_CAP_VIDEOS },
     { "musicLibrary", MG_APPX_CAP_MUSIC },
+    { "voipCall", MG_APPX_CAP_VOIP },
     { "chat", MG_APPX_CAP_CHAT },
     { "phoneCallHistoryPublic", MG_APPX_CAP_CALL_HISTORY },
     { "webcam", MG_APPX_CAP_WEBCAM },
     { "microphone", MG_APPX_CAP_MICROPHONE },
     { "location", MG_APPX_CAP_LOCATION },
     { "bluetooth", MG_APPX_CAP_BLUETOOTH },
+    /* (Turning the radios on and off goes with them, Windows' Radio.SetStateAsync: the Bluetooth radio's for BluetoothAdapter.enable
+       and disable, the Wi-Fi radio's for WifiManager.setWifiEnabled.) */
+    { "radios", MG_APPX_CAP_BLUETOOTH | MG_APPX_CAP_WIFI },
     { "wiFiControl", MG_APPX_CAP_WIFI },
+    { "proximity", MG_APPX_CAP_NFC },
     /*
      * Never an app's: the documents library and a memory card are reached only with file types declared, and an app's package
      * declares none (Megler's association of APKs is taken out); a folder there comes in through the folder picker
@@ -265,6 +293,9 @@ static const struct {
     { "documentsLibrary", 0 },
     { "removableStorage", 0 },
     { "packageManagement", 0 },
+    /* Megler's own unconstrained extended execution session, for its own work (app/Megler/shell/ExtendedExecution.h); an app's
+       package keeps extendedBackgroundTaskTime, which its compile ahead of time runs by, as one this table does not know. */
+    { "extendedExecutionUnconstrained", 0 },
 };
 
 /*

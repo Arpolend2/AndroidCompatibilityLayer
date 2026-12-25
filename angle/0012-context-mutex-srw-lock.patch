@@ -1,0 +1,29 @@
+--- a/src/libANGLE/ContextMutex.h
++++ b/src/libANGLE/ContextMutex.h
+@@ -25,8 +25,26 @@
+ constexpr bool kIsContextMutexEnabled = false;
+ #endif
+ 
++#if defined(ANGLE_PLATFORM_WINDOWS)
++// Megler: the context's lock, which every call of OpenGL ES takes and lets go of (the share context
++// lock), is a slim reader/writer lock taken and let go of here, where std::mutex was the C runtime's
++// _Mtx_lock and _Mtx_unlock over one, each a few calls deep with the owner's thread id kept: 4.6% of
++// Minecraft's GL thread on this PC, at 25 000 calls a frame. Neither is recursive.
++class ContextSRWMutex final : angle::NonCopyable
++{
++  public:
++    void lock() { AcquireSRWLockExclusive(&mLock); }
++    bool try_lock() { return TryAcquireSRWLockExclusive(&mLock) != FALSE; }
++    void unlock() { ReleaseSRWLockExclusive(&mLock); }
++
++  private:
++    SRWLOCK mLock = SRWLOCK_INIT;
++};
++using ContextMutexType = ContextSRWMutex;
++#else
+ // Use standard mutex for now
+ using ContextMutexType = std::mutex;
++#endif
+ 
+ class ContextMutex final : angle::NonCopyable
+ {

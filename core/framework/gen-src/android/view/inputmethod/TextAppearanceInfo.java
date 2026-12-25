@@ -4,7 +4,7 @@ package android.view.inputmethod;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TextAppearanceInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.inputmethod.TextAppearanceInfo.class);
     public static android.view.inputmethod.TextAppearanceInfo createFromTextView(android.widget.TextView p0) { return new TextAppearanceInfo(); }
     public int describeContents() { return 0; }
     public java.lang.String getFontFeatureSettings() { return (java.lang.String) meglerProps.get("FontFeatureSettings"); }
@@ -29,7 +29,7 @@ public final class TextAppearanceInfo implements android.os.Parcelable {
     public boolean isAllCaps() { return (meglerProps.get("AllCaps") instanceof Boolean ? (Boolean) meglerProps.get("AllCaps") : false); }
     public boolean isElegantTextHeight() { return (meglerProps.get("ElegantTextHeight") instanceof Boolean ? (Boolean) meglerProps.get("ElegantTextHeight") : false); }
     public boolean isFallbackLineSpacing() { return (meglerProps.get("FallbackLineSpacing") instanceof Boolean ? (Boolean) meglerProps.get("FallbackLineSpacing") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected TextAppearanceInfo() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

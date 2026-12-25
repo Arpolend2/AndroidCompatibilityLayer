@@ -1,0 +1,47 @@
+From b7fd88f26b8338a3d8ae8d98a350c3b855b21259 Mon Sep 17 00:00:00 2001
+From: Ilya Vysotsky <il.mohoff2016@yandex.ru>
+Date: Thu, 26 Nov 2026 18:00:00 +0400
+Subject: [PATCH] freedreno: a BO the backend cannot allocate is asked for once
+ more with the BO caches emptied
+
+Megler's patch on top of OpenGLES-For-Windows-Phone's 63 and megler-0025.
+When the backend has no BO for it (the d3dkmt kernel driver out of
+memory, or the 32-bit process out of addresses), bo_new empties the BO
+caches (fd_device_purge) and asks once more; a failure for good is said
+(ERROR_MSG) with the size. What else this patch did on the project's 24
+patches -- fd_bo_new names the BO only where there is one, realloc_bo
+keeps the old BO and says so where it gets no new one -- the project's
+own 0030 does now, and is left to it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/freedreno_bo.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index fae5996..3dc3f6a 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -147,8 +147,18 @@ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
+       return bo;
+ 
+    bo = dev->funcs->bo_new(dev, size, flags);
+-   if (!bo)
++   if (!bo) {
++      /* Out of memory, or of address space: give back what the caches
++       * hold and try once more before failing.
++       */
++      fd_device_purge(dev);
++      bo = dev->funcs->bo_new(dev, size, flags);
++   }
++   if (!bo) {
++      ERROR_MSG("no BO of %u bytes (flags 0x%x), even with the BO caches emptied",
++                size, flags);
+       return NULL;
++   }
+ 
+    simple_mtx_lock(&table_lock);
+    /* add ourself into the handle table: */
+-- 
+2.53.0.windows.2
+

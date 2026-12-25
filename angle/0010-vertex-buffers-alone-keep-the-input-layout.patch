@@ -1,0 +1,280 @@
+--- a/src/libANGLE/renderer/d3d/d3d11/StateManager11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/StateManager11.cpp
+@@ -569,6 +569,7 @@
+       mCurrentValueAttribs(),
+       mCurrentInputLayout(),
+       mDirtyVertexBufferRange(gl::MAX_VERTEX_ATTRIBS, 0),
++      mInputLayoutIsDirty(true),
+       mCurrentPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_UNDEFINED),
+       mLastAppliedDrawMode(gl::PrimitiveMode::InvalidEnum),
+       mCullEverything(false),
+@@ -1483,6 +1484,21 @@
+ void StateManager11::invalidateInputLayout()
+ {
+     mInternalDirtyBits.set(DIRTY_BIT_VERTEX_BUFFERS_AND_INPUT_LAYOUT);
++    mInputLayoutIsDirty = true;
++}
++
++// Megler: an app that draws each of many meshes from buffers of its own with the same vertex
++// formats -- Minecraft's chunks, three thousand draws a frame, each after four
++// glVertexAttribPointer calls naming the next chunk's buffer -- had every draw sort its attributes,
++// look its input layout up (a hash of them), sync the program (the cached input layout's signature
++// computed again, the shaders' executables looked up) and set all sixteen vertex buffer slots,
++// though only buffers had changed: a fifth of its GL thread here. The input layout and the shaders
++// depend on the attributes' formats, divisors and the program, which every change of them
++// invalidates as before (invalidateVertexBuffer, invalidateInputLayout); for a change of buffers
++// alone the slots whose buffer, stride or offset differ are set again (applyVertexBuffers).
++void StateManager11::invalidateVertexBuffersOnly()
++{
++    mInternalDirtyBits.set(DIRTY_BIT_VERTEX_BUFFERS_AND_INPUT_LAYOUT);
+ }
+ 
+ void StateManager11::invalidateIndexBuffer()
+@@ -2738,6 +2754,14 @@
+     gl::DrawElementsType indexTypeOrInvalid,
+     GLsizei instanceCount)
+ {
++    // Megler: the vertex buffers alone (invalidateVertexBuffersOnly): the attributes' order, and the
++    // input layout, are what they were.
++    if (!mInputLayoutIsDirty)
++    {
++        return applyVertexBuffers(context, mode, indexTypeOrInvalid, firstVertex);
++    }
++    mInputLayoutIsDirty = false;
++
+     const auto &vertexArrayAttribs = mVertexArray11->getTranslatedAttribs();
+ 
+     // Sort the attributes according to ensure we re-use similar input layouts.
+--- a/src/libANGLE/renderer/d3d/d3d11/StateManager11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/StateManager11.h
+@@ -195,6 +195,11 @@
+ 
+     // Called by VertexArray11.
+     void invalidateInputLayout();
++
++    // Megler: called by VertexArray11 when only the buffers of its attributes changed (their
++    // buffers, offsets or strides, never their formats): the vertex buffers are applied again at
++    // the next draw, the input layout and the shaders kept.
++    void invalidateVertexBuffersOnly();
+ 
+     // Called by VertexArray11 element array buffer sync.
+     void invalidateIndexBuffer();
+@@ -546,6 +551,10 @@
+     gl::AttribArray<UINT> mCurrentVertexStrides;
+     gl::AttribArray<UINT> mCurrentVertexOffsets;
+     gl::RangeUI mDirtyVertexBufferRange;
++    // Megler: whether the next sync of DIRTY_BIT_VERTEX_BUFFERS_AND_INPUT_LAYOUT looks up the input
++    // layout again (invalidateInputLayout), or applies the vertex buffers alone
++    // (invalidateVertexBuffersOnly).
++    bool mInputLayoutIsDirty;
+ 
+     // Currently applied primitive topology
+     D3D11_PRIMITIVE_TOPOLOGY mCurrentPrimitiveTopology;
+--- a/src/libANGLE/renderer/d3d/d3d11/VertexArray11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/VertexArray11.cpp
+@@ -19,6 +19,18 @@
+ 
+ namespace rx
+ {
++namespace
++{
++// Megler: whether a change of the attributes' buffers alone is taken as any other change (the
++// environment variable MEGLER_ANGLE_NO_BUFFERS_ALONE, which Megler sets from its flag
++// angle-no-buffers-alone before ANGLE loads): to compare, or should an app draw wrong with it.
++bool MeglerNoBuffersAlone()
++{
++    static const bool off = GetEnvironmentVariableA("MEGLER_ANGLE_NO_BUFFERS_ALONE", nullptr, 0) > 0;
++    return off;
++}
++}  // anonymous namespace
++
+ VertexArray11::VertexArray11(const gl::VertexArrayState &data,
+                              const gl::VertexArrayBuffers &vertexArrayBuffers)
+     : VertexArrayImpl(data, vertexArrayBuffers),
+@@ -35,6 +47,8 @@
+ 
+ // As VertexAttribPointer can modify both attribute and binding, we should also set other attributes
+ // that are also using this binding dirty.
++// (Megler: an attribute whose buffer alone changed, DIRTY_ATTRIB_POINTER_BUFFER, and a binding whose
++// buffer, stride or offset alone did, leave the layout as it was: layoutChanged.)
+ #define ANGLE_VERTEX_DIRTY_ATTRIB_FUNC(INDEX)                                                \
+     case gl::VertexArray::DIRTY_BIT_ATTRIB_0 + INDEX:                                        \
+         if ((*attribBits)[INDEX][gl::VertexArray::DirtyAttribBitType::DIRTY_ATTRIB_POINTER]) \
+@@ -45,15 +59,33 @@
+         {                                                                                    \
+             attributesToUpdate.set(INDEX);                                                   \
+         }                                                                                    \
++        {                                                                                    \
++            gl::VertexArray::DirtyAttribBits other = (*attribBits)[INDEX];                   \
++            other.reset(gl::VertexArray::DirtyAttribBitType::DIRTY_ATTRIB_POINTER_BUFFER);   \
++            if ((*attribBits)[INDEX].none() || other.any())                                 \
++            {                                                                                \
++                layoutChanged = true;                                                        \
++            }                                                                                \
++        }                                                                                    \
+         invalidateVertexBuffer = true;                                                       \
+         (*attribBits)[INDEX].reset();                                                        \
+         break;
+ 
+-#define ANGLE_VERTEX_DIRTY_BINDING_FUNC(INDEX)                          \
+-    case gl::VertexArray::DIRTY_BIT_BINDING_0 + INDEX:                  \
+-        attributesToUpdate |= mState.getBindingToAttributesMask(INDEX); \
+-        invalidateVertexBuffer = true;                                  \
+-        (*bindingBits)[INDEX].reset();                                  \
++#define ANGLE_VERTEX_DIRTY_BINDING_FUNC(INDEX)                                    \
++    case gl::VertexArray::DIRTY_BIT_BINDING_0 + INDEX:                            \
++        attributesToUpdate |= mState.getBindingToAttributesMask(INDEX);           \
++        {                                                                         \
++            gl::VertexArray::DirtyBindingBits other = (*bindingBits)[INDEX];      \
++            other.reset(gl::VertexArray::DIRTY_BINDING_BUFFER);                   \
++            other.reset(gl::VertexArray::DIRTY_BINDING_STRIDE);                   \
++            other.reset(gl::VertexArray::DIRTY_BINDING_OFFSET);                   \
++            if ((*bindingBits)[INDEX].none() || other.any())                      \
++            {                                                                     \
++                layoutChanged = true;                                             \
++            }                                                                     \
++        }                                                                         \
++        invalidateVertexBuffer = true;                                            \
++        (*bindingBits)[INDEX].reset();                                            \
+         break;
+ 
+ #define ANGLE_VERTEX_DIRTY_BUFFER_DATA_FUNC(INDEX)                      \
+@@ -75,11 +107,11 @@
+     Renderer11 *renderer         = GetImplAs<Context11>(context)->getRenderer();
+     StateManager11 *stateManager = renderer->getStateManager();
+ 
+-    // Generate a state serial. This serial is used in the program class to validate the cached
+-    // input layout, and skip recomputation in the fast path.
+-    mCurrentStateSerial = renderer->generateSerial();
+-
+     bool invalidateVertexBuffer = false;
++    // Megler: whether anything but the attributes' buffers changed (StateManager11::
++    // invalidateVertexBuffersOnly). A buffer's data (DIRTY_BIT_BUFFER_DATA) and the element array
++    // buffer leave the layout too.
++    bool layoutChanged = false;
+ 
+     gl::AttributesMask attributesToUpdate;
+ 
+@@ -111,13 +143,40 @@
+ 
+     for (size_t attribIndex : attributesToUpdate)
+     {
+-        updateVertexAttribStorage(context, stateManager, attribIndex);
++        if (updateVertexAttribStorage(context, stateManager, attribIndex))
++        {
++            layoutChanged = true;
++        }
++    }
++
++    if (MeglerNoBuffersAlone())
++    {
++        layoutChanged = true;
++    }
++
++    // Generate a state serial. This serial is used in the program class to validate the cached
++    // input layout, and skip recomputation in the fast path. (Megler: a new one only where the
++    // layout may have changed: buffers alone leave the program's cached input layout as it was.)
++    if (layoutChanged || mAttribLayoutChanged)
++    {
++        mCurrentStateSerial = renderer->generateSerial();
++    }
++    if (layoutChanged)
++    {
++        mAttribLayoutChanged = true;
+     }
+ 
+     if (invalidateVertexBuffer)
+     {
+         // TODO(jmadill): Individual attribute invalidation.
+-        stateManager->invalidateVertexBuffer();
++        if (layoutChanged)
++        {
++            stateManager->invalidateVertexBuffer();
++        }
++        else
++        {
++            stateManager->invalidateVertexBuffersOnly();
++        }
+     }
+ 
+     return angle::Result::Continue;
+@@ -149,9 +208,18 @@
+         if (activeDirtyAttribs.any())
+         {
+             ANGLE_TRY(updateDirtyAttribs(context, activeDirtyAttribs));
+-            stateManager->invalidateInputLayout();
+-        }
+-    }
++            // (Megler: attributes whose buffers alone changed keep the input layout.)
++            if (mAttribLayoutChanged)
++            {
++                stateManager->invalidateInputLayout();
++            }
++            else
++            {
++                stateManager->invalidateVertexBuffersOnly();
++            }
++        }
++    }
++    mAttribLayoutChanged = false;
+ 
+     if (mDynamicAttribsMask.any())
+     {
+@@ -213,7 +281,7 @@
+     return angle::Result::Continue;
+ }
+ 
+-void VertexArray11::updateVertexAttribStorage(const gl::Context *context,
++bool VertexArray11::updateVertexAttribStorage(const gl::Context *context,
+                                               StateManager11 *stateManager,
+                                               size_t attribIndex)
+ {
+@@ -227,7 +295,7 @@
+     mAttribsToTranslate.set(attribIndex, newStorageType != VertexStorageType::DYNAMIC);
+ 
+     if (mAttributeStorageTypes[attribIndex] == newStorageType)
+-        return;
++        return false;
+ 
+     mAttributeStorageTypes[attribIndex] = newStorageType;
+     mDynamicAttribsMask.set(attribIndex, newStorageType == VertexStorageType::DYNAMIC);
+@@ -236,6 +304,7 @@
+     {
+         stateManager->invalidateCurrentValueAttrib(attribIndex);
+     }
++    return true;
+ }
+ 
+ bool VertexArray11::hasActiveDynamicAttrib(const gl::Context *context)
+@@ -351,6 +420,8 @@
+     {
+         mAppliedNumViewsToDivisor = numViews;
+         mAttribsToTranslate.set();
++        // (Megler: the divisors are the input layout's.)
++        mAttribLayoutChanged = true;
+         // mDynamicAttribsMask may have already been set (updateVertexAttribStorage
+         // We don't want to override DYNAMIC attribs as they will be handled separately.
+         mAttribsToTranslate = mAttribsToTranslate ^ mDynamicAttribsMask;
+--- a/src/libANGLE/renderer/d3d/d3d11/VertexArray11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/VertexArray11.h
+@@ -62,7 +62,8 @@
+     gl::DrawElementsType getCachedDestinationIndexType() const;
+ 
+   private:
+-    void updateVertexAttribStorage(const gl::Context *context,
++    // (Megler: whether the attribute's storage type changed.)
++    bool updateVertexAttribStorage(const gl::Context *context,
+                                    StateManager11 *stateManager,
+                                    size_t attribIndex);
+     angle::Result updateDirtyAttribs(const gl::Context *context,
+@@ -96,6 +97,10 @@
+ 
+     UniqueSerial mCurrentStateSerial;
+ 
++    // Megler: whether an attribute's format, divisor, enabled state or storage type changed since the
++    // attributes were last translated for a draw (syncState), or only their buffers did.
++    bool mAttribLayoutChanged = true;
++
+     // The numViews value used to adjust the divisor.
+     int mAppliedNumViewsToDivisor;
+ 

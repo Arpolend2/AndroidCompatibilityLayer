@@ -6,7 +6,7 @@ public final class SignalingDataInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String CONTENT_ENCODING_BASE64 = "Base64";
     public static final java.lang.String CONTENT_ENCODING_UTF_8 = "UTF-8";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.tv.SignalingDataInfo.class);
     public static final int LLS_NO_GROUP_ID = -1;
     public SignalingDataInfo(java.lang.String p0, java.lang.String p1, int p2, int p3) {}
     public SignalingDataInfo(java.lang.String p0, java.lang.String p1, int p2, int p3, java.lang.String p4) {}
@@ -16,6 +16,6 @@ public final class SignalingDataInfo implements android.os.Parcelable {
     public java.lang.String getSignalingDataType() { return (java.lang.String) meglerProps.get("SignalingDataType"); }
     public java.lang.String getTable() { return (java.lang.String) meglerProps.get("Table"); }
     public int getVersion() { return (meglerProps.get("Version") instanceof Integer ? (Integer) meglerProps.get("Version") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SignalingDataInfo() { this((java.lang.String) null, (java.lang.String) null, (int) 0, (int) 0); }
 }

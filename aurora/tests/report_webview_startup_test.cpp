@@ -8,16 +8,17 @@
 #include <cstdio>
 #include <cstring>
 
-#define main applicationEntry
+void initReportWebView(int argc, char **argv);
+#define ACL_RUNTIME_ENTRY applicationEntry
 #include "../application_entry.cpp"
-#undef main
+#undef ACL_RUNTIME_ENTRY
 
 namespace {
 int engineCalls, applicationCalls, workerCalls, webViewFlagCalls, engineVersionCalls;
 int graphicsSentinel;
 int expectedArgc;
 char **expectedArgv;
-bool expectedAvailable, expectedEngine, expectedWebView;
+bool expectedAvailable, expectedEngine, expectedWebView, expectWebViewCallback = true;
 struct CefSubprocessExit {};
 }
 
@@ -27,7 +28,12 @@ void megler_set_webview_available(bool available)
     ++webViewFlagCalls;
 }
 
-void installNativeWebViewGpuCheck() { assert(engineCalls == 1); }
+void installNativeWebViewGpuCheck(NativeWebViewHooks *hooks)
+{
+    assert(engineCalls == 1);
+    assert(hooks && hooks->gpuCheck && hooks->inputSource && hooks->touchSender &&
+           hooks->wheelSender && hooks->profileHandler);
+}
 void standalone_background_natives(bool enabled, void *, standalone_background_completion) { assert(!enabled); }
 int runStandaloneBackground(int, char **) { ++workerCalls; return 0; }
 void previewInstallThemeIcons() {}
@@ -84,7 +90,7 @@ int runApplication(int argc, char **argv, bool available)
     assert(argc == expectedArgc && argv == expectedArgv);
     assert(available == expectedAvailable);
     assert(engineCalls == (expectedEngine ? 1 : 0));
-    assert(webViewFlagCalls == 1);
+    assert(webViewFlagCalls == (expectWebViewCallback ? 1 : 0));
     assert(engineVersionCalls == (expectedWebView ? 1 : 0));
     ++applicationCalls;
     return 0;
@@ -108,7 +114,8 @@ int main()
         expectedWebView = std::strcmp(mode, "--standalone") == 0 || std::strcmp(mode, "--preview") == 0;
         engineCalls = applicationCalls = workerCalls = webViewFlagCalls = engineVersionCalls = 0;
         try {
-            assert(applicationEntry(expectedArgc, argv) == 0);
+            const NativeRuntimeWebView webView{initReportWebView, installNativeWebViewGpuCheck, cef_version_info};
+            assert(applicationEntry(expectedArgc, argv, &webView) == 0);
             if (std::strcmp(mode, "--standalone-background") == 0 || std::strcmp(mode, "--shared-microg-worker") == 0 ||
                 std::strcmp(mode, "--microg-watchdog") == 0)
                 assert(workerCalls == 1 && engineCalls == 0 && applicationCalls == 0 && webViewFlagCalls == 0);
@@ -118,6 +125,17 @@ int main()
             assert(std::strcmp(mode, "--type=renderer") == 0);
             assert(engineCalls == 1 && applicationCalls == 0 && workerCalls == 0 && webViewFlagCalls == 0);
         }
+    }
+    {
+        char program[] = "runtime";
+        char argument[] = "--standalone";
+        char *argv[] = {program, argument, nullptr};
+        expectedArgc = 2;
+        expectedArgv = argv;
+        expectedAvailable = expectedEngine = expectedWebView = expectWebViewCallback = false;
+        engineCalls = applicationCalls = workerCalls = webViewFlagCalls = engineVersionCalls = 0;
+        assert(applicationEntry(expectedArgc, argv, nullptr) == 0);
+        assert(applicationCalls == 1 && engineCalls == 0 && webViewFlagCalls == 0);
     }
     std::puts("Report WebView startup ordering and worker isolation OK");
 }

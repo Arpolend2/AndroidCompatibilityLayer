@@ -358,7 +358,14 @@ static void draw_frame(void)
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glDrawArrays(4 /* TRIANGLES */, 0, app.vertex_count);
-    eglSwapBuffers(app.display, app.surface);
+    {
+        /* The first frames timed, piece by piece: where a frame's time goes on a new host shows in the log. */
+        static int timed;
+        double before_swap = now(), after_swap;
+        eglSwapBuffers(app.display, app.surface);
+        after_swap = now();
+        if (timed++ < 6) LOG("frame %d: drawn in %.1f ms, swapped in %.1f ms", timed, (before_swap - t) * 1000, (after_swap - before_swap) * 1000);
+    }
 
     app.frames_this_second++;
     if (t - app.second_started >= 1.0) {
@@ -534,6 +541,8 @@ static void *app_thread(void *arg)
     while (!destroyed) {
         int ident, events;
         void *data;
+        static int polls;
+        double poll_started = now();
         while ((ident = ALooper_pollAll(app.animating ? 0 : -1, 0, &events, &data)) >= 0) {
             if (ident == 1) {
                 char cmd = 0;
@@ -574,6 +583,7 @@ static void *app_thread(void *arg)
             }
             if (destroyed) break;
         }
+        if (app.animating && polls++ < 6) LOG("poll %d: %.1f ms, animating", polls, (now() - poll_started) * 1000);
         if (app.animating) draw_frame();
     }
     return 0;

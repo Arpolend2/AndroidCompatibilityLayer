@@ -41,6 +41,7 @@ public:
     bool setApkMetadataResolver(const ApkMetadataResolver &metadataResolver, QString *error);
     void setWorkerCheckHandler(const std::function<bool(QString *)> &handler)
     { m_workerCheckHandler = handler; }
+    void setAndroidRoot(const QString &path) { m_androidRoot = path; }
     bool clearBackend(QString *error);
     QString introspect(const QString &path) const override;
     bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override;
@@ -52,6 +53,7 @@ public:
     bool setChannelRequestsEnabled(bool enabled, QString *error);
 
 private:
+    bool readProviderSetting(QString *provider, QString *error) const;
     struct Channel {
         quint64 id;
         QDBusUnixFileDescriptor server;
@@ -74,6 +76,7 @@ private:
     QTimer m_providerCheck;
     QDBusServiceWatcher *m_senderWatcher;
     QString m_identityDirectory;
+    QString m_androidRoot;
     std::function<void()> m_onRequest;
     ChannelHandler m_channelHandler;
     ChannelReleaseHandler m_channelReleaseHandler;

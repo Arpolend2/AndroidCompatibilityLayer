@@ -70,7 +70,7 @@ public final class DisplayCutout {
     }
     public static final class ParcelableWrapper implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.DisplayCutout.ParcelableWrapper.class);
         public ParcelableWrapper() {}
         public ParcelableWrapper(android.view.DisplayCutout p0) {}
         public static android.view.DisplayCutout readCutoutFromParcel(android.os.Parcel p0) { return null; }
@@ -81,7 +81,7 @@ public final class DisplayCutout {
         public void scale(float p0) {}
         public void set(android.view.DisplayCutout.ParcelableWrapper p0) {}
         public void set(android.view.DisplayCutout p0) {}
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     }
     // ---- end of generated nested classes
 }

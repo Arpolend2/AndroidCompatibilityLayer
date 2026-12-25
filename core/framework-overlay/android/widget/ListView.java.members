@@ -1,0 +1,54 @@
+    // Megler: members added to the original's android.widget.ListView (tools/build-framework.sh, "X.java.members").
+    // Android's ListView looks for a view by its id or its tag in its header and footer views too, not only in its children
+    // (ListView.findViewTraversal, findViewWithTagTraversal): a header added with addHeaderView is not a child of the list
+    // until a layout puts it on the screen, nor once it has been scrolled off. The original looked in its children alone, so
+    // a view of a header was not found before the list's first layout. WhatsApp 2.26's contact and group info screens
+    // (ContactInfoActivity, GroupChatInfoActivity) ended at their start: ChatInfoLayoutV2 adds its layout to the list as a
+    // header, and the activity asks requireViewById for its ViewStub media_card_stub at once -- "ID does not reference a
+    // View inside this Activity" (0.1.0.825).
+    @SuppressWarnings("unchecked")
+    @Override protected <T extends View> T findViewTraversal(int id) {
+        View v = super.findViewTraversal(id);
+        if (v == null) {
+            v = findViewInHeadersOrFooters(mHeaderViewInfos, id);
+            if (v != null) return (T) v;
+            v = findViewInHeadersOrFooters(mFooterViewInfos, id);
+            if (v != null) return (T) v;
+        }
+        return (T) v;
+    }
+    View findViewInHeadersOrFooters(ArrayList<FixedViewInfo> where, int id) {
+        if (where != null) {
+            for (int i = 0, n = where.size(); i < n; i++) {
+                View v = where.get(i).view;
+                if (!v.isRootNamespace()) {
+                    v = v.findViewById(id);
+                    if (v != null) return v;
+                }
+            }
+        }
+        return null;
+    }
+    @SuppressWarnings("unchecked")
+    @Override protected <T extends View> T findViewWithTagTraversal(Object tag) {
+        View v = super.findViewWithTagTraversal(tag);
+        if (v == null) {
+            v = findViewWithTagInHeadersOrFooters(mHeaderViewInfos, tag);
+            if (v != null) return (T) v;
+            v = findViewWithTagInHeadersOrFooters(mFooterViewInfos, tag);
+            if (v != null) return (T) v;
+        }
+        return (T) v;
+    }
+    View findViewWithTagInHeadersOrFooters(ArrayList<FixedViewInfo> where, Object tag) {
+        if (where != null) {
+            for (int i = 0, n = where.size(); i < n; i++) {
+                View v = where.get(i).view;
+                if (!v.isRootNamespace()) {
+                    v = v.findViewWithTag(tag);
+                    if (v != null) return v;
+                }
+            }
+        }
+        return null;
+    }

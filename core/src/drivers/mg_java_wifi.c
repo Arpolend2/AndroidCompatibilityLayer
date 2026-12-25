@@ -365,6 +365,38 @@ N(Wifi_power)
     if (c->ret.z) mg_note_once("ACL wifi: turned the radio for the app");
 }
 
+/*
+ * known(): the networks the shell knows (megler_wifi_host.known), each "<kind>\t<name>" -- for WifiManager.getConfiguredNetworks --,
+ * or null where the shell cannot say.
+ */
+N(Wifi_known)
+{
+    char buf[8192];
+    int n, i, count = 0;
+    mg_jobj *arr;
+    const char *p;
+    c->ret.l = NULL;
+    if (!g_host.known) return;
+    buf[0] = 0;
+    n = g_host.known(g_host.user, buf, (int)sizeof(buf));
+    if (n < 0) return;
+    buf[sizeof(buf) - 1] = 0;
+    for (p = buf; *p; p++) if (*p == '\n') count++;
+    arr = mg_dvm_new_array("[Ljava/lang/String;", count);
+    if (!arr) return;
+    for (p = buf, i = 0; *p && i < count; i++) {
+        const char *end = strchr(p, '\n');
+        char line[512];
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        mg_dvm_ref_store(&arr->u.oarr.v[i], mg_dvm_new_string(line));
+        p = end ? end + 1 : p + len;
+    }
+    c->ret.l = arr;
+}
+
 static const mg_jhle k_wifi[] = {
     { "megler/NetworkNative", "state", NULL, Network_state },
     { "megler/NetworkNative", "snapshot", "()J", Network_snapshot },
@@ -374,6 +406,7 @@ static const mg_jhle k_wifi[] = {
     { "megler/WifiNative", "connection", NULL, Wifi_connection },
     { "megler/WifiNative", "join", NULL, Wifi_join },
     { "megler/WifiNative", "power", NULL, Wifi_power },
+    { "megler/WifiNative", "known", NULL, Wifi_known },
     { NULL, NULL, NULL, NULL },
 };
 

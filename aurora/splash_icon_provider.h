@@ -20,25 +20,23 @@ public:
 
     QImage requestImage(const QString &, QSize *size, const QSize &requestedSize) override
     {
-        const int pixels = qBound(16, qMax(requestedSize.width(), requestedSize.height()), 1024);
+        const int pixels = qBound(384, qMax(requestedSize.width(), requestedSize.height()), 1024);
         uint8_t *bytes = nullptr;
         size_t length = 0;
         QImage source;
-        if (megler_apk_splash_icon_splits(m_apk.constData(), m_splits.constData(),
-                                         pixels, &bytes, &length) &&
+        if (megler_apk_icon_splits(m_apk.constData(), m_splits.constData(), &bytes, &length) &&
             bytes && length <= size_t(std::numeric_limits<int>::max()))
             source.loadFromData(bytes, int(length));
         if (bytes) megler_free(bytes);
         QImage result;
         if (!source.isNull()) {
-            const int outputSize = qMin(pixels, qMin(source.width(), source.height()));
-            result.loadFromData(RpmIcon::png(source, outputSize), "PNG");
+            result.loadFromData(RpmIcon::png(source, pixels), "PNG");
         }
         if (result.isNull()) {
-            qWarning("Splash icon: APK rendering failed; using installed icon");
+            qWarning("Splash icon: library icon rendering failed; using installed icon");
             result.load(m_fallback);
         } else {
-            qInfo("Splash icon: APK icon rendered");
+            qInfo("Splash icon: library icon rendered");
         }
         if (size) *size = result.size();
         return result;

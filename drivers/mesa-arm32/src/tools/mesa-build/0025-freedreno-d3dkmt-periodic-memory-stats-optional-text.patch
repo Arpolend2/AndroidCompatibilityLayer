@@ -1,0 +1,212 @@
+From 783e11c6913b1b7221f501b255aabdffa00eaa09 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 17:40:32 +0700
+Subject: [PATCH] freedreno/d3dkmt: periodic memory stats + optional texture BO
+ unmap
+
+fd_kmt.h gains fd_kmt_get_mem_stats() (live/mapped/imported BOs, BO
+cache, CRT heap via _heapwalk) and fd_kmt_bo_unmap(); the core logs the
+stats every FDKMT_MEMSTATS_S seconds (default 10).  New optional
+fd_bo_funcs::unmap + fd_bo_unmap(); FD_D3DKMT_UNMAP_TEX=1 drops the CPU
+mapping of a texture BO after a write transfer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/freedreno/drm/d3dkmt/d3dkmt_bo.c            |  7 +++++++
+ src/freedreno/drm/d3dkmt/fd_kmt.h               | 17 +++++++++++++++++
+ src/freedreno/drm/d3dkmt/fd_kmt_stub.c          | 15 +++++++++++++++
+ src/freedreno/drm/freedreno_bo.c                | 12 ++++++++++++
+ src/freedreno/drm/freedreno_drmif.h             |  1 +
+ src/freedreno/drm/freedreno_priv.h              |  6 ++++++
+ src/gallium/drivers/freedreno/freedreno_gmem.c  | 10 ++++++++++
+ .../drivers/freedreno/freedreno_resource.c      | 15 +++++++++++++++
+ 8 files changed, 83 insertions(+)
+
+diff --git a/src/freedreno/drm/d3dkmt/d3dkmt_bo.c b/src/freedreno/drm/d3dkmt/d3dkmt_bo.c
+index d55ef7d..1c11d13 100644
+--- a/src/freedreno/drm/d3dkmt/d3dkmt_bo.c
++++ b/src/freedreno/drm/d3dkmt/d3dkmt_bo.c
+@@ -26,6 +26,12 @@ d3dkmt_bo_map(struct fd_bo *bo)
+    return ptr;
+ }
+ 
++static int
++d3dkmt_bo_unmap(struct fd_bo *bo)
++{
++   return fd_kmt_bo_unmap(to_kmt(bo->dev), bo->handle);
++}
++
+ static int
+ d3dkmt_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
+ {
+@@ -75,6 +81,7 @@ static const struct fd_bo_funcs funcs = {
+    .set_name = d3dkmt_bo_set_name,
+    .dmabuf = d3dkmt_bo_dmabuf,
+    .destroy = fd_bo_fini_common,
++   .unmap = d3dkmt_bo_unmap,
+ };
+ 
+ const struct fd_bo_funcs *
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt.h b/src/freedreno/drm/d3dkmt/fd_kmt.h
+index 27ece47..fba0258 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt.h
++++ b/src/freedreno/drm/d3dkmt/fd_kmt.h
+@@ -82,6 +82,23 @@ int fd_kmt_bo_import(struct fd_kmt *kmt, void *share, int is_nt,
+ /* Map CPU (Lock2). Con tro on dinh toi fd_kmt_bo_free(). */
+ int fd_kmt_bo_map(struct fd_kmt *kmt, uint32_t handle, void **out_ptr);
+ 
++/* Bo map CPU (Unlock2); fd_kmt_bo_map sau do Lock2 lai (con tro co the khac). */
++int fd_kmt_bo_unmap(struct fd_kmt *kmt, uint32_t handle);
++
++/* Thong ke bo nho. Loi tu ghi moi FDKMT_MEMSTATS_S giay (mac dinh 10, 0 = tat)
++ * qua OutputDebugString + %TEMP%\fdkmt.log.
++ */
++struct fd_kmt_mem_stats {
++   uint32_t live_count, mapped_count, imported_count, cache_count;
++   uint64_t live_bytes, mapped_bytes, imported_bytes;
++   uint64_t cache_bytes, cache_mapped_bytes, cache_limit;
++   uint32_t unmaps;
++   uint32_t heap_used_count;
++   uint64_t heap_used_bytes, heap_free_bytes;
++   bool heap_ok;
++};
++void fd_kmt_get_mem_stats(struct fd_kmt *kmt, struct fd_kmt_mem_stats *s);
++
+ /* Cho BO roi (GPU khong con doc/ghi). op = FD_KMT_PREP_*.
+  * timeout_ns = 0: chi kiem tra (tra -EBUSY neu dang ban).
+  */
+diff --git a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+index 62c0fd2..228f252 100644
+--- a/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
++++ b/src/freedreno/drm/d3dkmt/fd_kmt_stub.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <errno.h>
++#include <string.h>
+ 
+ #include "fd_kmt.h"
+ 
+@@ -62,6 +63,20 @@ fd_kmt_bo_map(struct fd_kmt *kmt, uint32_t handle, void **out_ptr)
+    return -ENOSYS;
+ }
+ 
++int
++fd_kmt_bo_unmap(struct fd_kmt *kmt, uint32_t handle)
++{
++   (void)kmt; (void)handle;
++   return -ENOSYS;
++}
++
++void
++fd_kmt_get_mem_stats(struct fd_kmt *kmt, struct fd_kmt_mem_stats *s)
++{
++   (void)kmt;
++   memset(s, 0, sizeof(*s));
++}
++
+ int
+ fd_kmt_bo_wait(struct fd_kmt *kmt, uint32_t handle, uint32_t op,
+                uint64_t timeout_ns)
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 3e67472..297f671 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -633,6 +633,18 @@ fd_bo_map_os_mmap(struct fd_bo *bo)
+ #endif
+ }
+ 
++/* Drop the CPU mapping if the backend supports it (no-op otherwise, eg.
++ * suballocated heap BOs).  The next fd_bo_map() maps again.
++ */
++void
++fd_bo_unmap(struct fd_bo *bo)
++{
++   if (!bo->map || !bo->funcs->unmap)
++      return;
++   if (bo->funcs->unmap(bo) == 0)
++      bo->map = NULL;
++}
++
+ /* For internal use only, does not check FD_BO_NOMAP: */
+ void *
+ __fd_bo_map(struct fd_bo *bo)
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index b56a71a..83bc4f2 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -308,6 +308,7 @@ int fd_bo_dmabuf_drm(struct fd_bo *bo);
+ int fd_bo_dmabuf(struct fd_bo *bo);
+ uint32_t fd_bo_size(struct fd_bo *bo);
+ void *fd_bo_map(struct fd_bo *bo);
++void fd_bo_unmap(struct fd_bo *bo);
+ void fd_bo_upload(struct fd_bo *bo, void *src, unsigned off, unsigned len);
+ bool fd_bo_prefer_upload(struct fd_bo *bo, unsigned len);
+ int fd_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op);
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 4ae8b8e..8fe92cb 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -440,6 +440,12 @@ struct fd_bo_funcs {
+    void (*finalize)(struct fd_bo *bo);
+    void (*destroy)(struct fd_bo *bo);
+ 
++   /**
++    * Optional: drop the CPU mapping (bo->map is cleared by the caller and
++    * re-created by the next fd_bo_map()).  Used by the d3dkmt backend.
++    */
++   int (*unmap)(struct fd_bo *bo);
++
+    /**
+     * Optional, copy data into bo, falls back to mmap+memcpy.  If not
+     * implemented, it must be possible to mmap all buffers
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index 2ee9b0b..e19a489 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -253,6 +253,16 @@ calc_nbins(struct gmem_key *key, struct fd_gmem_stateobj *gmem)
+       nbins_y--;
+    }
+ 
++   {
++      /* TEMP experiment: FD_NBINS=XxY ep so bin toi thieu */
++      const char *e = getenv("FD_NBINS");
++      unsigned fx, fy;
++      if (e && sscanf(e, "%ux%u", &fx, &fy) == 2) {
++         nbins_x = MAX2(nbins_x, fx);
++         nbins_y = MAX2(nbins_y, fy);
++      }
++   }
++
+    layout_gmem(key, nbins_x, nbins_y, gmem);
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 33514b7..1dab78f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -726,6 +726,21 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+    util_range_add(&rsc->b.b, &rsc->valid_buffer_range, ptrans->box.x,
+                   ptrans->box.x + ptrans->box.width);
+ 
++#ifdef _WIN32
++   /* Thu nghiem bo nho (d3dkmt): FD_D3DKMT_UNMAP_TEX=1 bo map CPU cua BO
++    * texture sau khi tai len (khong giu bo->map / Lock2 suot doi BO).
++    */
++   if (ptrans->resource->target != PIPE_BUFFER &&
++       (ptrans->usage & PIPE_MAP_WRITE) &&
++       !(ptrans->usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))) {
++      static int unmap_tex = -1;
++      if (unmap_tex < 0)
++         unmap_tex = debug_get_bool_option("FD_D3DKMT_UNMAP_TEX", false);
++      if (unmap_tex)
++         fd_bo_unmap(rsc->bo);
++   }
++#endif
++
+    pipe_resource_reference(&ptrans->resource, NULL);
+ 
+    assert(trans->b.staging == NULL); /* for threaded context only */
+-- 
+2.35.1.windows.2
+

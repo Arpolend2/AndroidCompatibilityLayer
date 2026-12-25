@@ -1,0 +1,209 @@
+--- a/src/gallium/frontends/wgl/stw_framebuffer.h
++++ b/src/gallium/frontends/wgl/stw_framebuffer.h
+@@ -58,6 +58,8 @@
+     * window goes away.
+     */
+    STW_FRAMEBUFFER_EGL_WINDOW,
++   /* EGL pbuffers are offscreen and also have an explicit lifetime. */
++   STW_FRAMEBUFFER_EGL_PBUFFER,
+ };
+ 
+ /**
+@@ -163,6 +165,10 @@
+                        struct pipe_frontend_screen *fscreen);
+ 
+ struct stw_framebuffer *
++stw_egl_pbuffer_create(const struct stw_pixelformat_info *pfi,
++                       int width, int height, struct pipe_frontend_screen *fscreen);
++
++struct stw_framebuffer *
+ stw_pbuffer_create(const struct stw_pixelformat_info *pfi, int iWidth, int iHeight, struct pipe_frontend_screen *fscreen);
+ 
+ 
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -77,6 +77,12 @@
+ }
+ 
+ 
++static bool
++stw_framebuffer_is_registered(enum stw_framebuffer_owner owner)
++{
++   return owner == STW_FRAMEBUFFER_WGL_WINDOW || owner == STW_FRAMEBUFFER_PBUFFER;
++}
++
+ /**
+  * Decrement the reference count on the given stw_framebuffer object.
+  * If the reference count hits zero, destroy the object.
+@@ -92,7 +98,8 @@
+ 
+    assert(fb);
+    assert(stw_own_mutex(&fb->mutex));
+-   assert(stw_own_mutex(&stw_dev->fb_mutex) || fb->owner == STW_FRAMEBUFFER_EGL_WINDOW);
++   assert(stw_own_mutex(&stw_dev->fb_mutex) ||
++          !stw_framebuffer_is_registered(fb->owner));
+ 
+    /* check the reference count */
+    fb->refcnt--;
+@@ -101,7 +108,7 @@
+       return;
+    }
+ 
+-   if (fb->owner != STW_FRAMEBUFFER_EGL_WINDOW) {
++   if (stw_framebuffer_is_registered(fb->owner)) {
+       /* remove this stw_framebuffer from the device's linked list */
+       link = &stw_dev->fb_head;
+       while (*link != fb)
+@@ -309,9 +316,10 @@
+  * HDC/window.  If successful, we return the new stw_framebuffer object
+  * with its mutex locked.
+  */
+-struct stw_framebuffer *
+-stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pfi, enum stw_framebuffer_owner owner,
+-                       struct pipe_frontend_screen *fscreen)
++static struct stw_framebuffer *
++stw_framebuffer_create_sized(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pfi,
++                             enum stw_framebuffer_owner owner,
++                             struct pipe_frontend_screen *fscreen, int width, int height)
+ {
+    struct stw_framebuffer *fb;
+ 
+@@ -362,8 +370,8 @@
+     */
+ 
+    fb->must_resize = true;
+-   fb->width  = 1;
+-   fb->height = 1;
++   fb->width  = MAX2(1, width);
++   fb->height = MAX2(1, height);
+    fb->client_rect.left   = 0;
+    fb->client_rect.top    = 0;
+    fb->client_rect.right  = fb->client_rect.left + fb->width;
+@@ -379,7 +387,7 @@
+     */
+    stw_framebuffer_lock(fb);
+ 
+-   if (owner != STW_FRAMEBUFFER_EGL_WINDOW) {
++   if (stw_framebuffer_is_registered(owner)) {
+       stw_lock_framebuffers(stw_dev);
+       fb->next = stw_dev->fb_head;
+       stw_dev->fb_head = fb;
+@@ -387,6 +395,21 @@
+    }
+ 
+    return fb;
++}
++
++struct stw_framebuffer *
++stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pfi,
++                       enum stw_framebuffer_owner owner, struct pipe_frontend_screen *fscreen)
++{
++   return stw_framebuffer_create_sized(hdc, hWnd, pfi, owner, fscreen, 1, 1);
++}
++
++struct stw_framebuffer *
++stw_egl_pbuffer_create(const struct stw_pixelformat_info *pfi,
++                       int width, int height, struct pipe_frontend_screen *fscreen)
++{
++   return stw_framebuffer_create_sized(NULL, NULL, pfi, STW_FRAMEBUFFER_EGL_PBUFFER,
++                                       fscreen, width, height);
+ }
+ 
+ /**
+--- a/src/gallium/frontends/wgl/stw_context.c
++++ b/src/gallium/frontends/wgl/stw_context.c
+@@ -479,11 +479,16 @@
+    }
+ 
+    if (ctx) {
+-      if (ctx->pfi && fb && fb->pfi != ctx->pfi) {
++      /* EGL has already checked the EGLConfig. A pbuffer uses the
++       * single-buffered pixel format of the same EGLConfig.
++       */
++      if (ctx->pfi && fb && fb->pfi != ctx->pfi &&
++          fb->owner != STW_FRAMEBUFFER_EGL_PBUFFER) {
+          SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+          goto fail;
+       }
+-      if (ctx->pfi && fbRead && fbRead->pfi != ctx->pfi) {
++      if (ctx->pfi && fbRead && fbRead->pfi != ctx->pfi &&
++          fbRead->owner != STW_FRAMEBUFFER_EGL_PBUFFER) {
+          SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+          goto fail;
+       }
+--- a/src/gallium/frontends/wgl/stw_st.c
++++ b/src/gallium/frontends/wgl/stw_st.c
+@@ -504,6 +504,11 @@
+ 
+    pipe->flush(pipe, NULL, 0);
+ 
++   if (stwfb->fb->owner == STW_FRAMEBUFFER_EGL_PBUFFER) {
++      stw_framebuffer_unlock(stwfb->fb);
++      return true;
++   }
++
+    /* We must not cache HDCs anywhere, as they can be invalidated by the
+     * application, or screen resolution changes. */
+ 
+--- a/src/gallium/targets/wgl/gallium_wgl.def.in
++++ b/src/gallium/targets/wgl/gallium_wgl.def.in
+@@ -38,6 +38,7 @@
+ stw_current_context
+ stw_make_current
+ stw_framebuffer_create
++stw_egl_pbuffer_create
+ stw_framebuffer_release_locked
+ stw_framebuffer_unlock
+ stw_framebuffer_swap_locked
+--- a/src/egl/drivers/wgl/egl_wgl.c
++++ b/src/egl/drivers/wgl/egl_wgl.c
+@@ -110,6 +110,9 @@
+ 
+    if (double_buffer) {
+       surface_type &= ~EGL_PIXMAP_BIT;
++#ifdef _XBOX_UWP
++      surface_type &= ~EGL_PBUFFER_BIT;
++#endif
+    }
+ 
+    if (!(stw_config->pfd.dwFlags & PFD_DRAW_TO_WINDOW)) {
+@@ -503,6 +506,10 @@
+       stw_framebuffer_lock(wgl_surf->fb);
+       stw_framebuffer_release_locked(wgl_surf->fb, ctx ? ctx->st : NULL);
+    }
++#ifdef _XBOX_UWP
++   if (surf->Type == EGL_PBUFFER_BIT)
++      free(wgl_surf);
++#endif
+    return EGL_TRUE;
+ }
+ 
+@@ -670,13 +677,19 @@
+       return NULL;
+    }
+ 
++#ifdef _XBOX_UWP
++   wgl_surf->fb = stw_egl_pbuffer_create(wgl_conf->stw_config[0], wgl_surf->base.Width,
++                                        wgl_surf->base.Height, &wgl_dpy->base);
++#else
+    const struct stw_pixelformat_info *stw_conf = wgl_conf->stw_config[1]
+                                                     ? wgl_conf->stw_config[1]
+                                                     : wgl_conf->stw_config[0];
+    wgl_surf->fb = stw_pbuffer_create(stw_conf, wgl_surf->base.Width,
+                                      wgl_surf->base.Height, &wgl_dpy->base);
++#endif
+    if (!wgl_surf->fb) {
+       free(wgl_surf);
++      _eglError(EGL_BAD_ALLOC, "eglCreatePbufferSurface");
+       return NULL;
+    }
+ 
+@@ -696,7 +709,7 @@
+    switch (attribute) {
+    case EGL_WIDTH:
+    case EGL_HEIGHT:
+-      if (GetClientRect(wgl_surf->fb->hWnd, &client_rect)) {
++      if (wgl_surf->fb->hWnd && GetClientRect(wgl_surf->fb->hWnd, &client_rect)) {
+          surf->Width = client_rect.right;
+          surf->Height = client_rect.bottom;
+       }

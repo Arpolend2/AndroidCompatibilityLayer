@@ -33,7 +33,7 @@
     return v0
 .end method
 
-.method public static newStrings([C)I
+.method public static newStringsAliased([C)I
     .registers 7
     const/4 v0, 0x0
     const/4 v1, 0x0
@@ -1202,6 +1202,249 @@
     aget-object v3, p0, v1
     iget v4, v3, Lt/JitPoint;->i:I
     add-int/2addr v0, v4
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+# A loop whose first three turns do nothing, so that, compiled at its first jump back with the threshold at 1, what its later
+# turns meet was never met before: a string not made, a class not linked nor initialised (t.JitLate), its constructor, its
+# fields of three widths and an object's, its static fields, a static method and a virtual one -- each then the table's, not
+# had yet (mg_dvm_jit.c, "the table"), and the loop compiled whole all the same: the code hands the frame back or goes the
+# general way where an entry is not had, the interpreter resolves it, and the next entries into the code have it.
+.method public static lateNames(I)I
+    .registers 9
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    :loop
+    if-ge v1, p0, :done
+    const/4 v3, 0x3
+    if-lt v1, v3, :next
+    if-nez v2, :have
+    new-instance v2, Lt/JitLate;
+    invoke-direct {v2}, Lt/JitLate;-><init>()V
+    :have
+    const-string v3, "late string"
+    iput-object v3, v2, Lt/JitLate;->name:Ljava/lang/String;
+    iget-object v3, v2, Lt/JitLate;->name:Ljava/lang/String;
+    invoke-virtual {v3}, Ljava/lang/String;->length()I
+    move-result v3
+    add-int/2addr v0, v3
+    iget v3, v2, Lt/JitLate;->count:I
+    add-int/lit8 v3, v3, 0x1
+    iput v3, v2, Lt/JitLate;->count:I
+    add-int/2addr v0, v3
+    iget-byte v3, v2, Lt/JitLate;->little:B
+    add-int/lit8 v3, v3, 0x3
+    iput-byte v3, v2, Lt/JitLate;->little:B
+    iget-byte v3, v2, Lt/JitLate;->little:B
+    add-int/2addr v0, v3
+    sget-wide v4, Lt/JitLate;->sum:J
+    int-to-long v6, v1
+    add-long/2addr v4, v6
+    sput-wide v4, Lt/JitLate;->sum:J
+    sget v3, Lt/JitLate;->base:I
+    add-int/2addr v0, v3
+    sput v1, Lt/JitLate;->last:I
+    invoke-static {v1}, Lt/JitLate;->twice(I)I
+    move-result v3
+    add-int/2addr v0, v3
+    invoke-virtual {v2, v1}, Lt/JitLate;->plus(I)I
+    move-result v3
+    add-int/2addr v0, v3
+    :next
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+.method public static nullObjectStore(I)I
+    .registers 4
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    :loop
+    if-ge v0, p0, :done
+    const/4 v2, 0x3
+    if-lt v0, v2, :next
+    iput-object v1, v1, Lt/JitLate;->name:Ljava/lang/String;
+    :next
+    add-int/lit8 v0, v0, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+# A loop with a throw on a path no turn takes and its handler inside the loop: a throw and a handler's move-exception are
+# reached only with an exception, and the loop is compiled whole and entered all the same (mg_dvm_jit.c, whole_loops).
+.method public static coldThrow(I)I
+    .registers 5
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    :loop
+    if-ge v1, p0, :done
+    :try_start
+    if-gez v1, :fine
+    new-instance v2, Lt/MyExc;
+    const/4 v3, 0x0
+    invoke-direct {v2, v3, v1}, Lt/MyExc;-><init>(Ljava/lang/String;I)V
+    throw v2
+    :fine
+    add-int/2addr v0, v1
+    :try_end
+    .catch Lt/MyExc; {:try_start .. :try_end} :caught
+    goto :next
+    :caught
+    move-exception v2
+    add-int/lit8 v0, v0, 0x64
+    :next
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+# new String(char[]) in a compiled loop: the constructor's result replaces the object in the loop's registers, done by the
+# compiled call (mg_dvm_jit_invoke) as the interpreter does it, and the loop goes on compiled.
+.method public static newStrings([C)I
+    .registers 6
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    :loop
+    const/16 v2, 0x64
+    if-ge v1, v2, :done
+    new-instance v3, Ljava/lang/String;
+    invoke-direct {v3, p0}, Ljava/lang/String;-><init>([C)V
+    invoke-virtual {v3}, Ljava/lang/String;->length()I
+    move-result v4
+    add-int/2addr v0, v4
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+# A method with a handler and no loop: compiled with an entry at its start, which a compiled caller's call (the quick
+# way, mg_dvm_jit_fast) goes into, its handler the interpreter's should anything throw.
+.method public static handled(I)I
+    .registers 3
+    :try_start
+    add-int/lit8 v0, p0, 0x1
+    mul-int/lit8 v0, v0, 0x2
+    add-int/lit8 v0, v0, -0x2
+    div-int/lit8 v1, v0, 0x2
+    :try_end
+    .catch Ljava/lang/ArithmeticException; {:try_start .. :try_end} :caught
+    return v1
+    :caught
+    const/4 v1, -0x1
+    return v1
+.end method
+
+# p0 / p1, for throwsHandled: a division by zero thrown in it, and out of it.
+.method public static quotient(II)I
+    .registers 3
+    div-int v0, p0, p1
+    return v0
+.end method
+
+# A method with handlers whose code throws -- by its calls, which compiled code passes on as thrown (FIX_THROW) --
+# called the quick way from a compiled loop (callsThrowing): an ArithmeticException it catches itself (p0 % 3 == 0, a
+# division by zero: -1), a NullPointerException it does not (else p0 % 5 == 0), which its caller catches.
+.method public static throwsHandled(I)I
+    .registers 5
+    rem-int/lit8 v0, p0, 0x3
+    rem-int/lit8 v1, p0, 0x5
+    :try_start
+    invoke-static {p0, v0}, Lt/Jit;->quotient(II)I
+    move-result v2
+    if-nez v1, :fine
+    const/4 v3, 0x0
+    invoke-virtual {v3}, Ljava/lang/Object;->hashCode()I
+    :fine
+    nop
+    :try_end
+    .catch Ljava/lang/ArithmeticException; {:try_start .. :try_end} :caught
+    return v2
+    :caught
+    const/4 v2, -0x1
+    return v2
+.end method
+
+# Calls of it from a compiled loop, its NullPointerExceptions caught here: its answers summed, and 1000 for each exception.
+.method public static callsThrowing(I)I
+    .registers 4
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    :loop
+    if-ge v1, p0, :done
+    :try_start
+    invoke-static {v1}, Lt/Jit;->throwsHandled(I)I
+    move-result v2
+    :try_end
+    .catch Ljava/lang/NullPointerException; {:try_start .. :try_end} :npe
+    add-int/2addr v0, v2
+    :next
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :npe
+    move-exception v2
+    add-int/lit16 v0, v0, 0x3e8
+    goto :next
+    :done
+    return v0
+.end method
+
+# Natives and intrinsics the call sites name, called from a compiled loop the direct way (mg_dvm_interp.c,
+# mg_dvm_jit_direct): Math.floor (a static native), String.hashCode and equals (natives of the built-in java.lang,
+# intrinsics on libcore; String is final), System.arraycopy (an intrinsic, static). jit_direct_calls in mg_dvm_tests.c.
+.method public static directCalls(Ljava/lang/String;I)I
+    .registers 13
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v6, 0x4
+    new-array v7, v6, [I
+    const/4 v8, 0x0
+    const/4 v9, 0x1
+    const/4 v10, 0x3
+    :loop
+    if-ge v1, p1, :done
+    int-to-double v2, v1
+    const-wide/high16 v4, 0x3fe0000000000000L
+    mul-double/2addr v2, v4
+    invoke-static {v2, v3}, Ljava/lang/Math;->floor(D)D
+    move-result-wide v2
+    double-to-int v6, v2
+    add-int/2addr v0, v6
+    invoke-virtual {p0}, Ljava/lang/String;->hashCode()I
+    move-result v6
+    xor-int/2addr v0, v6
+    invoke-virtual {p0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v6
+    add-int/2addr v0, v6
+    invoke-static {v7, v8, v7, v9, v10}, Ljava/lang/System;->arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V
+    aput v1, v7, v8
+    aget v6, v7, v10
+    add-int/2addr v0, v6
+    add-int/lit8 v1, v1, 0x1
+    goto :loop
+    :done
+    return v0
+.end method
+
+# Calls of it from a compiled loop.
+.method public static callsHandled(I)I
+    .registers 4
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    :loop
+    if-ge v1, p0, :done
+    invoke-static {v1}, Lt/Jit;->handled(I)I
+    move-result v2
+    add-int/2addr v0, v2
     add-int/lit8 v1, v1, 0x1
     goto :loop
     :done

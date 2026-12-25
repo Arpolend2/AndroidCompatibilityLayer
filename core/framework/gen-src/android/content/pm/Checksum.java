@@ -4,7 +4,7 @@ package android.content.pm;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Checksum implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.Checksum.class);
     public static final int MAX_CHECKSUM_SIZE_BYTES = 64;
     public static final int TYPE_PARTIAL_MERKLE_ROOT_1M_SHA256 = 32;
     public static final int TYPE_PARTIAL_MERKLE_ROOT_1M_SHA512 = 64;
@@ -19,6 +19,6 @@ public final class Checksum implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
     public byte[] getValue() { return (byte[]) meglerProps.get("Value"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Checksum() { this((int) 0, (byte[]) null); }
 }

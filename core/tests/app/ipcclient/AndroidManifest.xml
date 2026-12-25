@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The calling side of the channel test (megler.Ipc, tools/ipc-apps.sh): binds the service of megler.test.ipchost, which runs
+  in a process of its own, over a channel (the flag ipc-bind-megler.test.ipchost), and checks what Binder does between two
+  processes. Its result is the line "IpcClient: PASS" or "IpcClient: FAIL ...".
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="megler.test.ipcclient" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+    <application android:label="@string/app_name">
+        <activity android:name=".Main" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

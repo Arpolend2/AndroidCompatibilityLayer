@@ -4,7 +4,7 @@ package android.text.style;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SuggestionRangeSpan extends android.text.style.CharacterStyle implements android.text.ParcelableSpan {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.text.style.SuggestionRangeSpan.class);
     public SuggestionRangeSpan() { super(); }
     public SuggestionRangeSpan(android.os.Parcel p0) { super(); }
     public int describeContents() { return 0; }
@@ -13,6 +13,6 @@ public final class SuggestionRangeSpan extends android.text.style.CharacterStyle
     public int getSpanTypeIdInternal() { return (meglerProps.get("SpanTypeIdInternal") instanceof Integer ? (Integer) meglerProps.get("SpanTypeIdInternal") : 0); }
     public void setBackgroundColor(int p0) { meglerProps.put("BackgroundColor", Integer.valueOf(p0)); }
     public void updateDrawState(android.text.TextPaint p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public void writeToParcelInternal(android.os.Parcel p0, int p1) {}
 }

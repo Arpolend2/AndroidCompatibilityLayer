@@ -28,6 +28,7 @@ $xmlStubs = Get-ChildItem (Join-Path $root 'core\framework\stubs\org\xmlpull\v1\
     $xmlStubs `
     (Join-Path $root 'core\tests\aurora-widget-style\stubs\megler\Native.java') `
     (Join-Path $root 'core\framework-overlay\megler\MaterialYouColors.java') `
+    (Join-Path $root 'core\framework\src\android\content\res\XmlBlock.java') `
     $ResourcesSource $ResourcesImplSource $test
 if ($LASTEXITCODE -ne 0) { throw 'Resource theme cache test compilation failed.' }
 & $java -cp "$Output;$FrameworkClasses" android.content.res.ResourcesThemeColorCacheTest $Mode

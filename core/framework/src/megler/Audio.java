@@ -15,6 +15,10 @@ public final class Audio {
     public static native void trackPlay(int id, boolean play);
     public static native void trackFlush(int id);
     public static native void trackVolume(int id, float l, float r);
+    /** Android's stream (AudioManager.STREAM_*) a track or a sound plays in, and a stream's volume as a gain for every voice of it. */
+    public static native void trackStream(int id, int stream);
+    public static native void voiceStream(int v, int stream);
+    public static native void streamGain(int stream, float gain);
     public static native long trackPosition(int id);
     public static native int trackPending(int id);
     public static native void trackClose(int id);

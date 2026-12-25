@@ -22,13 +22,13 @@ public class AbsoluteLayout extends ViewGroup {
         int count = getChildCount(), maxHeight = 0, maxWidth = 0;
         measureChildren(ws, hs);
         for (int i = 0; i < count; i++) { View child = getChildAt(i); if (child.getVisibility() != GONE) { LayoutParams lp = (LayoutParams) child.getLayoutParams(); maxWidth = Math.max(maxWidth, lp.x + child.getMeasuredWidth()); maxHeight = Math.max(maxHeight, lp.y + child.getMeasuredHeight()); } }
-        maxWidth += getPaddingLeft() + getPaddingRight(); maxHeight += getPaddingTop() + getPaddingBottom();
+        maxWidth += mPaddingLeft + mPaddingRight; maxHeight += mPaddingTop + mPaddingBottom;
         maxHeight = Math.max(maxHeight, getSuggestedMinimumHeight()); maxWidth = Math.max(maxWidth, getSuggestedMinimumWidth());
         setMeasuredDimension(resolveSizeAndState(maxWidth, ws, 0), resolveSizeAndState(maxHeight, hs, 0));
     }
     @Override protected ViewGroup.LayoutParams generateDefaultLayoutParams() { return new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, 0, 0); }
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        for (int i = 0; i < getChildCount(); i++) { View child = getChildAt(i); if (child.getVisibility() != GONE) { LayoutParams lp = (LayoutParams) child.getLayoutParams(); int cl = getPaddingLeft() + lp.x, ct = getPaddingTop() + lp.y; child.layout(cl, ct, cl + child.getMeasuredWidth(), ct + child.getMeasuredHeight()); } }
+        for (int i = 0; i < getChildCount(); i++) { View child = getChildAt(i); if (child.getVisibility() != GONE) { LayoutParams lp = (LayoutParams) child.getLayoutParams(); int cl = mPaddingLeft + lp.x, ct = mPaddingTop + lp.y; child.layout(cl, ct, cl + child.getMeasuredWidth(), ct + child.getMeasuredHeight()); } }
     }
     @Override public ViewGroup.LayoutParams generateLayoutParams(AttributeSet a) { return new LayoutParams(getContext(), a); }
     @Override protected boolean checkLayoutParams(ViewGroup.LayoutParams p) { return p instanceof LayoutParams; }

@@ -4,7 +4,7 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class GetSchemaResponse extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.GetSchemaResponse.class);
     public java.util.Map getPubliclyVisibleSchemas() { return (meglerProps.get("PubliclyVisibleSchemas") != null ? (java.util.Map) meglerProps.get("PubliclyVisibleSchemas") : new java.util.HashMap()); }
     public java.util.Map getRequiredPermissionsForSchemaTypeVisibility() { return (meglerProps.get("RequiredPermissionsForSchemaTypeVisibility") != null ? (java.util.Map) meglerProps.get("RequiredPermissionsForSchemaTypeVisibility") : new java.util.HashMap()); }
     public java.util.Set getSchemaTypesNotDisplayedBySystem() { return (meglerProps.get("SchemaTypesNotDisplayedBySystem") != null ? (java.util.Set) meglerProps.get("SchemaTypesNotDisplayedBySystem") : new java.util.HashSet()); }
@@ -12,7 +12,7 @@ public abstract class GetSchemaResponse extends android.app.appsearch.safeparcel
     public java.util.Map getSchemaTypesVisibleToPackages() { return (meglerProps.get("SchemaTypesVisibleToPackages") != null ? (java.util.Map) meglerProps.get("SchemaTypesVisibleToPackages") : new java.util.HashMap()); }
     public java.util.Set getSchemas() { return (meglerProps.get("Schemas") != null ? (java.util.Set) meglerProps.get("Schemas") : new java.util.HashSet()); }
     public int getVersion() { return (meglerProps.get("Version") instanceof Integer ? (Integer) meglerProps.get("Version") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GetSchemaResponse() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

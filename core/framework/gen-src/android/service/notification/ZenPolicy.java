@@ -11,7 +11,7 @@ public final class ZenPolicy implements android.os.Parcelable {
     public static final int CONVERSATION_SENDERS_IMPORTANT = 2;
     public static final int CONVERSATION_SENDERS_NONE = 3;
     public static final int CONVERSATION_SENDERS_UNSET = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.notification.ZenPolicy.class);
     public static final int FIELD_ALLOW_CHANNELS = 8;
     public static final int FIELD_CALLS = 2;
     public static final int FIELD_CONVERSATIONS = 4;
@@ -95,7 +95,7 @@ public final class ZenPolicy implements android.os.Parcelable {
     public boolean shouldHideAllVisualEffects() { return false; }
     public boolean shouldShowAllVisualEffects() { return false; }
     public byte[] toProto() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder() {}

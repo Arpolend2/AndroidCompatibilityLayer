@@ -159,7 +159,10 @@ public class Camera {
         Looper looper;
         if ((looper = Looper.myLooper()) != null) mEventHandler = new EventHandler(this, looper);
         else if ((looper = Looper.getMainLooper()) != null) mEventHandler = new EventHandler(this, looper);
-        else mEventHandler = null;
+        else {
+            mEventHandler = null;
+            Log.w(TAG, "camera callbacks unavailable: no looper");
+        }
         // Every way a connection fails is EACCES to the app on Android 9 (its native_setup answers it whenever the service
         // gives no camera): a refused permission, a camera another app has, a number that is no camera. The log says which.
         int[] info = new int[4];
@@ -675,12 +678,14 @@ public class Camera {
                 else if ((news & megler.CameraNative.NEWS_NOT_FOCUSED) != 0) focusDone(false);
                 if ((news & megler.CameraNative.NEWS_FRAME) != 0) {
                     mFrames++;
+                    // The app's copy first: a scanner reads it while the picture is turned and drawn for the view, which is the
+                    // slower of the two, as Android's camera hands both out at once.
+                    deliver();
                     try {
                         show();
                     } catch (RuntimeException e) {
                         Log.e(TAG, "the preview could not be shown", e);
                     }
-                    deliver();
                     shoot(h);
                 }
                 if ((news & megler.CameraNative.NEWS_GONE) != 0) {
@@ -739,8 +744,10 @@ public class Camera {
 
         /** The picture to the preview callback, as Android's JNI copies and posts it. */
         private void deliver() {
+            if (mEventHandler == null) return;
             PreviewCallback cb;
             byte[] data = null;
+            boolean automatic = false;
             int size = megler.CameraNative.frameSize(h);
             int bytes = megler.CameraNative.frameBytes(size >>> 16, size & 0xffff, format);
             if (bytes <= 0) return;
@@ -760,11 +767,27 @@ public class Camera {
                 } else {
                     if (mFrameInFlight) return;
                     mFrameInFlight = true;
+                    automatic = true;
                     data = new byte[bytes];
                 }
             }
-            if (data != null && megler.CameraNative.copyFrame(h, data, format) < 0) return;
-            if (mEventHandler != null) mEventHandler.obtainMessage(CAMERA_MSG_PREVIEW_FRAME, data).sendToTarget();
+            if (data != null && megler.CameraNative.copyFrame(h, data, format) < 0) {
+                undelivered(cb, data, automatic);
+                Log.w(TAG, "camera " + mCameraId + ": could not copy preview frame");
+                return;
+            }
+            if (!mEventHandler.sendMessage(mEventHandler.obtainMessage(CAMERA_MSG_PREVIEW_FRAME, data))) {
+                undelivered(cb, data, automatic);
+                Log.w(TAG, "camera " + mCameraId + ": preview callback handler rejected frame");
+            }
+        }
+
+        private void undelivered(PreviewCallback cb, byte[] data, boolean automatic) {
+            synchronized (mLock) {
+                if (mPreview != this || mPreviewCallback != cb) return;
+                if (automatic && !mWithBuffer) mFrameInFlight = false;
+                else if (!automatic && mWithBuffer && data != null) mCallbackBuffers.add(0, data);
+            }
         }
     }
 

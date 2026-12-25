@@ -123,6 +123,14 @@ public final class ForegroundServiceTest {
               "foreground removal reaches bridge");
 
         Manifest.targetSdk = 25;
+        Notification player = new Notification.Builder(null).setStyle(new Notification.MediaStyle()).build();
+        int callsBeforePlayer = Native.calls;
+        bridged.startForeground(210, player);
+        check(Native.calls == callsBeforePlayer && !Native.active.contains("null:210") &&
+              Native.tracked.contains("null:210"), "media foreground service remains active without system player");
+        bridged.stopForeground(true);
+        check(!Native.tracked.contains("null:210"), "stopping media service clears tracked notification");
+
         NotificationManager firstManager = new NotificationManager();
         NotificationManager secondManager = new NotificationManager();
         ForegroundService first = new ForegroundService();

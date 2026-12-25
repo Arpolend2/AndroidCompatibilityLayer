@@ -247,13 +247,85 @@ public final class WheelWidgetsTest {
                 Float.floatToIntBits(20), 71, 4, 0, 0});
     }
 
+    private static void hoverOrder(Context ctx) throws Exception {
+        Method deliver = AppRunner.class.getDeclaredMethod("deliver", int[].class);
+        deliver.setAccessible(true);
+        FrameLayout root = new FrameLayout(ctx);
+        View elevated = new View(ctx);
+        View later = new View(ctx);
+        elevated.setElevation(5);
+        int[] seen = {0, 0};
+        elevated.setOnHoverListener((v, e) -> { seen[0]++; return true; });
+        later.setOnHoverListener((v, e) -> { seen[1]++; return true; });
+        root.addView(elevated, new FrameLayout.LayoutParams(100, 100));
+        root.addView(later, new FrameLayout.LayoutParams(100, 100));
+        layout(root, 100, 100);
+        try {
+            addRoot(root, 0, 0, 100);
+            hoverPacket(deliver, 16, 20);
+            check(seen[0] > 0 && seen[1] == 0, "hover ignored child Z order");
+        } finally {
+            hoverPacket(deliver, 17, 20);
+            ViewRoot.roots().clear();
+        }
+    }
+
+    private static void keyboardMetadata(Context ctx) throws Exception {
+        Method deliver = AppRunner.class.getDeclaredMethod("deliver", int[].class);
+        deliver.setAccessible(true);
+        View target = new View(ctx);
+        int[] seen = { 0, 0, 0 };
+        target.setOnGenericMotionListener((v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+                check(event.getMetaState() == KeyEvent.META_SHIFT_ON, "wheel lost keyboard meta state");
+                seen[0]++;
+            }
+            return true;
+        });
+        target.setOnHoverListener((v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE) {
+                check(event.getMetaState() == KeyEvent.META_SHIFT_ON, "hover lost keyboard meta state");
+                seen[1]++;
+            }
+            return true;
+        });
+        target.setOnTouchListener((v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                check(event.getMetaState() == KeyEvent.META_SHIFT_ON &&
+                        event.getButtonState() == MotionEvent.BUTTON_PRIMARY, "mouse down lost keyboard or button state");
+                seen[2]++;
+            }
+            return true;
+        });
+        layout(target, 100, 100);
+        try {
+            addRoot(target, 0, 0, 100);
+            deliver.invoke(null, new int[] {1, 4, KeyEvent.KEYCODE_SHIFT_LEFT, 1, 0, 71, 0,
+                    KeyEvent.META_SHIFT_ON, 0});
+            deliver.invoke(null, new int[] {1, 15, -1, Float.floatToIntBits(20), Float.floatToIntBits(20),
+                    72, 0, Float.floatToIntBits(-1), 0});
+            deliver.invoke(null, new int[] {1, 16, -1, Float.floatToIntBits(20), Float.floatToIntBits(20),
+                    73, 0, 0, 0});
+            deliver.invoke(null, new int[] {1, 18, MotionEvent.BUTTON_PRIMARY, Float.floatToIntBits(20),
+                    Float.floatToIntBits(20), 74, 0, 0, 0});
+            check(seen[0] == 1 && seen[1] == 1 && seen[2] == 1, "mouse metadata events were not delivered");
+        } finally {
+            deliver.invoke(null, new int[] {1, 18, 0, Float.floatToIntBits(20), Float.floatToIntBits(20), 75, 0, 0, 0});
+            deliver.invoke(null, new int[] {1, 17, -1, Float.floatToIntBits(20), Float.floatToIntBits(20), 76, 0, 0, 0});
+            deliver.invoke(null, new int[] {1, 4, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0, 77, 0, 0, 0});
+            ViewRoot.roots().clear();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         android.os.Looper.prepareMainLooper();
         Context context = context();
         widgets(context, 180, 400);
         widgets(context, 400, 180);
         routing(context);
+        hoverOrder(context);
         packet(context);
         hover(context);
+        keyboardMetadata(context);
     }
 }

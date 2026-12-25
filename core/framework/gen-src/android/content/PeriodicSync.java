@@ -4,7 +4,7 @@ package android.content;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class PeriodicSync implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.PeriodicSync.class);
     public android.accounts.Account account;
     public java.lang.String authority;
     public android.os.Bundle extras;
@@ -15,6 +15,6 @@ public class PeriodicSync implements android.os.Parcelable {
     public PeriodicSync(android.content.PeriodicSync p0) {}
     public static boolean syncExtrasEquals(android.os.Bundle p0, android.os.Bundle p1) { return false; }
     public int describeContents() { return 0; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PeriodicSync() { this((android.content.PeriodicSync) null); }
 }

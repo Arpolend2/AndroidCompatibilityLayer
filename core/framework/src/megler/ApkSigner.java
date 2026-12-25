@@ -28,6 +28,15 @@ public final class ApkSigner {
         return c;
     }
 
+    /** The certificates another APK is signed with (another app's, whose APK this one can read), read as the app's own are;
+     *  null when it cannot be read or has none. */
+    public static byte[][] certificatesOf(String apk) {
+        byte[][] c = null;
+        try { c = fromSigningBlock(apk); } catch (Throwable t) { /* then its v1 signature */ }
+        if (c == null || c.length == 0) try { c = fromJar(apk); } catch (Throwable t) { c = null; }
+        return c == null || c.length == 0 ? null : c;
+    }
+
     private static byte[][] fromSigningBlock(String apk) throws Exception {
         try (RandomAccessFile f = new RandomAccessFile(apk, "r")) {
             long len = f.length();

@@ -75,7 +75,16 @@ public class DrawableContainer extends Drawable implements Drawable.Callback {
         @Override public int addChild(Drawable d) { return mOwner.addChild(d); }
         @Override public Drawable getChild(int i) { return i >= 0 && i < mOwner.mChildren.size() ? mOwner.mChildren.get(i) : null; }
         @Override public int getChildCount() { return mOwner.mChildren.size(); }
-        @Override public Drawable[] getChildren() { return mOwner.mChildren.toArray(new Drawable[0]); }
+        /*
+         * The children in an array as long as Android's DrawableContainerState keeps its own (mDrawables): 10 to begin with,
+         * 10 more each time it is full, nulls past the children -- an app that walks it from 0 to getChildCount() inclusive
+         * reads a null there on Android: Snapchat's SnapButtonView set its selector's corners so, and ended at its start on
+         * "ArrayIndexOutOfBoundsException: length=3; index=3" with an array of the children alone (reports #40, #80, #120, #186).
+         */
+        @Override public Drawable[] getChildren() {
+            int n = mOwner.mChildren.size();
+            return mOwner.mChildren.toArray(new Drawable[Math.max(10, (n + 9) / 10 * 10)]);
+        }
         @Override public boolean canConstantState() {
             for (Drawable d : mOwner.mChildren) if (d == null || d.getConstantState() == null) return false;
             return true;

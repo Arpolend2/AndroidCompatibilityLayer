@@ -14,7 +14,7 @@ public abstract class CallScreeningService extends android.app.Service {
     }
     public static class ParcelableCallResponse implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.CallScreeningService.ParcelableCallResponse.class);
         protected ParcelableCallResponse(android.os.Parcel p0) {}
         public int describeContents() { return 0; }
         public int getCallComposerAttachmentsToShow() { return (meglerProps.get("CallComposerAttachmentsToShow") instanceof Integer ? (Integer) meglerProps.get("CallComposerAttachmentsToShow") : 0); }
@@ -25,7 +25,7 @@ public abstract class CallScreeningService extends android.app.Service {
         public boolean shouldSkipCallLog() { return false; }
         public boolean shouldSkipNotification() { return false; }
         public android.telecom.CallScreeningService.CallResponse toCallResponse() { return null; }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         ParcelableCallResponse() { this((android.os.Parcel) null); }
     }
 }

@@ -1,0 +1,385 @@
+From 4a7a2be03bc695b9faf6d907cd36226629157fb6 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Tue, 24 Nov 2026 19:48:15 +0700
+Subject: [PATCH] mesa, util: count GLSL shader / gl_program / shader program
+ memory
+
+util/u_memstat keeps global byte counters; objects hold the value they
+last contributed so updates adjust by the delta.  Measured on the GL
+thread (ralloc_total_size, non-NDEBUG builds) after glCompileShader,
+after link (program, attached shaders, linked gl_programs), when st
+serializes NIR or hands prog->nir to the first variant, and zeroed on
+delete.  freedreno appends the totals to the 'fdkmt mem:' line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/freedreno_screen.c      | 17 ++++++
+ src/mesa/main/shader_types.h                  |  5 ++
+ src/mesa/main/shaderapi.c                     | 10 +++
+ src/mesa/main/shaderobj.c                     | 51 ++++++++++++++++
+ src/mesa/main/shaderobj.h                     |  7 +++
+ src/mesa/program/program.c                    |  1 +
+ src/mesa/state_tracker/st_program.c           |  4 ++
+ src/util/meson.build                          |  2 +
+ src/util/u_memstat.c                          | 26 ++++++++
+ src/util/u_memstat.h                          | 61 +++++++++++++++++++
+ 10 files changed, 184 insertions(+)
+ create mode 100644 src/util/u_memstat.c
+ create mode 100644 src/util/u_memstat.h
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index 265b1d2..b96863b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -141,6 +141,7 @@ fd_screen_convert_timestamp(struct pipe_screen *pscreen, uint64_t raw_timestamp)
+ #ifdef _WIN32
+ #include "drm/d3dkmt/fd_kmt.h"
+ #include "ir3/ir3_cache.h"
++#include "util/u_memstat.h"
+ 
+ /* Bo dem malloc cua libgallium_wgl.dll (targets/wgl/wgl_heap_count.c); neu
+  * target khong co file do, linker dung ban rong ben duoi.
+@@ -173,6 +174,22 @@ fd_screen_mem_stats_cb(char *buf, size_t size, void *data)
+             s.nir_released, s.nir_blob_bytes * M,
+             s.variants, s.binning_variants, s.variant_bytes * M,
+             s.bin_bytes * M, p_atomic_read(&ir3_cache_programs));
++   size_t n = strlen(buf);
++   if (n + 1 < size) {
++      snprintf(buf + n, size - n,
++               " | glsh %d src %.2fMB tree %.2fMB nir %.2fMB | glprog %d "
++               "tree %.2fMB nir %.2fMB ser %.2fMB | shprog %d %.2fMB",
++               (int)u_memstat_get(U_MEMSTAT_GLSH_OBJ),
++               u_memstat_get(U_MEMSTAT_GLSH_SRC) * M,
++               u_memstat_get(U_MEMSTAT_GLSH_TREE) * M,
++               u_memstat_get(U_MEMSTAT_GLSH_NIR) * M,
++               (int)u_memstat_get(U_MEMSTAT_PROG_OBJ),
++               u_memstat_get(U_MEMSTAT_PROG_TREE) * M,
++               u_memstat_get(U_MEMSTAT_PROG_NIR) * M,
++               u_memstat_get(U_MEMSTAT_PROG_SER) * M,
++               (int)u_memstat_get(U_MEMSTAT_SHPROG_OBJ),
++               u_memstat_get(U_MEMSTAT_SHPROG_TREE) * M);
++   }
+ }
+ #endif
+ 
+diff --git a/src/mesa/main/shader_types.h b/src/mesa/main/shader_types.h
+index f9ef57f..f060ec6 100644
+--- a/src/mesa/main/shader_types.h
++++ b/src/mesa/main/shader_types.h
+@@ -203,6 +203,8 @@ struct gl_shader
+    struct nir_shader *nir;
+    struct ir_exec_list *ir;
+ 
++   int64_t memstat[4];   /* util/u_memstat.h: obj, src, tree, nir */
++
+    /**
+     * Whether early fragment tests are enabled as defined by
+     * ARB_shader_image_load_store.
+@@ -383,6 +385,7 @@ struct gl_shader_program_data
+ struct gl_shader_program
+ {
+    GLenum16 Type;   /**< Always GL_SHADER_PROGRAM (internal token) */
++   int64_t memstat[2];   /* util/u_memstat.h: obj, tree */
+    GLuint Name;  /**< aka handle or ID */
+    GLchar *Label;   /**< GL_KHR_debug */
+    GLint RefCount;  /**< Reference count */
+@@ -501,6 +504,8 @@ struct gl_program
+    void *base_serialized_nir;
+    size_t base_serialized_nir_size;
+ 
++   int64_t memstat[4];   /* util/u_memstat.h: obj, tree, nir, ser */
++
+    /* Saved and restored with metadata. Freed with ralloc. */
+    void *driver_cache_blob;
+    size_t driver_cache_blob_size;
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+index 06b6a70..a2f4326 100644
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -1271,6 +1271,7 @@ _mesa_compile_shader(struct gl_context *ctx, struct gl_shader *sh)
+        * compilation was successful.
+        */
+       _mesa_glsl_compile_shader(ctx, sh, NULL, false, false, false);
++      _mesa_shader_memstat(sh, false);
+ 
+       if (ctx->_Shader->Flags & GLSL_LOG) {
+          _mesa_write_shader_to_file(sh);
+@@ -1451,6 +1452,15 @@ link_program(struct gl_context *ctx, struct gl_shader_program *shProg,
+ 
+    shProg->BinaryRetrievableHint = shProg->BinaryRetrievableHintPending;
+ 
++   _mesa_shader_program_memstat(shProg, false);
++   for (unsigned i = 0; i < shProg->NumShaders; i++)
++      _mesa_shader_memstat(shProg->Shaders[i], false);
++   for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
++      struct gl_linked_shader *ls = shProg->_LinkedShaders[i];
++      if (ls && ls->Program)
++         _mesa_program_memstat(ls->Program, false);
++   }
++
+    /* debug code */
+    if (0) {
+       GLuint i;
+diff --git a/src/mesa/main/shaderobj.c b/src/mesa/main/shaderobj.c
+index 636c6ba..efb9a5a 100644
+--- a/src/mesa/main/shaderobj.c
++++ b/src/mesa/main/shaderobj.c
+@@ -43,6 +43,7 @@
+ #include "program/prog_parameter.h"
+ #include "util/ralloc.h"
+ #include "util/u_atomic.h"
++#include "util/u_memstat.h"
+ #include "util/u_range_remap.h"
+ 
+ /**********************************************************************/
+@@ -116,12 +117,61 @@ _mesa_new_shader(GLuint name, mesa_shader_stage stage)
+ }
+ 
+ 
++void
++_mesa_shader_memstat(struct gl_shader *sh, bool dead)
++{
++   int64_t src = 0, tree = 0, nir = 0;
++   if (!dead) {
++      if (sh->Source)
++         src += strlen(sh->Source) + 1;
++      if (sh->FallbackSource)
++         src += strlen(sh->FallbackSource) + 1;
++      tree = u_memstat_ralloc_tree(sh, sh->nir);
++      nir = u_memstat_ralloc_tree(sh->nir, NULL);
++   }
++   u_memstat_set(&sh->memstat[0], U_MEMSTAT_GLSH_OBJ, dead ? 0 : 1);
++   u_memstat_set(&sh->memstat[1], U_MEMSTAT_GLSH_SRC, src);
++   u_memstat_set(&sh->memstat[2], U_MEMSTAT_GLSH_TREE, tree);
++   u_memstat_set(&sh->memstat[3], U_MEMSTAT_GLSH_NIR, nir);
++}
++
++void
++_mesa_program_memstat(struct gl_program *prog, bool dead)
++{
++   int64_t tree = 0, nir = 0, ser = 0;
++   if (!dead) {
++      tree = u_memstat_ralloc_tree(prog, prog->nir);
++      nir = u_memstat_ralloc_tree(prog->nir, NULL);
++      if (prog->serialized_nir)
++         ser += prog->serialized_nir_size;
++      if (prog->base_serialized_nir)
++         ser += prog->base_serialized_nir_size;
++   }
++   u_memstat_set(&prog->memstat[0], U_MEMSTAT_PROG_OBJ, dead ? 0 : 1);
++   u_memstat_set(&prog->memstat[1], U_MEMSTAT_PROG_TREE, tree);
++   u_memstat_set(&prog->memstat[2], U_MEMSTAT_PROG_NIR, nir);
++   u_memstat_set(&prog->memstat[3], U_MEMSTAT_PROG_SER, ser);
++}
++
++void
++_mesa_shader_program_memstat(struct gl_shader_program *shProg, bool dead)
++{
++   int64_t tree = 0;
++   if (!dead) {
++      tree = u_memstat_ralloc_tree(shProg, shProg->data);
++      tree += u_memstat_ralloc_tree(shProg->data, NULL);
++   }
++   u_memstat_set(&shProg->memstat[0], U_MEMSTAT_SHPROG_OBJ, dead ? 0 : 1);
++   u_memstat_set(&shProg->memstat[1], U_MEMSTAT_SHPROG_TREE, tree);
++}
++
+ /**
+  * Delete a shader object.
+  */
+ void
+ _mesa_delete_shader(struct gl_context *ctx, struct gl_shader *sh)
+ {
++   _mesa_shader_memstat(sh, true);
+    _mesa_shader_spirv_data_reference(&sh->spirv_data, NULL);
+    free((void *)sh->Source);
+    free((void *)sh->FallbackSource);
+@@ -404,6 +454,7 @@ void
+ _mesa_delete_shader_program(struct gl_context *ctx,
+                             struct gl_shader_program *shProg)
+ {
++   _mesa_shader_program_memstat(shProg, true);
+    _mesa_free_shader_program_data(ctx, shProg);
+    ralloc_free(shProg);
+ }
+diff --git a/src/mesa/main/shaderobj.h b/src/mesa/main/shaderobj.h
+index d3eeaae..ef32fa5 100644
+--- a/src/mesa/main/shaderobj.h
++++ b/src/mesa/main/shaderobj.h
+@@ -121,6 +121,13 @@ extern void
+ _mesa_delete_shader_program(struct gl_context *ctx,
+                             struct gl_shader_program *shProg);
+ 
++/* Cap nhat util/u_memstat cho doi tuong (dead = sap giai phong). Chi goi tren
++ * thread GL dang so huu doi tuong.
++ */
++void _mesa_shader_memstat(struct gl_shader *sh, bool dead);
++void _mesa_program_memstat(struct gl_program *prog, bool dead);
++void _mesa_shader_program_memstat(struct gl_shader_program *shProg, bool dead);
++
+ static inline mesa_shader_stage
+ _mesa_shader_enum_to_shader_stage(GLenum v)
+ {
+diff --git a/src/mesa/program/program.c b/src/mesa/program/program.c
+index 78cdb79..e7324c2 100644
+--- a/src/mesa/program/program.c
++++ b/src/mesa/program/program.c
+@@ -248,6 +248,7 @@ _mesa_delete_program(struct gl_context *ctx, struct gl_program *prog)
+    assert(prog);
+    assert(prog->RefCount==0);
+ 
++   _mesa_program_memstat(prog, true);
+    st_release_variants(st, prog);
+ 
+    free(prog->serialized_nir);
+diff --git a/src/mesa/state_tracker/st_program.c b/src/mesa/state_tracker/st_program.c
+index e582b06..ddb9f89 100644
+--- a/src/mesa/state_tracker/st_program.c
++++ b/src/mesa/state_tracker/st_program.c
+@@ -36,6 +36,7 @@
+ 
+ #include "main/hash.h"
+ #include "main/mtypes.h"
++#include "main/shaderobj.h"
+ #include "nir/nir_xfb_info.h"
+ #include "nir/pipe_nir.h"
+ #include "program/prog_parameter.h"
+@@ -672,6 +673,7 @@ get_nir_shader(struct st_context *st, struct gl_program *prog, bool is_draw)
+        * serialized NIR to save memory.
+        */
+       prog->nir = NULL;
++      _mesa_program_memstat(prog, false);
+       assert(prog->serialized_nir && prog->serialized_nir_size);
+       return nir;
+    }
+@@ -1515,6 +1517,7 @@ st_serialize_nir(struct gl_program *prog)
+       blob_finish_get_buffer(&blob, &prog->serialized_nir, &size);
+       prog->serialized_nir_size = size;
+    }
++   _mesa_program_memstat(prog, false);
+ }
+ 
+ void
+@@ -1529,6 +1532,7 @@ st_serialize_base_nir(struct gl_program *prog, nir_shader *nir)
+       blob_finish_get_buffer(&blob, &prog->base_serialized_nir, &size);
+       prog->base_serialized_nir_size = size;
+    }
++   _mesa_program_memstat(prog, false);
+ }
+ 
+ char *
+diff --git a/src/util/meson.build b/src/util/meson.build
+index b11f0c4..1486c42 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -161,6 +161,8 @@ files_mesa_util = files(
+   'u_mm.h',
+   'u_pack_color.h',
+   'u_debug.c',
++  'u_memstat.c',
++  'u_memstat.h',
+   'u_debug.h',
+   'u_debug_memory.c',
+   'u_cpu_detect.c',
+diff --git a/src/util/u_memstat.c b/src/util/u_memstat.c
+new file mode 100644
+index 0000000..facbe0f
+--- /dev/null
++++ b/src/util/u_memstat.c
+@@ -0,0 +1,26 @@
++/*
++ * Copyright © 2026
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "util/u_memstat.h"
++#include "util/ralloc.h"
++
++int64_t u_memstat[U_MEMSTAT_COUNT];
++
++size_t
++u_memstat_ralloc_tree(const void *ptr, const void *excl)
++{
++#ifndef NDEBUG
++   if (!ptr)
++      return 0;
++   size_t t = ralloc_total_size(ptr);
++   if (excl && ralloc_parent(excl) == ptr)
++      t -= ralloc_total_size(excl);
++   return t;
++#else
++   (void)ptr;
++   (void)excl;
++   return 0;
++#endif
++}
+diff --git a/src/util/u_memstat.h b/src/util/u_memstat.h
+new file mode 100644
+index 0000000..23888a6
+--- /dev/null
++++ b/src/util/u_memstat.h
+@@ -0,0 +1,61 @@
++/*
++ * Copyright © 2026
++ * SPDX-License-Identifier: MIT
++ *
++ * Bo dem bo nho toan cuc (thong ke d3dkmt / freedreno tren Windows).
++ * Moi doi tuong giu "slot" gia tri da cong; u_memstat_set() chinh tong theo
++ * chenh lech nen goi lai bao nhieu lan cung dung. Chi cap nhat tren thread
++ * so huu doi tuong; thread thong ke chi doc tong (u_memstat_get).
++ */
++
++#ifndef U_MEMSTAT_H
++#define U_MEMSTAT_H
++
++#include <stdint.h>
++#include "util/u_atomic.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum u_memstat_id {
++   U_MEMSTAT_GLSH_OBJ,     /* gl_shader (glCreateShader) dang song */
++   U_MEMSTAT_GLSH_SRC,     /* Source + FallbackSource */
++   U_MEMSTAT_GLSH_TREE,    /* cay ralloc cua gl_shader (IR GLSL...), tru nir */
++   U_MEMSTAT_GLSH_NIR,     /* gl_shader::nir */
++   U_MEMSTAT_PROG_OBJ,     /* gl_program dang song */
++   U_MEMSTAT_PROG_TREE,    /* cay ralloc cua gl_program, tru nir */
++   U_MEMSTAT_PROG_NIR,     /* gl_program::nir (st giu toi bien the dau) */
++   U_MEMSTAT_PROG_SER,     /* serialized_nir + base_serialized_nir */
++   U_MEMSTAT_SHPROG_OBJ,   /* gl_shader_program dang song */
++   U_MEMSTAT_SHPROG_TREE,  /* cay ralloc cua gl_shader_program + data */
++   U_MEMSTAT_COUNT
++};
++
++extern int64_t u_memstat[U_MEMSTAT_COUNT];
++
++static inline void
++u_memstat_set(int64_t *slot, enum u_memstat_id id, int64_t v)
++{
++   int64_t d = v - *slot;
++   *slot = v;
++   if (d)
++      p_atomic_add(&u_memstat[id], d);
++}
++
++static inline int64_t
++u_memstat_get(enum u_memstat_id id)
++{
++   return p_atomic_read(&u_memstat[id]);
++}
++
++/* Kich thuoc cay ralloc (0 neu NDEBUG: ralloc khong luu size), tru nhanh con
++ * `excl` neu no la con truc tiep cua ptr.
++ */
++size_t u_memstat_ralloc_tree(const void *ptr, const void *excl);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+-- 
+2.35.1.windows.2
+

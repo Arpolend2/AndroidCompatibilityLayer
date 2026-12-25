@@ -4,10 +4,10 @@ package android.app.appsearch.observer;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class ObserverSpec extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.observer.ObserverSpec.class);
     public ObserverSpec(java.util.List p0) { super(); }
     public java.util.Set getFilterSchemas() { return (meglerProps.get("FilterSchemas") != null ? (java.util.Set) meglerProps.get("FilterSchemas") : new java.util.HashSet()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ObserverSpec() { this((java.util.List) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,7 +4,15 @@ public class PathInterpolator extends BaseInterpolator {
     private float[] mX, mY;
     public PathInterpolator(float cx, float cy) { initQuad(cx, cy); }
     public PathInterpolator(float x1, float y1, float x2, float y2) { initCubic(x1, y1, x2, y2); }
-    public PathInterpolator(android.graphics.Path p) { initCubic(0.4f, 0, 0.2f, 1); }
+    /* The path's own curve, from (0,0) to (1,1), as Android's samples it (Path.approximate): it was a standard curve whatever
+       the path (Material's emphasized easing is such a path, PathInterpolatorCompat). */
+    public PathInterpolator(android.graphics.Path p) {
+        float[] a = p.approximate(0.002f);
+        int n = a.length / 3;
+        mX = new float[n]; mY = new float[n];
+        for (int i = 0; i < n; i++) { mX[i] = a[3 * i + 1]; mY[i] = a[3 * i + 2]; }
+        if (n < 2 || mX[0] != 0 || mY[0] != 0 || mX[n - 1] != 1 || mY[n - 1] != 1) throw new IllegalArgumentException("The Path must start at (0,0) and end at (1,1)");
+    }
     public PathInterpolator(android.content.Context c, android.util.AttributeSet a) { initCubic(0.4f, 0, 0.2f, 1); }
     private void initQuad(float cx, float cy) { initCubic(cx * 2 / 3f, cy * 2 / 3f, 1 + (cx - 1) * 2 / 3f, 1 + (cy - 1) * 2 / 3f); }
     private void initCubic(float x1, float y1, float x2, float y2) {

@@ -4,7 +4,7 @@ package android.view;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class VerifiedInputEvent implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.VerifiedInputEvent.class);
     protected static final int VERIFIED_KEY = 1;
     protected static final int VERIFIED_MOTION = 2;
     protected VerifiedInputEvent(int p0, int p1, long p2, int p3, int p4) {}
@@ -14,6 +14,6 @@ public abstract class VerifiedInputEvent implements android.os.Parcelable {
     public int getDisplayId() { return (meglerProps.get("DisplayId") instanceof Integer ? (Integer) meglerProps.get("DisplayId") : 0); }
     public long getEventTimeNanos() { return (meglerProps.get("EventTimeNanos") instanceof Long ? (Long) meglerProps.get("EventTimeNanos") : 0L); }
     public int getSource() { return (meglerProps.get("Source") instanceof Integer ? (Integer) meglerProps.get("Source") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     VerifiedInputEvent() { this((android.os.Parcel) null, (int) 0); }
 }

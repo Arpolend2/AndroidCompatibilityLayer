@@ -99,6 +99,7 @@ static AuroraEglFrameResult capture_frame(EGLDisplay display, EGLSurface surface
     EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
     EGLConfig config = NULL;
     EGLint config_id = 0, count = 0, actual_width = 0, actual_height = 0;
+    GLint source_alpha_bits = 0;
     EGLSyncKHR producer_fence = EGL_NO_SYNC_KHR;
     GLuint source = 0, fbo = 0;
     int switched = 0, restored = 1, ok = 0;
@@ -205,14 +206,26 @@ static AuroraEglFrameResult capture_frame(EGLDisplay display, EGLSurface surface
         set_egl_failure(failure, failure_size, "eglWaitSyncKHR producer fence");
         goto done;
     }
+    glGetIntegerv(GL_ALPHA_BITS, &source_alpha_bits);
+    {
+        const GLenum error = glGetError();
+        if (error != GL_NO_ERROR) {
+            if (failure && failure_size)
+                snprintf(failure, failure_size, "EGL frame alpha query failed (GL error 0x%04x)", error);
+            goto done;
+        }
+    }
     glGenTextures(1, &source);
     glBindTexture(GL_TEXTURE_2D, source);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    /* CopyTexImage requires a source-compatible format; the surface can be RGB without alpha. */
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    /* GLES requires the copy destination format to match the surface's color components. */
+    {
+        const GLenum format = source_alpha_bits ? GL_RGBA : GL_RGB;
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, NULL);
+    }
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
     {
         const GLenum error = glGetError();
@@ -249,7 +262,7 @@ static AuroraEglFrameResult capture_frame(EGLDisplay display, EGLSurface surface
         if (pack != 4) glPixelStorei(GL_PACK_ALIGNMENT, pack);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
-    if (opaque) {
+    if (opaque && source_alpha_bits) {
         GLenum status;
         if (!fbo) glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);

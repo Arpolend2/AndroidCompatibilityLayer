@@ -4,13 +4,13 @@ package android.app.slice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SliceSpec implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.slice.SliceSpec.class);
     public SliceSpec(android.os.Parcel p0) {}
     public SliceSpec(java.lang.String p0, int p1) {}
     public boolean canRender(android.app.slice.SliceSpec p0) { return false; }
     public int describeContents() { return 0; }
     public int getRevision() { return (meglerProps.get("Revision") instanceof Integer ? (Integer) meglerProps.get("Revision") : 0); }
     public java.lang.String getType() { return (java.lang.String) meglerProps.get("Type"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SliceSpec() { this((android.os.Parcel) null); }
 }

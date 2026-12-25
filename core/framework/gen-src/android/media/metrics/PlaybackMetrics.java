@@ -8,7 +8,7 @@ public final class PlaybackMetrics implements android.os.Parcelable {
     public static final int CONTENT_TYPE_MAIN = 1;
     public static final int CONTENT_TYPE_OTHER = 3;
     public static final int CONTENT_TYPE_UNKNOWN = 0;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.metrics.PlaybackMetrics.class);
     public static final int DRM_TYPE_CLEARKEY = 6;
     public static final int DRM_TYPE_NONE = 0;
     public static final int DRM_TYPE_OTHER = 1;
@@ -49,7 +49,7 @@ public final class PlaybackMetrics implements android.os.Parcelable {
     public int getStreamType() { return (meglerProps.get("StreamType") instanceof Integer ? (Integer) meglerProps.get("StreamType") : 0); }
     public int getVideoFramesDropped() { return (meglerProps.get("VideoFramesDropped") instanceof Integer ? (Integer) meglerProps.get("VideoFramesDropped") : 0); }
     public int getVideoFramesPlayed() { return (meglerProps.get("VideoFramesPlayed") instanceof Integer ? (Integer) meglerProps.get("VideoFramesPlayed") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PlaybackMetrics() { this((long) 0L, (int) 0, (int) 0, (int) 0, (int) 0, (int) 0, (java.lang.String) null, (java.lang.String) null, (long[]) null, (int) 0, (int) 0, (int) 0, (long) 0L, (long) 0L, (long) 0L, (byte[]) null, (android.os.Bundle) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

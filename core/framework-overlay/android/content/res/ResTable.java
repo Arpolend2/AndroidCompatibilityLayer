@@ -26,7 +26,7 @@
 // And in which API level an app's resource is chosen for (find): its layouts, menus and XML documents for the level the app
 // is told (Config.REPORTED_SDK, Build.VERSION.SDK_INT's 34), whose structure its code reads; its other resources for the
 // platform resources' level, as android/content/res/Resources.java says why, and from up to the reported level where that
-// level has none.
+// level has none, or where its colour or style there names Android 12's system colours (Material You's dynamic colours).
 package android.content.res;
 
 import java.nio.ByteBuffer;
@@ -117,6 +117,7 @@ public final class ResTable {
         ResTable specSrc;
         final ArrayList<TypeChunk> configs = new ArrayList<>();
         HashMap<String, Integer> names;     /* Megler: entry name -> id for this type alone, made on first use (see the top of the file) */
+        int newestSdk = -1;
         private java.util.WeakHashMap<Config, MatchedConfigs> matching;
         private java.lang.ref.WeakReference<Config> lastMatchingConfig;
         private MatchedConfigs lastMatchedConfigs;
@@ -294,6 +295,7 @@ public final class ResTable {
                 synchronized (t) {
                     t.configs.addAll(ot.configs);
                     t.names = null;
+                    t.newestSdk = -1;
                 }
             }
         }
@@ -420,6 +422,20 @@ public final class ResTable {
              */
             TypeChunk newer = pick(t, e, cfg.reported());
             if (newer != null && (best == null || !emptyBag(newer, e))) best = newer;
+        } else if (older && ("style".equals(t.name) || "color".equals(t.name)) && newestSdk(t) > cfg.d[Config.SDK]) {
+            /*
+             * And a colour or a style of the app's whose choice at the reported level names Android 12's system colours
+             * (values-v31's @android:color/system_accent1_600 and its like): that one, as Android 12 and later take it. Those
+             * colours are Megler's (megler.MaterialYouColors, given for the app's references to them: android.content.res.Resources),
+             * and the choice of Android 9's level is the app's stand-in for a phone without them. Compose's Material 3 reads
+             * its dynamic colour schemes' palettes from its style mc3_palette, whose 65 colours are system_neutral1_0 and the
+             * rest in values-v31 and @android:color/black every one in values: chosen at 28, every colour of
+             * dynamicDarkColorScheme was black, and Legado's first screen (io.legato.kazusa 3.26.31, GitHub issue #60) was
+             * black text on a black background, its logo alone to be seen. Material Components' DynamicColors overlays, empty
+             * at 28 but for their parent (the baseline's colours), name the system colours through colours of their own.
+             */
+            TypeChunk newer = pick(t, e, cfg.reported());
+            if (newer != null && newer != best && newer.cfg[Config.SDK] > cfg.d[Config.SDK] && namesSystemColors(newer, e, pkg(id), cfg, 0)) best = newer;
         }
         if (best == null) return null;
         int bestOff = entryOffset(best, e);
@@ -448,6 +464,46 @@ public final class ResTable {
             if (best == null || cfg.isBetter(tc.cfg, best.cfg)) best = tc;
         }
         return best;
+    }
+    /** The newest API level any configuration of type t is for (Type.newestSdk), found once. */
+    private static int newestSdk(Type t) {
+        synchronized (t) {
+            int n = t.newestSdk;
+            if (n < 0) {
+                n = 0;
+                for (int i = 0, c = t.configs.size(); i < c; i++) n = Math.max(n, t.configs.get(i).cfg[Config.SDK]);
+                t.newestSdk = n;
+            }
+            return n;
+        }
+    }
+    /**
+     * Whether entry e of tc names one of Android 12's system colours: its value or an item of its bag, or a colour of package p
+     * whose choice at the reported level does, a few deep. Material Components' ThemeOverlay.Material3.DynamicColors.Dark names
+     * its own m3_sys_color_dynamic_dark_primary, which names m3_ref_palette_dynamic_primary80, which is system_accent1_200.
+     */
+    private boolean namesSystemColors(TypeChunk tc, int e, Package p, Config cfg, int depth) {
+        int o = entryOffset(tc, e);
+        ByteBuffer b = tc.src.b;
+        int sz = b.getShort(o) & 0xffff, flags = b.getShort(o + 2) & 0xffff;
+        if ((flags & 1) == 0) {
+            int type = (flags & 8) != 0 ? (flags >>> 8) & 0xff : b.get(o + sz + 3) & 255, data = b.getInt((flags & 8) != 0 ? o + 4 : o + sz + 4);
+            return type == TYPE_REFERENCE && namesSystemColor(data, p, cfg, depth);
+        }
+        for (int i = 0, n = b.getInt(o + 12); i < n; i++) {
+            int m = o + sz + 12 * i;
+            if ((b.get(m + 7) & 255) == TYPE_REFERENCE && namesSystemColor(b.getInt(m + 8), p, cfg, depth)) return true;
+        }
+        return false;
+    }
+    /** Whether a reference is to a system colour, or to a colour of package p whose choice above Android 9's level names one. */
+    private boolean namesSystemColor(int id, Package p, Config cfg, int depth) {
+        if (megler.MaterialYouColors.has(id)) return true;
+        if (depth >= 3 || (id >>> 24) != (p.id & 255)) return false;
+        Type t = p.types[(id >>> 16) & 255];
+        if (t == null || !"color".equals(t.name) || newestSdk(t) <= cfg.d[Config.SDK]) return false;
+        TypeChunk c = pick(t, id & 0xffff, cfg.reported());
+        return c != null && c.cfg[Config.SDK] > cfg.d[Config.SDK] && namesSystemColors(c, id & 0xffff, p, cfg, depth + 1);
     }
     /** Whether entry e of tc is a bag with nothing in it: no parent and no items. */
     private boolean emptyBag(TypeChunk tc, int e) {
@@ -638,6 +694,16 @@ public final class ResTable {
             return r;
         }
         public int density() { return d[DENSITY]; }
+        /** Whether the night resources are chosen (uiMode's night bits: night). */
+        public boolean night() { return (d[UIMODE] & 0x30) == 0x20; }
+        /**
+         * Whether a style chosen for this configuration may be another for `o`: their night bits, languages or densities
+         * differ. (Not their screens' sizes and orientation, which change at each step of a window's resizing, and by which
+         * hardly any style differs.)
+         */
+        boolean stylesDiffer(Config o) {
+            return o == null || ((d[UIMODE] ^ o.d[UIMODE]) & 0x30) != 0 || d[LANG] != o.d[LANG] || d[COUNTRY] != o.d[COUNTRY] || d[DENSITY] != o.d[DENSITY];
+        }
         /** Whether a resource configuration can be used on this device at all. */
         boolean matches(int[] c) {
             if (c[LANG] != 0 && c[LANG] != d[LANG]) return false;

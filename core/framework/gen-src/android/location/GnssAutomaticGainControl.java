@@ -4,12 +4,12 @@ package android.location;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GnssAutomaticGainControl implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.location.GnssAutomaticGainControl.class);
     public int describeContents() { return 0; }
     public long getCarrierFrequencyHz() { return (meglerProps.get("CarrierFrequencyHz") instanceof Long ? (Long) meglerProps.get("CarrierFrequencyHz") : 0L); }
     public int getConstellationType() { return (meglerProps.get("ConstellationType") instanceof Integer ? (Integer) meglerProps.get("ConstellationType") : 0); }
     public double getLevelDb() { return (meglerProps.get("LevelDb") instanceof Double ? (Double) meglerProps.get("LevelDb") : 0d); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GnssAutomaticGainControl() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

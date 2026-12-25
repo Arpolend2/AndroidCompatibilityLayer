@@ -9,7 +9,8 @@
  * decode order, as Apple's VideoToolbox does it, so the stand-in says `reorder` 4 and the layer puts them in display
  * order. A picture is NV12 of the size the decoder was opened with (64 x 48 when none was said), one flat grey whose
  * luma says its time: mg_codec_standin_luma. Each AAC packet is 1024 frames of sound at the rate and channels opened
- * with, each MP3 push 1152; the samples are a 440 Hz tone at a quarter of full scale.
+ * with, each MP3 push 1152; the samples are a 440 Hz tone at a quarter of full scale. Its H.264 decoder's limits are a
+ * weak phone's, 720p at 30 (said as 720 x 1280); for the other kinds it cannot say.
  */
 #ifndef MG_CODEC_STANDIN_H
 #define MG_CODEC_STANDIN_H

@@ -186,6 +186,7 @@ Answer Client::install(const std::wstring& package, const std::vector<std::wstri
     if (Answer a = open(); !a.ok) return a;
     const auto started = std::chrono::steady_clock::now();
     const auto late = [&] { return std::chrono::steady_clock::now() - started > std::chrono::seconds(timeoutSeconds); };
+    const char* stage = "preparing the package";
     const std::wstring name = package.substr(package.find_last_of(L'\\') + 1);
     try {
         /*
@@ -217,12 +218,14 @@ Answer Client::install(const std::wstring& package, const std::vector<std::wstri
         post.Content(form);
         progress("Sending the package (" + formattedByteCount(total) + ") to the Device Portal…");
         shellLog::write("device portal: sending " + narrow(name) + format(" and %u more files, %s", unsigned(others.size()), formattedByteCount(total).c_str()));
+        stage = "sending the package";
         auto sending = client_.SendRequestAsync(post);
         // How much has gone, said from this thread: the operation tells it on one of the pool's.
         const auto sent = std::make_shared<std::atomic<uint64_t>>(0);
         sending.Progress([sent](auto const&, HttpProgress const& p) { sent->store(p.BytesSent); });
         unsigned shown = 0;
-        while (sending.wait_for(std::chrono::seconds(1)) == AsyncStatus::Started) {
+        // Each wait_for adds a completion delegate, which WinRT allows only once per operation.
+        while (sending.Status() == AsyncStatus::Started) {
             const unsigned share = total ? unsigned(std::min<uint64_t>(sent->load() * 100 / total, 99)) : 0;
             if (share >= shown + 5) {
                 shown = share;
@@ -232,6 +235,7 @@ Answer Client::install(const std::wstring& package, const std::vector<std::wstri
                 sending.Cancel();
                 return {false, 0, true, format("The Device Portal had not taken the package after %u minutes.", timeoutSeconds / 60)};
             }
+            Sleep(1000);
         }
         const auto answer = sending.get();
         remember(answer);
@@ -248,6 +252,7 @@ Answer Client::install(const std::wstring& package, const std::vector<std::wstri
         }
 
         // Its state, until it says how the install went: 204 while it goes on.
+        stage = "checking the installation";
         progress("Installing…");
         while (!late()) {
             Sleep(pollMs);
@@ -270,7 +275,10 @@ Answer Client::install(const std::wstring& package, const std::vector<std::wstri
                 format("The Device Portal was still installing after %u minutes; the install may yet end, which the list of the apps will say.",
                        timeoutSeconds / 60)};
     } catch (hresult_error const& e) {
-        return unreachable(e);
+        Answer a{false, 0, true, std::string("The Device Portal responded, but an error occurred while ") + stage + ": " +
+                                    oneLine(narrow(e.message())) + format(" (0x%08x)", unsigned(e.code()))};
+        shellLog::write("device portal: " + a.said);
+        return a;
     }
 }
 
@@ -306,7 +314,10 @@ Answer Client::packages(std::vector<Package>& out, unsigned timeoutSeconds) {
         JsonObject json{nullptr};
         if (!JsonObject::TryParse(answer.Content().ReadAsStringAsync().get(), json))
             return {false, int(answer.StatusCode()), true, "The Device Portal's list of the packages could not be read."};
-        for (auto const& value : json.GetNamedArray(L"InstalledPackages", JsonArray())) {
+        if (!json.HasKey(L"InstalledPackages") || json.GetNamedValue(L"InstalledPackages").ValueType() != JsonValueType::Array)
+            return {false, int(answer.StatusCode()), true, "The Device Portal response has no InstalledPackages array."};
+        const auto installed = json.GetNamedArray(L"InstalledPackages");
+        for (auto const& value : installed) {
             if (value.ValueType() != JsonValueType::Object) continue;
             const JsonObject item = value.GetObject();
             Package p;
@@ -321,6 +332,8 @@ Answer Client::packages(std::vector<Package>& out, unsigned timeoutSeconds) {
             }
             if (!p.fullName.empty()) out.push_back(std::move(p));
         }
+        if (out.empty() && installed.Size() != 0)
+            return {false, int(answer.StatusCode()), true, "The Device Portal returned no readable package names."};
         return {true, int(answer.StatusCode()), true, {}};
     } catch (hresult_error const& e) {
         return unreachable(e);

@@ -1,4 +1,5 @@
 #include "standalone_splash_gate.h"
+#include "scene_frame_probe.h"
 
 #include <QMetaObject>
 #include <QQuickWindow>
@@ -25,5 +26,6 @@ void StandaloneSplashGate::sceneSwapped()
     if (m_presented) return;
     m_presented = true;
     qInfo("Standalone splash: first scene frame presented");
+    SceneFrameProbe::schedule(qobject_cast<QQuickWindow *>(parent()), QStringLiteral("standalone-scene"));
     emit presentedChanged();
 }

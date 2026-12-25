@@ -4,7 +4,7 @@ package android.adservices.adselection;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class AdSelectionConfig implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.adselection.AdSelectionConfig.class);
     public static android.adservices.adselection.AdSelectionConfig EMPTY;
     public android.adservices.adselection.AdSelectionConfig.Builder cloneToBuilder() { return null; }
     public int describeContents() { return 0; }
@@ -16,7 +16,7 @@ public final class AdSelectionConfig implements android.os.Parcelable {
     public android.adservices.common.AdTechIdentifier getSeller() { return (android.adservices.common.AdTechIdentifier) meglerProps.get("Seller"); }
     public android.adservices.common.AdSelectionSignals getSellerSignals() { return (android.adservices.common.AdSelectionSignals) meglerProps.get("SellerSignals"); }
     public android.net.Uri getTrustedScoringSignalsUri() { return (android.net.Uri) meglerProps.get("TrustedScoringSignalsUri"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected AdSelectionConfig() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

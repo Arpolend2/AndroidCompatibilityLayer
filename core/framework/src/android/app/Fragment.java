@@ -76,16 +76,33 @@ public class Fragment implements android.content.ComponentCallbacks2, View.OnCre
     public void onHiddenChanged(boolean hidden) {}
     public void setRetainInstance(boolean r) { mRetainInstance = r; }
     public final boolean getRetainInstance() { return mRetainInstance; }
-    public void setHasOptionsMenu(boolean h) { mHasMenu = h; }
-    public void setMenuVisibility(boolean v) { mMenuVisible = v; }
+    /* A menu that comes or goes, of a fragment that is there to be seen: the activity's options menu is made again, as Android's
+       Fragment asks its FragmentManager (megler: FragmentManager.invalidateOptionsMenu). */
+    public void setHasOptionsMenu(boolean h) {
+        if (mHasMenu == h) return;
+        mHasMenu = h;
+        if (isAdded() && !mHidden) mFragmentManager.invalidateOptionsMenu();
+    }
+    public void setMenuVisibility(boolean v) {
+        if (mMenuVisible == v) return;
+        mMenuVisible = v;
+        if (mHasMenu && isAdded() && !mHidden) mFragmentManager.invalidateOptionsMenu();
+    }
     public void setUserVisibleHint(boolean v) { mUserVisibleHint = v; }
     public boolean getUserVisibleHint() { return mUserVisibleHint; }
     private LoaderManagerImpl mLoaders;
     public LoaderManager getLoaderManager() { if (mLoaders == null) mLoaders = new LoaderManagerImpl(true); return mLoaders; }
     public void startActivity(Intent i) { mActivity.startActivity(i); }
     public void startActivity(Intent i, Bundle o) { mActivity.startActivity(i, o); }
-    public void startActivityForResult(Intent i, int r) { mActivity.startActivityForResult(i, r); }
-    public void startActivityForResult(Intent i, int r, Bundle o) { mActivity.startActivityForResult(i, r, o); }
+    public void startActivityForResult(Intent i, int r) { startActivityForResult(i, r, null); }
+    /* A fragment's request is answered to the fragment (Activity.meglerFragmentRequest), as Android's Activity gives a result to
+       the fragment whose request it answers (startActivityFromFragment, dispatchActivityResult by the fragment's "who"); it was
+       answered to the activity alone, and Android's Settings, whose screens are fragments, lost what it asked for. */
+    public void startActivityForResult(Intent i, int r, Bundle o) {
+        if (mActivity == null) throw new IllegalStateException("Fragment " + this + " not attached to Activity");
+        mActivity.meglerFragmentRequest(r, this);
+        mActivity.startActivityForResult(i, r, o);
+    }
     public void onActivityResult(int r, int res, Intent d) {}
     /* A fragment's request is answered to the fragment, as Android's FragmentHostCallback has it (megler.Permissions); one not
        attached to an activity is refused, as Android refuses it. */
@@ -96,6 +113,12 @@ public class Fragment implements android.content.ComponentCallbacks2, View.OnCre
     public void onRequestPermissionsResult(int r, String[] p, int[] g) {}
     public boolean shouldShowRequestPermissionRationale(String p) { return mActivity != null && mActivity.shouldShowRequestPermissionRationale(p); }
     public LayoutInflater onGetLayoutInflater(Bundle s) { return mActivity.getLayoutInflater(); }
+    /* The inflater its view is made with, asked of onGetLayoutInflater before onCreateView as Android's FragmentManager
+       asks it (performGetLayoutInflater), and kept for getLayoutInflater: a DialogFragment makes its dialog there, so its
+       onCreateView finds getDialog() made -- Apple Music's onboarding fragment called getDialog().getWindow() in it. */
+    LayoutInflater mLayoutInflater;
+    LayoutInflater performGetLayoutInflater(Bundle s) { mLayoutInflater = onGetLayoutInflater(s); return mLayoutInflater; }
+    public final LayoutInflater getLayoutInflater() { return mLayoutInflater != null ? mLayoutInflater : performGetLayoutInflater(null); }
     public void onInflate(Context c, android.util.AttributeSet a, Bundle s) { mCalled = true; }
     public void onInflate(Activity a, android.util.AttributeSet at, Bundle s) { mCalled = true; }
     public void onAttachFragment(Fragment f) {}
@@ -142,7 +165,6 @@ public class Fragment implements android.content.ComponentCallbacks2, View.OnCre
     public boolean getAllowReturnTransitionOverlap() { return false; }
     public android.transition.Transition getEnterTransition() { return null; }
     public android.transition.Transition getExitTransition() { return null; }
-    public android.view.LayoutInflater getLayoutInflater() { return null; }
     public android.transition.Transition getReenterTransition() { return null; }
     public android.transition.Transition getReturnTransition() { return null; }
     public android.transition.Transition getSharedElementEnterTransition() { return null; }
@@ -150,7 +172,9 @@ public class Fragment implements android.content.ComponentCallbacks2, View.OnCre
     public void onInflate(android.util.AttributeSet p0, android.os.Bundle p1) {}
     public void onMultiWindowModeChanged(boolean p0, android.content.res.Configuration p1) {}
     public void onPictureInPictureModeChanged(boolean p0, android.content.res.Configuration p1) {}
-    public void startActivityForResultAsUser(android.content.Intent p0, int p1, android.os.Bundle p2, android.os.UserHandle p3) {}
+    /* (Android 9's hidden way for another user, which Android's own Settings starts its ringtone picker with -- Sound's tones did
+       nothing: the phone has one user, this one) */
+    public void startActivityForResultAsUser(android.content.Intent p0, int p1, android.os.Bundle p2, android.os.UserHandle p3) { startActivityForResult(p0, p1, p2); }
     public void startIntentSenderForResult(android.content.IntentSender p0, int p1, android.content.Intent p2, int p3, int p4, int p5, android.os.Bundle p6) {}
     // ---- end of generated members
 }

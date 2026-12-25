@@ -18,15 +18,8 @@
 // original's framework (tools/build-framework.sh; docs/JAVA.md, "The WebView").
 //
 // It differs from AOSP's in what is this framework's to give:
-//  - isMultiProcessEnabled() is false. Android 15's answers true, and the WebView then runs its renderer in a sandboxed
-//    process of its own; Windows 10 Mobile lets an app start no process. With false the WebView adds no
-//    --webview-sandboxed-renderer switch and its library runs the renderer on threads of the app's process
-//    (AwMainDelegate's --single-process), as WebView did before Android 8. Its GPU work is in-process in any case.
-//  - drawWebViewFunctor draws the functor at once, on the WebView's render thread, and records the shell's picture of it
-//    (WebView.meglerDrawFunctor, drivers/mg_java_webview.c): a WebView's canvas says it is hardware-accelerated only where
-//    the platform's draw functor is there (megler.WebFunctors.on). On any other canvas it refuses, as AOSP's does for one
-//    that is not a RecordingCanvas. The GL functor calls (Android 9's and before) refuse: Chromium makes no GL functor
-//    where it has the draw functor's table.
+//  - isMultiProcessEnabled() returns false: this delegate does not manage Aurora's browser subprocesses.
+//  - drawWebViewFunctor and the GL functor calls are unsupported: the Android Chromium provider has been removed.
 //  - addWebViewAssetPath adds the WebView APK to the app's AssetManager as a shared library (AssetManager's overlay), where
 //    AOSP's goes through LoadedApk and ResourcesManager, which this framework does not have.
 //  - tracing is never on (no atrace here).
@@ -116,10 +109,7 @@ public final class WebViewDelegate {
      * @param functor created by AwDrawFn_CreateFunctor in draw_fn.h.
      */
     public void drawWebViewFunctor(Canvas canvas, int functor) {
-        // Megler: drawn at once, the shell's picture of it recorded (see the top).
-        if (WebView.meglerDrawFunctor(canvas, functor)) return;
-        throw new IllegalArgumentException(canvas.getClass().getName()
-                + " is not a RecordingCanvas canvas");
+        throw new UnsupportedOperationException("Android Chromium WebView has been removed");
     }
 
     /**
@@ -177,7 +167,6 @@ public final class WebViewDelegate {
      * Returns whether WebView should run in multiprocess mode.
      */
     public boolean isMultiProcessEnabled() {
-        // Megler: no process can be started here; the renderer runs in the app's process (see the top).
         return false;
     }
 

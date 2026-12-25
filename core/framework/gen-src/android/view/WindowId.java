@@ -4,7 +4,7 @@ package android.view;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WindowId implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.WindowId.class);
     public WindowId(android.os.IBinder p0) {}
     public WindowId(android.view.IWindowId p0) {}
     public int describeContents() { return 0; }
@@ -12,7 +12,7 @@ public class WindowId implements android.os.Parcelable {
     public boolean isFocused() { return (meglerProps.get("Focused") instanceof Boolean ? (Boolean) meglerProps.get("Focused") : false); }
     public void registerFocusObserver(android.view.WindowId.FocusObserver p0) {}
     public void unregisterFocusObserver(android.view.WindowId.FocusObserver p0) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     WindowId() { this((android.os.IBinder) null); }
     public static abstract class FocusObserver {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

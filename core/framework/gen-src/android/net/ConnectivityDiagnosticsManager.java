@@ -27,7 +27,7 @@ public class ConnectivityDiagnosticsManager {
     }
     public static final class ConnectivityReport implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.ConnectivityDiagnosticsManager.ConnectivityReport.class);
         public static final java.lang.String KEY_NETWORK_PROBES_ATTEMPTED_BITMASK = "networkProbesAttempted";
         public static final java.lang.String KEY_NETWORK_PROBES_SUCCEEDED_BITMASK = "networkProbesSucceeded";
         public static final java.lang.String KEY_NETWORK_VALIDATION_RESULT = "networkValidationResult";
@@ -47,12 +47,12 @@ public class ConnectivityDiagnosticsManager {
         public android.net.Network getNetwork() { return (android.net.Network) meglerProps.get("Network"); }
         public android.net.NetworkCapabilities getNetworkCapabilities() { return (android.net.NetworkCapabilities) meglerProps.get("NetworkCapabilities"); }
         public long getReportTimestamp() { return (meglerProps.get("ReportTimestamp") instanceof Long ? (Long) meglerProps.get("ReportTimestamp") : 0L); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         ConnectivityReport() { this((android.net.Network) null, (long) 0L, (android.net.LinkProperties) null, (android.net.NetworkCapabilities) null, (android.os.PersistableBundle) null); }
     }
     public static final class DataStallReport implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.ConnectivityDiagnosticsManager.DataStallReport.class);
         public static final int DETECTION_METHOD_DNS_EVENTS = 1;
         public static final int DETECTION_METHOD_TCP_METRICS = 2;
         public static final java.lang.String KEY_DNS_CONSECUTIVE_TIMEOUTS = "dnsConsecutiveTimeouts";
@@ -66,7 +66,7 @@ public class ConnectivityDiagnosticsManager {
         public android.net.NetworkCapabilities getNetworkCapabilities() { return (android.net.NetworkCapabilities) meglerProps.get("NetworkCapabilities"); }
         public long getReportTimestamp() { return (meglerProps.get("ReportTimestamp") instanceof Long ? (Long) meglerProps.get("ReportTimestamp") : 0L); }
         public android.os.PersistableBundle getStallDetails() { return (android.os.PersistableBundle) meglerProps.get("StallDetails"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         DataStallReport() { this((android.net.Network) null, (long) 0L, (int) 0, (android.net.LinkProperties) null, (android.net.NetworkCapabilities) null, (android.os.PersistableBundle) null); }
     }
 }

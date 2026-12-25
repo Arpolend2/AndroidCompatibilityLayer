@@ -4,11 +4,11 @@ package android.os;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CpuUsageInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.CpuUsageInfo.class);
     public CpuUsageInfo(long p0, long p1) {}
     public int describeContents() { return 0; }
     public long getActive() { return (meglerProps.get("Active") instanceof Long ? (Long) meglerProps.get("Active") : 0L); }
     public long getTotal() { return (meglerProps.get("Total") instanceof Long ? (Long) meglerProps.get("Total") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     CpuUsageInfo() { this((long) 0L, (long) 0L); }
 }

@@ -564,7 +564,10 @@ if [ "$BORINGSSL" = built ]; then
   echo "=== BoringSSL: libcrypto, libssl (built: Android 9's own for $ABI name x18) ==="
   D=$SSL
   mapfile -t INC < <(bp $D/Android.bp libcrypto local_include_dirs | sed "s|^|-I$D/|")
-  mapfile -t SRCS < <(bp $D/Android.bp libcrypto srcs | grep -vxFf <(bp $D/Android.bp libcrypto exclude_srcs) | sed "s|^|$D/|")
+  exclusions="$OBJ/crypto-exclusions.txt"
+  bp "$D/Android.bp" libcrypto exclude_srcs > "$exclusions"
+  mapfile -t SRCS < <(bp "$D/Android.bp" libcrypto srcs | grep -vxFf "$exclusions" | sed "s|^|$D/|")
+  [ "${#SRCS[@]}" -gt 0 ] || die "libcrypto: no sources after applying $exclusions"
   mapfile -t MOD_C < <(bp_flags $D/Android.bp libcrypto cflags; bp_flags $D/Android.bp libcrypto conlyflags)
   MOD_C+=("${INC[@]}")
   mapfile -t MOD_AS < <(echo -D__ASSEMBLY__; bp_flags $D/Android.bp libcrypto asflags; bp_flags $D/Android.bp libcrypto clang_asflags)

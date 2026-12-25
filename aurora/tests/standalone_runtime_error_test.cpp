@@ -88,6 +88,8 @@ int main(int argc, char **argv)
     view.setResizeMode(QQuickView::SizeRootObjectToView);
     view.rootContext()->setContextProperty(QStringLiteral("runtimeIncompatible"), true);
     view.rootContext()->setContextProperty(QStringLiteral("diagnosticLog"), &log);
+    view.rootContext()->setContextProperty(QStringLiteral("nativeRuntimeDiagnostic"),
+                                           QStringLiteral("Native runtime unavailable"));
     view.setSource(QUrl::fromLocalFile(QString::fromLocal8Bit(argv[1])));
     if (view.status() != QQuickView::Ready) {
         for (const QQmlError &error : view.errors())

@@ -4,7 +4,7 @@ package android.app.slice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Slice implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.slice.Slice.class);
     public static final java.lang.String EXTRA_RANGE_VALUE = "android.app.slice.extra.RANGE_VALUE";
     public static final java.lang.String EXTRA_TOGGLE_STATE = "android.app.slice.extra.TOGGLE_STATE";
     public static final java.lang.String HINT_ACTIONS = "actions";
@@ -45,7 +45,7 @@ public final class Slice implements android.os.Parcelable {
     public android.net.Uri getUri() { return (android.net.Uri) meglerProps.get("Uri"); }
     public boolean hasHint(java.lang.String p0) { return false; }
     public boolean isCallerNeeded() { return (meglerProps.get("CallerNeeded") instanceof Boolean ? (Boolean) meglerProps.get("CallerNeeded") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Slice() { this((android.os.Parcel) null); }
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

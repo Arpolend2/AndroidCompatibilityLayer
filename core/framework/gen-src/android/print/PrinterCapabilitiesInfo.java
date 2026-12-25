@@ -4,7 +4,7 @@ package android.print;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PrinterCapabilitiesInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.print.PrinterCapabilitiesInfo.class);
     public static final int DEFAULT_UNDEFINED = -1;
     public PrinterCapabilitiesInfo() {}
     public PrinterCapabilitiesInfo(android.print.PrinterCapabilitiesInfo p0) {}
@@ -16,7 +16,7 @@ public final class PrinterCapabilitiesInfo implements android.os.Parcelable {
     public java.util.List getMediaSizes() { return (meglerProps.get("MediaSizes") != null ? (java.util.List) meglerProps.get("MediaSizes") : new java.util.ArrayList()); }
     public android.print.PrintAttributes.Margins getMinMargins() { return (android.print.PrintAttributes.Margins) meglerProps.get("MinMargins"); }
     public java.util.List getResolutions() { return (meglerProps.get("Resolutions") != null ? (java.util.List) meglerProps.get("Resolutions") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public Builder(android.print.PrinterId p0) {}

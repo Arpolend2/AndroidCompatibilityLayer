@@ -4,7 +4,7 @@ package android.app.usage;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ExternalStorageStats implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.usage.ExternalStorageStats.class);
     public long appBytes;
     public long audioBytes;
     public long imageBytes;
@@ -20,5 +20,5 @@ public final class ExternalStorageStats implements android.os.Parcelable {
     public long getObbBytes() { return (meglerProps.get("ObbBytes") instanceof Long ? (Long) meglerProps.get("ObbBytes") : 0L); }
     public long getTotalBytes() { return (meglerProps.get("TotalBytes") instanceof Long ? (Long) meglerProps.get("TotalBytes") : 0L); }
     public long getVideoBytes() { return (meglerProps.get("VideoBytes") instanceof Long ? (Long) meglerProps.get("VideoBytes") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
 }

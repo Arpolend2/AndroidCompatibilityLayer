@@ -4,12 +4,12 @@ package android.telephony.data;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class TrafficDescriptor implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.data.TrafficDescriptor.class);
     public TrafficDescriptor(java.lang.String p0, byte[] p1) {}
     public int describeContents() { return 0; }
     public java.lang.String getDataNetworkName() { return (java.lang.String) meglerProps.get("DataNetworkName"); }
     public byte[] getOsAppId() { return (byte[]) meglerProps.get("OsAppId"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     TrafficDescriptor() { this((java.lang.String) null, (byte[]) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

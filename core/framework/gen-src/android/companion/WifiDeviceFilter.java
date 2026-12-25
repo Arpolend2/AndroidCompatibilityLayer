@@ -4,7 +4,7 @@ package android.companion;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class WifiDeviceFilter implements android.companion.DeviceFilter {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.companion.WifiDeviceFilter.class);
     public int describeContents() { return 0; }
     public android.net.MacAddress getBssid() { return (android.net.MacAddress) meglerProps.get("Bssid"); }
     public android.net.MacAddress getBssidMask() { return (android.net.MacAddress) meglerProps.get("BssidMask"); }
@@ -14,7 +14,7 @@ public final class WifiDeviceFilter implements android.companion.DeviceFilter {
     public java.util.regex.Pattern getNamePattern() { return (java.util.regex.Pattern) meglerProps.get("NamePattern"); }
     public boolean matches(android.net.wifi.ScanResult p0) { return false; }
     public boolean matches(android.os.Parcelable p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected WifiDeviceFilter() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,7 +4,7 @@ package android.content;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class RestrictionEntry implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.RestrictionEntry.class);
     public static final int TYPE_BOOLEAN = 1;
     public static final int TYPE_BUNDLE = 7;
     public static final int TYPE_BUNDLE_ARRAY = 8;
@@ -46,6 +46,6 @@ public class RestrictionEntry implements android.os.Parcelable {
     public void setSelectedString(java.lang.String p0) { meglerProps.put("SelectedString", p0); }
     public void setTitle(java.lang.String p0) { meglerProps.put("Title", p0); }
     public void setType(int p0) { meglerProps.put("Type", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     RestrictionEntry() { this((android.os.Parcel) null); }
 }

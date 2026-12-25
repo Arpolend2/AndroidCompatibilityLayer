@@ -4,7 +4,7 @@ package android.os;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ProfilingResult implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.ProfilingResult.class);
     public static final int ERROR_FAILED_EXECUTING = 4;
     public static final int ERROR_FAILED_INVALID_REQUEST = 7;
     public static final int ERROR_FAILED_NO_DISK_SPACE = 6;
@@ -22,6 +22,6 @@ public final class ProfilingResult implements android.os.Parcelable {
     public java.lang.String getResultFilePath() { return (java.lang.String) meglerProps.get("ResultFilePath"); }
     public java.lang.String getTag() { return (java.lang.String) meglerProps.get("Tag"); }
     public int getTriggerType() { return (meglerProps.get("TriggerType") instanceof Integer ? (Integer) meglerProps.get("TriggerType") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ProfilingResult() { this((android.os.Parcel) null); }
 }

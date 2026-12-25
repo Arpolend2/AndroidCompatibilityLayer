@@ -1,0 +1,67 @@
+--- a/src/libANGLE/renderer/d3d/d3d11/ShaderExecutable11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/ShaderExecutable11.cpp
+@@ -69,6 +69,16 @@
+     return mStreamOutExecutable;
+ }
+ 
++// Megler: whether the default uniform block's constant buffers are dynamic ones, written with
++// Map(WRITE_DISCARD) (StateManager11.cpp, UpdateUniformBuffer), where they are default ones written
++// with UpdateSubresource: the environment variable MEGLER_ANGLE_UNIFORMS_MAPPED, which Megler sets
++// from its flag angle-uniforms-mapped before ANGLE loads, to compare the two on a phone's driver.
++bool MeglerUniformsMapped()
++{
++    static const bool mapped = GetEnvironmentVariableA("MEGLER_ANGLE_UNIFORMS_MAPPED", nullptr, 0) > 0;
++    return mapped;
++}
++
+ UniformStorage11::UniformStorage11(size_t initialSize)
+     : UniformStorageD3D(initialSize), mConstantBuffer()
+ {}
+@@ -83,8 +93,9 @@
+     {
+         D3D11_BUFFER_DESC desc = {};
+         desc.ByteWidth         = static_cast<unsigned int>(size());
+-        desc.Usage             = D3D11_USAGE_DEFAULT;
++        desc.Usage             = MeglerUniformsMapped() ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+         desc.BindFlags         = D3D11_BIND_CONSTANT_BUFFER;
++        desc.CPUAccessFlags    = MeglerUniformsMapped() ? D3D11_CPU_ACCESS_WRITE : 0;
+ 
+         ANGLE_TRY(
+             renderer->allocateResource(GetImplAs<Context11>(context), desc, &mConstantBuffer));
+--- a/src/libANGLE/renderer/d3d/d3d11/StateManager11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/StateManager11.cpp
+@@ -36,6 +36,7 @@
+ 
+ namespace rx
+ {
++bool MeglerUniformsMapped();  // ShaderExecutable11.cpp
+ 
+ namespace
+ {
+@@ -171,10 +172,26 @@
+     }
+ }
+ 
++// Megler: the default uniform block's constant buffer is written whole at each draw after a uniform
++// changed -- for each of Minecraft's chunks, three thousand draws a frame with a glUniform4fv each.
++// Where MeglerUniformsMapped() (the flag angle-uniforms-mapped) it is a dynamic buffer written with
++// Map(WRITE_DISCARD), Direct3D 11's way for constants that change every draw, the driver giving each
++// write memory of its own; on this PC's NVIDIA driver that cost 3% of Minecraft's frames more than
++// UpdateSubresource, and a phone's Qualcomm driver is to be compared with it.
+ void UpdateUniformBuffer(ID3D11DeviceContext *deviceContext,
+                          UniformStorage11 *storage,
+                          const d3d11::Buffer *buffer)
+ {
++    if (MeglerUniformsMapped())
++    {
++        D3D11_MAPPED_SUBRESOURCE mapped = {};
++        if (SUCCEEDED(deviceContext->Map(buffer->get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
++        {
++            memcpy(mapped.pData, storage->getDataPointer(0, 0), storage->size());
++            deviceContext->Unmap(buffer->get(), 0);
++        }
++        return;
++    }
+     deviceContext->UpdateSubresource(buffer->get(), 0, nullptr, storage->getDataPointer(0, 0), 0,
+                                      0);
+ }

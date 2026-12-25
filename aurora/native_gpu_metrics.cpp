@@ -130,13 +130,13 @@ void GL_APIENTRY scissor(GLint x, GLint y, GLsizei width, GLsizei height)
 }
 }
 
-void auroraGpuFrameBegin()
+__attribute__((visibility("default"))) void auroraGpuFrameBegin()
 {
     frame = AuroraGpuFrameMetrics();
     active = true;
 }
 
-AuroraGpuFrameMetrics auroraGpuFrameEnd()
+__attribute__((visibility("default"))) AuroraGpuFrameMetrics auroraGpuFrameEnd()
 {
     active = false;
     return frame;

@@ -4,13 +4,13 @@ package android.adservices.ondevicepersonalization;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RequestLogRecord implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.ondevicepersonalization.RequestLogRecord.class);
     public int describeContents() { return 0; }
     public long getRequestId() { return (meglerProps.get("RequestId") instanceof Long ? (Long) meglerProps.get("RequestId") : 0L); }
     public java.util.List getRows() { return (meglerProps.get("Rows") != null ? (java.util.List) meglerProps.get("Rows") : new java.util.ArrayList()); }
     public java.time.Instant getTime() { return (java.time.Instant) meglerProps.get("Time"); }
     public long getTimeMillis() { return (meglerProps.get("TimeMillis") instanceof Long ? (Long) meglerProps.get("TimeMillis") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RequestLogRecord() {}
     public static abstract class BaseBuilder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

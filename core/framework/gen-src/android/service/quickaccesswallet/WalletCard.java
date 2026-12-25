@@ -7,7 +7,7 @@ public final class WalletCard implements android.os.Parcelable {
     public static final int CARD_TYPE_NON_PAYMENT = 2;
     public static final int CARD_TYPE_PAYMENT = 1;
     public static int CARD_TYPE_UNKNOWN;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.quickaccesswallet.WalletCard.class);
     public int describeContents() { return 0; }
     public android.graphics.drawable.Icon getCardIcon() { return (android.graphics.drawable.Icon) meglerProps.get("CardIcon"); }
     public java.lang.String getCardId() { return (java.lang.String) meglerProps.get("CardId"); }
@@ -19,7 +19,7 @@ public final class WalletCard implements android.os.Parcelable {
     public android.graphics.drawable.Icon getNonPaymentCardSecondaryImage() { return (android.graphics.drawable.Icon) meglerProps.get("NonPaymentCardSecondaryImage"); }
     public android.app.PendingIntent getPendingIntent() { return (android.app.PendingIntent) meglerProps.get("PendingIntent"); }
     public void removeCardLocations() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected WalletCard() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

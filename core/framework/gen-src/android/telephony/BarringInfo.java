@@ -14,7 +14,7 @@ public final class BarringInfo implements android.os.Parcelable {
     public static final int BARRING_SERVICE_TYPE_MO_SIGNALLING = 3;
     public static final int BARRING_SERVICE_TYPE_PS_SERVICE = 1;
     public static final int BARRING_SERVICE_TYPE_SMS = 9;
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.BarringInfo.class);
     public BarringInfo() {}
     public BarringInfo(android.os.Parcel p0) {}
     public BarringInfo(android.telephony.CellIdentity p0, android.util.SparseArray p1) {}
@@ -22,14 +22,14 @@ public final class BarringInfo implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public android.telephony.BarringInfo.BarringServiceInfo getBarringServiceInfo(int p0) { return null; }
     public android.telephony.CellIdentity getCellIdentity() { return (android.telephony.CellIdentity) meglerProps.get("CellIdentity"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public static final class BarringServiceInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
         public static final int BARRING_TYPE_CONDITIONAL = 1;
         public static final int BARRING_TYPE_NONE = 0;
         public static final int BARRING_TYPE_UNCONDITIONAL = 2;
         public static final int BARRING_TYPE_UNKNOWN = -1;
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.BarringInfo.BarringServiceInfo.class);
         public BarringServiceInfo(int p0) {}
         public BarringServiceInfo(int p0, boolean p1, int p2, int p3) {}
         public BarringServiceInfo(android.os.Parcel p0) {}
@@ -39,7 +39,7 @@ public final class BarringInfo implements android.os.Parcelable {
         public int getConditionalBarringTimeSeconds() { return (meglerProps.get("ConditionalBarringTimeSeconds") instanceof Integer ? (Integer) meglerProps.get("ConditionalBarringTimeSeconds") : 0); }
         public boolean isBarred() { return (meglerProps.get("Barred") instanceof Boolean ? (Boolean) meglerProps.get("Barred") : false); }
         public boolean isConditionallyBarred() { return (meglerProps.get("ConditionallyBarred") instanceof Boolean ? (Boolean) meglerProps.get("ConditionallyBarred") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         BarringServiceInfo() { this((int) 0); }
     }
 }

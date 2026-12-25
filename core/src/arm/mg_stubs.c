@@ -23,14 +23,41 @@ static bool g_svc_ready;
 static bool svc_entry_write(void)
 {
     u8 *at = g_code + MG_STUB_SVC_TP_OFFSET;
-    u32 opc2 = 0, offset = 0;
+    u32 opc2 = 0, offset = 0, chain[3];
+    mg_addr start = 0;
+    int count = 0, i;
     mg_wr32(g_code + MG_SLOT_SVC_CALL_OFFSET, (u32)(mg_addr)mg_arm_svc_call);
     mg_wr32(g_code + MG_SLOT_SVC_TEB_OFFSET, MG_HOST_WINDOWS ? 1u : 0u);
-    if (!mg_guest_tp_where(&opc2, &offset) || (opc2 != 2 && opc2 != 3) || offset > 4095) return false;
-    /* mrc p15, 0, r1, c13, c0, 2 ; ldr.w r1, [r1, #0], as assembled. */
+    /* mrc p15, 0, r1, c13, c0, 2 ; ldr.w r1, [r1, #0] ; nop.w x3, as assembled. */
     if (mg_rd16(at) != 0xEE1D || mg_rd16(at + 2) != 0x1F50 || mg_rd16(at + 4) != 0xF8D1 || mg_rd16(at + 6) != 0x1000) return false;
+    for (i = 0; i < 3; i++)
+        if (mg_rd16(at + 8 + 4 * i) != 0xF3AF || mg_rd16(at + 10 + 4 * i) != 0x8000) return false;
+    if (mg_guest_tp_chain(&start, chain, &count) && count == 2) {
+        /* movw r1, #lo ; movt r1, #hi ; ldr.w r1, [r1] ; ldr.w r1, [r1, #chain[0]] ; ldr.w r1, [r1, #chain[1]] (20 bytes) */
+        u32 lo = (u32)start & 0xFFFF, hi = (u32)start >> 16;
+        mg_wr16(at + 0, (u16)(0xF240 | ((lo >> 1) & 0x400) | (lo >> 12)));
+        mg_wr16(at + 2, (u16)(((lo << 4) & 0x7000) | (1u << 8) | (lo & 0xFF)));
+        mg_wr16(at + 4, (u16)(0xF2C0 | ((hi >> 1) & 0x400) | (hi >> 12)));
+        mg_wr16(at + 6, (u16)(((hi << 4) & 0x7000) | (1u << 8) | (hi & 0xFF)));
+        mg_wr16(at + 8, 0xF8D1);
+        mg_wr16(at + 10, 0x1000);
+        mg_wr16(at + 12, 0xF8D1);
+        mg_wr16(at + 14, (u16)(0x1000 | chain[0]));
+        mg_wr16(at + 16, 0xF8D1);
+        mg_wr16(at + 18, (u16)(0x1000 | chain[1]));
+        return true;
+    }
+    if (!mg_guest_tp_where(&opc2, &offset) || (opc2 != 2 && opc2 != 3) || offset > 4095) return false;
     mg_wr16(at + 2, (u16)(0x1F10 | (opc2 << 5)));
-    mg_wr16(at + 6, (u16)(0x1000 | offset));
+    if (MG_GUEST_TP_MASKED) {
+        /* bic.w r1, r1, #3 where the ldr.w was, the ldr.w in the first nop.w's place (the register's low bits are not
+           the address, mg_host.h) */
+        mg_wr16(at + 4, 0xF021);
+        mg_wr16(at + 6, 0x0103);
+        mg_wr16(at + 8, 0xF8D1);
+        mg_wr16(at + 10, (u16)(0x1000 | offset));
+    } else
+        mg_wr16(at + 6, (u16)(0x1000 | offset));
     return true;
 }
 
@@ -116,6 +143,8 @@ void *mg_stub(int which)
     case MG_STUB_ON_STACK: return THUMB(MG_STUB_ON_STACK_OFFSET);
     /* (The way out of a library's ARM svc, where it could be made: arm/mg_patch.c.) */
     case MG_STUB_SVC_ENTRY: return g_svc_ready ? THUMB(MG_STUB_SVC_ENTRY_OFFSET) : NULL;
+    /* (signal_call(handler, sig, info, uc): a guest signal's handler, every register a function keeps kept around it: bionic/mg_libc_misc.c.) */
+    case MG_STUB_SIGNAL_CALL: return THUMB(MG_STUB_SIGNAL_CALL_OFFSET);
     default: return NULL;
     }
 }

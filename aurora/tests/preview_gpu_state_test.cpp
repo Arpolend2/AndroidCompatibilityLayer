@@ -1,4 +1,6 @@
 #include "../preview_gpu.h"
+#include "../preview_scene_composition.h"
+#include "../preview_scene_surfaces.h"
 #include "../preview_frame_export.h"
 #include "../../core/include/megler.h"
 
@@ -92,14 +94,143 @@ static bool checkDmaBufOwnership()
     return true;
 }
 
+static bool checkSceneSurfaceCommands()
+{
+    PreviewSceneCommand background;
+    background.rect = background.clip = QRectF(0, 0, 100, 100);
+    PreviewSceneCommand control = background;
+    control.type = PreviewSceneCommand::Control;
+    control.controlKind = MEGLER_GFX_CONTROL_BUTTON;
+    control.identity << 12;
+    PreviewSceneCommand clear = background;
+    clear.type = PreviewSceneCommand::Clear;
+    clear.rect = QRectF(20, 20, 40, 40);
+    PreviewSceneCommand foreground = background;
+    foreground.rect = QRectF(25, 25, 10, 10);
+    PreviewSceneFrame source;
+    source << background << control << clear << foreground;
+    QVector<PreviewGpuState::SceneLayer> layers(3);
+    for (int i = 0; i < layers.size(); ++i) {
+        layers[i].rect = QRect(i, i, 50, 50);
+        layers[i].frame = std::make_shared<PreviewSceneEglFrame>();
+        layers[i].opaqueFrame = std::make_shared<PreviewSceneEglFrame>();
+        layers[i].frame->frame.width = layers[i].opaqueFrame->frame.width = 8;
+        layers[i].frame->frame.height = layers[i].opaqueFrame->frame.height = 8;
+    }
+    layers[1].flags = MEGLER_GL_OVERLAY | MEGLER_GL_TRANSLUCENT;
+    layers[2].flags = MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT;
+    bool unsupported = false;
+    const PreviewSceneFrame output = PreviewSceneSurfaces::compose(source, layers, 100, 100, &unsupported);
+    if (unsupported || output.size() != 6 || output[0].eglFrame != layers[0].opaqueFrame ||
+        output[1].eglFrame != layers[1].opaqueFrame || output.last().eglFrame != layers[2].frame ||
+        output[2].type != PreviewSceneCommand::Rectangle ||
+        PreviewSceneSurfaces::clipPath(output[2]).contains(QPointF(30, 30)) ||
+        !PreviewSceneSurfaces::clipPath(output[2]).contains(QPointF(5, 5))) {
+        std::fprintf(stderr, "FAIL: SurfaceView composition header unsupported=%d count=%d\n", unsupported, output.size());
+        return false;
+    }
+    int pieces = 0;
+    for (const PreviewSceneCommand &command : output) {
+        if (command.type != PreviewSceneCommand::Control) continue;
+        ++pieces;
+        if (command.identity != control.identity || command.clipPath.isEmpty() ||
+            command.clipPath.contains(QPointF(30, 30))) return false;
+    }
+    if (pieces != 1 || output[4].rect != foreground.rect) {
+        std::fprintf(stderr, "FAIL: SurfaceView control count=%d\n", pieces);
+        return false;
+    }
+    int ignored = 0;
+    const PreviewSceneFrame noSurface = PreviewSceneSurfaces::compose(
+        source, QVector<PreviewGpuState::SceneLayer>(3), 100, 100, &unsupported, &ignored);
+    if (unsupported || ignored != 1 || noSurface.size() != 3 ||
+        !PreviewSceneSurfaces::clipPath(noSurface[0]).contains(QPointF(30, 30)) ||
+        !noSurface[1].clipPath.isEmpty() || noSurface[1].clip != control.clip) {
+        std::fprintf(stderr, "FAIL: clear without SurfaceView erased views ignored=%d count=%d\n",
+                     ignored, noSurface.size());
+        return false;
+    }
+    QVector<PreviewGpuState::SceneLayer> aboveOnly = layers;
+    aboveOnly[0].rect = aboveOnly[1].rect = QRect();
+    const PreviewSceneFrame above = PreviewSceneSurfaces::compose(source, aboveOnly, 100, 100, &unsupported, &ignored);
+    if (unsupported || ignored != 1 || above.size() != 4 ||
+        !PreviewSceneSurfaces::clipPath(above[0]).contains(QPointF(30, 30))) {
+        std::fprintf(stderr, "FAIL: clear under an above-views SurfaceView erased views\n");
+        return false;
+    }
+    QVector<PreviewGpuState::SceneLayer> partialLayer = layers;
+    partialLayer[1].rect = partialLayer[2].rect = QRect();
+    partialLayer[0].rect = QRect(0, 0, 30, 100);
+    const PreviewSceneFrame half = PreviewSceneSurfaces::compose(source, partialLayer, 100, 100, &unsupported, &ignored);
+    if (unsupported || ignored != 0 || half.size() != 4 ||
+        PreviewSceneSurfaces::clipPath(half[1]).contains(QPointF(25, 30)) ||
+        !PreviewSceneSurfaces::clipPath(half[1]).contains(QPointF(40, 30))) {
+        std::fprintf(stderr, "FAIL: clear was not limited to the SurfaceView's area\n");
+        return false;
+    }
+
+    control.controlKind = MEGLER_GFX_CONTROL_WEBVIEW;
+    PreviewSceneFrame webview;
+    webview << control << clear;
+    const PreviewSceneFrame clippedWebview = PreviewSceneSurfaces::applyClears(webview, &unsupported);
+    if (unsupported || clippedWebview.size() != 1 || clippedWebview[0].identity != control.identity ||
+        clippedWebview[0].clipPath.isEmpty() || clippedWebview[0].clipPath.contains(QPointF(30, 30)))
+        return false;
+    PreviewSceneCommand secondClear = clear;
+    secondClear.rect = QRectF(70, 10, 10, 10);
+    const PreviewSceneFrame multiple = PreviewSceneSurfaces::applyClears(
+        PreviewSceneFrame() << control << clear << secondClear, &unsupported);
+    if (unsupported || multiple.size() != 1 || multiple[0].identity != control.identity ||
+        multiple[0].clipPath.contains(QPointF(30, 30)) ||
+        multiple[0].clipPath.contains(QPointF(75, 15)) ||
+        !multiple[0].clipPath.contains(QPointF(5, 5)))
+        return false;
+    PreviewSceneCommand translated = control;
+    translated.matrix.translate(10, 20);
+    const PreviewSceneFrame transformed = PreviewSceneSurfaces::applyClears(
+        PreviewSceneFrame() << translated << clear, &unsupported);
+    if (unsupported || transformed.size() != 1 ||
+        transformed[0].clipPath.contains(QPointF(15, 5)) ||
+        !transformed[0].clipPath.contains(QPointF(5, 5)))
+        return false;
+
+    control.controlKind = MEGLER_GFX_CONTROL_BUTTON;
+    control.hasRecordedFallback = true;
+    PreviewSceneCommand end;
+    end.type = PreviewSceneCommand::FallbackEnd;
+    PreviewSceneFrame fallback;
+    fallback << control << background << end << clear;
+    const PreviewSceneFrame clipped = PreviewSceneSurfaces::applyClears(fallback, &unsupported);
+    if (unsupported || clipped.size() != 3 ||
+        clipped[0].type != PreviewSceneCommand::Control || !clipped[0].hasRecordedFallback ||
+        PreviewSceneSurfaces::clipPath(clipped[1]).contains(QPointF(30, 30))) {
+        std::fprintf(stderr, "FAIL: recorded fallback clip unsupported=%d count=%d\n", unsupported, clipped.size());
+        return false;
+    }
+    clear.rect = QRectF(0, 0, 100, 50);
+    const PreviewSceneFrame partial = PreviewSceneSurfaces::applyClears(
+        PreviewSceneFrame() << control << clear, &unsupported);
+    const bool exact = !unsupported && partial.size() == 1 && partial[0].identity == control.identity &&
+        partial[0].clip == QRectF(0, 50, 100, 50);
+    if (!exact) std::fprintf(stderr, "FAIL: single rectangle control clip unsupported=%d count=%d\n", unsupported, partial.size());
+    const PreviewSceneFrame graphic = PreviewSceneSurfaces::applyClears(
+        PreviewSceneFrame() << background << clear, &unsupported);
+    if (!exact || unsupported || graphic.size() != 1 || graphic[0].clip != QRectF(0, 50, 100, 50))
+        return false;
+    clear.rect = QRectF(0, 0, 100, 100);
+    const PreviewSceneFrame erased = PreviewSceneSurfaces::applyClears(
+        PreviewSceneFrame() << background << control << clear, &unsupported);
+    return !unsupported && erased.size() == 2 && erased[0].clip.isEmpty() && erased[1].clip.isEmpty();
+}
+
 static bool checkNativeSceneContext()
 {
     QQuickWindow window;
-    window.setGeometry(0, 0, 64, 64);
+    window.setGeometry(0, 0, 96, 64);
     window.setColor(Qt::red);
     std::shared_ptr<PreviewGpuState> state = std::make_shared<PreviewGpuState>();
     PreviewGpuItem *item = new PreviewGpuItem(state, window.contentItem(), true);
-    item->setSize(QSizeF(64, 64));
+    item->setSize(QSizeF(96, 64));
     window.show();
     item->update();
     QElapsedTimer timer;
@@ -111,9 +242,173 @@ static bool checkNativeSceneContext()
     if (!state->qtContext() || !state->qtContext()->isOpenGLES() ||
         state->qtDisplay() == EGL_NO_DISPLAY)
         return false;
-    const QImage frame = window.grabWindow();
-    if (frame.isNull() || frame.pixelColor(frame.width() / 2, frame.height() / 2) != QColor(Qt::red))
+    FrameNotifier notifier;
+    notifier.item = item;
+    state->place(0, 3, 5, 24, 20, 0, &notifier);
+    if (!state->requestFramePairCapture(42)) return false;
+    std::atomic<bool> done{false}, layerOk{false};
+    QVector<PreviewSceneEglFramePtr> capturedFrames;
+    QVector<PreviewSceneEglFramePtr> capturedAlphaFrames;
+    const EGLDisplay display = state->qtDisplay();
+    std::thread producer([&]() {
+        const EGLint configAttrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                                     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                                     EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                                     EGL_ALPHA_SIZE, 8, EGL_NONE};
+        const EGLint surfaceAttrs[] = {EGL_WIDTH, 8, EGL_HEIGHT, 8, EGL_NONE};
+        const EGLint contextAttrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+        EGLConfig config = nullptr;
+        EGLint count = 0;
+        EGLSurface surface = EGL_NO_SURFACE;
+        EGLContext context = EGL_NO_CONTEXT;
+        if (eglChooseConfig(display, configAttrs, &config, 1, &count) && count) {
+            surface = eglCreatePbufferSurface(display, config, surfaceAttrs);
+            if (surface != EGL_NO_SURFACE)
+                context = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttrs);
+        }
+        bool ok = context != EGL_NO_CONTEXT && eglMakeCurrent(display, surface, surface, context);
+        PreviewSceneEglFramePtr first;
+        for (int pass = 0; ok && pass < 3; ++pass) {
+            glClearColor(pass == 0 ? 1 : 0, pass == 1 ? 1 : 0,
+                         pass == 2 ? 0.5f : 0, pass == 2 ? 0.5f : 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glFinish();
+            ok = state->submitScene(display, surface, 8, 8, 0) == 1;
+            const auto layers = state->sceneLayers();
+            ok = ok && layers.size() == 8 && layers[0].rect == QRect(3, 5, 24, 20) &&
+                 layers[0].frame && layers[0].opaqueFrame;
+            if (!ok) break;
+            if (!pass) first = layers[0].frame;
+            else ok = first != layers[0].frame;
+            capturedFrames.append(layers[0].opaqueFrame);
+            capturedAlphaFrames.append(layers[0].frame);
+            GLuint texture = aurora_egl_frame_import(&layers[0].frame->frame);
+            GLuint framebuffer = 0;
+            glGenFramebuffers(1, &framebuffer);
+            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            unsigned char pixel[4] = {};
+            if (texture && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+                glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            ok = ok && texture && (pass == 2
+                ? (pixel[2] >= 120 && pixel[2] <= 136 && pixel[3] >= 120 && pixel[3] <= 136)
+                : (pixel[pass ? 1 : 0] > 240 && pixel[pass ? 0 : 1] < 15));
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &framebuffer);
+            if (texture) glDeleteTextures(1, &texture);
+        }
+        layerOk.store(ok);
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+        if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
+        done.store(true);
+    });
+    const bool finished = waitUntil(done, 4000);
+    producer.join();
+    if (!finished || !layerOk.load()) {
+        std::fprintf(stderr, "FAIL: SurfaceView capture in native scene: %s\n", qPrintable(state->lastFailure()));
         return false;
+    }
+    PreviewGpuFrameCapture unsupportedCapture;
+    if (!state->takeFramePairCapture(&unsupportedCapture) || unsupportedCapture.sequence != 42 ||
+        unsupportedCapture.failure.isEmpty()) {
+        std::fprintf(stderr, "FAIL: SurfaceView diagnostic capture was not explicitly rejected\n");
+        return false;
+    }
+    const auto beforeAttach = state->sceneLayers();
+    {
+        PreviewGpuItem lateConsumer(state, nullptr, true);
+        lateConsumer.setParentItem(window.contentItem());
+        lateConsumer.setParentItem(nullptr);
+    }
+    const auto afterAttach = state->sceneLayers();
+    if (afterAttach[0].frame != beforeAttach[0].frame ||
+        afterAttach[0].opaqueFrame != beforeAttach[0].opaqueFrame ||
+        afterAttach[0].rect != beforeAttach[0].rect) {
+        std::fprintf(stderr, "FAIL: attaching a Qt scene consumer discarded the producer SurfaceView\n");
+        return false;
+    }
+    PreviewSceneComposition *composition = new PreviewSceneComposition(window.contentItem());
+    composition->setSize(QSizeF(96, 64));
+    PreviewSceneCommand background;
+    background.type = PreviewSceneCommand::Rectangle;
+    background.identity << 1;
+    background.rect = background.clip = QRectF(0, 0, 96, 64);
+    background.color = Qt::blue;
+    PreviewSceneCommand clear = background;
+    clear.type = PreviewSceneCommand::Clear;
+    clear.rect = QRectF(3, 5, 24, 20);
+    PreviewSceneCommand foreground = background;
+    foreground.identity.clear();
+    foreground.identity << 2;
+    foreground.rect = QRectF(5, 8, 4, 4);
+    foreground.color = Qt::yellow;
+    const PreviewSceneFrame source = PreviewSceneFrame() << background << clear << foreground;
+    QVector<PreviewGpuState::SceneLayer> layers = state->sceneLayers();
+    auto publish = [&]() {
+        bool unsupported = false;
+        const PreviewSceneFrame result = PreviewSceneSurfaces::compose(source, layers, 96, 64, &unsupported);
+        if (unsupported) return false;
+        composition->setFrame(result);
+        return true;
+    };
+    auto pixels = [&](const QColor &hole, const QColor &outside, const QColor &front) {
+        auto close = [](const QColor &a, const QColor &b) {
+            return qAbs(a.red() - b.red()) <= 3 && qAbs(a.green() - b.green()) <= 3 &&
+                   qAbs(a.blue() - b.blue()) <= 3;
+        };
+        QElapsedTimer wait;
+        wait.start();
+        do {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            const QImage rendered = window.grabWindow();
+            if (!rendered.isNull() && close(rendered.pixelColor(10, 15), hole) &&
+                close(rendered.pixelColor(80, 40), outside) && close(rendered.pixelColor(6, 9), front))
+                return true;
+            QThread::msleep(10);
+        } while (wait.elapsed() < 3000);
+        return false;
+    };
+    layers[0].opaqueFrame = capturedFrames[0];
+    bool sceneOk = publish() && pixels(Qt::red, Qt::blue, Qt::yellow);
+    layers[0].opaqueFrame = capturedFrames[1];
+    sceneOk = publish() && pixels(Qt::green, Qt::blue, Qt::yellow) && sceneOk;
+    layers[0].flags = MEGLER_GL_ABOVE;
+    sceneOk = publish() && pixels(Qt::green, Qt::blue, Qt::green) && sceneOk;
+    layers[0].flags = MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT;
+    layers[0].frame = capturedAlphaFrames[2];
+    sceneOk = publish() && pixels(Qt::blue, Qt::blue, QColor(127, 127, 128)) && sceneOk;
+    layers[0].flags = 0;
+    layers[0].opaqueFrame = capturedFrames[1];
+    layers[0].rect = QRect(30, 30, 24, 20);
+    sceneOk = publish() && pixels(Qt::blue, Qt::blue, Qt::yellow) && sceneOk;
+    layers[0].rect = QRect();
+    sceneOk = publish() && pixels(Qt::blue, Qt::blue, Qt::yellow) && sceneOk;
+    delete composition;
+    if (!sceneOk) {
+        std::fprintf(stderr, "FAIL: SurfaceView pixels in native scene\n");
+        return false;
+    }
+    state->invalidate();
+    const auto invalidated = state->sceneLayers();
+    if (!invalidated[0].rect.isEmpty() || invalidated[0].frame || invalidated[0].opaqueFrame) {
+        std::fprintf(stderr, "FAIL: producer invalidation retained a SurfaceView layer\n");
+        return false;
+    }
+    state->place(0, 0, 0, 0, 0, 0, &notifier);
+    const auto hidden = state->sceneLayers();
+    if (!hidden[0].rect.isEmpty() || hidden[0].frame || hidden[0].opaqueFrame) {
+        std::fprintf(stderr, "FAIL: SurfaceView retained a hidden layer\n");
+        return false;
+    }
+    window.update();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    const QImage frame = window.grabWindow();
+    if (frame.isNull() || frame.pixelColor(frame.width() / 2, frame.height() / 2) != QColor(Qt::red)) {
+        std::fprintf(stderr, "FAIL: background after removing scene: %s\n",
+                     frame.isNull() ? "null" : qPrintable(frame.pixelColor(frame.width() / 2, frame.height() / 2).name()));
+        return false;
+    }
     delete item;
     return !state->qtContext() && state->qtDisplay() == EGL_NO_DISPLAY;
 }
@@ -305,6 +600,10 @@ int main(int argc, char **argv)
     QGuiApplication app(argc, argv);
     if (!checkDmaBufOwnership()) {
         std::fprintf(stderr, "FAIL: stale DMA-BUF sign-in ownership\n");
+        return 1;
+    }
+    if (!checkSceneSurfaceCommands()) {
+        std::fprintf(stderr, "FAIL: SurfaceView scene ordering or clipping\n");
         return 1;
     }
     if (app.arguments().contains(QStringLiteral("--ownership-only"))) return 0;

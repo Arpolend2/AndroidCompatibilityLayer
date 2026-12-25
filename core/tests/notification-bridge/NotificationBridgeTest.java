@@ -167,5 +167,55 @@ public final class NotificationBridgeTest {
         manager.notify(12, legacy);
         check(Native.coverInvalidations == invalidationsBeforeFallback,
               "older runtime without cover metadata does not receive unknown operation");
+
+        Permissions.state = 0;
+        Permissions.permission = -1;
+        Manifest.targetSdk = 34;
+        Notification.Builder blockedDownload = new Notification.Builder(null, "downloads")
+                .setContentTitle("Example").setProgress(100, 25, false);
+        int callsBeforeBlocked = Native.calls;
+        manager.notify("download", 99, blockedDownload.build());
+        check(Native.calls == callsBeforeBlocked && Native.tracked.contains("tag:download:99"),
+              "blocked notification is tracked without system delivery");
+        manager.notify("download", 99, blockedDownload.setProgress(0, 0, false).build());
+        check(!Native.tracked.contains("tag:download:99"), "blocked progress completion clears tracking");
+        manager.notify("download", 99, blockedDownload.setProgress(0, 0, true).build());
+        manager.cancel("download", 99);
+        check(!Native.tracked.contains("tag:download:99"), "blocked progress cancellation clears tracking");
+        manager.notify("download", 99, blockedDownload.build());
+        manager.cancelAll();
+        check(!Native.tracked.contains("tag:download:99"), "cancelAll clears blocked progress");
+
+        Permissions.permission = 0;
+        Manifest.targetSdk = 25;
+        manager.channel = null;
+        Notification.Builder player = new Notification.Builder(null)
+                .setContentTitle("Player").setOngoing(true).setStyle(new Notification.MediaStyle());
+        int beforePlayer = Native.calls;
+        manager.notify(400, player.build());
+        check(Native.calls == beforePlayer && !Native.active.contains("null:400") &&
+              Native.tracked.contains("null:400"), "media style is tracked but not delivered");
+        Notification.Builder normal = new Notification.Builder(null).setContentTitle("Message");
+        manager.notify(401, normal.build());
+        check(Native.active.contains("null:401"), "ordinary notification still delivered");
+        manager.notify(401, player.build());
+        check(!Native.active.contains("null:401") && Native.tracked.contains("null:401"),
+              "media update removes existing notification and retains tracking");
+        int beforeOtherPlayers = Native.calls;
+        manager.notify(402, new Notification.Builder(null).setCategory(Notification.CATEGORY_TRANSPORT).build());
+        Notification template = new Notification.Builder(null).build();
+        template.extras.putString(Notification.EXTRA_TEMPLATE, "androidx.media.app.NotificationCompat$MediaStyle");
+        manager.notify(403, template);
+        Notification token = new Notification.Builder(null).build();
+        token.extras.putString(Notification.EXTRA_MEDIA_SESSION, "token");
+        manager.notify(405, token);
+        Notification.Builder linkedStyle = new Notification.Builder(null);
+        new Notification.MediaStyle(linkedStyle);
+        manager.notify(406, linkedStyle.build());
+        check(Native.calls == beforeOtherPlayers, "transport and compat media notifications hidden");
+        player.setStyle(new Notification.BigTextStyle());
+        manager.notify(404, player.build());
+        check(Native.active.contains("null:404"), "replacing media style restores normal delivery");
+        manager.cancelAll();
     }
 }

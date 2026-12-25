@@ -22,7 +22,7 @@ public final class TextLinks implements Parcelable {
     public static final int STATUS_NO_LINKS_APPLIED = 2;
     public static final int STATUS_DIFFERENT_TEXT = 3;
     public static final int STATUS_UNSUPPORTED_CHARACTER = 4;
-    public static Parcelable.Creator<TextLinks> CREATOR;
+    public static final Parcelable.Creator<TextLinks> CREATOR = megler.Parcels.kept(TextLinks.class);
 
     private final String text;
     private final Bundle extras;
@@ -40,7 +40,7 @@ public final class TextLinks implements Parcelable {
     public Bundle getExtras() { return extras; }
     public Collection<TextLink> getLinks() { return Collections.emptyList(); }
     public CharSequence getText() { return text; }
-    public void writeToParcel(Parcel out, int flags) {}
+    public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
 
     public static final class Builder {
         private final String text;
@@ -55,7 +55,7 @@ public final class TextLinks implements Parcelable {
     }
 
     public static final class Request implements Parcelable {
-        public static Parcelable.Creator<Request> CREATOR;
+        public static final Parcelable.Creator<Request> CREATOR = megler.Parcels.kept(Request.class);
         private final String text;
         private final LocaleList locales;
         private final TextClassifier.EntityConfig config;
@@ -83,7 +83,7 @@ public final class TextLinks implements Parcelable {
         public CharSequence getText() { return text; }
         public boolean isLegacyFallback() { return legacyFallback; }
         public void setSystemTextClassifierMetadata(SystemTextClassifierMetadata metadata) { this.metadata = metadata; }
-        public void writeToParcel(Parcel out, int flags) {}
+        public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
 
         public static final class Builder {
             private final String text;
@@ -104,7 +104,7 @@ public final class TextLinks implements Parcelable {
     }
 
     public static final class TextLink implements Parcelable {
-        public static Parcelable.Creator<TextLink> CREATOR;
+        public static final Parcelable.Creator<TextLink> CREATOR = megler.Parcels.kept(TextLink.class);
         protected TextLink() {}
         public int describeContents() { return 0; }
         public float getConfidenceScore(String entity) { return 0f; }
@@ -113,7 +113,7 @@ public final class TextLinks implements Parcelable {
         public int getEntityCount() { return 0; }
         public Bundle getExtras() { return null; }
         public int getStart() { return 0; }
-        public void writeToParcel(Parcel out, int flags) {}
+        public void writeToParcel(Parcel out, int flags) { megler.Parcels.write(out, this); }
     }
 
     public static class TextLinkSpan extends ClickableSpan {

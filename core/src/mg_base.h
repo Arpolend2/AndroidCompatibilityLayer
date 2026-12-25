@@ -45,7 +45,7 @@ typedef int64_t i64;
 #define MG_THREAD_LOCAL __thread
 #define MG_NOINLINE __attribute__((noinline))
 #define MG_NORETURN __attribute__((noreturn))
-#define MG_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#define MG_PRINTF(fmt, args) __attribute__((format(__printf__, fmt, args)))
 #endif
 
 /*
@@ -53,6 +53,8 @@ typedef int64_t i64;
  * processor on another. Android's ABI of each: armeabi-v7a, arm64-v8a, x86_64,
  * x86.
  */
+#include "../include/megler_graphics_config.h"
+
 #if defined(_M_ARM) || defined(__arm__)
 #define MG_ARCH_ARM32 1
 #elif defined(_M_ARM64) || defined(__aarch64__)
@@ -79,12 +81,21 @@ typedef int64_t i64;
 #define MG_GUEST_LP64 (MG_ARCH_ARM64 || MG_ARCH_X86_64)
 #if MG_ARCH_ARM32
 #define MG_GUEST_ABI "armeabi-v7a"
+#define MG_GUEST_ISA "arm"
 #elif MG_ARCH_ARM64
 #define MG_GUEST_ABI "arm64-v8a"
+#define MG_GUEST_ISA "arm64"
 #elif MG_ARCH_X86_64
 #define MG_GUEST_ABI "x86_64"
+#define MG_GUEST_ISA "x86_64"
 #else
 #define MG_GUEST_ABI "x86"
+#define MG_GUEST_ISA "x86"
+#endif
+#if MG_GUEST_LP64
+#define MG_SYSTEM_LIB_DIR "/system/lib64"
+#else
+#define MG_SYSTEM_LIB_DIR "/system/lib"
 #endif
 /* The machine uname() says, which libcore makes os.arch of. */
 #define MG_GUEST_MACHINE (MG_ARCH_ARM32 ? "armv7l" : MG_ARCH_ARM64 ? "aarch64" : MG_ARCH_X86_64 ? "x86_64" : "i686")
@@ -121,6 +132,17 @@ typedef int64_t i64;
 #endif
 /* Floats cross the guest boundary as their bits in integer registers (Android's softfp, 32-bit ARM only). */
 #define MG_GUEST_SOFTFP MG_ARCH_ARM32
+/*
+ * A function that code the core writes itself calls with floats in VFP registers (the Thumb-2 JIT's helpers, which it
+ * calls under the hard-float convention), where the core itself is compiled softfp: on an Android device, whose own
+ * libraries the core then calls as they are (MG_HOST_ANDROID, docs/ANDROID.md). Nothing in every other build, which is
+ * hard-float already.
+ */
+#if defined(__arm__) && !defined(__ARM_PCS_VFP) && !defined(_MSC_VER)
+#define MG_VFP_CC __attribute__((pcs("aapcs-vfp")))
+#else
+#define MG_VFP_CC
+#endif
 
 /*
  * The operating system: Windows, whether the file is compiled by MSVC for it or
@@ -187,6 +209,18 @@ typedef int64_t i64;
 #define MG_EXPORT
 #endif
 
+/*
+ * What the user is told runs their apps, in sentences of the reports ("native code for x86, which ... cannot run"), and
+ * why a 64-bit-only app cannot run there.
+ */
+#if defined(__APPLE__)
+#define MG_SYSTEM_NAME "Megler on iOS"
+#define MG_SYSTEM_32BIT "Megler on iOS runs 32-bit ARM code only"
+#else
+#define MG_SYSTEM_NAME "Windows 10 Mobile"
+#define MG_SYSTEM_32BIT "Windows 10 Mobile is a 32-bit system"
+#endif
+
 #define MG_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 /*
  * x rounded up or down to a multiple of a, a power of two. The mask is as wide as x and a together (0 * (x) brings x's type
@@ -222,6 +256,11 @@ void mg_log_set_sink(mg_log_sink sink, void *user);
 /* The sink now (the tests', which put one of their own in its place for a while). */
 void mg_log_get_sink(mg_log_sink *sink, void **user);
 void mg_log_set_level(int min_level);
+/*
+ * Every line, of every level -- those below the level too, which then go nowhere else -- handed to `tap` as well, on the
+ * thread that logs it, before the host and the sink have it: the adb daemon's logcat (adb/mg_adb_log.c). NULL: none.
+ */
+void mg_log_set_tap(void (*tap)(int level, const char *line));
 /* ------------------------------------------------------- a lock's holder */
 
 /*
@@ -283,7 +322,61 @@ MG_NORETURN void mg_fatal(const char *fmt, ...) MG_PRINTF(1, 2);
 
 /* ---------------------------------------------------------------- memory */
 
-void *mg_alloc(size_t n);              /* zeroed; never NULL (fatal) */
+void *mg_alloc(size_t n);              /* zeroed; never NULL (fatal): one of the reserves of addresses tried first (mg_host.h) */
+/* The same, NULL where there is no room even with a reserve given: for what the core can do without (a film's picture). */
+void *mg_try_alloc(size_t n);
+/*
+ * A big block that comes and goes (a bitmap's pixels), zeroed, NULL where there is no room even with a reserve given: in a
+ * 32-bit process one of 512 KB or more goes at the top of the free addresses, among the app's mappings, away from the
+ * heap's segments, the Java heap's arenas and the threads' stacks at the bottom (mg_base.c, "big blocks"); `whose` names it
+ * on the address map. mg_big_free takes it back, and any block of mg_try_alloc's too. mg_big_whose: the name of the big block
+ * at `base`, NULL for none. mg_big_set_high: 0 leaves every block to the heap (the flag big-blocks-low), 1 as by default.
+ */
+void *mg_big_alloc(size_t n, const char *whose);
+void mg_big_free(void *p);
+const char *mg_big_whose(const void *base);
+void mg_big_set_high(int on);
+/* The big blocks at the top now, and their bytes. */
+u32 mg_big_count(u64 *bytes);
+/*
+ * A bitmap's pixels: one of 1 MB or more in the bitmaps' region (mg_base.c, "the bitmaps' region"), where it fits, else as
+ * mg_big_alloc's; given back with mg_big_free. mg_big_set_region: the region's size in MB (the flag bitmap-region-<MB>; 64 by
+ * default, 0 none) and the live pixels in such blocks from which it is reserved (bitmap-region-from-<MB>; 16 by default, 0
+ * at the first block), before the first such block. mg_big_region_stats: false where there is no region (yet); else its bytes
+ * in use, its size, its blocks, the blocks that went past it so far, and its largest free run.
+ */
+void *mg_big_alloc_pixels(size_t n, const char *whose);
+void mg_big_set_region(u32 mb, u32 from_mb);
+bool mg_big_region_stats(u64 *used, u64 *size, u32 *blocks, u32 *past, u64 *largest_free);
+/* For the tests: the region given back (none of its blocks left: else false) and made again of `mb` MB at the next block, on any host; 0: as by default. */
+bool mg_big_region_for_tests(u32 mb, u32 from_mb);
+/*
+ * A guest thread's stack from the threads' stacks' region (mg_base.c, "the threads' stacks' region"): [*lo, *hi), `size`
+ * rounded up to 64 KB, its lowest page reserved, the next the page that ends it (mg_mem_stack_end), the rest committed
+ * read-write; false where the region has no room for it (or there is none). mg_stack_region_give takes it back (by its
+ * lo) once no thread runs on it. mg_stack_region_set: the most the region may hold, in MB (the flag stack-region-<MB>;
+ * 256 under the flag stack-region; 0, none, by default), and
+ * mg_stack_region_size says it. mg_stack_region_has: whether `p` is in one of its pieces. mg_stack_region_stats: false where there is none to want and none was made; else its pieces'
+ * bytes, the bytes of the stacks in it now and the most there have been, its largest free run, its pieces, its stacks now,
+ * the stacks given out and those that went past it (no room, or more than 8 MB) so far, the pieces released, the times a
+ * piece was looked for and none had (mg_stack_region_set_keep), its most in MB, and what it keeps free.
+ * mg_stack_region_set_keep: a piece is made only where the largest free stretch keeps that many MB free besides it (the
+ * flag stack-region-keep-<MB>; 48 by default; Windows alone looks).
+ */
+typedef struct mg_stack_region_info {
+    u64 reserved, used, most, largest_free;
+    u32 pieces, stacks, given, past, released, declined, size_mb, keep_mb;
+} mg_stack_region_info;
+bool mg_stack_region_take(size_t size, void **lo, void **hi);
+void mg_stack_region_give(void *lo);
+void mg_stack_region_set(u32 mb);
+u32 mg_stack_region_size(void);
+void mg_stack_region_set_keep(u32 mb);
+u32 mg_stack_region_keep(void);
+bool mg_stack_region_has(const void *p);
+bool mg_stack_region_stats(mg_stack_region_info *out);
+/* For the tests: every piece released (no stack left in it: else false), the region `mb` MB at most (0: as the build has it), on any host where `any_host`. */
+bool mg_stack_region_for_tests(u32 mb, bool any_host);
 void *mg_realloc(void *p, size_t n);
 char *mg_strdup(const char *s);
 char *mg_sprintf(const char *fmt, ...) MG_PRINTF(1, 2); /* malloc'd */

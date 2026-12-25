@@ -1,0 +1,16 @@
+FFmpeg 8 for AndroidCompatibilityLayer
+
+These libraries are based on ffmpeg_aurora at commit
+b545fc0781c5312f867f8e548c0e24970e800a95 and are distributed under
+the GNU Lesser General Public License, version 2.1 or later.
+The license text is in COPYING.LGPLv2.1 in this directory.
+
+The corresponding source archive, modifications, and build script:
+https://github.com/Arpolend2/AndroidCompatibilityLayer/tree/706d86d3ea8292d3f4b2e763df57c413c97c4d23
+
+  aurora/third_party/ffmpeg/ffmpeg-aurora-b545fc0.tar.gz
+  aurora/third_party/ffmpeg/droidmedia-copy.patch
+  tools/prepare-ffmpeg8.py
+
+Source archive SHA-256:
+84b49366a7a2a59857cb3fd46e01dfea31743fd2d61129e8f15a4ec649afb268

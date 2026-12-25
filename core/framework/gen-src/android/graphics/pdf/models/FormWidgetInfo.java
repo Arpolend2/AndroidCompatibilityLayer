@@ -4,7 +4,7 @@ package android.graphics.pdf.models;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class FormWidgetInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.graphics.pdf.models.FormWidgetInfo.class);
     public static final int WIDGET_TYPE_CHECKBOX = 2;
     public static final int WIDGET_TYPE_COMBOBOX = 4;
     public static final int WIDGET_TYPE_LISTBOX = 5;
@@ -27,7 +27,7 @@ public final class FormWidgetInfo implements android.os.Parcelable {
     public boolean isMultiLineText() { return (meglerProps.get("MultiLineText") instanceof Boolean ? (Boolean) meglerProps.get("MultiLineText") : false); }
     public boolean isMultiSelect() { return (meglerProps.get("MultiSelect") instanceof Boolean ? (Boolean) meglerProps.get("MultiSelect") : false); }
     public boolean isReadOnly() { return (meglerProps.get("ReadOnly") instanceof Boolean ? (Boolean) meglerProps.get("ReadOnly") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     FormWidgetInfo() { this((int) 0, (int) 0, (android.graphics.Rect) null, (boolean) false, (java.lang.String) null, (java.lang.String) null, (boolean) false, (boolean) false, (boolean) false, (int) 0, (float) 0f, (java.util.List) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

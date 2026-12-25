@@ -26,6 +26,13 @@ public class AudioTrack implements AudioRouting {
     private final int mRate, mChannels, mEncoding, mMode, mBufferBytes, mSession;
     private int mId = -1, mState, mPlayState = PLAYSTATE_STOPPED, mLoopCount, mMarker, mPeriod;
     private float mVolume = 1, mL = 1, mR = 1;
+    /* Android's stream it plays in, whose volume the mixer applies to it (AudioManager: the phone's volumes). */
+    private int mStream = AudioManager.STREAM_MUSIC;
+    private void meglerStream() {
+        if (mId < 0) return;
+        megler.Audio.trackStream(mId, mStream);
+        AudioManager.meglerSounding();
+    }
     private byte[] mStatic; private int mStaticLen;
     private Thread mStaticThread;
     private long mBase;
@@ -41,9 +48,10 @@ public class AudioTrack implements AudioRouting {
         mRate = sampleRate > 0 ? sampleRate : 44100;
         mChannels = AudioFormat.channelCount(channelConfig);
         mEncoding = audioFormat == AudioFormat.ENCODING_DEFAULT ? AudioFormat.ENCODING_PCM_16BIT : audioFormat;
-        mMode = mode; mBufferBytes = bufferSizeInBytes; mSession = sessionId;
+        mMode = mode; mBufferBytes = bufferSizeInBytes; mSession = sessionId; mStream = streamType;
         if (mode == MODE_STREAM) {
             mId = megler.Audio.trackOpen(mRate, mChannels);
+            meglerStream();
             mState = mId >= 0 ? STATE_INITIALIZED : STATE_UNINITIALIZED;
             // As much written ahead as the app asked for, a tenth of a second at least (the track's own until now).
             if (mId >= 0) megler.Audio.trackBuffer(mId, Math.max(mRate / 10, bufferSizeInBytes / Math.max(1, frameBytes())));
@@ -51,7 +59,7 @@ public class AudioTrack implements AudioRouting {
         else { mStatic = new byte[Math.max(0, bufferSizeInBytes)]; mState = STATE_NO_STATIC_DATA; }
     }
     public AudioTrack(AudioAttributes attributes, AudioFormat format, int bufferSizeInBytes, int mode, int sessionId) {
-        this(AudioManager.STREAM_MUSIC, format.getSampleRate() > 0 ? format.getSampleRate() : 44100, format.getChannelMask(), format.getEncoding(), bufferSizeInBytes, mode, sessionId);
+        this(AudioManager.meglerStreamOf(attributes), format.getSampleRate() > 0 ? format.getSampleRate() : 44100, format.getChannelMask(), format.getEncoding(), bufferSizeInBytes, mode, sessionId);
     }
     public static class Builder {
         private AudioAttributes a; private AudioFormat f = new AudioFormat.Builder().build(); private int size = 8192, mode = MODE_STREAM, session;
@@ -207,8 +215,20 @@ public class AudioTrack implements AudioRouting {
     public int setAuxEffectSendLevel(float l) { return SUCCESS; }
     public int attachAuxEffect(int id) { return SUCCESS; }
     public int setPresentation(AudioPresentation p) { return SUCCESS; }
+    /*
+     * A streaming track's changes of state said in the log (MeglerMedia): played, paused, stopped -- with the frames written and
+     * played so far. Its making and its release the core says ("audio: a Java track"). A player that stops at a swipe (TikTok
+     * Lite, 0.1.0.916) shows there which track was paused and whether the next one ever played. At most 2000 lines a run.
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger sMeglerSaid = new java.util.concurrent.atomic.AtomicInteger();
+    private void meglerSay(String what) {
+        if (mMode != MODE_STREAM || sMeglerSaid.incrementAndGet() > 2000) return;
+        android.util.Log.i("MeglerMedia", "audio track " + mId + " (" + mRate + " Hz, " + mChannels + " channels): " + what + ", at frame "
+            + (mId >= 0 ? getPlaybackHeadPosition() : 0) + "; on " + Thread.currentThread().getName());
+    }
     public synchronized void play() {
         if (mState == STATE_UNINITIALIZED) throw new IllegalStateException("play() called on uninitialized AudioTrack.");
+        if (mPlayState != PLAYSTATE_PLAYING) meglerSay(mPlayState == PLAYSTATE_PAUSED ? "played again" : "played");
         mPlayState = PLAYSTATE_PLAYING;
         if (mMode == MODE_STATIC) startStatic();
         else megler.Audio.trackPlay(mId, true);
@@ -219,10 +239,12 @@ public class AudioTrack implements AudioRouting {
             mPlayState = PLAYSTATE_PAUSED;
             cancelPositionWatch();
             if (mId >= 0) megler.Audio.trackPlay(mId, false);
+            meglerSay("paused");
         }
     }
     public synchronized void stop() {
         if (mState == STATE_UNINITIALIZED) throw new IllegalStateException("stop() called on uninitialized AudioTrack.");
+        if (mPlayState != PLAYSTATE_STOPPED) meglerSay("stopped");
         mPlayState = PLAYSTATE_STOPPED;
         cancelPositionWatch();
         if (mStaticThread != null) { mStaticThread.interrupt(); mStaticThread = null; }
@@ -235,7 +257,7 @@ public class AudioTrack implements AudioRouting {
     private void stop0() { try { if (mState != STATE_UNINITIALIZED) stop(); } catch (IllegalStateException e) {} }
     @Override protected void finalize() throws Throwable { try { release(); } finally { super.finalize(); } }
     private void startStatic() {
-        if (mId < 0) { mId = megler.Audio.trackOpen(mRate, mChannels); applyVolume(); }
+        if (mId < 0) { mId = megler.Audio.trackOpen(mRate, mChannels); meglerStream(); applyVolume(); }
         megler.Audio.trackPlay(mId, true);
         if (mStaticThread != null) return;
         final byte[] data = mStatic; final int len = mStaticLen; final int loops = mLoopCount;
@@ -243,7 +265,14 @@ public class AudioTrack implements AudioRouting {
             int left = loops;
             do {
                 int off = 0;
-                while (off < len && !Thread.currentThread().isInterrupted()) { int w = megler.Audio.trackWriteBytes(mId, data, off, len - off, mEncoding, true); if (w <= 0) break; off += w; }
+                while (off < len && !Thread.currentThread().isInterrupted()) {
+                    int w = megler.Audio.trackWriteBytes(mId, data, off, len - off, mEncoding, true);
+                    if (w > 0) { off += w; continue; }
+                    // (A blocking write returns at once while the track is paused, as Android's does: a static track's own
+                    // thread waits here for the play instead, its sound going on from where it was.)
+                    if (w < 0 || mPlayState != PLAYSTATE_PAUSED) break;
+                    try { Thread.sleep(10); } catch (InterruptedException e) { return; }
+                }
                 if (left > 0) left--;
             } while ((left != 0) && !Thread.currentThread().isInterrupted());
         }, "AudioTrack static");
@@ -276,26 +305,50 @@ public class AudioTrack implements AudioRouting {
         if (data == null || off < 0 || size < 0 || off + size > data.length) return ERROR_BAD_VALUE;
         return megler.Audio.trackWriteFloat(mId, data, off, size, mode == WRITE_BLOCKING);
     }
+    /*
+     * A ByteBuffer's bytes go through an array of the writing thread's own, kept for its next write: one made at every write
+     * was most of what ExoPlayer's playback thread made (VK's music, a third of the app's garbage while it played), and a
+     * thread that makes something waits while the collector sweeps with the heap locked.
+     */
+    private static final int SCRATCH_MAX = 1 << 20;
+    private static final ThreadLocal<byte[]> sBytes = new ThreadLocal<>();
+    private static final ThreadLocal<float[]> sFloats = new ThreadLocal<>();
+    private static byte[] bytesOf(int n) {
+        byte[] b = sBytes.get();
+        if (b != null && b.length >= n) return b;
+        b = new byte[Math.max(n, 16384)];
+        if (b.length <= SCRATCH_MAX) sBytes.set(b);
+        return b;
+    }
+    private static float[] floatsOf(int n) {
+        float[] f = sFloats.get();
+        if (f != null && f.length >= n) return f;
+        f = new float[Math.max(n, 4096)];
+        if (f.length * 4 <= SCRATCH_MAX) sFloats.set(f);
+        return f;
+    }
     public int write(ByteBuffer data, int size, int mode) {
         if (data == null || size < 0 || size > data.remaining()) return ERROR_BAD_VALUE;
         int pos = data.position();
         if (TRACE) mWritten += size;
         if (mEncoding == AudioFormat.ENCODING_PCM_FLOAT) {          /* float PCM comes as bytes in a ByteBuffer too (ExoPlayer's float output) */
             int n = size / 4;
-            float[] f = new float[n];
-            data.duplicate().order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer().get(f);
+            float[] f = floatsOf(n);
+            data.duplicate().order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer().get(f, 0, n);
             int w = write(f, 0, n, mode);
             data.position(pos + Math.max(0, w) * 4);
             return w < 0 ? w : w * 4;
         }
-        byte[] b = new byte[size];
-        data.get(b);
-        int w = write(b, 0, size, mode);
+        byte[] b;
+        int off;
+        if (data.hasArray()) { b = data.array(); off = data.arrayOffset() + pos; }
+        else { b = bytesOf(size); off = 0; data.duplicate().get(b, 0, size); }
+        int w = write(b, off, size, mode);
         data.position(pos + Math.max(0, w));
         return w;
     }
     public int write(ByteBuffer data, int size, int mode, long ts) { return write(data, size, mode); }
-    public AudioDeviceInfo getRoutedDevice() { return AudioDeviceInfo.meglerSpeaker(); }
+    public AudioDeviceInfo getRoutedDevice() { return megler.AudioOutput.current(); }
     public boolean setPreferredDevice(AudioDeviceInfo d) { return true; }
     public AudioDeviceInfo getPreferredDevice() { return null; }
     public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener l, android.os.Handler h) {}

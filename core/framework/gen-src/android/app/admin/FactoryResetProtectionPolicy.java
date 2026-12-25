@@ -4,13 +4,13 @@ package android.app.admin;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class FactoryResetProtectionPolicy implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.admin.FactoryResetProtectionPolicy.class);
     public int describeContents() { return 0; }
     public void dump(android.util.IndentingPrintWriter p0) {}
     public java.util.List getFactoryResetProtectionAccounts() { return (meglerProps.get("FactoryResetProtectionAccounts") != null ? (java.util.List) meglerProps.get("FactoryResetProtectionAccounts") : new java.util.ArrayList()); }
     public boolean isFactoryResetProtectionEnabled() { return (meglerProps.get("FactoryResetProtectionEnabled") instanceof Boolean ? (Boolean) meglerProps.get("FactoryResetProtectionEnabled") : false); }
     public boolean isNotEmpty() { return (meglerProps.get("NotEmpty") instanceof Boolean ? (Boolean) meglerProps.get("NotEmpty") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected FactoryResetProtectionPolicy() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

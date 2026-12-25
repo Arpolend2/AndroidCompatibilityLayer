@@ -39,6 +39,17 @@
 // APK (apkOf), and getIdentifier finds its names when asked for that package. The original knew two tables, the app's and
 // the platform's, and every id that was not the platform's went to the app's.
 //
+// And Android 12's system colours (android.R.color.system_*, 0x0106001d to 0x010600d1: megler.MaterialYouColors), which Android 9's
+// resources do not have: Material 3 asks for them by number once SDK_INT is 31 or more, and Android 9 has colours of its own
+// under most of those numbers and nothing under some. getColor, getColorStateList, getValue and so getDrawable give Material
+// You's colours when the app's code asks (by Context.getColor, ContextCompat and AndroidX's ResourcesCompat, Compose's
+// colorResource and dynamic colour schemes), getResourceEntryName their names, and getIdentifier finds them by name; an
+// app's styles, values and XML that name one (a layout's attribute, a colour state list's item: XmlBlock.Parser's
+// meglerPlatform) mean that colour; when a reference of the platform's own resources is being resolved (a theme's
+// attribute, an XML of the platform's: TypedArray, megler.ResInflate), the number means what Android 9's resources mean by
+// it, as before. And a lookup of the platform's gets one where Android 9 has nothing under such a number at all: Aurora
+// Store's first screen ended on "Resource ID #0x1060091", which is a watch's colour in Android 9.
+//
 // And the platform's preloaded drawables, sPreloadedDrawables (one LongSparseArray per layout direction) and
 // sPreloadedColorDrawables, which Android 7 to 9 keep in ResourcesImpl and look in before a drawable's file is read, by the
 // key Android makes of the value: its asset cookie in the high word and its data (a string's index in the pool) in the low.
@@ -57,6 +68,12 @@
 //
 // Android framework and application theme resources, including colorAccent, are resolved as authored; the shell's accent
 // is not substituted into Android widgets' themes.
+//
+// And the platform's Theme.DeviceDefault.Settings by night (nightSettings): dark, as Android 10 and later define it in their
+// values-night -- Theme.DeviceDefault with the Settings' dark colours (primary_dark_device_default_settings, Android 9 has it
+// too) -- where Android 9's resources have it light alone. Android's own Settings (AOSP 9), which Megler carries, is of that
+// theme (its Theme.SettingsBase): the night mode chosen in it (Developer options > Night mode, Display > Device theme) turned
+// every app of Megler's dark but Settings itself. Megler tells apps it is Android 14, whose Settings theme follows the night.
 //
 // And the tables (tableOf): a resources.arsc that its APK stores rather than deflates -- as an app built for Android 11 or
 // later must -- is read where it lies in the APK, through a buffer over the file (megler.Native.mapApkFile), not copied into
@@ -533,8 +550,12 @@ public class Resources {
         return false;
     }
     public void getValue(int id, TypedValue out, boolean resolveRefs) throws NotFoundException {
-        if (materialReference(id, 0, out)) return;
+        if (!fromResources() && materialReference(id, 0, out)) return;
+        resolvedValue(id, out, resolveRefs);
+    }
+    private void resolvedValue(int id, TypedValue out, boolean resolveRefs) {
         if (meglerValue(id, out, resolveRefs)) return;
+        if (materialReference(id, 0, out)) return;
         throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id));
     }
     // Android 9 has private colours under these public Android 12+ numbers. Keep the two namespaces separate by origin.
@@ -549,6 +570,15 @@ public class Resources {
         out.changingConfigurations = out.density = 0;
         return true;
     }
+    private static boolean fromResources() {
+        StackTraceElement[] stack = new Throwable().getStackTrace();
+        for (int i = 1; i < stack.length && i < 8; i++) {
+            String c = stack[i].getClassName();
+            if (c.equals("android.content.res.Resources")) continue;
+            return c.equals("android.content.res.TypedArray") || c.startsWith("megler.Res") || c.equals("android.content.res.ColorStateList");
+        }
+        return false;
+    }
     public void getValueForDensity(int id, int density, TypedValue out, boolean resolveRefs) { getValue(id, out, resolveRefs); }
     public void getValue(String name, TypedValue out, boolean resolveRefs) { int id = getIdentifier(name, "string", null); getValue(id, out, resolveRefs); }
 
@@ -562,6 +592,12 @@ public class Resources {
         ResTable.Entry e = t.find(id, mResourcesImpl.mCfg);
         if (e == null || !e.complex()) return null;
         Bag b = new Bag();
+        // (The platform's Theme.DeviceDefault.Settings by night, as Android 10 and later have it: see the top.)
+        if (t == sFramework && id == megler.IR.style.Theme_DeviceDefault_Settings && mResourcesImpl.mCfg.night()) {
+            nightSettings(b);
+            cache.put(id, b);
+            return b;
+        }
         int parent = t.bagParent(e);
         if (parent != 0 && parent != id) {
             Bag pb = meglerBag(parent);
@@ -571,10 +607,30 @@ public class Resources {
         TypedValue v = new TypedValue();
         for (int i = 0; i < n; i++) {
             int name = t.bagItem(e, i, v);
+            if (name == 0) name = 0x02000000 | i;
             b.put(name, v.type, v.data, v.string, v.density, id);
         }
         cache.put(id, b);
         return b;
+    }
+    /*
+     * Theme.DeviceDefault.Settings by night, as Android 10 and later define it (core/res/res/values-night/
+     * themes_device_defaults.xml): Theme.DeviceDefault's items -- the dark theme -- with the Settings' dark colours over them,
+     * the bars not light. Android 9's resources have it light alone; the colours are Android 9's own resources of the same names.
+     */
+    private void nightSettings(Bag b) {
+        Bag pb = meglerBag(megler.IR.style.Theme_DeviceDefault);
+        if (pb != null) for (int i = 0; i < pb.n; i++) b.put(pb.keys[i], pb.types[i], pb.data[i], pb.strings[i], pb.dens[i], pb.origins[i]);
+        int ref = TypedValue.TYPE_REFERENCE, bool = TypedValue.TYPE_INT_BOOLEAN, dark = megler.IR.color.primary_dark_device_default_settings;
+        int origin = 0x01000000;
+        b.put(android.R.attr.windowLightStatusBar, bool, 0, null, 0, origin);
+        b.put(android.R.attr.navigationBarColor, ref, android.R.color.black, null, 0, origin);
+        b.put(android.R.attr.windowLightNavigationBar, bool, 0, null, 0, origin);
+        b.put(android.R.attr.colorPrimary, ref, dark, null, 0, origin);
+        b.put(android.R.attr.colorPrimaryDark, ref, dark, null, 0, origin);
+        b.put(android.R.attr.colorBackground, ref, dark, null, 0, origin);
+        // (edge_effect_device_default_dark, Android 10's, is white)
+        b.put(android.R.attr.colorEdgeEffect, ref, android.R.color.white, null, 0, origin);
     }
     /** The implementation's bags by id (ResourcesImpl.mBags: Resources that share it share them, as an AssetManager's). */
     private HashMap<Integer, Bag> bagCache() { ResourcesImpl i = mResourcesImpl; HashMap<Integer, Bag> b = i.mBags; if (b == null) i.mBags = b = new HashMap<>(); return b; }
@@ -882,6 +938,9 @@ public class Resources {
             XmlBlock.Parser p = block.newParser();
             p.mRes = this;
             p.mMeglerResourceId = platformChoiceLayout ? id : 0;
+            p.meglerPlatform = (id >>> 24) == 1;
+            // (A shared library's XML names its own resources with package 0: the id its resources were given here.)
+            if ((id >>> 24) > 1) p.meglerPackageId = id >>> 24;
             return p;
         } catch (org.xmlpull.v1.XmlPullParserException e) { throw new NotFoundException(e.getMessage()); }
     }
@@ -909,7 +968,10 @@ public class Resources {
         if (fdoff == -1) throw new NotFoundException("File " + path + " is compressed and cannot be opened as a file descriptor");
         java.io.FileDescriptor fd = new java.io.FileDescriptor();
         try { java.lang.reflect.Field f = java.io.FileDescriptor.class.getDeclaredField("descriptor"); f.setAccessible(true); f.setInt(fd, (int) (fdoff >>> 40)); } catch (Exception e) {}
-        return new AssetFileDescriptor(path, fd, fdoff & 0xFFFFFFFFFFL, megler.Native.apkFileLength(apk, path));
+        long offset = fdoff & 0xFFFFFFFFFFL;
+        long length = offset == 0 ? megler.DescriptorStat.fileSize(fd) : -1;
+        if (length < 0) length = megler.Native.apkFileLength(apk, path);
+        return new AssetFileDescriptor(path, fd, offset, length);
     }
     /** The density a drawable resource's image was made for. */
     public int meglerDrawableDensity(int id) { TypedValue v = new TypedValue(); return meglerValue(id, v, true) ? (v.density == 0 ? 160 : v.density == 0xffff ? mResourcesImpl.mMetrics.densityDpi : v.density) : 160; }
@@ -947,7 +1009,12 @@ public class Resources {
         return getClass() == Resources.class && mResourcesImpl != null && mResourcesImpl.mLoaders.length == 0;
     }
 
-    /** A theme: attribute values from the styles applied to it, each later style overriding (or not, without force). */
+    /**
+     * A theme: attribute values from the styles applied to it, each later style overriding (or not, without force). Its values
+     * and their origins are guarded by the theme's lock: apps make
+     * themes on several threads, and one copied (setTo) while another thread applied a style to it threw
+     * ConcurrentModificationException from HashMap.putAll -- Instagram's main thread ended so at its tab buttons.
+     */
     public final class Theme {
         final android.util.SparseArray<TypedValue> mAttrs = new android.util.SparseArray<>();
         private final android.util.SparseIntArray mAttrOrigins = new android.util.SparseIntArray();
@@ -967,11 +1034,11 @@ public class Resources {
                 mColorStateListCacheGeneration = generation;
             }
         }
-        ColorStateList meglerGetColorStateList(int id, long generation) {
+        synchronized ColorStateList meglerGetColorStateList(int id, long generation) {
             syncColorStateListCache(generation);
             return mColorStateListCache.get(id);
         }
-        void meglerPutColorStateList(int id, ColorStateList color, long generation) {
+        synchronized void meglerPutColorStateList(int id, ColorStateList color, long generation) {
             syncColorStateListCache(generation);
             mColorStateListCache.put(id, color);
         }
@@ -979,6 +1046,9 @@ public class Resources {
             if (resId == 0) return;
             Bag b = meglerBag(resId);
             if (b == null) return;
+            synchronized (this) { applyBag(resId, b, force); }
+        }
+        private void applyBag(int resId, Bag b, boolean force) {
             clearColorStateListCache();
             mApplied.add(new int[] { resId, force ? 1 : 0 });
             for (int i = 0; i < b.n; i++) {
@@ -991,18 +1061,35 @@ public class Resources {
             mKey = mKey * 31 + resId;
         }
         public void setTo(Theme o) {
-            clearColorStateListCache();
-            mAttrs.clear(); mAttrs.putAll(o.mAttrs);
-            mAttrOrigins.clear();
-            for (int i = 0; i < o.mAttrOrigins.size(); i++)
-                mAttrOrigins.put(o.mAttrOrigins.keyAt(i), o.mAttrOrigins.valueAt(i));
-            mApplied.clear(); mApplied.addAll(o.mApplied); mKey = o.mKey;
+            if (o == this) return;
+            android.util.SparseArray<TypedValue> attrs = new android.util.SparseArray<>();
+            android.util.SparseIntArray origins = new android.util.SparseIntArray();
+            java.util.ArrayList<int[]> applied;
+            int key;
+            synchronized (o) {
+                attrs.putAll(o.mAttrs);
+                for (int i = 0; i < o.mAttrOrigins.size(); i++)
+                    origins.put(o.mAttrOrigins.keyAt(i), o.mAttrOrigins.valueAt(i));
+                applied = new java.util.ArrayList<>(o.mApplied);
+                key = o.mKey;
+            }
+            synchronized (this) {
+                clearColorStateListCache();
+                mAttrs.clear();
+                mAttrs.putAll(attrs);
+                mAttrOrigins.clear();
+                for (int i = 0; i < origins.size(); i++)
+                    mAttrOrigins.put(origins.keyAt(i), origins.valueAt(i));
+                mApplied.clear();
+                mApplied.addAll(applied);
+                mKey = key;
+            }
         }
         /**
          * As Android's: the styles applied to the theme, in their order and with their force, applied again to its Resources as
          * they are now -- their configuration, and the implementation setImpl gave them. It did nothing.
          */
-        public void rebase() {
+        public synchronized void rebase() {
             java.util.ArrayList<int[]> applied = new java.util.ArrayList<>(mApplied);
             clearColorStateListCache();
             mAttrs.clear();
@@ -1011,7 +1098,7 @@ public class Resources {
             mKey = 0;
             for (int[] a : applied) applyStyle(a[0], a[1] != 0);
         }
-        @Override public String toString() {
+        @Override public synchronized String toString() {
             String probe = System.getenv("TL_RES_PROBE");
             if (probe != null) for (String x : probe.split(",")) { int id = (int) Long.parseLong(x.replace("0x", ""), 16); ResTable t = table(id); ResTable.Entry e = t.find(id, mResourcesImpl.mCfg); android.util.Log.d("ResProbe", x + ": " + t.meglerDescribe(id) + " table " + (t == sFramework ? "framework" : "app") + " entry " + (e == null ? "null" : "complex=" + e.complex() + " parent=0x" + Integer.toHexString(e.complex() ? t.bagParent(e) : 0) + " count=" + (e.complex() ? t.bagCount(e) : 0)) + " bag " + (meglerBag(id) == null ? "null" : meglerBag(id).n)); } StringBuilder b = new StringBuilder("Theme{"); for (int[] a : mApplied) { Bag g = meglerBag(a[0]); b.append("0x").append(Integer.toHexString(a[0])).append('(').append(g == null ? "missing" : g.n + " attrs").append(") "); } return b.append(mAttrs.size()).append(" attrs}").toString(); }
         public int getChangingConfigurations() { return 0; }
@@ -1019,9 +1106,9 @@ public class Resources {
         public int getExplicitStyle(android.util.AttributeSet set) { return set == null ? 0 : set.getStyleAttribute(); }
         public void dump(int priority, String tag, String prefix) {}
         public Drawable getDrawable(int id) { return Resources.this.getDrawable(id, this); }
-        public int meglerKey() { return mKey; }
+        public synchronized int meglerKey() { return mKey; }
         /** The attribute's value in this theme, attributes followed, and references when resolveRefs. */
-        public boolean resolveAttribute(int attr, TypedValue out, boolean resolveRefs) {
+        public synchronized boolean resolveAttribute(int attr, TypedValue out, boolean resolveRefs) {
             int originAttr = attr;
             TypedValue v = mAttrs.get(attr);
             for (int depth = 0; v != null && v.type == TypedValue.TYPE_ATTRIBUTE && depth < 20; depth++) {
@@ -1057,7 +1144,7 @@ public class Resources {
             return false;
         }
         /** Returns 1/2 for list, 3/4 for dialog, 5 for a checked list item, 6 for a spinner item, or 0 when unproven. */
-        public int meglerPlatformChoiceIndicator(android.util.AttributeSet set, TypedArray values, int index, int requestedDrawableAttr) {
+        public synchronized int meglerPlatformChoiceIndicator(android.util.AttributeSet set, TypedArray values, int index, int requestedDrawableAttr) {
             if (!(set instanceof XmlBlock.Parser) || !meglerCanClassifyPlatformDefaults()) return 0;
             XmlBlock.Parser parser = (XmlBlock.Parser) set;
             if (parser.mRes != Resources.this) return 0;
@@ -1119,7 +1206,7 @@ public class Resources {
          * style the theme gives for defStyleAttr, else defStyleRes, else the theme's own value; then attribute references are resolved in
          * this theme and plain references to simple values followed.
          */
-        TypedArray obtainStyledAttributes(android.util.AttributeSet set, int[] attrs, int defStyleAttr, int defStyleRes, boolean useTheme) {
+        synchronized TypedArray obtainStyledAttributes(android.util.AttributeSet set, int[] attrs, int defStyleAttr, int defStyleRes, boolean useTheme) {
             TypedArray a = TypedArray.obtain(Resources.this, useTheme ? this : null, attrs.length);
             XmlBlock.Parser xp = set instanceof XmlBlock.Parser ? (XmlBlock.Parser) set : null;
             Bag xmlStyle = null, defStyle = null;
@@ -1158,12 +1245,17 @@ public class Resources {
                 int attr = attrs[k];
                 boolean found = false;
                 boolean platformDefault = false;
-                int origin = xp != null ? xp.mMeglerResourceId : 0;
+                int origin = xp != null && xp.meglerPlatform ? 0x01000000 : 0;
                 v.type = TypedValue.TYPE_NULL; v.data = 0; v.string = null; v.resourceId = 0; v.density = 0;
                 if (xmlIdx != null && xmlIdx[k] >= 0) {
                     int i = xmlIdx[k];
                     if (xp != null) xp.getAttributeTypedValue(i, v);
                     else { v.type = TypedValue.TYPE_STRING; v.string = set.getAttributeValue(i); }
+                    // (An app's XML that names one of Android 12's system colours -- a layout's
+                    // android:background="@android:color/system_accent1_100", a colour state list's item -- means that
+                    // colour, as its styles' and values' references do (meglerBag, meglerValue); the platform's own XML
+                    // means Android 9's resource under the number.)
+                    if (xp != null && !xp.meglerPlatform && v.type == TypedValue.TYPE_REFERENCE) materialReference(v.data, 0, v);
                     found = true;
                 }
                 if (!found && xmlStyle != null) { int i = xmlStyle.indexOf(attr); if (i >= 0) { fromBag(xmlStyle, i, v); origin = xmlStyle.origins[i]; found = true; } }

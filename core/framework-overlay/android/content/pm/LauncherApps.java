@@ -112,12 +112,12 @@ public class LauncherApps {
     LauncherApps() { this(megler.ContextImpl.app()); }
     public static final class AppUsageLimit implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.LauncherApps.AppUsageLimit.class);
         public AppUsageLimit(long p0, long p1) {}
         public int describeContents() { return 0; }
         public long getTotalUsageLimit() { return (meglerProps.get("TotalUsageLimit") instanceof Long ? (Long) meglerProps.get("TotalUsageLimit") : 0L); }
         public long getUsageRemaining() { return (meglerProps.get("UsageRemaining") instanceof Long ? (Long) meglerProps.get("UsageRemaining") : 0L); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         AppUsageLimit() { this((long) 0L, (long) 0L); }
     }
     public static class ArchiveCompatibilityParams {
@@ -145,7 +145,7 @@ public class LauncherApps {
     }
     public static final class PinItemRequest implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.content.pm.LauncherApps.PinItemRequest.class);
         public static final int REQUEST_TYPE_APPWIDGET = 2;
         public static final int REQUEST_TYPE_SHORTCUT = 1;
         public PinItemRequest(android.content.pm.IPinItemRequest p0, int p1) {}
@@ -157,7 +157,7 @@ public class LauncherApps {
         public int getRequestType() { return (meglerProps.get("RequestType") instanceof Integer ? (Integer) meglerProps.get("RequestType") : 0); }
         public android.content.pm.ShortcutInfo getShortcutInfo() { return (android.content.pm.ShortcutInfo) meglerProps.get("ShortcutInfo"); }
         public boolean isValid() { return (meglerProps.get("Valid") instanceof Boolean ? (Boolean) meglerProps.get("Valid") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         PinItemRequest() { this((android.content.pm.IPinItemRequest) null, (int) 0); }
     }
     public interface ShortcutChangeCallback {

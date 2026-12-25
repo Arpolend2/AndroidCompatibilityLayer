@@ -4,7 +4,7 @@ package android.net.wifi.p2p.nsd;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public class WifiP2pServiceRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.p2p.nsd.WifiP2pServiceRequest.class);
     protected WifiP2pServiceRequest(int p0, java.lang.String p1) {}
     public WifiP2pServiceRequest(android.net.wifi.p2p.nsd.WifiP2pUsdBasedServiceConfig p0) {}
     public static android.net.wifi.p2p.nsd.WifiP2pServiceRequest newInstance(int p0) { return new WifiP2pServiceRequest(); }
@@ -16,6 +16,6 @@ public class WifiP2pServiceRequest implements android.os.Parcelable {
     public android.net.wifi.p2p.nsd.WifiP2pUsdBasedServiceConfig getWifiP2pUsdBasedServiceConfig() { return (android.net.wifi.p2p.nsd.WifiP2pUsdBasedServiceConfig) meglerProps.get("WifiP2pUsdBasedServiceConfig"); }
     public void setTransactionId(int p0) { meglerProps.put("TransactionId", Integer.valueOf(p0)); }
     public void setUsdSessionId(int p0) { meglerProps.put("UsdSessionId", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     WifiP2pServiceRequest() { this((android.net.wifi.p2p.nsd.WifiP2pUsdBasedServiceConfig) null); }
 }

@@ -13,6 +13,17 @@
 // binder (JobServiceEngine, overlaid): it was dropped as "no job service of the app's".
 //
 // Charging, idle and persistence are not implemented. A running job is not stopped when the network is lost.
+// A job that waits for a change of content (JobInfo.Builder.addTriggerContentUri) is held until one is told, as Android's
+// ContentObserverController holds it: it observes its URIs (their descendants where the trigger's flag says so) through
+// ContentResolver, as any observer of the app's does, so an app with no such job pays nothing; a change told is kept (50 URIs
+// at the most, and every authority), the job runs once no further change has come for its update delay (10 s when not set,
+// 500 ms at the least) or its maximum delay since the first has passed (2 minutes when not set, 1 s at the least), and its
+// parameters say what changed (JobParameters.getTriggeredContentUris, getTriggeredContentAuthorities). A change told while
+// the job runs goes to the job scheduled under its id meanwhile, which then runs at once; a job that asks to be run again
+// is told its changes again; a job with an override deadline runs at it, changed or not. Before, such a job ran at
+// once: Files by Google's WorkManager work that waits for content to change ran, was enqueued again by its worker and ran
+// again, every two seconds for as long as the app lived (job ids from 30 to 1246 in an hour).
+//
 //
 // Everything else is the original's, unchanged.
 package android.app.job;
@@ -60,7 +71,8 @@ public abstract class JobScheduler {
      * scheduler runs them: on the main thread, once they are ready, with their network constraint or at their deadline,
      * by onStartJob of the job's service; the job ends when onStartJob answers false, at jobFinished, or when dequeueWork has no
      * more; then again after its backoff if it asked to be rescheduled, after its interval if it repeats, at once if work was
-     * enqueued meanwhile. Scheduling a job again, or cancelling it, stops it if it runs (onStopJob).
+     * enqueued meanwhile. Scheduling a job again, or cancelling it, stops it if it runs (onStopJob). A job with content triggers
+     * waits besides for a change of one of its URIs (watch, changed, trigger).
      */
     public static final class Impl extends JobScheduler {
         private static final java.util.HashMap<Integer, Run> sJobs = new java.util.HashMap<>();
@@ -98,6 +110,7 @@ public abstract class JobScheduler {
             megler.AppRunner.backgroundWorkChanged();
             return RESULT_SUCCESS;
         }
+
         public int enqueue(JobInfo j, JobWorkItem w) {
             if (j == null || j.getService() == null) {
                 android.util.Log.w("ACL", "ACL background: job failed");
@@ -232,7 +245,7 @@ public abstract class JobScheduler {
                 ? network : null;
         }
 
-        private static void networkChanged() {
+        public static void networkChanged() {
             synchronized (sJobs) {
                 for (Run run : sJobs.values()) {
                     if (!run.waitsForNetwork || matchingNetwork(run) == null) continue;
@@ -313,6 +326,10 @@ public abstract class JobScheduler {
                     android.util.Log.i("ACL", params.isOverrideDeadlineExpired() ? "ACL background: content job reached deadline" : "ACL background: content job triggered");
                 android.util.Log.i("Megler", "job " + run.info.getId() + " (" + run.info.getService().getShortClassName() + ") runs" + (engine != null ? " through its engine" : ""));
                 if (!(engine != null ? engine.onStartJob(run.params) : run.service.onStartJob(run.params))) finished(run.params, false);
+            } catch (megler.Processes.Ended e) {
+                // (its service's process ended as its Application was made, megler.Processes: the service is not made)
+                android.util.Log.w("Megler", "job " + run.info.getId() + " not run: " + e.getMessage());
+                forget(run);
             } catch (Throwable t) {
                 android.util.Log.w("ACL", "ACL background: job failed");
                 android.util.Log.e("Megler", "job " + run.info.getId() + " failed", t);
@@ -320,7 +337,6 @@ public abstract class JobScheduler {
                 else forget(run);
             }
         }
-
         private static void forget(Run run) {
             synchronized (sJobs) { if (current(run)) sJobs.remove(run.info.getId()); }
             stop(run, 0);
@@ -361,7 +377,11 @@ public abstract class JobScheduler {
                     if (reschedule && run.triggers != null) {
                         Uri[] uris = p.getTriggeredContentUris();
                         String[] authorities = p.getTriggeredContentAuthorities();
-                        if (uris != null) for (Uri uri : uris) if (run.uris.size() < 50) run.uris.add(uri);
+                        LinkedHashSet<Uri> failed = new LinkedHashSet<>();
+                        if (uris != null) for (Uri uri : uris) if (failed.size() < 50) failed.add(uri);
+                        for (Uri uri : run.uris) if (failed.size() < 50) failed.add(uri);
+                        run.uris.clear();
+                        run.uris.addAll(failed);
                         if (authorities != null) java.util.Collections.addAll(run.authorities, authorities);
                     }
                     plan(run);

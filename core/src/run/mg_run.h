@@ -13,8 +13,15 @@ bool mg_run_start(const megler_run_config *config);
 bool mg_run_start_headless(const megler_run_config *config);
 bool mg_run_is_headless(void);
 bool mg_run_active(void);
+/*
+ * The app has ended (mg_run_ended): true from then on, a process running one app. Unlike !mg_run_active(), false before the
+ * app starts and where a driver was started without mg_run_start (the tests).
+ */
 bool mg_run_over(void);
+/* The app is not on the screen: what megler_set_paused last said. */
 bool mg_run_paused(void);
+/* The system timer's finer tick held or let go as the app is seen or heard (mg_run.c). */
+void mg_run_timer_check(void);
 const char *mg_run_last_error(void);
 void mg_run_set_error(const char *fmt, ...) MG_PRINTF(1, 2);
 void mg_run_touch(int phase, int pointer_id, float x, float y);
@@ -25,6 +32,13 @@ bool mg_run_scroll(float x, float y, float vertical, float horizontal, int meta_
 bool mg_run_hover_supported(void);
 bool mg_run_hover(bool leaving, float x, float y, int meta_state);
 bool mg_run_mouse_supported(void);
+void mg_run_gamepad(unsigned buttons, float lx, float ly, float rx, float ry, float lt, float rt);
+bool mg_run_gamepad_connected(void);
+bool mg_run_gamepad_feature(void);
+void mg_run_gamepad_request(void);
+/* Android's axis IDs for the eight values passed to the drivers. */
+extern const int mg_gamepad_axis_ids[8];
+void mg_run_key_meta(int android_keycode, bool down, int meta_state);
 void mg_run_mouse(int what, float x, float y, float amount);
 /* megler_input_device, megler_device_key, megler_gamepad_axes: the shell's keyboards, mice and game controllers (megler.h). */
 void mg_run_input_device(int id, int kind, bool present, const char *name, int vendor, int product);
@@ -125,6 +139,40 @@ void mg_battery_read(mg_battery *out);
 void mg_battery_set(const mg_battery *now);
 u32 mg_battery_changes(void);
 
+/*
+ * Where the phone's sound goes, as megler_set_audio_output says it (megler.h): Android's AudioDeviceInfo.TYPE_* of the
+ * output, its name, and the id Android's AudioDeviceInfo.getId gives it -- the phone's own loudspeaker 2 (as the framework
+ * has numbered it, by its type), an output plugged in or connected a new one each time, from 100 on, as Android's audio
+ * policy gives a device that comes a new port. Until it is said, the loudspeaker. mg_audio_output_changes counts the times
+ * it became another; the Java driver tells the app of each (megler.AudioOutput).
+ */
+typedef struct mg_audio_output {
+    int type;
+    int id;
+    char name[96];
+} mg_audio_output;
+void mg_audio_output_read(mg_audio_output *out);
+/* False when it is what it was already. */
+bool mg_audio_output_set(int type, const char *name);
+u32 mg_audio_output_changes(void);
+
+/*
+ * Windows' volume, Android's media volume, as megler_set_media_volume says it (megler.h): whether it is followed at all,
+ * where it stands (0 to 1, Windows' slider), muted, and whether an app may set it. Until it is said, not followed.
+ * mg_media_volume_changes counts the times it became another; the Java driver tells the app of each
+ * (android.media.AudioManager.meglerWindowsVolume).
+ */
+typedef struct mg_media_volume {
+    bool followed;
+    float level;
+    bool muted;
+    bool settable;
+} mg_media_volume;
+void mg_media_volume_read(mg_media_volume *out);
+/* False when it is what it was already. A level below 0: not followed (the rest is then nothing). */
+bool mg_media_volume_set(float level, bool muted, bool settable);
+u32 mg_media_volume_changes(void);
+
 /* The phone's cellular side, as megler_set_cellular says it (megler.h). Until it is said: no SIM. */
 typedef struct mg_cellular {
     bool sim_ready;
@@ -135,6 +183,26 @@ typedef struct mg_cellular {
 } mg_cellular;
 void mg_cellular_read(mg_cellular *out);
 void mg_cellular_set(const mg_cellular *now);
+
+/*
+ * The phone's network, as megler_set_network says it (megler.h), and mg_network_read is the one place the layer's Android
+ * side asks (the Java driver, for megler.Connectivity). Until mg_network_set says otherwise it reaches the Internet over a
+ * Wi-Fi network that is not metered. `net_id` is the core's own, Android's netId of the network: 100 for the first, one
+ * more for each network that comes after none or over another transport; while there is none, the last one's, with its
+ * transport, metered and roaming, which is what an app is told it lost. mg_network_changes counts the times the network
+ * became another (its access, transport, metering, roaming or netId), and the Java driver, which watches the count, tells
+ * the app (megler.Connectivity.changed). Any thread.
+ */
+typedef struct mg_network {
+    int access;    /* MEGLER_NETWORK_NONE .. MEGLER_NETWORK_INTERNET */
+    int transport; /* MEGLER_NETWORK_WIFI, _CELLULAR, _ETHERNET */
+    bool metered, roaming;
+    int net_id;
+} mg_network;
+void mg_network_read(mg_network *out);
+/* NULL: back to the network before any call (with a netId of its own if it was another). `net_id` is not read. */
+void mg_network_set(const mg_network *now);
+u32 mg_network_changes(void);
 
 /* The running app's configuration and window host, for the layers below (EGL presents through the host). */
 const megler_run_config *mg_run_config(void);
@@ -158,6 +226,12 @@ void mg_run_orientation_requested(int requested);
 void mg_run_count_frame(void);
 /* The app has ended; tells the shell once. */
 void mg_run_ended(int status, const char *reason);
+/*
+ * The app's own process is ending with activities still to come (megler.Restarts, from the Java exit): the shell is to start
+ * the app again for them (megler_restart_asked), `activity` the first, for the log. Before the exit's mg_run_ended.
+ */
+void mg_run_restart_asked(const char *activity);
+bool mg_run_restart_wanted(void);
 
 const char *megler_data_dir(void);
 const char *megler_package_dir(void);

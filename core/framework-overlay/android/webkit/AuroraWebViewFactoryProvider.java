@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
-/** Production entry point. The Android Chromium loader remains separate and is not initialized. */
+/** The WebView provider in every mode: Android's Chromium WebView has been removed. */
 final class AuroraWebViewFactoryProvider implements WebViewFactoryProvider {
     private static final CookieManager cookies = new AuroraCookieManager();
     private static final GeolocationPermissions geolocation = new GeolocationPermissions();

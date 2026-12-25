@@ -4,7 +4,7 @@ package android.net.wifi.rtt;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class RangingRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.net.wifi.rtt.RangingRequest.class);
     public static final int SECURITY_MODE_OPEN = 0;
     public static final int SECURITY_MODE_OPPORTUNISTIC = 1;
     public static final int SECURITY_MODE_SECURE_AUTH = 2;
@@ -21,7 +21,7 @@ public final class RangingRequest implements android.os.Parcelable {
     public java.util.List getRttResponders() { return (meglerProps.get("RttResponders") != null ? (java.util.List) meglerProps.get("RttResponders") : new java.util.ArrayList()); }
     public int getSecurityMode() { return (meglerProps.get("SecurityMode") instanceof Integer ? (Integer) meglerProps.get("SecurityMode") : 0); }
     public java.util.List getVendorData() { return (meglerProps.get("VendorData") != null ? (java.util.List) meglerProps.get("VendorData") : new java.util.ArrayList()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected RangingRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,10 +4,10 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class LuhnChecksumValidator extends android.service.autofill.InternalValidator implements android.service.autofill.Validator, android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.LuhnChecksumValidator.class);
     public LuhnChecksumValidator(android.view.autofill.AutofillId[] p0) { super(); }
     public int describeContents() { return 0; }
     public boolean isValid(android.service.autofill.ValueFinder p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     LuhnChecksumValidator() { this((android.view.autofill.AutofillId[]) null); }
 }

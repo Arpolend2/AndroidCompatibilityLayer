@@ -106,11 +106,37 @@ public final class LooperQuitTest {
         } catch (IllegalStateException expected) {}
     }
 
+    private static void testHandlerOverride() throws Exception {
+        Constructor<Looper> constructor = Looper.class.getDeclaredConstructor(boolean.class);
+        constructor.setAccessible(true);
+        Looper looper = constructor.newInstance(true);
+        final int[] calls = {0};
+        Handler handler = new Handler(looper, null, true) {
+            @Override public boolean sendMessageAtTime(Message message, long uptime) {
+                calls[0]++;
+                return super.sendMessageAtTime(message, uptime);
+            }
+        };
+        try {
+            handler.postDelayed(() -> {}, 5);
+            handler.postAtTime(() -> {}, new Object(), 100);
+            handler.postDelayed(() -> {}, 3, 10);
+            if (calls[0] != 3) throw new AssertionError("post did not call overridden sendMessageAtTime");
+            Message front = handler.obtainMessage();
+            handler.sendMessageAtFrontOfQueue(front);
+            if (calls[0] != 3 || !front.isAsynchronous())
+                throw new AssertionError("front-of-queue dispatch did not preserve async behavior");
+        } finally {
+            looper.quit();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         run(true, false);
         run(false, false);
         run(true, true);
         testEnqueueWake();
         testHandlerConstruction();
+        testHandlerOverride();
     }
 }

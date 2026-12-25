@@ -4,7 +4,7 @@ package android.view.contentcapture;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class ContentCaptureContext implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.contentcapture.ContentCaptureContext.class);
     public static final int FLAG_DISABLED_BY_APP = 1;
     public static final int FLAG_DISABLED_BY_FLAG_SECURE = 2;
     public static final int FLAG_DISABLED_FLUSH_FOR_VIEW_TREE_APPEARING = 8;
@@ -24,7 +24,7 @@ public final class ContentCaptureContext implements android.os.Parcelable {
     public int getTaskId() { return (meglerProps.get("TaskId") instanceof Integer ? (Integer) meglerProps.get("TaskId") : 0); }
     public android.os.IBinder getWindowToken() { return (android.os.IBinder) meglerProps.get("WindowToken"); }
     public void setParentSessionId(int p0) { meglerProps.put("ParentSessionId", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     ContentCaptureContext() { this((android.view.contentcapture.ContentCaptureContext) null, (int) 0); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -88,6 +88,7 @@ typedef struct {
 #define PT_NOTE 4
 #define PT_PHDR 6
 #define PT_TLS 7
+#define PT_GNU_EH_FRAME 0x6474e550u
 #define PT_GNU_RELRO 0x6474e552u
 #define PT_ARM_EXIDX 0x70000001u
 
@@ -120,6 +121,7 @@ typedef struct {
 #define DT_RELSZ 18
 #define DT_PLTREL 20
 #define DT_DEBUG 21
+#define DT_TEXTREL 22
 #define DT_JMPREL 23
 #define DT_INIT_ARRAY 25
 #define DT_FINI_ARRAY 26

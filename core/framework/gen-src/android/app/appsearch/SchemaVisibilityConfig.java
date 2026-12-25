@@ -4,11 +4,11 @@ package android.app.appsearch;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class SchemaVisibilityConfig extends android.app.appsearch.safeparcel.AbstractSafeParcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.appsearch.SchemaVisibilityConfig.class);
     public java.util.List getAllowedPackages() { return (meglerProps.get("AllowedPackages") != null ? (java.util.List) meglerProps.get("AllowedPackages") : new java.util.ArrayList()); }
     public android.app.appsearch.PackageIdentifier getPubliclyVisibleTargetPackage() { return (android.app.appsearch.PackageIdentifier) meglerProps.get("PubliclyVisibleTargetPackage"); }
     public java.util.Set getRequiredPermissions() { return (meglerProps.get("RequiredPermissions") != null ? (java.util.Set) meglerProps.get("RequiredPermissions") : new java.util.HashSet()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SchemaVisibilityConfig() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

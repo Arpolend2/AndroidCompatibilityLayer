@@ -1,4 +1,5 @@
 /* DEX files out of an APK or a jar. Apart from the rest of the runtime because this alone needs the zip reader, and with it zlib. */
+#include "../artvm/mg_artvm.h"
 #include "mg_dvm_internal.h"
 
 #include <stdio.h>
@@ -20,7 +21,7 @@ typedef struct read_dex {
 } read_dex;
 static read_dex g_read[128];
 static int g_nread;
-static mg_lock g_read_lock = MG_LOCK_INIT;
+static mg_lock g_read_lock = MG_LOCK_NAMED("the APK reads' lock");
 /* The DEX files' bytes: read into memory of the process's, and views of APKs (view_of, below). */
 static u64 g_bytes_read, g_bytes_viewed;
 
@@ -117,6 +118,100 @@ static MG_HOSTCB void remove_older(const char *name, bool is_dir, void *user)
 }
 
 /*
+ * The inflated file written through to the storage before it takes its name (extract_durably): a file of the cache whose
+ * pages were still in Windows' cache when the device lost its power kept its name and size and lost what was in them --
+ * Google Play services' shared copy on a Lumia 650 that restarted by itself (package 625), the Play Store's classes6.dex on
+ * an Xbox Series S (0.1.0.953) -- and no class of it could be had at any start after.
+ */
+static bool extract_durably(const mg_zip *z, const mg_zip_entry *e, const char *tmp, char *why, size_t whylen)
+{
+    mg_file *f;
+    int err = 0;
+    bool ok;
+    if (!mg_zip_extract(z, e, tmp, NULL, NULL, why, whylen)) return false;
+    f = mg_file_open(tmp, MG_O_WRITE, &err);
+    ok = f && mg_file_sync(f);
+    if (f) mg_file_close(f);
+    if (!ok) snprintf(why, whylen, "it could not be written through to the storage (error %d)", err);
+    return ok;
+}
+
+/*
+ * Where each file of the data folder's dex came from, its APK and entry (cached_view_of), for mg_dvm_apk_dex_again: a file
+ * found damaged when its classes are first needed is inflated again from there, not left for every start to fail on.
+ */
+typedef struct dex_source {
+    char *cache, *apk, *entry;
+    struct dex_source *next;
+} dex_source;
+static dex_source *g_dex_sources;
+static mg_lock g_dex_sources_lock = MG_LOCK_NAMED("the inflated DEX files' sources' lock");
+
+static void dex_source_note(const char *cache, const char *apk, const char *entry)
+{
+    dex_source *s;
+    mg_lock_acquire(&g_dex_sources_lock);
+    for (s = g_dex_sources; s && strcmp(s->cache, cache); s = s->next) {}
+    if (!s) {
+        s = (dex_source *)calloc(1, sizeof(*s));
+        s->cache = mg_strdup(cache);
+        s->apk = mg_strdup(apk);
+        s->entry = mg_strdup(entry);
+        s->next = g_dex_sources;
+        g_dex_sources = s;
+    }
+    mg_lock_release(&g_dex_sources_lock);
+}
+
+bool mg_dvm_apk_dex_is_copy(const char *path)
+{
+    dex_source *s;
+    mg_lock_acquire(&g_dex_sources_lock);
+    for (s = g_dex_sources; s && strcmp(s->cache, path); s = s->next) {}
+    mg_lock_release(&g_dex_sources_lock);
+    return s != NULL;
+}
+
+bool mg_dvm_apk_dex_again(const char *cache, u64 size)
+{
+    char *apk = NULL, *entry = NULL, *tmp, why[160];
+    const mg_zip_entry *e;
+    dex_source *s;
+    mg_zip z;
+    int err = 0;
+    bool made = false;
+    mg_lock_acquire(&g_dex_sources_lock);
+    for (s = g_dex_sources; s && strcmp(s->cache, cache); s = s->next) {}
+    if (s) {
+        apk = mg_strdup(s->apk);
+        entry = mg_strdup(s->entry);
+    }
+    mg_lock_release(&g_dex_sources_lock);
+    if (!apk) return false;
+    why[0] = 0;
+    if (!mg_zip_open(&z, apk, why, sizeof(why))) {
+        mg_warn("dvm: %s could not be inflated again: its APK %s cannot be opened (%s)", cache, apk, why);
+        free(apk);
+        free(entry);
+        return false;
+    }
+    tmp = mg_sprintf("%s.%u.part", cache, (unsigned)mg_thread_self_id());
+    e = mg_zip_find(&z, entry);
+    if (e && e->usize == size && extract_durably(&z, e, tmp, why, sizeof(why))) {
+        mg_path_remove(cache, &err);
+        made = mg_path_rename(tmp, cache, &err);
+    }
+    if (made) mg_info("dvm: %s inflated again from %s!%s: the damaged copy is replaced", cache, apk, entry);
+    else mg_warn("dvm: %s could not be inflated again from %s!%s (%s, error %d)", cache, apk, entry, why[0] ? why : "-", err);
+    mg_path_remove(tmp, NULL);
+    free(tmp);
+    mg_zip_close(&z);
+    free(apk);
+    free(entry);
+    return made;
+}
+
+/*
  * A DEX file the APK deflates: inflated once into a file of its own, <data_dir>/dex/<APK>-<entry>-<its CRC-32>-<its size>,
  * and viewed from there, as one the APK stores as it is (view_of): the file's pages, not the process's memory. Android keeps
  * an app's DEX files outside its APK so too (ART's vdex). Play Store 53 deflates its eight, 58 MB. Made under another name
@@ -136,7 +231,6 @@ static u8 *cached_view_of(const mg_zip *z, const mg_zip_entry *e, const char *ap
     mg_file *f;
     u8 *p = NULL;
     int err = 0;
-    (void)apk;
     *made = false;
     why[0] = 0;
     if (!root || !root[0] || e->method == 0 || !e->usize || e->usize > ((u64)256 << 20)) return NULL;
@@ -150,7 +244,7 @@ static u8 *cached_view_of(const mg_zip *z, const mg_zip_entry *e, const char *ap
     if (!mg_path_stat(path, &st, &err) || st.size != e->usize) {
         tmp = mg_sprintf("%s.%u.part", path, (unsigned)mg_thread_self_id());
         mg_path_mkdirs(dir);
-        if (mg_zip_extract(z, e, tmp, NULL, NULL, why, sizeof(why)) && mg_path_rename(tmp, path, &err)) {
+        if (extract_durably(z, e, tmp, why, sizeof(why)) && mg_path_rename(tmp, path, &err)) {
             *made = true;
         } else {
             mg_warn("dvm: %s!%s could not be kept in %s (%s): read into memory", apk_base, entry, dir, why[0] ? why : "renaming it failed");
@@ -166,6 +260,7 @@ static u8 *cached_view_of(const mg_zip *z, const mg_zip_entry *e, const char *ap
     }
     if (p) {
         *size = (size_t)e->usize;
+        dex_source_note(path, apk, entry);
         v->path = path;
         v->at = 0;
         path = NULL;
@@ -259,7 +354,18 @@ static bool names_keep(const char *dir, const char *path, const char *apk_base, 
     return kept;
 }
 
+static int add_apk_here(const char *path, int scope);
+
+/* (An APK's DEX files read or viewed and registered: DEX files' time, for the processor's profile.) */
 int mg_dvm_add_apk_scope(const char *path, int scope)
+{
+    const u8 was = mg_dvm_doing_self(DVM_DOING_DEX);
+    const int n = add_apk_here(path, scope);
+    mg_dvm_done_self(was);
+    return n;
+}
+
+static int add_apk_here(const char *path, int scope)
 {
     const char *slash = strrchr(path, '/'), *back = strrchr(path, '\\'), *base;
     mg_zip z;
@@ -365,4 +471,8 @@ int mg_dvm_add_apk_scope(const char *path, int scope)
     return added;
 }
 
-int mg_dvm_add_apk(const char *path) { return mg_dvm_add_apk_scope(path, 0); }
+int mg_dvm_add_apk(const char *path)
+{
+    MG_ART_ROUTE(mg_artvm_add_apk(path) ? 1 : 0);
+    return mg_dvm_add_apk_scope(path, 0);
+}

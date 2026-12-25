@@ -143,7 +143,10 @@ int main(int argc, char **argv)
     CHECK(call_load(bad) && call_load(bad) && failed_calls() == 1);
     CHECK(!call_unity_load(NULL));
     CHECK(!call_unity_load("missing_unity_fixture"));
-    CHECK(call_unity_load(unity_name));
+    CHECK(!call_unity_load("/missing/libnothing.so"));
+    CHECK(!call_unity_load(bad) && failed_calls() == 1);
+    CHECK(!((exception_check_fn)table[228])(env));
+    CHECK(call_unity_load("/data/app/test-1/lib/arm/libFirebaseCppApp-13_6_0.so"));
     unity_lib = mg_ld_find_lib(unity_file);
     if (!unity_lib) return 1;
     unity_calls = (int (*)(void))mg_ld_sym(unity_lib, "fixture_calls");

@@ -42,4 +42,16 @@ bool mg_kuser_read(mg_addr address, const u8 *insn, bool thumb, u32 *regs, mg_ad
  */
 bool mg_kuser_swp(const u8 *insn, u32 *regs, u32 cpsr);
 
+/*
+ * A load or store of several words at an address not aligned to four, which the processor refuses with an alignment fault
+ * however it is set (LDRD and STRD, LDM and STM, PUSH and POP): Linux's kernel does it in the processor's place
+ * (arch/arm/mm/alignment.c, which Android leaves at "fixup"), and the program goes on; Windows raises
+ * STATUS_DATATYPE_MISALIGNMENT, and the process ended (monobank, issue #107). `insn` is the instruction that faulted
+ * (Thumb when `thumb`; ARM's with its condition, which held, or it would not have faulted): it is done here a byte at a
+ * time -- the registers loaded, the base written back as the instruction says, pc loaded as a BX would, an IT block's
+ * state moved on in `cpsr` -- and *next says where the thread goes on. False for anything else: LDREX and its kind,
+ * VFP's and NEON's loads, which Linux does not do either (SIGBUS), and the forms the architecture leaves unpredictable.
+ */
+bool mg_kuser_align(const u8 *insn, bool thumb, u32 *regs, u32 *cpsr, mg_addr *next);
+
 #endif

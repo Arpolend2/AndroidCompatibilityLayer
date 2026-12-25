@@ -5,7 +5,7 @@ package android.app.blob;
 public final class BlobHandle implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String ALGO_SHA_256 = "SHA-256";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.blob.BlobHandle.class);
     public java.lang.String algorithm;
     public byte[] digest;
     public long expiryTimeMillis;
@@ -23,7 +23,7 @@ public final class BlobHandle implements android.os.Parcelable {
     public byte[] getSha256Digest() { return (byte[]) meglerProps.get("Sha256Digest"); }
     public java.lang.String getTag() { return (java.lang.String) meglerProps.get("Tag"); }
     public boolean isExpired() { return (meglerProps.get("Expired") instanceof Boolean ? (Boolean) meglerProps.get("Expired") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public void writeToXml(org.xmlpull.v1.XmlSerializer p0) {}
     protected BlobHandle() {}
 }

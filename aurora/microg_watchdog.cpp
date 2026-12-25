@@ -1,5 +1,6 @@
 #include "microg_watchdog.h"
 #include "application_executables.h"
+#include "google_services_provider.h"
 
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -33,6 +34,20 @@ bool managerRunning(bool *running)
 
 bool ensureWorker()
 {
+    QDBusMessage providerRequest = QDBusMessage::createMethodCall(
+        QString::fromLatin1(managerService),
+        QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
+        QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
+        QStringLiteral("GetProvider"));
+    providerRequest.setAutoStartService(false);
+    const QDBusReply<QString> provider = QDBusConnection::sessionBus().call(providerRequest, QDBus::Block, 5000);
+    if (!provider.isValid() ||
+        (provider.value() != QLatin1String("none") && provider.value() != QLatin1String("microg"))) {
+        qWarning("Cannot determine the shared microG provider: %s",
+                 qPrintable(provider.isValid() ? QStringLiteral("invalid response") : provider.error().message()));
+        return false;
+    }
+    if (provider.value() == QLatin1String("none")) return true;
     QDBusMessage message = QDBusMessage::createMethodCall(
         QString::fromLatin1(managerService),
         QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
@@ -59,17 +74,13 @@ int runMicrogWatchdog(int argc, char **argv)
     app.setOrganizationName(QStringLiteral("ru.androidcompatibilitylayer"));
     app.setApplicationName(QStringLiteral("appmanager"));
     QSettings settings;
-    const QString provider = settings.value(QStringLiteral("googleServices/provider"),
-                                            QStringLiteral("none")).toString();
-    if (settings.status() != QSettings::NoError) {
-        qWarning("Cannot read the Google services provider setting.");
+    QString error;
+    QString provider;
+    if (!GoogleServicesProvider::read(settings, &provider, &error)) {
+        qWarning("%s", qPrintable(error));
         return 1;
     }
-    if (provider != QLatin1String("microg") && provider != QLatin1String("none")) {
-        qWarning("Invalid Google services provider setting.");
-        return 1;
-    }
-    if (provider != QLatin1String("microg")) return 0;
+    if (provider == QLatin1String("none")) return 0;
 
     bool running = false;
     if (!managerRunning(&running)) return 1;

@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class CellSignalStrengthNr extends android.telephony.CellSignalStrength implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.CellSignalStrengthNr.class);
     public static final int UNKNOWN_ASU_LEVEL = 99;
     public static final int USE_SSRSRP = 1;
     public static final int USE_SSRSRQ = 2;
@@ -31,7 +31,7 @@ public final class CellSignalStrengthNr extends android.telephony.CellSignalStre
     public boolean isValid() { return (meglerProps.get("Valid") instanceof Boolean ? (Boolean) meglerProps.get("Valid") : false); }
     public void setDefaultValues() {}
     public void updateLevel(android.os.PersistableBundle p0, android.telephony.ServiceState p1) {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     public boolean equals(java.lang.Object p0) { return false; }
     public int hashCode() { return 0; }
 }

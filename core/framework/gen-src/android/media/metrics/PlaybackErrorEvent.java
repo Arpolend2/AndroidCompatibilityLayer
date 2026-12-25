@@ -4,7 +4,7 @@ package android.media.metrics;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PlaybackErrorEvent extends android.media.metrics.Event implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.media.metrics.PlaybackErrorEvent.class);
     public static final int ERROR_AUDIO_TRACK_INIT_FAILED = 17;
     public static final int ERROR_AUDIO_TRACK_OTHER = 19;
     public static final int ERROR_AUDIO_TRACK_WRITE_FAILED = 18;
@@ -47,7 +47,7 @@ public final class PlaybackErrorEvent extends android.media.metrics.Event implem
     public android.os.Bundle getMetricsBundle() { return (android.os.Bundle) meglerProps.get("MetricsBundle"); }
     public int getSubErrorCode() { return (meglerProps.get("SubErrorCode") instanceof Integer ? (Integer) meglerProps.get("SubErrorCode") : 0); }
     public long getTimeSinceCreatedMillis() { return (meglerProps.get("TimeSinceCreatedMillis") instanceof Long ? (Long) meglerProps.get("TimeSinceCreatedMillis") : 0L); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected PlaybackErrorEvent() { super(); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

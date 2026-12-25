@@ -4,7 +4,7 @@ package android.view.textservice;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SentenceSuggestionsInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.view.textservice.SentenceSuggestionsInfo.class);
     public SentenceSuggestionsInfo(android.os.Parcel p0) {}
     public SentenceSuggestionsInfo(android.view.textservice.SuggestionsInfo[] p0, int[] p1, int[] p2) {}
     public int describeContents() { return 0; }
@@ -12,6 +12,6 @@ public final class SentenceSuggestionsInfo implements android.os.Parcelable {
     public int getOffsetAt(int p0) { return 0; }
     public int getSuggestionsCount() { return (meglerProps.get("SuggestionsCount") instanceof Integer ? (Integer) meglerProps.get("SuggestionsCount") : 0); }
     public android.view.textservice.SuggestionsInfo getSuggestionsInfoAt(int p0) { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     SentenceSuggestionsInfo() { this((android.os.Parcel) null); }
 }

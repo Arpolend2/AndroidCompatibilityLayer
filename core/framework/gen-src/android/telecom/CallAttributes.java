@@ -8,7 +8,7 @@ public final class CallAttributes implements android.os.Parcelable {
     public static final java.lang.String CALLER_PID_KEY = "CallerPid";
     public static final java.lang.String CALLER_UID_KEY = "CallerUid";
     public static final java.lang.String CALL_CAPABILITIES_KEY = "TelecomCapabilities";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.CallAttributes.class);
     public static final int DIRECTION_INCOMING = 1;
     public static final int DIRECTION_OUTGOING = 2;
     public static final java.lang.String DISPLAY_NAME_KEY = "DisplayName";
@@ -25,7 +25,7 @@ public final class CallAttributes implements android.os.Parcelable {
     public java.lang.CharSequence getDisplayName() { return (java.lang.CharSequence) meglerProps.get("DisplayName"); }
     public android.telecom.PhoneAccountHandle getPhoneAccountHandle() { return (android.telecom.PhoneAccountHandle) meglerProps.get("PhoneAccountHandle"); }
     public boolean isLogExcluded() { return (meglerProps.get("LogExcluded") instanceof Boolean ? (Boolean) meglerProps.get("LogExcluded") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected CallAttributes() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

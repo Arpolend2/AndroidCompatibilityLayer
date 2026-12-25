@@ -245,7 +245,7 @@ public abstract class Connection extends android.telecom.Conferenceable {
     public void unsetConnectionService(android.telecom.ConnectionService p0) {}
     public static final class CallFilteringCompletionInfo implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telecom.Connection.CallFilteringCompletionInfo.class);
         protected CallFilteringCompletionInfo(android.os.Parcel p0) {}
         public CallFilteringCompletionInfo(boolean p0, boolean p1, android.telecom.CallScreeningService.CallResponse p2, android.content.ComponentName p3) {}
         public int describeContents() { return 0; }
@@ -253,7 +253,7 @@ public abstract class Connection extends android.telecom.Conferenceable {
         public android.content.ComponentName getCallScreeningComponent() { return (android.content.ComponentName) meglerProps.get("CallScreeningComponent"); }
         public boolean isBlocked() { return (meglerProps.get("Blocked") instanceof Boolean ? (Boolean) meglerProps.get("Blocked") : false); }
         public boolean isInContacts() { return (meglerProps.get("InContacts") instanceof Boolean ? (Boolean) meglerProps.get("InContacts") : false); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         CallFilteringCompletionInfo() { this((android.os.Parcel) null); }
     }
     public static final class RttModifyStatus {

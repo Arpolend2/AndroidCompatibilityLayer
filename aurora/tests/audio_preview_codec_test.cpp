@@ -303,6 +303,7 @@ int takeSharedMicrogStream(QDBusUnixFileDescriptor *, QString *error)
 }
 extern "C" void megler_set_locale(const char *locale) { localeSet = locale; }
 extern "C" void megler_set_native_ui(bool) {}
+extern "C" void megler_set_diagnostic_capture_query(megler_diagnostic_capture_fn) {}
 extern "C" void megler_set_theme(uint32_t accent, bool dark) { themeAccent = accent; themeDark = dark; }
 extern "C" bool megler_run(const megler_run_config *config)
 {
@@ -463,7 +464,10 @@ static bool checkNativeSceneSurface(int width, int height)
         return false;
     QCoreApplication::processEvents();
     if (!player.nativeSceneAvailable() || !player.frame().isNull() ||
-        composition->childItems().size() != 1) return false;
+        composition->childItems().size() != 1) {
+        std::fprintf(stderr, "Native scene publication state mismatch\n");
+        return false;
+    }
     timer.restart();
     QImage scene;
     while (timer.elapsed() < 3000) {
@@ -473,8 +477,12 @@ static bool checkNativeSceneSurface(int width, int height)
             break;
         QThread::msleep(1);
     }
-    if (scene.isNull() || scene.pixelColor(width / 2, height / 2) != QColor(Qt::blue))
+    if (scene.isNull() || scene.pixelColor(width / 2, height / 2) != QColor(Qt::blue)) {
+        std::fprintf(stderr, "Native scene pixel mismatch: null=%d color=%s\n",
+                     int(scene.isNull()),
+                     scene.isNull() ? "none" : qPrintable(scene.pixelColor(width / 2, height / 2).name()));
         return false;
+    }
 
     if (!activityFrameObserver) return false;
     activityFrameObserver(activityFrameUser, 1, MEGLER_FRAME_RESET);
@@ -566,6 +574,34 @@ static bool checkNativeSceneSurface(int width, int height)
     if (!player.touch(0, 1, 1, 0)) {
         std::fprintf(stderr, "Native scene rejected a touch after updating its viewport: surface=%dx%d scene=%dx%d\n",
                      surfaceWidth, surfaceHeight, player.nativeSceneWidth(), player.nativeSceneHeight());
+        return false;
+    }
+    shape.rect = QRectF(0, 0, width * 2, height * 2);
+    shape.clip = shape.rect;
+    if (!nativeSceneFrameCallback(PreviewSceneFrame() << shape, width * 2, height * 2)) return false;
+    composition->setSize(QSizeF(width * 2, height * 2));
+    auto waitForColor = [&](const QColor &expected) {
+        QElapsedTimer wait;
+        wait.start();
+        while (wait.elapsed() < 3000) {
+            QCoreApplication::processEvents();
+            const QImage frame = window.grabWindow();
+            if (frame.width() > width && frame.height() > height &&
+                frame.pixelColor(width, height) == expected)
+                return true;
+            QThread::msleep(1);
+        }
+        return false;
+    };
+    if (!waitForColor(Qt::blue)) return false;
+    surface->setPlayer(nullptr);
+    if (!waitForColor(Qt::black)) {
+        std::fprintf(stderr, "Painted surface was not restored without a player\n");
+        return false;
+    }
+    surface->setPlayer(&player);
+    if (!waitForColor(Qt::blue)) {
+        std::fprintf(stderr, "Painted surface obscured the scene after reconnecting the player\n");
         return false;
     }
     return true;

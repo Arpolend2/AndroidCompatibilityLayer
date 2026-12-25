@@ -1,0 +1,79 @@
+From 3e97c5e3965e8beecde3727b6ced09eeaa33b194 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 13:21:16 +0700
+Subject: [PATCH] freedreno/a5xx: use u_threaded_context like a6xx
+
+glthread never runs on freedreno (no map_unsynchronized_thread_safe cap),
+so all driver work ran on the application's GL thread.  Wrap the a5xx
+context with fd_context_init_tc() so emit/submit/flush move to the tc
+thread.  The WGL/EGL frontends wait on fences with a NULL context
+(eglClientWaitSyncKHR, shared pbuffer swap): fall back to the fence's own
+context's tc for the unflushed-token flush instead of passing NULL.
+GALLIUM_THREAD=0 or %TEMP%\fd_tc_off.on keeps the plain context.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/a5xx/fd5_context.c      | 22 ++++++++++++++++++-
+ .../drivers/freedreno/freedreno_fence.c       |  8 ++++++-
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index 0de5ccc..64442a7 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -11,6 +11,10 @@
+ #include "fd5_blend.h"
+ #include "fd5_blitter.h"
+ #include "fd5_compute.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
++#include <string.h>
+ #include "fd5_context.h"
+ #include "fd5_draw.h"
+ #include "fd5_emit.h"
+@@ -102,5 +106,21 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   return pctx;
++   /* u_threaded_context nhu a6xx: emit/submit/flush chay o thread tc, luong
++    * GL cua app chi con phan st. (glthread khong bat duoc tren freedreno: thieu
++    * cap map_unsynchronized_thread_safe.) Tat: GALLIUM_THREAD=0 hoac file
++    * %TEMP%\fd_tc_off.on (app UWP).
++    */
++#ifdef _WIN32
++   {
++      char p[MAX_PATH];
++      DWORD n = GetTempPathA(MAX_PATH, p);
++      if (n && n + 16 < MAX_PATH) {
++         strcat(p, "fd_tc_off.on");
++         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
++            return pctx;
++      }
++   }
++#endif
++   return fd_context_init_tc(pctx, flags);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index fdeed03..d6c23b7 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -76,7 +76,13 @@ fence_flush(struct pipe_context *pctx, struct pipe_fence_handle *fence,
+       assert(!fence->syncobj);
+ 
+       if (fence->tc_token) {
+-         threaded_context_flush(pctx, fence->tc_token, timeout == 0);
++         /* Frontend WGL/EGL (vd eglClientWaitSyncKHR, swap pbuffer) goi
++          * fence_finish voi ctx = NULL: dung tc cua context tao fence.
++          */
++         if (!pctx && fence->ctx && fence->ctx->tc)
++            pctx = &fence->ctx->tc->base;
++         if (pctx)
++            threaded_context_flush(pctx, fence->tc_token, timeout == 0);
+       }
+ 
+       if (!timeout)
+-- 
+2.35.1.windows.2
+

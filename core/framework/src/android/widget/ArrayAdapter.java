@@ -29,7 +29,7 @@ public class ArrayAdapter<T> extends BaseAdapter implements Filterable, ThemedSp
     }
     public void add(T o) { synchronized (mLock) { if (mOriginalValues != null) mOriginalValues.add(o); else mObjects.add(o); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }
     public void addAll(Collection<? extends T> c) { synchronized (mLock) { if (mOriginalValues != null) mOriginalValues.addAll(c); else mObjects.addAll(c); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }
-    @SafeVarargs public final void addAll(T... items) { synchronized (mLock) { if (mOriginalValues != null) Collections.addAll(mOriginalValues, items); else Collections.addAll(mObjects, items); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }
+    public void addAll(T... items) { synchronized (mLock) { if (mOriginalValues != null) Collections.addAll(mOriginalValues, items); else Collections.addAll(mObjects, items); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }
     public void insert(T o, int index) { synchronized (mLock) { if (mOriginalValues != null) mOriginalValues.add(index, o); else mObjects.add(index, o); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }
     public void remove(T o) { synchronized (mLock) { if (mOriginalValues != null) mOriginalValues.remove(o); else mObjects.remove(o); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }
     public void clear() { synchronized (mLock) { if (mOriginalValues != null) mOriginalValues.clear(); else mObjects.clear(); mObjectsFromResources = false; } if (mNotifyOnChange) notifyDataSetChanged(); }

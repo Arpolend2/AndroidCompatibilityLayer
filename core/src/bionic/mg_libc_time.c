@@ -303,6 +303,10 @@ static i64 g_mktime64(g_tm *tm)
     return t;
 }
 
+/*
+ * And the rest of time64.h, with a buffer of their own as localtime's and ctime's: GameMaker's libyoyo.so (Hotline Miami,
+ * issue #99) imports localtime64 and gmtime64, which were "not provided".
+ */
 static g_tm *g_gmtime64(const i64 *t)
 {
     static MG_THREAD_LOCAL g_tm tm;
@@ -682,13 +686,11 @@ static char *g_ctime(const gtime *t)
     static MG_THREAD_LOCAL char buf[32];
     return g_ctime_r(t, buf);
 }
-
 static char *g_ctime64_r(const i64 *t, char *buf)
 {
     g_tm tm;
     return g_asctime_r(g_localtime64_r(t, &tm), buf);
 }
-
 static char *g_ctime64(const i64 *t)
 {
     static MG_THREAD_LOCAL char buf[32];
@@ -742,6 +744,8 @@ void mg_time_init(void)
     g_process_start = mg_time_monotonic_ns();
     g_tzset();
 }
+
+u64 mg_time_process_start_ns(void) { return g_process_start; }
 
 const mg_sym mg_tab_time[] = {
     MG_WRAP("time", g_time), MG_WRAP("gettimeofday", g_gettimeofday), MG_WRAP("clock_gettime", g_clock_gettime), MG_WRAP("clock_getcpuclockid", g_clock_getcpuclockid),

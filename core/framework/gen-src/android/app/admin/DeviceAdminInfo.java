@@ -4,7 +4,7 @@ package android.app.admin;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DeviceAdminInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.admin.DeviceAdminInfo.class);
     public static final int HEADLESS_DEVICE_OWNER_MODE_AFFILIATED = 1;
     public static final int HEADLESS_DEVICE_OWNER_MODE_SINGLE_USER = 2;
     public static final int HEADLESS_DEVICE_OWNER_MODE_UNSUPPORTED = 0;
@@ -35,7 +35,7 @@ public final class DeviceAdminInfo implements android.os.Parcelable {
     public java.lang.CharSequence loadLabel(android.content.pm.PackageManager p0) { return null; }
     public boolean supportsTransferOwnership() { return false; }
     public boolean usesPolicy(int p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     DeviceAdminInfo() { this((android.content.Context) null, (android.content.pm.ActivityInfo) null); }
     public static class PolicyInfo {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

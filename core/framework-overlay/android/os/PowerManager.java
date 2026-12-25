@@ -6,6 +6,9 @@
 // MicroG RE (app.revanced.android.gms, hosted in the app's own process) at its start, and where false shows a dialog that
 // MicroG RE uses battery optimizations (gms_core_dialog_not_whitelisted_using_battery_optimizations_message), whose button
 // opens Android's settings for it, which Megler has not.
+//
+// And in the screen brightness setting's range, Android's (10 to 255, 102 by default: megler.Brightness), which was 0 to 0:
+// Android's Settings divides by it for Brightness level's percentage.
 package android.os;
 
 public class PowerManager {
@@ -232,13 +235,13 @@ public class PowerManager {
     public float getBrightnessConstraint(int p0) { return 0f; }
     public float getBrightnessConstraint(int p0, int p1) { return 0f; }
     public int getCurrentThermalStatus() { return 0; }
-    public int getDefaultScreenBrightnessSetting() { return 0; }
+    public int getDefaultScreenBrightnessSetting() { return megler.Brightness.DEFAULT; }
     public int getLastShutdownReason() { return 0; }
     public int getLastSleepReason() { return 0; }
     public int getLocationPowerSaveMode() { return 0; }
     public android.os.PowerManager.LowPowerStandbyPolicy getLowPowerStandbyPolicy() { return (android.os.PowerManager.LowPowerStandbyPolicy) megler.Fill.get(meglerFill, "LowPowerStandbyPolicy"); }
-    public int getMaximumScreenBrightnessSetting() { return 0; }
-    public int getMinimumScreenBrightnessSetting() { return 0; }
+    public int getMaximumScreenBrightnessSetting() { return megler.Brightness.MAX; }
+    public int getMinimumScreenBrightnessSetting() { return megler.Brightness.MIN; }
     public int getPowerSaveModeTrigger() { return 0; }
     public int getSoundTriggerPowerSaveMode() { return 0; }
     public float getThermalHeadroom(int p0) { return 0f; }

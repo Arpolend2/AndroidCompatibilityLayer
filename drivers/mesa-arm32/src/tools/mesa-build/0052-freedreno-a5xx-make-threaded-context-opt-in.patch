@@ -1,0 +1,69 @@
+From 31b84c846121a87a1213b56baada7553efe92a7c Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sat, 28 Nov 2026 18:30:46 +0700
+Subject: [PATCH] freedreno/a5xx: make threaded context opt-in
+
+With tc, dEQP-GLES2 color_clear hangs in the second test: the GL thread
+runs the tc batch from glReadPixels' renderbuffer map and spins forever
+in alloc_batch_locked() with the batch cache full; Asphalt 9 shows black
+blocks.  Keep the plain context by default; FD5_TC=1 or
+%TEMP%\fd_tc_on.on enables tc for testing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drivers/freedreno/a5xx/fd5_context.c      | 29 +++++++++++--------
+ 1 file changed, 17 insertions(+), 12 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index 64442a7..a85ee11 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -15,6 +15,7 @@
+ #include <windows.h>
+ #endif
+ #include <string.h>
++#include "util/u_debug.h"
+ #include "fd5_context.h"
+ #include "fd5_draw.h"
+ #include "fd5_emit.h"
+@@ -106,21 +107,25 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   /* u_threaded_context nhu a6xx: emit/submit/flush chay o thread tc, luong
+-    * GL cua app chi con phan st. (glthread khong bat duoc tren freedreno: thieu
+-    * cap map_unsynchronized_thread_safe.) Tat: GALLIUM_THREAD=0 hoac file
+-    * %TEMP%\fd_tc_off.on (app UWP).
++   /* u_threaded_context nhu a6xx (glthread khong bat duoc tren freedreno:
++    * thieu cap map_unsynchronized_thread_safe). MAC DINH TAT: dEQP-GLES2
++    * color_clear treo o test thu 2 (alloc_batch_locked quay vong, batch cache
++    * day) va A9 co o den. Bat de thu: FD5_TC=1 hoac file %TEMP%\fd_tc_on.on.
+     */
+-#ifdef _WIN32
+    {
+-      char p[MAX_PATH];
+-      DWORD n = GetTempPathA(MAX_PATH, p);
+-      if (n && n + 16 < MAX_PATH) {
+-         strcat(p, "fd_tc_off.on");
+-         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
+-            return pctx;
++      bool tc = debug_get_bool_option("FD5_TC", false);
++#ifdef _WIN32
++      if (!tc && !getenv("FD5_TC")) {
++         char p[MAX_PATH];
++         DWORD n = GetTempPathA(MAX_PATH, p);
++         if (n && n + 16 < MAX_PATH) {
++            strcat(p, "fd_tc_on.on");
++            tc = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
++         }
+       }
+-   }
+ #endif
++      if (!tc)
++         return pctx;
++   }
+    return fd_context_init_tc(pctx, flags);
+ }
+-- 
+2.35.1.windows.2
+

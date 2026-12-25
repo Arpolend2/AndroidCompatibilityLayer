@@ -1,4 +1,12 @@
 package android.view;
+
+/**
+ * A window's input given to native code (Window.takeInputQueue): its native object is the core's AInputQueue
+ * (core/src/ndk/mg_ndk.c), which NativeActivity hands its native code (onInputQueueCreated). The window's touches and keys are
+ * put into it instead of being dispatched to its views (meglerSend, from megler.DecorView); a key native code finishes
+ * unhandled goes on to the window's callback, the activity, as Android's ViewRootImpl hands it to the next stage
+ * (meglerUnhandledKey, from the core).
+ */
 public final class InputQueue {
     public interface Callback { void onInputQueueCreated(InputQueue q); void onInputQueueDestroyed(InputQueue q); }
     public interface FinishedInputEventCallback { void onFinishedInputEvent(Object token, boolean handled); }

@@ -13,6 +13,13 @@ public final class DexFile$OptimizationInfo {
         this.reason = reason;
     }
 
+    /** The synthetic accessor constructor javac gave Android 9's nested class, through which DexFile's
+     * getDexFileOptimizationInfo makes one: (String, String, DexFile$1). Without it ART's verifier fails that method
+     * (and a call of it throws NoSuchMethodError), and dex2oat cannot initialize DexFile for the boot image. */
+    DexFile$OptimizationInfo(String status, String reason, DexFile$1 unused) {
+        this(status, reason);
+    }
+
     public String getStatus() { return status; }
     public String getReason() { return reason; }
     public boolean isVerified() { return false; }

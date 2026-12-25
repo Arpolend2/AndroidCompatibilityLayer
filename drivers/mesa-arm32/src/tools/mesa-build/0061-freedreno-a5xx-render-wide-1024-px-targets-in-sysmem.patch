@@ -1,0 +1,112 @@
+From 3ebe317a80f90f193d12b395fd6e36bb3ca3b9b4 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Sun, 29 Nov 2026 17:57:39 +0700
+Subject: [PATCH] freedreno/a5xx: render wide (>1024 px) targets in sysmem on
+ Windows
+
+On the d3dkmt backend a GMEM pass with several bin columns (Asphalt 9 at
+1280x720: 2x4 bins of 640x192) hangs the GPU on the very first pass, and
+the app then runs out of GPU memory.  Until the cause is found, send
+render targets wider than 1024 px to sysmem and clear them with the
+blitter so the batch is allowed to bypass.  Disable with
+FD5_WIDE_SYSMEM=0 or the file %TEMP%\fd5_wide_gmem.on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_draw.c |  4 +++
+ .../drivers/freedreno/a5xx/fd5_screen.c       | 27 +++++++++++++++++++
+ .../drivers/freedreno/a5xx/fd5_screen.h       |  1 +
+ .../drivers/freedreno/freedreno_gmem.c        |  5 +++-
+ 4 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index 05da85c..fea0f49 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -273,6 +273,10 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+    if (FD_DBG(SYSMEM))
+       return false;
+ 
++   /* RT rong: pass se chay sysmem (fd5_wide_sysmem), clear bang blitter. */
++   if (fd5_wide_sysmem(pfb->width))
++      return false;
++
+    /* Autotune: neu lan truoc render target nay di sysmem thi clear mau bang
+     * blitter (ve) de batch van co the chay sysmem; clear nhanh chi dung trong
+     * GMEM (fd_gmem_render_tiles khong cho batch fast_cleared di sysmem).
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index babe166..e88cb4d 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -154,6 +154,33 @@ fd5_tc_enabled(void)
+    return on;
+ }
+ 
++
++/* Windows/d3dkmt: pass GMEM co nhieu cot bin (render target rong hon 1 bin,
++ * vd Asphalt 9 1280x720 -> 2x4 bin 640x192) lam GPU treo ngay pass dau.
++ * MAC DINH: render target rong > 1024 px chay sysmem (clear cung ve bang
++ * blitter). Tat: FD5_WIDE_SYSMEM=0 hoac file %TEMP%\fd5_wide_gmem.on.
++ */
++bool
++fd5_wide_sysmem(unsigned width)
++{
++   static int on = -1;
++   if (on < 0) {
++      bool v = debug_get_bool_option("FD5_WIDE_SYSMEM", true);
++#ifdef _WIN32
++      if (v && !getenv("FD5_WIDE_SYSMEM")) {
++         char p[MAX_PATH];
++         DWORD n = GetTempPathA(MAX_PATH, p);
++         if (n && n + 20 < MAX_PATH) {
++            strcat(p, "fd5_wide_gmem.on");
++            v = GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES;
++         }
++      }
++#endif
++      on = v;
++   }
++   return on && width > 1024;
++}
++
+ void
+ fd5_screen_init(struct pipe_screen *pscreen)
+ {
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.h b/src/gallium/drivers/freedreno/a5xx/fd5_screen.h
+index f0dfc47..0a520ac 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.h
+@@ -17,6 +17,7 @@
+ 
+ void fd5_screen_init(struct pipe_screen *pscreen);
+ bool fd5_tc_enabled(void);
++bool fd5_wide_sysmem(unsigned width);
+ 
+ static inline void
+ emit_marker5(struct fd_ringbuffer *ring, int scratch_idx)
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index f1b2862..b4a385b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -21,6 +21,9 @@
+ #include "freedreno_context.h"
+ #include "freedreno_fence.h"
+ #include "freedreno_gmem.h"
++#ifdef _WIN32
++#include "a5xx/fd5_screen.h"
++#endif
+ #include "freedreno_query_hw.h"
+ #include "freedreno_resource.h"
+ #include "freedreno_tracepoints.h"
+@@ -828,7 +831,7 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       if (ctx->screen->gen == 5 && batch->num_draws > 0 &&
+           !batch->fast_cleared &&
+           ((gmem->maxpw * gmem->maxph) > 32 || gmem->maxpw > 15 ||
+-           gmem->maxph > 15)) {
++           gmem->maxph > 15 || fd5_wide_sysmem(pfb->width))) {
+          fd_screen_lock(ctx->screen);
+          fd_gmem_reference(&gmem, NULL);
+          fd_screen_unlock(ctx->screen);
+-- 
+2.35.1.windows.2
+

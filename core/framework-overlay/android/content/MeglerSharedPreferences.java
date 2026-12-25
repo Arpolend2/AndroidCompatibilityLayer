@@ -16,7 +16,13 @@
 //
 // And a null key is kept, as Android keeps it: writing the file ended in a NullPointerException with one in the map, at every
 // write from then on, so nothing the app saved afterwards reached the file (Lemana PRO: the InAppStory SDK puts a value under
-// a null key). Everything else is the original's.
+// a null key). And the file is written outside the lock the getters take (save).
+//
+// And a private commit that changes nothing writes nothing, as Android's (changesMade), and the file is written through a buffer of
+// its own, its escapes made as it goes: every line was a few strings joined and replaced, VK's 112 KB file a megabyte of
+// garbage at each of its commits, some twenty a second while its music played -- a collection every few seconds, and
+// ExoPlayer's track ran dry in each. How often a file is written is said every 10 s it was written often ("preferences:").
+// Everything else is the original's.
 package android.content;
 
 import java.io.*;
@@ -91,14 +97,12 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         pending.overlay(map);
     }
 
-    private static String esc(String s) { return s.replace("\\", "\\\\").replace("\n", "\\n"); }
     private static String unesc(String s) {
         StringBuilder b = new StringBuilder();
         for (int i = 0; i < s.length(); i++) { char c = s.charAt(i); if (c == '\\' && i + 1 < s.length()) { char n = s.charAt(++i); b.append(n == 'n' ? '\n' : n); } else b.append(c); }
         return b.toString();
     }
-    /* A null key, which Android keeps (its map holds it and the XML has an entry with no name): a backslash and a zero,
-       which no written key is -- esc doubles a key's own backslashes. */
+    /* A null key, which Android keeps: a backslash and a zero, which no escaped key is. */
     private static final String NULL_KEY = "\\0";
     private File written() { return new File(file.getPath() + ".new"); }
     private void load() {
@@ -227,7 +231,6 @@ public final class MeglerSharedPreferences implements SharedPreferences {
             }
         }
     }
-
     private boolean replace(File next, HashMap<String, Object> snapshot) {
         File parent = file.getParentFile();
         if (parent != null) parent.mkdirs();
@@ -238,24 +241,68 @@ public final class MeglerSharedPreferences implements SharedPreferences {
         next.delete();
         return false;
     }
-    private boolean write(File to, HashMap<String, Object> snapshot) {
-        try (FileOutputStream out = new FileOutputStream(to); Writer w = new OutputStreamWriter(out, "UTF-8")) {
-            for (Map.Entry<String, Object> e : snapshot.entrySet()) {
-                Object v = e.getValue(); String k = e.getKey() == null ? NULL_KEY : esc(e.getKey()).replace(" ", "\\ ");
-                if (v instanceof String) w.write("s " + k + " " + esc((String) v) + "\n");
-                else if (v instanceof Integer) w.write("i " + k + " " + v + "\n");
-                else if (v instanceof Long) w.write("l " + k + " " + v + "\n");
-                else if (v instanceof Float) w.write("f " + k + " " + v + "\n");
-                else if (v instanceof Boolean) w.write("b " + k + " " + v + "\n");
-                else if (v instanceof Set) { StringBuilder b = new StringBuilder(); for (Object o : (Set<?>) v) b.append(esc(String.valueOf(o))).append('\u0001'); w.write("S " + k + " " + b + "\n"); }
+    /* The lines as they go, escaped through a buffer without allocating a string per line. */
+    private static final class Lines {
+        private final Writer w;
+        private final char[] buf = new char[8192];
+        private int at;
+        private long chars;
+        Lines(Writer w) { this.w = w; }
+        void put(char c) throws IOException { if (at == buf.length) flush(); buf[at++] = c; }
+        void put(String s) throws IOException { for (int i = 0, n = s.length(); i < n; i++) put(s.charAt(i)); }
+        /* Escape backslashes and newlines, and spaces in keys. */
+        void esc(String s, boolean key) throws IOException {
+            for (int i = 0, n = s.length(); i < n; i++) {
+                char c = s.charAt(i);
+                if (c == '\\') { put('\\'); put('\\'); }
+                else if (c == '\n') { put('\\'); put('n'); }
+                else if (c == ' ' && key) { put('\\'); put(' '); }
+                else put(c);
             }
+        }
+        void flush() throws IOException { chars += at; w.write(buf, 0, at); at = 0; }
+    }
+    private boolean write(File to, HashMap<String, Object> map) {
+        try (FileOutputStream out = new FileOutputStream(to); Writer w = new OutputStreamWriter(out, "UTF-8")) {
+            Lines l = new Lines(w);
+            for (Map.Entry<String, Object> e : map.entrySet()) {
+                Object v = e.getValue();
+                char t = v instanceof String ? 's' : v instanceof Integer ? 'i' : v instanceof Long ? 'l' : v instanceof Float ? 'f' : v instanceof Boolean ? 'b' : v instanceof Set ? 'S' : 0;
+                if (t == 0) continue;
+                l.put(t);
+                l.put(' ');
+                if (e.getKey() == null) l.put(NULL_KEY); else l.esc(e.getKey(), true);
+                l.put(' ');
+                if (t == 's') l.esc((String) v, false);
+                else if (t == 'S') { for (Object o : (Set<?>) v) { l.esc(String.valueOf(o), false); l.put('\u0001'); } }
+                else l.put(String.valueOf(v));
+                l.put('\n');
+            }
+            l.flush();
             w.flush();
             out.getFD().sync();
+            said(l.chars);
             return true;
         } catch (IOException e) {
             android.util.Log.w("Megler", "Could not write preferences " + file.getName(), e);
             return false;
         }
+    }
+    /* How often the file is written: said every 10 s in which it was written 20 times or more. */
+    private long saidAt, saidChars;
+    private int saidWrites, saidUnchanged;
+    private synchronized void said(long chars) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (saidAt == 0) saidAt = now;
+        saidWrites++;
+        saidChars += chars;
+        if (now - saidAt < 10000) return;
+        if (saidWrites >= 20)
+            android.util.Log.i("Megler", "preferences: " + file.getName() + " written " + saidWrites + " times in " + (now - saidAt) / 1000 + " s, "
+                + saidChars / saidWrites / 1024 + " KB each; " + saidUnchanged + " commits changed nothing in memory");
+        saidAt = now;
+        saidWrites = saidUnchanged = 0;
+        saidChars = 0;
     }
     public synchronized Map<String, ?> getAll() { refresh(); return new HashMap<>(map); }
     public synchronized String getString(String k, String d) { refresh(); Object v = map.get(k); return v instanceof String ? (String) v : d; }
@@ -287,6 +334,7 @@ public final class MeglerSharedPreferences implements SharedPreferences {
             }
             if (!shared && (cleared || !changed.isEmpty())) generation++;
             if (shared) pending.append(clear, removes, puts);
+            if (!cleared && changed.isEmpty()) saidUnchanged++;
         }
         return changed;
     }

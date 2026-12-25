@@ -121,7 +121,7 @@ int main(int argc, char **argv)
         const QByteArray shared = fingerprint();
         settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("none"));
         settings.sync();
-        if (local.isEmpty() || shared.isEmpty() || local == shared || fingerprint() != local) return 1;
+        if (local.isEmpty() || shared.isEmpty() || local != shared || fingerprint() != local) return 1;
         return write(root.filePath(QStringLiteral("fingerprint.txt")), local + '\n') ? 0 : 1;
     }
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
@@ -217,6 +217,7 @@ int main(int argc, char **argv)
     if (contents.contains("private data must stay private") ||
         contents.contains("runtime content") ||
         contents.contains("/android-runtime/") ||
+        contents.contains("ru.androidcompatibilitylayer.runtime-abi") ||
         !contents.contains(QByteArray("\"sharedRuntimeAbi\":\"") + STANDALONE_RUNTIME_ABI + "\"") ||
         !contents.contains("translation catalog content") ||
         !contents.contains("\"standaloneSnapshots\":true") ||

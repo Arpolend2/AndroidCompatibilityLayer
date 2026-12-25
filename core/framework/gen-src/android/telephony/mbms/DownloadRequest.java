@@ -4,7 +4,7 @@ package android.telephony.mbms;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class DownloadRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.mbms.DownloadRequest.class);
     public static final int MAX_APP_INTENT_SIZE = 50000;
     public static final int MAX_DESTINATION_URI_SIZE = 50000;
     public static int getMaxAppIntentSize() { return 0; }
@@ -18,7 +18,7 @@ public final class DownloadRequest implements android.os.Parcelable {
     public int getSubscriptionId() { return (meglerProps.get("SubscriptionId") instanceof Integer ? (Integer) meglerProps.get("SubscriptionId") : 0); }
     public int getVersion() { return (meglerProps.get("Version") instanceof Integer ? (Integer) meglerProps.get("Version") : 0); }
     public byte[] toByteArray() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected DownloadRequest() {}
     public static class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -1,0 +1,115 @@
+From 56131704fc12fb95b9be76bf3d55b744eff31048 Mon Sep 17 00:00:00 2001
+From: anon <>
+Date: Fri, 27 Nov 2026 21:49:14 +0700
+Subject: [PATCH] wgl: private heap: also override _msize/_expand/_recalloc
+
+UCRT 10.0.16299 align.obj (_aligned_malloc/_aligned_realloc) calls the
+public malloc/free and also _msize/_expand on the same block, and
+recalloc.obj calls _msize. With the private heap on, UCRT's _msize/_expand
+ran HeapSize/HeapReAlloc on the process heap with a private-heap pointer,
+corrupting it (0xC0000374 in Asphalt 9 while linking programs:
+prog_parameter uses align_realloc). Define _msize, _expand and _recalloc
+here, tag-aware, and stop referencing _msize_base so msize.obj, expand.obj
+and recalloc.obj are not pulled in.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/gallium/targets/wgl/wgl_heap_count.c | 61 ++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/targets/wgl/wgl_heap_count.c b/src/gallium/targets/wgl/wgl_heap_count.c
+index dcf9c49..ca563b3 100644
+--- a/src/gallium/targets/wgl/wgl_heap_count.c
++++ b/src/gallium/targets/wgl/wgl_heap_count.c
+@@ -16,9 +16,15 @@
+  *    nen khong tranh khoa heap voi cac thread cua game. Moi khoi co header
+  *    8 byte (magic ^ dia chi) de free/realloc nhan ra khoi cua ta; khoi
+  *    khong co magic (do UCRT cap: _dupenv_s, ...) di qua _free_base /
+- *    _realloc_base nhu cu. UCRT khong tu free con tro cua nguoi dung (Mesa
+- *    khong dung _msize/_recalloc/_expand). _aligned_malloc van o heap UCRT
+- *    (UCRT goi thang _malloc_base, cap/giai phong khep kin).
++ *    _realloc_base nhu cu.
++ *    UCRT 16299: align.obj (_aligned_malloc/_aligned_realloc) goi malloc/free
++ *    VA _msize/_expand theo ten cong khai; recalloc.obj goi _msize. Neu de
++ *    _msize/_expand cua UCRT chay tren khoi heap rieng -> HeapSize/HeapReAlloc
++ *    tren heap process voi con tro la -> 0xC0000374 (Asphalt 9, link program:
++ *    prog_parameter dung align_realloc). Vi vay file nay dinh nghia ca _msize,
++ *    _expand, _recalloc; khong tham chieu _msize_base/_expand_base de
++ *    msize.obj/expand.obj/recalloc.obj khong bi keo vao (trung symbol).
++ *    Khoi khong co magic: heap UCRT = GetProcessHeap() (Win10 UCRT).
+  *
+  * 2. Dem byte (FD_MESA_MALLOC_STATS=1; mac dinh tat vi ton HeapSize + atomic
+  *    moi lan cap phat).
+@@ -34,7 +40,6 @@ void *__cdecl _malloc_base(size_t size);
+ void *__cdecl _calloc_base(size_t count, size_t size);
+ void *__cdecl _realloc_base(void *block, size_t size);
+ void __cdecl _free_base(void *block);
+-size_t __cdecl _msize_base(void *block);
+ 
+ static volatile LONG64 heap_bytes;
+ static volatile LONG heap_blocks;
+@@ -128,7 +133,7 @@ static inline size_t
+ blk_size(void *user, bool priv)
+ {
+    return priv ? HeapSize(priv_heap, 0, (char *)user - HDR) - HDR
+-               : _msize_base(user);
++               : HeapSize(GetProcessHeap(), 0, user);
+ }
+ 
+ /* ---- dem ---- */
+@@ -233,6 +238,52 @@ realloc(void *block, size_t size)
+    return p;
+ }
+ 
++size_t __cdecl
++_msize(void *block)
++{
++   if (!block)
++      return (size_t)-1;
++   return blk_size(block, (mode_get() & M_PRIVATE) && priv_owns(block));
++}
++
++/* Doi kich thuoc tai cho; NULL neu khong duoc (khoi giu nguyen). */
++void *__cdecl
++_expand(void *block, size_t size)
++{
++   if (!block)
++      return NULL;
++   LONG m = mode_get();
++   bool priv = (m & M_PRIVATE) && priv_owns(block);
++   size_t old = (m & M_STATS) ? blk_size(block, priv) : 0;
++   void *r;
++   if (priv) {
++      if (size > SIZE_MAX - HDR)
++         return NULL;
++      r = HeapReAlloc(priv_heap, HEAP_REALLOC_IN_PLACE_ONLY,
++                      (char *)block - HDR, size + HDR) ? block : NULL;
++   } else {
++      r = HeapReAlloc(GetProcessHeap(), HEAP_REALLOC_IN_PLACE_ONLY, block,
++                      size ? size : 1);
++   }
++   if (r && (m & M_STATS))
++      InterlockedExchangeAdd64(&heap_bytes,
++                               (LONG64)blk_size(r, priv) - (LONG64)old);
++   return r;
++}
++
++void *__cdecl
++_recalloc(void *block, size_t count, size_t size)
++{
++   if (size && count > SIZE_MAX / size)
++      return NULL;
++   size_t n = count * size;
++   size_t old = block ? _msize(block) : 0;
++   void *p = realloc(block, n);
++   if (p && n > old)
++      memset((char *)p + old, 0, n - old);
++   return p;
++}
++
+ char *__cdecl
+ _strdup(const char *s)
+ {
+-- 
+2.35.1.windows.2
+

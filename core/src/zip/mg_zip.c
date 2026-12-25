@@ -217,10 +217,16 @@ bool mg_zip_read_into(const mg_zip *z, const mg_zip_entry *e, u8 *out, size_t si
         return mg_zip_pread(z, src, out, size);
     }
     if (e->method == 8) {
-        /* Inflated a piece of the file at a time: the compressed bytes are never all in memory. */
+        /*
+         * Inflated a piece of the file at a time: the compressed bytes are never all in memory. The piece no larger than
+         * the file's compressed bytes: an app's resources are thousands of files of a few kilobytes, and a 256 KB buffer
+         * each time was a mapping made and given back for every one (QNX's malloc maps a block that large; AIDA64 spent
+         * seconds on it opening a page). (Not on the stack: the threads that read may have little of it.)
+         */
         enum { PIECE = 256 * 1024 };
         z_stream s;
-        u8 *in = (u8 *)malloc(PIECE);
+        size_t piece = e->csize < PIECE ? (size_t)(e->csize ? e->csize : 1) : PIECE;
+        u8 *in = (u8 *)malloc(piece);
         u64 left = e->csize;
         int r = Z_OK;
         if (!in) return false;
@@ -232,7 +238,7 @@ bool mg_zip_read_into(const mg_zip *z, const mg_zip_entry *e, u8 *out, size_t si
         s.next_out = out;
         s.avail_out = (uInt)size;
         while (r == Z_OK) {
-            size_t n = (size_t)(left > PIECE ? PIECE : left);
+            size_t n = (size_t)(left > piece ? piece : left);
             if (!n || !mg_zip_pread(z, src, in, n)) break;
             src += n;
             left -= n;

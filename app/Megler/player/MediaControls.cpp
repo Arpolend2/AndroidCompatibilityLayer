@@ -3,6 +3,8 @@
 #include "player/MediaControls.h"
 
 #include "player/Session.h"
+#include "shell/Files.h"
+#include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
 
@@ -27,15 +29,21 @@ constexpr long long ACTION_STOP = 1, ACTION_REWIND = 8, ACTION_SKIP_TO_PREVIOUS 
                     ACTION_FAST_FORWARD = 64;
 
 // Only the UI thread touches the controls; other threads post to it (onUi).
-SystemMediaTransportControls gControls{nullptr};
+SystemMediaTransportControls gControls{nullptr};     // the app's, those below that are in use
+SystemMediaTransportControls gViewControls{nullptr}; // the window's (GetForCurrentView)
+SystemMediaTransportControls gPlayerControls{nullptr}; // Windows.Media's player's own, while it plays the app's sound
+bool gViewOnly = false;                              // the flag smtc-view
 event_token gPressed{};
 MediaPlaybackStatus gShown = MediaPlaybackStatus::Closed;
 bool gSessionSaid = false; // the app's media session has said its state: the sound alone no longer decides
+long long gActions = 0;    // the buttons it last said it takes (PlaybackState's ACTION_* bits)
 int gHeardFor = 0, gSilentFor = 0; // milliseconds, counted by heard()
 
-std::mutex gMutex; // the two below, read by other threads
+std::mutex gMutex; // the four below, read by other threads
 CoreDispatcher gDispatcher{nullptr};
 unsigned gGeneration = 0; // goes up at every start and stop: what was posted before is dropped after
+SystemMediaTransportControls gPlayerSaid{nullptr}; // the player's controls as AudioHost last said them (usePlayerControls)
+std::string gDescribed = "off";                     // describe()'s answer, kept by the UI thread
 
 /// Runs `f` on the UI thread, unless the controls have been stopped or started again by then.
 void onUi(std::function<void()> f) {
@@ -71,6 +79,14 @@ const char* statusName(MediaPlaybackStatus s) {
     }
 }
 
+/// UI thread: describe()'s answer, after a change of the controls or of what they show.
+void described() {
+    std::string text = !gControls ? std::string("off")
+                                  : std::string(gControls == gPlayerControls ? "the player's own" : "the window's") + ", " + statusName(gShown);
+    std::lock_guard<std::mutex> lock(gMutex);
+    gDescribed = text;
+}
+
 void show(MediaPlaybackStatus status, const char* why) {
     if (!gControls || status == gShown) return;
     try {
@@ -79,9 +95,11 @@ void show(MediaPlaybackStatus status, const char* why) {
         // (Taken as shown all the same: asked again at every poll, it would fail at every poll.)
         shellLog::write(format("media controls: %s refused (0x%08X, %s)", statusName(status), unsigned(e.code().value), why));
         gShown = status;
+        described();
         return;
     }
     gShown = status;
+    described();
     shellLog::write(format("media controls: %s (%s)", statusName(status), why));
 }
 
@@ -104,19 +122,100 @@ void onButton(SystemMediaTransportControls const&, SystemMediaTransportControlsB
     megler_key(key, false);
 }
 
+// What the controls were told last, on the UI thread: the same again is not told, and the same picture is not made a PNG again.
+// Spotify's metadata came many times a second as it played, each with its picture, and each was encoded and shown anew (652).
+std::string gToldTitle, gToldArtist, gToldAlbum;
+uint64_t gToldArt = 0; // FNV-1a of the picture's pixels and size, 0 for none
+bool gTold = false;
+// The picture as a PNG, kept for controls taken later (a stream cloned for each: CloneStream).
+winrt::Windows::Storage::Streams::InMemoryRandomAccessStream gArt{nullptr};
+
+void setButtons(SystemMediaTransportControls const& c) {
+    c.IsStopEnabled((gActions & ACTION_STOP) != 0);
+    c.IsNextEnabled((gActions & ACTION_SKIP_TO_NEXT) != 0);
+    c.IsPreviousEnabled((gActions & ACTION_SKIP_TO_PREVIOUS) != 0);
+    c.IsFastForwardEnabled((gActions & ACTION_FAST_FORWARD) != 0);
+    c.IsRewindEnabled((gActions & ACTION_REWIND) != 0);
+}
+
+/// UI thread: these controls become the app's, told everything the app's ones were.
+void take(SystemMediaTransportControls const& c) {
+    c.IsEnabled(true);
+    c.IsPlayEnabled(true);
+    c.IsPauseEnabled(true);
+    setButtons(c);
+    gPressed = c.ButtonPressed(&onButton);
+    gControls = c;
+    auto updater = c.DisplayUpdater();
+    // (A type, even with nothing else said: Windows then handles the sound as media.)
+    updater.Type(MediaPlaybackType::Music);
+    if (gTold) {
+        updater.MusicProperties().Title(hs(gToldTitle));
+        updater.MusicProperties().Artist(hs(gToldArtist));
+        updater.MusicProperties().AlbumTitle(hs(gToldAlbum));
+        if (gArt) updater.Thumbnail(winrt::Windows::Storage::Streams::RandomAccessStreamReference::CreateFromStream(gArt.CloneStream()));
+    }
+    updater.Update();
+    if (gShown != MediaPlaybackStatus::Closed) c.PlaybackStatus(gShown);
+}
+
+/// UI thread: these controls are the app's no longer (the switch to others, the app's end).
+void letGo(SystemMediaTransportControls const& c) {
+    try {
+        if (gPressed) c.ButtonPressed(gPressed);
+        c.PlaybackStatus(MediaPlaybackStatus::Closed);
+        c.DisplayUpdater().ClearAll();
+        c.DisplayUpdater().Update();
+        c.IsEnabled(false);
+    } catch (winrt::hresult_error const& e) {
+        shellLog::write(format("media controls: not all let go of (0x%08X)", unsigned(e.code().value)));
+    }
+    gPressed = {};
+}
+
+/// UI thread: the controls the app's are to be now -- the player's, where it has said them and the flag does not keep the
+/// window's -- taken over if they are not already.
+void choose() {
+    SystemMediaTransportControls player{nullptr};
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        player = gPlayerSaid;
+    }
+    if (gViewOnly) player = nullptr;
+    const SystemMediaTransportControls wanted = player ? player : gViewControls;
+    if (!wanted || wanted == gControls) return;
+    if (gControls) letGo(gControls);
+    gPlayerControls = player;
+    try {
+        take(wanted);
+    } catch (winrt::hresult_error const& e) {
+        shellLog::write(format("media controls: %s refused (0x%08X): the window's are kept", player ? "the player's own" : "the window's",
+                               unsigned(e.code().value)));
+        gPlayerControls = nullptr;
+        if (wanted != gViewControls && gViewControls) {
+            try {
+                take(gViewControls);
+            } catch (winrt::hresult_error const&) {
+            }
+        }
+    }
+    described();
+    shellLog::write(gControls == gPlayerControls ? "media controls: the player's own (MediaPlayer.SystemMediaTransportControls), the window's off"
+                                                 : "media controls: the window's (GetForCurrentView)");
+}
+
 // MARK: The app's media session
 
 void stateThunk(void*, int state, long long actions) {
-    // A media app's sound goes through Windows.Media's player once its session plays (player/AudioHost.h).
-    if (state != STATE_NONE && state != STATE_ERROR && state != STATE_STOPPED && state != STATE_PAUSED)
-        if (const auto audio = session::audio()) audio->mediaSessionPlays();
-    onUi([state, actions] {
+    // A media app's sound goes through Windows.Media's player once its session plays, and in the background its output is
+    // kept for as long as the session says so, heard or not, and for five minutes of its pause (player/AudioHost.h).
+    const bool plays = state != STATE_NONE && state != STATE_ERROR && state != STATE_STOPPED && state != STATE_PAUSED;
+    if (const auto audio = session::audio()) audio->mediaSession(plays, state == STATE_PAUSED);
+    onUi([state, actions, plays] {
+        session::setMediaPlays(plays);
         gSessionSaid = state != STATE_NONE;
-        gControls.IsStopEnabled((actions & ACTION_STOP) != 0);
-        gControls.IsNextEnabled((actions & ACTION_SKIP_TO_NEXT) != 0);
-        gControls.IsPreviousEnabled((actions & ACTION_SKIP_TO_PREVIOUS) != 0);
-        gControls.IsFastForwardEnabled((actions & ACTION_FAST_FORWARD) != 0);
-        gControls.IsRewindEnabled((actions & ACTION_REWIND) != 0);
+        gActions = actions;
+        setButtons(gControls);
         // (Play and pause stay on whatever the app says: Windows keeps the sound going in the background only so.)
         const MediaPlaybackStatus status = state == STATE_NONE || state == STATE_ERROR ? MediaPlaybackStatus::Closed
                                            : state == STATE_STOPPED                   ? MediaPlaybackStatus::Stopped
@@ -154,19 +253,14 @@ fire_and_forget showArt(std::vector<uint32_t> argb, int width, int height) {
     if (!gControls) co_return;
     try {
         stream.Seek(0);
+        gArt = stream;
         auto updater = gControls.DisplayUpdater();
-        updater.Thumbnail(RandomAccessStreamReference::CreateFromStream(stream));
+        updater.Thumbnail(RandomAccessStreamReference::CreateFromStream(stream.CloneStream()));
         updater.Update();
     } catch (winrt::hresult_error const& e) {
         shellLog::write(format("media controls: the art was not taken (0x%08X)", unsigned(e.code().value)));
     }
 }
-
-// What the controls were told last, on the UI thread: the same again is not told, and the same picture is not made a PNG again.
-// Spotify's metadata came many times a second as it played, each with its picture, and each was encoded and shown anew (652).
-std::string gToldTitle, gToldArtist, gToldAlbum;
-uint64_t gToldArt = 0; // FNV-1a of the picture's pixels and size, 0 for none
-bool gTold = false;
 
 void metadataThunk(void*, const char* title, const char* artist, const char* album, const uint32_t* art, int width, int height) {
     std::string t = title ? title : "", a = artist ? artist : "", al = album ? album : "";
@@ -197,7 +291,10 @@ void metadataThunk(void*, const char* title, const char* artist, const char* alb
         updater.MusicProperties().Title(hs(t));
         updater.MusicProperties().Artist(hs(a));
         updater.MusicProperties().AlbumTitle(hs(al));
-        if (newArt && pixels.empty()) updater.Thumbnail(nullptr);
+        if (newArt && pixels.empty()) {
+            updater.Thumbnail(nullptr);
+            gArt = nullptr;
+        }
         updater.Update();
         shellLog::write("media controls: now \"" + t + "\"" + (a.empty() ? std::string() : " by " + a) +
                         (pixels.empty() ? std::string() : format(", with a picture of %dx%d", width, height)));
@@ -215,28 +312,26 @@ void metadataThunk(void*, const char* title, const char* artist, const char* alb
 void start() {
     if (gControls) return;
     try {
-        gControls = SystemMediaTransportControls::GetForCurrentView();
+        gViewControls = SystemMediaTransportControls::GetForCurrentView();
     } catch (winrt::hresult_error const& e) {
         shellLog::write(format("media controls: not there (0x%08X); the app's sound stops in the background", unsigned(e.code().value)));
         return;
     }
+    gViewOnly = files::exists(platform::localStateDirectory() + L"\\flags\\smtc-view");
+    if (gViewOnly) shellLog::write("flag: smtc-view is on: the window's media controls are the app's, whatever plays its sound");
+    gTold = false; // (a session's controls start with nothing told)
+    gArt = nullptr;
+    gShown = MediaPlaybackStatus::Closed;
+    gSessionSaid = false;
+    gActions = 0;
+    gHeardFor = gSilentFor = 0;
     try {
         {
             std::lock_guard<std::mutex> lock(gMutex);
             gDispatcher = winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread().Dispatcher();
             ++gGeneration;
         }
-        gTold = false; // (a session's controls start with nothing told)
-        gControls.IsEnabled(true);
-        gControls.IsPlayEnabled(true);
-        gControls.IsPauseEnabled(true);
-        gControls.IsStopEnabled(false);
-        gControls.IsNextEnabled(false);
-        gControls.IsPreviousEnabled(false);
-        // (A type, even with nothing else said: Windows then handles the sound as media.)
-        gControls.DisplayUpdater().Type(MediaPlaybackType::Music);
-        gControls.DisplayUpdater().Update();
-        gPressed = gControls.ButtonPressed(&onButton);
+        take(gViewControls);
     } catch (winrt::hresult_error const& e) {
         shellLog::write(format("media controls: refused (0x%08X %s); the app's sound stops in the background", unsigned(e.code().value),
                                narrow(e.message()).c_str()));
@@ -246,17 +341,17 @@ void start() {
             ++gGeneration;
         }
         try {
-            if (gPressed) gControls.ButtonPressed(gPressed);
+            if (gPressed) gViewControls.ButtonPressed(gPressed);
         } catch (winrt::hresult_error const&) {
         }
         gPressed = {};
-        gControls = nullptr;
+        gControls = gViewControls = gPlayerControls = nullptr;
         return;
     }
-    gShown = MediaPlaybackStatus::Closed;
-    gSessionSaid = false;
-    gHeardFor = gSilentFor = 0;
+    described();
     shellLog::write("media controls: on, for the app's sound in the background");
+    // (A player made before the controls were on: its own are taken now.)
+    choose();
 }
 
 void stop() {
@@ -267,18 +362,25 @@ void stop() {
         ++gGeneration;
     }
     gTold = false;
-    try {
-        gControls.ButtonPressed(gPressed);
-        gControls.PlaybackStatus(MediaPlaybackStatus::Closed);
-        gControls.DisplayUpdater().ClearAll();
-        gControls.DisplayUpdater().Update();
-        gControls.IsEnabled(false);
-    } catch (winrt::hresult_error const& e) {
-        shellLog::write(format("media controls: not all let go of (0x%08X)", unsigned(e.code().value)));
-    }
-    gPressed = {};
-    gControls = nullptr;
+    gArt = nullptr;
+    letGo(gControls);
+    gControls = gViewControls = gPlayerControls = nullptr;
+    described();
     shellLog::write("media controls: off");
+}
+
+void usePlayerControls(SystemMediaTransportControls const& controls) {
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        gPlayerSaid = controls;
+    }
+    // (The UI thread takes the latest said: a player made again after another went goes from one player's to the next's.)
+    onUi([] { choose(); });
+}
+
+std::string describe() {
+    std::lock_guard<std::mutex> lock(gMutex);
+    return gDescribed;
 }
 
 void heard(bool audible) {

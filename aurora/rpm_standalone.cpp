@@ -158,7 +158,7 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
          package.toUtf8(), label.toUtf8(),
          abi.toUtf8(), RuntimeSettings::selectedLocale().toUtf8(), RuntimeSettings::theme().toUtf8(),
          RuntimeSettings::location().toUtf8(), QJsonDocument(QJsonArray::fromStringList(denied)).toJson(QJsonDocument::Compact),
-         QSettings().value(QStringLiteral("googleServices/provider"), QStringLiteral("none")).toString().toUtf8(),
+         QByteArray("microg"),
          QByteArray(fileDiagnostics ? "1" : "0"), QByteArray(RuntimeSettings::androidUiOnly() ? "android-ui" : "native-ui")})
         hashValue(&hash, value);
     QByteArray image;

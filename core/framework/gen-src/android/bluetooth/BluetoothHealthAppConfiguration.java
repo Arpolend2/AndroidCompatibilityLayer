@@ -4,11 +4,11 @@ package android.bluetooth;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BluetoothHealthAppConfiguration implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothHealthAppConfiguration.class);
     public int describeContents() { return 0; }
     public int getDataType() { return (meglerProps.get("DataType") instanceof Integer ? (Integer) meglerProps.get("DataType") : 0); }
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public int getRole() { return (meglerProps.get("Role") instanceof Integer ? (Integer) meglerProps.get("Role") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected BluetoothHealthAppConfiguration() {}
 }

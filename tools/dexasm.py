@@ -1527,6 +1527,47 @@ class Dex:
     def class_def(self, i):
         return struct.unpack_from('<IIIIIIII', self.b, self.c_off + 32 * i)
 
+    def static_values(self, off):
+        """A class's initial static values (its encoded_array), as the listing writes them after '=': a number, true or
+        false, a string in quotes, null; None for a value of a kind smali here does not write (a type, an enum...)."""
+        if not off:
+            return []
+        n, o = self.uleb(off)
+        out = []
+        for _ in range(n):
+            head = self.b[o]
+            o += 1
+            kind, arg = head & 0x1f, head >> 5
+            size = arg + 1
+            raw = int.from_bytes(self.b[o:o + size], 'little') if kind not in (0x1e, 0x1f) else 0
+            if kind in (0x1e, 0x1f):
+                size = 0
+            if kind == 0x1f:
+                out.append('true' if arg else 'false')
+            elif kind == 0x1e:
+                out.append('null')
+            elif kind in (0x00, 0x02, 0x04, 0x06):
+                bits = size * 8
+                v = raw - (1 << bits) if raw >> (bits - 1) & 1 else raw
+                out.append(str(v) + ('L' if kind == 0x06 else ''))
+            elif kind == 0x03:
+                out.append(str(raw))
+            elif kind in (0x10, 0x11):
+                # (stored right-aligned to the high bytes: zero-extended to the right, as the bits of a float or double)
+                width = 4 if kind == 0x10 else 8
+                bits = raw << (8 * (width - size))
+                v = struct.unpack('<f' if width == 4 else '<d', bits.to_bytes(width, 'little'))[0]
+                if v != v or v in (float('inf'), float('-inf')):
+                    out.append(None)  # (the assembler writes no NaN or infinity)
+                else:
+                    out.append(repr(v) + ('f' if width == 4 else ''))
+            elif kind == 0x17:
+                out.append('"%s"' % self.string(raw).encode('unicode_escape').decode('ascii').replace('"', '\\"'))
+            else:
+                out.append(None)
+            o += size
+        return out
+
     def class_data(self, off):
         """([static fields], [instance fields], [direct methods], [virtual methods]) as (index, flags[, code offset])."""
         if not off:
@@ -1819,7 +1860,26 @@ def _operand_text(d, op, o, pc):
     return ', '.join(parts)
 
 
-def dump_dex(b, want_code, only):
+def _payload_smali(units, pc, user):
+    """A data payload written out whole, as smali reads it back (a switch's targets by the labels :L<offset> of the
+    listing, from the switch instruction `user` that uses it)."""
+    w = units[pc]
+    s32 = lambda i: _s(units[i] | units[i + 1] << 16, 32)
+    if w == 0x0100:
+        n, first = units[pc + 1], s32(pc + 2)
+        return ['.packed-switch %d' % first] + [':L%d' % (user + s32(pc + 4 + 2 * i)) for i in range(n)] + ['.end packed-switch']
+    if w == 0x0200:
+        n = units[pc + 1]
+        keys = [s32(pc + 2 + 2 * i) for i in range(n)]
+        return ['.sparse-switch'] + ['%d -> :L%d' % (k, user + s32(pc + 2 + 2 * n + 2 * i)) for i, k in enumerate(keys)] + ['.end sparse-switch']
+    width, count = units[pc + 1], units[pc + 2] | units[pc + 3] << 16
+    data = struct.pack('<%dH' % (len(units[pc + 4:pc + 4 + (width * count + 1) // 2])), *units[pc + 4:pc + 4 + (width * count + 1) // 2])
+    values = [int.from_bytes(data[i * width:(i + 1) * width], 'little', signed=True) for i in range(count)]
+    return ['.array-data %d' % width] + [' '.join(str(v) for v in values[i:i + 16]) for i in range(0, count, 16)] + ['.end array-data']
+
+
+def dump_dex(b, want_code, only, full=False):
+    """The listing; with `full`, a payload written out whole as smali (tools/android9-art/boot-classes.py reads it back)."""
     d = Dex(b)
     for i in range(d.nc):
         cls, flags, sup, ifaces, source, annos, cdata, statics = d.class_def(i)
@@ -1832,17 +1892,27 @@ def dump_dex(b, want_code, only):
         for t in d.type_list(ifaces):
             print('.implements %s' % d.type(t))
         sf, inf, dm, vm = d.class_data(cdata)
-        for fi, fl in sf + inf:
+        values = d.static_values(statics)
+        for k, (fi, fl) in enumerate(sf + inf):
             _, t, n = d.field(fi)
-            print('.field %s %s:%s' % (_flag_words(fl, False), d.string(n), d.type(t)))
+            v = values[k] if k < len(sf) and k < len(values) else ''
+            if v is None:
+                v = ' = ?unsupported'
+            elif v:
+                v = ' = ' + v
+            print('.field %s %s:%s%s' % (_flag_words(fl, False), d.string(n), d.type(t), v))
         for mi, fl, coff in dm + vm:
             _, p, n = d.method(mi)
             print('.method %s %s%s' % (_flag_words(fl, True), d.string(n), d.proto_text(p)))
             if coff and want_code:
                 regs, ins, outs, debug, units, tries = d.code(coff)
                 print('    .registers %d    # ins %d, outs %d, %d code units' % (regs, ins, outs, len(units)))
+                users = {pc + o['off']: pc for pc, op, o, n, payload in walk_code(units)
+                         if not payload and op is not None and op.name in ('packed-switch', 'sparse-switch', 'fill-array-data')}
                 for pc, op, o, n, payload in walk_code(units):
-                    if payload:
+                    if payload and full:
+                        print('    %5d: %s' % (pc, '\n           '.join(_payload_smali(units, pc, users.get(pc, pc)))))
+                    elif payload:
                         print('    %5d: %s' % (pc, {0x0100: '.packed-switch', 0x0200: '.sparse-switch', 0x0300: '.array-data'}[units[pc]]),
                               ' '.join('%04x' % u for u in units[pc + 1:pc + min(n, 12)]))
                     elif op is None:

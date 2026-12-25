@@ -4,11 +4,11 @@ package android.adservices.adselection;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PerBuyerDecisionLogic implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.adselection.PerBuyerDecisionLogic.class);
     public static android.adservices.adselection.PerBuyerDecisionLogic EMPTY;
     public PerBuyerDecisionLogic(java.util.Map p0) {}
     public int describeContents() { return 0; }
     public java.util.Map getPerBuyerLogicMap() { return (meglerProps.get("PerBuyerLogicMap") != null ? (java.util.Map) meglerProps.get("PerBuyerLogicMap") : new java.util.HashMap()); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PerBuyerDecisionLogic() { this((java.util.Map) null); }
 }

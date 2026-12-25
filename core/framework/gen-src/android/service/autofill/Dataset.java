@@ -4,7 +4,7 @@ package android.service.autofill;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class Dataset implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.Dataset.class);
     public static final int PICK_REASON_NO_PCC = 1;
     public static final int PICK_REASON_PCC_DETECTION_ONLY = 4;
     public static final int PICK_REASON_PCC_DETECTION_PREFERRED_WITH_PROVIDER = 5;
@@ -30,7 +30,7 @@ public final class Dataset implements android.os.Parcelable {
     public boolean isEmpty() { return (meglerProps.get("Empty") instanceof Boolean ? (Boolean) meglerProps.get("Empty") : false); }
     public void setCredentialFillInIntent(android.content.Intent p0) { meglerProps.put("CredentialFillInIntent", p0); }
     public void setEligibleReasonReason(int p0) { meglerProps.put("EligibleReasonReason", Integer.valueOf(p0)); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     Dataset() { this((android.service.autofill.Dataset) null, (java.util.ArrayList) null); }
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -60,11 +60,11 @@ public final class Dataset implements android.os.Parcelable {
     }
     public static final class DatasetFieldFilter implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.service.autofill.Dataset.DatasetFieldFilter.class);
         public java.util.regex.Pattern pattern;
         public int describeContents() { return 0; }
         public java.util.regex.Pattern getPattern() { return (java.util.regex.Pattern) meglerProps.get("Pattern"); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected DatasetFieldFilter() {}
     }
 }

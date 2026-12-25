@@ -4,7 +4,7 @@ package android.bluetooth;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class BluetoothLeAudioCodecStatus implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.bluetooth.BluetoothLeAudioCodecStatus.class);
     public static final java.lang.String EXTRA_LE_AUDIO_CODEC_STATUS = "android.bluetooth.extra.LE_AUDIO_CODEC_STATUS";
     public BluetoothLeAudioCodecStatus(android.bluetooth.BluetoothLeAudioCodecConfig p0, android.bluetooth.BluetoothLeAudioCodecConfig p1, java.util.List p2, java.util.List p3, java.util.List p4, java.util.List p5) {}
     public int describeContents() { return 0; }
@@ -16,6 +16,6 @@ public final class BluetoothLeAudioCodecStatus implements android.os.Parcelable 
     public java.util.List getOutputCodecSelectableCapabilities() { return (meglerProps.get("OutputCodecSelectableCapabilities") != null ? (java.util.List) meglerProps.get("OutputCodecSelectableCapabilities") : new java.util.ArrayList()); }
     public boolean isInputCodecConfigSelectable(android.bluetooth.BluetoothLeAudioCodecConfig p0) { return false; }
     public boolean isOutputCodecConfigSelectable(android.bluetooth.BluetoothLeAudioCodecConfig p0) { return false; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     BluetoothLeAudioCodecStatus() { this((android.bluetooth.BluetoothLeAudioCodecConfig) null, (android.bluetooth.BluetoothLeAudioCodecConfig) null, (java.util.List) null, (java.util.List) null, (java.util.List) null, (java.util.List) null); }
 }

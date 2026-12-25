@@ -4,13 +4,13 @@ package android.credentials;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class GetCredentialRequest implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.credentials.GetCredentialRequest.class);
     public boolean alwaysSendAppInfoToProvider() { return false; }
     public int describeContents() { return 0; }
     public java.util.List getCredentialOptions() { return (meglerProps.get("CredentialOptions") != null ? (java.util.List) meglerProps.get("CredentialOptions") : new java.util.ArrayList()); }
     public android.os.Bundle getData() { return (android.os.Bundle) meglerProps.get("Data"); }
     public java.lang.String getOrigin() { return (java.lang.String) meglerProps.get("Origin"); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected GetCredentialRequest() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

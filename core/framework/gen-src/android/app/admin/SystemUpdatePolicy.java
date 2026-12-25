@@ -4,7 +4,7 @@ package android.app.admin;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class SystemUpdatePolicy implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.admin.SystemUpdatePolicy.class);
     public static final int TYPE_INSTALL_AUTOMATIC = 1;
     public static final int TYPE_INSTALL_WINDOWED = 2;
     public static final int TYPE_PAUSE = 4;
@@ -24,7 +24,7 @@ public final class SystemUpdatePolicy implements android.os.Parcelable {
     public void validateAgainstPreviousFreezePeriod(java.time.LocalDate p0, java.time.LocalDate p1, java.time.LocalDate p2) {}
     public void validateFreezePeriods() {}
     public void validateType() {}
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected SystemUpdatePolicy() {}
     public static class InstallationOption {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
@@ -35,7 +35,7 @@ public final class SystemUpdatePolicy implements android.os.Parcelable {
     }
     public static final class ValidationFailedException extends java.lang.IllegalArgumentException implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static android.os.Parcelable.Creator CREATOR;
+        public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.app.admin.SystemUpdatePolicy.ValidationFailedException.class);
         public static final int ERROR_COMBINED_FREEZE_PERIOD_TOO_CLOSE = 6;
         public static final int ERROR_COMBINED_FREEZE_PERIOD_TOO_LONG = 5;
         public static final int ERROR_DUPLICATE_OR_OVERLAP = 2;
@@ -50,7 +50,7 @@ public final class SystemUpdatePolicy implements android.os.Parcelable {
         public static android.app.admin.SystemUpdatePolicy.ValidationFailedException freezePeriodTooLong(java.lang.String p0) { return new ValidationFailedException(); }
         public int describeContents() { return 0; }
         public int getErrorCode() { return (meglerProps.get("ErrorCode") instanceof Integer ? (Integer) meglerProps.get("ErrorCode") : 0); }
-        public void writeToParcel(android.os.Parcel p0, int p1) {}
+        public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
         protected ValidationFailedException() { super(); }
     }
 }

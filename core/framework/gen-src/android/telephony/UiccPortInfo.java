@@ -4,7 +4,7 @@ package android.telephony;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class UiccPortInfo implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.telephony.UiccPortInfo.class);
     public static final java.lang.String ICCID_REDACTED = "FFFFFFFFFFFFFFFFFFFF";
     public UiccPortInfo(java.lang.String p0, int p1, int p2, boolean p3) {}
     public android.telephony.UiccPortInfo createSensitiveInfoSanitizedCopy() { return this; }
@@ -13,6 +13,6 @@ public final class UiccPortInfo implements android.os.Parcelable {
     public int getLogicalSlotIndex() { return (meglerProps.get("LogicalSlotIndex") instanceof Integer ? (Integer) meglerProps.get("LogicalSlotIndex") : 0); }
     public int getPortIndex() { return (meglerProps.get("PortIndex") instanceof Integer ? (Integer) meglerProps.get("PortIndex") : 0); }
     public boolean isActive() { return (meglerProps.get("Active") instanceof Boolean ? (Boolean) meglerProps.get("Active") : false); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     UiccPortInfo() { this((java.lang.String) null, (int) 0, (int) 0, (boolean) false); }
 }

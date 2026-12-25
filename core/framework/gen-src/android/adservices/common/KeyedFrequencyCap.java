@@ -5,7 +5,7 @@ package android.adservices.common;
 public final class KeyedFrequencyCap implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
     public static final java.lang.String AD_COUNTER_KEY_FIELD_NAME = "ad_counter_key";
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.adservices.common.KeyedFrequencyCap.class);
     public static final java.lang.String INTERVAL_FIELD_NAME = "interval_in_seconds";
     public static final java.lang.String INTERVAL_NOT_POSITIVE_FORMAT = "KeyedFrequencyCap interval %s must be strictly positive";
     public static final java.lang.String INTERVAL_NULL_ERROR_MESSAGE = "KeyedFrequencyCap interval must not be null";
@@ -20,7 +20,7 @@ public final class KeyedFrequencyCap implements android.os.Parcelable {
     public int getMaxCount() { return (meglerProps.get("MaxCount") instanceof Integer ? (Integer) meglerProps.get("MaxCount") : 0); }
     public int getSizeInBytes() { return (meglerProps.get("SizeInBytes") instanceof Integer ? (Integer) meglerProps.get("SizeInBytes") : 0); }
     public org.json.JSONObject toJson() { return null; }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     protected KeyedFrequencyCap() {}
     public static final class Builder {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();

@@ -4,7 +4,7 @@ package android.os;
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class PowerMonitor implements android.os.Parcelable {
     private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-    public static android.os.Parcelable.Creator CREATOR;
+    public static final android.os.Parcelable.Creator CREATOR = megler.Parcels.kept(android.os.PowerMonitor.class);
     public static final int POWER_MONITOR_TYPE_CONSUMER = 0;
     public static final int POWER_MONITOR_TYPE_MEASUREMENT = 1;
     public int index;
@@ -12,6 +12,6 @@ public final class PowerMonitor implements android.os.Parcelable {
     public int describeContents() { return 0; }
     public java.lang.String getName() { return (java.lang.String) meglerProps.get("Name"); }
     public int getType() { return (meglerProps.get("Type") instanceof Integer ? (Integer) meglerProps.get("Type") : 0); }
-    public void writeToParcel(android.os.Parcel p0, int p1) {}
+    public void writeToParcel(android.os.Parcel p0, int p1) { megler.Parcels.write(p0, this); }
     PowerMonitor() { this((int) 0, (int) 0, (java.lang.String) null); }
 }
