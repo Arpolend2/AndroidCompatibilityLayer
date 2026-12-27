@@ -1,21 +1,38 @@
 #include "../core/src/drivers/mg_java_gl.h"
+#include "../core/src/jni/mg_jni.h"
 #include "../core/src/mg_core.h"
 #include "../core/src/ndk/mg_egl.h"
 #include "../core/src/ndk/mg_ndk.h"
 #include "../core/src/run/mg_run.h"
 
 #include <stdio.h>
+#include <pthread.h>
 #include <string.h>
 
 static unsigned char frame[64];
 static int frames;
 static int egl_frames, egl_result;
+static u64 presented_sequence;
+
+struct async_window_create {
+    void *(*create)(void *, void *, mg_nwindow *, const int *);
+    void *display, *config, *surface;
+    mg_nwindow *window;
+};
+
+static void *create_window_async(void *arg)
+{
+    struct async_window_create *task = (struct async_window_create *)arg;
+    task->surface = task->create(task->display, task->config, task->window, NULL);
+    return NULL;
+}
 
 static int MEGLER_CB present_egl(void *user, void *display, void *surface, int width, int height)
 {
     (void)user;
     if (!display || !surface || width != 4 || height != 4) return -1;
     egl_frames++;
+    presented_sequence = mg_egl_presented_surface_sequence();
     return egl_result;
 }
 
@@ -27,7 +44,7 @@ static void MEGLER_CB present(void *user, const void *pixels, int width, int hei
     frames++;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     mg_core_init();
     void *(*get_display)(void *) = (void *(*)(void *))mg_egl_host("eglGetDisplay");
@@ -95,6 +112,166 @@ int main(void)
     make_current(display, NULL, NULL, NULL);
     destroy_surface(display, other);
     destroy_surface(display, surface);
+    if (argc == 2 && !strcmp(argv[1], "--orientation-sequence")) {
+        mg_nwindow *new_window, *returned_window;
+        void *new_surface, *returned_surface;
+        mg_run_surface_start(4, 4, 160, 0);
+        window = mg_nwindow_create(4, 4);
+        window->surface_sequence = 1;
+        surface = create_window(display, config, window, NULL);
+        run->present_egl_window = present_egl;
+        egl_result = 1;
+        if (!surface || !make_current(display, surface, surface, context) ||
+            !swap(display, surface) || egl_frames != 1 || presented_sequence != 1 ||
+            mg_egl_presented_surface_sequence() != 0) {
+            fprintf(stderr, "Native EGL did not report the first window generation\n");
+            return 1;
+        }
+        mg_run_set_surface(4, 4, 160, 2);
+        if (!swap(display, surface) || egl_frames != 1) {
+            fprintf(stderr, "Native EGL presented a stale same-size window\n");
+            return 1;
+        }
+        new_window = mg_nwindow_create(4, 4);
+        new_window->surface_sequence = 2;
+        new_surface = create_window(display, config, new_window, NULL);
+        if (!new_surface || !make_current(display, new_surface, new_surface, context) ||
+            !swap(display, new_surface) || egl_frames != 2 || presented_sequence != 2 ||
+            mg_egl_presented_surface_sequence() != 0) {
+            fprintf(stderr, "Native EGL did not report the new window generation\n");
+            return 1;
+        }
+        mg_run_set_surface(4, 4, 160, 0);
+        if (!swap(display, new_surface) || egl_frames != 2) {
+            fprintf(stderr, "Native EGL accepted a frame from before the return rotation\n");
+            return 1;
+        }
+        returned_window = mg_nwindow_create(4, 4);
+        returned_window->surface_sequence = 3;
+        returned_surface = create_window(display, config, returned_window, NULL);
+        if (!returned_surface || !make_current(display, returned_surface, returned_surface, context) ||
+            !swap(display, returned_surface) || egl_frames != 3 || presented_sequence != 3 ||
+            mg_egl_presented_surface_sequence() != 0) {
+            fprintf(stderr, "Native EGL did not report the return rotation's window generation\n");
+            return 1;
+        }
+        egl_result = -1;
+        if (swap(display, returned_surface) || egl_frames != 4 ||
+            presented_sequence != 3 || mg_egl_presented_surface_sequence() != 0 ||
+            get_error() != 0x3006) {
+            fprintf(stderr, "Native EGL did not clear the generation after a failed presentation\n");
+            return 1;
+        }
+        egl_result = 1;
+        if (!swap(display, returned_surface) || egl_frames != 5 || presented_sequence != 3 ||
+            mg_egl_presented_surface_sequence() != 0) {
+            fprintf(stderr, "Native EGL did not recover after a failed presentation\n");
+            return 1;
+        }
+        make_current(display, NULL, NULL, NULL);
+        destroy_surface(display, returned_surface);
+        destroy_surface(display, new_surface);
+        destroy_surface(display, surface);
+        mg_nwindow_release(returned_window);
+        mg_nwindow_release(new_window);
+        mg_nwindow_release(window);
+        {
+            mg_nwindow *reused = mg_nwindow_create(4, 4);
+            mg_nwindow *other_window = mg_nwindow_create(4, 4);
+            mg_egl_window_scope outer, inner;
+            void *untracked, *scoped, *wrong_window, *next;
+            reused->surface_sequence = 3;
+            reused->scoped_surface_sequence = true;
+            egl_frames = 0;
+            untracked = create_window(display, config, reused, NULL);
+            if (!untracked || !make_current(display, untracked, untracked, context) ||
+                !swap(display, untracked) || egl_frames != 1 || presented_sequence != 0) {
+                fprintf(stderr, "Untracked Unity window failed before its first rotation\n");
+                return 1;
+            }
+            outer = mg_egl_window_scope_enter(reused, 3);
+            scoped = create_window(display, config, reused, NULL);
+            mg_egl_window_scope_leave(outer);
+            if (!scoped || !make_current(display, scoped, scoped, context) ||
+                !swap(display, scoped) || egl_frames != 2 || presented_sequence != 3) {
+                fprintf(stderr, "Scoped Unity surface did not retain its generation\n");
+                return 1;
+            }
+            mg_run_set_surface(4, 4, 160, 2);
+            if (!make_current(display, untracked, untracked, context) ||
+                !swap(display, untracked) || egl_frames != 3 || presented_sequence != 0 ||
+                !make_current(display, scoped, scoped, context) ||
+                !swap(display, scoped) || egl_frames != 3) {
+                fprintf(stderr, "Unity did not preserve untracked presentation or reject a stale tracked surface\n");
+                return 1;
+            }
+            outer = mg_egl_window_scope_enter(reused, 4);
+            inner = mg_egl_window_scope_enter(other_window, 4);
+            wrong_window = create_window(display, config, reused, NULL);
+            mg_egl_window_scope_leave(inner);
+            next = create_window(display, config, reused, NULL);
+            mg_egl_window_scope_leave(outer);
+            if (!wrong_window || !make_current(display, wrong_window, wrong_window, context) ||
+                !swap(display, wrong_window) || egl_frames != 4 || presented_sequence != 0 ||
+                !next || !make_current(display, next, next, context) ||
+                !swap(display, next) || egl_frames != 5 || presented_sequence != 4 ||
+                mg_egl_presented_surface_sequence() != 0) {
+                fprintf(stderr, "Unity surface scope leaked or did not restore its generation\n");
+                return 1;
+            }
+            {
+                mg_jobj java_surface = {0};
+                mg_nwindow *snapshot, *same, *outside;
+                struct async_window_create task = { create_window, display, config, NULL, NULL };
+                pthread_t thread;
+                java_surface.native = reused;
+                outer = mg_egl_window_scope_enter(reused, 4);
+                snapshot = mg_java_ndk_window_from_surface(&java_surface);
+                inner = mg_egl_window_scope_enter(other_window, 4);
+                outside = mg_java_ndk_window_from_surface(&java_surface);
+                mg_egl_window_scope_leave(inner);
+                same = mg_java_ndk_window_from_surface(&java_surface);
+                mg_egl_window_scope_leave(outer);
+                if (!snapshot || snapshot == reused || same != snapshot || outside != reused ||
+                    snapshot->surface_sequence != 4 || snapshot->refs != 2) {
+                    fprintf(stderr, "Unity window snapshot identity or generation is incorrect\n");
+                    return 1;
+                }
+                mg_nwindow_release(same);
+                mg_nwindow_release(outside);
+                task.window = snapshot;
+                if (pthread_create(&thread, NULL, create_window_async, &task) != 0 ||
+                    pthread_join(thread, NULL) != 0 || !task.surface ||
+                    !make_current(display, task.surface, task.surface, context) ||
+                    !swap(display, task.surface) || egl_frames != 6 || presented_sequence != 4) {
+                    fprintf(stderr, "Async Unity EGL surface lost its window generation\n");
+                    return 1;
+                }
+                mg_run_set_surface(4, 4, 160, 0);
+                if (!swap(display, task.surface) || egl_frames != 6) {
+                    fprintf(stderr, "Async Unity surface survived a later rotation\n");
+                    return 1;
+                }
+                make_current(display, NULL, NULL, NULL);
+                destroy_surface(display, task.surface);
+                if (snapshot->refs != 1) {
+                    fprintf(stderr, "Async Unity surface did not release its window reference\n");
+                    return 1;
+                }
+                mg_nwindow_release(snapshot);
+            }
+            make_current(display, NULL, NULL, NULL);
+            destroy_surface(display, next);
+            destroy_surface(display, wrong_window);
+            destroy_surface(display, scoped);
+            destroy_surface(display, untracked);
+            mg_nwindow_release(other_window);
+            mg_nwindow_release(reused);
+        }
+        destroy_context(display, context);
+        puts("Native EGL orientation sequence passed");
+        return 0;
+    }
     window = mg_nwindow_create(4, 4);
     run->window.present_pixels = present;
     if (choose(display, multisample_attrs, &multisample, 1, &count) && count > 0) {

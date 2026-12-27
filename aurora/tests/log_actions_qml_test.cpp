@@ -15,9 +15,11 @@ class FakeProbe : public QObject
 public:
     QString report = QStringLiteral("Safe test report");
     Q_INVOKABLE QString diagnosticReport() const { return report; }
-    Q_INVOKABLE QString saveCoreLog() { ++saveCount; return QStringLiteral("Saved"); }
+    Q_INVOKABLE QString saveCoreLog() { ++saveCount; return saveFailed ? QStringLiteral("Save failed") : QStringLiteral("Saved"); }
+    Q_INVOKABLE bool lastLogSaveFailed() const { return saveFailed; }
     Q_INVOKABLE QString openYandexLogForm() { ++openYandexCount; return yandexFormError; }
     int saveCount = 0;
+    bool saveFailed = false;
     int openYandexCount = 0;
     QString yandexFormError;
 };
@@ -34,7 +36,8 @@ int main(int argc, char **argv)
     if (view.status() != QQuickView::Ready) return 1;
     QObject *root = view.rootObject();
     QSignalSpy openFormRequested(root, SIGNAL(openYandexFormRequested()));
-    if (!openFormRequested.isValid()) return 1;
+    QSignalSpy logSaved(root, SIGNAL(logSaved(QString)));
+    if (!openFormRequested.isValid() || !logSaved.isValid()) return 1;
     if (root->property("canAct").toBool() ||
         root->findChild<QObject *>(QStringLiteral("logShareAction"))) {
         std::fprintf(stderr, "Initial action state incorrect\n");
@@ -52,7 +55,7 @@ int main(int argc, char **argv)
     probe.yandexFormError = QStringLiteral("Aurora WebView is unavailable.");
     if (!QMetaObject::invokeMethod(root, "openYandexForm") ||
         probe.openYandexCount != 2 || openFormRequested.count() != 1 ||
-        root->property("message").toString() != probe.yandexFormError ||
+        root->property("lastError").toString() != probe.yandexFormError ||
         probe.saveCount != 0) {
         std::fprintf(stderr, "Unavailable form was not reported without opening it\n");
         return 1;
@@ -64,6 +67,18 @@ int main(int argc, char **argv)
     QQmlExpression clipboard(qmlContext(root), root, QStringLiteral("Clipboard.text"));
     if (clipboard.evaluate().toString() != probe.report || clipboard.hasError()) {
         std::fprintf(stderr, "Clipboard did not receive the safe report\n");
+        return 1;
+    }
+    if (!QMetaObject::invokeMethod(root, "saveLog") || probe.saveCount != 1 ||
+        logSaved.count() != 1 || logSaved.first().first().toString() != QStringLiteral("Saved") ||
+        !root->property("message").toString().isEmpty()) {
+        std::fprintf(stderr, "Successful save did not request a notification\n");
+        return 1;
+    }
+    probe.saveFailed = true;
+    if (!QMetaObject::invokeMethod(root, "saveLog") || probe.saveCount != 2 ||
+        logSaved.count() != 1 || root->property("lastError").toString() != QStringLiteral("Save failed")) {
+        std::fprintf(stderr, "Failed save reported success\n");
         return 1;
     }
     probe.report = QStringLiteral("Updated safe report");

@@ -5,6 +5,11 @@
 static int called, keycode, repeats, meta, scan, mouse_action;
 static bool pressed, hover_leaving;
 static float x_value, y_value, vertical_value, horizontal_value;
+static int resize_calls;
+
+void mg_lock_acquire(mg_lock *lock) { (void)lock; }
+void mg_lock_release(mg_lock *lock) { (void)lock; }
+static void resize(void) { ++resize_calls; }
 
 static void key_full(int key, bool down, int repeat, int state, int code)
 {
@@ -31,6 +36,7 @@ static void mouse(int action, float x, float y, float amount)
 int main(void)
 {
     mg_driver driver = {0};
+    mg_surface before, after;
     driver.key_event = key_full;
     driver.key_meta = key_with_meta;
     driver.key = key_basic;
@@ -38,6 +44,25 @@ int main(void)
     driver.hover = hover;
     driver.mouse = mouse;
     g_driver = &driver;
+
+    mg_run_surface(&before);
+    assert(!mg_run_request_surface_frame());
+    mg_run_surface(&after);
+    assert(after.seq == before.seq);
+    g_active = 1;
+    g_driver = NULL;
+    assert(!mg_run_request_surface_frame());
+    mg_run_surface(&after);
+    assert(after.seq == before.seq);
+    g_driver = &driver;
+    assert(mg_run_request_surface_frame());
+    mg_run_surface(&after);
+    assert(after.seq == before.seq + 1 && resize_calls == 0);
+    driver.resize = resize;
+    assert(mg_run_request_surface_frame());
+    mg_run_surface(&after);
+    assert(after.seq == before.seq + 2 && resize_calls == 1);
+    g_active = 0;
 
     assert(!megler_scroll_supported() && !megler_hover_supported() && !megler_mouse_supported());
     assert(!megler_scroll(1, 2, 3, 4, 5) && !megler_hover(true, 1, 2, 3));

@@ -18,6 +18,7 @@ struct StandalonePaths {
     bool standaloneSnapshots = false;
     bool fileDiagnostics = false;
     bool sharedMicrog = false;
+    bool sharedQml = false;
     bool webView = false;
     bool androidUiOnly = false;
 };
@@ -28,6 +29,7 @@ bool standalonePaths(const QString &appId, const QString &executableName,
                      const QString &resourceRoot, const QString &privateRoot,
                      StandalonePaths *paths, QString *error,
                      const QString &sharedRuntimeRoot = QString(),
-                     StandaloneRuntimeError *runtimeError = nullptr);
+                     StandaloneRuntimeError *runtimeError = nullptr,
+                     const QString &sharedAppsRoot = QString());
 
 #endif

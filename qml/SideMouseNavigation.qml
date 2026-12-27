@@ -26,7 +26,7 @@ Item {
         var page = stack.currentPage
         if (!forward && page !== rootPage) {
             if (page.backNavigation && stack.previousPage())
-                stack.navigateBack(immediateAction)
+                stack.navigateBack()
             return
         }
         if (forward && stack.nextPage() && page.forwardNavigation &&

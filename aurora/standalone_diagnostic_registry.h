@@ -2,6 +2,7 @@
 #define ACL_STANDALONE_DIAGNOSTIC_REGISTRY_H
 
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QLockFile>
@@ -36,16 +37,24 @@ inline bool validPackage(const QString &package)
     return package.size() <= 255 && pattern.match(package).hasMatch();
 }
 
+inline QString idForPackage(const QString &package)
+{
+    if (!validPackage(package)) return QString();
+    const QByteArray digest = QCryptographicHash::hash(
+        QByteArray("acl-standalone-id-v1:") + package.toLatin1(), QCryptographicHash::Sha256).toHex();
+    return QStringLiteral("ru.androidcompatibilitylayer.Android") + QString::fromLatin1(digest.left(24));
+}
+
 inline QString directory(const QString &root)
 {
     return QDir(root).filePath(QStringLiteral("standalone-diagnostic-registry"));
 }
 
-inline QString lookup(const QString &root, const QString &id)
+inline QString lookupInDirectory(const QString &root, const QString &dir, const QString &id)
 {
     if (root.isEmpty() || !validId(id) || QFileInfo(root).isSymLink() ||
-        QFileInfo(directory(root)).isSymLink()) return QString();
-    const QString path = QDir(directory(root)).filePath(id);
+        QFileInfo(dir).isSymLink()) return QString();
+    const QString path = QDir(dir).filePath(id);
     if (QFileInfo(path).isSymLink()) return QString();
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return QString();
@@ -55,27 +64,48 @@ inline QString lookup(const QString &root, const QString &id)
         ? package : QString();
 }
 
-inline bool save(const QString &root, const QString &rpmFile, const QString &package)
+inline QString lookup(const QString &root, const QString &id)
 {
-    static const QRegularExpression filename(QStringLiteral(
-        "\\A(ru\\.androidcompatibilitylayer\\.Android[0-9a-f]{24})-1\\.0\\.0-1\\.(?:aarch64|armv7hl|x86_64)\\.rpm\\z"));
-    const QFileInfo rpm(rpmFile);
-    const QRegularExpressionMatch match = filename.match(rpm.fileName());
+    return lookupInDirectory(root, directory(root), id);
+}
+
+inline bool store(const QString &root, const QString &dir, const QString &id, const QString &package)
+{
     if (root.isEmpty() || !QFileInfo(root).isDir() || QFileInfo(root).isSymLink() ||
-        !rpm.isFile() || rpm.isSymLink() || !match.hasMatch() || !validPackage(package))
+        !validId(id) || !validPackage(package))
         return false;
-    const QString dir = directory(root);
     if (QFileInfo(dir).isSymLink() || !QDir().mkpath(dir)) return false;
     QLockFile lock(QDir(dir).filePath(QStringLiteral(".lock")));
     lock.setStaleLockTime(0);
     if (!lock.tryLock(5000)) return false;
-    const QString id = match.captured(1);
     const QString target = QDir(dir).filePath(id);
     if (QFileInfo(target).exists() || QFileInfo(target).isSymLink())
-        return lookup(root, id) == package;
+        return lookupInDirectory(root, dir, id) == package;
     const QByteArray value = package.toLatin1();
     QSaveFile file(target);
     return file.open(QIODevice::WriteOnly) && file.write(value) == value.size() && file.commit();
+}
+
+inline bool reserve(const QString &root, const QString &id, const QString &package)
+{
+    if (root.isEmpty() || !validId(id) || !validPackage(package)) return false;
+    const QString existing = QDir(directory(root)).filePath(id);
+    if (QFileInfo(directory(root)).isSymLink() ||
+        ((QFileInfo(existing).exists() || QFileInfo(existing).isSymLink()) &&
+         lookup(root, id) != package)) return false;
+    return store(root, QDir(root).filePath(QStringLiteral("standalone-id-reservations")), id, package);
+}
+
+inline bool save(const QString &root, const QString &rpmFile, const QString &package)
+{
+    static const QRegularExpression filename(QStringLiteral(
+        "\\A(ru\\.androidcompatibilitylayer\\.Android[0-9a-f]{24})-"
+        "[A-Za-z0-9][A-Za-z0-9._+~]{0,127}-[A-Za-z0-9][A-Za-z0-9._+~]{0,127}"
+        "\\.(?:aarch64|armv7hl|x86_64)\\.rpm\\z"));
+    const QFileInfo rpm(rpmFile);
+    const QRegularExpressionMatch match = filename.match(rpm.fileName());
+    return rpm.isFile() && !rpm.isSymLink() && match.hasMatch() &&
+        store(root, directory(root), match.captured(1), package);
 }
 }
 #endif

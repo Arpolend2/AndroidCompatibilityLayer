@@ -70,8 +70,11 @@ bool exportSceneWithGbm(const AuroraEglFrame &source, AuroraDmaBufFrame *frame, 
 }
 }
 
-EmbeddedSceneSender::EmbeddedSceneSender(EmbeddedGpuTransport *transport, QObject *parent)
-    : QObject(parent), m_transport(transport), m_thread(&EmbeddedSceneSender::run, this)
+EmbeddedSceneSender::EmbeddedSceneSender(EmbeddedGpuTransport *transport, QObject *parent,
+                                         const DirectDelivery &directDelivery,
+                                         const std::function<void(const QString &)> &directFailure)
+    : QObject(parent), m_transport(transport), m_directDelivery(directDelivery), m_directFailure(directFailure),
+      m_thread(&EmbeddedSceneSender::run, this)
 {
 }
 
@@ -80,14 +83,20 @@ EmbeddedSceneSender::~EmbeddedSceneSender()
     stop();
 }
 
-bool EmbeddedSceneSender::submit(const PreviewSceneFrame &commands, int width, int height)
+bool EmbeddedSceneSender::submit(const PreviewSceneFrame &commands, int width, int height,
+                                 quint64 channel, quint64 generation, quint64 surfaceEpoch)
 {
-    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return false;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        bool(channel) != bool(generation) ||
+        (m_directDelivery ? !channel : channel != 0)) return false;
     QMutexLocker lock(&m_mutex);
     if (m_stopping || m_failed) return false;
     m_pending = commands;
     m_width = width;
     m_height = height;
+    m_channel = channel;
+    m_generation = generation;
+    m_surfaceEpoch = surfaceEpoch;
     m_hasPending = true;
     m_condition.wakeOne();
     return true;
@@ -128,6 +137,7 @@ void EmbeddedSceneSender::run()
     for (;;) {
         PreviewSceneFrame frame;
         int width = 0, height = 0;
+        quint64 channel = 0, generation = 0, surfaceEpoch = 0;
         {
             QMutexLocker lock(&m_mutex);
             while (!m_stopping && (!m_hasPending || m_waitingForAck || m_failed))
@@ -136,6 +146,9 @@ void EmbeddedSceneSender::run()
             frame.swap(m_pending);
             width = m_width;
             height = m_height;
+            channel = m_channel;
+            generation = m_generation;
+            surfaceEpoch = m_surfaceEpoch;
             m_hasPending = false;
             m_waitingForAck = true;
         }
@@ -162,6 +175,11 @@ void EmbeddedSceneSender::run()
             if (!EmbeddedGpuTransport::exportSceneFrame(source->frame, &resource, &exportError)) {
                 QString gbmError;
                 if (!exportSceneWithGbm(source->frame, &resource, &gbmError)) {
+                    if (m_directDelivery) {
+                        error = QStringLiteral("Cannot export a native scene resource: %1; GBM: %2")
+                                    .arg(exportError, gbmError);
+                        break;
+                    }
                     if (!m_exportFailureLogged) {
                         qWarning().noquote() << "Embedded native scene texture omitted:"
                                              << exportError << "GBM:" << gbmError;
@@ -175,6 +193,8 @@ void EmbeddedSceneSender::run()
                     m_gbmExportLogged = true;
                 }
             }
+            resource.channel = channel;
+            resource.generation = generation;
             if (!m_transport || !m_transport->sendFrame(resource, &error)) {
                 if (error.isEmpty()) error = tr("The native scene GPU channel is unavailable.");
                 break;
@@ -188,10 +208,31 @@ void EmbeddedSceneSender::run()
         };
         QString encodeError;
         if (error.isEmpty() && !PreviewSceneWire::encode(supported, width, height, token, &data,
-                                                        &encodeError, &m_images))
+                                                        &encodeError, m_directDelivery ? nullptr : &m_images))
             error = encodeError;
+        if (m_directDelivery) {
+            if (error.isEmpty() && !m_directDelivery(data, channel, generation, surfaceEpoch, &error) && error.isEmpty())
+                error = QStringLiteral("Cannot deliver the native scene.");
+            {
+                QMutexLocker lock(&m_mutex);
+                if (m_stopping) return;
+                if (!error.isEmpty()) {
+                    m_failed = true;
+                    m_pending.clear();
+                    m_hasPending = false;
+                }
+                m_waitingForAck = false;
+                m_condition.wakeOne();
+            }
+            if (!error.isEmpty()) {
+                qWarning().noquote() << "Native scene delivery failed:" << error;
+                if (m_directFailure) m_directFailure(error);
+            }
+            continue;
+        }
         if (!QMetaObject::invokeMethod(this, "finishEncoding", Qt::QueuedConnection,
-                                       Q_ARG(QByteArray, data), Q_ARG(QString, error))) {
+                                       Q_ARG(QByteArray, data), Q_ARG(QString, error),
+                                       Q_ARG(quint64, surfaceEpoch))) {
             QMutexLocker lock(&m_mutex);
             m_failed = true;
             qWarning("Cannot deliver the embedded native scene encoder result.");
@@ -199,7 +240,7 @@ void EmbeddedSceneSender::run()
     }
 }
 
-void EmbeddedSceneSender::finishEncoding(const QByteArray &data, const QString &error)
+void EmbeddedSceneSender::finishEncoding(const QByteArray &data, const QString &error, quint64 surfaceEpoch)
 {
     {
         QMutexLocker lock(&m_mutex);
@@ -211,5 +252,5 @@ void EmbeddedSceneSender::finishEncoding(const QByteArray &data, const QString &
         } else m_readyForAck = true;
     }
     if (!error.isEmpty()) emit failed(error);
-    else emit sceneReady(data);
+    else emit sceneReady(data, surfaceEpoch);
 }

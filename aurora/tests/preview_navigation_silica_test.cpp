@@ -38,7 +38,6 @@ class TestSurface : public QQuickItem {
     Q_PROPERTY(qreal edgeZoneWidth MEMBER edgeZoneWidth)
     Q_PROPERTY(int pageOrientation MEMBER pageOrientation)
     Q_PROPERTY(bool backPreview MEMBER backPreview)
-    Q_PROPERTY(bool frozenBackBlur MEMBER frozenBackBlur)
 public:
     TestSurface(QQuickItem *parent = nullptr) : QQuickItem(parent) {
         setAcceptedMouseButtons(Qt::LeftButton);
@@ -49,7 +48,6 @@ public:
     qreal edgeZoneWidth = 0;
     int pageOrientation = 0;
     bool backPreview = false;
-    bool frozenBackBlur = false;
     static int created;
     static int destroyed;
     int presses = 0;
@@ -100,6 +98,7 @@ class TestPlayer : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool showStatus READ showStatus CONSTANT)
     Q_PROPERTY(bool startupFailed READ startupFailed CONSTANT)
+    Q_PROPERTY(bool screenAwakeRequested READ screenAwakeRequested CONSTANT)
     Q_PROPERTY(QString coverAppIcon READ coverAppIcon CONSTANT)
     Q_PROPERTY(bool nativeSceneAvailable READ nativeSceneAvailable CONSTANT)
     Q_PROPERTY(int nativeSceneWidth READ nativeSceneWidth CONSTANT)
@@ -118,8 +117,10 @@ class TestPlayer : public QObject {
     Q_PROPERTY(bool closeOnBackGesture MEMBER closeOnBackGesture CONSTANT)
     Q_PROPERTY(bool backLeaveToManager MEMBER backLeaveToManager CONSTANT)
     Q_PROPERTY(bool hasBackPreview READ hasBackPreview NOTIFY backPreviewChanged)
-    Q_PROPERTY(bool hasBlurredCurrentFrame READ hasBlurredCurrentFrame NOTIFY backPreviewChanged)
+    Q_PROPERTY(bool hasCurrentBackFrame READ hasCurrentBackFrame NOTIFY backPreviewChanged)
     Q_PROPERTY(bool androidUiOnly READ androidUiOnly NOTIFY backPreviewChanged)
+    Q_PROPERTY(int backNavigationRootState READ backNavigationRootState WRITE setBackNavigationRootState
+               NOTIFY backNavigationRootChanged)
     Q_PROPERTY(int orientationMask READ orientationMask WRITE setOrientationMask NOTIFY orientationMaskChanged)
     Q_PROPERTY(bool frameCaptureEnabled READ frameCaptureEnabled WRITE setFrameCaptureEnabled NOTIFY frameCaptureEnabledChanged)
     Q_PROPERTY(bool frameCapturePending READ frameCapturePending NOTIFY frameCaptureStatusChanged)
@@ -127,6 +128,7 @@ class TestPlayer : public QObject {
 public:
     bool showStatus() const { return false; }
     bool startupFailed() const { return false; }
+    bool screenAwakeRequested() const { return false; }
     QString coverAppIcon() const { return QString(); }
     bool nativeSceneAvailable() const { return false; }
     int nativeSceneWidth() const { return 0; }
@@ -146,17 +148,21 @@ public:
     Q_INVOKABLE void reportCoverShortcutCount(int) {}
     bool hasBackPreview() const { return m_hasBackPreview; }
     void setBackPreview(bool available) { m_hasBackPreview = available; emit backPreviewChanged(); }
-    bool hasBlurredCurrentFrame() const { return m_blurredCurrentFrame; }
-    void setBlurredCurrentFrame(bool available) { m_blurredCurrentFrame = available; emit backPreviewChanged(); }
+    bool hasCurrentBackFrame() const { return m_currentBackFrame; }
+    void setCurrentBackFrame(bool available) { m_currentBackFrame = available; emit backPreviewChanged(); }
     bool androidUiOnly() const { return m_androidUiOnly; }
     void setAndroidUiOnly(bool enabled) { m_androidUiOnly = enabled; emit backPreviewChanged(); }
+    int backNavigationRootState() const { return m_backNavigationRootState; }
+    void setBackNavigationRootState(int state)
+    {
+        if (m_backNavigationRootState == state) return;
+        m_backNavigationRootState = state;
+        emit backNavigationRootChanged();
+    }
     QString status() const { return QString(); }
     int backGestureEdgeDp() const { return 32; }
     Q_INVOKABLE void back() { ++backs; }
     Q_INVOKABLE bool requestGestureBack() { ++backs; newFrame = false; return true; }
-    Q_INVOKABLE bool captureBackBlurFade() { return m_blurredCurrentFrame && !m_hasBackPreview; }
-    Q_INVOKABLE bool hasBackBlurFade() const { return m_blurredCurrentFrame && !m_hasBackPreview; }
-    Q_INVOKABLE void clearBackBlurFade() {}
     Q_INVOKABLE bool minimizeAfterBack() { ++minimizes; emit windowDeactivationRequested(); return true; }
     Q_INVOKABLE void returnToManagerAfterBack() { ++managerReturns; }
     Q_INVOKABLE bool hasFrameAfterGestureBack() const { return newFrame; }
@@ -198,13 +204,15 @@ signals:
     void appBackgrounded();
     void windowDeactivationRequested();
     void backPreviewChanged();
+    void backNavigationRootChanged();
     void orientationMaskChanged();
     void frameCaptureEnabledChanged();
     void frameCaptureStatusChanged();
 private:
     int m_orientationMask = -1;
+    int m_backNavigationRootState = 0;
     bool m_frameCaptureEnabled = false;
-    bool m_blurredCurrentFrame = false;
+    bool m_currentBackFrame = false;
     bool m_hasBackPreview = false;
     bool m_androidUiOnly = false;
 };
@@ -522,9 +530,10 @@ int main(int argc, char **argv)
     const bool blurredTest = argc == 3 && QByteArray(argv[2]) == "--blurred";
     const bool storeTest = argc == 3 && QByteArray(argv[2]) == "--store";
     const bool splashTest = argc == 3 && QByteArray(argv[2]) == "--splash";
+    const bool keyboardTest = argc == 3 && QByteArray(argv[2]) == "--keyboard";
     if (argc != 2 && !(argc == 3 && QByteArray(argv[2]) == "--microg") &&
         !nativeSceneTest && !nativeCompositionTest && !nativeCompositionRender && !nativePanelRender && !diagnosticTest && !orientationTest && !orientationPolicyTest && !frameCaptureTest &&
-        !overlayTest && !blurredTest && !storeTest && !splashTest) {
+        !overlayTest && !blurredTest && !storeTest && !splashTest && !keyboardTest) {
         std::fprintf(stderr, "Expected a QML path and a supported test mode\n");
         return 1;
     }
@@ -540,7 +549,7 @@ int main(int argc, char **argv)
     TestPlayer player;
     if (nativeCompositionRender || nativePanelRender)
         return renderSemanticHeader(argv[1], &player, nativePanelRender);
-    player.closeOnBackGesture = argc == 3 && !diagnosticTest && !orientationTest && !orientationPolicyTest && !frameCaptureTest && !overlayTest && !blurredTest && !storeTest && !splashTest;
+    player.closeOnBackGesture = argc == 3 && !diagnosticTest && !orientationTest && !orientationPolicyTest && !frameCaptureTest && !overlayTest && !blurredTest && !storeTest && !splashTest && !keyboardTest;
     player.backLeaveToManager = storeTest;
     TestPicker picker;
     TestDiagnostics diagnostics;
@@ -550,7 +559,7 @@ int main(int argc, char **argv)
     view.rootContext()->setContextProperty("pickerHost", &picker);
     view.rootContext()->setContextProperty("standaloneFileDiagnostics", diagnosticTest);
     view.rootContext()->setContextProperty("diagnosticLog", &diagnostics);
-    view.rootContext()->setContextProperty("standaloneLaunch", splashTest);
+    view.rootContext()->setContextProperty("standaloneLaunch", splashTest || keyboardTest);
     view.rootContext()->setContextProperty("standaloneSplash", &splash);
     view.rootContext()->setContextProperty("standaloneSplashStart", QColor(Qt::blue));
     view.rootContext()->setContextProperty("standaloneSplashEnd", QColor(Qt::black));
@@ -568,7 +577,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "Silica window deactivation is not connected\n");
         return 1;
     }
-    if (splashTest) {
+    if (splashTest || keyboardTest) {
         QTimer::singleShot(500, [&]() {
             QObject *stack = view.rootObject()->property("pageStack").value<QObject *>();
             QQuickItem *page = stack ? qobject_cast<QQuickItem *>(stack->property("currentPage").value<QObject *>()) : nullptr;
@@ -581,6 +590,55 @@ int main(int argc, char **argv)
             }
             if (!fade || fade->parentItem() != page) {
                 std::fprintf(stderr, "Back blur fade is not attached to the oriented page\n");
+                app.exit(1);
+                return;
+            }
+            auto *surface = page->findChild<TestSurface *>();
+            if (!surface || !page->property("backNavigation").toBool() || surface->edgeZoneWidth <= 0) {
+                std::fprintf(stderr, "Aurora Back gesture must remain enabled in the normal mode\n");
+                app.exit(1);
+                return;
+            }
+            if (keyboardTest) {
+                QQuickItem *scene = page->findChild<QQuickItem *>(QStringLiteral("nativeSceneLayer"));
+                for (const QSize size : {QSize(540, 960), QSize(960, 540)}) {
+                    view.resize(size);
+                    stack->setProperty("panelSize", 0);
+                    QCoreApplication::processEvents();
+                    const qreal height = surface->height();
+                    const qreal pageHeight = page->height();
+                    const qreal bottomMargin = view.rootObject()->property("bottomMargin").toReal();
+                    for (int panelSize : {8, 29, 160, 0}) {
+                        if (!stack->setProperty("panelSize", panelSize)) {
+                            std::fprintf(stderr, "Cannot set keyboard panel size\n");
+                            app.exit(1);
+                            return;
+                        }
+                        QCoreApplication::processEvents();
+                        const qreal inset = qMax(qreal(0), panelSize - bottomMargin);
+                        if (!scene || qAbs(page->height() - (pageHeight - inset)) > 1 ||
+                            qAbs(surface->height() - height) > 1 || qAbs(scene->height() - height) > 1) {
+                            std::fprintf(stderr, "Keyboard changed the Android surface in %dx%d\n",
+                                         size.width(), size.height());
+                            app.exit(1);
+                            return;
+                        }
+                    }
+                }
+                app.exit(0);
+                return;
+            }
+            player.setAndroidUiOnly(true);
+            QCoreApplication::processEvents();
+            if (page->property("backNavigation").toBool() || surface->edgeZoneWidth != 0) {
+                std::fprintf(stderr, "Android-only app must not reserve an Aurora Back gesture\n");
+                app.exit(1);
+                return;
+            }
+            player.setAndroidUiOnly(false);
+            QCoreApplication::processEvents();
+            if (!page->property("backNavigation").toBool() || surface->edgeZoneWidth <= 0) {
+                std::fprintf(stderr, "Aurora Back gesture must remain available in the normal mode\n");
                 app.exit(1);
                 return;
             }
@@ -1683,7 +1741,7 @@ int main(int argc, char **argv)
                 app.exit(1);
                 return;
             }
-            player.setBlurredCurrentFrame(true);
+            player.setCurrentBackFrame(true);
             QCoreApplication::processEvents();
             if (!loader->property("active").toBool() || !loader->property("item").value<QObject *>() ||
                 fallback->property("requested").toBool()) {
@@ -1719,7 +1777,7 @@ int main(int argc, char **argv)
                 app.exit(1);
                 return;
             }
-            player.setBlurredCurrentFrame(false);
+            player.setCurrentBackFrame(false);
             QCoreApplication::processEvents();
             if (loader->property("active").toBool() || !fallback->property("requested").toBool()) {
                 app.exit(1);
@@ -1728,8 +1786,8 @@ int main(int argc, char **argv)
             player.setBackPreview(true);
             player.setAndroidUiOnly(true);
             QCoreApplication::processEvents();
-            if (loader->property("active").toBool() || !fallback->property("requested").toBool()) {
-                std::fprintf(stderr, "Android elements only mode must use synthetic glass instead of frame preview\n");
+            if (!loader->property("active").toBool() || fallback->property("requested").toBool()) {
+                std::fprintf(stderr, "Android elements only mode must retain the previous-frame preview\n");
                 app.exit(1);
                 return;
             }

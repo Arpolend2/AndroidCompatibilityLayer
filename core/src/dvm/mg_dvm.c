@@ -315,7 +315,9 @@ bool mg_dvm_start_android(const char *root)
     size_t i;
     int n = 0;
     bool ok;
-    if (g_dvm.running) return g_dvm.libcore;
+    if (g_dvm.running) {
+        return g_dvm.libcore;
+    }
     /*
      * Whether conscrypt's native library is there decides who the security providers are (mg_dvm_art.c, "the security providers"):
      * there, and on a host that runs ARM code, which is where libcore's libraries load. On the PC's own build its providers could

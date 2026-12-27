@@ -32,6 +32,18 @@ bool runWatchdog(bool expectedSuccess = true)
     }
     return true;
 }
+
+bool runConcurrentWatchdogs()
+{
+    QProcess first, second;
+    const QStringList args = QStringList() << QStringLiteral("--microg-watchdog");
+    first.start(QCoreApplication::applicationFilePath(), args);
+    second.start(QCoreApplication::applicationFilePath(), args);
+    return first.waitForStarted(3000) && second.waitForStarted(3000) &&
+        first.waitForFinished(15000) && second.waitForFinished(15000) &&
+        first.exitStatus() == QProcess::NormalExit && second.exitStatus() == QProcess::NormalExit &&
+        first.exitCode() == 0 && second.exitCode() == 0;
+}
 }
 
 int main(int argc, char **argv)
@@ -48,25 +60,35 @@ int main(int argc, char **argv)
         QDBusConnection bus = QDBusConnection::sessionBus();
         if (!bus.registerService(QString::fromLatin1(managerService))) return 1;
         SharedMicrogProviderObject provider(bus);
-        provider.setAndroidRoot(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")));
+        provider.setSharedRoot(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")));
         bool running = false;
-        provider.setWorkerCheckHandler([&running](QString *error) {
-            if (QFile::exists(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")) + QStringLiteral("/fail-worker"))) {
-                if (error) *error = QStringLiteral("Simulated worker failure.");
-                return false;
+        int pending = 0;
+        provider.setWorkerReadyHandler([&running, &pending, &provider](
+                const SharedMicrogProviderObject::WorkerReadyCompletion &completion) {
+            if (++pending == 2) {
+                QFile overlap(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")) + QStringLiteral("/overlap"));
+                if (overlap.open(QIODevice::WriteOnly)) overlap.write("1");
             }
-            if (running) return true;
-            QFile starts(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")) + QStringLiteral("/worker-starts"));
-            if (!starts.open(QIODevice::Append) || starts.write("1\n") != 2) {
-                if (error) *error = QStringLiteral("Cannot record the worker start.");
-                return false;
-            }
-            running = true;
-            return true;
+            QTimer::singleShot(500, &provider, [&running, &pending, completion]() {
+                --pending;
+                if (QFile::exists(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")) + QStringLiteral("/fail-worker"))) {
+                    completion(false, QStringLiteral("Simulated worker failure."));
+                    return;
+                }
+                if (!running) {
+                    QFile starts(QString::fromLocal8Bit(qgetenv("XDG_CONFIG_HOME")) + QStringLiteral("/worker-starts"));
+                    if (!starts.open(QIODevice::Append) || starts.write("1\n") != 2) {
+                        completion(false, QStringLiteral("Cannot record the worker start."));
+                        return;
+                    }
+                    running = true;
+                }
+                completion(true, QString());
+            });
         });
         QString error;
         if (!provider.start(&error)) return 1;
-        QTimer::singleShot(3000, &app, &QCoreApplication::quit);
+        QTimer::singleShot(5000, &app, &QCoreApplication::quit);
         return app.exec();
     }
 
@@ -87,7 +109,9 @@ int main(int argc, char **argv)
 
     settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("microg"));
     settings.sync();
-    if (settings.status() != QSettings::NoError || !runWatchdog() || !runWatchdog()) return 1;
+    if (settings.status() != QSettings::NoError || !runConcurrentWatchdogs() ||
+        !QFile::exists(QDir(directory.path()).filePath(QStringLiteral("overlap"))) ||
+        !runWatchdog()) return 1;
     QFile marker(markerPath);
     if (!marker.open(QIODevice::ReadOnly) || marker.readAll() != "1\n") return 1;
     marker.close();
@@ -99,7 +123,7 @@ int main(int argc, char **argv)
     failure.close();
     if (!runWatchdog(false)) return 1;
     QEventLoop wait;
-    QTimer::singleShot(3500, &wait, &QEventLoop::quit);
+    QTimer::singleShot(5500, &wait, &QEventLoop::quit);
     wait.exec();
     QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
     const QDBusReply<bool> registered = bus

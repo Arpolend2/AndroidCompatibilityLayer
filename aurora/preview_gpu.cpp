@@ -168,6 +168,7 @@ QVector<PreviewGpuState::SceneLayer> PreviewGpuState::sceneLayers() const
         SceneLayer layer;
         layer.rect = layers[i].rect;
         layer.flags = layers[i].flags;
+        layer.surfaceSequence = layers[i].surfaceSequence;
         layer.frame = layers[i].sceneFrame;
         layer.opaqueFrame = layers[i].sceneOpaqueFrame;
         result.append(layer);
@@ -175,7 +176,8 @@ QVector<PreviewGpuState::SceneLayer> PreviewGpuState::sceneLayers() const
     return result;
 }
 
-int PreviewGpuState::submitScene(EGLDisplay display, EGLSurface surface, int width, int height, int layer)
+int PreviewGpuState::submitScene(EGLDisplay display, EGLSurface surface, int width, int height, int layer,
+                                 quint64 surfaceSequence)
 {
     quint64 currentGeneration;
     quint64 layerGeneration;
@@ -227,6 +229,7 @@ int PreviewGpuState::submitScene(EGLDisplay display, EGLSurface surface, int wid
     }
     layers[layer].sceneFrame = frame;
     layers[layer].sceneOpaqueFrame = opaqueFrame;
+    layers[layer].surfaceSequence = surfaceSequence;
     failureReason.clear();
     return 1;
 }
@@ -723,6 +726,7 @@ void PreviewGpuState::place(int layer, int x, int y, int width, int height, int 
         ++l.generation;
         l.sceneFrame.reset();
         l.sceneOpaqueFrame.reset();
+        l.surfaceSequence = 0;
     } else {
         l.rect = QRect(x, y, width, height);
     }
@@ -762,6 +766,7 @@ void PreviewGpuState::clearLocked()
         ++layers[i].generation;
         layers[i].sceneFrame.reset();
         layers[i].sceneOpaqueFrame.reset();
+        layers[i].surfaceSequence = 0;
     }
     if (pending) {
         aurora_egl_frame_release(&frame);

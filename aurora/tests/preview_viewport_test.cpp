@@ -20,6 +20,38 @@ int main()
         std::fprintf(stderr, "Incorrect preview viewport\n");
         return 1;
     }
+    const PreviewViewport initial = previewViewport(2000, 1132, 1);
+    for (const int height : {1125, 1103, 1129, 1132}) {
+        const PreviewViewport resized = previewViewport(2000, height, 1, 0, initial.density);
+        const PreviewViewport rotatedResize = previewViewport(height, 2000, 1, 0, initial.density);
+        if (resized.pixels != QSize(2000, height) ||
+            rotatedResize.pixels != QSize(height, 2000) ||
+            resized.density != initial.density || rotatedResize.density != initial.density) {
+            std::fprintf(stderr, "Window resizing changed the Android display density\n");
+            return 1;
+        }
+    }
+    const PreviewViewport resizedCapped = previewViewport(960, 440, 1, 960, capped.density);
+    if (resizedCapped.pixels != QSize(960, 440) || resizedCapped.density != capped.density) {
+        std::fprintf(stderr, "Capped viewport resizing changed the Android display density\n");
+        return 1;
+    }
+    for (const QSize &size : {QSize(1024, 510), QSize(510, 1024)}) {
+        const PreviewViewport closed = authenticationViewport(size.width(), size.height(), 0, 2);
+        for (int inset : {60, 189, 0}) {
+            const PreviewViewport changing =
+                    authenticationViewport(size.width(), size.height() - inset, inset, 2);
+            if (changing.pixels != closed.pixels || changing.density != closed.density) {
+                std::fprintf(stderr, "Shared microG keyboard changed Android display configuration\n");
+                return 1;
+            }
+        }
+    }
+    const PreviewViewport rotated = authenticationViewport(510, 1024 - 189, 189, 2);
+    if (rotated.pixels != QSize(1020, 2048)) {
+        std::fprintf(stderr, "Shared microG viewport did not rotate with the keyboard open\n");
+        return 1;
+    }
     QPointF end;
     const QRectF target(10, 20, 200, 300);
     if (!previewWheelGesture(target, QPointF(80, 100), false, 1, &end) || end != QPointF(80, 164) ||

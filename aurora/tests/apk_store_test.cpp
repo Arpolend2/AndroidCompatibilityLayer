@@ -24,6 +24,28 @@ int main(int argc, char **argv)
     if (apps.size() != 1) return 1;
     const QString package = apps.first().toMap().value(QStringLiteral("package")).toString();
     if (package != QStringLiteral("megler.test.hello") || !QFile::exists(store.apkPath(package))) return 1;
+    const QString staged = QDir(directory.path()).filePath(QStringLiteral("staged"));
+    if (!QDir().mkpath(staged) ||
+        !QFile::copy(QString::fromLocal8Bit(argv[1]), QDir(staged).filePath(QStringLiteral("base.apk")))) return 1;
+    QVariantList installedPermissions, installedMaxSdk, stagedPermissions, stagedMaxSdk;
+    const QString stagedApk = QDir(staged).filePath(QStringLiteral("base.apk"));
+    if (!store.permissions(package, &installedPermissions, &installedMaxSdk, &message) ||
+        !ApkStore::permissionsFromApk(package, stagedApk, &stagedPermissions, &stagedMaxSdk, &message) ||
+        stagedPermissions != installedPermissions || stagedMaxSdk != installedMaxSdk) return 1;
+    message.clear();
+    if (ApkStore::permissionsFromApk(QStringLiteral("org.example.other"), stagedApk,
+                                     &stagedPermissions, &stagedMaxSdk, &message) || message.isEmpty() ||
+        !QFile::exists(store.apkPath(package))) return 1;
+    QFile invalidStaged(QDir(staged).filePath(QStringLiteral("invalid.apk")));
+    if (!invalidStaged.open(QIODevice::WriteOnly) || invalidStaged.write("invalid APK") != 11) return 1;
+    invalidStaged.close();
+    message.clear();
+    if (ApkStore::permissionsFromApk(package, invalidStaged.fileName(),
+                                     &stagedPermissions, &stagedMaxSdk, &message) || message.isEmpty()) return 1;
+    if (!QFile::link(staged, QDir(staged).filePath(QStringLiteral("splits")))) return 1;
+    message.clear();
+    if (ApkStore::permissionsFromApk(package, stagedApk, &stagedPermissions, &stagedMaxSdk, &message) ||
+        message.isEmpty() || !QFile::remove(QDir(staged).filePath(QStringLiteral("splits")))) return 1;
     if (!apps.first().toMap().value(QStringLiteral("icon")).toString().startsWith(QStringLiteral("data:image/png;base64,"))) return 1;
     if (apps.first().toMap().value(QStringLiteral("launchCount")).toULongLong() != 0 ||
         !store.recordLaunch(package, &message) || !store.recordLaunch(package, &message) ||
@@ -53,6 +75,11 @@ int main(int argc, char **argv)
     lock.setStaleLockTime(0);
     if (!lock.tryLock(0) || store.remove(package, &message) || !QFile::exists(saved.fileName())) return 1;
     lock.unlock();
+    const QString pendingUpdate = QDir(store.appPath(package)).filePath(QStringLiteral(".standalone-update"));
+    message.clear();
+    if (!QDir().mkdir(pendingUpdate) || store.remove(package, &message) || message.isEmpty() ||
+        !QFile::exists(store.apkPath(package)) || !QFile::exists(saved.fileName()) ||
+        !QDir().rmdir(pendingUpdate)) return 1;
     if (!store.remove(package, &message) || QFile::exists(store.apkPath(package)) ||
         QFile::exists(saved.fileName()) || !store.apps().isEmpty()) return 1;
     const QString other = QDir(directory.path()).filePath(QStringLiteral("other"));

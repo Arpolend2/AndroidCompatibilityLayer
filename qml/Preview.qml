@@ -1,12 +1,17 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import Nemo.Configuration 1.0
+import Nemo.KeepAlive 1.2
 import AndroidCompatibilityLayer.Preview 1.0
 import "AuroraOrientation.js" as AuroraOrientation
 import "PreviewNavigation.js" as Navigation
 
 ApplicationWindow {
     id: root
+    DisplayBlanking {
+        objectName: "androidDisplayBlanking"
+        preventBlanking: Qt.application.active && preview.screenAwakeRequested
+    }
     readonly property bool systemDark: Theme.colorScheme === Theme.LightOnDark
     readonly property color systemAccent: Theme.highlightColor
     property var splashDiagnosticLog: diagnosticLog
@@ -27,9 +32,9 @@ ApplicationWindow {
         sourceComponent: Component {
             StandaloneSplash {
                 iconSource: "image://apk-splash/icon"
+                fallbackIconSource: preview.coverAppIcon
                 startColor: standaloneSplashStart
                 endColor: standaloneSplashEnd
-                statusText: preview.showStatus ? preview.status : ""
                 diagnosticLog: root.splashDiagnosticLog
             }
         }
@@ -307,6 +312,90 @@ ApplicationWindow {
         allowedOrientations: root.auroraOrientations()
     }
 
+    Connections {
+        target: pickerHost
+        ignoreUnknownSignals: true
+        onShowUninstallInstructions: {
+            if (uninstallNotice.packages.indexOf(packageName) !== -1) return
+            if (uninstallNotice.packages.length >= 16) {
+                console.warn("ACL uninstall: too many pending instructions")
+                return
+            }
+            uninstallNotice.packages = uninstallNotice.packages.concat([packageName])
+            console.info("ACL uninstall: removal instructions displayed")
+        }
+        onUninstallCheckFailed: {
+            if (uninstallNotice.packages.indexOf(packageName) === -1)
+                uninstallNotice.packages = [packageName].concat(uninstallNotice.packages)
+            uninstallNotice.checkFailed = true
+        }
+    }
+
+    Item {
+        id: uninstallNotice
+        objectName: "uninstallInstructions"
+        parent: pageStack
+        anchors.fill: parent
+        z: 100001
+        property var packages: []
+        property bool checkFailed: false
+        visible: packages.length > 0
+        Rectangle {
+            anchors.fill: parent
+            color: "#99000000"
+            MouseArea { anchors.fill: parent }
+        }
+        Rectangle {
+            id: uninstallPanel
+            width: Math.min(parent.width - 2 * Theme.paddingLarge, Theme.dp(560))
+            height: Math.min(parent.height - 2 * Theme.paddingLarge, uninstallContent.height + 2 * Theme.paddingLarge)
+            anchors.centerIn: parent
+            color: Theme.colorScheme === Theme.LightOnDark ? "#303030" : "#f2f2f2"
+            radius: Theme.paddingMedium
+            SilicaFlickable {
+                anchors.fill: parent
+                anchors.margins: Theme.paddingLarge
+                contentHeight: uninstallContent.height
+                clip: true
+                VerticalScrollDecorator {}
+                Column {
+                    id: uninstallContent
+                    width: parent.width
+                    spacing: Theme.paddingMedium
+                    Label {
+                        width: parent.width
+                        font.pixelSize: Theme.fontSizeLarge
+                        text: qsTr("Remove application")
+                        wrapMode: Text.Wrap
+                    }
+                    Label {
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        text: qsTr("To remove %1, delete it from the Aurora application screen, then return here and tap Close.")
+                              .arg(uninstallNotice.packages.length ? uninstallNotice.packages[0] : "")
+                        wrapMode: Text.WrapAnywhere
+                    }
+                    Label {
+                        width: parent.width
+                        visible: uninstallNotice.checkFailed
+                        text: qsTr("Could not check removal. Please try again.")
+                        wrapMode: Text.Wrap
+                    }
+                    Button {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: qsTr("Close")
+                        onClicked: {
+                            if (pickerHost.completeUninstall(uninstallNotice.packages[0])) {
+                                uninstallNotice.checkFailed = false
+                                uninstallNotice.packages = uninstallNotice.packages.slice(1)
+                            } else uninstallNotice.checkFailed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Item {
         id: pickerStack
         function push(page, properties) {
@@ -358,8 +447,8 @@ ApplicationWindow {
 
             BackFallbackGlass {
                 requested: !backPage.navigationError &&
-                           (preview.closeOnBackGesture || preview.androidUiOnly === true ||
-                            !(preview.hasBackPreview || preview.hasBlurredCurrentFrame))
+                           (preview.closeOnBackGesture ||
+                            !(preview.hasBackPreview || preview.hasCurrentBackFrame))
                 darkTheme: root.systemDark
                 accentColor: root.systemAccent
             }
@@ -367,8 +456,7 @@ ApplicationWindow {
                 objectName: "backPreviewLoader"
                 anchors.fill: parent
                 active: !backPage.navigationError && !preview.closeOnBackGesture &&
-                        preview.androidUiOnly !== true &&
-                        (preview.hasBackPreview || preview.hasBlurredCurrentFrame)
+                        (preview.hasBackPreview || preview.hasCurrentBackFrame)
                 sourceComponent: Component {
                     PreviewSurface {
                         backPreview: true
@@ -391,6 +479,7 @@ ApplicationWindow {
         Page {
             id: guestPage
             allowedOrientations: root.auroraOrientations()
+            backNavigation: true
             property string diagnosticFileError: ""
             property bool hidingCaptureControls: false
             onStatusChanged: navigationTimer.restart()
@@ -398,6 +487,7 @@ ApplicationWindow {
                 id: nativeScene
                 objectName: "nativeSceneLayer"
                 anchors.fill: parent
+                anchors.bottomMargin: -Math.max(0, pageStack.panelSize - root.bottomMargin)
                 player: preview
                 available: preview.nativeSceneAvailable
                 sceneWidth: preview.nativeSceneWidth
@@ -405,6 +495,8 @@ ApplicationWindow {
             }
             PreviewSurface {
                 anchors.fill: parent
+                // Silica shrinks the page for the keyboard; Android handles it as an inset instead.
+                anchors.bottomMargin: -Math.max(0, pageStack.panelSize - root.bottomMargin)
                 player: preview
                 pageOrientation: {
                     switch (guestPage.orientation) {
@@ -417,6 +509,7 @@ ApplicationWindow {
                 }
                 edgeZoneWidth: Theme.dp(preview.backGestureEdgeDp)
             }
+            OrientationFrameCover { player: preview }
             Label {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.top: parent.top

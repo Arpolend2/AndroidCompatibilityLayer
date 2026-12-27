@@ -1,6 +1,10 @@
 #include "../external_apk_path.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 #include <cstdio>
 
 static QStringList messages;
@@ -64,6 +68,46 @@ int main(int argc, char **argv)
         !output.contains(QStringLiteral("reason=unclean-path")) ||
         !output.contains(QStringLiteral("malformed shape=file-uri whitespace=0 invalid-escape=1 non-ascii=0")) ||
         output.contains(QStringLiteral("secret")) || output.contains(QStringLiteral("private"))) return 1;
+    QTemporaryDir directory;
+    if (!directory.isValid()) return 1;
+    const QString prefix = QStringLiteral(
+        "/storage/emulated/0/Android/data/ru.androidcompatibilitylayer.storehelper/files/native-store/output/");
+    const QString name = QStringLiteral("a08ed80e-d4ab-47d9-bba3-8af170f95458.apks");
+    const QString host = QDir(directory.path()).filePath(name);
+    QFile archive(host);
+    if (!archive.open(QIODevice::WriteOnly) || archive.write("bundle") != 6) return 1;
+    archive.close();
+    if (!nativeStoreHelperArchivePath(prefix + name, QStringLiteral("apks"), directory.path(), &path) ||
+        path != host) return 1;
+    const QString xapkName = QStringLiteral("a08ed80e-d4ab-47d9-bba3-8af170f95458.xapk");
+    QFile xapk(QDir(directory.path()).filePath(xapkName));
+    if (!xapk.open(QIODevice::WriteOnly) || xapk.write("bundle") != 6) return 1;
+    xapk.close();
+    if (!nativeStoreHelperArchivePath(prefix + xapkName, QStringLiteral("xapk"), directory.path(), &path) ||
+        path != xapk.fileName()) return 1;
+    for (const QString &invalid : {prefix + QStringLiteral("../") + name,
+                                   prefix + QStringLiteral("nested/") + name,
+                                   QStringLiteral("/tmp/") + name,
+                                   prefix + QStringLiteral("not-a-uuid.apks")}) {
+        if (nativeStoreHelperArchivePath(invalid, QStringLiteral("apks"), directory.path(), &path) ||
+            !path.isEmpty()) return 1;
+    }
+    if (nativeStoreHelperArchivePath(prefix + name, QStringLiteral("xapk"), directory.path(), &path)) return 1;
+    if (nativeStoreHelperArchivePath(prefix + name, QStringLiteral("apks"), directory.path(), nullptr)) return 1;
+    const QString linkName = QStringLiteral("12345678-1234-1234-1234-123456789abc.apks");
+    if (!QFile::link(host, QDir(directory.path()).filePath(linkName)) ||
+        nativeStoreHelperArchivePath(prefix + linkName, QStringLiteral("apks"), directory.path(), &path)) return 1;
+    const QString requestId = QStringLiteral("a08ed80e-d4ab-47d9-bba3-8af170f95458");
+    QFile partial(QDir(directory.path()).filePath(requestId + QStringLiteral(".apks.part")));
+    if (!partial.open(QIODevice::WriteOnly) || partial.write("partial") != 7) return 1;
+    partial.close();
+    if (removeNativeStoreDownloadFiles(directory.path(), QStringLiteral("../invalid")) ||
+        !QFile::exists(host) ||
+        !removeNativeStoreDownloadFiles(directory.path(), requestId) ||
+        QFile::exists(host) || QFile::exists(partial.fileName()) || QFile::exists(xapk.fileName()) ||
+        !QFileInfo(QDir(directory.path()).filePath(linkName)).isSymLink()) return 1;
+    if (removeNativeStoreDownloadFiles(directory.path(), linkName.left(36)) ||
+        !QFileInfo(QDir(directory.path()).filePath(linkName)).isSymLink()) return 1;
     std::puts("External APK path validation OK");
     return 0;
 }

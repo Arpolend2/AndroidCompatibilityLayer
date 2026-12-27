@@ -19,6 +19,12 @@ inline QString standalonePayload(const QString &applicationDataDirectory)
         QStringLiteral("ru.androidcompatibilitylayer.appmanager.runtime"));
 }
 
+inline QString standaloneWebViewPayload(const QString &applicationDataDirectory)
+{
+    return QDir(applicationDataDirectory).absoluteFilePath(
+        QStringLiteral("ru.androidcompatibilitylayer.appmanager.webview-runtime"));
+}
+
 inline QString manager()
 {
     const QFileInfo current(QCoreApplication::applicationFilePath());

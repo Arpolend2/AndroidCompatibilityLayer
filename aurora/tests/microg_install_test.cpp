@@ -58,6 +58,7 @@ int main(int argc, char **argv)
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
     const QString target = directory.path() + QStringLiteral("/services/GmsCore.apk");
+    const QString legacy = directory.path() + QStringLiteral("/legacy/services/GmsCore.apk");
     MicrogInstall installer(target);
     check(!installer.start(QString(), []() { return false; }, &error) && !error.isEmpty(),
           "running apps block installation");
@@ -68,6 +69,7 @@ int main(int argc, char **argv)
         local.close();
         QEventLoop loop;
         bool success = false;
+        QString resultMessage;
         QObject::connect(&installer, &MicrogInstall::finished, &loop, [&](bool ok, const QString &) {
             success = ok;
             loop.quit();
@@ -80,20 +82,36 @@ int main(int argc, char **argv)
         QFile saved(data);
         check(saved.open(QIODevice::WriteOnly) && saved.write("data") == 4, "write application data");
         saved.close();
+        check(QDir().mkpath(QFileInfo(legacy).absolutePath()), "create old storage");
+        QFile old(legacy);
+        check(old.open(QIODevice::WriteOnly) && old.write("old") == 3, "write old managed APK");
+        old.close();
         check(local.open(QIODevice::WriteOnly | QIODevice::Truncate) && local.write("wrong") == 5,
               "write wrong package");
         local.close();
         check(installer.start(source, []() { return true; }, &error), "start wrong-package update");
         loop.exec();
-        check(!success && QFileInfo(target).size() == 5 && QFile::exists(data),
+        check(!success && QFileInfo(target).size() == 5 && QFile::exists(data) && QFile::exists(legacy),
               "wrong package preserves installation and data");
         check(local.open(QIODevice::WriteOnly | QIODevice::Truncate) && local.write("update") == 6,
               "write local update");
         local.close();
         check(installer.start(source, []() { return true; }, &error), "start offline update");
         loop.exec();
-        check(success && QFileInfo(target).size() == 6 && QFile::exists(data),
-              "offline update preserves application data");
+        check(success && QFileInfo(target).size() == 6 && QFile::exists(data) && QFile::exists(legacy) &&
+              QSettings().value(QStringLiteral("googleServices/gmsApkPath")).toString() == target,
+              "offline update preserves old files and application data");
+        QSettings settings;
+        settings.remove(QStringLiteral("googleServices/managedSha256"));
+        settings.sync();
+        QObject::connect(&installer, &MicrogInstall::finished, &loop, [&](bool, const QString &message) {
+            resultMessage = message;
+        });
+        check(installer.start(source, []() { return true; }, &error), "start update without trusted record");
+        loop.exec();
+        check(!success && resultMessage.contains(QStringLiteral("no trusted update record")) &&
+              QFileInfo(target).size() == 6 && QFile::exists(data),
+              "unmanaged existing APK is preserved and the failure is reported");
     }
     if (argc == 2) {
         QEventLoop loop;
@@ -108,7 +126,7 @@ int main(int argc, char **argv)
         const QString source = argument == QLatin1String("--download") ? QString() : argument;
         check(installer.start(source, []() { return true; }, &error), "start update");
         loop.exec();
-        check(success && QFile::exists(target), "verified local update");
+        check(success && QFile::exists(target), "verified installation");
         QFile installed(target);
         check(installed.open(QIODevice::ReadOnly), "read installed APK");
         const qint64 size = installed.size();
@@ -126,16 +144,40 @@ int main(int argc, char **argv)
         QFile saved(data + QStringLiteral("/saved"));
         check(saved.open(QIODevice::WriteOnly) && saved.write("data") == 4, "write existing data");
         saved.close();
+        QSettings settings;
+        const QString digestKey = QStringLiteral("googleServices/managedSha256");
+        const QString pathKey = QStringLiteral("googleServices/gmsApkPath");
+        const QByteArray officialDigest = settings.value(digestKey).toByteArray();
+        bool payloadRequested = false;
+        if (source.isEmpty()) {
+            settings.remove(digestKey);
+            settings.setValue(pathKey, legacy);
+            settings.sync();
+            QObject::connect(&installer, &MicrogInstall::downloadProgress, &loop,
+                             [&](int) { payloadRequested = true; });
+        }
         expectedFailure = false;
         check(installer.start(source, []() { return true; }, &error), "start verified update");
         loop.exec();
         check(success && QFile::exists(saved.fileName()), "verified update preserves data");
-        check(installed.open(QIODevice::Append) && installed.write("x") == 1, "tamper with existing APK");
+        if (source.isEmpty()) {
+            check(!payloadRequested && QFileInfo(target).size() == size && officialDigest.size() == 64 &&
+                  settings.value(digestKey).toByteArray() == officialDigest &&
+                  settings.value(pathKey).toString() == target,
+                  "reuse official APK and restore its record and path without downloading the payload");
+        }
+        check(installed.open(QIODevice::ReadWrite), "open existing APK");
+        char firstByte = 0;
+        check(installed.getChar(&firstByte), "read existing APK");
+        const char tamperedByte = firstByte ^ 1;
+        check(installed.seek(0) && installed.putChar(tamperedByte),
+              "tamper with existing APK without changing its size");
         installed.close();
         expectedFailure = true;
         check(installer.start(source, []() { return true; }, &error), "start update of untrusted APK");
         loop.exec();
-        check(!success && QFileInfo(target).size() == size + 1 && QFile::exists(saved.fileName()),
+        check(!success && QFileInfo(target).size() == size && installed.open(QIODevice::ReadOnly) &&
+              installed.getChar(&firstByte) && firstByte == tamperedByte && QFile::exists(saved.fileName()),
               "untrusted installed APK is not replaced");
     }
     std::puts("microG installer OK");

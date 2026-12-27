@@ -19,6 +19,7 @@
 #include "../apk/mg_apk.h"
 #include "mg_aot.h"
 
+
 /* mg_libc_mem.c: the boot image's addresses held again after dex2oat's runtime (compile_app). */
 void mg_mmap_hold_for_art_again(void);
 /* mg_libc_mem.c: the boot image's addresses given back where ART is not chosen (mg_artvm_set_root). */

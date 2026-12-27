@@ -22,7 +22,7 @@ enum { MG_APK_UNSPECIFIED = 0, MG_APK_LANDSCAPE, MG_APK_PORTRAIT };
  * df_plugin_01's config split kept, the module itself not); the app asked the Play Store for them at every start (issue #76).
  */
 #define MG_APK_MAX_SPLITS 96
-/* As many of the permissions a manifest asks for as are kept: Google Play services asks for some two hundred, an app for fifty. */
+/* Maximum permissions in an APK set: Google Play services asks for some two hundred, an app for fifty. */
 #define MG_APK_MAX_PERMISSIONS 256
 
 typedef struct mg_apk_info {
@@ -54,10 +54,10 @@ typedef struct mg_apk_info {
     /* The manifest's sharedUserId, empty when none: "android.uid.system" for an app of the platform's own (Settings). */
     char shared_user_id[96];
     /*
-     * The permissions the manifest asks for (<uses-permission>, <uses-permission-sdk-23>), each once, in its order, with
+     * The permissions the base and split manifests ask for (<uses-permission>, <uses-permission-sdk-23>), each once, with
      * android:maxSdkVersion, the last Android each is asked on (0: every one). What the package of the app's own declares to
-     * Windows is made from them (core/src/appx/mg_appx_manifest.c). A name too long for its place is left out: none of the
-     * platform's is.
+     * Windows is made from them (core/src/appx/mg_appx_manifest.c). A manifest exceeding the limit or containing a name
+     * too long for its place is rejected.
      */
     char permissions[MG_APK_MAX_PERMISSIONS][96];
     int permission_max_sdk[MG_APK_MAX_PERMISSIONS];

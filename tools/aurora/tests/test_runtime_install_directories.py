@@ -24,6 +24,11 @@ class RuntimeInstallDirectoryTests(unittest.TestCase):
             (root / "android/app/webview/old.apk").write_text("unused")
             (root / "android/framework").mkdir()
             (root / "android/framework/example.dex").write_text("runtime")
+            icu_files = ("lib/libicuuc.so", "lib-art/libicui18n.so.60", "usr/icu/icudt60l.dat")
+            for name in icu_files:
+                path = root / "android" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("guest ICU")
             (root / "ffmpeg/lib/pkgconfig").mkdir(parents=True)
             (root / "ffmpeg/lib/pkgconfig/libavcodec.pc").write_text("build metadata")
             (root / "ffmpeg/lib/libavcodec-acl.so.62").write_text("library")
@@ -47,6 +52,8 @@ class RuntimeInstallDirectoryTests(unittest.TestCase):
                                check=True, env=dict(os.environ, DESTDIR=str(stage)),
                                stdout=subprocess.DEVNULL)
                 shared = stage / "usr/share/example"
+                for name in icu_files:
+                    self.assertTrue((shared / "android-runtime" / name).is_file())
                 self.assertFalse((shared / "android-runtime/app/webview").exists())
                 self.assertEqual((shared / "android-runtime/app").exists(), other_app)
                 if other_app:

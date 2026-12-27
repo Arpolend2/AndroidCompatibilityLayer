@@ -4,6 +4,7 @@
 #include <QString>
 
 namespace StandaloneAppMapping {
+bool validRpmFilename(const QString &name, const QString &id);
 bool save(const QString &rpmDirectory, const QString &rpmFile);
 QString read(const QString &rpmDirectory);
 }

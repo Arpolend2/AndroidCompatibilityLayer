@@ -273,9 +273,12 @@ int main(int argc, char **argv)
                       "manager rejects invalid metadata type, empty payload and oversized payload");
             }
         }
-        const bool opened = managerMetadataClient || managerLegacyClient
-            ? channel.openClientWithMetadata(package, metadata, &error)
-            : channel.openClient(package, &error);
+        const bool opened = channel.openClientWithMetadata(package, metadata, &error);
+        if (managerLegacyClient) {
+            check(!opened && !error.isEmpty(), "reject a manager without metadata support");
+            check(channel.takeStream(&error) < 0, "unsupported manager cannot export stream");
+            return 0;
+        }
         if (!managerAuthClient && !managerMetadataClient && !managerLegacyClient) {
             check(!opened && !error.isEmpty(), "reject untrusted manager or mismatched package");
             check(channel.takeStream(&error) < 0, "rejected manager bootstrap cannot export stream");
@@ -372,8 +375,6 @@ int main(int argc, char **argv)
                 check(metadata == QByteArray("{\"package\":\"megler.test.binderfd\",\"activities\":{"
                                              "\"package\":\"megler.test.binderfd\",\"certificates\":[\"3000\"]}}"),
                       "manager receives client certificate without reopening its private APK path");
-            if (managerLegacy)
-                check(metadata.isEmpty(), "legacy server opens a compatible channel without APK metadata");
             clientWatcher.addWatchedService(sender);
             const int fd = ::fcntl(server.fileDescriptor(), F_DUPFD_CLOEXEC, 3);
             if (fd < 0) {
@@ -434,12 +435,6 @@ int main(int argc, char **argv)
         check(identityBus.registerVirtualObject(QStringLiteral("/ru/omp/am"), &identity) &&
               identityBus.registerService(QStringLiteral("ru.omp.am")), "register fake Aurora identity");
         QString error;
-        if (managerMetadata)
-            check(provider.setApkMetadataResolver(
-                [](const QString &, const QString &, QString *) -> QByteArray {
-                    qFatal("The manager must not reopen an APK from the client's filesystem namespace");
-                    return QByteArray();
-                }, &error), "install inaccessible-client-filesystem regression guard");
         check(bus.registerService(QString::fromLatin1(managerService)) && provider.start(&error),
               "start manager channel fixture");
     } else {
@@ -480,6 +475,10 @@ int main(int argc, char **argv)
     const bool clientOk = client.exitStatus() == QProcess::NormalExit && client.exitCode() == 0;
     if (app.arguments().contains(QStringLiteral("--manager-error"))) {
         check(clientOk, "client handles unavailable manager service");
+        return 0;
+    }
+    if (managerLegacy) {
+        check(clientOk, "client rejects legacy manager");
         return 0;
     }
     int status = 0;

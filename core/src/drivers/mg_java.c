@@ -45,6 +45,7 @@
 #include "../zip/mg_zip.h"
 #include "mg_driver.h"
 #include "../adb/mg_adbd.h"
+#include "../apk/mg_apk_splits_path.h"
 #include "../apk/mg_arsc.h"
 #include "mg_java.h"
 #include "mg_java_shortcuts.h"
@@ -208,6 +209,8 @@ static mg_lock g_activity_frame_lock = MG_LOCK_INIT;
 static void *g_activity_frame_user;
 static megler_activity_frame_observer g_activity_frame_observer;
 static volatile i32 g_activity_frame_generation;
+static void *g_back_navigation_root_user;
+static megler_back_navigation_root_observer g_back_navigation_root_observer;
 static MG_THREAD_LOCAL i32 t_activity_frame_generation;
 static MG_THREAD_LOCAL bool t_activity_frame_pending;
 static mg_lock g_ui_host_lock = MG_LOCK_INIT;
@@ -376,6 +379,20 @@ bool megler_set_activity_frame_observer(void *user, megler_activity_frame_observ
 
 int megler_current_activity_frame(void) { return t_activity_frame_generation; }
 
+bool megler_set_back_navigation_root_observer(
+    void *user, megler_back_navigation_root_observer observer)
+{
+    bool ok;
+    mg_lock_acquire(&g_activity_frame_lock);
+    ok = !g_back_navigation_root_observer || g_back_navigation_root_user == user;
+    if (ok) {
+        g_back_navigation_root_user = observer ? user : NULL;
+        g_back_navigation_root_observer = observer;
+    }
+    mg_lock_release(&g_activity_frame_lock);
+    return ok;
+}
+
 N(Native_activityFrame)
 {
     int generation = c->args[0].i;
@@ -393,6 +410,19 @@ N(Native_activityFrameStep)
     if (g_activity_frame_observer)
         g_activity_frame_observer(g_activity_frame_user, generation, c->args[1].i);
     mg_atomic_xchg(&g_activity_frame_generation, generation);
+    mg_lock_release(&g_activity_frame_lock);
+}
+
+N(Native_backNavigationRoot)
+{
+    int state = c->args[0].i;
+    if (state < MEGLER_BACK_ROOT_UNKNOWN || state > MEGLER_BACK_ROOT_YES) {
+        mg_warn("java: invalid back navigation root state %d", state);
+        return;
+    }
+    mg_lock_acquire(&g_activity_frame_lock);
+    if (g_back_navigation_root_observer)
+        g_back_navigation_root_observer(g_back_navigation_root_user, state);
     mg_lock_release(&g_activity_frame_lock);
 }
 
@@ -1127,6 +1157,18 @@ N(Native_screenHeight)
     mg_surface s;
     mg_run_surface(&s);
     c->ret.i = s.height;
+}
+N(Native_screenSurfaceSequence)
+{
+    mg_surface s;
+    mg_run_surface(&s);
+    c->ret.j = (i64)s.seq + 1;
+}
+N(Native_screenSurfaceApplied)
+{
+    mg_surface s;
+    mg_run_surface(&s);
+    mg_java_gfx_set_surface_sequence(c->args[0].j == (i64)s.seq + 1 ? (u64)c->args[0].j : 0);
 }
 N(Native_density)
 {
@@ -2218,7 +2260,9 @@ N(Native_uninstallApp)
     const megler_system_host *s = &J.config->system;
     const char *package = text_of(c->args[0].l);
     mg_info("java: the app asks to uninstall %s%s", package, s->uninstall_app ? "" : " (nothing here to uninstall it with)");
+    if (!mg_store_activity_enter()) { c->ret.z = false; return; }
     c->ret.z = s->uninstall_app ? s->uninstall_app(s->user, package) : false;
+    mg_store_activity_leave();
 }
 
 /*
@@ -2716,7 +2760,7 @@ N(Native_acknowledgeInstall)
     free(path);
 }
 
-static char *other_apk_base(const char *package, bool say);
+static char *other_apk_base(const char *package, bool say, bool *shared_splits);
 
 /* A split's name as a part of a file's name: letters, digits, '_' and '.', and no "..". */
 static bool split_name_ok(const char *name)
@@ -2749,8 +2793,8 @@ static bool copy_file(const char *from, const char *to)
  * (other_apk_base) -- put among that app's splits, as Android's installer does with a session that inherits the installed
  * APKs (megler.Installs; Play Store adds an app's on-demand feature modules so: docs/PLAY-FEATURE-DELIVERY.md). The file,
  * by its path among this app's files, has to be a split of that package at the installed base's version. It is copied into
- * the folder the app's splits are read from at its start (megler_run_config.splits_dir, which the shell keeps beside the
- * base as <base>.splits) under Android's name for an installed split, split_<name>.apk, whole or not at all. The split's
+ * the folder the app's splits are read from at its start (megler_run_config.splits_dir) under Android's name for an
+ * installed split, split_<name>.apk, whole or not at all. The split's
  * name; "" when the file is a split of that app which could not be added; null when it is no split of that app at all (a
  * base APK, which is a session to install as a whole). Without `add` the file is looked at and nothing is copied: the
  * same answers, for a session to be decided on before any of it is added. The app has the split from its next start: one
@@ -2759,8 +2803,8 @@ static bool copy_file(const char *from, const char *to)
 N(Native_addSplit)
 {
     const char *package = text_of(c->args[0].l), *guest = text_of(c->args[1].l), *why = NULL;
-    bool own = !strcmp(package, J.package), add = c->args[2].z != 0;
-    char *host = mg_fs_host_path(guest), *base = own ? mg_strdup(J.config->apk_path) : other_apk_base(package, true), *dir = NULL, *to = NULL, *tmp = NULL;
+    bool own = !strcmp(package, J.package), add = c->args[2].z != 0, shared_splits = false;
+    char *host = mg_fs_host_path(guest), *base = own ? mg_strdup(J.config->apk_path) : other_apk_base(package, true, &shared_splits), *dir = NULL, *to = NULL, *tmp = NULL;
     mg_apk_info *part = (mg_apk_info *)mg_alloc(sizeof(*part)), *whole = (mg_apk_info *)mg_alloc(sizeof(*whole));
     bool split = false;
     c->ret.l = NULL;
@@ -2769,11 +2813,12 @@ N(Native_addSplit)
     else if (!mg_apk_read_info(base, whole) || whole->version_code != part->version_code) why = "the split is of another version than the app the phone has";
     else if (!split_name_ok(part->split)) why = "the split's name is no file's name";
     else if (!add) c->ret.l = mg_dvm_new_string(part->split);
+    else if (mg_apk_shared_active_base(base)) why = "shared APK sets can only be changed by the manager";
     else {
         char **have = NULL;
         mg_stat st;
         int n;
-        dir = own && J.config->splits_dir ? mg_strdup(J.config->splits_dir) : mg_sprintf("%s.splits", base);
+        dir = own && J.config->splits_dir ? mg_strdup(J.config->splits_dir) : mg_apk_splits_path(base, shared_splits);
         to = mg_sprintf("%s/split_%s.apk", dir, part->split);
         tmp = mg_sprintf("%s.new", to);
         mg_path_mkdirs(dir);
@@ -2802,7 +2847,7 @@ N(Native_addSplit)
 
 /*
  * appSplits(package): the splits of another app the phone has, by their names, sorted -- the files split_<name>.apk in the
- * folder beside its APK where the shell and the installer keep them (<base>.splits, addSplit) -- which megler.PhoneApps
+ * folder where the shell and the installer keep them (addSplit) -- which megler.PhoneApps
  * names in that app's PackageInfo and ApplicationInfo, at /data/app/<package>-1/split_<name>.apk (other_apk_find); none for
  * an app in one APK, null when where its APK is, is not known here. Google Play reads them to know which of an app's
  * feature modules it has, and updates it with those (TikTok Lite lost its module df_edit_filter at the first update, issue #6).
@@ -2810,12 +2855,13 @@ N(Native_addSplit)
 N(Native_appSplits)
 {
     const char *package = text_of(c->args[0].l);
-    char *base = apps_package_ok(package) && strcmp(package, J.package) ? other_apk_base(package, false) : NULL, *dir, **paths = NULL;
+    bool shared_splits = false;
+    char *base = apps_package_ok(package) && strcmp(package, J.package) ? other_apk_base(package, false, &shared_splits) : NULL, *dir, **paths = NULL;
     int n, i, k = 0;
     mg_jobj *a;
     c->ret.l = NULL;
     if (!base) return;
-    dir = mg_sprintf("%s.splits", base);
+    dir = mg_apk_splits_path(base, shared_splits);
     n = mg_apk_list_splits(dir, &paths);
     /* Each path made its split's name in place (split_<name>.apk), or freed when it is no such file; then the names kept. */
     for (i = 0; i < n; i++) {
@@ -3092,6 +3138,8 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "companionApk", NULL, Native_companionApk },
     { "megler/Native", "screenWidth", NULL, Native_screenWidth },
     { "megler/Native", "screenHeight", NULL, Native_screenHeight },
+    { "megler/Native", "screenSurfaceSequence", "()J", Native_screenSurfaceSequence },
+    { "megler/Native", "screenSurfaceApplied", "(J)V", Native_screenSurfaceApplied },
     { "megler/Native", "density", NULL, Native_density },
     { "megler/Native", "screenDpi", NULL, Native_screenDpi },
     { "megler/Native", "setDensityDpi", NULL, Native_setDensityDpi },
@@ -3187,6 +3235,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "frameMark", NULL, Native_frameMark },
     { "megler/Native", "activityFrameNative", "(IZ)V", Native_activityFrame },
     { "megler/Native", "activityFrameStepNative", "(II)V", Native_activityFrameStep },
+    { "megler/Native", "backNavigationRootNative", "(I)V", Native_backNavigationRoot },
     { "megler/Native", "mainStarted", NULL, Native_mainStarted },
     { "megler/Native", "heapBound", NULL, Native_heapBound },
     { "megler/Native", "heapLimitMb", NULL, Native_heapLimitMb },
@@ -4904,11 +4953,12 @@ static void mount_gms_splits(void)
  * second line of <package>/source.txt, after the description's form); with `say`, said in the log, for the APK is now
  * where the app sees it. NULL when the app is not described, or its APK is not a file this package can see.
  */
-static char *other_apk_base(const char *package, bool say)
+static char *other_apk_base(const char *package, bool say, bool *shared_splits)
 {
     char *path, *text, *line, *end, *apk = NULL;
     size_t size = 0;
     mg_stat st;
+    if (shared_splits) *shared_splits = false;
     if (!apps_package_ok(package)) return NULL;
     path = mg_sprintf("%s/%s/source.txt", J.config->apps_dir, package);
     text = (char *)mg_file_read_all(path, &size);
@@ -4918,7 +4968,10 @@ static char *other_apk_base(const char *package, bool say)
     if (line && (end = (char *)memchr(line + 1, '\n', size - (size_t)(line + 1 - text))) != NULL && end > line + 1) {
         *end = 0;
         if (end[-1] == '\r') end[-1] = 0;
-        if (mg_path_stat(line + 1, &st, NULL) && !st.is_dir) apk = mg_strdup(line + 1);
+        if (mg_path_stat(line + 1, &st, NULL) && !st.is_dir) {
+            apk = mg_strdup(line + 1);
+            if (shared_splits) *shared_splits = mg_apk_shared_splits(text, size, line + 1);
+        }
     }
     free(text);
     if (apk && say) mg_info("java: the APK of %s is /data/app/%s-1/base.apk, to be read (a path asked for it)", package, package);
@@ -4927,17 +4980,21 @@ static char *other_apk_base(const char *package, bool say)
 
 /*
  * mg_fs_other_apks' `find`: a file of another app's /data/app/<package>-1 on the host -- base.apk its APK (other_apk_base),
- * split_<name>.apk one of its splits, in the folder beside the APK where the shell and the installer keep them (addSplit).
+ * split_<name>.apk one of its splits, in the folder where the shell and the installer keep them (addSplit).
  * NULL when it has none such.
  */
 static char *other_apk_find(const char *package, const char *file, void *user)
 {
-    char *base, *path;
+    char *base, *path, *dir;
+    bool shared_splits = false;
     mg_stat st;
     (void)user;
-    if (!strcmp(file, "base.apk")) return other_apk_base(package, true);
-    if (strncmp(file, "split_", 6) || !split_name_ok(file + 6) || (base = other_apk_base(package, false)) == NULL) return NULL;
-    path = mg_sprintf("%s.splits/%s", base, file);
+    if (!strcmp(file, "base.apk")) return other_apk_base(package, true, NULL);
+    if (strncmp(file, "split_", 6) || !split_name_ok(file + 6) ||
+        (base = other_apk_base(package, false, &shared_splits)) == NULL) return NULL;
+    dir = mg_apk_splits_path(base, shared_splits);
+    path = mg_sprintf("%s/%s", dir, file);
+    free(dir);
     free(base);
     if (mg_path_stat(path, &st, NULL) && !st.is_dir) {
         mg_info("java: a split of %s is /data/app/%s-1/%s, to be read (a path asked for it)", package, package, file);

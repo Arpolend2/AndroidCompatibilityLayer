@@ -345,7 +345,7 @@ typedef struct manifest_ctx {
     const arsc *res;
     /* where the parser is */
     int depth;
-    bool in_application, in_activity, in_filter;
+    bool in_application, in_activity, in_filter, invalid_permissions;
     char cur_activity[200], cur_lib[96], cur_func[96];
     bool cur_main, cur_launcher, found_launcher;
     bool cur_disabled;                 /* android:enabled="false": the launcher does not show it, so it is not how the app starts */
@@ -399,19 +399,22 @@ static void add_meta(mg_apk_meta *list, int *n, int cap, const char *name, const
     ++*n;
 }
 
+static const char *const permission_error = "the APK manifest has too many permissions or a permission name is too long";
+
 /* A permission the manifest asks for, once: asked again (by uses-permission-sdk-23 as well), the widest maxSdkVersion stays. */
-static void add_permission(mg_apk_info *info, const char *name, int max_sdk)
+static bool add_permission(mg_apk_info *info, const char *name, int max_sdk)
 {
     int i;
-    if (!name[0] || strlen(name) >= sizeof(info->permissions[0])) return;
+    if (!name[0] || strlen(name) >= sizeof(info->permissions[0])) return false;
     for (i = 0; i < info->npermissions; i++) {
         if (strcmp(info->permissions[i], name)) continue;
         if (!max_sdk || (info->permission_max_sdk[i] && max_sdk > info->permission_max_sdk[i])) info->permission_max_sdk[i] = max_sdk;
-        return;
+        return true;
     }
-    if (info->npermissions >= MG_APK_MAX_PERMISSIONS) return;
+    if (info->npermissions >= MG_APK_MAX_PERMISSIONS) return false;
     mg_strlcpy(info->permissions[info->npermissions], name, sizeof(info->permissions[0]));
     info->permission_max_sdk[info->npermissions++] = max_sdk;
+    return true;
 }
 
 /* Google Play services' SMS Retriever, as a receiver of an app's manifest names it (mg_apk_info.sms_retriever). */
@@ -468,7 +471,8 @@ static void start_element(manifest_ctx *c, const char *tag, const attr *attrs, i
         int max_sdk = 0;
         for (i = 0; i < nattrs; i++)
             if (attrs[i].id == ATTR_MAX_SDK && attrs[i].type >= 0x10 && attrs[i].type <= 0x1f) max_sdk = (int)attrs[i].data;
-        add_permission(info, name->text, max_sdk);
+        if (name->text[0] && !add_permission(info, name->text, max_sdk))
+            c->invalid_permissions = true;
     } else if (!strcmp(tag, "application")) {
         c->in_application = true;
         for (i = 0; i < nattrs; i++) {
@@ -638,7 +642,7 @@ static void manifest_end(void *user, const char *tag)
     c->depth--;
 }
 
-static bool parse_manifest(mg_apk_info *info, const arsc *res, const u8 *xml, u32 size)
+static bool parse_manifest(mg_apk_info *info, const arsc *res, const u8 *xml, u32 size, bool *invalid_permissions)
 {
     manifest_ctx c;
     xml_walker w;
@@ -650,6 +654,11 @@ static bool parse_manifest(mg_apk_info *info, const arsc *res, const u8 *xml, u3
     w.end = manifest_end;
     w.user = &c;
     if (!xml_walk(xml, size, &w)) return false;
+    if (c.invalid_permissions) {
+        if (invalid_permissions) *invalid_permissions = true;
+        mg_strlcpy(info->error, permission_error, sizeof(info->error));
+        return false;
+    }
     if (!info->label[0] && c.label_ref) arsc_string(res, c.label_ref, false, info->label, sizeof(info->label), NULL);
     info->icon_id = c.icon_ref;
     info->label_id = c.label_ref;
@@ -1300,12 +1309,13 @@ static void classify(mg_apk_info *info, mg_zip *const *zips, int nzips, char (*b
  * An APK's manifest, with its resources for the label: the archive is left open in `z` for the caller, and closed when
  * the APK cannot be read (info->error then says why).
  */
-static bool read_manifest(const char *apk_path, mg_zip *z, mg_apk_info *info)
+static bool read_manifest(const char *apk_path, mg_zip *z, mg_apk_info *info, bool *invalid_permissions)
 {
     const mg_zip_entry *me, *re;
     u8 *manifest, *resources = NULL;
     size_t msize = 0, rsize = 0;
     arsc res;
+    if (invalid_permissions) *invalid_permissions = false;
     memset(info, 0, sizeof(*info));
     if (!mg_zip_open(z, apk_path, info->error, sizeof(info->error))) return false;
     me = mg_zip_find(z, "AndroidManifest.xml");
@@ -1318,8 +1328,8 @@ static bool read_manifest(const char *apk_path, mg_zip *z, mg_apk_info *info)
     re = mg_zip_find(z, "resources.arsc");
     if (re) resources = mg_zip_read(z, re, ARSC_MAX, &rsize);
     arsc_open(&res, resources, (u32)rsize);
-    if (!manifest || !parse_manifest(info, &res, manifest, (u32)msize)) {
-        mg_strlcpy(info->error, "the APK's manifest cannot be read", sizeof(info->error));
+    if (!manifest || !parse_manifest(info, &res, manifest, (u32)msize, invalid_permissions)) {
+        if (!info->error[0]) mg_strlcpy(info->error, "the APK's manifest cannot be read", sizeof(info->error));
         free(manifest);
         free(resources);
         mg_zip_close(z);
@@ -1387,7 +1397,7 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
     u32 icon_score = 0, label_score = 0;
     int nz, k;
     zips[0] = (mg_zip *)mg_alloc(sizeof(mg_zip));
-    if (!read_manifest(apk_path, zips[0], info)) {
+    if (!read_manifest(apk_path, zips[0], info, NULL)) {
         free(zips[0]);
         return false;
     }
@@ -1397,13 +1407,26 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
         deps = (split_dependency *)mg_alloc(sizeof(*deps) * MG_APK_MAX_SPLITS);
     for (k = 0; k < nsplits; k++) {
         const char *name = file_name(splits[k]);
+        bool invalid_permissions = false;
         if (nz > MG_APK_MAX_SPLITS) {
             note(info, "Only %d split APKs are read with an app: %s and those after it are left out.", MG_APK_MAX_SPLITS, name);
             break;
         }
         if (!part) part = (mg_apk_info *)mg_alloc(sizeof(*part));
         zips[nz] = (mg_zip *)mg_alloc(sizeof(mg_zip));
-        if (!read_manifest(splits[k], zips[nz], part)) {
+        if (!read_manifest(splits[k], zips[nz], part, &invalid_permissions)) {
+            if (invalid_permissions) {
+                int opened;
+                mg_strlcpy(info->error, part->error, sizeof(info->error));
+                free(zips[nz]);
+                for (opened = 0; opened < nz; ++opened) {
+                    mg_zip_close(zips[opened]);
+                    free(zips[opened]);
+                }
+                free(part);
+                free(deps);
+                return false;
+            }
             note(info, "The split APK %s cannot be read (%s) and is left out.", name, part->error);
             free(zips[nz]);
             continue;
@@ -1417,6 +1440,22 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
             continue;
         }
         info->declares_gamepad |= part->declares_gamepad;
+        {
+            int permission, opened;
+            for (permission = 0; permission < part->npermissions; ++permission) {
+                if (add_permission(info, part->permissions[permission], part->permission_max_sdk[permission])) continue;
+                mg_strlcpy(info->error, "the APK set has too many permissions", sizeof(info->error));
+                mg_zip_close(zips[nz]);
+                free(zips[nz]);
+                for (opened = 0; opened < nz; ++opened) {
+                    mg_zip_close(zips[opened]);
+                    free(zips[opened]);
+                }
+                free(part);
+                free(deps);
+                return false;
+            }
+        }
         info->split_feature[info->nsplits] = part->feature_split;
         info->split_parent[info->nsplits] = -1;
         if (deps) {
@@ -2178,7 +2217,7 @@ bool megler_apk_splash_icon_splits(const char *apk_path, const char *splits_dir,
     for (k = 0; k < n && naccepted < MG_APK_MAX_SPLITS; ++k) {
         mg_zip z;
         mg_apk_info *part = (mg_apk_info *)mg_alloc(sizeof(*part));
-        if (read_manifest(splits[k], &z, part)) {
+        if (read_manifest(splits[k], &z, part, NULL)) {
             if (!strcmp(part->package, info->package) && part->split[0])
                 accepted[naccepted++] = splits[k];
             mg_zip_close(&z);

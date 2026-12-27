@@ -1,13 +1,18 @@
 #include "../external_apk_install.h"
+#include "../app_storage_lock.h"
 #include "../../core/src/apk/mg_apk.h"
 
+#include <QChildEvent>
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QLockFile>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +47,27 @@ static void writeFile(const QString &path, const QByteArray &contents)
     check(file.write(contents) == contents.size(), "write input");
 }
 
+class TrackingExternalInstall : public ExternalApkInstall
+{
+public:
+    using ExternalApkInstall::ExternalApkInstall;
+    std::atomic<int> commitStarts{0};
+    std::atomic<bool> commitOnMainThread{false};
+
+protected:
+    void childEvent(QChildEvent *event) override
+    {
+        ExternalApkInstall::childEvent(event);
+        auto *thread = event->added() ? qobject_cast<QThread *>(event->child()) : nullptr;
+        if (!thread || thread->objectName() != QLatin1String("externalApkCommitWorker")) return;
+        QObject::connect(thread, &QThread::started, this, [this]() {
+            ++commitStarts;
+            if (QThread::currentThread() == QCoreApplication::instance()->thread())
+                commitOnMainThread = true;
+        }, Qt::DirectConnection);
+    }
+};
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -49,9 +75,19 @@ int main(int argc, char **argv)
     check(directory.isValid(), "temporary root");
     const QString apk = directory.path() + QStringLiteral("/base.apk");
     const QString store = directory.path() + QStringLiteral("/store");
-    ExternalApkInstall install(store);
+    TrackingExternalInstall install(store);
     QString mode;
-    bool prompted = false, completed = false, installed = false;
+    install.setUpdateGuard([&mode](const QString &, const QString &, QString *error, bool *versionRejected) {
+        if (mode == QLatin1String("update-same-version")) {
+            if (error) *error = QStringLiteral("same version installed");
+            if (versionRejected) *versionRejected = true;
+            return false;
+        }
+        if (mode != QLatin1String("update-blocked")) return true;
+        if (error) *error = QStringLiteral("RPM installation was not confirmed");
+        return false;
+    });
+    bool prompted = false, completed = false, installed = false, versionNotice = false;
     QString message;
     QEventLoop loop;
     QObject::connect(&install, &ExternalApkInstall::confirmationRequested, &loop,
@@ -61,13 +97,15 @@ int main(int argc, char **argv)
               version == 42, "reviewed metadata");
         const bool updating = mode.startsWith(QLatin1String("update-"));
         check(install.isUpdate() == updating, "update confirmation state");
-        check(QFile::exists(store + QStringLiteral("/org.example.app/base.apk")) ==
+        check(QFile::exists(store + QStringLiteral("/org.example.app/active/base.apk")) ==
               updating, "existing APK is retained until approval");
         if (mode == QLatin1String("accept") || mode == QLatin1String("update-approved"))
             writeFile(apk, "changed");
         if (mode == QLatin1String("unavailable")) install.unavailable();
         else install.decision(mode == QLatin1String("accept") || mode == QLatin1String("update-approved") ||
-                              mode == QLatin1String("update-identical"));
+                              mode == QLatin1String("update-identical") || mode == QLatin1String("update-same-version") ||
+                              mode == QLatin1String("update-locked") ||
+                              mode == QLatin1String("update-blocked"));
     });
     QObject::connect(&install, &ExternalApkInstall::finished, &loop,
                      [&](bool ok, const QString &text) {
@@ -76,29 +114,41 @@ int main(int argc, char **argv)
         message = text;
         loop.quit();
     });
+    QObject::connect(&install, &ExternalApkInstall::versionBlocked, &loop,
+                     [&](const QString &text) { versionNotice = text == QLatin1String("same version installed"); });
 
     const QString cacheDir = store + QStringLiteral("/org.example.app/standalone-rpm");
     const QString cacheId = QStringLiteral("ru.androidcompatibilitylayer.Android0123456789abcdef01234567");
     const QString cacheRpm = cacheDir + QLatin1Char('/') + cacheId + QStringLiteral("-1.0.0-1.aarch64.rpm");
-    for (const QString &next : {QStringLiteral("decline"), QStringLiteral("unavailable"),
+    const QString existingData = store + QStringLiteral("/org.example.app/sdcard/Android/data/saved");
+    QLockFile appLock(appStorageLockPath(store, QStringLiteral("org.example.app")));
+    appLock.setStaleLockTime(0);
+    check(QDir().mkpath(QFileInfo(existingData).absolutePath()), "create existing shared app data");
+    writeFile(existingData, "saved");
+    for (const QString &next : {QStringLiteral("cancel"), QStringLiteral("decline"), QStringLiteral("unavailable"),
                                 QStringLiteral("invalid"), QStringLiteral("split"),
                                 QStringLiteral("symlink"), QStringLiteral("wrong-package"), QStringLiteral("accept"),
                                 QStringLiteral("update"), QStringLiteral("update-invalid"), QStringLiteral("update-declined"),
-                                QStringLiteral("update-identical"), QStringLiteral("update-approved")}) {
+                                QStringLiteral("update-identical"), QStringLiteral("update-same-version"),
+                                QStringLiteral("update-locked"),
+                                QStringLiteral("update-blocked"), QStringLiteral("update-approved")}) {
         mode = next;
-        prompted = completed = installed = false;
+        prompted = completed = installed = versionNotice = false;
         message.clear();
-        writeFile(apk, mode == QLatin1String("update-approved") ? "update payload" :
+        writeFile(apk, (mode == QLatin1String("update-approved") || mode == QLatin1String("update-blocked")) ? "update payload" :
                        mode == QLatin1String("split") ? "split" :
                        (mode == QLatin1String("invalid") || mode == QLatin1String("update-invalid")) ? "invalid" : "original");
         const QString source = mode == QLatin1String("symlink")
             ? directory.path() + QStringLiteral("/link.apk") : apk;
         if (mode == QLatin1String("symlink")) check(QFile::link(apk, source), "create symlink");
+        if (mode == QLatin1String("update-locked")) check(appLock.tryLock(0), "lock existing app");
+        const int previousCommitStarts = install.commitStarts.load();
         QString error;
         check(install.start(source, &error, mode == QLatin1String("wrong-package")
                             ? QStringLiteral("org.example.other")
                             : QString(), mode.startsWith(QLatin1String("update-"))), "start request");
         check(!install.start(apk, &error) && !error.isEmpty(), "concurrent request refused");
+        if (mode == QLatin1String("cancel")) install.cancel();
         QTimer timer;
         timer.setSingleShot(true);
         QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
@@ -112,7 +162,25 @@ int main(int argc, char **argv)
         check(installed == (mode == QLatin1String("accept") || mode == QLatin1String("update-approved") ||
                             mode == QLatin1String("update-identical")),
               "only approval commits");
-        QFile result(store + QStringLiteral("/org.example.app/base.apk"));
+        const bool committed = mode == QLatin1String("accept") || mode == QLatin1String("update-approved") ||
+                               mode == QLatin1String("update-identical") || mode == QLatin1String("update-same-version") ||
+                               mode == QLatin1String("update-locked") ||
+                               mode == QLatin1String("update-blocked");
+        check(install.commitStarts.load() == previousCommitStarts + (committed ? 1 : 0) &&
+              !install.commitOnMainThread.load(), "APK publication runs off the main thread");
+        if (mode == QLatin1String("update-locked")) {
+            check(!installed && message.contains(QStringLiteral("in use")), "locked app reports an error");
+            appLock.unlock();
+        }
+        if (mode == QLatin1String("update-blocked"))
+            check(!installed && message.contains(QStringLiteral("not confirmed")), "unconfirmed RPM reports an error");
+        if (mode == QLatin1String("update-same-version"))
+            check(!installed && versionNotice && message == QLatin1String("same version installed"),
+                  "same-version rejection emits a notification and preserves the APK");
+        QFile existing(existingData);
+        check(existing.open(QIODevice::ReadOnly) && existing.readAll() == "saved",
+              "installation preserves existing shared app data");
+        QFile result(store + QStringLiteral("/org.example.app/active/base.apk"));
         if (mode == QLatin1String("accept") || mode.startsWith(QLatin1String("update"))) {
             check(result.open(QIODevice::ReadOnly) &&
                   result.readAll() == (mode == QLatin1String("update-approved") ? "update payload" : "original"),

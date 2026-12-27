@@ -217,7 +217,7 @@ static bool importHandoff(const QString &path, const QString &store, bool accept
     QTimer::singleShot(10000, &loop, SLOT(quit()));
     loop.exec();
     if (!prompted || !completed || installed != accept) return false;
-    QFile imported(QDir(store).filePath(QStringLiteral("org.example.app/base.apk")));
+    QFile imported(QDir(store).filePath(QStringLiteral("org.example.app/active/base.apk")));
     if (!accept) return !imported.exists();
     return imported.open(QIODevice::ReadOnly) && imported.readAll() == "test APK";
 }
@@ -230,13 +230,14 @@ int main(int argc, char **argv)
     qputenv("XDG_CONFIG_HOME", QFile::encodeName(root.path()));
     QGuiApplication app(argc, argv);
     const QString indexedRoot = QDir(root.path()).filePath(QStringLiteral("indexed-library"));
+    if (!QDir().mkpath(QDir(indexedRoot).filePath(QStringLiteral("org.example.data/sdcard")))) return 1;
     LibraryAppIndex emptyIndex(indexedRoot);
     emptyIndex.start();
     if (!emptyIndex.wait(5000) || !emptyIndex.error.isEmpty() ||
         emptyIndex.contents != QLatin1String("MEGLER_INSTALL_STATUS_V1\n")) return 1;
     const QString indexedApp = QDir(indexedRoot).filePath(QStringLiteral("org.example.app"));
-    if (!QDir().mkpath(indexedApp)) return 1;
-    const QString indexedApk = QDir(indexedApp).filePath(QStringLiteral("base.apk"));
+    if (!QDir().mkpath(QDir(indexedApp).filePath(QStringLiteral("active")))) return 1;
+    const QString indexedApk = QDir(indexedApp).filePath(QStringLiteral("active/base.apk"));
     QFile indexedFile(indexedApk);
     if (!indexedFile.open(QIODevice::WriteOnly) || indexedFile.write("test APK") != 8) return 1;
     indexedFile.close();
@@ -248,19 +249,17 @@ int main(int argc, char **argv)
         !addedIndex.contents.contains(QLatin1String("org.example.app\t\tExample\t\t42\n"))) return 1;
     const QString describedApp = QDir(sharedIndex).filePath(QStringLiteral("org.example.app"));
     const QString sharedApk = QDir(describedApp).filePath(QStringLiteral("base.apk"));
-    QFile publishedApk(sharedApk), publishedSource(QDir(describedApp).filePath(QStringLiteral("source.txt")));
-    if (!publishedApk.open(QIODevice::ReadOnly) || publishedApk.readAll() != "test APK" ||
-        !publishedSource.open(QIODevice::ReadOnly) ||
+    QFile publishedSource(QDir(describedApp).filePath(QStringLiteral("source.txt")));
+    if (QFileInfo::exists(sharedApk) || !publishedSource.open(QIODevice::ReadOnly) ||
         publishedSource.readLine() != "description 3\n" ||
-        publishedSource.readLine() != QFile::encodeName(sharedApk) + '\n') return 1;
-    publishedApk.close();
+        publishedSource.readLine() != QFile::encodeName(indexedApk) + '\n') return 1;
     publishedSource.close();
     QString componentError;
     const QString packages = addedIndex.contents;
     if (!LibraryAppIndex::copyDescriptions(sharedIndex, componentCache, packages, &componentError) ||
         !componentError.isEmpty() ||
         !QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/services.json"))).isFile() ||
-        QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/base.apk"))).exists()) return 1;
+        QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/active/base.apk"))).exists()) return 1;
     if (!QFile::remove(QDir(describedApp).filePath(QStringLiteral("services.json"))) ||
         !LibraryAppIndex::copyDescriptions(sharedIndex, componentCache, packages, &componentError) ||
         QFileInfo(QDir(componentCache).filePath(QStringLiteral("org.example.app/services.json"))).exists()) return 1;
@@ -276,14 +275,16 @@ int main(int argc, char **argv)
     updatedIndex.start();
     if (!updatedIndex.wait(5000) || !updatedIndex.error.isEmpty() ||
         !updatedIndex.contents.contains(QLatin1String("org.example.app\t\tExample\t\t43\n")) ||
-        !publishedApk.open(QIODevice::ReadOnly) || publishedApk.readAll() != "next APK") return 1;
-    publishedApk.close();
+        QFileInfo::exists(sharedApk) ||
+        !indexedFile.open(QIODevice::ReadOnly) || indexedFile.readAll() != "next APK") return 1;
+    indexedFile.close();
     if (!indexedFile.open(QIODevice::WriteOnly | QIODevice::Truncate) || indexedFile.write("bad") != 3) return 1;
     indexedFile.close();
     LibraryAppIndex brokenIndex(indexedRoot);
     brokenIndex.start();
     if (!brokenIndex.wait(5000) || brokenIndex.error.isEmpty() || !brokenIndex.contents.isEmpty()) return 1;
-    if (!indexedFile.remove() || !QDir().rmdir(indexedApp)) return 1;
+    if (!indexedFile.remove() || !QDir().rmdir(QDir(indexedApp).filePath(QStringLiteral("active"))) ||
+        !QDir().rmdir(indexedApp)) return 1;
     LibraryAppIndex removedIndex(indexedRoot);
     removedIndex.start();
     if (!removedIndex.wait(5000) || !removedIndex.error.isEmpty() ||

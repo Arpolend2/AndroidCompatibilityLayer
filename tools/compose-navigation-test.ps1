@@ -26,6 +26,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Compose navigation test compilation failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Navigation 3 tests failed.' }
 & $java -cp $unit megler.ComposeNavigationTest nav2
 if ($LASTEXITCODE -ne 0) { throw 'Navigation 2 tests failed.' }
+& $java -cp $unit megler.ComposeNavigationTest store-root
+if ($LASTEXITCODE -ne 0) { throw 'Store root detection tests failed.' }
+& $java -cp $unit megler.ComposeNavigationTest microg-root
+if ($LASTEXITCODE -ne 0) { throw 'microG root detection tests failed.' }
 & $java -cp $unit megler.ComposeNavigationTest failure
 if ($LASTEXITCODE -ne 0) { throw 'Compose hook failure test failed.' }
 

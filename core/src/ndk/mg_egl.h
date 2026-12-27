@@ -273,6 +273,17 @@ bool mg_egl_surface_bind(u32 texture, bool require_unused);
 bool mg_egl_surface_upload(u32 texture, const u8 *rgba, int width, int height);
 bool mg_egl_surface_delete(u32 texture);
 bool mg_egl_surface_presentation_time(i64 *timestamp);
+/* Configuration of the native window frame currently being presented, or 0 if untracked. */
+u64 mg_egl_presented_surface_sequence(void);
+struct mg_nwindow;
+typedef struct mg_egl_window_scope {
+    struct mg_nwindow *window;
+    struct mg_nwindow *snapshot;
+    u64 sequence;
+} mg_egl_window_scope;
+mg_egl_window_scope mg_egl_window_scope_enter(struct mg_nwindow *window, u64 sequence);
+void mg_egl_window_scope_leave(mg_egl_window_scope previous);
+struct mg_nwindow *mg_egl_window_scope_acquire(struct mg_nwindow *window);
 
 /*
  * Hardware buffers' textures (ndk/mg_ahb.c): an EGL image of a buffer's texture, made with the buffer's pixels the first

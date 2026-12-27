@@ -31,25 +31,7 @@ public:
     // Use on one Qt thread. Reentrant close cancels open without dropping its pending D-Bus call.
     bool open(QString *error)
     {
-        return openImpl(QString(), QString(), QByteArray(), error);
-    }
-
-    bool openClient(const QString &expectedPackage, QString *error)
-    {
-        if (expectedPackage.isEmpty()) {
-            if (error) *error = QStringLiteral("The client package is required.");
-            return false;
-        }
-        return openImpl(expectedPackage, QString(), QByteArray(), error);
-    }
-
-    bool openClient(const QString &expectedPackage, const QString &apkPath, QString *error)
-    {
-        if (expectedPackage.isEmpty() || apkPath.isEmpty()) {
-            if (error) *error = QStringLiteral("The client package and APK path are required.");
-            return false;
-        }
-        return openImpl(expectedPackage, apkPath, QByteArray(), error);
+        return openImpl(QString(), QByteArray(), error);
     }
 
     bool openClientWithMetadata(const QString &expectedPackage, const QByteArray &metadata,
@@ -59,7 +41,7 @@ public:
             if (error) *error = QStringLiteral("The client package and bounded APK metadata are required.");
             return false;
         }
-        return openImpl(expectedPackage, QString(), metadata, error);
+        return openImpl(expectedPackage, metadata, error);
     }
 
     int uid() const { return m_uid; }
@@ -67,8 +49,7 @@ public:
     QString package() const { return m_package; }
 
 private:
-    bool openImpl(const QString &expectedPackage, const QString &apkPath,
-                  const QByteArray &metadata, QString *error)
+    bool openImpl(const QString &expectedPackage, const QByteArray &metadata, QString *error)
     {
         if (error) error->clear();
         if (m_opening || m_opened || m_closed) {
@@ -88,10 +69,7 @@ private:
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
             expectedPackage.isEmpty() ? QStringLiteral("OpenChannel")
-                : !metadata.isEmpty() ? QStringLiteral("OpenClientChannelWithMetadata")
-                : apkPath.isEmpty() ? QStringLiteral("OpenClientChannel")
-                                    : QStringLiteral("OpenClientChannelWithApk"));
-        if (!apkPath.isEmpty()) request << apkPath;
+                                      : QStringLiteral("OpenClientChannelWithMetadata"));
         if (!metadata.isEmpty()) request << metadata;
         request.setAutoStartService(true);
         QDBusUnixFileDescriptor descriptor;
@@ -110,19 +88,6 @@ private:
                 }
             };
             waitForCall();
-            if (!m_closed && (!apkPath.isEmpty() || !metadata.isEmpty()) && watcher->isFinished() &&
-                watcher->reply().type() == QDBusMessage::ErrorMessage &&
-                (watcher->reply().errorName() == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod") ||
-                 watcher->reply().errorName() == QLatin1String("org.freedesktop.DBus.Error.UnknownInterface"))) {
-                QDBusMessage legacyRequest = QDBusMessage::createMethodCall(
-                    QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
-                    QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
-                    QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
-                    QStringLiteral("OpenClientChannel"));
-                legacyRequest.setAutoStartService(true);
-                watcher.reset(new QDBusPendingCallWatcher(m_bus->asyncCall(legacyRequest, 15000)));
-                waitForCall();
-            }
             m_opening = false;
             if (m_closed) {
                 if (error) *error = QStringLiteral("The manager channel request was cancelled.");

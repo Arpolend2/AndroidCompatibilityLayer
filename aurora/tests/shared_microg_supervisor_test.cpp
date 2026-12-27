@@ -19,10 +19,11 @@
 
 namespace {
 enum { Ready = 1, Open = 2, Close = 3, Stop = 4, Ack = 5, Nack = 6, Disconnected = 7 };
-enum { HeaderSize = 28, FrameHeaderSize = 56, FrameChunk = 60 * 1024 };
+enum { HeaderSize = 28, FrameHeaderSize = 64, FrameChunk = 60 * 1024 };
 
 bool sawFrameDelivered = false;
 bool sawFrameSuppressed = false;
+bool sawInconsistentScene = false;
 
 void captureDiagnostics(QtMsgType, const QMessageLogContext &, const QString &message)
 {
@@ -30,6 +31,8 @@ void captureDiagnostics(QtMsgType, const QMessageLogContext &, const QString &me
         sawFrameDelivered = true;
     if (message.startsWith(QLatin1String("Shared microG UI frame suppressed:")))
         sawFrameSuppressed = true;
+    if (message.contains(QLatin1String("Inconsistent shared microG UI frame chunks")))
+        sawInconsistentScene = true;
 }
 
 void write32(char *buffer, quint32 value)
@@ -138,7 +141,7 @@ bool sendFrame(int fd, quint64 channelId, quint64 sequence, bool nonzero)
         quint32 chunk = total - offset;
         if (chunk > FrameChunk) chunk = FrameChunk;
         std::memcpy(packet, "MGUI", 4);
-        write32(packet + 4, 2);
+        write32(packet + 4, 3);
         write64(packet + 8, channelId);
         write64(packet + 16, sequence);
         write32(packet + 24, width);
@@ -148,6 +151,7 @@ bool sendFrame(int fd, quint64 channelId, quint64 sequence, bool nonzero)
         write32(packet + 40, offset);
         write32(packet + 44, chunk);
         write64(packet + 48, 1);
+        write64(packet + 56, 42);
         unsigned char *pixels = reinterpret_cast<unsigned char *>(packet + FrameHeaderSize);
         for (quint32 i = 0; i < chunk; ++i)
             pixels[i] = nonzero ? static_cast<unsigned char>((offset + i) * 37 + 11) : 0;
@@ -164,7 +168,7 @@ bool sendSmallFrame(int fd, quint64 channelId, quint64 sequence = 1,
 {
     char packet[FrameHeaderSize + 16];
     std::memcpy(packet, "MGUI", 4);
-    write32(packet + 4, 2);
+    write32(packet + 4, 3);
     write64(packet + 8, channelId);
     write64(packet + 16, sequence);
     write32(packet + 24, 2);
@@ -174,6 +178,7 @@ bool sendSmallFrame(int fd, quint64 channelId, quint64 sequence = 1,
     write32(packet + 40, 0);
     write32(packet + 44, 16);
     write64(packet + 48, generation);
+    write64(packet + 56, 42);
     for (int i = 0; i < 16; ++i)
         packet[FrameHeaderSize + i] = static_cast<char>(fill + i);
     return ::send(fd, packet, sizeof(packet), MSG_NOSIGNAL) ==
@@ -181,12 +186,14 @@ bool sendSmallFrame(int fd, quint64 channelId, quint64 sequence = 1,
 }
 
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
-bool sendGpuFixture(quint64 channel, quint64 generation, quint64 id, bool expected)
+bool sendGpuFixture(quint64 channel, quint64 generation, quint64 id, bool expected,
+                    bool sceneResource = false)
 {
     AuroraDmaBufFrame frame;
     frame.id = id;
     frame.channel = channel;
     frame.generation = generation;
+    frame.sceneResource = sceneResource;
     frame.width = frame.height = 2;
     frame.fourcc = 0x34325241;
     frame.planeCount = 1;
@@ -197,6 +204,81 @@ bool sendGpuFixture(quint64 channel, quint64 generation, quint64 id, bool expect
     bool accepted = false;
     return ::poll(&ready, 1, 2000) > 0 &&
         EmbeddedGpuTransport::receiveReplyPacket(5, id, &accepted) && accepted == expected;
+}
+
+bool sendSceneFixture(quint64 channel, quint64 generation, quint64 sequence, quint64 resource,
+                      bool inconsistent = false)
+{
+    PreviewSceneFrame commands;
+    PreviewSceneCommand rectangle;
+    rectangle.type = PreviewSceneCommand::Rectangle;
+    for (int i = 0; i < 250; ++i) commands.append(rectangle);
+    PreviewSceneCommand texture;
+    texture.type = PreviewSceneCommand::EglTexture;
+    texture.eglFrame = std::make_shared<PreviewSceneEglFrame>();
+    commands.append(texture);
+    QByteArray data;
+    QString error;
+    if (!PreviewSceneWire::encode(commands, generation == 1 ? 480 : 800,
+                                  generation == 1 ? 800 : 480,
+                                  [resource](const PreviewSceneEglFramePtr &) { return resource; },
+                                  &data, &error) || data.size() <= FrameChunk) return false;
+    for (int offset = 0; offset < data.size();) {
+        const int chunk = qMin(int(FrameChunk), data.size() - offset);
+        QByteArray packet(FrameHeaderSize + chunk, '\0');
+        std::memcpy(packet.data(), "MGSC", 4);
+        write32(packet.data() + 4, 2);
+        write64(packet.data() + 8, channel);
+        write64(packet.data() + 16, sequence);
+        write32(packet.data() + 36, quint32(data.size() + (inconsistent && offset ? 1 : 0)));
+        write32(packet.data() + 40, quint32(offset));
+        write32(packet.data() + 44, quint32(chunk));
+        write64(packet.data() + 48, generation);
+        write64(packet.data() + 56, 42);
+        std::memcpy(packet.data() + FrameHeaderSize, data.constData() + offset, size_t(chunk));
+        if (::send(4, packet.constData(), size_t(packet.size()), MSG_NOSIGNAL) != packet.size())
+            return false;
+        offset += chunk;
+    }
+    struct pollfd ready = {4, POLLIN, 0};
+    char reply[16];
+    if (inconsistent)
+        return ::poll(&ready, 1, 2000) > 0 && ::recv(4, reply, sizeof(reply), MSG_TRUNC) <= 0;
+    return ::poll(&ready, 1, 2000) > 0 && ::recv(4, reply, sizeof(reply), MSG_TRUNC) == sizeof(reply) &&
+        !std::memcmp(reply, "MGSA", 4) && read64(reply + 4) == sequence && read32(reply + 12) == 1;
+}
+
+int sceneFixtureWorker(bool inconsistent)
+{
+    if (!sendReply(3, Ready, 0)) return 90;
+    char packet[HeaderSize + 255], ancillary[CMSG_SPACE(sizeof(int))];
+    struct iovec vec = {packet, sizeof(packet)};
+    struct msghdr message = {};
+    message.msg_iov = &vec;
+    message.msg_iovlen = 1;
+    message.msg_control = ancillary;
+    message.msg_controllen = sizeof(ancillary);
+    if (::recvmsg(3, &message, MSG_CMSG_CLOEXEC) < HeaderSize || read32(packet + 4) != Open)
+        return 91;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int))) return 92;
+    int client = -1;
+    std::memcpy(&client, CMSG_DATA(header), sizeof(client));
+    const quint64 channel = read64(packet + 8);
+    if (!sendReply(3, 8, channel) || !sendReply(3, Ack, channel) ||
+        !sendGpuFixture(channel, 1, 1, true, true) ||
+        !sendSceneFixture(channel, 1, 1, 1)) return 93;
+    if (inconsistent)
+        return sendSceneFixture(channel, 1, 2, 1, true) ? 0 : 95;
+    if (!sendReply(3, 9, channel) || !sendReply(3, 8, channel) ||
+        !sendGpuFixture(channel, 1, 2, true, true) ||
+        !sendSceneFixture(channel, 1, 2, 2) ||
+        !sendGpuFixture(channel, 2, 3, true, true) ||
+        !sendSceneFixture(channel, 2, 3, 3) ||
+        ::send(client, "D", 1, MSG_NOSIGNAL) != 1) return 93;
+    ::close(client);
+    return 0;
 }
 
 int gpuFixtureWorker()
@@ -234,7 +316,7 @@ int gpuFixtureWorker()
 
 int fakeWorker(bool rejectOpen, bool disconnectOpen, bool disconnectOnClose, bool exitAfterReady,
                bool sendFrames, bool sendFrameBeforeUi, bool sendKeyboard, bool receiveResize,
-               bool sendBurst, bool sendStaleFrame, bool webViewBridge)
+               bool sendBurst, bool sendStaleFrame, bool webViewBridge, int settingsMode)
 {
     struct Channel {
         quint64 id;
@@ -242,6 +324,7 @@ int fakeWorker(bool rejectOpen, bool disconnectOpen, bool disconnectOnClose, boo
     };
     Channel channels[32];
     int channelCount = 0;
+    quint64 settingsGeneration = 0;
     if (!sendReply(3, Ready, 0)) return 21;
     if (exitAfterReady) {
         usleep(200000);
@@ -360,14 +443,44 @@ int fakeWorker(bool rejectOpen, bool disconnectOpen, bool disconnectOnClose, boo
                 std::memcmp(packet + HeaderSize + 8, "{\"call\":true}", 13) != 0) return 74;
             if (!sendWebViewCallResult(3, channelId, 1, pid, QByteArray("{\"ok\":true}"))) return 75;
         } else if (type == 21 && receiveResize) {
-            if (count != HeaderSize + 16 || receivedCount || packageLength != 16 ||
+            if (count != HeaderSize + 24 || receivedCount || packageLength != 24 ||
                 read64(packet + HeaderSize) != 1 ||
                 !((uid == 480 && pid == 800 && read32(packet + HeaderSize + 8) == 160 &&
-                   read32(packet + HeaderSize + 12) == 0) ||
+                   read32(packet + HeaderSize + 12) == 0 && read64(packet + HeaderSize + 16) == 0) ||
                   (uid == 800 && pid == 480 && read32(packet + HeaderSize + 8) == 160 &&
-                   read32(packet + HeaderSize + 12) == 1)))
+                   read32(packet + HeaderSize + 12) == 1 && read64(packet + HeaderSize + 16) == 73)))
                 return 47;
             if (!sendKeyboardShow(3, channelId, 5)) return 48;
+        } else if (type == 30 && settingsMode) {
+            if (count != HeaderSize || receivedCount || channelId != quint64(0x7fffffffffffffffULL) ||
+                uid || pid || packageLength) return 80;
+            if (settingsMode == 3) return 0;
+            if (settingsMode == 6) {
+                ++settingsGeneration;
+                if (!sendReply(3, 8, channelId) || !sendReply(3, Ack, channelId)) return 87;
+                continue;
+            }
+            if (settingsMode == 5) {
+                if (!sendReply(3, 8, channelId)) return 85;
+                sleep(10);
+                return 86;
+            }
+            if (settingsMode == 4) {
+                if (!sendReply(3, 8, channelId) || !sendReply(3, 9, channelId) ||
+                    !sendReply(3, Nack, channelId)) return 84;
+            } else if (settingsMode == 2) {
+                if (!sendReply(3, Nack, channelId)) return 81;
+            } else {
+                if (!sendReply(3, 8, channelId)) return 82;
+                usleep(300000);
+                if (!sendReply(3, Ack, channelId) || !sendReply(3, 9, channelId)) return 83;
+            }
+        } else if (type == 31 && settingsMode == 6) {
+            if (count != HeaderSize + 8 || receivedCount ||
+                channelId != quint64(0x7fffffffffffffffULL) || uid || pid ||
+                packageLength != 8 || read64(packet + HeaderSize) != settingsGeneration)
+                return 88;
+            if (!sendReply(3, 9, channelId)) return 89;
         } else if (type == Stop) {
             if (count != HeaderSize || receivedCount || channelId || uid || pid || packageLength) return 31;
             for (int i = 0; i < channelCount; ++i) ::close(channels[i].fd);
@@ -402,6 +515,67 @@ bool check(bool value, const char *description)
 }
 
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+bool sceneTransportTest(bool inconsistent = false)
+{
+        QTemporaryDir directory;
+        if (!directory.isValid()) return false;
+        const QByteArray path = QFile::encodeName(directory.path() + QStringLiteral("/wayland"));
+        sockaddr_un address = {};
+        address.sun_family = AF_UNIX;
+        if (path.size() >= int(sizeof(address.sun_path))) return false;
+        std::memcpy(address.sun_path, path.constData(), size_t(path.size()) + 1);
+        const int wayland = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (wayland < 0 || ::bind(wayland, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+            ::listen(wayland, 1) != 0) {
+            if (wayland >= 0) ::close(wayland);
+            return false;
+        }
+        const QByteArray oldDisplay = qgetenv("WAYLAND_DISPLAY");
+        qputenv("WAYLAND_DISPLAY", path);
+        SharedMicrogSupervisor supervisor;
+        int client = -1, scenes = 0;
+        bool valid = true;
+        bool died = false;
+        sawInconsistentScene = false;
+        QEventLoop loop;
+        QObject::connect(&supervisor, &SharedMicrogSupervisor::workerDied, &loop, [&]() {
+            died = true;
+            loop.quit();
+        });
+        QObject::connect(&supervisor, &SharedMicrogSupervisor::authenticationSceneChanged,
+            [&](quint64 channel, quint64 generation, const PreviewSceneFrame &commands, int width, int height, quint64 surfaceEpoch) {
+                ++scenes;
+                valid = valid && channel == 78 && generation == quint64(scenes) &&
+                        width == (scenes == 1 ? 480 : 800) &&
+                        height == (scenes == 1 ? 800 : 480) && surfaceEpoch == 42 && commands.size() == 251 &&
+                        commands.last().eglFrame && commands.last().eglFrame->importTexture;
+            });
+        QString error;
+        bool ok = supervisor.configure(QCoreApplication::applicationFilePath(),
+                        QStringList() << (inconsistent ? QStringLiteral("--fake-worker-scene-invalid")
+                                                       : QStringLiteral("--fake-worker-scene")), &error) &&
+                  openTestChannel(&supervisor, 78, &client, &error);
+        if (ok) {
+            QSocketNotifier marker(client, QSocketNotifier::Read);
+            bool done = false;
+            QObject::connect(&marker, &QSocketNotifier::activated, &loop, [&](int) {
+                char byte = 0;
+                done = ::recv(client, &byte, 1, 0) == 1 && byte == 'D';
+                loop.quit();
+            });
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            if (!died) loop.exec();
+            ok = inconsistent ? died && sawInconsistentScene && valid && scenes == 1
+                              : done && valid && scenes == 2;
+            ::close(client);
+        }
+        supervisor.stop();
+        if (oldDisplay.isEmpty()) qunsetenv("WAYLAND_DISPLAY");
+        else qputenv("WAYLAND_DISPLAY", oldDisplay);
+        ::close(wayland);
+        return ok;
+}
+
 bool gpuOwnerBoundaryTest()
 {
     QTemporaryDir directory;
@@ -469,8 +643,10 @@ int main(int argc, char **argv)
     bool workerMode = false, rejectOpen = false, disconnectOpen = false, disconnectOnClose = false;
     bool sendFrames = false, sendFrameBeforeUi = false, sendKeyboard = false, receiveResize = false, sendBurst = false, sendStaleFrame = false;
     bool exitAfterReady = false, gpu = false, failGpu = false, webViewBridge = false;
+    bool delayedReady = false;
+    int settingsMode = 0;
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
-    bool gpuOwnerFixture = false;
+    bool gpuOwnerFixture = false, sceneFixture = false, sceneInconsistent = false;
 #endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--shared-microg-worker") == 0) workerMode = true;
@@ -485,10 +661,22 @@ int main(int argc, char **argv)
         else if (std::strcmp(argv[i], "--fake-worker-burst") == 0) sendBurst = true;
         else if (std::strcmp(argv[i], "--fake-worker-stale-frame") == 0) sendStaleFrame = true;
         else if (std::strcmp(argv[i], "--fake-worker-webview") == 0) webViewBridge = true;
+        else if (std::strcmp(argv[i], "--fake-worker-delayed-ready") == 0) delayedReady = true;
+        else if (std::strcmp(argv[i], "--fake-worker-settings") == 0) settingsMode = 1;
+        else if (std::strcmp(argv[i], "--fake-worker-settings-reject") == 0) settingsMode = 2;
+        else if (std::strcmp(argv[i], "--fake-worker-settings-exit") == 0) settingsMode = 3;
+        else if (std::strcmp(argv[i], "--fake-worker-settings-launch-fails") == 0) settingsMode = 4;
+        else if (std::strcmp(argv[i], "--fake-worker-settings-timeout") == 0) settingsMode = 5;
+        else if (std::strcmp(argv[i], "--fake-worker-settings-close") == 0) settingsMode = 6;
         else if (std::strcmp(argv[i], "--gpu-canvas") == 0) gpu = true;
         else if (std::strcmp(argv[i], "--fake-worker-gpu-fails") == 0) failGpu = true;
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
         else if (std::strcmp(argv[i], "--fake-worker-gpu-owner") == 0) gpuOwnerFixture = true;
+        else if (std::strcmp(argv[i], "--fake-worker-scene") == 0) sceneFixture = true;
+        else if (std::strcmp(argv[i], "--fake-worker-scene-invalid") == 0) {
+            sceneFixture = true;
+            sceneInconsistent = true;
+        }
 #endif
     }
     if (workerMode && gpu && failGpu) {
@@ -499,16 +687,123 @@ int main(int argc, char **argv)
     if (workerMode) {
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
         if (gpuOwnerFixture) return gpu ? gpuFixtureWorker() : 66;
+        if (sceneFixture) return gpu ? sceneFixtureWorker(sceneInconsistent) : 94;
 #endif
+        if (delayedReady) usleep(400000);
         return fakeWorker(rejectOpen, disconnectOpen, disconnectOnClose, exitAfterReady,
                           sendFrames, sendFrameBeforeUi, sendKeyboard, receiveResize,
-                          sendBurst, sendStaleFrame, webViewBridge);
+                          sendBurst, sendStaleFrame, webViewBridge, settingsMode);
     }
 
     QCoreApplication app(argc, argv);
     qInstallMessageHandler(captureDiagnostics);
+    {
+        SharedMicrogSupervisor supervisor;
+        QString error;
+        if (!supervisor.configure(QCoreApplication::applicationFilePath(),
+                                  QStringList() << QStringLiteral("--fake-worker-settings-close"), &error) ||
+            !supervisor.startRetained(&error)) return 1;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool accepted = false, closed = false, sent = false;
+            quint64 channel = 0;
+            QEventLoop loop;
+            QObject::connect(&supervisor, &SharedMicrogSupervisor::authenticationUiChanged,
+                             &loop, [&](quint64 id, bool active) {
+                if (active) channel = id;
+                else { closed = true; loop.quit(); }
+            });
+            if (!supervisor.requestSettingsAsync([&](bool success, const QString &) {
+                    accepted = success;
+                    if (success) sent = supervisor.closeAuthenticationUi(channel);
+                    else loop.quit();
+                }, &error)) return 1;
+            QTimer::singleShot(4000, &loop, &QEventLoop::quit);
+            loop.exec();
+            if (!check(accepted && sent && closed && !supervisor.authenticationGeneration(channel),
+                       "settings close carries the active generation and permits reopening")) return 1;
+        }
+        supervisor.stop();
+    }
+    for (int mode = 1; mode <= 5; ++mode) {
+        SharedMicrogSupervisor supervisor;
+        QString error;
+        const QString argument = mode == 1 ? QStringLiteral("--fake-worker-settings") :
+            mode == 2 ? QStringLiteral("--fake-worker-settings-reject") :
+            mode == 3 ? QStringLiteral("--fake-worker-settings-exit") :
+            mode == 4 ? QStringLiteral("--fake-worker-settings-launch-fails") :
+                        QStringLiteral("--fake-worker-settings-timeout");
+        if (!supervisor.configure(QCoreApplication::applicationFilePath(), QStringList() << argument, &error) ||
+            !supervisor.startRetained(&error)) return 1;
+        int starts = 0, finishes = 0;
+        QObject::connect(&supervisor, &SharedMicrogSupervisor::authenticationUiChanged,
+                         [&](quint64, bool active) { active ? ++starts : ++finishes; });
+        const int attempts = mode == 1 ? 2 : 1;
+        for (int i = 0; i < attempts; ++i) {
+            bool done = false, accepted = false, timerFired = false;
+            QEventLoop loop;
+            QTimer::singleShot(50, &loop, [&]() { timerFired = !done; });
+            QTimer::singleShot(mode == 5 ? 8000 : 4000, &loop, &QEventLoop::quit);
+            if (!supervisor.requestSettingsAsync([&](bool success, const QString &) {
+                    done = true;
+                    accepted = success;
+                    if (mode != 1) loop.quit();
+                }, &error)) return 1;
+            if (mode == 1) {
+                QObject::connect(&supervisor, &SharedMicrogSupervisor::authenticationUiChanged,
+                                 &loop, [&](quint64, bool active) { if (!active && done) loop.quit(); });
+            }
+            loop.exec();
+            if (!check(done && accepted == (mode == 1) &&
+                       (mode != 1 || (timerFired && starts == i + 1 && finishes == i + 1)) &&
+                       (mode != 4 || (starts == 1 && finishes == 1)),
+                       "settings request reports result without blocking and permits reopening")) return 1;
+        }
+        supervisor.stop();
+    }
+    {
+        SharedMicrogSupervisor supervisor;
+        QString error;
+        bool completed = false, accepted = false;
+        int client = -1;
+        if (!supervisor.configure(QCoreApplication::applicationFilePath(),
+                                  QStringList() << QStringLiteral("--fake-worker-settings"), &error) ||
+            !supervisor.startRetained(&error) ||
+            !supervisor.requestSettingsAsync([&](bool success, const QString &) {
+                completed = true;
+                accepted = success;
+            }, &error) ||
+            !openTestChannel(&supervisor, 123, &client, &error) ||
+            !check(completed && accepted, "settings reply is handled while opening another channel"))
+            return 1;
+        supervisor.closeChannel(123);
+        ::close(client);
+        supervisor.stop();
+    }
+    {
+        SharedMicrogSupervisor supervisor;
+        QString error;
+        bool timerBeforeReady = false;
+        bool ready = false;
+        QEventLoop loop;
+        QObject::connect(&supervisor, &SharedMicrogSupervisor::workerReady, &loop, [&]() {
+            ready = true;
+            loop.quit();
+        });
+        QTimer::singleShot(50, &loop, [&]() { timerBeforeReady = !ready; });
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+        if (!supervisor.configure(QCoreApplication::applicationFilePath(),
+                                  QStringList() << QStringLiteral("--fake-worker-delayed-ready"), &error) ||
+            !supervisor.startRetainedAsync(&error) || supervisor.isReady())
+            return 1;
+        loop.exec();
+        if (!check(ready && timerBeforeReady && supervisor.isReady(),
+                   "event loop remains responsive while worker starts")) return 1;
+        supervisor.stop();
+    }
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     if (!check(gpuOwnerBoundaryTest(), "GPU frames cannot cross sign-in generations")) return 1;
+    if (!check(sceneTransportTest(), "scene resources and chunks respect UI generations")) return 1;
+    if (!check(sceneTransportTest(true), "inconsistent scene chunk sizes terminate the worker")) return 1;
 #endif
     const QString realWorker = QString::fromLocal8Bit(qgetenv("MEGLER_SHARED_MICROG_TEST_WORKER"));
     if (!realWorker.isEmpty()) {
@@ -591,6 +886,23 @@ int main(int argc, char **argv)
                 clientFd = -1;
             }
             supervisor.releaseRetention();
+            SharedMicrogSupervisor asyncSupervisor;
+            int asyncDeaths = 0;
+            bool asyncReady = false;
+            QEventLoop asyncLoop;
+            QObject::connect(&asyncSupervisor, &SharedMicrogSupervisor::workerDied,
+                             [&]() { ++asyncDeaths; });
+            QObject::connect(&asyncSupervisor, &SharedMicrogSupervisor::workerReady,
+                             &asyncLoop, [&]() { asyncReady = true; asyncLoop.quit(); });
+            QTimer::singleShot(3000, &asyncLoop, &QEventLoop::quit);
+            ok &= check(asyncSupervisor.configure(program,
+                        QStringList() << QStringLiteral("--fake-worker-gpu-fails"), &error),
+                        "configure asynchronous GPU startup failure fixture");
+            ok &= check(asyncSupervisor.startRetainedAsync(&error), "start asynchronous GPU worker");
+            asyncLoop.exec();
+            ok &= check(asyncReady && asyncDeaths == 0,
+                        "asynchronous GPU startup retries without reporting worker death");
+            asyncSupervisor.releaseRetention();
         }
         if (listener >= 0) ::close(listener);
         if (hadDisplay) qputenv("WAYLAND_DISPLAY", oldDisplay);
@@ -731,15 +1043,16 @@ int main(int argc, char **argv)
         int frameClientFd = -1;
         int frameCount = 0, uiStartedCount = 0;
         quint64 readyChannel = 0;
-        quint64 nonzeroBytes = 0;
+        quint64 nonzeroBytes = 0, receivedEpoch = 0;
         QObject::connect(&supervisor, &SharedMicrogSupervisor::authenticationUiChanged,
                          [&uiStartedCount](quint64, bool active) {
             if (active) ++uiStartedCount;
         });
         QObject::connect(&supervisor, &SharedMicrogSupervisor::authenticationFrameChanged,
-                         [&frameCount, &readyChannel, &nonzeroBytes]
-                         (quint64 channelId, const QImage &frame) {
+                         [&frameCount, &readyChannel, &nonzeroBytes, &receivedEpoch]
+                         (quint64 channelId, const QImage &frame, quint64 surfaceEpoch) {
             ++frameCount;
+            receivedEpoch = surfaceEpoch;
             if (!frame.isNull()) {
                 readyChannel = channelId;
                 const quint64 bytes = static_cast<quint64>(frame.width()) *
@@ -764,7 +1077,7 @@ int main(int argc, char **argv)
         ok &= check(uiStartedCount == 1, "UiStarted activates frame-before-UiStarted channel");
         ok &= check(frameCount == 1 && readyChannel == 20,
                     "saved frame is emitted after UI activation without another frame");
-        ok &= check(nonzeroBytes > 0, "saved frame carries nonzero pixels");
+        ok &= check(nonzeroBytes > 0 && receivedEpoch == 42, "saved frame carries pixels and surface epoch");
     }
     {
         SharedMicrogSupervisor supervisor;
@@ -883,7 +1196,7 @@ int main(int argc, char **argv)
         int clientFd = -1;
         ok &= check(openTestChannel(&supervisor, 40, &clientFd, &error), "open resize channel");
         ok &= check(beforeAck, "send portrait resize during channel opening");
-        ok &= check(supervisor.sendUiResize(40, 800, 480, 160, 1), "send landscape resize");
+        ok &= check(supervisor.sendUiResize(40, 800, 480, 160, 1, 73), "send landscape resize");
         ok &= check(!supervisor.sendUiResize(40, 2049, 480, 160, 1) &&
                     !supervisor.sendUiResize(40, 800, 480, 160, 4) &&
                     !supervisor.sendUiResize(41, 800, 480, 160, 1), "reject invalid resize");

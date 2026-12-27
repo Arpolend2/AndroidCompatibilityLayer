@@ -5,24 +5,34 @@ Column {
     id: root
     objectName: "logActions"
     signal openYandexFormRequested()
+    signal logSaved(string result)
     property string logText: ""
     property bool logAvailable: false
     property string message: ""
+    property string lastError: ""
     readonly property bool canAct: logAvailable && logText.length > 0
     spacing: Theme.paddingMedium
+
+    function showError(error) {
+        message = ""
+        lastError = error
+        errorNotice.show(error)
+    }
 
     function copyLog() {
         if (!canAct) return
         var report = probe.diagnosticReport()
         Clipboard.text = report
-        message = report.length > 0 && Clipboard.text === report
-                ? qsTr("Copied to clipboard.")
-                : qsTr("Could not copy to clipboard.")
+        if (report.length > 0 && Clipboard.text === report)
+            message = qsTr("Copied to clipboard.")
+        else
+            showError(qsTr("Could not copy to clipboard."))
     }
 
     function shareLog() {
         if (!canAct) return
         message = ""
+        lastError = ""
         if (shareLoader.status === Loader.Ready)
             shareLoader.item.share(probe.diagnosticReport())
         else
@@ -31,14 +41,28 @@ Column {
 
     function saveLog() {
         if (!canAct) return
-        message = probe.saveCoreLog()
+        var result = probe.saveCoreLog()
+        if (typeof probe.lastLogSaveFailed === "function" && probe.lastLogSaveFailed()) {
+            showError(result)
+        } else {
+            lastError = ""
+            message = ""
+            logSaved(result)
+        }
     }
 
     function openYandexForm() {
-        message = probe.openYandexLogForm()
-        if (message.length === 0)
+        var error = probe.openYandexLogForm()
+        if (error.length === 0) {
+            message = ""
+            lastError = ""
             openYandexFormRequested()
+        } else {
+            showError(error)
+        }
     }
+
+    ErrorNotice { id: errorNotice }
 
     Label {
         objectName: "logActionMessage"
@@ -58,7 +82,7 @@ Column {
         }
         onStatusChanged: {
             if (status === Loader.Error)
-                root.message = qsTr("Sharing is unavailable.")
+                root.showError(qsTr("Sharing is unavailable."))
         }
     }
 }

@@ -346,13 +346,16 @@ static u8 *split_element_end(u8 *p, u32 tag)
     return p + 24;
 }
 
-static size_t split_manifest(u8 *out, const char *split, bool isolated, bool feature, const char *parent)
+static size_t split_manifest(u8 *out, const char *split, bool isolated, bool feature, const char *parent,
+                             int version, const char *permission)
 {
-    enum { MANIFEST, PACKAGE, PACKAGE_VALUE, SPLIT, SPLIT_VALUE, ISOLATED, FEATURE, CONFIG, USES, NAME, PARENT };
+    enum { MANIFEST, PACKAGE, PACKAGE_VALUE, SPLIT, SPLIT_VALUE, ISOLATED, FEATURE, CONFIG, USES, NAME, PARENT, VERSION,
+           USES_PERMISSION, PERMISSION_VALUE };
     const char *strings[] = { "manifest", "package", "megler.test.many", "split", split ? split : "",
-                              "isolatedSplits", "isFeatureSplit", "configForSplit", "uses-split", "name", parent ? parent : "" };
+                              "isolatedSplits", "isFeatureSplit", "configForSplit", "uses-split", "name", parent ? parent : "",
+                              "versionCode", "uses-permission", permission ? permission : "" };
     u32 count = MG_COUNT(strings), i, nattrs = 0;
-    u32 attrs[4][3];
+    u32 attrs[5][3];
     u8 *pool = out + 8, *text = pool + 28 + count * 4, *p = text;
     put16(out, 3);
     put16(out + 2, 8);
@@ -377,8 +380,12 @@ static size_t split_manifest(u8 *out, const char *split, bool isolated, bool fea
     put32(p + 8 + 4 * ISOLATED, 0x0101054b);
     put32(p + 8 + 4 * FEATURE, 0x0101055b);
     put32(p + 8 + 4 * NAME, 0x01010003);
+    put32(p + 8 + 4 * VERSION, 0x0101021b);
     p += 8 + 4 * count;
     attrs[nattrs][0] = PACKAGE; attrs[nattrs][1] = 3; attrs[nattrs++][2] = PACKAGE_VALUE;
+    if (version >= 0) {
+        attrs[nattrs][0] = VERSION; attrs[nattrs][1] = 0x10; attrs[nattrs++][2] = (u32)version;
+    }
     if (split) {
         attrs[nattrs][0] = SPLIT; attrs[nattrs][1] = 3; attrs[nattrs++][2] = SPLIT_VALUE;
     }
@@ -391,6 +398,11 @@ static size_t split_manifest(u8 *out, const char *split, bool isolated, bool fea
         attrs[nattrs][0] = CONFIG; attrs[nattrs][1] = 3; attrs[nattrs++][2] = PARENT;
     }
     p = split_element(p, MANIFEST, attrs, nattrs);
+    if (permission) {
+        const u32 permission_attr[][3] = { { NAME, 3, PERMISSION_VALUE } };
+        p = split_element(p, USES_PERMISSION, permission_attr, 1);
+        p = split_element_end(p, USES_PERMISSION);
+    }
     if (feature && parent) {
         const u32 dependency[][3] = { { NAME, 3, PARENT } };
         p = split_element(p, USES, dependency, 1);
@@ -425,7 +437,7 @@ static void test_many_splits_aurora(const char *scratch)
         apk->f = mg_file_open(part, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &err);
         CHECK(apk->f != NULL);
         if (!apk->f) break;
-        zip_add(apk, "AndroidManifest.xml", manifest, (u32)split_manifest(manifest, i < 0 ? NULL : name, false, i >= 0, NULL));
+        zip_add(apk, "AndroidManifest.xml", manifest, (u32)split_manifest(manifest, i < 0 ? NULL : name, false, i >= 0, NULL, -1, NULL));
         zip_end(apk);
         data = mg_file_read_all(part, &size);
         CHECK(data != NULL);
@@ -456,7 +468,8 @@ done:
     free(dir);
 }
 
-static bool write_split_apk(const char *path, const char *split, bool isolated, bool feature, const char *parent)
+static bool write_split_apk_version(const char *path, const char *split, bool isolated, bool feature, const char *parent,
+                                    int version, const char *permission)
 {
     u8 manifest[768] = { 0 };
     zip_out *z = (zip_out *)mg_alloc(sizeof(*z));
@@ -464,11 +477,105 @@ static bool write_split_apk(const char *path, const char *split, bool isolated, 
     z->f = mg_file_open(path, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, NULL);
     ok = z->f != NULL;
     if (ok) {
-        zip_add(z, "AndroidManifest.xml", manifest, (u32)split_manifest(manifest, split, isolated, feature, parent));
+        zip_add(z, "AndroidManifest.xml", manifest, (u32)split_manifest(manifest, split, isolated, feature, parent, version, permission));
         zip_end(z);
     }
     free(z);
     return ok;
+}
+
+static bool write_split_apk(const char *path, const char *split, bool isolated, bool feature, const char *parent)
+{
+    return write_split_apk_version(path, split, isolated, feature, parent, -1, NULL);
+}
+
+static void test_split_permissions(const char *scratch)
+{
+    char *dir = mg_sprintf("%s/split-permissions", scratch), *base = mg_sprintf("%s/base.apk", dir);
+    char *first = mg_sprintf("%s/first.apk", dir), *second = mg_sprintf("%s/second.apk", dir);
+    const char *splits[] = { first, second };
+    mg_apk_info *info = (mg_apk_info *)mg_alloc(sizeof(*info));
+    bool ready = mg_path_mkdirs(dir) &&
+        write_split_apk_version(base, NULL, false, false, NULL, 7, "android.permission.CAMERA") &&
+        write_split_apk_version(first, "first", false, true, NULL, 7, "android.permission.CAMERA") &&
+        write_split_apk_version(second, "second", false, true, NULL, 7, "android.permission.READ_CONTACTS");
+    say("permissions from all splits are merged without duplicates");
+    CHECK(ready);
+    if (ready) {
+        char long_permission[101];
+        CHECK(mg_apk_read_app(base, splits, 2, NULL, info));
+        CHECK(info->npermissions == 2 &&
+              !strcmp(info->permissions[0], "android.permission.CAMERA") &&
+              !strcmp(info->permissions[1], "android.permission.READ_CONTACTS"));
+        memset(long_permission, 'x', sizeof(long_permission) - 1);
+        long_permission[sizeof(long_permission) - 1] = 0;
+        CHECK(write_split_apk_version(second, "second", false, true, NULL, 7, long_permission));
+        CHECK(!mg_apk_read_app(base, splits, 2, NULL, info) && strstr(info->error, "permission name is too long"));
+        CHECK(write_split_apk_version(base, NULL, false, false, NULL, 7, long_permission));
+        CHECK(!mg_apk_read_info(base, info) && strstr(info->error, "permission name is too long"));
+    }
+    remove_tree(dir);
+    free(info);
+    free(second);
+    free(first);
+    free(base);
+    free(dir);
+}
+
+static void test_bundle_split_version(const char *scratch)
+{
+    char *dir = mg_sprintf("%s/split-version", scratch), *bundle = mg_sprintf("%s/input.apks", dir);
+    char *base = mg_sprintf("%s/input-base.apk", dir), *part = mg_sprintf("%s/input-split.apk", dir);
+    char *output = mg_sprintf("%s/output.apk", dir), *splits = mg_sprintf("%s/splits", dir);
+    zip_out *z = (zip_out *)mg_alloc(sizeof(*z));
+    int i;
+    say("bundle splits must match the base version");
+    CHECK(mg_path_mkdirs(dir));
+    CHECK(mg_file_write_all(output, "previous", 8));
+    for (i = 0; i < 2; ++i) {
+        u8 *baseData, *partData;
+        size_t baseSize = 0, partSize = 0;
+        char *json;
+        bool ready = write_split_apk_version(base, NULL, false, false, NULL, 7, NULL) &&
+                     write_split_apk_version(part, "feature", false, true, NULL, i == 0 ? 8 : 7, NULL);
+        CHECK(ready);
+        if (!ready) break;
+        baseData = mg_file_read_all(base, &baseSize);
+        partData = mg_file_read_all(part, &partSize);
+        memset(z, 0, sizeof(*z));
+        z->f = mg_file_open(bundle, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, NULL);
+        CHECK(baseData && partData && z->f);
+        if (!baseData || !partData || !z->f) {
+            if (z->f) mg_file_close(z->f);
+            free(baseData);
+            free(partData);
+            break;
+        }
+        zip_add(z, "base.apk", baseData, (u32)baseSize);
+        zip_add(z, "split_feature.apk", partData, (u32)partSize);
+        zip_end(z);
+        free(baseData);
+        free(partData);
+        json = megler_bundle_unpack(bundle, output, splits, 320, "en", NULL, NULL);
+        if (i == 0) {
+            size_t previousSize = 0;
+            u8 *previous = mg_file_read_all(output, &previousSize);
+            CHECK(json && strstr(json, "\"ok\":false") && strstr(json, "different version"));
+            CHECK(previous && previousSize == 8 && !memcmp(previous, "previous", 8));
+            free(previous);
+        } else {
+            CHECK(json && strstr(json, "\"ok\":true"));
+        }
+        megler_free(json);
+    }
+    remove_tree(dir);
+    free(z);
+    free(splits);
+    free(output);
+    free(part);
+    free(base);
+    free(bundle);
+    free(dir);
 }
 
 static void test_isolated_split_graph(const char *scratch)
@@ -1671,6 +1778,8 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
     test_app_bundle(java_dir, scratch, megler_data_dir(), true);
     test_odd_bundles(java_dir, scratch);
     test_many_splits_aurora(scratch);
+    test_bundle_split_version(scratch);
+    test_split_permissions(scratch);
     test_isolated_split_graph(scratch);
     test_many_splits(java_dir, scratch);
     {

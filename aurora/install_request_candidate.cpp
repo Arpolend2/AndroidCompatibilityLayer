@@ -37,17 +37,22 @@ void InstallRequestCandidate::clear()
 }
 
 bool InstallRequestCandidate::prepare(const QString &senderRoot, const QString &source,
-                                      const QString &name, quint64 maxBytes, QString *error, bool fingerprint)
+                                      const QString &name, quint64 maxBytes, QString *error, bool fingerprint,
+                                      const std::atomic<bool> *canceled)
 {
     clear();
     if (error) error->clear();
     std::string captureError;
     if (!m_snapshot.capture(senderRoot.toUtf8().toStdString(), source.toUtf8().toStdString(),
-                            name.toUtf8().toStdString(), maxBytes, &captureError)) {
+                            name.toUtf8().toStdString(), maxBytes, &captureError, false, canceled)) {
         if (error) *error = QString::fromStdString(captureError);
         return false;
     }
 
+    if (canceled && canceled->load()) {
+        clear();
+        return false;
+    }
     mg_apk_info info;
     const std::string snapshotPath = m_snapshot.path();
     if (fingerprint) {

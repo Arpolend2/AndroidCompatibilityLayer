@@ -2844,6 +2844,11 @@ typedef void (MEGLER_CB *megler_activity_frame_observer)(void *user, int generat
 MEGLER_API bool megler_set_activity_frame_observer(void *user, megler_activity_frame_observer observer);
 /* Generation of the Java frame currently being presented on this thread, or 0 for other presentations. */
 MEGLER_API int megler_current_activity_frame(void);
+/* The observed Compose/Navigation home route, or unknown when the stack cannot be identified safely. */
+enum { MEGLER_BACK_ROOT_UNKNOWN = 0, MEGLER_BACK_ROOT_NO = 1, MEGLER_BACK_ROOT_YES = 2 };
+typedef void (MEGLER_CB *megler_back_navigation_root_observer)(void *user, int state);
+MEGLER_API bool megler_set_back_navigation_root_observer(
+    void *user, megler_back_navigation_root_observer observer);
 /* Optional process-local source of themed icon PNGs. The callback must finish writing before returning. */
 typedef bool (MEGLER_CB *megler_theme_icon_read)(void *user, const char *icon_name, megler_gfx_write write, void *sink);
 MEGLER_API void megler_set_theme_icon_source(void *user, megler_theme_icon_read read);

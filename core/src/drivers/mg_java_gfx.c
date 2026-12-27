@@ -6717,6 +6717,11 @@ static mg_cond g_rt_wake = MG_COND_INIT, g_rt_idle = MG_COND_INIT;
 static u64 g_scene_record_ns, g_scene_record_count;
 static volatile i64 g_frame_sequence;
 static mg_gfx_frame_probe_buffer g_frame_probes;
+static MG_THREAD_LOCAL u64 t_applied_surface_sequence;
+static MG_THREAD_LOCAL u64 t_presented_surface_sequence;
+
+void mg_java_gfx_set_surface_sequence(u64 sequence) { t_applied_surface_sequence = sequence; }
+u64 mg_java_gfx_presented_surface_sequence(void) { return t_presented_surface_sequence; }
 
 void mg_java_gfx_take_scene_record_timing(u64 *nanos, u64 *count)
 {
@@ -6737,6 +6742,7 @@ static struct {
     scene_snapshot *snapshot;
     i32 part[4];
     u32 cull;                          /* the frame walk that went through it (frame_show), or 0 */
+    u64 surface_sequence;
     u32 frames;                        /* for the log, since `since` */
     u64 play_ns, show_ns, wait_ns, snapshot_ns, snapshot_nodes, snapshot_frames, since;
     mg_gfx_frame_sample probe;
@@ -6921,7 +6927,7 @@ static void present_bitmap(gbitmap *b)
  * frame walk that went through it (G_damage), whose boxes leave out the nodes that draw nowhere in the part (node_play).
  */
 static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32 cull, scene_snapshot *snapshot,
-                       mg_gfx_render_probe *probe, bool queued)
+                       u64 surface_sequence, mg_gfx_render_probe *probe, bool queued)
 {
     u64 t0 = mg_time_monotonic_ns(), t1;
     u64 cpu_start = mg_thread_cpu_ns(NULL), cpu_end;
@@ -6990,6 +6996,7 @@ static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32
     probe->replay_end_ns = t1;
     probe->status = MG_GFX_RENDER_NOT_REQUESTED;
     if (part[2] != -1) {
+        t_presented_surface_sequence = surface_sequence;
         if (g_present_part) g_present_part(scene ? full_part : part);
         if (scene) {
             bool shown = false;
@@ -7007,6 +7014,7 @@ static void frame_show(gcanvas *v, gbitmap *b, gdlist *l, const i32 part[4], u32
         } else {
             probe->status = MG_GFX_RENDER_NO_PRESENTER;
         }
+        t_presented_surface_sequence = 0;
     }
     mg_lock_acquire(&g_rt_lock);
     cpu_end = mg_thread_cpu_ns(NULL);
@@ -7033,6 +7041,7 @@ static MG_HOSTCB void rt_main(void *arg)
         mg_gfx_frame_sample probe;
         i32 part[4];
         u32 cull;
+        u64 surface_sequence;
         u64 now, log_start, log_end;
         u64 since = 0, frames = 0, play_ns = 0, show_ns = 0, wait_ns = 0;
         u64 snapshot_frames = 0, snapshot_ns = 0, snapshot_nodes = 0, culled = 0;
@@ -7065,6 +7074,7 @@ static MG_HOSTCB void rt_main(void *arg)
         snapshot = R.snapshot;
         memcpy(part, R.part, sizeof(part));
         cull = R.cull;
+        surface_sequence = R.surface_sequence;
         probe = R.probe;
         probe.previous = R.last_render;
         probe.current.seq = probe.producer.seq;
@@ -7074,7 +7084,7 @@ static MG_HOSTCB void rt_main(void *arg)
         R.list = NULL;
         R.snapshot = NULL;
         mg_lock_release(&g_rt_lock);
-        frame_show(v, b, l, part, cull, snapshot, &probe.current, true);
+        frame_show(v, b, l, part, cull, snapshot, surface_sequence, &probe.current, true);
         mg_lock_acquire(&g_rt_lock);
         R.last_render = probe.current;
         mg_gfx_frame_probe_push(&g_frame_probes, &probe);
@@ -7190,6 +7200,7 @@ N(G_frame)
     scene_snapshot *snapshot = NULL;
     u64 snapshot_ns = 0, snapshot_nodes = 0;
     u32 cull = g_walk_ready;
+    u64 surface_sequence = t_applied_surface_sequence;
     u64 t0;
     int i;
     probe.producer.seq = frame_probe_next_seq();
@@ -7219,7 +7230,7 @@ N(G_frame)
         probe.producer.status = MG_GFX_FRAME_SYNC;
         mg_gfx_frame_probe_stamp(&probe.producer, MG_GFX_FRAME_PREPARE, mg_time_monotonic_ns());
         probe.current.seq = probe.producer.seq;
-        frame_show(v, b, l, part, cull, NULL, &probe.current, false);
+        frame_show(v, b, l, part, cull, NULL, surface_sequence, &probe.current, false);
         frame_probe_finish(&probe.producer, MG_GFX_FRAME_INLINE, cpu_start);
         frame_probe_store(&probe);
         return;
@@ -7258,7 +7269,7 @@ N(G_frame)
             mg_warn("gfx: scene bitmap snapshot failed; drawing this frame synchronously");
             snapshot_free(snapshot);
             probe.current.seq = probe.producer.seq;
-            frame_show(v, b, l, part, cull, NULL, &probe.current, false);
+            frame_show(v, b, l, part, cull, NULL, surface_sequence, &probe.current, false);
             frame_probe_finish(&probe.producer, MG_GFX_FRAME_INLINE, cpu_start);
             frame_probe_store(&probe);
             return;
@@ -7274,6 +7285,7 @@ N(G_frame)
     R.snapshot = snapshot;
     memcpy(R.part, part, sizeof(part));
     R.cull = cull;
+    R.surface_sequence = surface_sequence;
     R.busy = true;
     R.drawing = true;
     mg_cond_signal(&g_rt_wake);

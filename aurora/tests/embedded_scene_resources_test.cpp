@@ -126,5 +126,43 @@ int main(int argc, char **argv)
     if (cached.cachedImages() != 0 ||
         cached.takeScene(secondBitmap, &decoded, &width, &height, &error, &stats))
         return 15;
+
+    EmbeddedSceneResources owned;
+    if (owned.setOwner(17, 0) || !owned.setOwner(17, 1)) return 16;
+    AuroraDmaBufFrame stale = resource(42);
+    stale.channel = 17;
+    stale.generation = 2;
+    if (stale.fds[0] < 0 || owned.add(std::move(stale), &error)) return 17;
+    AuroraDmaBufFrame correct = resource(42);
+    correct.channel = 17;
+    correct.generation = 1;
+    const int ownedFd = correct.fds[0];
+    if (ownedFd < 0 || !owned.add(std::move(correct), &error) ||
+        !owned.takeScene(wire, &decoded, &width, &height, &error))
+        return 18;
+    decoded.clear();
+    AuroraDmaBufFrame pending = resource(43);
+    pending.channel = 17;
+    pending.generation = 1;
+    const int pendingFd = pending.fds[0];
+    if (pendingFd < 0 || !owned.add(std::move(pending), &error) ||
+        !owned.setOwner(17, 2)) return 19;
+    errno = 0;
+    if (fcntl(pendingFd, F_GETFD) >= 0 || errno != EBADF) return 20;
+    AuroraDmaBufFrame previous = resource(42);
+    previous.channel = 17;
+    previous.generation = 1;
+    if (previous.fds[0] < 0 || owned.add(std::move(previous), &error)) return 21;
+    if (!owned.setOwner(0, 0)) return 22;
+    AuroraDmaBufFrame unowned = resource(42);
+    if (unowned.fds[0] < 0 || !owned.add(std::move(unowned), &error)) return 23;
+    owned.clear();
+    if (!owned.setOwner(17, 3) ||
+        !owned.takeScene(firstBitmap, &decoded, &width, &height, &error, &stats) ||
+        !owned.setOwner(17, 3) || owned.cachedImages() != 1 ||
+        !owned.takeScene(secondBitmap, &decoded, &width, &height, &error, &stats) ||
+        !owned.setOwner(17, 4) || owned.cachedImages() != 0 ||
+        owned.takeScene(secondBitmap, &decoded, &width, &height, &error, &stats))
+        return 24;
     return 0;
 }

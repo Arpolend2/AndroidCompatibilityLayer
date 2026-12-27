@@ -34,13 +34,20 @@ public final class Screen {
 
     /* The screen as the app was last told it, in pixels; -1 before the app started. */
     private static int sWidth = -1, sHeight, sDpi, sRotation;
+    private static long sSurfaceSequence;
+
+    /** The configuration last applied on the main thread, not a pending surface change. */
+    public static long appliedSurfaceSequence() { return sSurfaceSequence; }
 
     /** The app starts on the screen as it is now (AppRunner.run). */
     static void started() {
+        long sequence = Native.screenSurfaceSequence();
         sWidth = Native.screenWidth();
         sHeight = Native.screenHeight();
         sDpi = dpi();
         sRotation = Native.displayRotation();
+        sSurfaceSequence = sequence;
+        Native.screenSurfaceApplied(sequence);
         system();
     }
 
@@ -135,9 +142,17 @@ public final class Screen {
      * as the app was last told it.
      */
     public static void changed() {
+        long sequence = Native.screenSurfaceSequence();
         int w = Native.screenWidth(), h = Native.screenHeight(), dpi = dpi(), rotation = Native.displayRotation();
         if (sWidth < 0) started();
-        if (w == sWidth && h == sHeight && dpi == sDpi && rotation == sRotation) return;
+        if (w == sWidth && h == sHeight && dpi == sDpi && rotation == sRotation) {
+            if (sequence != sSurfaceSequence) {
+                sSurfaceSequence = sequence;
+                Native.screenSurfaceApplied(sequence);
+                ViewRoot.screenChanged(configuration(), false, ViewRoot.roots());
+            }
+            return;
+        }
         android.util.Log.i("Megler", "the screen is " + w + "x" + h + " at " + dpi + " dpi, turned " + rotation * 90 + " degrees (it was " + sWidth + "x" + sHeight + " at "
                            + sDpi + " dpi, " + sRotation * 90 + ")");
         sWidth = w;
@@ -159,6 +174,8 @@ public final class Screen {
         AppRunner.screenChanged();
         ViewRoot.screenChanged(now, changes != 0, windows);
         android.hardware.display.DisplayManager.meglerDisplayChanged();
+        sSurfaceSequence = sequence;
+        Native.screenSurfaceApplied(sequence);
     }
 
     /**

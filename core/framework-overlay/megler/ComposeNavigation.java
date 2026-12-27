@@ -12,21 +12,47 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class ComposeNavigation {
+    private static final int MEGLER_BACK_ROOT_UNKNOWN = 0;
+    private static final int MEGLER_BACK_ROOT_NO = 1;
+    private static final int MEGLER_BACK_ROOT_YES = 2;
     private static final String NAV_BACK_STACK = "androidx.navigation3.runtime.NavBackStack";
     private static final String NAV_CONTROLLER = "androidx.navigation.NavController";
     private static final String STORE_PREFIX = "com.aurora.store.compose.navigation.";
+    private static final String STORE_MAIN = STORE_PREFIX + "Screen$Main";
+    private static final String MICROG_SETTINGS = "org.microg.gms.ui.SettingsFragment";
     private static final ArrayList<Candidate> stacks = new ArrayList<>();
     private static volatile boolean active;
     private static volatile boolean invalidatePending;
     private static boolean ambiguousLastFrame;
+    private static WeakReference<Activity> rootActivity = new WeakReference<>(null);
+    private static int lastRootState = MEGLER_BACK_ROOT_UNKNOWN;
+    private static Class<?> cachedDestinationType;
+    private static Method cachedDestinationClassName;
+    private static boolean destinationClassNameWarningLogged;
     private Method original;
     private final Source source;
 
     private interface Source {
         List<?> read(Object instance) throws ReflectiveOperationException;
+        int rootState(Object instance, List<?> values) throws ReflectiveOperationException;
     }
 
-    private static final Source LIST = instance -> (List<?>) instance;
+    private static final Source LIST = new Source() {
+        public List<?> read(Object instance) { return (List<?>) instance; }
+        public int rootState(Object instance, List<?> values) { return MEGLER_BACK_ROOT_UNKNOWN; }
+    };
+    private static final Source STORE_LIST = new Source() {
+        public List<?> read(Object instance) { return (List<?>) instance; }
+        public int rootState(Object instance, List<?> values) {
+            if (values.isEmpty()) return MEGLER_BACK_ROOT_UNKNOWN;
+            Object current = values.get(values.size() - 1);
+            String name = current != null ? current.getClass().getName() : "";
+            if (values.size() == 1)
+                return STORE_MAIN.equals(name) ? MEGLER_BACK_ROOT_YES : MEGLER_BACK_ROOT_UNKNOWN;
+            return name.startsWith(STORE_PREFIX + "Screen$")
+                ? MEGLER_BACK_ROOT_NO : MEGLER_BACK_ROOT_UNKNOWN;
+        }
+    };
 
     private static final class Candidate {
         final WeakReference<Object> instance;
@@ -76,7 +102,8 @@ final class ComposeNavigation {
                 Log.w("Megler", "Back preview: Compose navigation not identified");
                 return;
             }
-            hook(constructor, LIST);
+            Source source = "com.aurora.store".equals(Native.packageName()) ? STORE_LIST : LIST;
+            hook(constructor, source);
         } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
             Log.w("Megler", "Back preview: Compose navigation unavailable (" + e.getClass().getName() + ")");
         }
@@ -90,18 +117,57 @@ final class ComposeNavigation {
             Constructor<?> constructor = type.getDeclaredConstructor(context);
             Method current = type.getMethod("getCurrentBackStack");
             Method value = flow.getMethod("getValue");
+            Method currentDestination = type.getMethod("getCurrentDestination");
             if (!flow.isAssignableFrom(current.getReturnType())) return;
-            hook(constructor, instance -> {
-                Object state = current.invoke(instance);
-                Object entries = state != null ? value.invoke(state) : null;
-                if (!(entries instanceof List))
-                    throw new IllegalStateException("navigation back stack unavailable");
-                return (List<?>) entries;
+            final boolean microg = "com.google.android.gms".equals(Native.packageName());
+            hook(constructor, new Source() {
+                public List<?> read(Object instance) throws ReflectiveOperationException {
+                    Object state = current.invoke(instance);
+                    Object entries = state != null ? value.invoke(state) : null;
+                    if (!(entries instanceof List))
+                        throw new IllegalStateException("navigation back stack unavailable");
+                    return (List<?>) entries;
+                }
+                public int rootState(Object instance, List<?> entries) throws ReflectiveOperationException {
+                    if (!microg) return MEGLER_BACK_ROOT_UNKNOWN;
+                    if (entries.isEmpty()) return MEGLER_BACK_ROOT_UNKNOWN;
+                    try {
+                        Object destination = currentDestination.invoke(instance);
+                        if (destination == null) return MEGLER_BACK_ROOT_UNKNOWN;
+                        Class<?> destinationType = destination.getClass();
+                        Method classNameMethod = cachedDestinationType == destinationType
+                            ? cachedDestinationClassName : findDestinationClassName(destinationType);
+                        if (classNameMethod == null) return MEGLER_BACK_ROOT_UNKNOWN;
+                        Object name = classNameMethod.invoke(destination);
+                        if (!(name instanceof String)) return MEGLER_BACK_ROOT_UNKNOWN;
+                        return MICROG_SETTINGS.equals(name) ? MEGLER_BACK_ROOT_YES : MEGLER_BACK_ROOT_NO;
+                    } catch (ReflectiveOperationException | RuntimeException e) {
+                        if (!destinationClassNameWarningLogged) {
+                            destinationClassNameWarningLogged = true;
+                            Log.w("Megler", "Back preview: microG root destination unavailable (" +
+                                e.getClass().getName() + ")");
+                        }
+                        return MEGLER_BACK_ROOT_UNKNOWN;
+                    }
+                }
             });
         } catch (ClassNotFoundException | NoSuchMethodException e) {
             // This app does not expose a compatible Navigation 2 controller.
         } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
             Log.w("Megler", "Back preview: Compose navigation unavailable (" + e.getClass().getName() + ")");
+        }
+    }
+
+    private static Method findDestinationClassName(Class<?> type) {
+        try {
+            Method method = type.getMethod("getClassName");
+            cachedDestinationType = type;
+            cachedDestinationClassName = method;
+            return method;
+        } catch (NoSuchMethodException e) {
+            cachedDestinationType = type;
+            cachedDestinationClassName = null;
+            return null;
         }
     }
 
@@ -214,9 +280,13 @@ final class ComposeNavigation {
             invalidatePending = false;
             tracker.invalidate(activity);
         }
-        if (!active) return;
+        if (!active) {
+            reportRootState(activity, MEGLER_BACK_ROOT_UNKNOWN);
+            return;
+        }
         if (activity == null) {
             tracker.forget();
+            reportRootState(null, MEGLER_BACK_ROOT_UNKNOWN);
             return;
         }
         try {
@@ -240,15 +310,28 @@ final class ComposeNavigation {
                     Log.w("Megler", "Back preview: Compose navigation ambiguous");
                 ambiguousLastFrame = true;
                 tracker.invalidate(activity);
+                reportRootState(activity, MEGLER_BACK_ROOT_UNKNOWN);
                 return;
             }
             ambiguousLastFrame = false;
             List<?> values = only != null ? source.read(only) : null;
+            int rootState = only != null && values != null
+                ? source.rootState(only, values) : MEGLER_BACK_ROOT_UNKNOWN;
+            reportRootState(activity, rootState);
             tracker.beforeFrame(activity, only, values);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             active = false;
+            reportRootState(activity, MEGLER_BACK_ROOT_UNKNOWN);
             Log.w("Megler", "Back preview: Compose navigation observer stopped (" + e.getClass().getName() + ")");
             tracker.invalidate(activity);
+        }
+    }
+
+    private static void reportRootState(Activity activity, int state) {
+        if (rootActivity.get() != activity || lastRootState != state) {
+            rootActivity = new WeakReference<>(activity);
+            lastRootState = state;
+            Native.backNavigationRoot(state);
         }
     }
 }

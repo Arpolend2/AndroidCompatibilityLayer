@@ -8,6 +8,7 @@
 
 namespace RpmStandalone {
 
+QString appIdForPackage(const QString &package);
 QByteArray cacheFingerprint(const QString &package, const QString &label, const QImage &icon,
                             const QString &storeRoot, const QString &runtimeRoot,
                             const QString &qmlRoot, const QString &executable,
@@ -26,6 +27,14 @@ bool createUnsigned(const QString &package, const QString &label, const QImage &
                     const QString &qmlRoot, const QString &executable, const QString &webViewExecutable,
                     const QString &outputDirectory, QString *output, QString *error,
                     bool fileDiagnostics = false);
+
+// The snapshot must be a sealed, single-APK file descriptor in this process and stay open until return.
+bool createUnsignedFromSnapshot(const QString &package, const QString &label, const QImage &icon,
+                                const QString &storeRoot, const QString &runtimeRoot,
+                                const QString &qmlRoot, const QString &executable, const QString &webViewExecutable,
+                                const QString &snapshot, const QString &outputDirectory,
+                                QString *output, QString *error, bool fileDiagnostics = false,
+                                const QString &splitDirectory = QString());
 
 }
 

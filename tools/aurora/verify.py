@@ -25,16 +25,15 @@ ARCHES = {
     "armv7hl": (1, 40, "armeabi-v7a"),
 }
 NATIVE_LIBS = (
-    "libcrypto.so", "libssl.so", "libexpat.so", "libicuuc.so",
-    "libicui18n.so", "libjavacore.so", "libjavacrypto.so",
-    "libopenjdk.so", "libnativehelper.so",
+    "libcrypto.so", "libssl.so", "libexpat.so", "libjavacore.so", "libjavacrypto.so",
+    "libopenjdk.so", "libnativehelper.so", "libicuuc.so", "libicui18n.so",
 )
 RUNTIME_DATA = (
+    "usr/icu/icudt60l.dat",
     "framework/megler-libcore.dex", "framework/core-oj.dex", "framework/core-libart.dex",
     "framework/conscrypt.dex", "framework/okhttp.dex", "framework/bouncycastle.dex",
     "framework/apache-xml.dex", "framework/megler-framework.dex",
     "framework/megler-framework-classes2.dex", "framework/framework-res.apk",
-    "usr/icu/icudt60l.dat",
 )
 
 
@@ -154,30 +153,40 @@ def native_runtime_abi(spec):
     return matches[0]
 
 
+def check_webview_dependencies(path, dynamic, with_cef):
+    needed = [line for line in dynamic.splitlines() if "(NEEDED)" in line]
+    has_cef = any("libcef.so" in line for line in needed)
+    has_webview = any("libaurorawebview.so" in line for line in needed)
+    if has_cef != with_cef or has_webview != with_cef:
+        raise ValueError("CEF dependency separation is incorrect: {}".format(path))
+    return needed
+
+
 def check_stage(prefix, arch, abi_file, readelf, native_abi):
     prefix = Path(prefix)
     manager = prefix / "bin" / APP_ID
     payload = prefix / "share" / APP_ID / (APP_ID + ".runtime")
+    webview_payload = prefix / "share" / APP_ID / (APP_ID + ".webview-runtime")
     native_dir = "/usr/share/common/ru.androidcompatibilitylayer/appmanager/native"
     library = prefix / native_dir[len("/usr/"):] / ("libacl-runtime-abi" + native_abi + ".so")
+    bridge = library.parent / "libacl-webview-bridge-abi1.so"
     marker = library.parent / ".native-abi"
     if not marker.is_file() or marker.read_text(encoding="ascii") != native_abi + "\n":
         raise ValueError("Staged native runtime ABI marker does not match the manager")
-    for path in (manager, payload, library):
+    for path in (manager, payload, webview_payload, library, bridge):
         check_elf(path, arch)
-    if not (manager.stat().st_mode & 0o111) or (payload.stat().st_mode & 0o777) != 0o644:
+    if not (manager.stat().st_mode & 0o111) or any(
+            (path.stat().st_mode & 0o777) != 0o644 for path in (payload, webview_payload)):
         raise ValueError("Expected executable manager and read-only standalone payload (0644)")
-    if (prefix / "bin" / (APP_ID + ".runtime")).exists():
-        raise ValueError("Do not install a sibling runtime executable in private-bin")
+    for suffix in (".runtime", ".webview-runtime"):
+        if (prefix / "bin" / (APP_ID + suffix)).exists():
+            raise ValueError("Do not install a sibling runtime executable in private-bin")
     check_manager_symbols(manager, readelf)
     check_manager_symbols(library, readelf)
-    for path, with_cef in ((manager, True), (payload, False)):
+    check_manager_symbols(bridge, readelf)
+    for path, with_cef in ((manager, True), (payload, False), (webview_payload, True), (bridge, True)):
         dynamic = subprocess.check_output([readelf, "-d", str(path)], universal_newlines=True)
-        needed = [line for line in dynamic.splitlines() if "(NEEDED)" in line]
-        has_cef = any("libcef.so" in line for line in needed)
-        has_webview = any("libaurorawebview.so" in line for line in needed)
-        if has_cef != with_cef or has_webview != with_cef:
-            raise ValueError("CEF dependency separation is incorrect: {}".format(path))
+        needed = check_webview_dependencies(path, dynamic, with_cef)
         if any("[{}]".format(library.name) in line for line in needed):
             raise ValueError("Executable directly depends on the shared ACL runtime: {}".format(path))
     library_dynamic = subprocess.check_output([readelf, "-d", str(library)], universal_newlines=True)
@@ -190,6 +199,11 @@ def check_stage(prefix, arch, abi_file, readelf, native_abi):
     if not any(len(fields) >= 8 and fields[6] != "UND" and fields[7] == entry
                for fields in (line.split() for line in symbols.splitlines())):
         raise ValueError("Shared ACL runtime is missing its ABI-specific entry point")
+    bridge_symbols = subprocess.check_output(
+        [readelf, "--dyn-syms", "--wide", str(bridge)], universal_newlines=True)
+    if not any(len(fields) >= 8 and fields[6] != "UND" and fields[7] == "acl_webview_bridge_abi1"
+               for fields in (line.split() for line in bridge_symbols.splitlines())):
+        raise ValueError("Shared WebView bridge is missing its ABI-specific entry point")
     shared = prefix / "share/common/ru.androidcompatibilitylayer/appmanager/android-runtime"
     if (shared / ".standalone-abi").read_text().strip() != Path(abi_file).read_text().strip():
         raise ValueError("Staged shared runtime ABI marker does not match the manager")

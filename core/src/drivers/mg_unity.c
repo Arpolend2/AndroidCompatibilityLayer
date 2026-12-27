@@ -290,7 +290,11 @@ static MG_HOSTCB void unity_main(void *arg)
         return;
     }
     mg_atomic_xchg(&U.started, 1);
-    mg_jni_call_native(surface, U.player, surface_sig, legacy_surface ? a + 1 : a);
+    {
+        mg_egl_window_scope previous = mg_egl_window_scope_enter(U.window, U.window->surface_sequence);
+        mg_jni_call_native(surface, U.player, surface_sig, legacy_surface ? a + 1 : a);
+        mg_egl_window_scope_leave(previous);
+    }
     if (legacy_surface) mg_info("unity: surface attached through the legacy signature");
     if (player_native("nativeSendSurfaceChangedEvent", NULL)) call("nativeSendSurfaceChangedEvent", "()V", NULL);
     call("nativeResume", "()V", NULL);
@@ -360,16 +364,20 @@ static MG_HOSTCB void unity_main(void *arg)
             mg_surface sf;
             mg_run_surface(&sf);
             mg_jni_android_set_screen(sf.width, sf.height, sf.density_dpi, sf.rotation);
-            /* (Turned upside down, the surface is the same size: only the display's rotation says it, as on Android.) */
-            if (sf.width != U.window->width || sf.height != U.window->height) {
-                configuration_screen(sf.width, sf.height);
+            {
+                mg_egl_window_scope previous;
+                bool sized = sf.width != U.window->width || sf.height != U.window->height;
+                if (sized)
+                    configuration_screen(sf.width, sf.height);
                 U.window->width = sf.width;
                 U.window->height = sf.height;
-                mg_info("unity: the surface is %dx%d now, turned %d degrees: the engine's graphics state is made again", sf.width, sf.height, sf.rotation * 90);
+                mg_info("unity: orientation surface update %dx%d, rotation %d", sf.width, sf.height, sf.rotation * 90);
                 g[0].j = g[1].j = 0;
                 g[0].i = 0;
                 g[1].l = U.surface;
+                previous = mg_egl_window_scope_enter(U.window, (u64)sf.seq + 1);
                 mg_jni_call_native(surface, U.player, surface_sig, legacy_surface ? g + 1 : g);
+                mg_egl_window_scope_leave(previous);
                 if (player_native("nativeSendSurfaceChangedEvent", NULL)) call("nativeSendSurfaceChangedEvent", "()V", NULL);
             }
         }
@@ -1306,6 +1314,7 @@ static bool un_start(const megler_run_config *config, const mg_apk_info *info)
 {
     char cls[220], *p;
     mg_jvalue v;
+    mg_surface initial;
     memset(&U, 0, sizeof(U));
     U.focused = 1;
 
@@ -1360,6 +1369,13 @@ static bool un_start(const megler_run_config *config, const mg_apk_info *info)
     }
     /* The Surface is the window: ANativeWindow_fromSurface gives the engine the one inside. */
     U.window = mg_nwindow_create(config->width, config->height);
+    mg_run_surface(&initial);
+    if (initial.width == config->width && initial.height == config->height &&
+        initial.density_dpi == config->density_dpi && initial.rotation == (config->rotation & 3))
+        U.window->surface_sequence = (u64)initial.seq + 1;
+    else
+        mg_atomic_xchg(&U.resized, 1);
+    U.window->scoped_surface_sequence = true;
     U.surface = mg_jni_new_object("android/view/Surface");
     U.surface->permanent = true;
     U.surface->native = U.window;

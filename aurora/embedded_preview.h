@@ -40,8 +40,10 @@ public:
     bool send(const QJsonObject &message);
     // Operation zero returns text to Android; the other supported operations are WebView requests.
     bool sendUiPayload(int operation, int id, const QString &payload);
-    bool sendFrame(const QImage &frame);
-    bool sendScene(const QByteArray &scene);
+    bool sendFrame(const QImage &frame, quint64 surfaceEpoch = 0);
+    quint64 receivedFrameSurfaceEpoch() const { return m_receivedFrameSurfaceEpoch; }
+    bool sendScene(const QByteArray &scene, quint64 surfaceEpoch = 0);
+    quint64 receivedSceneSurfaceEpoch() const { return m_receivedSceneSurfaceEpoch; }
     QString createSharedFrames();
     void useSharedFrames(const QString &path);
     void disableSharedFrames();
@@ -60,6 +62,8 @@ private:
     std::unique_ptr<QTemporaryFile> m_sharedReader;
     QFile m_sharedWriter;
     bool m_failed = false;
+    quint64 m_receivedFrameSurfaceEpoch = 0;
+    quint64 m_receivedSceneSurfaceEpoch = 0;
 };
 
 class EmbeddedPreview : public PreviewPlayer, public EmbeddedEndpoint
@@ -112,6 +116,7 @@ public:
     void setSurface(PreviewSurface *surface) override;
     QImage frame() const override { return m_frame; }
     QImage backPreview() const override { return m_remoteBackPreview; }
+    QSize backPreviewSourceSize() const override { return m_remoteBackPreviewSourceSize; }
     bool hasBackPreview() const override { return !m_remoteBackPreview.isNull(); }
     Q_INVOKABLE bool hasFrameAfterGestureBack() const override;
     Q_INVOKABLE void endGestureFrameWait() override;
@@ -142,10 +147,13 @@ public:
     Q_INVOKABLE void confirmPhoto(const QString &token);
     Q_INVOKABLE void canceled(const QString &token);
     Q_INVOKABLE void showFailed(const QString &token);
+    Q_INVOKABLE bool completeUninstall(const QString &packageName);
 signals:
     void remoteStatusChanged();
     void splashPresentedChanged();
     void showPicker(const QString &token, const QStringList &filters, bool multiple);
+    void showUninstallInstructions(const QString &packageName);
+    void uninstallCheckFailed(const QString &packageName);
     void showPhoto(const QString &token, const QString &path);
     void closePhoto(const QString &token);
     void photoValidated(const QString &token, bool valid);
@@ -156,7 +164,7 @@ signals:
 private slots:
     void splashFrameSwapped(int generation);
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
-    void gpuFrameReady(int width, int height);
+    void gpuFrameReady(int width, int height, quint64 surfaceEpoch);
 #endif
 private:
     struct PendingWebViewCall {
@@ -196,8 +204,12 @@ private:
     QPointer<PreviewKeyboard> m_keyboard;
     QImage m_frame;
     QVector<QImage> m_remoteBackHistory;
+    QVector<QSize> m_remoteBackHistorySourceSizes;
+    qint64 m_remoteBackHistoryDiscarded = 0;
     QImage m_remoteBackPreview;
+    QSize m_remoteBackPreviewSourceSize;
     QImage m_remoteBackStagedFrame;
+    QSize m_remoteBackStagedSourceSize;
     QSharedPointer<QQuickItemGrabResult> m_remoteBackGrab;
     quint64 m_remoteFrameRevision = 0;
     int m_remoteBackStageRequest = 0;
@@ -222,6 +234,7 @@ private:
     QString m_status;
     QVariantList m_storeDownloads;
     qreal m_width = 0, m_height = 0, m_ratio = 1;
+    int m_orientationEpoch = 0;
     bool m_stopping = false;
     bool m_restarting = false;
     bool m_ready = false;
@@ -264,6 +277,7 @@ private slots:
     void showKeyboard(int kind, int flags, int enter);
     void hideKeyboard();
     void notifyAppBackgrounded();
+    void notifyBackNavigationRoot(int state);
     void prepareBackHistory(int request, int transition, bool capture, int previousGeneration);
     void finishBackHistory(int request, bool commit);
     void processAsyncBackHistory();
@@ -284,6 +298,7 @@ private:
     static void MEGLER_CB requestShow(void *user, int kind, int flags, int enter);
     static void MEGLER_CB requestHide(void *user);
     static void MEGLER_CB appBackgrounded(void *user);
+    static void MEGLER_CB backNavigationRoot(void *user, int state);
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     static bool MEGLER_CB presentGpuCanvas(void *user, uint32_t texture, int width, int height);
 #endif
@@ -307,6 +322,9 @@ private:
     QAtomicInt m_gpuActiveLogged = 0;
 #endif
     bool m_frameOutstanding = false;
+    quint64 m_orientationSurfaceSequence = 0;
+    quint64 m_orientationEpoch = 0;
+    QMutex m_orientationMutex;
     bool m_framePending = false;
     qint64 m_sentFrameKey = 0;
     QMutex m_historyMutex;
@@ -324,6 +342,7 @@ private:
     int m_historyDeferredTransition = 0;
     bool m_historyDeferredCapture = false;
     bool m_historyObserverRegistered = false;
+    bool m_backNavigationRootObserverRegistered = false;
     bool m_statusSent = false;
     bool m_uiReady = false;
     bool m_haveViewport = false;

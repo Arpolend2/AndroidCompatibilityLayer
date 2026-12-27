@@ -34,8 +34,8 @@ public:
 
         QSettings settings;
         QString provider, gmsPath;
-        if (!GoogleServicesProvider::read(settings, &provider, error, m_androidRoot, &gmsPath)) return false;
-        if (provider == QLatin1String("none")) {
+        if (!GoogleServicesProvider::read(settings, &provider, error, m_sharedRoot, &gmsPath)) return false;
+        if (provider == QLatin1String("none") || gmsPath.isEmpty()) {
             if (notInstalled) *notInstalled = true;
             return fail(error, QStringLiteral("microG is not installed; select a trusted microG APK."));
         }

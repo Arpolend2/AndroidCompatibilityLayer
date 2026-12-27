@@ -30,6 +30,7 @@ class MicrogInstall : public QObject
 public:
     explicit MicrogInstall(const QString &destination, QObject *parent = nullptr);
     bool busy() const { return m_busy; }
+    bool setDestination(const QString &destination);
     bool start(const QString &localPath, const std::function<bool()> &canPublish, QString *error);
 
 signals:
@@ -42,10 +43,12 @@ private:
     void request(const QUrl &url);
     void readReply();
     void replyFinished();
+    bool useInstalledRelease();
     void beginPayload();
     void copyLocal();
     bool append(const QByteArray &bytes);
     void publish();
+    void saveInstallation(const QByteArray &digest);
     void finish(bool success, const QString &message);
 
     QString m_destination;

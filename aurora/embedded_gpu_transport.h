@@ -20,6 +20,7 @@ struct AuroraDmaBufFrame
     quint64 id = 0;
     quint64 channel = 0;
     quint64 generation = 0;
+    quint64 surfaceEpoch = 0;
     bool probeOnly = false;
     bool sceneResource = false;
     int width = 0;
@@ -58,9 +59,9 @@ public:
     bool sendReply(quint64 frameId, bool accepted);
     bool sendFrame(const AuroraDmaBufFrame &frame, QString *error);
     bool presentTexture(GLuint texture, int width, int height, QString *error,
-                        quint64 channel = 0, quint64 generation = 0);
+                        quint64 channel = 0, quint64 generation = 0, quint64 surfaceEpoch = 0);
     bool presentGbmTexture(GLuint texture, int width, int height, QString *error,
-                           quint64 channel = 0, quint64 generation = 0);
+                           quint64 channel = 0, quint64 generation = 0, quint64 surfaceEpoch = 0);
     static bool copySceneTextureToGbm(GLuint texture, int width, int height,
                                       AuroraDmaBufFrame *frame, QString *error);
     static bool canExportDmaBuf(QString *error);

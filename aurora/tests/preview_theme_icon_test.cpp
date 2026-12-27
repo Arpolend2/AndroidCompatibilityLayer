@@ -62,6 +62,14 @@ int main(int argc, char **argv)
         return 2;
     }
     previewInstallThemeIcons();
+    bool dark = false;
+    quint32 accent = 0;
+    check(previewSystemTheme(&dark, &accent), "system theme available");
+    Silica::Theme *systemTheme = Silica::Theme::instance();
+    check(dark == (systemTheme->colorScheme() == Silica::Theme::LightOnDark) &&
+          accent == systemTheme->highlightColor().rgba(), "system appearance passed to microG");
+    check(!previewSystemTheme(nullptr, &accent) && !previewSystemTheme(&dark, nullptr),
+          "invalid system theme output rejected");
     check(sourceRead != nullptr, "source installed");
     check(materialUpdates > 0, "native Material You palettes installed");
     for (int i = 0; i < 2; ++i) {

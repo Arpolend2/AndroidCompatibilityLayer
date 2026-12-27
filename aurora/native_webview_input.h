@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QGuiApplication>
 #include <QInputMethod>
 #include <QInputMethodEvent>
@@ -19,6 +20,10 @@ public:
     NativeWebViewInput(QQuickItem *browser, const std::function<void(const QJsonObject &)> &report)
         : QObject(browser), m_browser(browser), m_report(report) {
         connect(browser, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) { watchWindow(window); });
+        connect(QGuiApplication::inputMethod(), &QInputMethod::visibleChanged, this, [this]() {
+            if (m_visible && target() && QGuiApplication::inputMethod()->isVisible())
+                qInfo("Native WebView: system keyboard visible");
+        });
         watchWindow(browser->window());
     }
 
@@ -28,6 +33,7 @@ public:
             m_sequence = 0;
         }
         m_preedit.clear();
+        m_pendingKeyboardShow = visible;
         m_visible = visible;
         refresh();
     }
@@ -43,6 +49,16 @@ public:
                                          | Qt::ImAnchorPosition | Qt::ImHints);
             if (editor) QCoreApplication::sendEvent(editor, &query);
             const bool editable = m_visible && editor && query.value(Qt::ImEnabled).toBool();
+            if (editable && m_pendingKeyboardShow) {
+                m_pendingKeyboardShow = false;
+                // Aurora's KeyboardInput asks Qt to show the panel before giving itself focus.
+                QInputMethod *im = QGuiApplication::inputMethod();
+                if (!im->isVisible()) {
+                    im->update(Qt::ImQueryAll);
+                    im->show();
+                    qInfo("Native WebView: system keyboard requested after focus");
+                }
+            }
             const QString text = editable ? query.value(Qt::ImSurroundingText).toString() : QString();
             const int cursor = qBound(0, query.value(Qt::ImCursorPosition).toInt(), text.size());
             const int anchor = qBound(0, query.value(Qt::ImAnchorPosition).toInt(), text.size());
@@ -69,9 +85,18 @@ public:
         const QString operation = command.value(QStringLiteral("operation")).toString();
         QQuickItem *editor = target();
         if (operation == QLatin1String("keyboard")) {
-            if (!editor || !command.value(QStringLiteral("visible")).isBool()) return false;
-            if (command.value(QStringLiteral("visible")).toBool()) QGuiApplication::inputMethod()->show();
-            else QGuiApplication::inputMethod()->hide();
+            const QJsonValue visible = command.value(QStringLiteral("visible"));
+            if (!editor || !visible.isBool()) return false;
+            QInputMethod *im = QGuiApplication::inputMethod();
+            if (visible.toBool()) {
+                QInputMethodQueryEvent query(Qt::ImEnabled);
+                QCoreApplication::sendEvent(editor, &query);
+                if (!m_visible || !query.value(Qt::ImEnabled).toBool()) return false;
+                im->show();
+            } else {
+                m_pendingKeyboardShow = false;
+                im->hide();
+            }
             return true;
         }
         if (operation == QLatin1String("blur")) {
@@ -233,7 +258,8 @@ private:
         return true;
     }
     QQuickItem *target() const {
-        QQuickItem *focused = m_browser && m_browser->window() ? m_browser->window()->activeFocusItem() : nullptr;
+        QQuickItem *focused = m_browser && m_browser->isVisible() && m_browser->window()
+                ? m_browser->window()->activeFocusItem() : nullptr;
         for (QQuickItem *item = focused; item; item = item->parentItem())
             if (item == m_browser) return focused;
         return nullptr;
@@ -243,6 +269,7 @@ private:
     std::function<void(const QJsonObject &)> m_report;
     QString m_preedit;
     bool m_visible = false;
+    bool m_pendingKeyboardShow = false;
     bool m_refreshQueued = false;
     int m_generation = 0;
     int m_sequence = 0;

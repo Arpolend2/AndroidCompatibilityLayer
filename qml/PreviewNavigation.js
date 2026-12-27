@@ -16,12 +16,13 @@ var backInFlight = false
 var minimizeWhenReady = false
 var frameTimer = null
 var backFadeOverlay = null
-var blurFadeCaptured = false
 var returnedDuringWait = false
 var fallbackFadeKind = ""
 var frameReceivedDuringWait = false
+var framePreview = false
 var guestProperties = null
 var backgroundAction = null
+var rootReturnPending = false
 
 function initialize(pageStack, base, component, preview, host, immediateAction, active, timer, properties, onBackground, fadeOverlay) {
     stack = pageStack
@@ -35,6 +36,7 @@ function initialize(pageStack, base, component, preview, host, immediateAction, 
     backFadeOverlay = fadeOverlay
     guestProperties = properties
     backgroundAction = onBackground
+    rootReturnPending = false
     guestPage = null
     armed = false
     moving = false
@@ -44,15 +46,26 @@ function initialize(pageStack, base, component, preview, host, immediateAction, 
     waitingForResult = false
     backInFlight = false
     minimizeWhenReady = false
-    blurFadeCaptured = false
+    framePreview = false
     returnedDuringWait = false
     fallbackFadeKind = ""
     frameReceivedDuringWait = false
 }
 
 function update() {
-    if (closing || waitingForFrame || !stack || stack.busy || basePage.navigationError)
+    if (closing || !stack || basePage.navigationError)
         return
+
+    if (waitingForFrame || stack.busy)
+        return
+
+    if (rootReturnPending) {
+        rootReturnPending = false
+        shutdown()
+        if (backgroundAction)
+            backgroundAction()
+        return
+    }
 
     if (minimizeWhenReady && guestPage && stack.currentPage !== basePage) {
         minimizeWhenReady = false
@@ -97,17 +110,10 @@ function update() {
                 backFadeOverlay.cancel()
             returnedDuringWait = false
             fallbackFadeKind = ""
-            blurFadeCaptured = false
             frameReceivedDuringWait = false
-            if (player.androidUiOnly === true) {
-                console.info("Back preview: Android elements only, glass instead of frame preview")
+            framePreview = player.hasBackPreview || player.hasCurrentBackFrame
+            if (!framePreview)
                 fallbackFadeKind = "glass"
-            } else if (!player.hasBackPreview) {
-                if (player.hasBlurredCurrentFrame)
-                    blurFadeCaptured = player.captureBackBlurFade()
-                else
-                    fallbackFadeKind = "glass"
-            }
             frameTimer.interval = 5000
             frameTimer.restart()
             var accepted = player.requestGestureBack()
@@ -138,10 +144,9 @@ function finishWaiting() {
     waitingForResult = false
     frameTimer.stop()
     player.endGestureFrameWait()
-    if (blurFadeCaptured) {
-        player.clearBackBlurFade()
-        blurFadeCaptured = false
-    }
+    if (backFadeOverlay && backFadeOverlay.visible)
+        backFadeOverlay.cancel()
+    framePreview = false
     fallbackFadeKind = ""
     frameReceivedDuringWait = false
     moving = false
@@ -153,13 +158,16 @@ function finishWaiting() {
 }
 
 function frameChanged() {
-    if (waitingForFrame && player.hasFrameAfterGestureBack())
+    if (waitingForFrame && player.hasFrameAfterGestureBack()) {
         frameReceivedDuringWait = true
+        if (framePreview && !waitingForResult)
+            finishWaiting()
+    }
 }
 
-function startPostBackWait() {
+function startPostBackWait(interval) {
     waitingForResult = false
-    frameTimer.interval = 500
+    frameTimer.interval = interval || 500
     frameTimer.restart()
 }
 
@@ -180,13 +188,24 @@ function gestureBackResult(result) {
     if (!waitingForFrame || !waitingForResult)
         return
     waitingForResult = false
+    if (result === 0 && player.backNavigationRootState === 2 && backgroundAction) {
+        console.info("Back preview: confirmed root, returning to manager")
+        rootReturnPending = true
+        if (waitingForFrame)
+            finishWaiting()
+        else
+            update()
+        return
+    }
     if (result === 0) {
-        var fadeKind = ""
-        if (blurFadeCaptured && player.hasBackBlurFade())
-            fadeKind = "blur"
-        else if (fallbackFadeKind === "glass")
-            fadeKind = "glass"
-        blurFadeCaptured = false
+        if (framePreview) {
+            if (frameReceivedDuringWait)
+                finishWaiting()
+            else
+                startPostBackWait(5000)
+            return
+        }
+        var fadeKind = fallbackFadeKind
         fallbackFadeKind = ""
         startPostBackWait()
         if (fadeKind && backFadeOverlay) {
@@ -222,8 +241,9 @@ function frameTimeout() {
         return
     if (waitingForResult)
         console.warn("Back preview: Back result wait timed out")
-    else if (!frameReceivedDuringWait)
+    else if (!frameReceivedDuringWait) {
         console.warn("Back preview: fresh frame wait timed out")
+    }
     finishWaiting()
 }
 
@@ -241,6 +261,7 @@ function pick(page, properties, proxy) {
 
 function shutdown() {
     closing = true
+    rootReturnPending = false
     if (waitingForFrame)
         player.endGestureFrameWait()
     waitingForFrame = false
@@ -252,9 +273,7 @@ function shutdown() {
         frameTimer.stop()
     if (backFadeOverlay)
         backFadeOverlay.cancel()
-    else if (blurFadeCaptured)
-        player.clearBackBlurFade()
-    blurFadeCaptured = false
+    framePreview = false
     returnedDuringWait = false
     pendingPicker = null
 }

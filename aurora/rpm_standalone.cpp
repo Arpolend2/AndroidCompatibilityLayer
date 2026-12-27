@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include "rpm_standalone.h"
+#include "app_storage_lock.h"
 
 #include "apk_store.h"
 #include "rpm_icon.h"
@@ -8,7 +9,10 @@
 #include "shared_runtime.h"
 #include "permission_settings.h"
 #include "standalone_app_mapping.h"
+#include "standalone_diagnostic_registry.h"
+#include "standalone_rpm_version.h"
 #include "../core/include/megler.h"
+#include "../core/src/apk/mg_apk.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -22,7 +26,18 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QSettings>
-#include <QUuid>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
+#endif
 
 namespace {
 
@@ -32,47 +47,33 @@ bool inside(const QString &path, const QString &directory)
         (path == directory || path.startsWith(directory + QLatin1Char('/')));
 }
 
-bool addDirectory(const QString &source, const QString &destination,
-                  std::vector<RpmWriter::StreamFile> *files, QString *error,
-                  const QString &privateData, QSet<QString> *ancestors)
+bool readApkRpmVersion(const QString &apk, const QString &package,
+                       QByteArray *version, QByteArray *release, QString *error)
 {
-    const QFileInfo rootInfo(source);
-    const QString resolvedRoot = rootInfo.canonicalFilePath();
-    if (resolvedRoot.isEmpty() || !rootInfo.isDir() || !rootInfo.isReadable()) {
-        *error = QCoreApplication::translate("RpmStandalone", "Required directory is missing or inaccessible: %1").arg(source);
+    const QByteArray path = QFile::encodeName(apk);
+    char *raw = megler_apk_report(path.constData());
+    if (!raw) {
+        *error = QCoreApplication::translate("RpmStandalone", "Cannot inspect the APK version.");
         return false;
     }
-    if (inside(resolvedRoot, privateData)) {
-        *error = QCoreApplication::translate("RpmStandalone", "Cannot package private app data: %1").arg(source);
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(QByteArray(raw), &parseError);
+    megler_free(raw);
+    const QJsonObject object = document.object();
+    const QJsonValue code = object.value(QStringLiteral("versionCode"));
+    if (parseError.error != QJsonParseError::NoError || !document.isObject() ||
+        !object.value(QStringLiteral("ok")).toBool() ||
+        object.value(QStringLiteral("package")).toString() != package ||
+        !object.value(QStringLiteral("versionName")).isString() || !code.isDouble() ||
+        code.toDouble() != double(code.toInt())) {
+        *error = QCoreApplication::translate("RpmStandalone", "Cannot inspect the APK version.");
         return false;
     }
-    if (ancestors->contains(resolvedRoot)) {
-        *error = QCoreApplication::translate("RpmStandalone", "Directory link cycle: %1").arg(source);
+    if (!StandaloneRpmVersion::fromApk(object.value(QStringLiteral("versionName")).toString(),
+                                       static_cast<quint32>(code.toInt()), version, release)) {
+        *error = QCoreApplication::translate("RpmStandalone", "The APK version is too long for an RPM.");
         return false;
     }
-    ancestors->insert(resolvedRoot);
-    const QFileInfoList children = QDir(resolvedRoot).entryInfoList(
-        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System, QDir::Name);
-    for (const QFileInfo &child : children) {
-        const QString target = destination + QLatin1Char('/') + child.fileName();
-        if (child.isDir()) {
-            if (!addDirectory(child.filePath(), target, files, error, privateData, ancestors)) return false;
-        } else if (child.isFile()) {
-            const QString resolved = child.canonicalFilePath();
-            if (resolved.isEmpty() || inside(resolved, privateData)) {
-                *error = QCoreApplication::translate("RpmStandalone", "Cannot package inaccessible file or private app data: %1").arg(child.filePath());
-                return false;
-            }
-            RpmWriter::StreamFile file;
-            file.path = target.toUtf8().toStdString();
-            file.sourcePath = resolved.toUtf8().toStdString();
-            files->push_back(file);
-        } else {
-            *error = QCoreApplication::translate("RpmStandalone", "Unsupported or inaccessible resource: %1").arg(child.filePath());
-            return false;
-        }
-    }
-    ancestors->remove(resolvedRoot);
     return true;
 }
 
@@ -133,6 +134,11 @@ QString cachePath(const QString &directory)
 
 }
 
+QString RpmStandalone::appIdForPackage(const QString &package)
+{
+    return StandaloneDiagnosticRegistry::idForPackage(package);
+}
+
 QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString &label, const QImage &icon,
                                            const QString &storeRoot, const QString &runtimeRoot,
                                            const QString &qmlRoot, const QString &executable,
@@ -141,7 +147,8 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
 {
     const ApkStore store(storeRoot);
     const QString apk = store.apkPath(package);
-    const QFileInfo appDir(QFileInfo(apk).absolutePath());
+    const QString appPath = store.appPath(package);
+    const QFileInfo appDir(appPath);
     const QString abi = SharedRuntime::version(runtimeRoot);
     if (apk.isEmpty() || appDir.isSymLink() || !appDir.isDir() ||
         abi != QLatin1String(STANDALONE_RUNTIME_ABI) || icon.isNull() || managerVersion.isEmpty()) return {};
@@ -154,7 +161,7 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
     if (privateData.isEmpty())
         privateData = QDir(appDir.canonicalFilePath()).filePath(QStringLiteral("data"));
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    for (const QByteArray &value : {QByteArray("standalone-rpm-cache-v19"), managerVersion.toUtf8(),
+    for (const QByteArray &value : {QByteArray("standalone-rpm-cache-v26"), managerVersion.toUtf8(),
          package.toUtf8(), label.toUtf8(),
          abi.toUtf8(), RuntimeSettings::selectedLocale().toUtf8(), RuntimeSettings::theme().toUtf8(),
          RuntimeSettings::location().toUtf8(), QJsonDocument(QJsonArray::fromStringList(denied)).toJson(QJsonDocument::Compact),
@@ -170,7 +177,7 @@ QByteArray RpmStandalone::cacheFingerprint(const QString &package, const QString
         !hashTree(&hash, executable, QStringLiteral("launcher"), privateData, &ancestors) ||
         !hashTree(&hash, webViewExecutable, QStringLiteral("webview-launcher"), privateData, &ancestors) ||
         !hashTree(&hash, qmlRoot, QStringLiteral("qml"), privateData, &ancestors)) return {};
-    const QString splits = QDir(appDir.filePath()).filePath(QStringLiteral("splits"));
+    const QString splits = QDir(QFileInfo(apk).absolutePath()).filePath(QStringLiteral("splits"));
     if (QFileInfo(splits).exists() || QFileInfo(splits).isSymLink()) {
         if (!hashTree(&hash, splits, QStringLiteral("splits"), privateData, &ancestors)) return {};
     } else {
@@ -191,9 +198,7 @@ QString RpmStandalone::cachedRpm(const QString &directory, const QByteArray &fin
     const QJsonObject object = document.object();
     const QString id = StandaloneAppMapping::read(directory);
     const QString name = object.value(QStringLiteral("file")).toString();
-    static const QRegularExpression pattern(QStringLiteral(
-        "\\Aru\\.androidcompatibilitylayer\\.Android[0-9a-f]{24}-1\\.0\\.0-1\\.(?:aarch64|armv7hl|x86_64)\\.rpm\\z"));
-    if (id.isEmpty() || !pattern.match(name).hasMatch() || !name.startsWith(id + QLatin1Char('-')) ||
+    if (!StandaloneAppMapping::validRpmFilename(name, id) ||
         object.value(QStringLiteral("inputs")).toString().toLatin1() != fingerprint) return {};
     const QString path = QDir(directory).filePath(name);
     const QFileInfo rpm(path);
@@ -228,26 +233,29 @@ bool RpmStandalone::reuseOrGenerate(const std::function<QString()> &lookup,
     return *cacheHit || generate(output);
 }
 
-bool RpmStandalone::createUnsigned(const QString &package, const QString &label, const QImage &icon,
-                                   const QString &storeRoot, const QString &runtimeRoot,
-                                   const QString &qmlRoot, const QString &executable,
-                                   const QString &webViewExecutable,
-                                   const QString &outputDirectory, QString *output, QString *error,
-                                   bool fileDiagnostics)
+static bool createUnsignedInput(const QString &package, const QString &label, const QImage &icon,
+                                const QString &storeRoot, const QString &runtimeRoot,
+                                const QString &qmlRoot, const QString &executable,
+                                const QString &webViewExecutable,
+                                const QString &outputDirectory, QString *output, QString *error,
+                                bool fileDiagnostics, const QString &snapshot,
+                                const QString &splitDirectory)
 {
     if (output) output->clear();
     if (error) error->clear();
     QString localError;
     QString *problem = error ? error : &localError;
     const ApkStore store(storeRoot);
-    const QString apk = store.apkPath(package);
+    const QString apk = snapshot.isEmpty() ? store.apkPath(package) : snapshot;
+    const QString appPath = store.appPath(package);
     const QString lockPath = store.lockPath(package);
-    if (apk.isEmpty() || lockPath.isEmpty() || !QFileInfo(apk).isFile() ||
+    const QString appId = RpmStandalone::appIdForPackage(package);
+    if (appId.isEmpty() || apk.isEmpty() || lockPath.isEmpty() || !QFileInfo(apk).isFile() ||
         !QFileInfo(executable).isFile() || outputDirectory.isEmpty() || icon.isNull()) {
         *problem = QCoreApplication::translate("RpmStandalone", "Standalone package input is missing or invalid.");
         return false;
     }
-    const QString apkFile = QFileInfo(apk).canonicalFilePath();
+    const QString apkFile = snapshot.isEmpty() ? QFileInfo(apk).canonicalFilePath() : snapshot;
     const QString binaryFile = QFileInfo(executable).canonicalFilePath();
     const QString dataPath = store.dataPath(package);
     QString privateData = QFileInfo(dataPath).canonicalFilePath();
@@ -266,11 +274,18 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
         *problem = QCoreApplication::translate("RpmStandalone", "Close the Android app before creating its RPM.");
         return false;
     }
+    if (appStorageHasPendingUpdate(appPath)) {
+        *problem = QCoreApplication::translate("RpmStandalone", "The app has an unfinished update.");
+        return false;
+    }
+    QByteArray rpmVersion, rpmRelease;
+    if (!readApkRpmVersion(apk, package, &rpmVersion, &rpmRelease, problem)) return false;
     QStringList deniedPermissions;
-    if (!PermissionSettings::read(QFileInfo(apk).absolutePath(), &deniedPermissions, problem))
+    if (!PermissionSettings::read(appPath, &deniedPermissions, problem))
         return false;
     QVariantList requestedPermissions, permissionMaxSdk;
-    if (!store.permissions(package, &requestedPermissions, &permissionMaxSdk, problem))
+    if (!ApkStore::permissionsFromApk(package, apk, &requestedPermissions, &permissionMaxSdk, problem,
+                                      splitDirectory))
         return false;
     const QVariantList permissionGroups = PermissionSettings::requested(requestedPermissions, permissionMaxSdk,
                                                                          deniedPermissions);
@@ -283,7 +298,9 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     bool cameraOwnPictures = false;
     if (allowedGroups.contains(QStringLiteral("camera")) && !allowedGroups.contains(QStringLiteral("storage"))) {
         const QByteArray apkBytes = apk.toUtf8();
-        const QFileInfo splitsInfo(QFileInfo(apk).dir().filePath(QStringLiteral("splits")));
+        const QString splitsPath = splitDirectory.isEmpty()
+            ? QFileInfo(apk).dir().filePath(QStringLiteral("splits")) : splitDirectory;
+        const QFileInfo splitsInfo(splitsPath);
         if (splitsInfo.isSymLink()) {
             *problem = QCoreApplication::translate("RpmStandalone", "Could not inspect camera picture-storage permissions.");
             return false;
@@ -320,7 +337,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
         cameraOwnPictures = effectiveSdk >= 29;
     }
     // Decided once here, not at every launch: only apps whose DEX references android.webkit.WebView get the
-    // CEF-linked launcher; all others keep the CEF-free runtime and never load the engine.
+    // CEF-linked minimal launcher; all others keep the CEF-free runtime and never load the engine.
     int usesWebView = -1;
     {
         const QByteArray apkBytes = apkFile.toUtf8();
@@ -342,12 +359,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
             return false;
         }
     }
-    QString random = QUuid::createUuid().toString();
-    random.remove(QLatin1Char('{'));
-    random.remove(QLatin1Char('}'));
-    random.remove(QLatin1Char('-'));
     const QString organization = QStringLiteral("ru.androidcompatibilitylayer");
-    const QString appId = organization + QStringLiteral(".Android") + random.left(24);
     const QString dataRoot = QStringLiteral("/usr/share/") + appId;
     const QString binaryPath = QStringLiteral("/usr/bin/") + appId;
     std::vector<RpmWriter::StreamFile> files;
@@ -356,15 +368,6 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     binary.sourcePath = launcherFile.toUtf8().toStdString();
     binary.mode = 0755;
     files.push_back(binary);
-    RpmWriter::StreamFile base;
-    base.path = (dataRoot + QStringLiteral("/apk/base.apk")).toStdString();
-    base.sourcePath = apkFile.toUtf8().toStdString();
-    files.push_back(base);
-    QSet<QString> ancestors;
-    const QString splitRoot = QDir(QFileInfo(apk).absolutePath()).filePath(QStringLiteral("splits"));
-    if ((QFileInfo(splitRoot).exists() || QFileInfo(splitRoot).isSymLink()) &&
-        !addDirectory(splitRoot, dataRoot + QStringLiteral("/apk/splits"), &files, problem, privateData, &ancestors))
-        return false;
     const QString runtimeVersion = SharedRuntime::version(runtimeRoot);
     if (runtimeVersion.isEmpty()) {
         *problem = QCoreApplication::translate("RpmStandalone", "The shared Android runtime is unavailable.");
@@ -375,8 +378,22 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
             "The manager and shared Android runtime are incompatible. Restart the manager after updating it.");
         return false;
     }
-    if (!addDirectory(qmlRoot, dataRoot + QStringLiteral("/qml"), &files, problem, privateData, &ancestors))
-        return false;
+    for (const QString &name : {QStringLiteral("NativeRuntimeError.qml"),
+                                QStringLiteral("StandaloneRuntimeError.qml"),
+                                QStringLiteral("AuroraOrientation.js"),
+                                QStringLiteral("androidcompatibilitylayer_ru.qm")}) {
+        const QFileInfo source(QDir(qmlRoot).filePath(name));
+        const QString resolved = source.canonicalFilePath();
+        if (resolved.isEmpty() || !source.isFile() || !source.isReadable() || inside(resolved, privateData)) {
+            *problem = QCoreApplication::translate("RpmStandalone",
+                "Required standalone error resource is missing or inaccessible: %1").arg(name);
+            return false;
+        }
+        RpmWriter::StreamFile file;
+        file.path = (dataRoot + QStringLiteral("/qml/") + name).toUtf8().toStdString();
+        file.sourcePath = resolved.toUtf8().toStdString();
+        files.push_back(file);
+    }
     QString title = label.trimmed();
     title.replace(QRegularExpression(QStringLiteral("[\\r\\n\\t]+")), QStringLiteral(" "));
     if (title.isEmpty()) title = package;
@@ -390,6 +407,8 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     metadata.insert(QStringLiteral("sharedMicrog"), sharedMicrog);
     metadata.insert(QStringLiteral("webView"), usesWebView > 0);
     metadata.insert(QStringLiteral("package"), package);
+    metadata.insert(QStringLiteral("sharedApps"), true);
+    metadata.insert(QStringLiteral("sharedQml"), true);
     metadata.insert(QStringLiteral("displayName"), title);
     metadata.insert(QStringLiteral("locale"), RuntimeSettings::selectedLocale());
     metadata.insert(QStringLiteral("theme"), RuntimeSettings::theme());
@@ -453,7 +472,7 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
         "[Desktop Entry]\nType=Application\nX-Nemo-Application-Type=silica-qt5\n"
         "Icon=%1\nExec=%2 --standalone\nName=%3\n\n[X-Application]\n"
         "Permissions=%4\n"
-        "Intents=Start\n"
+        "Intents=Start;X-ACLStartActivity\n"
         "OrganizationName=%5\nApplicationName=%6\n\n"
         "[X-Aurora-Application]\nIconMode=Crop\n\n"
         "[X-Task BackgroundDelivery]\nType=periodic\nExec=%2 --standalone-background\n"
@@ -464,6 +483,10 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
              organization, appId.mid(organization.size() + 1), taskPermissions.join(QLatin1Char(';')));
     addBytes(&files, QStringLiteral("/usr/share/applications/") + appId + QStringLiteral(".desktop"),
              desktop.toUtf8());
+    const QString installedMarker = QStringLiteral("/usr/share/common/") + organization + QLatin1Char('/') +
+        appId.mid(organization.size() + 1) + QStringLiteral("/installed");
+    addBytes(&files, installedMarker,
+             package.toLatin1() + '\n' + rpmVersion + '\n' + rpmRelease + '\n');
     const int sizes[] = {86, 108, 128, 172};
     for (int size : sizes) {
         const QByteArray png = RpmIcon::png(icon, size);
@@ -480,8 +503,8 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     }
     RpmWriter::Package rpm;
     rpm.name = appId.toStdString();
-    rpm.version = "1.0.0";
-    rpm.release = "1";
+    rpm.version = rpmVersion.toStdString();
+    rpm.release = rpmRelease.toStdString();
     rpm.summary = "Standalone Android application";
     rpm.description = "Android application using the manager's shared compatibility runtime.";
     rpm.license = "GPL-3.0-only AND LicenseRef-AndroidApp";
@@ -521,7 +544,9 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
         webView.name = "ru.auroraos.webview";
         rpm.requires.push_back(webView);
     }
-    const QString path = QDir(outputDirectory).filePath(appId + QStringLiteral("-1.0.0-1.")
+    const QString path = QDir(outputDirectory).filePath(appId + QLatin1Char('-') +
+                                                       QString::fromLatin1(rpmVersion) + QLatin1Char('-') +
+                                                       QString::fromLatin1(rpmRelease) + QLatin1Char('.')
                                                        + QString::fromStdString(rpm.arch) + QStringLiteral(".rpm"));
     std::string writerError;
     if (!RpmWriter::writeStreaming(rpm, files, path.toUtf8().toStdString(), &writerError)) {
@@ -530,4 +555,77 @@ bool RpmStandalone::createUnsigned(const QString &package, const QString &label,
     }
     if (output) *output = path;
     return true;
+}
+
+bool RpmStandalone::createUnsigned(const QString &package, const QString &label, const QImage &icon,
+                                   const QString &storeRoot, const QString &runtimeRoot,
+                                   const QString &qmlRoot, const QString &executable,
+                                   const QString &webViewExecutable, const QString &outputDirectory,
+                                   QString *output, QString *error, bool fileDiagnostics)
+{
+    return createUnsignedInput(package, label, icon, storeRoot, runtimeRoot, qmlRoot, executable,
+                               webViewExecutable, outputDirectory, output, error, fileDiagnostics,
+                               QString(), QString());
+}
+
+bool RpmStandalone::createUnsignedFromSnapshot(const QString &package, const QString &label, const QImage &icon,
+                                               const QString &storeRoot, const QString &runtimeRoot,
+                                               const QString &qmlRoot, const QString &executable,
+                                               const QString &webViewExecutable, const QString &snapshot,
+                                               const QString &outputDirectory,
+                                               QString *output, QString *error,
+                                               bool fileDiagnostics, const QString &splitDirectory)
+{
+    if (output) output->clear();
+    if (error) error->clear();
+    static const QRegularExpression snapshotPath(QStringLiteral("\\A/proc/self/fd/[0-9]+\\z"));
+    const int fd = snapshotPath.match(snapshot).hasMatch()
+        ? open(QFile::encodeName(snapshot).constData(), O_RDONLY | O_CLOEXEC) : -1;
+    struct stat info;
+    const int seals = fd >= 0 ? fcntl(fd, F_GET_SEALS) : -1;
+    const int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        seals < 0 || (seals & required) != required) {
+        if (fd >= 0) close(fd);
+        if (error) *error = QCoreApplication::translate("RpmStandalone", "The APK snapshot is not sealed.");
+        return false;
+    }
+    const QString heldSnapshot = QStringLiteral("/proc/self/fd/") + QString::number(fd);
+    mg_apk_info infoApk;
+    const QByteArray apkPath = QFile::encodeName(heldSnapshot);
+    bool validSet = mg_apk_read_info(apkPath.constData(), &infoApk) &&
+        QString::fromUtf8(infoApk.package) == package;
+    if (validSet && splitDirectory.isEmpty()) {
+        validSet = infoApk.runnable && !infoApk.split[0] && !infoApk.config_for_split[0] &&
+            !infoApk.feature_split && !infoApk.uses_split_declared &&
+            !infoApk.split_required && !infoApk.required_split_types[0];
+    } else if (validSet) {
+        char **splits = nullptr;
+        const QByteArray splitPath = QFile::encodeName(splitDirectory);
+        const int splitCount = ApkStore::validSplitDirectory(splitDirectory, nullptr)
+            ? mg_apk_list_splits(splitPath.constData(), &splits) : -1;
+        mg_apk_info appInfo;
+        validSet = splitCount >= 0 && mg_apk_read_app(
+            apkPath.constData(), const_cast<const char *const *>(splits), splitCount, nullptr, &appInfo) &&
+            appInfo.runnable && QString::fromUtf8(appInfo.package) == package &&
+            appInfo.nsplits == splitCount;
+        for (int i = 0; validSet && i < splitCount; ++i) {
+            mg_apk_info splitInfo;
+            validSet = mg_apk_read_info(splits[i], &splitInfo) &&
+                QString::fromUtf8(splitInfo.package) == package && splitInfo.split[0] &&
+                splitInfo.version_code == infoApk.version_code;
+        }
+        if (splits) mg_apk_free_list(splits, qMax(0, splitCount));
+    }
+    if (!validSet) {
+        close(fd);
+        if (error) *error = QCoreApplication::translate(
+            "RpmStandalone", "The APK snapshot and split set are incomplete or do not belong to this app.");
+        return false;
+    }
+    const bool result = createUnsignedInput(package, label, icon, storeRoot, runtimeRoot, qmlRoot, executable,
+                                            webViewExecutable, outputDirectory, output, error,
+                                            fileDiagnostics, heldSnapshot, splitDirectory);
+    close(fd);
+    return result;
 }

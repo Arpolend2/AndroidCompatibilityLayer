@@ -1,4 +1,5 @@
 #include "preview.h"
+#include "back_preview_size.h"
 #include "cef_cookie_store.h"
 #include "native_webview_gpu.h"
 #include "native_webview_input.h"
@@ -7,6 +8,8 @@
 #include "shared_microg_apk_metadata.h"
 #include "../core/src/drivers/mg_java.h"
 #include "../core/src/drivers/mg_java_gfx.h"
+#include "../core/src/drivers/mg_java_gl.h"
+#include "../core/src/run/mg_run.h"
 #include "../core/src/drivers/mg_java_shortcuts.h"
 #include "../core/src/ndk/mg_media.h"
 
@@ -48,6 +51,7 @@
 
 #include <cstdlib>
 #include <cmath>
+#include <atomic>
 #include <thread>
 #include <unistd.h>
 
@@ -572,6 +576,12 @@ QImage PreviewPlayer::backPreview() const
     return m_backPreview;
 }
 
+QSize PreviewPlayer::backPreviewSourceSize() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    return m_backPreviewSourceSize;
+}
+
 bool PreviewPlayer::hasActivityFrameFor(int generation, bool gpu) const
 {
     QMutexLocker lock(&m_frameMutex);
@@ -593,129 +603,64 @@ bool PreviewPlayer::hasBackPreview() const
     return !m_backPreview.isNull();
 }
 
-bool PreviewPlayer::hasBlurredCurrentFrame() const
+bool PreviewPlayer::hasCurrentBackFrame() const
 {
     QMutexLocker lock(&m_frameMutex);
+    if (m_awaitingGestureFrame)
+        return !m_gestureCurrentBackFrame.isNull();
     if (m_backPreviewSource == GpuBackPreviewSource || m_backPreviewSource == SceneBackPreviewSource)
-        return !m_blurredFrame.isNull();
+        return !m_currentBackFrame.isNull();
     return m_backPreviewSource == CpuBackPreviewSource && m_presentedActivityGeneration &&
            !m_frame.isNull() && m_frame.size() == m_backPreviewViewport &&
            qint64(m_frame.width()) * m_frame.height() <= 8 * 1024 * 1024;
 }
 
-static QSize backBlurSourceSize(const QSize &size)
+int PreviewPlayer::backNavigationRootState() const
 {
-    return size.scaled(QSize(48, 48), Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+    QMutexLocker lock(&m_frameMutex);
+    return m_backNavigationRootState;
 }
 
-static QImage backFrostedBlur(const QImage &source)
+void PreviewPlayer::setBackNavigationRootState(int state)
 {
-    if (source.isNull()) return QImage();
-    const QImage input = source.convertToFormat(QImage::Format_RGB32);
-    QImage horizontal(input.size(), QImage::Format_RGB32);
-    QImage result(input.size(), QImage::Format_RGB32);
-    if (input.isNull() || horizontal.isNull() || result.isNull()) {
-        qWarning("Back preview: unable to allocate frosted blur");
-        return QImage();
+    if (state < MEGLER_BACK_ROOT_UNKNOWN || state > MEGLER_BACK_ROOT_YES) {
+        qWarning("Ignoring invalid Back navigation root state.");
+        return;
     }
-    static const int weights[] = {1, 8, 28, 56, 70, 56, 28, 8, 1};
-    for (int pass = 0; pass < 2; ++pass) {
-        const QImage &from = pass == 0 ? input : horizontal;
-        QImage &to = pass == 0 ? horizontal : result;
-        for (int y = 0; y < from.height(); ++y) {
-            QRgb *out = reinterpret_cast<QRgb *>(to.scanLine(y));
-            for (int x = 0; x < from.width(); ++x) {
-                int red = 0, green = 0, blue = 0;
-                for (int k = -4; k <= 4; ++k) {
-                    const int sx = pass == 0 ? qBound(0, x + k, from.width() - 1) : x;
-                    const int sy = pass == 0 ? y : qBound(0, y + k, from.height() - 1);
-                    const QRgb pixel = reinterpret_cast<const QRgb *>(from.constScanLine(sy))[sx];
-                    const int weight = weights[k + 4];
-                    red += weight * qRed(pixel);
-                    green += weight * qGreen(pixel);
-                    blue += weight * qBlue(pixel);
-                }
-                out[x] = qRgb((red + 128) / 256, (green + 128) / 256, (blue + 128) / 256);
-            }
-        }
-    }
-    return result;
-}
-
-QImage PreviewPlayer::blurredCurrentFrame() const
-{
-    QImage image;
-    bool alreadyBlurred = false;
     {
         QMutexLocker lock(&m_frameMutex);
-        if (m_backPreviewSource == GpuBackPreviewSource || m_backPreviewSource == SceneBackPreviewSource) {
-            image = m_blurredFrame;
-            alreadyBlurred = true;
-        } else if (m_backPreviewSource != CpuBackPreviewSource || !m_presentedActivityGeneration ||
+        if (m_backNavigationRootState == state) return;
+        m_backNavigationRootState = state;
+    }
+    emit backNavigationRootChanged();
+}
+
+QImage PreviewPlayer::currentBackFrame() const
+{
+    QImage frame;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_awaitingGestureFrame)
+            return m_gestureCurrentBackFrame;
+        if (m_backPreviewSource == GpuBackPreviewSource || m_backPreviewSource == SceneBackPreviewSource)
+            return m_currentBackFrame;
+        if (m_backPreviewSource != CpuBackPreviewSource || !m_presentedActivityGeneration ||
             m_frame.isNull() || m_frame.size() != m_backPreviewViewport ||
-            qint64(m_frame.width()) * m_frame.height() > 8 * 1024 * 1024) {
+            qint64(m_frame.width()) * m_frame.height() > 8 * 1024 * 1024)
             return QImage();
-        } else {
-            image = m_frame;
-        }
+        frame = m_frame;
     }
-    if (image.isNull()) return QImage();
-    if (alreadyBlurred) return image;
-    if (image.size() != backBlurSourceSize(image.size()))
-        image = image.scaled(backBlurSourceSize(image.size()), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    return backFrostedBlur(image);
+    return frame.scaled(backPreviewSize(frame.size()), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
-QImage PreviewPlayer::backBlurFadeFrame(QSize *size) const
+void PreviewPlayer::reportCurrentBackFrame()
 {
-    QMutexLocker lock(&m_frameMutex);
-    if (size) *size = m_backBlurFadeSize;
-    return m_backBlurFadeFrame;
-}
-
-bool PreviewPlayer::hasBackBlurFade() const
-{
-    QMutexLocker lock(&m_frameMutex);
-    return !m_backBlurFadeFrame.isNull();
-}
-
-bool PreviewPlayer::captureBackBlurFade()
-{
-    int generation;
-    quint64 externalRevision;
-    QSize viewport;
-    {
-        QMutexLocker lock(&m_frameMutex);
-        generation = m_presentedActivityGeneration;
-        externalRevision = m_externalFrameRevision;
-        viewport = m_backPreviewViewport;
-    }
-    QImage image = hasBackPreview() ? QImage() : blurredCurrentFrame();
-    QMutexLocker lock(&m_frameMutex);
-    if (generation != m_presentedActivityGeneration ||
-        externalRevision != m_externalFrameRevision || viewport != m_backPreviewViewport)
-        image = QImage();
-    m_backBlurFadeFrame = image;
-    m_backBlurFadeSize = image.isNull() ? QSize() : viewport;
-    return !m_backBlurFadeFrame.isNull();
-}
-
-void PreviewPlayer::clearBackBlurFade()
-{
-    QMutexLocker lock(&m_frameMutex);
-    m_backBlurFadeFrame = QImage();
-    m_backBlurFadeSize = QSize();
-}
-
-void PreviewPlayer::reportBlurredCurrentFrame()
-{
-    if (m_blurredFrameReported.testAndSetOrdered(0, 1)) {
+    if (m_currentBackFrameReported.testAndSetOrdered(0, 1)) {
         QMutexLocker lock(&m_frameMutex);
         qInfo("%s", m_backPreviewSource == SceneBackPreviewSource
-              ? "Back preview: blurred current native scene"
+              ? "Back preview: current native scene"
               : m_backPreviewSource == GpuBackPreviewSource
-              ? "Back preview: blurred current GPU frame" : "Back preview: blurred current CPU frame");
-        qInfo("Back preview: frosted glass active");
+              ? "Back preview: current GPU frame" : "Back preview: current CPU frame");
     }
 }
 
@@ -730,11 +675,13 @@ void PreviewPlayer::invalidateBackPreview()
     {
         QMutexLocker lock(&m_frameMutex);
         m_backPreview = QImage();
-        m_backBlurFadeFrame = QImage();
-        m_backBlurFadeSize = QSize();
+        m_backPreviewSourceSize = QSize();
         m_backHistory.clear();
+        m_backHistorySourceSizes.clear();
         m_backHistoryRequestIds.clear();
-        m_blurredFrame = QImage();
+        m_backHistoryDiscarded = 0;
+        m_currentBackFrame = QImage();
+        m_gestureCurrentBackFrame = QImage();
         ++m_externalFrameRevision;
         m_presentedActivityGeneration = 0;
         m_backPreviewSource = NoBackPreviewSource;
@@ -754,7 +701,7 @@ void PreviewPlayer::beginExternalFrame()
     const bool hadCurrentFrame = m_backPreviewSource != NoBackPreviewSource;
     ++m_externalFrameRevision;
     ++m_externalFramesPending;
-    m_blurredFrame = QImage();
+    m_currentBackFrame = QImage();
     m_presentedActivityGeneration = 0;
     m_backPreviewSource = NoBackPreviewSource;
     m_backPreviewIsCanvas = false;
@@ -785,19 +732,18 @@ void PreviewPlayer::activityFrameChanged(int generation, int transition)
     const bool push = forward || transition == MEGLER_FRAME_PUSH_UNAVAILABLE;
     const bool preserveDuringBack = m_awaitingGestureFrame && transition < 0;
     if (transition < 0) {
-        const qint64 count = -qint64(transition);
-        if (count >= m_backHistory.size()) {
-            m_backHistory.clear();
-            m_backHistoryRequestIds.clear();
-        } else {
-            m_backHistory.resize(m_backHistory.size() - int(count));
-            m_backHistoryRequestIds.resize(m_backHistoryRequestIds.size() - int(count));
-        }
+        popBackPreviewHistory(m_backHistory, m_backHistorySourceSizes, &m_backHistoryRequestIds,
+                              m_backHistoryDiscarded, -qint64(transition));
     } else if (!push) {
         m_backHistory.clear();
+        m_backHistorySourceSizes.clear();
         m_backHistoryRequestIds.clear();
+        m_backHistoryDiscarded = 0;
     }
-    if (!preserveDuringBack) m_backPreview = QImage();
+    if (!preserveDuringBack) {
+        m_backPreview = QImage();
+        m_backPreviewSourceSize = QSize();
+    }
     bool saved = false;
     bool asyncCapture = false;
     bool releaseNativeSceneHold = false;
@@ -859,9 +805,11 @@ void PreviewPlayer::activityFrameChanged(int generation, int transition)
         frameSize == m_backPreviewViewport &&
         qint64(frameSize.width()) * frameSize.height() <= 8 * 1024 * 1024) {
         if (m_backPreviewSource == CpuBackPreviewSource) {
-            m_backPreview = m_frame;
-            saved = true;
-            savedSource = CpuBackPreviewSource;
+            m_backPreview = m_frame.scaled(backPreviewSize(frameSize), Qt::IgnoreAspectRatio,
+                                           Qt::SmoothTransformation);
+            saved = !m_backPreview.isNull();
+            if (saved) savedSource = CpuBackPreviewSource;
+            else failure = "Back preview reason: current frame scaling failed";
         }
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
         else if (m_backPreviewSource == SceneBackPreviewSource ||
@@ -906,16 +854,22 @@ void PreviewPlayer::activityFrameChanged(int generation, int transition)
     }
     if (push) {
         m_backHistory.append(saved ? m_backPreview : QImage());
+        m_backHistorySourceSizes.append(saved ? frameSize : QSize());
         m_backHistoryRequestIds.append(asyncCapture ? asyncRequest : 0);
+        trimBackPreviewHistory(m_backHistory, m_backHistorySourceSizes, &m_backHistoryRequestIds,
+                               m_backHistoryDiscarded);
+        m_backPreviewSourceSize = saved ? frameSize : QSize();
         if (!saved) m_backPreview = QImage();
         qInfo("Back preview: history push");
     } else if (transition < 0) {
-        if (!preserveDuringBack && !m_backHistory.isEmpty())
+        if (!preserveDuringBack && !m_backHistory.isEmpty()) {
             m_backPreview = m_backHistory.last();
+            m_backPreviewSourceSize = m_backHistorySourceSizes.last();
+        }
         qInfo("Back preview: history pop");
     }
     m_activityFrameGeneration = generation;
-    m_blurredFrame = QImage();
+    m_currentBackFrame = QImage();
     m_presentedActivityGeneration = 0;
     m_backPreviewSource = NoBackPreviewSource;
     m_backPreviewIsCanvas = false;
@@ -948,6 +902,7 @@ void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
     bool scene = false;
     bool asyncCapture = false;
     bool canvasHold = false;
+    bool validSourceSize = false;
     int timeoutMs = 0;
     {
         QMutexLocker lock(&m_frameMutex);
@@ -962,6 +917,8 @@ void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
         if (scene) size = m_sceneBackSize;
         Q_UNUSED(requested);
 #endif
+        validSourceSize = !size.isEmpty() && size == m_backPreviewViewport &&
+                          qint64(size.width()) * size.height() <= 8 * 1024 * 1024;
     }
     if (asyncCapture) {
         // The transition observer runs on a non-Qt thread, so the deadline is armed here on the GUI thread.
@@ -983,7 +940,9 @@ void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     if (scene) captureItem = nativeSceneCaptureItem();
 #endif
-    if (!captureItem || !captureItem->window())
+    if (!validSourceSize)
+        failure = "Back preview reason: frame size invalid";
+    else if (!captureItem || !captureItem->window())
         failure = "Back preview reason: surface unavailable";
     else if (m_backGrab)
         failure = "Back preview reason: capture busy";
@@ -1010,6 +969,8 @@ void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
         m_backCaptureWait.wakeAll();
         return;
     }
+    const QSize sourceSize = size;
+    size = backPreviewSize(sourceSize);
     QPointer<QQuickItem> capturedItem = captureItem;
     m_backGrab = captureItem->grabToImage(size);
     if (!m_backGrab) {
@@ -1027,7 +988,7 @@ void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
     }
     m_backGrabRequest = request;
     connect(m_backGrab.data(), &QQuickItemGrabResult::ready, this,
-            [this, request, size, scene, asyncCapture, canvasHold, capturedItem]() {
+            [this, request, sourceSize, size, scene, asyncCapture, canvasHold, capturedItem]() {
         const QSharedPointer<QQuickItemGrabResult> grab = m_backGrab;
         const QImage image = grab->image();
         m_backGrab.clear();
@@ -1048,6 +1009,7 @@ void PreviewPlayer::requestBackPreviewCapture(qulonglong requested)
         if (m_backCaptureCompleted < request && request == m_backCaptureRequest &&
             m_activityFrameGeneration == m_backCaptureGeneration &&
             m_externalFrameRevision == m_backCaptureRevision && !m_externalFramesPending && safe &&
+            sourceSize == m_backPreviewViewport && sourceSize == m_frame.size() &&
             (!scene || m_backPreviewSource == SceneBackPreviewSource) &&
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
             (!scene || m_nativeSceneRevision == m_backCaptureSceneRevision) &&
@@ -1079,18 +1041,21 @@ void PreviewPlayer::finishAsyncBackPreviewCapture(quint64 request, const QImage 
         captureSource = m_backCaptureSource;
         const bool scene = captureSource == SceneBackPreviewSource;
         const bool canvas = captureSource == GpuBackPreviewSource && m_backCaptureCanvasHold;
-        const QSize expectedSize = scene ? m_sceneBackSize : m_frame.size();
+        const QSize sourceSize = scene ? m_sceneBackSize : m_frame.size();
         const bool sourceCurrent = scene
             ? m_nativeSceneRevision == m_backCaptureSceneRevision
             : canvas && m_gpuState->canvasFrameHeld();
         const bool current = m_externalFrameRevision == m_backCaptureRevision && !m_externalFramesPending &&
-            sourceCurrent && !image.isNull() && image.size() == expectedSize;
+            sourceCurrent && sourceSize == m_backPreviewViewport &&
+            !image.isNull() && image.size() == backPreviewSize(sourceSize);
         if (current && slot >= 0) {
             m_backHistory[slot] = image;
+            m_backHistorySourceSizes[slot] = sourceSize;
             m_backHistoryRequestIds[slot] = 0;
             saved = true;
             if (slot == m_backHistory.size() - 1) {
                 m_backPreview = image;
+                m_backPreviewSourceSize = sourceSize;
                 publish = true;
             }
         } else {
@@ -1167,7 +1132,7 @@ void PreviewPlayer::releaseGpuCanvasFrameHold()
 }
 #endif
 
-void PreviewPlayer::requestBlurredCurrentFrameCapture()
+void PreviewPlayer::requestCurrentBackFrameCapture()
 {
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     int generation;
@@ -1199,49 +1164,51 @@ void PreviewPlayer::requestBlurredCurrentFrameCapture()
                 return;
             size = m_frame.size();
         }
-        size = backBlurSourceSize(size);
+        if (size.isEmpty() || size != m_backPreviewViewport ||
+            qint64(size.width()) * size.height() > 8 * 1024 * 1024)
+            return;
+        size = backPreviewSize(size);
     }
     QQuickItem *captureItem = m_surface;
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     if (scene) captureItem = nativeSceneCaptureItem();
 #endif
-    if (m_blurredGpuGrab || m_backGrab || !captureItem || !captureItem->window() ||
+    if (m_currentBackGrab || m_backGrab || !captureItem || !captureItem->window() ||
         (!scene && !m_gpuState->canCaptureSingleCanvas()) ||
-        (m_blurredGpuCaptureTimer.isValid() && m_blurredGpuCaptureTimer.elapsed() < 250))
+        (m_currentBackCaptureTimer.isValid() && m_currentBackCaptureTimer.elapsed() < 250))
         return;
-    m_blurredGpuCaptureTimer.start();
-    captureSequence = ++m_blurredCaptureSequence;
-    m_blurredGpuGrab = captureItem->grabToImage(size);
-    if (!m_blurredGpuGrab) {
-        qWarning("Back preview: unable to capture current frame for blur");
+    m_currentBackCaptureTimer.start();
+    captureSequence = ++m_currentBackCaptureSequence;
+    m_currentBackGrab = captureItem->grabToImage(size);
+    if (!m_currentBackGrab) {
+        qWarning("Back preview: unable to capture current frame");
         return;
     }
     QTimer::singleShot(500, this, [this, captureSequence]() {
-        if (captureSequence != m_blurredCaptureSequence || !m_blurredGpuGrab)
+        if (captureSequence != m_currentBackCaptureSequence || !m_currentBackGrab)
             return;
-        ++m_blurredCaptureSequence;
-        m_blurredGpuGrab.clear();
-        qWarning("Back preview: current-frame blur capture timed out");
+        ++m_currentBackCaptureSequence;
+        m_currentBackGrab.clear();
+        qWarning("Back preview: current-frame capture timed out");
     });
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     QPointer<QQuickItem> capturedItem = captureItem;
-    connect(m_blurredGpuGrab.data(), &QQuickItemGrabResult::ready, this,
+    connect(m_currentBackGrab.data(), &QQuickItemGrabResult::ready, this,
             [this, generation, revision, sceneRevision, size, scene, captureSequence, capturedItem]() {
 #else
-    connect(m_blurredGpuGrab.data(), &QQuickItemGrabResult::ready, this,
+    connect(m_currentBackGrab.data(), &QQuickItemGrabResult::ready, this,
             [this, generation, revision, size, scene, captureSequence]() {
 #endif
-        if (captureSequence != m_blurredCaptureSequence) return;
-        const QImage image = m_blurredGpuGrab->image();
-        m_blurredGpuGrab.clear();
-        const QImage blurred = backFrostedBlur(image);
+        if (captureSequence != m_currentBackCaptureSequence) return;
+        const QImage image = m_currentBackGrab->image();
+        m_currentBackGrab.clear();
         bool safe = !scene && m_gpuState->canCaptureSingleCanvas();
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
         if (scene) safe = capturedItem && capturedItem == nativeSceneCaptureItem();
 #endif
         {
             QMutexLocker lock(&m_frameMutex);
-            if (!safe || blurred.isNull() || blurred.size() != size ||
+            if (!safe || image.isNull() || image.size() != size ||
                 m_backPreviewSource != (scene ? SceneBackPreviewSource : GpuBackPreviewSource) ||
                 m_presentedActivityGeneration != generation || m_externalFrameRevision != revision ||
                 m_externalFramesPending
@@ -1250,7 +1217,7 @@ void PreviewPlayer::requestBlurredCurrentFrameCapture()
 #endif
                 )
                 return;
-            m_blurredFrame = blurred;
+            m_currentBackFrame = image;
         }
         emit backPreviewChanged();
     });
@@ -1494,6 +1461,8 @@ void PreviewPlayer::start()
     run.height = m_surfaceHeight;
     run.density_dpi = m_density;
     run.rotation = m_displayRotation;
+    run.display.user = this;
+    run.display.window_awake = windowAwakeRequested;
     run.gfx = previewGraphics();
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     bool gpuCanvasReady = false;
@@ -1745,6 +1714,8 @@ void PreviewPlayer::start()
         return;
     }
     m_running = true;
+    if (m_orientationFramePending)
+        expectOrientationFrame(coreSurfaceSequence());
     emit pointerCapabilitiesChanged(megler_scroll_supported(), megler_hover_supported());
     emit mediaChanged();
     emit coverNotificationsChanged();
@@ -2149,7 +2120,8 @@ QString PreviewPlayer::nativeWebViewCall(int id, const QString &request)
 void PreviewPlayer::setInstallHost(InstallRequestHost *host)
 {
     m_installHost = host;
-    m_appsDirUtf8 = host ? host->appsDir().toUtf8() : QByteArray();
+    if (!m_hasSystemHost)
+        m_appsDirUtf8 = host ? host->appsDir().toUtf8() : QByteArray();
 }
 
 void PreviewPlayer::setSystemHost(const megler_system_host &host, const QString &appsDir)
@@ -2173,6 +2145,8 @@ void PreviewPlayer::setRemoteKeyboard(const megler_keyboard_host &keyboard)
 
 void PreviewPlayer::setSurface(PreviewSurface *surface)
 {
+    if (m_surface != surface && m_orientationFramePending)
+        expectOrientationFrame(m_orientationSurfaceSequence);
     m_surface = surface;
     if (m_keyboard) m_keyboard->setSurface(surface, QSize(m_surfaceWidth, m_surfaceHeight));
 }
@@ -2291,6 +2265,7 @@ void PreviewPlayer::releaseNativeSceneHold()
         m_pendingNativeSceneWidth = m_heldNativeSceneWidth;
         m_pendingNativeSceneHeight = m_heldNativeSceneHeight;
         m_pendingNativeSceneGeneration = m_heldNativeSceneGeneration;
+        m_pendingNativeSceneSurfaceSequence = m_heldNativeSceneSurfaceSequence;
         m_pendingNativeSceneExternalRevision = m_heldNativeSceneExternalRevision;
         m_heldNativeTypedSceneCommands.clear();
         m_nativeSceneHoldPending = false;
@@ -2309,6 +2284,7 @@ void PreviewPlayer::releaseNativeSceneHold()
 bool PreviewPlayer::queueNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height)
 {
     const int generation = megler_current_activity_frame();
+    const quint64 surfaceSequence = mg_java_gfx_presented_surface_sequence();
     quint64 externalRevision;
     {
         QMutexLocker lock(&m_frameMutex);
@@ -2322,6 +2298,7 @@ bool PreviewPlayer::queueNativeTypedSceneFrame(const PreviewSceneFrame &commands
             m_heldNativeSceneWidth = width;
             m_heldNativeSceneHeight = height;
             m_heldNativeSceneGeneration = generation;
+            m_heldNativeSceneSurfaceSequence = surfaceSequence;
             m_heldNativeSceneExternalRevision = externalRevision;
             m_nativeSceneHoldPending = true;
             return true;
@@ -2330,6 +2307,7 @@ bool PreviewPlayer::queueNativeTypedSceneFrame(const PreviewSceneFrame &commands
         m_pendingNativeSceneWidth = width;
         m_pendingNativeSceneHeight = height;
         m_pendingNativeSceneGeneration = generation;
+        m_pendingNativeSceneSurfaceSequence = surfaceSequence;
         m_pendingNativeSceneExternalRevision = externalRevision;
         if (!m_nativeSceneUpdateQueued) {
             m_nativeSceneUpdateQueued = true;
@@ -2351,6 +2329,7 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
     int width = 0;
     int height = 0;
     int generation = 0;
+    quint64 surfaceSequence = 0;
     quint64 externalRevision = 0;
     {
         QMutexLocker lock(&m_nativeSceneMutex);
@@ -2360,6 +2339,7 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
             m_heldNativeSceneWidth = m_pendingNativeSceneWidth;
             m_heldNativeSceneHeight = m_pendingNativeSceneHeight;
             m_heldNativeSceneGeneration = m_pendingNativeSceneGeneration;
+            m_heldNativeSceneSurfaceSequence = m_pendingNativeSceneSurfaceSequence;
             m_heldNativeSceneExternalRevision = m_pendingNativeSceneExternalRevision;
             m_nativeSceneHoldPending = true;
             m_nativeSceneUpdateQueued = false;
@@ -2369,6 +2349,7 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
         width = m_pendingNativeSceneWidth;
         height = m_pendingNativeSceneHeight;
         generation = m_pendingNativeSceneGeneration;
+        surfaceSequence = m_pendingNativeSceneSurfaceSequence;
         externalRevision = m_pendingNativeSceneExternalRevision;
         m_nativeSceneUpdateQueued = false;
     }
@@ -2382,6 +2363,7 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
     m_nativeBaseSceneWidth = width;
     m_nativeBaseSceneHeight = height;
     m_nativeBaseSceneGeneration = generation;
+    m_nativeBaseSurfaceSequence = surfaceSequence;
     rebuildSceneSurfaceLayers();
     {
         QMutexLocker lock(&m_frameMutex);
@@ -2399,7 +2381,7 @@ void PreviewPlayer::publishNativeTypedSceneFrame()
         }
     }
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
-    requestBlurredCurrentFrameCapture();
+    requestCurrentBackFrameCapture();
 #endif
     emit frameChanged();
 }
@@ -2446,9 +2428,25 @@ bool PreviewPlayer::rebuildSceneSurfaceLayers()
     bool unsupported = false;
     int ignoredClears = 0;
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    const QVector<PreviewGpuState::SceneLayer> layers = m_gpuState->sceneLayers();
     const PreviewSceneFrame composed = PreviewSceneSurfaces::compose(
-        m_nativeBaseSceneCommands, m_gpuState->sceneLayers(), m_nativeBaseSceneWidth,
+        m_nativeBaseSceneCommands, layers, m_nativeBaseSceneWidth,
         m_nativeBaseSceneHeight, &unsupported, &ignoredClears);
+    if (m_orientationFramePending &&
+        m_nativeBaseSurfaceSequence == m_orientationSurfaceSequence &&
+        !PreviewSceneSurfaces::orientationTracked(layers, m_nativeBaseSceneWidth,
+                                                 m_nativeBaseSceneHeight)) {
+        qInfo("Orientation transition: untracked SurfaceView; keeping legacy presentation");
+        cancelOrientationFrameWait();
+    }
+    const bool layersReady = !m_orientationFramePending ||
+        m_nativeBaseSurfaceSequence != m_orientationSurfaceSequence ||
+        PreviewSceneSurfaces::orientationReady(layers, m_nativeBaseSceneWidth,
+                                               m_nativeBaseSceneHeight, m_nativeBaseSurfaceSequence);
+    if (!layersReady && m_orientationLayerWaitLoggedSequence != m_orientationSurfaceSequence) {
+        m_orientationLayerWaitLoggedSequence = m_orientationSurfaceSequence;
+        qInfo("Orientation transition: waiting for SurfaceView frames");
+    }
 #else
     const QPainterPath noSurface;
     const PreviewSceneFrame composed = PreviewSceneSurfaces::applyClears(
@@ -2466,17 +2464,24 @@ bool PreviewPlayer::rebuildSceneSurfaceLayers()
         else
             qInfo("Native scene SurfaceView: control clipping supported again");
     }
-    setNativeTypedSceneFrame(composed, m_nativeBaseSceneWidth, m_nativeBaseSceneHeight);
+    setNativeTypedSceneFrame(composed, m_nativeBaseSceneWidth, m_nativeBaseSceneHeight,
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+                             layersReady ? m_nativeBaseSurfaceSequence : 0);
+#else
+                             m_nativeBaseSurfaceSequence);
+#endif
     return true;
 }
 
-void PreviewPlayer::setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height)
+void PreviewPlayer::setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height,
+                                             quint64 surfaceSequence)
 {
     if (width <= 0 || height <= 0) return;
     const bool wasAvailable = m_nativeSceneAvailable;
     m_nativeTypedSceneCommands = commands;
     m_nativeSceneWidth = width;
     m_nativeSceneHeight = height;
+    m_nativeSceneSurfaceSequence = surfaceSequence;
     m_nativeSceneAvailable = true;
     {
         NativeSceneTimedScope timing(NativeSceneTimings::Publish);
@@ -2486,6 +2491,7 @@ void PreviewPlayer::setNativeTypedSceneFrame(const PreviewSceneFrame &commands, 
         }
         emit nativeSceneChanged();
     }
+    acceptOrientationFrame(surfaceSequence, width, height, true);
     if (!wasAvailable)
         emit statusChanged();
 }
@@ -2494,6 +2500,8 @@ void PreviewPlayer::clearNativeTypedSceneFrame()
 {
     m_nativeBaseSceneCommands.clear();
     m_nativeBaseSceneWidth = m_nativeBaseSceneHeight = m_nativeBaseSceneGeneration = 0;
+    m_nativeBaseSurfaceSequence = 0;
+    m_nativeSceneSurfaceSequence = 0;
     if (!m_nativeSceneAvailable && m_nativeTypedSceneCommands.isEmpty()) return;
     m_nativeTypedSceneCommands.clear();
     m_nativeSceneWidth = 0;
@@ -2505,6 +2513,111 @@ void PreviewPlayer::clearNativeTypedSceneFrame()
 }
 #endif
 
+void PreviewPlayer::beginOrientationFrameWait()
+{
+    bool untracked = false;
+    if (!usesNativeSceneRenderer()) {
+        QMutexLocker lock(&m_frameMutex);
+        untracked = !m_frame.isNull() && !m_frameSurfaceSequence;
+    }
+#if defined(MG_EXPERIMENTAL_GPU_CANVAS) && defined(MG_EXPERIMENTAL_GPU_COMPOSITION)
+    else {
+        untracked = !PreviewSceneSurfaces::orientationTracked(
+            m_gpuState->sceneLayers(), m_nativeBaseSceneWidth, m_nativeBaseSceneHeight);
+    }
+#endif
+    if (untracked) {
+        qInfo("Orientation transition: untracked renderer; keeping legacy presentation");
+        cancelOrientationFrameWait();
+        return;
+    }
+    expectOrientationFrame(0);
+    if (m_orientationFramePending) return;
+    m_orientationFramePending = true;
+    qInfo("Orientation transition: waiting for new frame");
+    emit orientationFramePendingChanged();
+}
+
+void PreviewPlayer::cancelOrientationFrameWait()
+{
+    expectOrientationFrame(0);
+    if (!m_orientationFramePending) return;
+    m_orientationFramePending = false;
+    emit orientationFramePendingChanged();
+}
+
+void PreviewPlayer::expectOrientationFrame(quint64 sequence)
+{
+    ++m_orientationWaitSerial;
+    disconnect(m_orientationSyncConnection);
+    disconnect(m_orientationSwapConnection);
+    m_orientationSyncConnection = QMetaObject::Connection();
+    m_orientationSwapConnection = QMetaObject::Connection();
+    m_orientationSurfaceSequence = sequence;
+}
+
+quint64 PreviewPlayer::frameSurfaceSequence(const QImage &frame) const
+{
+    QMutexLocker lock(&m_frameMutex);
+    return !frame.isNull() && frame.cacheKey() == m_frame.cacheKey()
+        ? m_frameSurfaceSequence : 0;
+}
+
+quint64 PreviewPlayer::coreSurfaceSequence() const
+{
+    mg_surface surface;
+    mg_run_surface(&surface);
+    return quint64(surface.seq) + 1;
+}
+
+void PreviewPlayer::acceptOrientationFrame(quint64 sequence, int width, int height, bool nativeScene)
+{
+    if (!m_orientationFramePending || !m_orientationSurfaceSequence)
+        return;
+    if (nativeScene != usesNativeSceneRenderer())
+        return;
+    if (sequence != m_orientationSurfaceSequence ||
+        width != m_surfaceWidth || height != m_surfaceHeight) {
+        if (m_orientationSyncConnection)
+            expectOrientationFrame(m_orientationSurfaceSequence);
+        return;
+    }
+    if (m_orientationSyncConnection) {
+        if (m_orientationCandidateNativeScene == nativeScene) return;
+        expectOrientationFrame(sequence);
+    }
+    QQuickWindow *window = m_surface ? m_surface->window() : nullptr;
+    if (!window) return;
+    m_orientationCandidateNativeScene = nativeScene;
+    const quint64 serial = m_orientationWaitSerial;
+    const auto synchronized = std::make_shared<std::atomic_bool>(false);
+    m_orientationSyncConnection = connect(window, &QQuickWindow::beforeSynchronizing, this,
+        [this, serial, sequence, width, height, nativeScene, synchronized]() {
+            synchronized->store(m_orientationFramePending && m_orientationWaitSerial == serial &&
+                                m_orientationSurfaceSequence == sequence &&
+                                usesNativeSceneRenderer() == nativeScene &&
+                                m_surfaceWidth == width && m_surfaceHeight == height,
+                                std::memory_order_release);
+        }, Qt::DirectConnection);
+    m_orientationSwapConnection = connect(window, &QQuickWindow::frameSwapped, this,
+        [this, serial, synchronized]() {
+            if (synchronized->exchange(false, std::memory_order_acq_rel) &&
+                !QMetaObject::invokeMethod(this, "orientationFrameSwapped", Qt::QueuedConnection,
+                                           Q_ARG(qulonglong, serial)))
+                qWarning("Orientation transition: cannot report presented frame");
+        }, Qt::DirectConnection);
+    window->update();
+}
+
+void PreviewPlayer::orientationFrameSwapped(qulonglong serial)
+{
+    if (!m_orientationFramePending || serial != m_orientationWaitSerial) return;
+    expectOrientationFrame(0);
+    m_orientationFramePending = false;
+    qInfo("Orientation transition: new frame ready");
+    emit orientationFramePendingChanged();
+}
+
 void PreviewPlayer::setViewport(qreal width, qreal height, qreal pixelRatio, int rotation)
 {
     if (width <= 0 || height <= 0 || pixelRatio <= 0) return;
@@ -2513,12 +2626,20 @@ void PreviewPlayer::setViewport(qreal width, qreal height, qreal pixelRatio, int
         return;
     }
     if (rotation < 0) rotation = m_displayRotation;
-    const PreviewViewport viewport = previewViewport(width, height, pixelRatio, m_renderCap);
+    // Android display density does not change when the application window is resized.
+    const PreviewViewport viewport = previewViewport(width, height, pixelRatio, m_renderCap,
+                                                     m_running && m_hasViewport ? m_density : 0);
     const int surfaceWidth = viewport.pixels.width();
     const int surfaceHeight = viewport.pixels.height();
     const int density = viewport.density;
+    m_hasViewport = true;
     if (surfaceWidth == m_surfaceWidth && surfaceHeight == m_surfaceHeight &&
-        density == m_density && rotation == m_displayRotation) return;
+        density == m_density && rotation == m_displayRotation) {
+        if (m_orientationFramePending && !m_orientationSurfaceSequence && m_running && !m_closing &&
+            mg_run_request_surface_frame())
+            expectOrientationFrame(coreSurfaceSequence());
+        return;
+    }
     invalidateBackPreview();
     {
         QMutexLocker lock(&m_frameMutex);
@@ -2529,7 +2650,11 @@ void PreviewPlayer::setViewport(qreal width, qreal height, qreal pixelRatio, int
     m_density = density;
     m_displayRotation = rotation;
     if (m_keyboard) m_keyboard->setSurface(m_surface, QSize(surfaceWidth, surfaceHeight));
-    if (m_running && !m_closing) megler_set_surface(surfaceWidth, surfaceHeight, density, m_displayRotation);
+    if (m_running && !m_closing) {
+        megler_set_surface(surfaceWidth, surfaceHeight, density, m_displayRotation);
+        if (m_orientationFramePending)
+            expectOrientationFrame(coreSurfaceSequence());
+    }
 }
 
 void PreviewPlayer::setDisplayRotation(int rotation)
@@ -2562,7 +2687,8 @@ bool PreviewPlayer::submitPixels(const void *pixels, int width, int height, int 
     if (m_awaitingGestureFrame)
         m_gestureFrameChanged = (copy != m_gestureFrame);
     m_frame = copy;
-    m_blurredFrame = QImage();
+    m_frameSurfaceSequence = mg_java_gfx_presented_surface_sequence();
+    m_currentBackFrame = QImage();
     m_presentedActivityGeneration = m_externalFramesPending ? 0 : megler_current_activity_frame();
     m_backPreviewSource = m_presentedActivityGeneration ? CpuBackPreviewSource : NoBackPreviewSource;
     m_backPreviewIsCanvas = false;
@@ -2630,6 +2756,7 @@ bool MEGLER_CB PreviewPlayer::presentRemoteGpuCanvas(void *user, uint32_t textur
     {
         QMutexLocker lock(&self->m_frameMutex);
         self->m_frame = placeholder;
+        self->m_frameSurfaceSequence = 0;
         self->m_presentedActivityGeneration = !self->m_externalFramesPending
             ? megler_current_activity_frame() : 0;
         self->m_backPreviewSource = self->m_presentedActivityGeneration
@@ -2674,6 +2801,7 @@ bool MEGLER_CB PreviewPlayer::presentGpuCanvas(void *user, uint32_t texture, int
     QMutexLocker lock(&self->m_frameMutex);
     if (!placeholder.isNull())
         self->m_frame = placeholder;
+    self->m_frameSurfaceSequence = mg_java_gfx_presented_surface_sequence();
     self->m_presentedActivityGeneration = !self->m_externalFramesPending &&
         self->m_externalFrameRevision == externalRevision ? megler_current_activity_frame() : 0;
     self->m_backPreviewSource = self->m_presentedActivityGeneration ? GpuBackPreviewSource : NoBackPreviewSource;
@@ -2703,6 +2831,11 @@ bool MEGLER_CB PreviewPlayer::releaseGpuCanvas(void *user, uint32_t texture)
 int MEGLER_CB PreviewPlayer::presentEglWindow(void *user, void *display, void *surface, int width, int height)
 {
     PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+    QMutexLocker submitLock(&self->m_nativeWindowSubmitMutex);
+    const quint64 surfaceSequence = mg_egl_presented_surface_sequence();
+    // Another native frame can finish while this one waits for the submit lock.
+    if (surfaceSequence && surfaceSequence != self->coreSurfaceSequence())
+        return 1;
     self->beginExternalFrame();
     const int result = self->m_gpuState->submit(display, surface, width, height, self);
     self->endExternalFrame();
@@ -2728,6 +2861,7 @@ int MEGLER_CB PreviewPlayer::presentEglWindow(void *user, void *display, void *s
             }
             self->m_frame.fill(Qt::black);
         }
+        self->m_frameSurfaceSequence = surfaceSequence;
         if (!self->m_framePending) {
             self->m_framePending = true;
             QMetaObject::invokeMethod(self, "publishFrame", Qt::QueuedConnection);
@@ -2750,7 +2884,8 @@ int MEGLER_CB PreviewPlayer::presentEglLayer(void *user, int layer, void *displa
             qWarning("Native scene SurfaceView: EGL displays do not match");
             result = 0;
         } else {
-            result = self->m_gpuState->submitScene(display, surface, width, height, layer);
+            result = self->m_gpuState->submitScene(display, surface, width, height, layer,
+                                                   mg_java_gl_presented_surface_sequence());
             static QAtomicInt logged = Q_BASIC_ATOMIC_INITIALIZER(0);
             if (result == PreviewGpuState::SceneFrameDropped) {
                 static QAtomicInt dropped = Q_BASIC_ATOMIC_INITIALIZER(0);
@@ -2856,6 +2991,7 @@ bool MEGLER_CB PreviewPlayer::presentEglViews(void *user, const void *pixels, in
         }
         self->m_frame.fill(Qt::black);
     }
+    self->m_frameSurfaceSequence = mg_java_gfx_presented_surface_sequence();
     if (!self->m_framePending) {
         self->m_framePending = true;
         QMetaObject::invokeMethod(self, "publishFrame", Qt::QueuedConnection);
@@ -2886,11 +3022,21 @@ void PreviewPlayer::requestGpuFrame()
 
 void PreviewPlayer::publishFrame()
 {
+    quint64 surfaceSequence;
+    QSize frameSize;
     {
         QMutexLocker lock(&m_frameMutex);
         m_framePending = false;
+        surfaceSequence = m_frameSurfaceSequence;
+        frameSize = m_frame.size();
     }
-    requestBlurredCurrentFrameCapture();
+    if (!surfaceSequence && !usesNativeSceneRenderer() && m_orientationFramePending) {
+        qInfo("Orientation transition: untracked frame; keeping legacy presentation");
+        cancelOrientationFrameWait();
+    } else {
+        acceptOrientationFrame(surfaceSequence, frameSize.width(), frameSize.height());
+    }
+    requestCurrentBackFrameCapture();
     emit backPreviewChanged();
     if (m_running && !m_closing && m_status != tr("Android app is running."))
         setStatus(tr("Android app is running."));
@@ -2904,9 +3050,32 @@ void MEGLER_CB PreviewPlayer::appExited(void *user, int status, const char *reas
                               Q_ARG(int, status), Q_ARG(QString, QString::fromUtf8(reason ? reason : "")));
 }
 
+void MEGLER_CB PreviewPlayer::windowAwakeRequested(void *user, bool requested)
+{
+    PreviewPlayer *self = static_cast<PreviewPlayer *>(user);
+    if (!QMetaObject::invokeMethod(self, "applyWindowAwakeRequest", Qt::QueuedConnection,
+                                   Q_ARG(bool, requested)))
+        qWarning("ACL display: could not deliver screen-on request");
+}
+
+void PreviewPlayer::applyWindowAwakeRequest(bool requested)
+{
+    if (m_running && !m_closing) setScreenAwakeRequested(requested);
+}
+
+void PreviewPlayer::setScreenAwakeRequested(bool requested)
+{
+    if (m_screenAwakeRequested == requested) return;
+    m_screenAwakeRequested = requested;
+    qInfo("ACL display: Android window keep-screen-on %s", requested ? "requested" : "released");
+    emit screenAwakeRequestedChanged();
+}
+
 void PreviewPlayer::ended(int status, const QString &reason)
 {
     m_running = false;
+    setScreenAwakeRequested(false);
+    cancelOrientationFrameWait();
     emit pointerCapabilitiesChanged(false, false);
     if (m_shortcutTimer) m_shortcutTimer->stop();
     cancelCoverShortcut();
@@ -3043,9 +3212,11 @@ void PreviewPlayer::back()
 bool PreviewPlayer::gestureBack()
 {
     if (!m_running || m_closing || m_backgrounded) return false;
+    const QImage currentPreview = hasBackPreview() ? QImage() : currentBackFrame();
     {
         QMutexLocker lock(&m_frameMutex);
         m_gestureFrame = m_frame;
+        m_gestureCurrentBackFrame = currentPreview;
         m_gestureFrameChanged = false;
         m_awaitingGestureFrame = true;
     }
@@ -3057,9 +3228,11 @@ bool PreviewPlayer::requestGestureBack()
 {
     if (!m_running || m_closing || m_backgrounded || m_backRequest) return false;
     if (m_keyboard && m_keyboard->back()) return false;
+    const QImage currentPreview = hasBackPreview() ? QImage() : currentBackFrame();
     {
         QMutexLocker lock(&m_frameMutex);
         m_gestureFrame = m_frame;
+        m_gestureCurrentBackFrame = currentPreview;
         m_gestureFrameChanged = false;
         m_awaitingGestureFrame = true;
     }
@@ -3151,7 +3324,9 @@ void PreviewPlayer::endGestureFrameWait()
         m_awaitingGestureFrame = false;
         m_gestureFrameChanged = false;
         m_gestureFrame = QImage();
+        m_gestureCurrentBackFrame = QImage();
         m_backPreview = m_backHistory.isEmpty() ? QImage() : m_backHistory.last();
+        m_backPreviewSourceSize = m_backHistorySourceSizes.isEmpty() ? QSize() : m_backHistorySourceSizes.last();
     }
     emit backPreviewChanged();
 }
@@ -3188,6 +3363,7 @@ void PreviewPlayer::close()
         return;
     }
     m_closing = true;
+    setScreenAwakeRequested(false);
     emit mediaChanged();
     emit coverNotificationsChanged();
     if (m_starting && m_sharedMicrog) m_sharedMicrog->close();
@@ -3429,13 +3605,6 @@ void PreviewSurface::setBackPreview(bool enabled)
     setPlayer(oldPlayer);
 }
 
-void PreviewSurface::setFrozenBackBlur(bool enabled)
-{
-    if (m_frozenBackBlur == enabled) return;
-    m_frozenBackBlur = enabled;
-    update();
-}
-
 void PreviewSurface::geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     if (newGeometry.size() != oldGeometry.size()) { cancelWheelGesture(); cancelTouches(); }
@@ -3448,6 +3617,9 @@ void PreviewSurface::setPageOrientation(int orientation)
     if (m_pageOrientation == orientation) return;
     cancelWheelGesture();
     cancelTouches();
+    if (!m_backPreview && m_player && m_pageOrientation != Qt::PrimaryOrientation &&
+        orientation != Qt::PrimaryOrientation)
+        m_player->beginOrientationFrameWait();
     m_pageOrientation = orientation;
     scheduleViewport();
 }
@@ -3542,30 +3714,18 @@ void PreviewSurface::paint(QPainter *painter)
         painter->fillRect(boundingRect(), Qt::transparent);
         return;
     }
-    QSize frozenSize;
-    QImage image = m_frozenBackBlur && m_backPreview ? m_player->backBlurFadeFrame(&frozenSize)
-                   : m_backPreview ? m_player->backPreview() : m_player->frame();
-    if (m_frozenBackBlur && m_backPreview && image.isNull()) {
-        painter->setCompositionMode(QPainter::CompositionMode_Source);
-        painter->fillRect(boundingRect(), Qt::transparent);
-        return;
-    }
+    QImage image = m_backPreview ? m_player->backPreview() : m_player->frame();
     painter->fillRect(boundingRect(), Qt::black);
-    QRectF target = m_frozenBackBlur && m_backPreview
-                    ? imageTarget(frozenSize) : imageTarget(image);
-    bool blurred = m_frozenBackBlur && !image.isNull();
-    if (m_backPreview && !m_frozenBackBlur && image.isNull()) {
-        image = m_player->blurredCurrentFrame();
-        target = imageTarget(m_player->frame());
-        blurred = !image.isNull();
+    QRectF target = m_backPreview && !m_player->backPreviewSourceSize().isEmpty()
+                      ? imageTarget(m_player->backPreviewSourceSize()) : imageTarget(image);
+    if (m_backPreview && image.isNull()) {
+        image = m_player->currentBackFrame();
+        target = imageTarget(image);
+        if (!image.isNull()) m_player->reportCurrentBackFrame();
     }
     if (image.isNull()) return;
     painter->setRenderHint(QPainter::SmoothPixmapTransform);
     painter->drawImage(target, image);
-    if (blurred && !target.isEmpty()) {
-        painter->fillRect(target, QColor(215, 227, 231, 59));
-        m_player->reportBlurredCurrentFrame();
-    }
 }
 
 QRectF PreviewSurface::imageTarget(const QImage &image) const

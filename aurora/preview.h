@@ -71,8 +71,9 @@ class PreviewPlayer : public QObject
     Q_PROPERTY(bool backLeaveToManager READ backLeaveToManager CONSTANT)
     Q_PROPERTY(int orientationMask READ orientationMask NOTIFY orientationMaskChanged)
     Q_PROPERTY(bool hasBackPreview READ hasBackPreview NOTIFY backPreviewChanged)
-    Q_PROPERTY(bool hasBlurredCurrentFrame READ hasBlurredCurrentFrame NOTIFY backPreviewChanged)
-    // "Android elements only": the back gesture shows the synthetic glass instead of Aurora's frame preview.
+    Q_PROPERTY(bool hasCurrentBackFrame READ hasCurrentBackFrame NOTIFY backPreviewChanged)
+    Q_PROPERTY(int backNavigationRootState READ backNavigationRootState NOTIFY backNavigationRootChanged)
+    // Whether the app uses Android elements without Aurora replacements.
     Q_PROPERTY(bool androidUiOnly READ androidUiOnly CONSTANT)
     Q_PROPERTY(QString coverAppName READ coverAppName NOTIFY coverIdentityChanged)
     Q_PROPERTY(QString coverAppIcon READ coverAppIcon NOTIFY coverIdentityChanged)
@@ -89,6 +90,8 @@ class PreviewPlayer : public QObject
     Q_PROPERTY(int nativeSceneWidth READ nativeSceneWidth NOTIFY nativeSceneChanged)
     Q_PROPERTY(int nativeSceneHeight READ nativeSceneHeight NOTIFY nativeSceneChanged)
     Q_PROPERTY(bool nativeSceneAvailable READ nativeSceneAvailable NOTIFY nativeSceneChanged)
+    Q_PROPERTY(bool orientationFramePending READ orientationFramePending NOTIFY orientationFramePendingChanged)
+    Q_PROPERTY(bool screenAwakeRequested READ screenAwakeRequested NOTIFY screenAwakeRequestedChanged)
 
 public:
     PreviewPlayer(const QString &root, const QString &data, const QString &apk = QString(), QObject *parent = nullptr);
@@ -120,10 +123,13 @@ public:
     void setDeniedPermissions(const QStringList &denied) { m_deniedPermissions = denied; }
     void setSystemTheme(bool dark, const QColor &accent);
     virtual QImage frame() const;
+    quint64 frameSurfaceSequence(const QImage &frame) const;
     virtual QImage backPreview() const;
+    virtual QSize backPreviewSourceSize() const;
     bool hasActivityFrameFor(int generation, bool gpu) const;
     virtual bool hasBackPreview() const;
-    bool hasBlurredCurrentFrame() const;
+    bool hasCurrentBackFrame() const;
+    int backNavigationRootState() const;
     QString coverAppName() const;
     QString coverAppIcon() const;
     QString mediaTitle() const { return m_mediaState ? m_mediaTitle : QString(); }
@@ -140,6 +146,14 @@ public:
     int nativeSceneWidth() const { return m_nativeSceneWidth; }
     int nativeSceneHeight() const { return m_nativeSceneHeight; }
     bool nativeSceneAvailable() const { return m_nativeSceneAvailable; }
+    bool orientationFramePending() const { return m_orientationFramePending; }
+    bool screenAwakeRequested() const { return m_screenAwakeRequested; }
+    quint64 orientationSurfaceSequence() const { return m_orientationSurfaceSequence; }
+    void beginOrientationFrameWait();
+    void cancelOrientationFrameWait();
+    void expectOrientationFrame(quint64 sequence);
+    void acceptOrientationFrame(quint64 sequence, int width, int height, bool nativeScene = false);
+    quint64 coreSurfaceSequence() const;
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     void holdNativeScene(int generation);
     void releaseNativeSceneHold();
@@ -148,12 +162,8 @@ public:
     bool mediaCanToggle() const;
     bool mediaCanNext() const;
     bool mediaCanPrevious() const;
-    QImage blurredCurrentFrame() const;
-    QImage backBlurFadeFrame(QSize *size = nullptr) const;
-    Q_INVOKABLE bool hasBackBlurFade() const;
-    Q_INVOKABLE bool captureBackBlurFade();
-    Q_INVOKABLE void clearBackBlurFade();
-    void reportBlurredCurrentFrame();
+    QImage currentBackFrame() const;
+    void reportCurrentBackFrame();
     void start();
     void setAudio(AuroraAudioOutput *audio);
     void setPicker(AuroraPickerHost *picker);
@@ -165,7 +175,9 @@ public:
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     void setRemoteNativeSceneRequested(bool enabled) { m_remoteNativeSceneRequested = enabled; }
     PreviewSceneFrame nativeTypedSceneFrame() const { return m_nativeTypedSceneCommands; }
-    void setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height);
+    quint64 nativeSceneSurfaceSequence() const { return m_nativeSceneSurfaceSequence; }
+    void setNativeTypedSceneFrame(const PreviewSceneFrame &commands, int width, int height,
+                                  quint64 surfaceSequence = 0);
     void clearNativeTypedSceneFrame();
     void setRemoteGpuCanvasPresentation(PreviewRemoteGpuCanvasPresent present, void *user,
                                         EmbeddedGpuTransport *transport)
@@ -246,6 +258,7 @@ signals:
     void appBackgrounded();
     void windowDeactivationRequested();
     void backPreviewChanged();
+    void backNavigationRootChanged();
     void mediaChanged();
     void pointerCapabilitiesChanged(bool scroll, bool hover);
     void coverIdentityChanged();
@@ -253,12 +266,16 @@ signals:
     void activeTransfersChanged();
     void coverShortcutsChanged();
     void nativeSceneChanged();
+    void orientationFramePendingChanged();
+    void screenAwakeRequestedChanged();
     void nativeUiRequest(int operation, int id, const QString &payload);
     void nativeUiHostLost();
     void finished();
     void returnToManagerRequested();
 
 protected:
+    void setScreenAwakeRequested(bool requested);
+    void setBackNavigationRootState(int state);
     void resetNativeWebViewProfileRequests();
     bool deferNativeTextAction(int id, int action, int value);
     void updateNativeTextInput(int operation, int id, const QString &payload);
@@ -269,11 +286,12 @@ protected:
     void mirrorNativeSceneTouch(int phase, float x, float y, int pointer);
 
 private slots:
+    void orientationFrameSwapped(qulonglong serial);
     void deliverNativeWebViewProfileResult(int id, int epoch, const QString &reply);
     void publishFrame();
     void publishBackPreview();
     void requestBackPreviewCapture(qulonglong request);
-    void requestBlurredCurrentFrameCapture();
+    void requestCurrentBackFrameCapture();
     void cancelBackPreviewCapture(qulonglong request);
     void setRequestedOrientation(int requested);
     void finishFrameCapture();
@@ -293,6 +311,7 @@ private slots:
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     void requestGpuFrame();
 #endif
+    void applyWindowAwakeRequest(bool requested);
     void ended(int status, const QString &reason);
 
 private:
@@ -327,6 +346,7 @@ private:
 #endif
     static void MEGLER_CB appExited(void *user, int status, const char *reason);
     static void MEGLER_CB orientationRequested(void *user, int requested);
+    static void MEGLER_CB windowAwakeRequested(void *user, bool requested);
     static bool MEGLER_CB requestNativeUi(void *user, int operation, int id, const char *payload);
     static void MEGLER_CB mediaStateReceived(void *user, int state, long long actions);
     static void MEGLER_CB mediaMetadataReceived(void *user, const char *title, const char *artist,
@@ -364,6 +384,13 @@ private:
     QVariantList m_nativeSceneCommands;
     int m_nativeSceneWidth = 0;
     int m_nativeSceneHeight = 0;
+    bool m_orientationFramePending = false;
+    bool m_orientationCandidateNativeScene = false;
+    quint64 m_orientationSurfaceSequence = 0;
+    quint64 m_orientationLayerWaitLoggedSequence = 0;
+    quint64 m_orientationWaitSerial = 0;
+    QMetaObject::Connection m_orientationSyncConnection;
+    QMetaObject::Connection m_orientationSwapConnection;
     QVariantList m_pendingNativeSceneCommands;
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     PreviewSceneFrame m_nativeTypedSceneCommands;
@@ -371,6 +398,10 @@ private:
     int m_nativeBaseSceneWidth = 0;
     int m_nativeBaseSceneHeight = 0;
     int m_nativeBaseSceneGeneration = 0;
+    quint64 m_nativeSceneSurfaceSequence = 0;
+    quint64 m_nativeBaseSurfaceSequence = 0;
+    quint64 m_pendingNativeSceneSurfaceSequence = 0;
+    quint64 m_heldNativeSceneSurfaceSequence = 0;
     QAtomicInt m_surfaceSceneUpdateQueued = 0;
     bool m_surfaceClipUnsupported = false;
     PreviewSceneFrame m_pendingNativeTypedSceneCommands;
@@ -409,17 +440,24 @@ private:
     bool m_frameCaptureEnabled = false;
     QAtomicInt m_frameCaptureResultQueued = 0;
     mutable QMutex m_frameMutex;
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+    QMutex m_nativeWindowSubmitMutex;
+#endif
+    int m_backNavigationRootState = MEGLER_BACK_ROOT_UNKNOWN;
     QImage m_frame;
+    quint64 m_frameSurfaceSequence = 0;
     QImage m_backPreview;
-    QImage m_backBlurFadeFrame;
-    QSize m_backBlurFadeSize;
+    QSize m_backPreviewSourceSize;
     QVector<QImage> m_backHistory;
+    QVector<QSize> m_backHistorySourceSizes;
     QVector<quint64> m_backHistoryRequestIds;
-    QImage m_blurredFrame;
-    QElapsedTimer m_blurredGpuCaptureTimer;
-    QSharedPointer<QQuickItemGrabResult> m_blurredGpuGrab;
-    quint64 m_blurredCaptureSequence = 0;
-    QAtomicInt m_blurredFrameReported = 0;
+    qint64 m_backHistoryDiscarded = 0;
+    QImage m_currentBackFrame;
+    QImage m_gestureCurrentBackFrame;
+    QElapsedTimer m_currentBackCaptureTimer;
+    QSharedPointer<QQuickItemGrabResult> m_currentBackGrab;
+    quint64 m_currentBackCaptureSequence = 0;
+    QAtomicInt m_currentBackFrameReported = 0;
     QSize m_backPreviewViewport = QSize(480, 800);
     int m_activityFrameGeneration = 0;
     int m_presentedActivityGeneration = 0;
@@ -452,6 +490,7 @@ private:
     quint64 m_backMinimizeSerial = 0;
     bool m_backWindowPaused = false;
     bool m_running = false;
+    bool m_screenAwakeRequested = false;
     bool m_starting = false;
     bool m_startupFailed = false;
     bool m_sharedMicrogEnabled = false;
@@ -497,6 +536,7 @@ private:
     int m_surfaceWidth = 480;
     int m_surfaceHeight = 800;
     int m_density = 160;
+    bool m_hasViewport = false;
     int m_displayRotation = 0;
     int m_requestedOrientation = MEGLER_ORIENTATION_UNSPECIFIED;
     int m_naturalOrientation = 0;
@@ -529,7 +569,6 @@ class PreviewSurface : public QQuickPaintedItem
     Q_PROPERTY(qreal edgeZoneWidth MEMBER m_edgeZoneWidth)
     Q_PROPERTY(int pageOrientation READ pageOrientation WRITE setPageOrientation)
     Q_PROPERTY(bool backPreview READ isBackPreview WRITE setBackPreview)
-    Q_PROPERTY(bool frozenBackBlur READ frozenBackBlur WRITE setFrozenBackBlur)
 
 public:
     explicit PreviewSurface(QQuickItem *parent = nullptr);
@@ -540,8 +579,6 @@ public:
     void setPageOrientation(int orientation);
     bool isBackPreview() const { return m_backPreview; }
     void setBackPreview(bool enabled);
-    bool frozenBackBlur() const { return m_frozenBackBlur; }
-    void setFrozenBackBlur(bool enabled);
     void paint(QPainter *painter) override;
 #ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
     void requestGpuFrame();
@@ -586,7 +623,6 @@ private:
     int displayRotation();
     QPointer<PreviewPlayer> m_player;
     bool m_backPreview = false;
-    bool m_frozenBackBlur = false;
     int m_pageOrientation = 0;
     int m_loggedNative = -2;
     int m_loggedActual = -2;

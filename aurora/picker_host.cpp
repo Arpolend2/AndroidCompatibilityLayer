@@ -1,4 +1,7 @@
 #include "picker_host.h"
+#include "standalone_diagnostic_registry.h"
+#include "shared_package_root.h"
+#include "rpm_test_keys.h"
 
 #include <QDebug>
 #include <QDir>
@@ -239,10 +242,132 @@ megler_system_host AuroraPickerHost::host()
     megler_system_host result = {};
     result.user = this;
     result.open_url = openUrl;
+    result.uninstall_app = uninstall;
     result.pick = pick;
     result.permission = permission;
     result.open_image = openImage;
     return result;
+}
+
+void AuroraPickerHost::setUninstallContext(const QString &resultsDirectory)
+{
+    std::string error, certificate;
+    const std::string root = SharedPackageRoot::current(&error, &certificate);
+    if (root.empty()) qWarning("ACL uninstall: package identity unavailable: %s", error.c_str());
+    setUninstallContext(resultsDirectory,
+                        root.empty() ? QString() : QFileInfo(QString::fromStdString(root)).dir().path(),
+                        QByteArray::fromStdString(certificate));
+}
+
+void AuroraPickerHost::setUninstallContext(const QString &resultsDirectory,
+                                            const QString &organizationRoot,
+                                            const QByteArray &certificateId)
+{
+    QMutexLocker lock(&m_mutex);
+    m_uninstallResultsDirectory = resultsDirectory;
+    m_uninstallOrganizationRoot = organizationRoot;
+    m_uninstallCertificate = certificateId;
+}
+
+bool AuroraPickerHost::writeUninstallResult(const char *state)
+{
+    const QString path = QDir(m_uninstallResultsDirectory).filePath(
+        QStringLiteral("installs/") + m_uninstallPackage + QStringLiteral(".uninstall.txt"));
+    QSaveFile file(path);
+    const QByteArray value = QByteArray("ACL_UNINSTALL_V1\t") + m_uninstallToken.toLatin1() + '\t' + state;
+    if (!file.open(QIODevice::WriteOnly) || file.write(value) != value.size() || !file.commit()) {
+        qWarning("ACL uninstall: cannot write result: %s", qPrintable(file.errorString()));
+        return false;
+    }
+    return true;
+}
+
+void AuroraPickerHost::clearAcknowledgedUninstall()
+{
+    if (m_uninstallPackage.isEmpty() || !m_uninstallFinished) return;
+    const QString ack = QDir(m_uninstallResultsDirectory).filePath(
+        QStringLiteral("installs/") + m_uninstallToken + QStringLiteral(".ack"));
+    if (QFileInfo::exists(ack) && QFile::remove(ack)) {
+        m_uninstallPackage.clear();
+        m_uninstallToken.clear();
+        m_uninstallFinished = false;
+    }
+}
+
+bool AuroraPickerHost::hasPendingUninstall()
+{
+    QMutexLocker lock(&m_mutex);
+    clearAcknowledgedUninstall();
+    return !m_uninstallPackage.isEmpty();
+}
+
+bool MEGLER_CB AuroraPickerHost::uninstall(void *user, const char *package)
+{
+    AuroraPickerHost *self = static_cast<AuroraPickerHost *>(user);
+    const size_t size = package ? strnlen(package, 256) : 0;
+    const QString name = size && size < 241 ? QString::fromUtf8(package, static_cast<int>(size)) : QString();
+    if (!self || !StandaloneDiagnosticRegistry::validPackage(name)) {
+        qWarning("ACL uninstall: invalid package request");
+        return false;
+    }
+    QMutexLocker lock(&self->m_mutex);
+    self->clearAcknowledgedUninstall();
+    const QFileInfo results(QDir(self->m_uninstallResultsDirectory).filePath(QStringLiteral("installs")));
+    if (!self->m_ready || !self->m_uninstallPackage.isEmpty() ||
+        self->m_uninstallResultsDirectory.isEmpty() || results.isSymLink() || !results.isDir()) {
+        qWarning("ACL uninstall: cannot show removal instructions");
+        return false;
+    }
+    self->m_uninstallPackage = name;
+    self->m_uninstallToken = QStringLiteral("request_") +
+        QString::fromLatin1(QUuid::createUuid().toRfc4122().toHex());
+    self->m_uninstallBefore = StandaloneInstallStatus::query(
+        name, self->m_uninstallOrganizationRoot, self->m_uninstallCertificate, kTestCertPem);
+    if (!self->writeUninstallResult("pending")) {
+        self->m_uninstallPackage.clear();
+        self->m_uninstallToken.clear();
+        return false;
+    }
+    if (!QMetaObject::invokeMethod(self, "uninstallOnUi", Qt::QueuedConnection, Q_ARG(QString, name),
+                                   Q_ARG(qulonglong, self->m_uiSerial))) {
+        qWarning("ACL uninstall: cannot dispatch removal instructions");
+        self->m_uninstallPackage.clear();
+        self->m_uninstallToken.clear();
+        return false;
+    }
+    return true;
+}
+
+void AuroraPickerHost::uninstallOnUi(const QString &packageName, qulonglong uiSerial)
+{
+    {
+        QMutexLocker lock(&m_mutex);
+        if (!m_ready || uiSerial != m_uiSerial) {
+            qWarning("ACL uninstall: window closed before instructions");
+            return;
+        }
+    }
+    emit showUninstallInstructions(packageName);
+}
+
+bool AuroraPickerHost::completeUninstall(const QString &packageName)
+{
+    QMutexLocker lock(&m_mutex);
+    if (packageName != m_uninstallPackage || m_uninstallFinished) {
+        qWarning("ACL uninstall: invalid or stale dialog completion");
+        return false;
+    }
+    const auto after = StandaloneInstallStatus::query(
+        packageName, m_uninstallOrganizationRoot, m_uninstallCertificate, kTestCertPem);
+    const char *result = m_uninstallBefore != StandaloneInstallStatus::State::Installed ||
+                         after == StandaloneInstallStatus::State::Unknown ? "unknown" :
+                         after == StandaloneInstallStatus::State::Absent ? "removed" : "declined";
+    if (writeUninstallResult(result)) {
+        m_uninstallFinished = true;
+        qInfo("ACL uninstall: checked manual removal: %s", result);
+        return true;
+    }
+    return false;
 }
 
 void MEGLER_CB AuroraPickerHost::openUrl(void *user, const char *uri)
@@ -602,6 +727,10 @@ void AuroraPickerHost::stop()
     {
         QMutexLocker lock(&m_mutex);
         m_ready = false;
+        ++m_uiSerial;
+        if (!m_uninstallPackage.isEmpty() && !m_uninstallFinished) {
+            if (writeUninstallResult("failed")) m_uninstallFinished = true;
+        }
         if (m_active && m_kind == MEGLER_PICK_PHOTO)
             photoToken = QString::number(m_serial);
         if (m_imageActive) imageToken = QString::number(m_imageSerial);

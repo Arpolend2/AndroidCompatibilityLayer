@@ -165,15 +165,9 @@ require device verification. Stopped Android standalones now have the separate
 periodic delivery path described above; real push delivery on Aurora remains
 unverified.
 
-Settings contains a manual manager update check. It includes published GitHub
-prereleases, but not drafts, and downloads only a newer RPM matching the
-manager's build ABI, independently of the kernel architecture. The download
-shows progress and is checked against GitHub's size and SHA-256 metadata before
-opening the system installer for confirmation.
-An optional startup check, disabled by default and limited to once per six
-hours, notifies about a newer version without downloading or installing it.
-The verified RPM remains in Downloads. The checksum verifies integrity against
-GitHub metadata, not an independent signature; system package checks still apply.
+The manager does not check for or download its own updates. Install a newer
+manager RPM through the system package installer.
+
 While a standalone RPM is being prepared, the matching app page shows the
 current phase and an indeterminate progress indicator. Away from that page,
 including when the manager is minimized, a system notification shows the
@@ -324,9 +318,12 @@ unchanged snapshot does not. Standalone GPU frames with additional
 layers retain the existing capture path. Embedded history preparation is also
 asynchronous, so the activity transition does not wait for the capture; the
 manager commits the history entry and acknowledges it when capture finishes.
-For a single GPU Canvas, the blurred fallback is prepared from an asynchronous
-grab scaled to at most 48×48 and cached when the grab completes, rather than
-capturing the frame during the Back gesture.
+For a single GPU Canvas, the current-frame fallback is prepared from an asynchronous
+grab and cached when it completes, rather than capturing the frame during the
+Back gesture. GPU and native-scene history captures use half the source width
+and height, current-frame captures use the same dimensions, and history retains at most
+eight entries in both Android-only and additional-Aurora-elements modes. CPU
+preview frames are also scaled to half the width and height.
 
 GPU diagnostics are explicit, non-installed test targets, not manager launch
 modes. The former manager GPU probe switch has been removed. EGL DMA-BUF,
@@ -379,7 +376,14 @@ Preview orientation and size changes are coalesced in one event-loop turn.
 The runtime receives the final viewport and display rotation together, including
 embedded workers, instead of relaying intermediate width/height or rotation-only
 configurations during a page rotation. This avoids redundant Android relayouts;
-the app still needs to render a frame for the new configuration. All ACL-owned
+the app still needs to render a frame for the new configuration. Android display
+density is set from the initial viewport and remains fixed while the app runs;
+resizing the window still updates its surface dimensions and configuration.
+For standalone previews, Silica's keyboard panel does not shrink the Android
+surface: keyboard occlusion is handled by the Android IME inset instead. The
+keyboard rectangle is mapped into surface coordinates before measuring the
+inset, including when Aurora rotates the page.
+All ACL-owned
 windows, pages and dialogs, including standalone runtime errors and Android UI,
 follow Aurora's system orientation policy; Android orientation requests do not
 rotate Aurora windows. Each
@@ -387,6 +391,21 @@ generated standalone RPM contains the runtime executable present at build time;
 updating the manager alone does not establish that an already installed package
 uses the updated executable. Rebuild and reinstall that RPM to test the current
 runtime.
+
+The orientation cover tracks the surface sequence attached to Java-rendered
+frames, including embedded and shared microG scene, CPU and GPU transports, and
+to native EGL frames from the NativeActivity driver. It fades out after Qt
+presents a matching frame. In the native-scene path, visible GLSurfaceView
+layers also need a matching frame drawn after the configuration was applied.
+Unity EGL surfaces created inside its surface-update callback carry the updated
+configuration, as do surfaces created later from a native window acquired during
+that callback. If Unity acquires the native window asynchronously after the
+callback, or a visible SurfaceView layer uses another untracked EGL path,
+presentation retains the legacy behavior without waiting behind the orientation
+cover. Unknown frames are not treated as proof of a new orientation; stale frames
+with a known sequence are still rejected.
+SurfaceView layers transported by other paths and device presentation, including
+rapid rotations, still require verification.
 
 With Aurora's dynamic orientation policy, ACL-owned screens support landscape
 whenever Aurora allows it. An explicit Aurora orientation lock remains
@@ -399,8 +418,7 @@ the manager page is restored without stopping the worker. Android is paused
 when the store page is closed and resumed when it is opened again. This behavior
 has not yet been verified on an Aurora device. A later `moveTaskToBack` also requests the manager
 without requiring another gesture. Previous-frame history covers recognized
-Activity and platform Fragment transitions; it does not identify Compose
-navigation screens. The
+Activity, platform Fragment and supported Compose navigation transitions. The
 supervisor recognizes the ProcessPhoenix default-launcher restart used by
 known versions of the store; other restart intents are not replayed. It limits
 restarts to three per minute, and does not restart after a crash or user close.
@@ -483,12 +501,9 @@ Standalone processes use the manager's trusted D-Bus `State` only to control
 capture. New RPMs publish bounded, atomic per-instance snapshots under
 `Aurora::Application::organizationFilesDir(false)`; they do not send raw
 standalone events through D-Bus `Append` and do not request `Documents` or
-`UserDirs` permissions for logging. New RPM metadata enables snapshots
-independently of the logging state at build time. Older RPMs without the
-`standaloneSnapshots` metadata flag retain D-Bus `Append`; rebuild and install
-them once if you want to switch to shared snapshots. Rebuilding is not part of
-routine log collection. Existing `fileDiagnostics` metadata remains supported for
-those older packages. The shared folder is untrusted: snapshots
+`UserDirs` permissions for logging. RPM metadata enables snapshots independently
+of the logging state at build time. Older standalone D-Bus `Append` calls are
+rejected. The shared folder is untrusted: snapshots
 are validated as bounded ordinary files, but their contents and claimed
 application identity are not cryptographically authenticated. The manager
 refreshes these snapshots in the Log view. Built-in preview/Store logging
@@ -572,17 +587,24 @@ opening a window. No custom RPM capability is used for this check.
 Changing this native ABI requires recreating standalone apps unless an explicit
 compatibility strategy is provided; existing standalone RPMs are not migrated.
 
-Debug sections for the launcher and native library are kept outside the RPM in
+Debug sections for the launchers and native library are kept outside the RPM in
 the build directory's `debug-symbols/`, named with the SHA-256 of each original
 unstripped file. Preserve this directory for each release; `.gnu_debuglink` in
 each packaged ELF identifies its matching file. For debugging, place that file
 beside the executable or library, or in its `.debug/` subdirectory.
 
 When the RPM is created, the app's base and split DEX files
-are scanned once for `android.webkit.WebView`; nothing is checked at launch. Apps that reference it get the manager's own
-CEF-linked binary as `/usr/bin/<appId>` instead, initialize the system WebView at start, depend on
+are scanned once for `android.webkit.WebView`; nothing is checked at launch. Apps that reference it get a compact
+CEF-linked launcher as `/usr/bin/<appId>`. CEF and Aurora WebView remain startup dependencies so their static TLS
+is allocated by the system loader. The launcher loads the manager's shared
+`libacl-webview-bridge-abi1.so` and resolves `acl_webview_bridge_abi1` before entering the native runtime;
+an inaccessible or incompatible bridge is reported and the app does not start. The bridge initializes the system WebView
+before Qt, including in CEF subprocesses. Such RPMs depend on
 `ru.auroraos.webview` and declare `DeviceInfo`; `Internet` and user folders still follow the app's Android permissions.
 A WebView named only in layout XML or loaded from downloaded code is not detected; such an app gets no WebView.
+An update that introduces WebView into a previously WebView-free standalone also requires recreating its RPM.
+Existing standalone launchers keep their original WebView implementation until recreated. Future manager packages
+must preserve bridge ABI 1 for already installed launchers, or those launchers must be recreated.
 
 Bundle inspection detects Java bytecode in the base and accepted split APKs,
 including feature splits whose base has no DEX. Native ABI checks still apply.
@@ -601,9 +623,9 @@ restored when the manager restarts. The oldest output is discarded when a
 buffer fills and this is marked in the report. Snapshot write and recovery
 errors are shown in the Log page; a malformed snapshot is not overwritten.
 The snapshot and its single reusable pending file are each limited to 96 MiB.
-Preview/Store and older standalone processes send events to the manager over an
-append-only D-Bus interface; it does not offer remote log reads. New standalone
-RPMs do not send log content over D-Bus. The manager remains running
+Preview/Store processes send events to the manager over an append-only D-Bus
+interface; it does not offer remote log reads or accept standalone log content.
+Standalone RPMs use organization snapshots. The manager remains running
 when its window closes, but Aurora may suspend or terminate it. Events received
 since the most recent snapshot (normally up to five seconds, or longer if
 writes fail or the process is suspended) can be lost. Delivery is best effort:
@@ -612,14 +634,10 @@ policies can cause loss. Known drops are reported where possible. The interface
 uses system-provided process identity for routing, not proof of authorship: remote
 events are untrusted and can be forged. Per-source quotas limit their impact.
 For log submission the manager requires a nonempty key ID of at most 256
-characters and accepts only
-its own executable (also used by the built-in Store worker) or a generated
-standalone executable, in either the legacy `/usr/bin` layout or the versioned
-`/opt/app/<app-id>/<version>/bin/<app-id>` package layout.
-Older standalone packages that predate the current shared-snapshot format need
-to be rebuilt once to use organization snapshots; this is a compatibility
-migration, not a step in the log-submission instructions. Device verification
-of activation and sandbox permissions is still required.
+characters and accepts only its own executable (also used by the built-in Store
+worker). Version 1 manager log snapshots are no longer read; the existing file
+is preserved and a recovery error is reported. Device verification of activation
+and sandbox permissions is still required.
 Reports include per-manager-process counts of state and append requests,
 accepted calls and rejected or limited requests without sender identities.
 Clients also send bounded, predefined diagnostic stages and failure categories
@@ -737,8 +755,8 @@ fallback: readback still needs a current EGL context on the drawing thread.
 Standalone shared-texture presentation is unaffected.
 
 Older standalone RPMs may continue their previous `StandaloneDiagnostic-*.txt`
-behavior in Documents, or may continue sending raw events through the D-Bus
-append interface. New RPMs use the shared-snapshot format and do not require a
+behavior in Documents, but their D-Bus append requests are rejected. Current
+RPMs use the shared-snapshot format and do not require a
 logging option at build time. Their snapshots are bounded and atomically
 replaced per process. They can contain private data and are accessible to
 other apps in the same organization; the manager treats both the folder and
@@ -758,20 +776,39 @@ digest mismatches for signed packages, including SDK-built packages. Signed
 test packages install and their headers and files verify in an isolated SDK RPM
 database with signature checks disabled. Signature acceptance and standalone
 launch still require device verification. Each generated RPM
-has a new application identity, its own launcher, APK (including installed
-splits), icon and private data. It starts with empty data and does
+has a new application identity, its own launcher, icon and private data; new
+packages use the APK and splits in the manager's shared library. It starts with empty data and does
 not copy or delete the original app's data. Close the Android app before
 generating its RPM. Symbolic links to files and directories are packaged as
 independent copies; inaccessible or cyclic links and links to the original
 app's private data are rejected.
 The RPM is signed with the public Developer Mode test key,
 saved with the app in the manager's library, and opened in the system installer
-for confirmation. The saved RPMs are removed with the library entry; avoid
+for confirmation. On the next standalone status check, a versioned installed
+marker matching a cached RPM removes that RPM and its cache metadata. Cancellation,
+an unknown outcome, or an unversioned marker leaves the cache available for retry;
+other cached versions and the app identity mapping are preserved.
+The saved RPMs are also removed with the library entry; avoid
 removing it while the installer is still reading a package. Whether the system
 installer can access the private storage requires device verification. New
 packages share the manager's native runtime; their signature, library access
 and standalone launch require device verification.
 Older shortcut RPMs may share app data with the main app.
+The manager ignores old APK layouts without `active` and leaves their files in
+place; they are not automatically migrated or displayed in the current library.
+The remaining current-format applications continue to load.
+
+The manager periodically records standalone installations it can verify from
+their shared installed markers, keeping the observation in its private data.
+When a previously observed standalone is removed, the next library scan deletes its shared APK set, generated RPM cache
+and shared component description, without a quarantine period. It leaves the
+manager-side Android app data and shared runtime intact. A running app's lock
+defers cleanup, and an unavailable or invalid installation status never causes
+deletion. Cleanup runs only while the manager is running (or on its next start).
+If the manager was never running while the standalone was installed,
+it cannot distinguish its removal from an app that never had a standalone and
+therefore leaves the library entry alone. This mechanism assumes standalone RPMs
+are not updated or reinstalled; device behavior remains unverified.
 
 New standalone and shortcut RPMs render Android app artwork as white,
 translucent tonal shapes over a softly graded square, with safe margins and
@@ -820,8 +857,20 @@ same package replaces the library copy and invalidates that cache. Existing
 split installations cannot be replaced by a single APK. Installed standalone
 packages and their data are not removed by these operations.
 
-The app's Permissions page selects allow or deny for dangerous permission groups
-declared by the APK. The selection is embedded into newly generated RPMs; it
+The manager uses a native SplitView below the full-width library AppBar, with
+one active panel in portrait and up to two in landscape. With two panels,
+the library, catalog or settings on the left take two thirds of the space,
+and the right panel takes the remaining third. Settings open on a
+separate page in the main PageStack and have their own SplitView for APK selection.
+The settings AppBar belongs to the settings pane; the APK picker occupies the
+full height of its own pane.
+The installed app information panel opens in the library's SplitView and is
+read-only, without a pulley menu or permission controls. Library deletion is
+confirmed by a native Dialog in a PageStack inside a separate panel of the library SplitView.
+Library APK/bundle selection and Google services APK selection also use the native
+FilePickerPage in a PageStack inside SplitView, retaining the system directory navigation.
+Google services import confirmation stays in that pane and returns to settings after acceptance.
+Previously saved dangerous-permission group choices remain embedded into newly generated RPMs; this
 does not change RPMs already installed. Android permission checks use the
 selection, and denying camera, location or nearby devices also disables the
 corresponding device bridge and Aurora permission. Denying any shared media or
@@ -843,6 +892,13 @@ The exported file remains in Downloads. The handoff cannot report the result of
 the system installation to the requesting Android app, so that app receives a
 failure status even when the file handler opens. Split APK installation requests
 are not supported by this handoff. This flow requires device verification.
+
+Android uninstall requests show instructions to remove the application from the
+Aurora application screen. When the dialog closes, Megler checks the standalone
+marker and reports success only if an observed installed marker is now absent;
+an unchanged or unverifiable state is reported as failure. It does not remove
+the application automatically. The dialog and removal flow require device
+verification.
 
 The manager also registers for XAPK and APKS files. On systems that identify
 these bundles as ZIP, it is offered as a ZIP handler too; ordinary `.zip` files
@@ -981,9 +1037,19 @@ Pass one or more TrueType or OpenType file paths as arguments to test embedded
 font loading, source-byte lifetime, derivation and concurrent registration.
 
 **Add APK or bundle** imports a standalone APK or an `.apks`/`.xapk` bundle
-into private app storage after inspection. Bundle splits are stored with the
-base APK and supplied to the Android runtime when the app launches; compatible
-expansion files stay in that app's private storage. The importer keeps splits
+into the organization's shared APK storage after inspection. Bundle splits are
+stored with the base APK and supplied to the Android runtime when the app
+launches. A complete standalone APK can replace an installed split set while
+preserving app data. XAPK expansion files for the app's `Android/obb` and
+`Android/data` directories are published in shared storage for manager and
+standalone runtimes; existing files are retained rather than replaced. When
+an update requires a new standalone RPM, the APK set and the new expansion
+files stay staged until that RPM's installation is confirmed.
+Android `PackageInstaller` sessions can submit a base APK and up to 96 splits.
+An inherit session containing only splits adds components to the matching
+installed version without creating a new RPM. Close the target app before
+adding components; they become available on its next launch.
+The importer keeps splits
 for the runtime's supported ABI, nearby screen densities, selected languages
 and feature splits up to the runtime limit. APKMirror `.apkm` bundles are not
 supported. The Library lists apps alphabetically and shows the most used apps
@@ -1113,18 +1179,12 @@ real Compose draw structure, layout behavior and device appearance have not
 been verified.
 The back gesture starts only at the screen edge, allowing horizontal swipes
 elsewhere in the app. Aurora Store uses a 16 dp edge zone; other apps use 32 dp.
-After a completed gesture, the preview waits for the Android Back result, then
-holds for 500 ms after a handled Back result even if the new frame arrives
-earlier. A five-second watchdog releases the preview if the result never arrives.
-A blurred current frame or synthetic glass fallback fades for the full 500 ms
-hold over the live application page, which is shown as soon as the handled
-result arrives; the fade is attached to the current Silica page so it follows
-the Aurora orientation. A Back swipe during the fade is sent after the hold.
-Previous-screen previews are not faded and stay visible for the whole hold.
-`aurora/tests/tst_back_blur_fade.qml` exercises the animation with a stub
-surface; run it with `qmltestrunner -input aurora/tests/tst_back_blur_fade.qml
--import aurora/tests/qml-stubs` in a Qt GUI environment.
-When neither a previous screen nor a blurred current frame is available, the
+After a completed gesture, a captured previous screen or current frame stays
+visible until Android handles Back and its fresh frame arrives, with no added
+hold or blur. A five-second watchdog releases the preview if either is missing.
+When no frame is available, synthetic glass still fades for 500 ms after a
+handled Back result.
+When neither a previous screen nor a current frame is available, the
 embedded Store and standalone windows share the same synthetic glass background.
 This background is not a captured Android screen and requires no frame readback.
 The first three completed back gestures show a short hint on the previous page.
@@ -1135,7 +1195,13 @@ only after the transaction succeeds, with no intervening frame handoff.
 Failed, multi-operation, hidden, headless or other unsupported fragment changes clear
 the previous-screen cache; existing frame-generation and GPU composition guards
 still apply. AndroidX Fragment, WebView and arbitrary in-Activity routers have
-no verified navigation hook here and continue to use the blurred current frame.
+no verified navigation hook here; the preview falls back to a current
+frame or synthetic glass when a previous frame is unavailable. Compose
+Navigation additionally reports a root only for Aurora Store's single
+`Screen.Main` entry and microG's `SettingsFragment`; unknown destinations are
+not inferred from a missing frame. For these confirmed roots, the embedded
+page becomes transparent during Back so the exact manager page underneath is
+visible, and a completed Back returns to that manager page.
 `tools/fragment-navigation-test.ps1` compiles only the changed Java classes and
 runs the real transaction/frame-tracking code with isolated native UI fixtures.
 Pass `-Jdk`, `-FrameworkClasses` (an existing compiled framework) and a new
@@ -1161,7 +1227,7 @@ and data.
 Megler requests Aurora's Internet, UserDirs, Camera, Sensors and Audio permissions; Android apps can
 use these permissions too.
 Standalone RPMs instead derive Aurora permissions from the APK's requested Android permissions
-and the selected permission groups. Internet is included when requested by the APK; Audio is
+and any previously saved permission-group choices. Internet is included when requested by the APK; Audio is
 included for playback. Android groups without an Aurora equivalent cannot be mapped one-to-one,
 and selecting a permission does not implement an unsupported Android feature. Permissions are
 fixed when the RPM is built. Without access to shared folders, APK handoff and saving error logs
@@ -1180,15 +1246,16 @@ semantics, so previously saved preferences keep their behavior.
 `android.webkit` still uses the native Aurora WebView (see "Android Chromium
 provider removed"). The value is read once per app process,
 so it applies the next time an app is opened; a running app is not switched.
-Standalone RPMs capture it when created (the RPM cache key includes it); recreate
-the RPM to change it. Some phone services stay Aurora's because the Android
+Standalone RPMs capture it when created (the RPM cache key includes it). The
+library checks the selected app's cached RPM only when Install is pressed;
+if it is missing or outdated, the manager builds a new one before opening the
+installer. Some phone services stay Aurora's because the Android
 runtime has no Android counterpart to return to: the keyboard (no Android IME),
 the file, photo and camera pickers (no DocumentsUI, photo picker or camera app;
 `megler.Pickers` answers intents that would otherwise throw
 `ActivityNotFoundException`), the camera hardware backend and notifications.
-The edge-swipe back gesture stays, but its preview shows the synthetic glass
-background instead of a previous-screen or blurred frame (`Back preview: Android
-elements only, glass instead of frame preview`). The app's log records `ACL native-ui: ...`,
+Standalone apps do not reserve the Aurora edge-swipe Back gesture in this mode;
+touch input reaches the Android app instead. The app's log records `ACL native-ui: ...`,
 the core log `phone: native Aurora UI is on|off`.
 Device location uses Qt Positioning and the Aurora Location permission.
 Its source, device permissions and updates require verification on Aurora.
@@ -1214,6 +1281,11 @@ connected for Android apps. In microG settings, a completed Aurora back
 gesture returns to the manager and closes the settings instead of sending
 Android Back. A canceled gesture leaves the settings running.
 
+The manager's account list reads display names and cached avatar images from
+microG's local profile database and image cache. It does not download avatars;
+when a name or cached photo is unavailable, the list uses a generic account
+label or the system user icon. Profile data is not included in diagnostics.
+
 The manager also exposes an experimental D-Bus `GetProvider` method at
 `/ru/androidcompatibilitylayer/appmanager/microg` on
 `ru.androidcompatibilitylayer.appmanager.microg`. It returns only the manager's
@@ -1230,7 +1302,7 @@ Standalone exports use the shared worker (except the microG app itself).
 Older standalone packages may need to be re-exported to obtain the required
 D-Bus permissions and startup contract.
 
-`OpenClientChannel()` takes no arguments and returns one Unix stream FD plus the
+`OpenClientChannelWithMetadata()` takes bounded APK metadata and returns one Unix stream FD plus the
 manager-resolved UID, virtual PID and package, only after the worker accepts that
 same identity. The standalone verifies the reply's unique D-Bus sender through
 Aurora `IdentifyByBusName` and holds its dedicated connection until guest teardown.
@@ -1318,16 +1390,11 @@ building, run `tools/sqlite-fetch.sh` and copy `build/sqlite/sqlite3.c` and
 Aurora IDE creates a source archive. The verified source is generated data
 and is not committed to Git. SQLite is public domain.
 
-The prepared Android runtime is required when building the project. By default,
-ARM64 uses `aurora/android-runtime` and ARMv7 uses
-`build/android9/root-armeabi-v7a`; include the appropriate directory when
-Aurora IDE creates its RPM source archive. These are generated data and are not
-committed to Git. Set the CMake `ANDROID_ROOT` cache entry only to override the
-automatic selection; clear an older cached value to restore it. To regenerate
-the ARM64 runtime,
-prepare `build/android9/root-arm64-v8a` with the upstream Android 9 tools,
-including the ARM64 native libraries and Java framework, then copy that root
-into `aurora/android-runtime`.
+A complete ABI-matched Android runtime with guest ICU 60 is required.
+Use `aurora/android-runtime` for ARM64 or `build/android9/root` for ARMv7
+(see [runtime preparation](../tools/aurora/README.md#prepare-the-android-runtime-for-aurora)).
+Include the runtime in the RPM source archive. Use the CMake `ANDROID_ROOT`
+cache entry only to override the default.
 The upstream scripts require Android SDK build
 tools, a JDK 8 and the Android NDK; see `tools/android9-*.sh`,
 `tools/build-framework.sh` and `tools/dvm-android-root.sh`. Android runtime
@@ -1475,9 +1542,9 @@ APM places it on the device under
 The manager and new standalone packages select that certificate-scoped path
 using their own installed `aurora.pkg` metadata. They must be signed with the same
 key for access; metadata access and native library loading in an ordinary Aurora
-sandbox still require verification on a device. Previously generated standalone RPMs
-continue to use their own bundled runtime. New RPMs do not include runtime files,
-but retain their APKs, splits, settings and private storage layout. They record
+sandbox still require verification on a device. Standalone RPMs use the manager's shared runtime and shared APKs; the current
+runtime does not support standalone metadata for bundled runtime, APK or QML.
+Already installed old binaries are not modified by a manager update. RPMs record
 the current marker from `aurora/standalone-runtime-abi` as `sharedRuntimeAbi`.
 Increment this standalone API version only when a runtime change is incompatible
 with existing standalone binaries. At startup a different shared runtime version

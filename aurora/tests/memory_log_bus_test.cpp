@@ -52,7 +52,7 @@ public:
     bool failManager = false;
     QString managerKey = QStringLiteral("test-key");
     bool failSender = false;
-    QString senderPath = QStringLiteral("/usr/bin/ru.androidcompatibilitylayer.Android0123456789abcdef01234567");
+    QString senderPath = QStringLiteral("/usr/bin/ru.androidcompatibilitylayer.appmanager");
     QString senderKey = QStringLiteral("test-key");
     QString introspect(const QString &) const override { return QString(); }
     bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override
@@ -303,7 +303,7 @@ int main(int argc, char **argv)
         "/opt/app/ru.androidcompatibilitylayer.Android0123456789abcdef01234567"
         "/0.1.0-1/bin/ru.androidcompatibilitylayer.Android0123456789abcdef01234567");
     identity.senderKey = QString(256, QLatin1Char('x'));
-    for (const QString &path : {managerSender, standaloneSender}) {
+    for (const QString &path : {managerSender}) {
         identity.senderPath = path;
         const int before = messages.count(QStringLiteral("PRIVATE-AFTER"));
         if (!runChild(QStringLiteral("early")) || messages.count(QStringLiteral("PRIVATE-AFTER")) != before + 1) {
@@ -311,12 +311,12 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    identity.senderPath = standaloneSender.left(standaloneSender.size() - 1) + QLatin1Char('8');
+    identity.senderPath = standaloneSender;
     if (!runChild(QStringLiteral("append-denied"))) {
-        std::fprintf(stderr, "mismatched standalone package and executable were accepted\n");
+        std::fprintf(stderr, "standalone log append was accepted\n");
         return 1;
     }
-    identity.senderPath = standaloneSender;
+    identity.senderPath = managerSender;
     for (const QString &key : {QString(), QString(257, QLatin1Char('x'))}) {
         identity.senderKey = key;
         if (!runChild(QStringLiteral("append-denied"))) {

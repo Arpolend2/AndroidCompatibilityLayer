@@ -1,10 +1,15 @@
 #include "../preview_keyboard.h"
+#include "../system_clipboard_host.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QThread>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstdio>
 #include <thread>
@@ -12,6 +17,12 @@
 
 namespace {
 std::vector<QString> calls;
+
+void readClipboard(void *context, const uint16_t *text, int length)
+{
+    *static_cast<QString *>(context) =
+            QString::fromUtf16(reinterpret_cast<const ushort *>(text), length);
+}
 }
 
 extern "C" void megler_text_commit(const char *text) { calls.push_back(QStringLiteral("text:") + QString::fromUtf8(text)); }
@@ -31,9 +42,60 @@ int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
     QQuickItem root;
+    QQuickItem surface(&root);
+    surface.setSize(QSizeF(800, 480));
+    surface.setTransformOrigin(QQuickItem::TopLeft);
+    surface.setPosition(QPointF(300, 400));
+    for (int angle : {0, 90, 180, 270}) {
+        surface.setRotation(angle);
+        const QRectF keyboard = surface.mapRectToScene(QRectF(0, 330, 800, 150));
+        check(previewKeyboardInset(&surface, QSize(1600, 960), keyboard) == 300,
+              "Keyboard inset did not follow the surface rotation");
+        const QRectF floating = surface.mapRectToScene(QRectF(0, 100, 800, 100));
+        check(previewKeyboardInset(&surface, QSize(1600, 960), floating) == 0,
+              "Floating keyboard was treated as a bottom inset");
+    }
+    surface.setRotation(90);
+    surface.setSize(QSizeF(800, 600));
+    const QRectF letterboxedKeyboard = surface.mapRectToScene(QRectF(0, 440, 800, 160));
+    check(previewKeyboardInset(&surface, QSize(1600, 960), letterboxedKeyboard) == 200,
+          "Keyboard inset did not account for surface letterboxing");
+    check(previewKeyboardInset(nullptr, QSize(1600, 960), QRectF()) == 0,
+          "Missing surface produced a keyboard inset");
+
     PreviewKeyboard keyboard(&root);
     keyboard.start();
     const megler_keyboard_host host = keyboard.host();
+    check(host.write_clipboard && host.read_clipboard, "System clipboard callbacks were not installed");
+    const QString initialClipboard = QString::fromUtf8("Aurora clipboard 😀");
+    const ushort *initialUtf16 = initialClipboard.utf16();
+    host.write_clipboard(host.user, reinterpret_cast<const uint16_t *>(initialUtf16), initialClipboard.size());
+    check(QGuiApplication::clipboard()->text(QClipboard::Clipboard) == initialClipboard,
+          "Android clipboard write did not update the system clipboard");
+    QString clipboardRead;
+    host.read_clipboard(host.user, readClipboard, &clipboardRead);
+    check(clipboardRead == initialClipboard, "Android clipboard read did not return system clipboard text");
+
+    const QString workerClipboard = QString::fromUtf8("Pasted from Aurora ✓");
+    const ushort *workerUtf16 = workerClipboard.utf16();
+    std::atomic<bool> clipboardWorkerDone(false);
+    QString workerClipboardRead;
+    std::thread clipboardWorker([&host, &workerClipboard, workerUtf16, &workerClipboardRead, &clipboardWorkerDone]() {
+        host.write_clipboard(host.user, reinterpret_cast<const uint16_t *>(workerUtf16), workerClipboard.size());
+        host.read_clipboard(host.user, readClipboard, &workerClipboardRead);
+        clipboardWorkerDone.store(true);
+    });
+    QElapsedTimer clipboardWait;
+    clipboardWait.start();
+    while (!clipboardWorkerDone.load() && clipboardWait.elapsed() < 2000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    check(clipboardWorkerDone.load(), "Clipboard callbacks deadlocked outside the GUI thread");
+    clipboardWorker.join();
+    check(QGuiApplication::clipboard()->text(QClipboard::Clipboard) == workerClipboard &&
+          workerClipboardRead == workerClipboard, "Worker-thread clipboard bridge failed");
+
     std::thread worker([&host]() {
         host.show(host.user, MEGLER_KEYBOARD_NUMBER, MEGLER_KEYBOARD_F_DECIMAL, MEGLER_ENTER_NEXT);
     });

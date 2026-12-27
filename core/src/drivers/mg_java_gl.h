@@ -127,6 +127,8 @@ bool mg_java_gl_present_native(void *display, void *surface, int width, int heig
  */
 bool mg_java_gl_views_probe_due(void);
 void mg_java_gl_views_probe(const void *pixels, int width, int height, int stride);
+/* Configuration captured before drawing the SurfaceView frame currently being handed to the host. */
+u64 mg_java_gl_presented_surface_sequence(void);
 /* mg_java_ndk.c: the view's surface has gone (EGLNative.forget): the windows native code has of it are no longer valid. */
 void mg_java_ndk_view_gone(mg_jobj *view);
 /* mg_java_ndk.c: ANativeWindow_fromSurface's window of the framework's Surface (a SurfaceView's, a SurfaceTexture's), a reference

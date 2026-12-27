@@ -16,6 +16,7 @@ InstallRequestCoordinator::InstallRequestCoordinator(QProcess *process, const QS
         if (id != m_active) return;
         m_server.finish(id, QStringLiteral("incompatible"), error);
         m_active = 0;
+        m_updating = false;
     });
 }
 
@@ -44,12 +45,8 @@ void InstallRequestCoordinator::ready(quint64 id)
     if (id != m_active) return;
     const InstallRequestCandidate *candidate = m_prepare.candidate(id);
     if (!candidate) return;
-    if (QFileInfo::exists(QDir(m_storeRoot).filePath(candidate->package()))) {
-        m_server.finish(id, QStringLiteral("incompatible"), tr("Updates are not supported."));
-        m_prepare.cancel(id);
-        m_active = 0;
-        return;
-    }
+    m_updating = QFileInfo::exists(QDir(m_storeRoot).filePath(
+        candidate->package() + QStringLiteral("/active/base.apk")));
     m_prompting = true;
     emit confirmationRequested(id, candidate->label(), candidate->package(), candidate->version());
 }
@@ -62,11 +59,13 @@ void InstallRequestCoordinator::decision(quint64 id, bool accepted)
         m_server.finish(id, QStringLiteral("declined"), tr("Installation was declined."));
         m_prepare.cancel(id);
         m_active = 0;
+        m_updating = false;
         return;
     }
     if (!m_server.approve(id)) {
         m_prepare.cancel(id);
         m_active = 0;
+        m_updating = false;
         return;
     }
     const InstallRequestCandidate *candidate = m_prepare.candidate(id);
@@ -76,7 +75,7 @@ void InstallRequestCoordinator::decision(quint64 id, bool accepted)
         m_active = 0;
         return;
     }
-    m_commit = new InstallRequestCommit(candidate->path(), m_storeRoot, candidate->package());
+    m_commit = new InstallRequestCommit(candidate->path(), m_storeRoot, candidate->package(), m_updating);
     m_commitId = id;
     connect(m_commit, &QThread::finished, this, &InstallRequestCoordinator::staged);
     m_commit->start();
@@ -89,6 +88,7 @@ void InstallRequestCoordinator::unavailable(quint64 id)
     m_server.finish(id, QStringLiteral("failed"), tr("The confirmation window is unavailable."));
     m_prepare.cancel(id);
     m_active = 0;
+    m_updating = false;
 }
 
 void InstallRequestCoordinator::canceled(quint64 id)
@@ -110,8 +110,9 @@ void InstallRequestCoordinator::staged()
     m_commitId = 0;
     const InstallRequestCandidate *candidate = m_prepare.candidate(id);
     QString error;
-    if (id && candidate && m_process->state() == QProcess::Running && commit->commit(&error)) {
-        if (!m_server.finish(id, QStringLiteral("installed"), tr("Installed."),
+    bool versionRejected = false;
+    if (id && candidate && m_process->state() == QProcess::Running && commit->commit(&error, &versionRejected)) {
+        if (!m_server.finish(id, QStringLiteral("installed"), m_updating ? tr("Updated.") : tr("Installed."),
                              candidate->package(), candidate->label(), candidate->version()))
             qWarning("APK installed, but its result could not be delivered to the requesting app.");
         emit installed(candidate->package());
@@ -119,8 +120,10 @@ void InstallRequestCoordinator::staged()
         if (error.isEmpty()) error = commit->error();
         if (error.isEmpty()) error = tr("The requesting app is no longer running.");
         m_server.finish(id, QStringLiteral("failed"), error);
+        if (versionRejected) emit versionBlocked(error);
     }
     m_prepare.cancel(commitId);
     m_active = 0;
+    m_updating = false;
     delete commit;
 }

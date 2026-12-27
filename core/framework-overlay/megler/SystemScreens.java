@@ -56,7 +56,11 @@ public final class SystemScreens {
 
     static final String ACCOUNTS = Accounts.class.getName(), APP_INFO = AppInfo.class.getName(), OPEN_BY_DEFAULT = OpenByDefault.class.getName(),
                         DEFAULT_APPS = DefaultApps.class.getName(), SETTINGS_SEARCH = SettingsSearch.class.getName(),
-                        REQUEST_ROLE = RequestRole.class.getName(), INSTALL_CERTIFICATE = InstallCertificate.class.getName();
+                        REQUEST_ROLE = RequestRole.class.getName(), INSTALL_CERTIFICATE = InstallCertificate.class.getName(),
+                        ADD_GOOGLE_ACCOUNT = AddGoogleAccount.class.getName();
+    static final String ADD_ACCOUNT_ACTION = "megler.action.ADD_GOOGLE_ACCOUNT";
+    static final String ADD_ACCOUNT_CHANNEL = "megler.sharedMicrog.accountRequestChannel";
+    static final String ADD_ACCOUNT_GENERATION = "megler.sharedMicrog.accountRequestGeneration";
 
     /** The screen of these that `i` asks for, by class, or null. */
     static String screenFor(Intent i) {
@@ -67,6 +71,8 @@ public final class SystemScreens {
             case "android.settings.ACCOUNT_SYNC_SETTINGS":
             case "android.settings.ADD_ACCOUNT_SETTINGS":
                 return ACCOUNTS;
+            case ADD_ACCOUNT_ACTION:
+                return ADD_GOOGLE_ACCOUNT;
             case "android.settings.APPLICATION_DETAILS_SETTINGS":
                 return own(i) ? APP_INFO : null;
             case "android.settings.APP_OPEN_BY_DEFAULT_SETTINGS":
@@ -92,7 +98,7 @@ public final class SystemScreens {
 
     static boolean isScreen(String cls) {
         return ACCOUNTS.equals(cls) || APP_INFO.equals(cls) || OPEN_BY_DEFAULT.equals(cls) || DEFAULT_APPS.equals(cls) || SETTINGS_SEARCH.equals(cls)
-            || REQUEST_ROLE.equals(cls) || INSTALL_CERTIFICATE.equals(cls);
+            || REQUEST_ROLE.equals(cls) || INSTALL_CERTIFICATE.equals(cls) || ADD_GOOGLE_ACCOUNT.equals(cls);
     }
 
     /** What the manifest would say of such an activity: the platform's theme (Settings' own for its search), no more. */
@@ -231,6 +237,51 @@ public final class SystemScreens {
                 Toast.makeText(this, said, Toast.LENGTH_LONG).show();
                 fill();
             }, null);
+        }
+    }
+
+    public static final class AddGoogleAccount extends Activity {
+        private TextView status;
+        private long channel, generation;
+        private boolean finishing;
+
+        @Override
+        protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            LinearLayout column = page(this, "Add Google account");
+            status = text(this, "Opening Google sign-in…", 16, false, 1f);
+            add(this, column, status, 0);
+            channel = getIntent().getLongExtra(ADD_ACCOUNT_CHANNEL, 0);
+            generation = getIntent().getLongExtra(ADD_ACCOUNT_GENERATION, 0);
+            try {
+                AccountManager.get(this).addAccount("com.google", null, null, null, this, result -> {
+                    try {
+                        result.getResult();
+                        finishRequest();
+                    } catch (android.accounts.OperationCanceledException e) {
+                        finishRequest();
+                    } catch (Exception e) {
+                        showFailure();
+                    }
+                }, null);
+            } catch (RuntimeException e) {
+                showFailure();
+            }
+        }
+
+        private void showFailure() {
+            status.setText("Google account sign-in could not be opened.");
+            Button close = button(this, "Close", v -> finishRequest());
+            add(this, (LinearLayout) status.getParent(), close, 12);
+        }
+
+        private void finishRequest() {
+            if (finishing) return;
+            finishing = true;
+            if (channel > 0 && generation > 0 && SharedMicrogWorker.uiMatches(channel, generation))
+                SharedMicrogWorker.dismissUi(channel, generation);
+            else
+                finish();
         }
     }
 

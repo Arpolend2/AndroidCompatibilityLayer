@@ -21,6 +21,7 @@ class CoverPlayer : public QObject {
     Q_PROPERTY(bool mediaCanNext READ mediaCanNext NOTIFY mediaChanged)
     Q_PROPERTY(bool mediaCanPrevious READ mediaCanPrevious NOTIFY mediaChanged)
     Q_PROPERTY(bool showStatus READ showStatus NOTIFY mediaChanged)
+    Q_PROPERTY(bool screenAwakeRequested READ screenAwakeRequested CONSTANT)
     Q_PROPERTY(QVariantList coverNotifications READ coverNotifications NOTIFY mediaChanged)
     Q_PROPERTY(QStringList coverShortcuts READ coverShortcuts NOTIFY mediaChanged)
 public:
@@ -34,6 +35,7 @@ public:
     bool mediaCanNext() const { return next; }
     bool mediaCanPrevious() const { return previous; }
     bool showStatus() const { return status; }
+    bool screenAwakeRequested() const { return false; }
     QVariantList coverNotifications() const { return notifications; }
     QStringList coverShortcuts() const { return shortcuts; }
     Q_INVOKABLE void mediaToggle() { ++toggles; }

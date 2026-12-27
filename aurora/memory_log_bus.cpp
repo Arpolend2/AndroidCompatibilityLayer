@@ -199,7 +199,7 @@ public:
             const QList<QVariant> values = reply.arguments();
             if (reply.type() != QDBusMessage::ReplyMessage || values.size() != 2 ||
                 values.at(0).type() != QVariant::String || values.at(1).type() != QVariant::String ||
-                !isTrustedLogSenderExecutable(values.at(0).toString()) ||
+                !isTrustedAppManagerExecutable(values.at(0).toString()) ||
                 values.at(1).toString().isEmpty() ||
                 values.at(1).toString().size() > MaxAppManagerIdentityKeyLength ||
                 m_clients.size() >= MaxClients) {

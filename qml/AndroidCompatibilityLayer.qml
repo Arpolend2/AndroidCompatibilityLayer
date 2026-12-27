@@ -1,5 +1,6 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Aurora.Controls 1.0 as Aurora
 import Sailfish.Pickers 1.0
 import Nemo.Configuration 1.0
 import Nemo.Notifications 1.0
@@ -10,6 +11,21 @@ import "PreviewNavigation.js" as StoreNavigation
 
 ApplicationWindow {
     id: window
+    Item {
+        parent: pageStack
+        anchors.centerIn: parent
+        width: pageStack.currentPage ? pageStack.currentPage.width : pageStack.width
+        height: pageStack.currentPage ? pageStack.currentPage.height : pageStack.height
+        rotation: pageStack.currentPage ? pageStack.currentPage.rotation : 0
+        z: 100001
+        SeasonalIcicles {
+            objectName: "managerSeasonalIcicles"
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: Theme.dp(28)
+        }
+    }
     property var systemOrientationLock: orientationLock.value
     ConfigurationValue {
         id: orientationLock
@@ -53,11 +69,15 @@ ApplicationWindow {
     property bool reopenStoreAfterAutoClose: false
     property var authenticationPage: null
     property var authenticationReturnPage: null
+    property int authenticationPageSerial: 0
     property var launcherPage: null
     property var yandexFormComponent: null
     property var storeDownloadCards: []
     property bool storeDownloadAwaitingImport: false
-    property bool libraryImportCompleted: false
+    property var pendingNativeDownload: null
+    property var selectedNativeDownload: null
+    property string nativeDownloadDeferredPackage: ""
+    property string localImportDeferredPackage: ""
     function updateStoreDownloadCards() {
         if (storePreview.storeDownloads.length) {
             storeDownloadGraceTimer.stop()
@@ -78,17 +98,103 @@ ApplicationWindow {
             }
         }
     }
-    readonly property var libraryApps: {
-        var result = []
-        var apps = probe.installedApps
-        for (var i = 0; i < apps.length; ++i)
-            if (apps[i].package !== "com.aurora.store") result.push(apps[i])
-        return result
+    readonly property var libraryApps: probe.installedApps
+    function libraryAppName(app) {
+        var name = String(app.displayLabel || "").trim()
+        return name.length ? name : qsTr("App")
     }
-    function libraryIsVisible(current, applicationActive) {
-        return applicationActive && current && current.objectName === "launcherPage" &&
-                current.section === 0 && !probe.installConfirmationVisible
+    function libraryGroupKey(name) {
+        var first = name.match(/^([\uD800-\uDBFF][\uDC00-\uDFFF]|.)/)[0].toLocaleUpperCase()
+        if (/^[0-9]$/.test(first)) return "#"
+        if (/^[\u0021-\u002f\u003a-\u0040\u005b-\u0060\u007b-\u007e]$/.test(first) ||
+                first.length > 1) return "&"
+        return first
     }
+    function libraryAlphabet(groups) {
+        var letters = ["&", "#"].concat("ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""),
+                                        "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".split(""))
+        for (var i = 0; i < groups.length; ++i)
+            if (letters.indexOf(groups[i].letter) < 0) letters.push(groups[i].letter)
+        return letters
+    }
+    function groupedLibraryApps(apps, pendingDownload, deferredDownload, deferredImport) {
+        var groups = []
+        var entries = []
+        for (var a = 0; a < apps.length; ++a)
+            if (apps[a].package !== deferredImport) entries.push(apps[a])
+        if (pendingDownload && pendingDownload.package !== deferredDownload) {
+            var alreadyPresent = false
+            for (var p = 0; p < entries.length; ++p)
+                if (entries[p].package === pendingDownload.package) alreadyPresent = true
+            if (!alreadyPresent) entries.push(pendingDownload)
+        }
+        for (var i = 0; i < entries.length; ++i) {
+            var name = libraryAppName(entries[i])
+            var letter = libraryGroupKey(name)
+            var group = null
+            for (var j = 0; j < groups.length; ++j) {
+                if (groups[j].letter === letter) {
+                    group = groups[j]
+                    break
+                }
+            }
+            if (!group) {
+                group = { "letter": letter, "apps": [] }
+                groups.push(group)
+            }
+            group.apps.push(entries[i])
+        }
+        var alphabet = libraryAlphabet(groups)
+        groups.sort(function(a, b) { return alphabet.indexOf(a.letter) - alphabet.indexOf(b.letter) })
+        for (var k = 0; k < groups.length; ++k)
+            groups[k].apps.sort(function(a, b) {
+                var order = libraryAppName(a).localeCompare(libraryAppName(b))
+                return order || String(a.package).localeCompare(String(b.package))
+            })
+        return groups
+    }
+    function updatePendingNativeDownload() {
+        var packageName = probe.playStoreDownloadPackage
+        var app = null
+        if (packageName && probe.playStoreUpdatingPackage !== packageName) {
+            if (selectedNativeDownload && selectedNativeDownload.package === packageName)
+                app = selectedNativeDownload
+            var results = probe.playStoreResults
+            for (var i = 0; !app && i < results.length; ++i) {
+                if (results[i].packageName === packageName && String(results[i].title || "").trim() &&
+                        String(results[i].title).trim() !== packageName) {
+                    app = { "package": packageName, "displayLabel": String(results[i].title).trim(),
+                            "icon": results[i].iconUrl || "", "nativeDownload": true }
+                    break
+                }
+            }
+            if (!app) {
+                for (var j = 0; j < libraryApps.length; ++j) {
+                    if (libraryApps[j].package === packageName && String(libraryApps[j].displayLabel || "").trim()) {
+                        app = { "package": packageName, "displayLabel": libraryApps[j].displayLabel,
+                                "icon": libraryApps[j].icon || "", "nativeDownload": true }
+                        break
+                    }
+                }
+                if (!app && pendingNativeDownload && pendingNativeDownload.package === packageName)
+                    app = pendingNativeDownload
+            }
+        }
+        if (!packageName) selectedNativeDownload = null
+        if ((!app && !pendingNativeDownload) ||
+                (app && pendingNativeDownload && app.package === pendingNativeDownload.package &&
+                 app.displayLabel === pendingNativeDownload.displayLabel && app.icon === pendingNativeDownload.icon))
+            return
+        pendingNativeDownload = app
+    }
+    Connections {
+        target: probe
+        onPlayStoreChanged: {
+            window.updatePendingNativeDownload()
+            if (window.launcherPage) window.launcherPage.nativeDownloadChanged()
+        }
+    }
+
     function closeStoreOnLibraryReturn() {
         if (storeCloseAfterReturn && !storeCloseRequested && launcherPage &&
                 pageStack.currentPage === launcherPage && launcherPage.section === 0) {
@@ -103,12 +209,18 @@ ApplicationWindow {
     }
     Connections {
         target: pageStack
-        onCurrentPageChanged: storeLibraryCloseTimer.restart()
+        onCurrentPageChanged: {
+            storeLibraryCloseTimer.restart()
+        }
     }
     Connections {
         target: storePreview
         onStoreAutoCloseInterrupted: window.reopenStoreAfterAutoClose = !!window.storeBackPage
         onStoreDownloadsChanged: window.updateStoreDownloadCards()
+    }
+    function currentManagerPage() {
+        return launcherPage && pageStack.currentPage === launcherPage
+                ? launcherPage.currentSplitPage : pageStack.currentPage
     }
     function rpmDetailsAreVisible(current, applicationActive, appPackage) {
         return applicationActive && current && current.objectName === "appDetailsPage" &&
@@ -123,7 +235,7 @@ ApplicationWindow {
                                         "allowedOrientations": auroraOrientations() })
         } else if (component.status === Component.Error) {
             console.warn("Aurora WebView is unavailable:", component.errorString())
-            logActions.message = qsTr("Aurora WebView is unavailable.")
+            logActions.showError(qsTr("Aurora WebView is unavailable."))
         } else {
             yandexFormComponent = component
             component.statusChanged.connect(finishYandexFormComponentLoad)
@@ -139,32 +251,90 @@ ApplicationWindow {
                                         "allowedOrientations": auroraOrientations() })
         } else {
             console.warn("Aurora WebView is unavailable:", component.errorString())
-            logActions.message = qsTr("Aurora WebView is unavailable.")
+            logActions.showError(qsTr("Aurora WebView is unavailable."))
         }
     }
     function synchronizeAuthenticationPage() {
         if (sharedMicrogAuth.authenticationUiActive) {
             if (authenticationPage) return
             authenticationReturnPage = pageStack.currentPage
-            authenticationPage = pageStack.push(authenticationPageComponent)
+            authenticationPage = pageStack.push(authenticationPageComponent,
+                                                 { "pageSerial": ++authenticationPageSerial })
             if (!authenticationPage) {
                 authenticationReturnPage = null
                 sharedMicrogAuth.authenticationBack()
             }
         } else if (authenticationPage) {
             var returnPage = authenticationReturnPage
+            var closingPage = authenticationPage
             authenticationPage = null
             authenticationReturnPage = null
             if (returnPage && pageStack.currentPage !== returnPage)
                 pageStack.pop(returnPage, PageStackAction.Immediate)
-            else if (pageStack.currentPage)
+            else if (!returnPage && pageStack.currentPage === closingPage)
                 pageStack.pop()
+        }
+    }
+    Timer {
+        id: restoreMicrogPage
+        interval: 100
+        repeat: true
+        onTriggered: {
+            if (!pageStack.busy) {
+                stop()
+                window.synchronizeAuthenticationPage()
+            }
+        }
+    }
+    Timer {
+        id: microgBackCheck
+        property int pageSerial: 0
+        interval: 50
+        repeat: true
+        onTriggered: {
+            if (pageStack.busy) return
+            stop()
+            if (pageSerial !== window.authenticationPageSerial ||
+                    !sharedMicrogAuth.authenticationUiActive ||
+                    !window.authenticationReturnPage || pageStack.currentPage !== window.authenticationReturnPage)
+                return
+            var closingPage = window.authenticationPage
+            var returnPage = window.authenticationReturnPage
+            window.authenticationPage = null
+            window.authenticationReturnPage = null
+            if (closingPage && pageStack.nextPage() === closingPage)
+                pageStack.pop(returnPage, PageStackAction.Immediate)
+            var settings = sharedMicrogAuth.microgSettingsUi
+            var sent = settings ? sharedMicrogAuth.closeMicrogSettings()
+                                : sharedMicrogAuth.cancelAuthentication()
+            if (!sent) {
+                console.warn(settings ? "Could not close the microG settings screen" : "Could not cancel Google sign-in")
+                managerErrorNotice.show(settings ? qsTr("Could not close microG settings.")
+                                                 : qsTr("Could not cancel sign-in."))
+                restoreMicrogPage.start()
+            } else {
+                microgCloseTimeout.restart()
+            }
+        }
+    }
+    Timer {
+        id: microgCloseTimeout
+        interval: 3000
+        onTriggered: {
+            if (sharedMicrogAuth.authenticationUiActive) {
+                var settings = sharedMicrogAuth.microgSettingsUi
+                console.warn(settings ? "Timed out waiting for microG settings to close"
+                                      : "Timed out waiting for Google sign-in to close")
+                managerErrorNotice.show(settings ? qsTr("Could not close microG settings.")
+                                                 : qsTr("Could not cancel sign-in."))
+                restoreMicrogPage.start()
+            }
         }
     }
     allowedOrientations: auroraOrientations()
     Component.onCompleted: {
         probe.setInstallUiReady(true)
-        probe.checkManagerUpdateAtStart()
+        updatePendingNativeDownload()
         synchronizeAuthenticationPage()
     }
     Component.onDestruction: probe.setInstallUiReady(false)
@@ -177,10 +347,8 @@ ApplicationWindow {
             function installApk() {
                 if (window.launcherPage) window.launcherPage.openApkPicker()
             }
-            function openOfficialStore() {
-                if (probe.officialStoreBusy) return
-                probe.activateManager()
-                probe.openOfficialStore()
+            function openCatalog() {
+                if (window.launcherPage) window.launcherPage.openCatalogFromCover()
             }
             Item {
                 anchors.top: parent.top
@@ -246,7 +414,7 @@ ApplicationWindow {
                 CoverAction {
                     objectName: "coverOpenOfficialStoreWithoutLogs"
                     iconSource: managerCover.storeIcon
-                    onTriggered: managerCover.openOfficialStore()
+                    onTriggered: managerCover.openCatalog()
                 }
             }
             CoverActionList {
@@ -265,22 +433,13 @@ ApplicationWindow {
                 CoverAction {
                     objectName: "coverOpenOfficialStore"
                     iconSource: managerCover.storeIcon
-                    onTriggered: managerCover.openOfficialStore()
+                    onTriggered: managerCover.openCatalog()
                 }
             }
         }
     }
     DownloadNotification { id: microgDownloadNotification; title: qsTr("microG") }
-    DownloadNotification { id: storeDownloadNotification; title: qsTr("Aurora Store") }
-    StandaloneRpmNotification {
-        objectName: "standaloneRpmNotification"
-        busy: probe.standaloneRpmBusy
-        appPackage: probe.standaloneRpmPackage
-        status: probe.standaloneRpmStatus
-        detailsVisible: window.rpmDetailsAreVisible(pageStack.currentPage,
-                                                     Qt.application.state === Qt.ApplicationActive,
-                                                     appPackage)
-    }
+
     Notification {
         id: rpmErrorBanner
         objectName: "rpmErrorBanner"
@@ -288,27 +447,7 @@ ApplicationWindow {
         appIcon: "ru.androidcompatibilitylayer.appmanager"
         previewSummary: qsTr("Android App Manager")
     }
-    Notification {
-        id: libraryAddedBanner
-        objectName: "libraryAddedBanner"
-        appName: qsTr("Android App Manager")
-        appIcon: "ru.androidcompatibilitylayer.appmanager"
-        previewSummary: qsTr("Android App Manager")
-    }
-    Notification {
-        id: signatureBanner
-        objectName: "signatureBanner"
-        appName: qsTr("Android App Manager")
-        appIcon: "ru.androidcompatibilitylayer.appmanager"
-        previewSummary: qsTr("Android App Manager")
-        previewBody: qsTr("Only add apps you trust. APK signatures are not verified.")
-    }
-    Notification {
-        id: managerUpdateBanner
-        appName: qsTr("Android App Manager")
-        appIcon: "ru.androidcompatibilitylayer.appmanager"
-        previewSummary: qsTr("Android App Manager")
-    }
+
     Notification {
         id: coverActionBanner
         objectName: "coverActionBanner"
@@ -318,32 +457,42 @@ ApplicationWindow {
     }
     Connections {
         target: sharedMicrogAuth
-        onAuthenticationUiChanged: window.synchronizeAuthenticationPage()
+        onAuthenticationUiChanged: {
+            if (!sharedMicrogAuth.authenticationUiActive) microgCloseTimeout.stop()
+            window.synchronizeAuthenticationPage()
+        }
+    }
+    ErrorNotice { id: managerErrorNotice; objectName: "managerErrorNotice" }
+    Connections {
+        target: probe
+        ignoreUnknownSignals: true
+        onManagerError: managerErrorNotice.show(message)
     }
     Connections {
         target: probe
+        ignoreUnknownSignals: true
         onExternalInstallBusyChanged: {
             if (probe.libraryImportActive) {
-                window.libraryImportCompleted = false
                 storeDownloadGraceTimer.stop()
             } else {
-                window.libraryImportCompleted = false
                 if (window.storeDownloadAwaitingImport) {
                     window.storeDownloadCards = []
                     window.storeDownloadAwaitingImport = false
                 }
+                if (window.launcherPage) window.launcherPage.finishFailedLocalImport()
             }
+        }
+        onLibraryImportCommitting: {
+            if (window.launcherPage) window.launcherPage.prepareLocalImportArrival(appPackage)
+        }
+        onInstalledAppsChanged: {
+            if (window.launcherPage) window.launcherPage.cancelNativeArrival()
         }
         onPreviewRunningChanged: {
             if (window.reopenStoreAfterAutoClose && !probe.isAppRunning("com.aurora.store")) {
                 window.reopenStoreAfterAutoClose = false
                 if (window.storeBackPage) probe.openOfficialStore()
             }
-        }
-        onManagerUpdateAvailable: {
-            managerUpdateBanner.previewBody = message
-            managerUpdateBanner.replacesId = 0
-            managerUpdateBanner.publish()
         }
         onMicrogDownloadNotification: microgDownloadNotification.publishUpdate(message, percent, complete)
         onMicrogPreviewRequested: {
@@ -376,29 +525,20 @@ ApplicationWindow {
                 storePreview.stop()
             }
         }
-        onOfficialStoreDownloadNotification: storeDownloadNotification.publishUpdate(message, percent, complete)
         onOfficialStoreLaunchFailed: {
             coverActionBanner.previewBody = message
             coverActionBanner.replacesId = 0
             coverActionBanner.publish()
         }
-        onSignatureReminder: {
-            signatureBanner.replacesId = 0
-            signatureBanner.publish()
-        }
         onLibraryAppAddedNotice: {
-            if (probe.libraryImportActive) window.libraryImportCompleted = true
             if (window.storeDownloadAwaitingImport) {
                 window.storeDownloadCards = []
                 window.storeDownloadAwaitingImport = false
                 storeDownloadGraceTimer.stop()
             }
-            var current = pageStack.currentPage
-            if (window.libraryIsVisible(current, Qt.application.state === Qt.ApplicationActive))
-                return
-            libraryAddedBanner.previewBody = qsTr("Added %1 to the library.").arg(appPackage)
-            libraryAddedBanner.replacesId = 0
-            libraryAddedBanner.publish()
+        }
+        onAutomaticRpmPrepared: {
+            if (window.launcherPage) window.launcherPage.localImportRpmFinished(appPackage, success)
         }
         onStandaloneRpmError: {
             var current = pageStack.currentPage
@@ -414,82 +554,150 @@ ApplicationWindow {
             launchInstallBanner.offered = true
         }
     }
-    Rectangle {
+    Item {
         id: launchInstallBanner
         objectName: "launchInstallBanner"
         parent: pageStack.currentPage ? pageStack.currentPage : window.contentItem
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.fill: parent
         z: 9000
         visible: offered
-        color: window.palette.overlayBackgroundColor
-        height: Math.min(parent.height, launchInstallContent.height + launchInstallActions.height
-                                       + 3 * Theme.paddingMedium)
         property bool offered: false
         property string appPackage: ""
         property string errorMessage: ""
-        SilicaFlickable {
-            id: launchInstallScroll
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: launchInstallActions.top
-            contentHeight: launchInstallContent.height + 2 * Theme.paddingMedium
-            clip: true
-            VerticalScrollDecorator {}
-            Column {
-                id: launchInstallContent
-                x: Theme.horizontalPageMargin
-                y: Theme.paddingMedium
-                width: launchInstallScroll.width - 2 * x
-                spacing: Theme.paddingSmall
-                Label {
-                    width: parent.width
-                    text: qsTr("Could not launch %1. Install it as an RPM?").arg(launchInstallBanner.appPackage)
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                }
-                Label {
-                    width: parent.width
-                    visible: text.length > 0
-                    text: launchInstallBanner.errorMessage
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 3
-                    elide: Text.ElideRight
-                    font.pixelSize: Theme.fontSizeExtraSmall
-                }
+        Timer {
+            id: finishLaunchInstall
+            property var pane
+            property string acceptedPackage: ""
+            interval: 16
+            repeat: true
+            onTriggered: {
+                if (pane) return
+                stop()
+                launchInstallBanner.offered = false
+                if (acceptedPackage) probe.installStandaloneRpm(acceptedPackage)
+                acceptedPackage = ""
             }
         }
-        onAppPackageChanged: launchInstallScroll.contentY = 0
-        onOfferedChanged: if (offered) launchInstallScroll.contentY = 0
-        Row {
-            id: launchInstallActions
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.leftMargin: Theme.horizontalPageMargin
-            anchors.rightMargin: Theme.horizontalPageMargin
-            anchors.bottomMargin: Theme.paddingMedium
-            spacing: Theme.paddingMedium
-            Button {
-                objectName: "dismissLaunchInstall"
-                width: (parent.width - parent.spacing) / 2
-                text: qsTr("Cancel")
-                onClicked: launchInstallBanner.offered = false
+        Loader {
+            anchors.fill: parent
+            active: launchInstallBanner.offered
+            sourceComponent: Component {
+                Item {
+                    function updateDisplayMode() {
+                        if (offerSplitView.count < 2) return
+                        var activeItems = width >= Theme.dp(900) ? 2 : 1
+                        offerSplitView.setMinActiveItems(1, Aurora.SplitView.Immediate)
+                        offerSplitView.setMaxActiveItems(activeItems, Aurora.SplitView.Immediate)
+                        offerSplitView.setMinActiveItems(activeItems, Aurora.SplitView.Immediate)
+                    }
+                    Component.onCompleted: {
+                        offerSplitView.push(offerBackground, {}, 6, Aurora.SplitView.Immediate)
+                        offerSplitView.push(offerPane, {}, 6, Aurora.SplitView.Immediate)
+                        updateDisplayMode()
+                    }
+                    onWidthChanged: updateDisplayMode()
+                    Aurora.SplitView {
+                        id: offerSplitView
+                        objectName: "launchInstallSplitView"
+                        anchors.fill: parent
+                        splitter: Rectangle {
+                            width: Theme.dp(1)
+                            color: palette.secondaryColor
+                        }
+                    }
+                    Component {
+                        id: offerBackground
+                        Item {}
+                    }
+                    Component {
+                        id: offerPane
+                        PageStack {
+                            id: offerStack
+                            objectName: "launchInstallPane"
+                            clip: true
+                            forwardNavigation: !!currentPage && currentPage.forwardNavigation
+                            Component.onCompleted: push(offerDialog, {}, PageStackAction.Immediate)
+                            Component {
+                                id: offerDialog
+                                Dialog {
+                                    id: launchInstallDialog
+                                    objectName: "launchInstallDialog"
+                                    readonly property var pageStack: offerStack
+                                    backgroundColor: window.pageBackground
+                                    allowedOrientations: window.auroraOrientations()
+                                    forwardNavigation: false
+                                    canAccept: !probe.standaloneRpmBusy
+                                    onRejected: {
+                                        finishLaunchInstall.pane = offerStack
+                                        finishLaunchInstall.acceptedPackage = ""
+                                        finishLaunchInstall.start()
+                                    }
+                                    SplitActionBar {
+                                        id: launchInstallBar
+                                        objectName: "launchInstallBar"
+                                        anchors.top: parent.top
+                                        width: parent.width
+                                        portrait: launchInstallDialog.isPortrait
+                                        actionObjectName: "launchInstallButton"
+                                        cancelObjectName: "cancelLaunchInstall"
+                                        actionText: qsTr("Install")
+                                        actionEnabled: launchInstallDialog.canAccept
+                                        onCanceled: launchInstallBanner.offered = false
+                                        onTriggered: {
+                                            finishLaunchInstall.pane = offerStack
+                                            finishLaunchInstall.acceptedPackage = launchInstallBanner.appPackage
+                                            finishLaunchInstall.start()
+                                            launchInstallBanner.offered = false
+                                        }
+                                    }
+                                    SilicaFlickable {
+                                        objectName: "launchInstallScroll"
+                                        anchors.top: launchInstallBar.bottom
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        contentHeight: launchInstallContent.height + Theme.paddingLarge
+                                        clip: true
+                                        VerticalScrollDecorator {}
+                                        Column {
+                                            id: launchInstallContent
+                                            width: parent.width
+                                            spacing: Theme.paddingSmall
+                                            Label {
+                                                objectName: "launchInstallTitle"
+                                                x: Theme.horizontalPageMargin
+                                                width: parent.width - 2 * x
+                                                text: qsTr("Install as RPM")
+                                                color: palette.primaryColor
+                                                font.pixelSize: Theme.fontSizeLarge
+                                                font.weight: Font.Medium
+                                                wrapMode: Text.Wrap
+                                            }
+                                            Label {
+                                                objectName: "launchInstallMessage"
+                                                x: Theme.horizontalPageMargin
+                                                width: parent.width - 2 * x
+                                                text: qsTr("Could not launch %1. Install it as an RPM?").arg(launchInstallBanner.appPackage)
+                                                textFormat: Text.PlainText
+                                                wrapMode: Text.Wrap
+                                            }
+                                            Label {
+                                                x: Theme.horizontalPageMargin
+                                                width: parent.width - 2 * x
+                                                visible: text.length > 0
+                                                text: launchInstallBanner.errorMessage
+                                                textFormat: Text.PlainText
+                                                wrapMode: Text.Wrap
+                                                font.pixelSize: Theme.fontSizeExtraSmall
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            Button {
-                objectName: "confirmLaunchInstall"
-                width: (parent.width - parent.spacing) / 2
-                text: qsTr("Install as RPM")
-                enabled: !probe.standaloneRpmBusy
-                onClicked: {
-                    var appPackage = launchInstallBanner.appPackage
-                    launchInstallBanner.offered = false
-                    probe.installStandaloneRpm(appPackage)
-                }
-                }
         }
     }
     Component {
@@ -580,21 +788,23 @@ ApplicationWindow {
             }
             Rectangle {
                 anchors.fill: parent
-                color: window.palette.overlayBackgroundColor
+                color: storeBackPage.targetPreview.backNavigationRootState === 2
+                       ? "transparent" : window.palette.overlayBackgroundColor
             }
             BackFallbackGlass {
                 objectName: "storeBackFallbackGlass"
                 requested: !storeBackPage.navigationError &&
-                           (storeBackPage.targetPreview.androidUiOnly === true ||
-                            !(storeBackPage.targetPreview.hasBackPreview || storeBackPage.targetPreview.hasBlurredCurrentFrame))
+                           storeBackPage.targetPreview.backNavigationRootState !== 2 &&
+                           !(storeBackPage.targetPreview.hasBackPreview || storeBackPage.targetPreview.hasCurrentBackFrame)
                 darkTheme: window.systemDark
                 accentColor: window.systemAccent
             }
             Loader {
                 objectName: "storeBackPreviewLoader"
                 anchors.fill: parent
-                active: !storeBackPage.navigationError && storeBackPage.targetPreview.androidUiOnly !== true &&
-                        (storeBackPage.targetPreview.hasBackPreview || storeBackPage.targetPreview.hasBlurredCurrentFrame)
+                active: !storeBackPage.navigationError &&
+                        storeBackPage.targetPreview.backNavigationRootState !== 2 &&
+                        (storeBackPage.targetPreview.hasBackPreview || storeBackPage.targetPreview.hasCurrentBackFrame)
                 sourceComponent: Component {
                     PreviewSurface { backPreview: true; player: storeBackPage.targetPreview }
                 }
@@ -621,17 +831,61 @@ ApplicationWindow {
             id: authenticationPageRoot
             objectName: "sharedMicrogAuthenticationPage"
             allowedOrientations: window.auroraOrientations()
-            backNavigation: false
-            Keys.onEscapePressed: sharedMicrogAuth.authenticationBack()
-            PageHeader { id: authenticationHeader; title: qsTr("Google sign-in") }
+            property bool wasActive: false
+            property int pageSerial: 0
+            backNavigation: true
+            Keys.onEscapePressed: {
+                if (!pageStack.busy) pageStack.navigateBack()
+            }
+            onStatusChanged: {
+                if (status === PageStatus.Active) wasActive = true
+                else if (wasActive) {
+                    microgBackCheck.pageSerial = pageSerial
+                    microgBackCheck.restart()
+                }
+            }
+            PageHeader {
+                id: authenticationHeader
+                title: sharedMicrogAuth.microgSettingsUi ? qsTr("microG settings") : qsTr("Google sign-in")
+                leftMargin: cancelAuthentication.visible ? Math.min(width - rightMargin,
+                                            cancelAuthentication.width + 2 * Theme.horizontalPageMargin)
+                                                         : Theme.horizontalPageMargin
+            }
+            Button {
+                id: cancelAuthentication
+                objectName: "cancelMicrogAuthentication"
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.horizontalPageMargin
+                anchors.verticalCenter: authenticationHeader.verticalCenter
+                width: Math.min(implicitWidth, Math.max(0, parent.width - 3 * Theme.horizontalPageMargin))
+                visible: !sharedMicrogAuth.microgSettingsUi
+                text: qsTr("Cancel sign-in")
+                Accessible.name: qsTr("Cancel sign-in")
+                backgroundColor: "transparent"
+                highlightBackgroundColor: "transparent"
+                onClicked: if (!pageStack.busy) pageStack.navigateBack()
+            }
+            NativeSceneComposition {
+                objectName: "sharedMicrogNativeScene"
+                anchors.top: authenticationHeader.bottom
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                player: sharedMicrogAuth
+                available: sharedMicrogAuth.authenticationSceneAvailable
+                sceneWidth: sharedMicrogAuth.authenticationSceneWidth
+                sceneHeight: sharedMicrogAuth.authenticationSceneHeight
+            }
             SharedMicrogAuthSurface {
                 id: authenticationSurface
                 objectName: "sharedMicrogAuthenticationSurface"
                 anchors.top: authenticationHeader.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.bottom: cancelAuthentication.top
+                anchors.bottom: parent.bottom
                 host: sharedMicrogAuth
+                // Silica subtracts max(bottomMargin, panelSize) before laying out this page.
+                keyboardInset: Math.max(0, window.pageStack.panelSize - window.bottomMargin)
                 pageOrientation: {
                     switch (authenticationPageRoot.orientation) {
                     case Orientation.Portrait: return Qt.PortraitOrientation
@@ -654,8 +908,9 @@ ApplicationWindow {
                                      authenticationSurface.width,
                                      authenticationSurface.height)
                 Label {
+                    objectName: "googleSignInWaiting"
                     anchors.centerIn: parent
-                    visible: !sharedMicrogAuth.authenticationFrameAvailable
+                    visible: !sharedMicrogAuth.microgSettingsUi && !sharedMicrogAuth.authenticationFrameAvailable
                     text: qsTr("Waiting for the Google sign-in screen...")
                     color: "white"
                 }
@@ -663,82 +918,159 @@ ApplicationWindow {
             AndroidWebViewHost {
                 id: authenticationWebViews
                 host: sharedMicrogAuth
+                directTouchInput: true
+            }
+            OrientationFrameCover {
+                anchors.fill: authenticationSurface
+                player: authenticationSurface
             }
             Connections {
                 target: sharedMicrogAuth
                 onAuthenticationWebViewRequest: authenticationWebViews.receive(operation, webViewId, payload)
             }
-            Button {
-                id: cancelAuthentication
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                anchors.margins: Theme.paddingMedium
-                text: qsTr("Cancel sign-in")
-                onClicked: sharedMicrogAuth.cancelAuthentication()
-            }
         }
     }
-    Rectangle {
+    Item {
+        id: installConfirmation
         objectName: "installConfirmation"
         parent: pageStack.currentPage ? pageStack.currentPage : window.contentItem
         anchors.fill: parent
         z: 10000
         visible: probe.installConfirmationVisible
-        color: window.palette.overlayBackgroundColor
-        MouseArea { anchors.fill: parent }
-        SilicaFlickable {
-            id: installScroll
-            objectName: "installConfirmationScroll"
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: installActions.top
-            clip: true
-            contentHeight: installContent.height + 2 * Theme.paddingLarge
-            VerticalScrollDecorator {}
-            Column {
-                id: installContent
-                x: Theme.horizontalPageMargin
-                y: Theme.paddingLarge
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                spacing: Theme.paddingMedium
-                Label { width: parent.width; text: probe.installConfirmationIsUpdate ? qsTr("Update this app?") : qsTr("Install requested APK?"); wrapMode: Text.Wrap }
-                Label { width: parent.width; text: probe.installConfirmationLabel; textFormat: Text.PlainText; wrapMode: Text.Wrap }
-                Label { width: parent.width; text: probe.installConfirmationPackage; textFormat: Text.PlainText; wrapMode: Text.Wrap }
-                Label { width: parent.width; text: qsTr("Version: %1").arg(probe.installConfirmationVersion) }
-                Label {
-                    objectName: "installWarning"
-                    width: parent.width
-                    text: probe.installConfirmationIsBundle
-                          ? qsTr("Only install apps you trust. Signatures are not verified, and some incomplete bundles may not be detected. Android apps are not isolated from this app's data.")
-                          : qsTr("Only install apps you trust. Signatures are not verified; split APKs are not supported, and some incomplete APKs may not be detected. Android apps are not isolated from this app's data.")
-                    wrapMode: Text.Wrap
-                    font.pixelSize: Theme.fontSizeExtraSmall
+        function answer(accepted) {
+            if (!visible || finishInstallDecision.running) return
+            finishInstallDecision.token = probe.installConfirmationToken
+            finishInstallDecision.accepted = accepted
+            finishInstallDecision.start()
+        }
+        Timer {
+            id: finishInstallDecision
+            interval: 0
+            property string token: ""
+            property bool accepted: false
+            onTriggered: {
+                if (probe.installConfirmationVisible && probe.installConfirmationToken === token)
+                    probe.answerInstall(token, accepted)
+            }
+        }
+        Loader {
+            anchors.fill: parent
+            active: installConfirmation.visible
+            sourceComponent: Component {
+                Item {
+                    id: confirmationHost
+                    property bool initialized: false
+                    function updateDisplayMode() {
+                        if (confirmationSplitView.count < 2) return
+                        var activeItems = width > height ? 2 : 1
+                        confirmationSplitView.setMinActiveItems(1, Aurora.SplitView.Immediate)
+                        confirmationSplitView.setMaxActiveItems(activeItems, Aurora.SplitView.Immediate)
+                        confirmationSplitView.setMinActiveItems(activeItems, Aurora.SplitView.Immediate)
+                    }
+                    Component.onCompleted: {
+                        confirmationSplitView.push(confirmationBackground, {}, 8, Aurora.SplitView.Immediate)
+                        confirmationSplitView.push(confirmationPane, {}, 4, Aurora.SplitView.Immediate)
+                        updateDisplayMode()
+                        initialized = true
+                    }
+                    onWidthChanged: updateDisplayMode()
+                    onHeightChanged: updateDisplayMode()
+                    Aurora.SplitView {
+                        id: confirmationSplitView
+                        objectName: "installConfirmationSplitView"
+                        anchors.fill: parent
+                        splitter: width > height ? confirmationSplitter : null
+                        onCountChanged: if (confirmationHost.initialized && count < 2) installConfirmation.answer(false)
+                    }
+                    Component {
+                        id: confirmationSplitter
+                        Rectangle {
+                            width: Theme._lineWidth
+                            color: Theme.rgba(Theme.highlightColor, Theme.opacityLow)
+                        }
+                    }
+                    Component {
+                        id: confirmationBackground
+                        Item {
+                            MouseArea { anchors.fill: parent }
+                        }
+                    }
+                    Component {
+                        id: confirmationPane
+                        PageStack {
+                            id: confirmationStack
+                            objectName: "installConfirmationPane"
+                            clip: true
+                            forwardNavigation: !!currentPage && currentPage.forwardNavigation
+                            Component.onCompleted: push(confirmationDialog, {}, PageStackAction.Immediate)
+                            Component {
+                                id: confirmationDialog
+                                Dialog {
+                                    id: installConfirmationDialog
+                                    objectName: "installConfirmationDialog"
+                                    readonly property var pageStack: confirmationStack
+                                    backgroundColor: window.palette.overlayBackgroundColor
+                                    allowedOrientations: window.auroraOrientations()
+                                    forwardNavigation: false
+                                    onRejected: installConfirmation.answer(false)
+                                    SplitActionBar {
+                                        id: installConfirmationBar
+                                        objectName: "installConfirmationBar"
+                                        anchors.top: parent.top
+                                        width: parent.width
+                                        portrait: installConfirmationDialog.isPortrait
+                                        cancelObjectName: "cancelInstall"
+                                        actionObjectName: "confirmInstall"
+                                        actionText: probe.installConfirmationIsUpdate ? qsTr("Update") : qsTr("Install")
+                                        cancelEnabled: !finishInstallDecision.running
+                                        actionEnabled: !finishInstallDecision.running
+                                        onCanceled: installConfirmation.answer(false)
+                                        onTriggered: installConfirmation.answer(true)
+                                    }
+                                    SilicaFlickable {
+                                        objectName: "installConfirmationScroll"
+                                        anchors.top: installConfirmationBar.bottom
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        clip: true
+                                        contentHeight: installContent.height + Theme.paddingLarge
+                                        VerticalScrollDecorator {}
+                                        Column {
+                                            id: installContent
+                                            width: parent.width
+                                            spacing: Theme.paddingMedium
+                                            Label {
+                                                x: Theme.horizontalPageMargin
+                                                width: parent.width - 2 * x
+                                                text: probe.installConfirmationIsUpdate ? qsTr("Update this app?") : qsTr("Install requested APK?")
+                                                color: palette.primaryColor
+                                                font.pixelSize: Theme.fontSizeLarge
+                                                font.weight: Font.Medium
+                                                wrapMode: Text.Wrap
+                                            }
+                                            Label { x: Theme.horizontalPageMargin; width: parent.width - 2 * x; text: probe.installConfirmationLabel; textFormat: Text.PlainText; wrapMode: Text.Wrap }
+                                            Label { x: Theme.horizontalPageMargin; width: parent.width - 2 * x; text: probe.installConfirmationPackage; textFormat: Text.PlainText; wrapMode: Text.Wrap }
+                                            Label { x: Theme.horizontalPageMargin; width: parent.width - 2 * x; text: qsTr("Version: %1").arg(probe.installConfirmationVersion) }
+                                            Label {
+                                                objectName: "installWarning"
+                                                x: Theme.horizontalPageMargin
+                                                width: parent.width - 2 * x
+                                                text: probe.installConfirmationIsBundle
+                                                      ? qsTr("Only install apps you trust. Signatures are not verified, and some incomplete bundles may not be detected. Android apps are not isolated from this app's data.")
+                                                      : qsTr("Only install apps you trust. Signatures are not verified; split APKs are not supported, and some incomplete APKs may not be detected. Android apps are not isolated from this app's data.")
+                                                wrapMode: Text.Wrap
+                                                font.pixelSize: Theme.fontSizeExtraSmall
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        Row {
-            id: installActions
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            anchors.margins: Theme.paddingMedium
-            spacing: Theme.paddingMedium
-            Button {
-                objectName: "cancelInstall"
-                width: (installActions.width - installActions.spacing) / 2
-                text: qsTr("Cancel")
-                onClicked: probe.answerInstall(probe.installConfirmationToken, false)
-            }
-            Button {
-                objectName: "confirmInstall"
-                width: (installActions.width - installActions.spacing) / 2
-                text: probe.installConfirmationIsUpdate ? qsTr("Update") : qsTr("Install")
-                onClicked: probe.answerInstall(probe.installConfirmationToken, true)
-            }
-        }
-        onVisibleChanged: if (visible) installScroll.contentY = 0
     }
     initialPage: Component {
         Page {
@@ -746,33 +1078,444 @@ ApplicationWindow {
             objectName: "launcherPage"
             backgroundColor: window.pageBackground
             allowedOrientations: window.auroraOrientations()
+            backNavigation: managerSplitView.count <= 1 && !alphabetOverlay.visible
             property bool busy: probe.externalInstallBusy
             property int section: 0
-            onSectionChanged: storeLibraryCloseTimer.restart()
+            property var catalogPage: null
+            property var settingsPage: null
+            property var contextMenuApp: null
+            readonly property var currentSplitPage: managerSplitView.lastActiveItem
+            onSectionChanged: {
+                if (section !== 0) cancelNativeArrival()
+                storeLibraryCloseTimer.restart()
+                if (section === 1 && pageStack.currentPage === launcher) {
+                    if (catalogPage) catalogPage.stopBrowsing()
+                    catalogPage = null
+                    if (managerSplitView.count > 1)
+                        managerSplitView.pop(libraryPane, Aurora.SplitView.Immediate)
+                    if (!settingsPage)
+                        settingsPage = pageStack.push(settingsPageComponent)
+                    if (!settingsPage) {
+                        console.error("Cannot open manager settings page")
+                        section = 0
+                    }
+                } else if (section === 0 && settingsPage) {
+                    settingsPage = null
+                    pageStack.pop(launcher)
+                }
+            }
             property var apps: window.libraryApps
-            Component.onCompleted: window.launcherPage = launcher
+            readonly property var desiredAppGroups: window.groupedLibraryApps(
+                apps, window.pendingNativeDownload, window.nativeDownloadDeferredPackage,
+                window.localImportDeferredPackage)
+            property var appGroups: []
+            property bool libraryGroupsReady: false
+            property var insertionPositions: ({})
+            onDesiredAppGroupsChanged: {
+                if (libraryGroupsReady) updateLibraryGroups()
+            }
+            property bool localApkImport: false
+            property bool localImportCancelRequested: false
+            property string importAnimationPhase: "idle"
+            property string arrivingPackage: ""
+            property string nativeArrivalPhase: ""
+            property string nativeArrivalPackage: ""
+            property string nativeArrivalTarget: ""
+            property int nativeArrivalAttempts: 0
+            property var nativeArrivalPositions: ({})
+            property string nativeArrivalLabel: ""
+            property string nativeArrivalIcon: ""
+            function captureLibraryPositions() {
+                var positions = {}
+                for (var i = 0; i < libraryGroups.count; ++i) {
+                    var group = libraryGroups.itemAt(i)
+                    if (group) group.capturePositions(positions)
+                }
+                return positions
+            }
+            function updateLibraryGroups() {
+                if (libraryInsertionTimer.running) finishLibraryInsertion()
+                var previous = {}
+                for (var i = 0; i < appGroups.length; ++i)
+                    for (var j = 0; j < appGroups[i].apps.length; ++j)
+                        previous[appGroups[i].apps[j].package] = true
+                var added = false
+                for (var k = 0; k < desiredAppGroups.length; ++k)
+                    for (var n = 0; n < desiredAppGroups[k].apps.length; ++n)
+                        if (!previous[desiredAppGroups[k].apps[n].package]) added = true
+                var animate = added && !nativeArrivalPhase
+                var positions = animate ? captureLibraryPositions() : ({})
+                appGroups = desiredAppGroups
+                if (!animate) return
+                insertionPositions = positions
+                for (var g = 0; g < libraryGroups.count; ++g) {
+                    var group = libraryGroups.itemAt(g)
+                    if (group) group.prepareNewItems(positions)
+                }
+                libraryInsertionTimer.framesRemaining = 2
+                libraryInsertionTimer.restart()
+            }
+            function finishLibraryInsertion() {
+                libraryInsertionTimer.stop()
+                for (var j = 0; j < libraryGroups.count; ++j) {
+                    var animatedGroup = libraryGroups.itemAt(j)
+                    if (animatedGroup) {
+                        animatedGroup.restorePositions(insertionPositions)
+                        animatedGroup.animatePositions()
+                        animatedGroup.animateNewItems()
+                    }
+                }
+                insertionPositions = ({})
+            }
+            function libraryCard(packageName) {
+                for (var i = 0; i < libraryGroups.count; ++i) {
+                    var group = libraryGroups.itemAt(i)
+                    var card = group && group.findCard(packageName)
+                    if (card) return card
+                }
+                return null
+            }
+            function prepareNativeArrival(app) {
+                if (libraryInsertionTimer.running) finishLibraryInsertion()
+                cancelNativeArrival()
+                if (!app || !app.packageName || !String(app.title || "").trim() ||
+                        String(app.title).trim() === app.packageName || importAnimationPhase !== "idle")
+                    return
+                for (var i = 0; i < apps.length; ++i)
+                    if (apps[i].package === app.packageName) return
+                nativeArrivalTarget = app.packageName
+                nativeArrivalPhase = "preparing"
+                window.nativeDownloadDeferredPackage = nativeArrivalTarget
+            }
+            function acceptNativeArrival() {
+                if (nativeArrivalPhase === "preparing") nativeArrivalPhase = "waitingClose"
+            }
+            function nativeCatalogClosed() {
+                if (nativeArrivalPhase !== "waitingClose") return
+                nativeArrivalAttempts = 0
+                nativeArrivalTimer.restart()
+            }
+            function nativeDownloadChanged() {
+                if (!nativeArrivalPhase || nativeArrivalPhase === "preparing") return
+                if (!probe.playStoreBusy || probe.playStoreDownloadPackage !== nativeArrivalTarget ||
+                        (nativeArrivalPhase === "flying" &&
+                         (!window.pendingNativeDownload ||
+                          window.pendingNativeDownload.displayLabel !== nativeArrivalLabel ||
+                          window.pendingNativeDownload.icon !== nativeArrivalIcon)))
+                    cancelNativeArrival()
+            }
+            function cancelNativeArrival() {
+                if (!nativeArrivalPhase && !nativeArrivalPackage && !window.nativeDownloadDeferredPackage) return
+                nativeArrivalTimer.stop()
+                nativeCardTimer.stop()
+                nativeCardAnimation.stop()
+                storeButton.icon.rotation = 0
+                storeIconOffset.x = 0
+                storeIconOffset.y = 0
+                for (var i = 0; i < libraryGroups.count; ++i) {
+                    var group = libraryGroups.itemAt(i)
+                    if (group) group.resetPositions()
+                }
+                nativeFlight.visible = false
+                nativeArrivalPhase = ""
+                nativeArrivalPackage = ""
+                nativeArrivalTarget = ""
+                nativeArrivalPositions = ({})
+                nativeArrivalLabel = ""
+                nativeArrivalIcon = ""
+                window.nativeDownloadDeferredPackage = ""
+            }
+            function waitForNativeCatalogClose() {
+                if (nativeArrivalPhase !== "waitingClose") return
+                if (++nativeArrivalAttempts >= 80 || pageStack.currentPage !== launcher || section !== 0) {
+                    cancelNativeArrival()
+                    return
+                }
+                if (nativeArrivalAttempts < 10 || managerSplitView.count !== 1 ||
+                        managerSplitView.lastActiveItem !== libraryPane || !libraryPane.visible ||
+                        Math.abs(libraryPane.width - managerSplitView.width) > 1 ||
+                        !window.pendingNativeDownload ||
+                        window.pendingNativeDownload.package !== nativeArrivalTarget) {
+                    nativeArrivalTimer.restart()
+                    return
+                }
+                nativeArrivalPositions = captureLibraryPositions()
+                nativeArrivalPackage = nativeArrivalTarget
+                nativeArrivalPhase = "waitingCard"
+                window.nativeDownloadDeferredPackage = ""
+                nativeArrivalAttempts = 0
+                nativeCardTimer.restart()
+            }
+            function startNativeCardFlight() {
+                if (nativeArrivalPhase !== "waitingCard") return
+                if (!window.pendingNativeDownload ||
+                        window.pendingNativeDownload.package !== nativeArrivalTarget ||
+                        pageStack.currentPage !== launcher || section !== 0) {
+                    cancelNativeArrival()
+                    return
+                }
+                var card = libraryCard(nativeArrivalTarget)
+                if (!card || card.width <= 0 || card.height <= 0 || scroll.height <= 0) {
+                    if (++nativeArrivalAttempts < 30) nativeCardTimer.restart()
+                    else cancelNativeArrival()
+                    return
+                }
+                var cardPosition = card.mapToItem(scroll.contentItem, 0, 0)
+                if (cardPosition.y < scroll.contentY ||
+                        cardPosition.y + card.height > scroll.contentY + scroll.height) {
+                    scroll.contentY = Math.max(0, Math.min(cardPosition.y - scroll.height / 2,
+                                                           scroll.contentHeight - scroll.height))
+                    nativeArrivalPositions = ({})
+                }
+                for (var i = 0; i < libraryGroups.count; ++i) {
+                    var group = libraryGroups.itemAt(i)
+                    if (group) group.restorePositions(nativeArrivalPositions)
+                }
+                var target = card.mapToItem(nativeFlightViewport, 0, 0)
+                var start = storeButton.icon.mapToItem(nativeFlightViewport,
+                                                       storeButton.icon.width / 2, storeButton.icon.height / 2)
+                var iconPosition = card.iconItem.mapToItem(card, 0, 0)
+                var titlePosition = card.titleItem.mapToItem(card, 0, 0)
+                nativeFlight.width = card.width
+                nativeFlight.height = card.height
+                nativeFlight.iconX = iconPosition.x
+                nativeFlight.iconY = iconPosition.y
+                nativeFlight.iconWidth = card.iconItem.width
+                nativeFlight.iconSource = card.iconItem.source
+                nativeFlight.titleX = titlePosition.x
+                nativeFlight.titleY = titlePosition.y
+                nativeFlight.titleWidth = card.titleItem.width
+                nativeFlight.titleText = card.titleItem.text
+                nativeFlight.x = start.x - nativeFlight.width / 2
+                nativeFlight.y = -nativeFlight.height
+                nativeFlight.destinationX = target.x
+                nativeFlight.destinationY = target.y
+                nativeArrivalLabel = window.pendingNativeDownload.displayLabel
+                nativeArrivalIcon = window.pendingNativeDownload.icon
+                nativeArrivalPhase = "flying"
+                nativeCardAnimation.start()
+            }
+            function revealNativeCardFlight() {
+                nativeFlight.visible = true
+                for (var j = 0; j < libraryGroups.count; ++j) {
+                    var animatedGroup = libraryGroups.itemAt(j)
+                    if (animatedGroup) animatedGroup.animatePositions()
+                }
+            }
+            function prepareLocalImportArrival(packageName) {
+                if (!localApkImport) return
+                var existing = false
+                for (var i = 0; i < apps.length; ++i) {
+                    if (apps[i].package === packageName) {
+                        existing = true
+                        break
+                    }
+                }
+                arrivingPackage = packageName
+                probe.holdAutomaticRpmForAnimation(packageName)
+                if (!existing) window.localImportDeferredPackage = packageName
+                console.info("APK arrival: waiting for library update")
+            }
+            function localImportRpmFinished(packageName, success) {
+                if (!localApkImport || arrivingPackage !== packageName) return
+                resetLocalImport()
+                if (success) probe.releaseAutomaticRpmAfterAnimation(packageName)
+                else probe.discardAutomaticRpmHandoff(packageName)
+            }
+            function finishFailedLocalImport() {
+                if (localApkImport && !arrivingPackage) resetLocalImport()
+            }
+            function resetLocalImport() {
+                localApkImport = false
+                localImportCancelRequested = false
+                importAnimationPhase = "idle"
+                arrivingPackage = ""
+                window.localImportDeferredPackage = ""
+            }
+            function hasLibraryGroup(letter) {
+                for (var i = 0; i < appGroups.length; ++i)
+                    if (appGroups[i].letter === letter) return true
+                return false
+            }
+            function openAlphabet() {
+                alphabetScroll.contentY = 0
+                alphabetOverlay.opened = true
+                alphabetOverlay.forceActiveFocus()
+            }
+            function closeAlphabet() {
+                alphabetOverlay.opened = false
+                launcher.forceActiveFocus()
+            }
+            function jumpToLibraryGroup(letter) {
+                for (var i = 0; i < libraryGroups.count; ++i) {
+                    var group = libraryGroups.itemAt(i)
+                    if (group && group.letter === letter) {
+                        var y = group.mapToItem(scroll.contentItem, 0, 0).y
+                        scroll.contentY = Math.max(0, Math.min(y, scroll.contentHeight - scroll.height))
+                        return
+                    }
+                }
+            }
+            Component.onCompleted: {
+                appGroups = desiredAppGroups
+                libraryGroupsReady = true
+                window.launcherPage = launcher
+            }
             Component.onDestruction: window.launcherPage = null
+            Timer {
+                id: libraryInsertionTimer
+                interval: 16
+                repeat: true
+                // Allow the positioners to lay out the recreated delegates.
+                property int framesRemaining: 0
+                onTriggered: {
+                    if (--framesRemaining <= 0) launcher.finishLibraryInsertion()
+                }
+            }
+            Timer {
+                id: nativeArrivalTimer
+                interval: 50
+                onTriggered: launcher.waitForNativeCatalogClose()
+            }
+            Timer {
+                id: nativeCardTimer
+                interval: 50
+                onTriggered: launcher.startNativeCardFlight()
+            }
+            function openManagerPane(component, properties) {
+                var replacing = managerSplitView.count > 1
+                if (replacing) {
+                    if (catalogPage) catalogPage.stopBrowsing()
+                    catalogPage = null
+                    managerSplitView.pop(libraryPane, Aurora.SplitView.Immediate)
+                }
+                return managerSplitView.push(component, properties, 4,
+                                             replacing ? Aurora.SplitView.Immediate : Aurora.SplitView.Animated)
+            }
             function openApkPicker() {
-                if (busy || probe.installConfirmationVisible) return
+                if (localApkImport) {
+                    if (!localImportCancelRequested) {
+                        localImportCancelRequested = true
+                        if (!probe.cancelLocalApkImport(arrivingPackage))
+                            localImportCancelRequested = false
+                    }
+                    return
+                }
+                if (busy || probe.installConfirmationVisible || importAnimationPhase !== "idle") return
+                cancelNativeArrival()
                 probe.activateManager()
-                section = 0
                 if (pageStack.currentPage !== launcher)
                     pageStack.pop(launcher, PageStackAction.Immediate)
-                pageStack.push(apkPicker)
+                if (currentSplitPage && currentSplitPage.objectName === "apkPickerPane") return
+                if (settingsPage) {
+                    settingsPage = null
+                    pageStack.pop(launcher, PageStackAction.Immediate)
+                }
+                section = 0
+                var pane = openManagerPane(apkPicker, {})
+                if (!pane)
+                    console.error("Cannot open APK picker in SplitView")
             }
             function saveLogFromCover() {
-                if (logActions.canAct) logActions.saveLog()
-                coverActionBanner.previewBody = logActions.canAct ? logActions.message : qsTr("No log available to save.")
+                if (logActions.canAct) {
+                    logActions.saveLog()
+                    return
+                }
+                coverActionBanner.previewBody = qsTr("No log available to save.")
                 coverActionBanner.replacesId = 0
                 coverActionBanner.publish()
+            }
+            function openCatalogFromCover() {
+                if (probe.installConfirmationVisible || sharedMicrogAuth.authenticationUiActive) return
+                probe.activateManager()
+                if (pageStack.currentPage !== launcher)
+                    pageStack.pop(launcher, PageStackAction.Immediate)
+                openCatalog()
+            }
+            function openCatalog() {
+                if (catalogPage) {
+                    if (currentSplitPage !== catalogPage)
+                        managerSplitView.pop(catalogPage, Aurora.SplitView.Immediate)
+                    catalogPage.showSearch()
+                    return
+                }
+                if (settingsPage) {
+                    settingsPage = null
+                    pageStack.pop(launcher, PageStackAction.Immediate)
+                    section = 0
+                }
+                catalogPage = openManagerPane(nativeStorePage, {})
+                if (!catalogPage)
+                    console.error("Cannot open application catalog in SplitView")
+            }
+            function closeCatalogPage(operationType) {
+                if (!catalogPage) return
+                catalogPage.stopBrowsing()
+                catalogPage = null
+                managerSplitView.pop(libraryPane, operationType === undefined
+                                     ? Aurora.SplitView.Animated : operationType)
+            }
+            function openRemoveFromLibrary(appName, appPackage) {
+                if (currentSplitPage && currentSplitPage.objectName === "removeFromLibraryPane") return
+                var pane = openManagerPane(removeFromLibrary, {
+                    "appName": appName,
+                    "appPackage": appPackage,
+                    "returnPage": libraryPane
+                })
+                if (!pane)
+                    console.error("Cannot open library removal confirmation in SplitView")
+            }
+
+            Aurora.SplitView {
+                id: managerSplitView
+                objectName: "managerSplitView"
+                clip: true
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                readonly property bool multiPanel: (launcher.orientation & Orientation.LandscapeMask) !== 0
+                function updateDisplayMode() {
+                    setMinActiveItems(1, Aurora.SplitView.Immediate)
+                    setMaxActiveItems(multiPanel ? 2 : 1, Aurora.SplitView.Immediate)
+                }
+                Component.onCompleted: {
+                    updateDisplayMode()
+                    push(libraryPane, {}, 8, Aurora.SplitView.Immediate)
+                }
+                onMultiPanelChanged: updateDisplayMode()
+                onCountChanged: {
+                    if (!launcher.catalogPage) return
+                    for (var i = 0; i < count; ++i)
+                        if (get(i) === launcher.catalogPage) return
+                    launcher.catalogPage.stopBrowsing()
+                }
+                splitter: multiPanel ? managerSplitter : null
+            }
+            Component {
+                id: managerSplitter
+                Rectangle {
+                    width: Theme._lineWidth
+                    color: Theme.rgba(Theme.highlightColor, Theme.opacityLow)
+                }
+            }
+            Item {
+                id: libraryPane
+                objectName: "libraryPane"
+                onWidthChanged: {
+                    if (nativeCardAnimation && nativeCardAnimation.running) launcher.cancelNativeArrival()
+                }
+                onHeightChanged: {
+                    if (nativeCardAnimation && nativeCardAnimation.running) launcher.cancelNativeArrival()
+                }
             }
 
             SideMouseNavigation {
                 stack: pageStack
                 rootPage: launcher
                 section: launcher.section
-                sectionCount: 3
-                blocked: probe.installConfirmationVisible
+                sectionCount: 2
+                blocked: probe.installConfirmationVisible || alphabetOverlay.visible
                 immediateAction: PageStackAction.Immediate
                 onSectionRequested: {
                     launcher.section = section
@@ -780,217 +1523,1157 @@ ApplicationWindow {
                 }
             }
 
+            Item {
+                id: appBarMetrics
+                parent: libraryPane
+                visible: false
+                Label {
+                    id: libraryHeaderMeasure
+                    text: qsTr("Library")
+                    font.pixelSize: Theme.fontSizeLarge
+                    font.weight: Font.Medium
+                }
+                Label { id: storeLabelMeasure; text: qsTr("Store"); font.pixelSize: Theme.fontSizeSmall; rightPadding: Theme.horizontalPageMargin / 2 }
+                Label { id: updatesLabelMeasure; text: qsTr("Check updates"); font.pixelSize: Theme.fontSizeSmall; rightPadding: Theme.horizontalPageMargin / 2 }
+                Label { id: apkLabelMeasure; text: launcher.localApkImport ? qsTr("Stop import") : qsTr("Add APK"); font.pixelSize: Theme.fontSizeSmall; rightPadding: Theme.horizontalPageMargin / 2 }
+                Label { id: logLabelMeasure; text: qsTr("Log"); font.pixelSize: Theme.fontSizeSmall; rightPadding: Theme.horizontalPageMargin / 2 }
+                Label { id: settingsLabelMeasure; text: qsTr("Settings"); font.pixelSize: Theme.fontSizeSmall; rightPadding: Theme.horizontalPageMargin / 2 }
+            }
+
+            Aurora.AppBar {
+                id: managerAppBar
+                objectName: "managerAppBar"
+                parent: libraryPane
+                anchors.top: parent.top
+                width: parent.width
+                monochrome: true
+                headerText: qsTr("Library")
+                minimumHeaderWidth: Math.min(libraryHeaderMeasure.contentWidth, Theme.iconSizeSmallPlus)
+                readonly property real iconButtonWidth: Math.max(Theme.iconSizeMedium, Theme.dp(72))
+                function labeledButtonWidth(label) {
+                    return Math.max(Theme.iconSizeMedium, Theme.dp(72) + label.implicitWidth)
+                }
+                readonly property real titleAndMarginsWidth: libraryHeaderMeasure.contentWidth +
+                                                               2 * Theme.horizontalPageMargin +
+                                                               Theme.paddingMedium + 2 * Theme.paddingSmall +
+                                                               _leftCutoutInset + _rightCutoutInset
+                readonly property real navigationLabelsWidth: titleAndMarginsWidth + 3 * iconButtonWidth +
+                                                               labeledButtonWidth(settingsLabelMeasure) +
+                                                               (probe.detailedLogEnabled
+                                                                ? labeledButtonWidth(logLabelMeasure) : 0)
+                readonly property real allLabelsWidth: titleAndMarginsWidth +
+                                                       labeledButtonWidth(storeLabelMeasure) +
+                                                       labeledButtonWidth(updatesLabelMeasure) +
+                                                       labeledButtonWidth(apkLabelMeasure) +
+                                                       labeledButtonWidth(settingsLabelMeasure) +
+                                                       (probe.detailedLogEnabled
+                                                        ? labeledButtonWidth(logLabelMeasure) : 0)
+                readonly property bool showLibraryActionLabels: width >= allLabelsWidth
+                readonly property bool showNavigationLabels: width >= navigationLabelsWidth
+
+                Aurora.AppBarButton {
+                    id: storeButton
+                    objectName: "openOfficialStore"
+                    text: managerAppBar.showLibraryActionLabels ? qsTr("Store") : ""
+                    context: managerAppBar.showLibraryActionLabels ? "" : qsTr("Store")
+                    icon.source: Qt.resolvedUrl(window.systemDark ? "icons/cover-aurora-store-light.svg"
+                                                                   : "icons/cover-aurora-store-dark.svg")
+                    icon.transform: Translate { id: storeIconOffset }
+                    onClicked: launcher.openCatalog()
+                }
+                Aurora.AppBarButton {
+                    id: checkUpdatesButton
+                    objectName: "checkPlayStoreUpdates"
+                    text: managerAppBar.showLibraryActionLabels ? qsTr("Check updates") : ""
+                    context: managerAppBar.showLibraryActionLabels ? "" : qsTr("Check updates")
+                    icon.source: "image://theme/icon-m-sync"
+                    onClicked: {
+                        if (probe.playStoreUpdatesBusy)
+                            probe.cancelPlayStoreUpdatesCheck()
+                        else
+                            probe.checkPlayStoreUpdates()
+                    }
+                    NumberAnimation {
+                        objectName: "checkPlayStoreUpdatesAnimation"
+                        target: checkUpdatesButton.icon
+                        property: "rotation"
+                        running: probe.playStoreUpdatesBusy
+                        from: 0
+                        to: 360
+                        duration: 1200
+                        loops: Animation.Infinite
+                        onRunningChanged: if (!running) checkUpdatesButton.icon.rotation = 0
+                    }
+                }
+                Aurora.AppBarButton {
+                    id: apkButton
+                    objectName: "installApk"
+                    enabled: launcher.localApkImport ? !launcher.localImportCancelRequested
+                                                     : !launcher.busy && launcher.importAnimationPhase === "idle"
+                    Accessible.name: launcher.localApkImport ? qsTr("Stop import") : qsTr("Add APK")
+                    Accessible.role: Accessible.Button
+                    text: managerAppBar.showLibraryActionLabels ? Accessible.name : ""
+                    context: managerAppBar.showLibraryActionLabels ? "" : Accessible.name
+                    icon.source: "image://theme/icon-m-add"
+                    icon.opacity: launcher.importAnimationPhase === "idle" ? 1 : 0
+                    onClicked: launcher.openApkPicker()
+                    Binding {
+                        // Aurora AppBarButton dims its icon and label through this content row.
+                        target: apkButton.icon.parent.parent
+                        property: "opacity"
+                        value: 1
+                    }
+                }
+
+                Aurora.AppBarSpacer {}
+
+                Aurora.AppBarButton {
+                    id: journalButton
+                    objectName: "openLogSection"
+                    visible: probe.detailedLogEnabled
+                    onVisibleChanged: if (!visible && logActionsMenu) logActionsMenu.close()
+                    text: managerAppBar.showNavigationLabels ? qsTr("Log") : ""
+                    context: managerAppBar.showNavigationLabels ? "" : qsTr("Log")
+                    icon.source: "image://theme/icon-m-document"
+                    onClicked: logActionsMenu.open(journalButton)
+
+                    Aurora.PopupMenu {
+                        id: logActionsMenu
+                        objectName: "logActionsMenu"
+
+                        Aurora.PopupMenuItem {
+                            objectName: "holdDetailedLog"
+                            text: probe.detailedLogPaused ? qsTr("Resume logs") : qsTr("Hold logs")
+                            onClicked: probe.setDetailedLogPaused(!probe.detailedLogPaused)
+                        }
+                        Aurora.PopupMenuItem {
+                            objectName: "reportToYandex"
+                            text: qsTr("Send to developer")
+                            onClicked: logActions.openYandexForm()
+                        }
+                        Aurora.PopupMenuItem {
+                            objectName: "saveLog"
+                            enabled: logActions.canAct
+                            text: qsTr("Save to file")
+                            onClicked: logActions.saveLog()
+                        }
+                    }
+                }
+                Aurora.AppBarButton {
+                    objectName: "openSettingsSection"
+                    text: managerAppBar.showNavigationLabels ? qsTr("Settings") : ""
+                    context: managerAppBar.showNavigationLabels ? "" : qsTr("Settings")
+                    icon.source: "image://theme/icon-m-setting"
+                    onClicked: launcher.section = 1
+                }
+            }
+
+            Rectangle {
+                objectName: "checkPlayStoreUpdatesBadge"
+                parent: checkUpdatesButton.icon.parent
+                z: checkUpdatesButton.icon.z + 1
+                width: checkUpdatesButton.icon.width * 0.23
+                height: width
+                radius: width / 2
+                x: checkUpdatesButton.icon.x + checkUpdatesButton.icon.width - width
+                y: checkUpdatesButton.icon.y
+                color: probe.playStoreHasUpdates ? "#ff9f1c" : "#32c76c"
+                visible: (probe.playStoreHasUpdates || probe.playStoreUpdatesAllCurrent) &&
+                         !probe.playStoreUpdatesBusy
+            }
+
+            Item {
+                id: importIconSlot
+                objectName: "apkImportAnimation"
+                parent: libraryPane
+                z: managerAppBar.z + 1
+                x: {
+                    // mapToItem alone does not track the AppBar's layout changes.
+                    var iconParent = apkButton.icon.parent
+                    var iconRow = iconParent ? iconParent.parent : null
+                    var layoutX = apkButton.x + apkButton.width + apkButton.icon.x +
+                                  (apkButton.parent ? apkButton.parent.x : 0) +
+                                  (iconParent ? iconParent.x : 0) + (iconRow ? iconRow.x : 0) +
+                                  managerAppBar.width + libraryPane.width
+                    return apkButton.icon.mapToItem(libraryPane, 0, 0).x
+                }
+                y: managerAppBar.y
+                width: apkButton.icon.width
+                height: managerAppBar.height
+                clip: true
+                visible: launcher.importAnimationPhase !== "idle"
+                property real iconCenterY: {
+                    var iconParent = apkButton.icon.parent
+                    var iconRow = iconParent ? iconParent.parent : null
+                    var layoutY = apkButton.y + apkButton.icon.y +
+                                  (apkButton.parent ? apkButton.parent.y : 0) +
+                                  (iconParent ? iconParent.y : 0) + (iconRow ? iconRow.y : 0) +
+                                  managerAppBar.height
+                    return apkButton.icon.mapToItem(libraryPane, 0, 0).y + apkButton.icon.height / 2 - y
+                }
+                property real progress: 0
+                readonly property real shrinkPosition: Math.max(0, Math.min(1, (progress - 0.10) / 0.17))
+                readonly property real shrink: shrinkPosition * shrinkPosition * (3 - 2 * shrinkPosition)
+                readonly property real gridFade: Math.max(0, Math.min(1, (0.95 - progress) / 0.07))
+                Icon {
+                    objectName: "apkImportPlus"
+                    x: -width * 13.5 / 64 * importIconSlot.shrink
+                    y: importIconSlot.iconCenterY - height / 2 + width * 13.5 / 64 * importIconSlot.shrink
+                    width: importIconSlot.width
+                    height: width
+                    scale: 1 - 0.5 * importIconSlot.shrink
+                    opacity: importIconSlot.progress <= 0.27 ? 1 :
+                             importIconSlot.progress < 0.30 ? (0.30 - importIconSlot.progress) / 0.03 :
+                             importIconSlot.progress <= 0.92 ? 0 : (importIconSlot.progress - 0.92) / 0.08
+                    source: "image://theme/icon-m-add"
+                }
+                Item {
+                    id: importGrid
+                    objectName: "apkImportGrid"
+                    y: importIconSlot.iconCenterY - height / 2
+                    width: importIconSlot.width
+                    height: width
+                    Repeater {
+                        model: [
+                            { x: 8, y: 36, w: 20, h: 19, start: 0.27, duration: 0.03 },
+                            { x: 12, y: 8, w: 12, h: 12, start: 0.30, duration: 0.04 },
+                            { x: 28, y: 8, w: 12, h: 12, start: 0.37, duration: 0.04 },
+                            { x: 44, y: 8, w: 12, h: 12, start: 0.44, duration: 0.04 },
+                            { x: 28, y: 24, w: 12, h: 12, start: 0.51, duration: 0.04 },
+                            { x: 44, y: 24, w: 12, h: 12, start: 0.58, duration: 0.04 },
+                            { x: 44, y: 40, w: 12, h: 12, start: 0.65, duration: 0.04 }
+                        ]
+                        Item {
+                            x: importGrid.width * modelData.x / 64
+                            y: importGrid.height * modelData.y / 64
+                            width: importGrid.width * modelData.w / 64
+                            height: importGrid.height * modelData.h / 64
+                            clip: true
+                            opacity: Math.max(0, Math.min(importIconSlot.gridFade,
+                                (importIconSlot.progress - modelData.start) / modelData.duration))
+                            Image {
+                                x: -parent.x
+                                y: -parent.y
+                                width: importGrid.width
+                                height: importGrid.height
+                                fillMode: Image.PreserveAspectFit
+                                source: "image://theme/icon-m-add-to-grid"
+                            }
+                        }
+                    }
+                }
+                SequentialAnimation {
+                    objectName: "apkImportTransformation"
+                    running: launcher.importAnimationPhase === "loading"
+                    loops: Animation.Infinite
+                    NumberAnimation { target: importIconSlot; property: "progress"; from: 0; to: 0.70; duration: 3640 }
+                    NumberAnimation { target: importIconSlot; property: "progress"; from: 0.70; to: 1; duration: 1560 }
+                }
+            }
+            Item {
+                id: nativeFlightViewport
+                objectName: "nativeStoreArrivalViewport"
+                parent: libraryPane
+                z: managerAppBar.z + 1
+                anchors.top: managerAppBar.bottom
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                clip: true
+            }
+            Item {
+                id: nativeFlight
+                objectName: "nativeStoreArrivalFlight"
+                parent: nativeFlightViewport
+                visible: false
+                property real destinationX: 0
+                property real destinationY: 0
+                property real iconX: 0
+                property real iconY: 0
+                property real iconWidth: 0
+                property url iconSource
+                property real titleX: 0
+                property real titleY: 0
+                property real titleWidth: 0
+                property string titleText
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.dp(4)
+                    color: "transparent"
+                    border.width: 0
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: parent.width * Math.max(0, Math.min(100, probe.playStoreProgress)) / 100
+                        visible: probe.playStoreProgress >= 0
+                        radius: parent.radius
+                        color: Theme.rgba(palette.highlightBackgroundColor, Theme.highlightBackgroundOpacity)
+                    }
+                }
+                Image {
+                    x: nativeFlight.iconX
+                    y: nativeFlight.iconY
+                    width: nativeFlight.iconWidth
+                    height: width
+                    opacity: 0.45
+                    asynchronous: true
+                    fillMode: Image.PreserveAspectFit
+                    source: nativeFlight.iconSource
+                }
+                Label {
+                    x: nativeFlight.titleX
+                    y: nativeFlight.titleY
+                    width: nativeFlight.titleWidth
+                    text: nativeFlight.titleText
+                    textFormat: Text.PlainText
+                    truncationMode: TruncationMode.Fade
+                    color: palette.primaryColor
+                }
+            }
+            SequentialAnimation {
+                id: nativeCardAnimation
+                NumberAnimation { target: storeButton.icon; property: "rotation"; to: 180; duration: 420; easing.type: Easing.InOutQuad }
+                SequentialAnimation {
+                    loops: 3
+                    ParallelAnimation {
+                        NumberAnimation { target: storeButton.icon; property: "rotation"; to: 166; duration: 70 }
+                        NumberAnimation { target: storeIconOffset; property: "x"; to: -Theme.dp(3); duration: 70 }
+                        NumberAnimation { target: storeIconOffset; property: "y"; to: Theme.dp(2); duration: 70 }
+                    }
+                    ParallelAnimation {
+                        NumberAnimation { target: storeButton.icon; property: "rotation"; to: 194; duration: 70 }
+                        NumberAnimation { target: storeIconOffset; property: "x"; to: Theme.dp(3); duration: 70 }
+                        NumberAnimation { target: storeIconOffset; property: "y"; to: -Theme.dp(2); duration: 70 }
+                    }
+                }
+                ParallelAnimation {
+                    NumberAnimation { target: storeButton.icon; property: "rotation"; to: 180; duration: 100 }
+                    NumberAnimation { target: storeIconOffset; property: "x"; to: 0; duration: 100 }
+                    NumberAnimation { target: storeIconOffset; property: "y"; to: 0; duration: 100 }
+                }
+                ScriptAction { script: launcher.revealNativeCardFlight() }
+                ParallelAnimation {
+                    NumberAnimation { target: nativeFlight; property: "x"; to: nativeFlight.destinationX; duration: 900; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: nativeFlight; property: "y"; to: nativeFlight.destinationY; duration: 900; easing.type: Easing.InOutCubic }
+                    SequentialAnimation {
+                        PauseAnimation { duration: 400 }
+                        NumberAnimation { target: storeButton.icon; property: "rotation"; to: 0; duration: 400; easing.type: Easing.InOutQuad }
+                    }
+                }
+                ScriptAction { script: launcher.cancelNativeArrival() }
+            }
+
             Connections {
                 target: probe
                 onExternalInstallNotice: {
                     launcher.section = 0
+                    if (launcher.catalogPage) launcher.closeCatalogPage()
                     if (pageStack.currentPage !== launcher)
                         pageStack.pop(launcher, PageStackAction.Immediate)
+                    coverActionBanner.previewBody = probe.result
+                    coverActionBanner.replacesId = 0
+                    coverActionBanner.publish()
                 }
                 onControllerCloseBlocked: {
                     launcher.section = 0
+                    if (launcher.catalogPage) launcher.closeCatalogPage()
                     if (pageStack.currentPage !== launcher)
                         pageStack.pop(launcher, PageStackAction.Immediate)
+                }
+            }
+
+            Component {
+                id: settingsPageComponent
+                Page {
+                    id: managerSettingsPage
+                    objectName: "settingsPage"
+                    backgroundColor: window.pageBackground
+                    allowedOrientations: window.auroraOrientations()
+                    backNavigation: settingsSplitView.count <= 1
+                    Component.onDestruction: {
+                        if (launcher.settingsPage === managerSettingsPage) {
+                            launcher.settingsPage = null
+                            launcher.section = 0
+                        }
+                    }
+                    Aurora.AppBar {
+                        id: settingsAppBar
+                        objectName: "settingsAppBar"
+                        parent: settingsPane
+                        anchors.top: parent.top
+                        width: parent.width
+                        monochrome: true
+                        headerText: qsTr("Settings")
+                        Aurora.AppBarSpacer {}
+                    }
+                    Aurora.SplitView {
+                        id: settingsSplitView
+                        objectName: "settingsSplitView"
+                        clip: true
+                        anchors.fill: parent
+                        readonly property bool multiPanel:
+                            (managerSettingsPage.orientation & Orientation.LandscapeMask) !== 0
+                        function updateDisplayMode() {
+                            setMinActiveItems(1, Aurora.SplitView.Immediate)
+                            setMaxActiveItems(multiPanel ? 2 : 1, Aurora.SplitView.Immediate)
+                        }
+                        Component.onCompleted: {
+                            updateDisplayMode()
+                            push(settingsPane, {}, 8, Aurora.SplitView.Immediate)
+                        }
+                        onMultiPanelChanged: updateDisplayMode()
+                        splitter: multiPanel ? managerSplitter : null
+                    }
+                    Item {
+                        id: settingsPane
+                        objectName: "settingsPane"
+                    }
+                    SilicaFlickable {
+                        id: settingsScroll
+                        objectName: "settingsScroll"
+                        parent: settingsPane
+                        anchors.top: settingsAppBar.bottom
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        clip: true
+                        contentHeight: settingsLoader.height + Theme.paddingLarge
+                        VerticalScrollDecorator {}
+                        Loader {
+                            id: settingsLoader
+                            width: settingsScroll.width
+                            height: item ? item.implicitHeight : 0
+                            sourceComponent: settingsContentComponent
+                            onLoaded: item.navigationView = settingsSplitView
+                        }
+                    }
+                }
+            }
+
+            FocusScope {
+                id: alphabetOverlay
+                objectName: "libraryAlphabetOverlay"
+                anchors.fill: parent
+                property bool opened: false
+                visible: opened || opacity > 0
+                opacity: opened ? 1 : 0
+                z: 100
+                Behavior on opacity {
+                    NumberAnimation { duration: 200; easing.type: Easing.InOutQuad }
+                }
+                Keys.onPressed: {
+                    if (event.key === Qt.Key_Escape || event.key === Qt.Key_Back) {
+                        launcher.closeAlphabet()
+                        event.accepted = true
+                    }
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    color: "black"
+                    opacity: 0.6
+                }
+                MouseArea {
+                    objectName: "dismissLibraryAlphabet"
+                    anchors.fill: parent
+                    onClicked: launcher.closeAlphabet()
+                }
+                Rectangle {
+                    id: alphabetPanel
+                    objectName: "libraryAlphabetPanel"
+                    anchors.centerIn: parent
+                    width: Math.max(0, Math.min(parent.width - 2 * Theme.paddingLarge, Theme.dp(560)))
+                    height: Math.max(0, Math.min(parent.height - 2 * Theme.paddingLarge,
+                                                 alphabetGrid.height + 2 * Theme.paddingMedium))
+                    radius: Theme.paddingMedium
+                    color: Qt.rgba(window.palette.overlayBackgroundColor.r,
+                                   window.palette.overlayBackgroundColor.g,
+                                   window.palette.overlayBackgroundColor.b, 1)
+                    MouseArea { anchors.fill: parent }
+                    SilicaFlickable {
+                        id: alphabetScroll
+                        objectName: "libraryAlphabetScroll"
+                        anchors.fill: parent
+                        clip: true
+                        contentHeight: alphabetGrid.height + 2 * Theme.paddingMedium
+                        VerticalScrollDecorator {}
+                        Grid {
+                            id: alphabetGrid
+                            objectName: "libraryAlphabetGrid"
+                            x: Theme.paddingMedium
+                            y: Theme.paddingMedium
+                            width: Math.max(0, parent.width - 2 * x)
+                            height: implicitHeight
+                            columns: Math.max(1, Math.floor(width / Theme.dp(72)))
+                            Repeater {
+                                objectName: "libraryAlphabetRepeater"
+                                model: window.libraryAlphabet(launcher.appGroups)
+                                delegate: BackgroundItem {
+                                    id: alphabetLetter
+                                    objectName: "libraryAlphabetLetter"
+                                    readonly property string letter: modelData
+                                    width: alphabetGrid.width / alphabetGrid.columns
+                                    height: Theme.itemSizeMedium
+                                    enabled: launcher.hasLibraryGroup(letter)
+                                    Accessible.name: letter
+                                    Accessible.role: Accessible.Button
+                                    onClicked: {
+                                        if (!alphabetOverlay.opened) return
+                                        launcher.jumpToLibraryGroup(letter)
+                                        launcher.closeAlphabet()
+                                    }
+                                    Label {
+                                        objectName: "libraryAlphabetLetterText"
+                                        anchors.centerIn: parent
+                                        text: alphabetLetter.letter
+                                        color: alphabetLetter.highlighted ? palette.highlightColor : palette.primaryColor
+                                        opacity: alphabetLetter.enabled ? 1 : Theme.opacityLow
+                                        font.pixelSize: Theme.fontSizeLarge
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Component {
+                id: nativeStorePage
+                PlayStorePage {
+                    id: storePage
+                    pageBackground: window.pageBackground
+                    allowedOrientations: window.auroraOrientations()
+                    onDownloadStarting: {
+                        window.selectedNativeDownload = {
+                            "package": app.packageName,
+                            "displayLabel": String(app.title || "").trim(),
+                            "icon": app.iconUrl || "",
+                            "nativeDownload": true
+                        }
+                        launcher.prepareNativeArrival(app)
+                    }
+                    onDownloadAccepted: launcher.acceptNativeArrival()
+                    onDownloadRejected: {
+                        window.selectedNativeDownload = null
+                        launcher.cancelNativeArrival()
+                    }
+                    onCloseRequested: {
+                        launcher.closeCatalogPage()
+                        launcher.nativeCatalogClosed()
+                    }
+                    Component.onDestruction: {
+                        if (launcher.catalogPage === storePage) {
+                            storePage.stopBrowsing()
+                            launcher.catalogPage = null
+                        }
+                    }
                 }
             }
 
             Component {
                 id: apkPicker
-                FilePickerPage {
-                    backgroundColor: window.pageBackground
-                    title: qsTr("Select APK or bundle")
-                    nameFilters: [ "*.apk", "*.APK", "*.apks", "*.APKS", "*.xapk", "*.XAPK" ]
-                    onSelectedContentPropertiesChanged: {
-                        if (selectedContentProperties && selectedContentProperties.filePath)
-                            probe.installApk(selectedContentProperties.filePath)
-                    }
-                }
-            }
-
-            Component {
-                id: detailedLogDialog
-                Dialog {
-                    objectName: "detailedLogDialog"
-                    backgroundColor: window.pageBackground
-                    allowedOrientations: window.auroraOrientations()
-                    onAccepted: probe.setDetailedLogEnabled(true)
-                    SilicaFlickable {
-                        anchors.fill: parent
-                        contentHeight: detailedWarningContent.height + Theme.paddingLarge
-                        Column {
-                            id: detailedWarningContent
-                            width: parent.width
-                            DialogHeader { title: qsTr("Enable detailed logs?"); acceptText: qsTr("Enable") }
-                            Label {
-                                objectName: "detailedLogWarning"
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
-                                text: qsTr("Detailed logs may contain passwords, tokens, app data, paths and network addresses. Standalone snapshots are stored in a shared organization folder. Turning logging off clears the current and shared logs, but keeps files exported to Documents. Running apps may briefly recreate snapshots. Review logs before sharing.")
-                                wrapMode: Text.Wrap
+                PageStack {
+                    id: pickerStack
+                    objectName: "apkPickerPane"
+                    clip: true
+                    // Directory pages resolve their stack through this pane's context.
+                    readonly property var pageStack: pickerStack
+                    Component.onCompleted: push(filePickerComponent, {}, PageStackAction.Immediate)
+                    Component {
+                        id: filePickerComponent
+                        FilePickerPage {
+                            objectName: "managerApkPicker"
+                            readonly property var pageStack: pickerStack
+                            backgroundColor: window.pageBackground
+                            allowedOrientations: window.auroraOrientations()
+                            property bool selected: false
+                            popOnSelection: false
+                            title: qsTr("Select APK or bundle")
+                            nameFilters: [ "*.apk", "*.APK", "*.apks", "*.APKS", "*.xapk", "*.XAPK" ]
+                            onSelectedContentPropertiesChanged: {
+                                if (!selected && selectedContentProperties && selectedContentProperties.filePath) {
+                                    selected = true
+                                    var path = selectedContentProperties.filePath
+                                    managerSplitView.pop(libraryPane)
+                                    launcher.localApkImport = true
+                                    launcher.importAnimationPhase = "loading"
+                                    probe.installApk(path)
+                                    if (!probe.libraryImportActive && !launcher.arrivingPackage)
+                                        launcher.resetLocalImport()
+                                }
                             }
                         }
-                        VerticalScrollDecorator {}
-                    }
-                }
-            }
-
-            Component {
-                id: clearLogFolderDialog
-                Dialog {
-                    objectName: "clearLogFolderDialog"
-                    backgroundColor: window.pageBackground
-                    allowedOrientations: window.auroraOrientations()
-                    onAccepted: logActions.message = probe.clearSavedLogs()
-                    SilicaFlickable {
-                        anchors.fill: parent
-                        contentHeight: clearLogContent.height + Theme.paddingLarge
-                        Column {
-                            id: clearLogContent
-                            width: parent.width
-                            DialogHeader { title: qsTr("Clear log folder?"); acceptText: qsTr("Delete") }
-                            Label {
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
-                                text: qsTr("This clears the current manager log and deletes saved manager and standalone files in Documents and shared organization snapshots. Close running diagnostic apps first; active apps may recreate snapshot files.")
-                                wrapMode: Text.Wrap
-                            }
-                        }
-                        VerticalScrollDecorator {}
                     }
                 }
             }
 
             Component {
                 id: removeFromLibrary
-                Dialog {
-                    backgroundColor: window.pageBackground
+                PageStack {
+                    id: removalPane
+                    objectName: "removeFromLibraryPane"
+                    clip: true
                     property string appName
                     property string appPackage
-                    property var detailsPage
-                    allowedOrientations: window.auroraOrientations()
-                    onAccepted: if (probe.removeApp(appPackage)) detailsPage.removed = true
-                    Column {
-                        width: parent.width
-                        DialogHeader { title: qsTr("Remove from library?"); acceptText: qsTr("Remove") }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            text: qsTr("Remove the saved APK, cached RPMs and manager data for %1? Installed standalone RPMs are not removed. This cannot be undone.").arg(appName)
-                            wrapMode: Text.Wrap
-                            textFormat: Text.PlainText
+                    property var returnPage
+                    forwardNavigation: !!currentPage && currentPage.forwardNavigation
+                    Component.onCompleted: push(removalDialog, {}, PageStackAction.Immediate)
+                    Component {
+                        id: removalDialog
+                        Dialog {
+                            id: removalConfirmation
+                            objectName: "removeFromLibraryDialog"
+                            readonly property var pageStack: removalPane
+                            backgroundColor: window.pageBackground
+                            allowedOrientations: window.auroraOrientations()
+                            forwardNavigation: false
+                            canAccept: !(probe.standaloneRpmBusy && probe.standaloneRpmPackage === removalPane.appPackage) &&
+                                       !(probe.playStoreBusy && probe.playStoreDownloadPackage === removalPane.appPackage) &&
+                                       (!probe.previewRunning || !probe.isAppRunning(removalPane.appPackage))
+                            property bool submitting: false
+                            SplitActionBar {
+                                id: removalBar
+                                objectName: "removeFromLibraryBar"
+                                anchors.top: parent.top
+                                width: parent.width
+                                portrait: removalConfirmation.isPortrait
+                                cancelObjectName: "cancelRemoveFromLibrary"
+                                actionObjectName: "removeFromLibraryButton"
+                                actionText: qsTr("Remove")
+                                actionEnabled: removalConfirmation.canAccept && !removalConfirmation.submitting
+                                cancelEnabled: !removalConfirmation.submitting
+                                onCanceled: managerSplitView.pop(removalPane.returnPage)
+                                onTriggered: {
+                                    removalConfirmation.submitting = true
+                                    probe.removeApp(removalPane.appPackage)
+                                    managerSplitView.pop(removalPane.returnPage)
+                                }
+                            }
+                            SilicaFlickable {
+                                anchors.top: removalBar.bottom
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                contentHeight: removalContent.height + Theme.paddingLarge
+                                clip: true
+                                VerticalScrollDecorator {}
+                                Column {
+                                    id: removalContent
+                                    width: parent.width
+                                    Label {
+                                        objectName: "removeFromLibraryTitle"
+                                        x: Theme.horizontalPageMargin
+                                        width: parent.width - 2 * x
+                                        text: qsTr("Remove from library?")
+                                        color: palette.primaryColor
+                                        font.pixelSize: Theme.fontSizeLarge
+                                        font.weight: Font.Medium
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Label {
+                                        objectName: "removeFromLibraryWarning"
+                                        x: Theme.horizontalPageMargin
+                                        width: parent.width - 2 * x
+                                        text: qsTr("Remove the saved APK, cached RPMs and manager data for %1? This cannot be undone.").arg(removalPane.appName)
+                                        wrapMode: Text.Wrap
+                                        textFormat: Text.PlainText
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            Component {
-                id: libraryDownload
-                Item {
-                    objectName: "libraryDownloadItem"
-                    width: (libraryGrid.width - (libraryGrid.columns - 1) * libraryGrid.spacing) / libraryGrid.columns
-                    height: Theme.itemSizeLarge
-                    Item {
-                        id: downloadIcon
-                        x: Theme.paddingSmall
-                        width: Theme.iconSizeMedium
-                        height: width
-                        anchors.verticalCenter: parent.verticalCenter
-                        ProgressCircle {
-                            objectName: "libraryDownloadProgress"
-                            anchors.fill: parent
-                            visible: !window.storeDownloadAwaitingImport && modelData.max > 0 && !modelData.indeterminate
-                            minimumValue: 0
-                            maximumValue: 1
-                            value: Math.max(0, Math.min(1, modelData.progress / modelData.max))
-                        }
-                        BusyIndicator {
-                            objectName: "libraryDownloadSpinner"
-                            anchors.centerIn: parent
-                            size: BusyIndicatorSize.Medium
-                            scale: Math.min(1, parent.width / Math.max(1, implicitWidth),
-                                            parent.height / Math.max(1, implicitHeight))
-                            running: window.storeDownloadAwaitingImport || !(modelData.max > 0 && !modelData.indeterminate)
-                            visible: running
-                        }
-                    }
-                    Column {
-                        x: downloadIcon.x + downloadIcon.width + Theme.paddingMedium
-                        width: parent.width - x - Theme.paddingSmall
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: Theme.paddingSmall
-                        Label {
-                            width: parent.width
-                            text: modelData.title || qsTr("Downloading...")
-                            textFormat: Text.PlainText
-                            truncationMode: TruncationMode.Fade
-                            color: palette.primaryColor
-                        }
-                        Label {
-                            width: parent.width
-                            text: window.storeDownloadAwaitingImport ? qsTr("Adding application to library...")
-                                  : (modelData.text || (probe.libraryImportActive && !window.storeDownloadCards.length
-                                                        ? "" : qsTr("Downloading...")))
-                            visible: text.length > 0
-                            textFormat: Text.PlainText
-                            truncationMode: TruncationMode.Fade
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            color: palette.secondaryColor
-                        }
-                    }
+            ContextMenu {
+                id: appActionsMenu
+                objectName: "libraryAppActionsMenu"
+                onClosed: launcher.contextMenuApp = null
+                MenuItem {
+                    objectName: "libraryAppInfo"
+                    text: qsTr("App info")
+                    visible: !!launcher.contextMenuApp && !launcher.contextMenuApp.isDownloadCard &&
+                             !launcher.contextMenuApp.updating
+                    enabled: !!launcher.contextMenuApp
+                    onClicked: if (launcher.contextMenuApp) launcher.contextMenuApp.openDetails()
+                }
+                MenuItem {
+                    objectName: "libraryDownloadCancel"
+                    text: qsTr("Cancel download")
+                    visible: !!launcher.contextMenuApp && launcher.contextMenuApp.isDownloadCard
+                    enabled: visible && probe.playStoreCanCancelDownload
+                    onClicked: if (enabled) probe.cancelPlayStoreDownload()
+                }
+                MenuItem {
+                    objectName: "libraryAppCancelUpdate"
+                    text: qsTr("Cancel update")
+                    visible: !!launcher.contextMenuApp && !launcher.contextMenuApp.isDownloadCard &&
+                             launcher.contextMenuApp.updating
+                    enabled: visible && probe.playStoreCanCancelDownload
+                    onClicked: probe.cancelPlayStoreDownload()
+                }
+                MenuItem {
+                    objectName: "libraryAppDelete"
+                    text: qsTr("Delete")
+                    visible: !!launcher.contextMenuApp && !launcher.contextMenuApp.isDownloadCard &&
+                             launcher.contextMenuApp.standaloneState === 1
+                    enabled: !!launcher.contextMenuApp && launcher.contextMenuApp.standaloneState === 1 &&
+                             !launcher.contextMenuApp.buildingRpm &&
+                             !launcher.contextMenuApp.downloading && !launcher.contextMenuApp.updating &&
+                             (!probe.previewRunning || !probe.isAppRunning(launcher.contextMenuApp.appPackage))
+                    onClicked: if (launcher.contextMenuApp) launcher.contextMenuApp.removeFromLibrary()
                 }
             }
 
             Component {
                 id: libraryApp
-                ListItem {
+                Item {
                     id: appItem
-                    objectName: "installedAppItem"
-                    width: (libraryGrid.width - (libraryGrid.columns - 1) * libraryGrid.spacing) / libraryGrid.columns
-                    contentHeight: Theme.itemSizeLarge
-                    onClicked: pageStack.push(appPage, {
-                        "appName": modelData.label || modelData.package,
-                        "appPackage": modelData.package,
-                        "appInfo": modelData
-                    })
-                    Image {
-                        id: appIcon
-                        objectName: "libraryAppIcon"
-                        x: Theme.paddingSmall
-                        width: Theme.iconSizeMedium
-                        height: width
-                        anchors.verticalCenter: parent.verticalCenter
-                        fillMode: Image.PreserveAspectFit
-                        source: modelData.icon || "image://theme/icon-m-file-apk"
-                        onStatusChanged: {
-                            if (status === Image.Error && source.toString() !== "image://theme/icon-m-file-apk")
-                                source = "image://theme/icon-m-file-apk"
+                    objectName: modelData.nativeDownload ? "libraryDownloadItem" : "installedAppItem"
+                    readonly property bool isDownloadCard: !!modelData.nativeDownload
+                    readonly property string appPackage: modelData.package
+                    readonly property var iconItem: appIcon
+                    readonly property var titleItem: appTitle
+                    property real motionX: 0
+                    property real motionY: 0
+                    property real appearance: 1
+                    opacity: launcher.nativeArrivalPackage === appPackage ? 0 : appearance
+                    transform: Translate { x: appItem.motionX; y: appItem.motionY }
+                    function prepareMotion(position) {
+                        if (!position) return
+                        var current = mapToItem(libraryPane, 0, 0)
+                        motionX = position.x - current.x
+                        motionY = position.y - current.y
+                    }
+                    function animateMotion() { appMotion.start() }
+                    function prepareAppearance() { appearance = 0 }
+                    function animateAppearance() { appAppearance.start() }
+                    function resetMotion() {
+                        appMotion.stop()
+                        motionX = 0
+                        motionY = 0
+                    }
+                    ParallelAnimation {
+                        id: appMotion
+                        NumberAnimation { target: appItem; property: "motionX"; to: 0; duration: 900; easing.type: Easing.OutCubic }
+                        NumberAnimation { target: appItem; property: "motionY"; to: 0; duration: 900; easing.type: Easing.OutCubic }
+                    }
+                    NumberAnimation {
+                        id: appAppearance
+                        target: appItem
+                        property: "appearance"
+                        to: 1
+                        duration: 450
+                        easing.type: Easing.OutCubic
+                    }
+                    readonly property bool downloading: probe.playStoreDownloadPackage === modelData.package &&
+                                                        probe.playStoreUpdatingPackage !== modelData.package
+                    width: libraryGrid.cellWidth
+                    readonly property real cardHeight: cardContent.implicitHeight + 2 * Theme.paddingSmall
+                    height: cardHeight + (launcher.contextMenuApp === appItem ? appActionsMenu.height : 0)
+                    z: launcher.contextMenuApp === appItem ? 1 : 0
+                    property int standaloneState: 0
+                    property int rpmFileState: 0
+                    readonly property bool updateAvailable: standaloneState === 2 &&
+                                                            probe.playStoreUpdates[modelData.package] !== undefined
+                    readonly property bool updating: probe.playStoreUpdatingPackage === modelData.package
+                    readonly property bool buildingRpm: (probe.standaloneRpmBuilding &&
+                                                         probe.standaloneRpmPackage === modelData.package) ||
+                                                        (appItem.standaloneState !== 2 &&
+                                                         probe.automaticRpmPending(modelData.package) &&
+                                                         appItem.rpmFileState !== 2)
+                    readonly property bool checkingRpm: !buildingRpm && probe.standaloneRpmBusy &&
+                                                        probe.standaloneRpmChecking(modelData.package)
+                    function refreshStandaloneState() {
+                        if (modelData.nativeDownload) return
+                        standaloneState = probe.standaloneInstallState(modelData.package)
+                        rpmFileState = probe.standaloneRpmFileState(modelData.package)
+                    }
+                    function openContextMenu() {
+                        if (launcher.contextMenuApp && launcher.contextMenuApp !== appItem)
+                            appActionsMenu.close()
+                        launcher.contextMenuApp = appItem
+                        appActionsMenu.open(appItem)
+                    }
+                    function openDetails() {
+                        var details = launcher.openManagerPane(appPage, {
+                            "appPackage": modelData.package,
+                            "appInfo": modelData
+                        })
+                        if (!details)
+                            console.error("Cannot open installed app details in SplitView")
+                    }
+                    function removeFromLibrary() {
+                        launcher.openRemoveFromLibrary(modelData.displayLabel || qsTr("App"), modelData.package)
+                    }
+                    Component.onCompleted: refreshStandaloneState()
+                    Component.onDestruction: if (launcher.contextMenuApp === appItem) appActionsMenu.close()
+                    Rectangle {
+                        objectName: "libraryAppBackground"
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        height: appItem.cardHeight
+                        radius: Theme.dp(4)
+                        color: cardTouch.pressed
+                               ? Theme.rgba(palette.highlightBackgroundColor, Theme.highlightBackgroundOpacity)
+                               : "transparent"
+                        border.width: 0
+                        Rectangle {
+                            objectName: "libraryAppUpdateFill"
+                            readonly property real progress: Math.max(0, Math.min(100, probe.playStoreProgress)) / 100
+                            visible: (appItem.updating || appItem.downloading) && probe.playStoreProgress >= 0
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            width: parent.width * progress
+                            radius: parent.radius
+                            color: Theme.rgba(palette.highlightBackgroundColor, Theme.highlightBackgroundOpacity)
                         }
                     }
+                    Timer {
+                        interval: 2000
+                        repeat: true
+                        running: launcher.section === 0 && Qt.application.state === Qt.ApplicationActive
+                        onTriggered: appItem.refreshStandaloneState()
+                    }
+                    Connections {
+                        target: probe
+                        onInstalledAppsChanged: appItem.refreshStandaloneState()
+                        onStandaloneRpmChanged: appItem.refreshStandaloneState()
+                    }
                     Column {
-                        x: appIcon.x + appIcon.width + Theme.paddingMedium
-                        width: parent.width - x - Theme.paddingSmall
-                        anchors.verticalCenter: parent.verticalCenter
+                        id: cardContent
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.margins: Theme.paddingSmall
                         spacing: Theme.paddingSmall
-                        Label {
+                        Item {
                             width: parent.width
-                            text: modelData.label || modelData.package
-                            textFormat: Text.PlainText
-                            truncationMode: TruncationMode.Fade
-                            color: appItem.highlighted ? palette.highlightColor : palette.primaryColor
+                            height: Math.max(appIcon.height, cardActions.implicitHeight)
+                            Button {
+                                id: primaryAction
+                                objectName: "libraryAppPrimaryAction"
+                                anchors.left: parent.left
+                                anchors.right: cardActions.left
+                                anchors.rightMargin: Theme.paddingSmall
+                                height: parent.height
+                                backgroundColor: "transparent"
+                                property url actionIconSource: cardActions.primaryActionIcon
+                                text: ""
+                                Accessible.name: cardActions.primaryActionName + ": " +
+                                                 window.libraryAppName(modelData)
+                                enabled: !appItem.downloading && !probe.standaloneRpmBusy && !probe.standaloneLaunchBusy &&
+                                         (appItem.standaloneState === 2 || appItem.standaloneState === 1)
+                                function activate() {
+                                    if (!enabled) return
+                                    if (appItem.standaloneState === 2)
+                                        probe.runInstalled(modelData.package)
+                                    else if (appItem.standaloneState === 1)
+                                        probe.installStandaloneRpm(modelData.package)
+                                }
+                                onClicked: activate()
+                                Image {
+                                    id: appIcon
+                                    objectName: "libraryAppIcon"
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Theme.iconSizeMedium
+                                    height: width
+                                    fillMode: Image.PreserveAspectFit
+                                    asynchronous: true
+                                    opacity: appItem.downloading ? 0.45 : 1
+                                    readonly property string requestedIcon:
+                                        (appItem.downloading && window.pendingNativeDownload &&
+                                         window.pendingNativeDownload.package === modelData.package &&
+                                         window.pendingNativeDownload.icon) || modelData.icon || ""
+                                    property bool iconFailed: false
+                                    onRequestedIconChanged: iconFailed = false
+                                    source: !iconFailed && requestedIcon ? requestedIcon : "image://theme/icon-m-file-apk"
+                                    onStatusChanged: {
+                                        if (status === Image.Error && source.toString() !== "image://theme/icon-m-file-apk")
+                                            iconFailed = true
+                                    }
+                                    Image {
+                                        id: styledAppIcon
+                                        objectName: "libraryAppStyledIcon"
+                                        anchors.fill: parent
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        sourceSize.width: Math.ceil(width)
+                                        sourceSize.height: Math.ceil(height)
+                                        readonly property string originalIcon: modelData.icon || ""
+                                        source: probe.nativeUiEnabled && /^data:image\/(png|webp);base64,/.test(originalIcon)
+                                                ? "image://library-aurora/" + originalIcon.substring(originalIcon.indexOf(",") + 1)
+                                                  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+                                                : ""
+                                        visible: !appItem.downloading && probe.nativeUiEnabled && status === Image.Ready
+                                    }
+                                }
+                                Label {
+                                    id: appTitle
+                                    objectName: "libraryAppTitle"
+                                    anchors.left: appIcon.right
+                                    anchors.leftMargin: Theme.paddingMedium
+                                    anchors.right: rpmBuildIcon.visible ? rpmBuildIcon.left :
+                                                   rpmCheckingIcon.visible ? rpmCheckingIcon.left :
+                                                   primaryActionIcon.visible ? primaryActionIcon.left : primaryAction.right
+                                    anchors.rightMargin: Theme.paddingSmall
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: window.libraryAppName(modelData)
+                                    textFormat: Text.PlainText
+                                    truncationMode: TruncationMode.Fade
+                                    color: palette.primaryColor
+                                }
+                                Image {
+                                    id: primaryActionIcon
+                                    objectName: "libraryAppPrimaryActionIcon"
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Theme.itemSizeExtraSmall
+                                    height: width
+                                    visible: !appItem.downloading && !appItem.buildingRpm && !appItem.checkingRpm &&
+                                             appItem.standaloneState !== 2
+                                    fillMode: Image.PreserveAspectFit
+                                    source: appItem.rpmFileState === 1
+                                            ? Qt.resolvedUrl(palette.colorScheme === Theme.LightOnDark
+                                                             ? "icons/rpm-build-light.svg" : "icons/rpm-build-dark.svg")
+                                            : primaryAction.actionIconSource
+                                }
+                                Item {
+                                    id: rpmCheckingIcon
+                                    objectName: "libraryAppRpmCheckingIcon"
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Theme.itemSizeExtraSmall
+                                    height: width
+                                    visible: appItem.checkingRpm && !appItem.downloading && !modelData.nativeDownload
+                                    property real progress: 0
+                                    Repeater {
+                                        model: [
+                                            { x: 8, y: 36, w: 20, h: 19, step: 0 },
+                                            { x: 12, y: 8, w: 12, h: 12, step: 1 },
+                                            { x: 28, y: 8, w: 12, h: 12, step: 2 },
+                                            { x: 44, y: 8, w: 12, h: 12, step: 3 },
+                                            { x: 28, y: 24, w: 12, h: 12, step: 4 },
+                                            { x: 44, y: 24, w: 12, h: 12, step: 5 },
+                                            { x: 44, y: 40, w: 12, h: 12, step: 6 }
+                                        ]
+                                        Item {
+                                            x: rpmCheckingIcon.width * modelData.x / 64
+                                            y: rpmCheckingIcon.height * modelData.y / 64
+                                            width: rpmCheckingIcon.width * modelData.w / 64
+                                            height: rpmCheckingIcon.height * modelData.h / 64
+                                            clip: true
+                                            opacity: modelData.step < 2 ? 1 :
+                                                Math.max(0, Math.min(1,
+                                                    (rpmCheckingIcon.progress - 0.12 - (modelData.step - 2) * 0.13) / 0.04,
+                                                    (0.97 - rpmCheckingIcon.progress) / 0.09))
+                                            Image {
+                                                x: -parent.x
+                                                y: -parent.y
+                                                width: rpmCheckingIcon.width
+                                                height: rpmCheckingIcon.height
+                                                fillMode: Image.PreserveAspectFit
+                                                source: "image://theme/icon-m-add-to-grid"
+                                            }
+                                        }
+                                    }
+                                    SequentialAnimation on progress {
+                                        objectName: "libraryAppRpmCheckingAnimation"
+                                        running: rpmCheckingIcon.visible
+                                        loops: Animation.Infinite
+                                        NumberAnimation { from: 0; to: 1; duration: 4000 }
+                                    }
+                                }
+                                Item {
+                                    id: rpmBuildIcon
+                                    objectName: "libraryAppRpmBuildIcon"
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Theme.itemSizeExtraSmall
+                                    height: width
+                                    visible: appItem.buildingRpm && !appItem.downloading && !modelData.nativeDownload
+                                    Canvas {
+                                        anchors.fill: parent
+                                        property color strokeColor: palette.primaryColor
+                                        onStrokeColorChanged: requestPaint()
+                                        onPaint: {
+                                            var ctx = getContext("2d")
+                                            ctx.clearRect(0, 0, width, height)
+                                            ctx.save()
+                                            ctx.scale(width / 48, height / 48)
+                                            ctx.strokeStyle = strokeColor
+                                            ctx.lineWidth = 2.5
+                                            ctx.lineCap = "round"
+                                            ctx.lineJoin = "round"
+                                            ctx.beginPath()
+                                            ctx.moveTo(4, 17)
+                                            ctx.lineTo(15, 10)
+                                            ctx.lineTo(26, 17)
+                                            ctx.lineTo(15, 24)
+                                            ctx.closePath()
+                                            ctx.moveTo(4, 17)
+                                            ctx.lineTo(4, 33)
+                                            ctx.lineTo(15, 40)
+                                            ctx.lineTo(26, 33)
+                                            ctx.lineTo(26, 17)
+                                            ctx.moveTo(15, 24)
+                                            ctx.lineTo(15, 40)
+                                            ctx.stroke()
+                                            ctx.restore()
+                                        }
+                                    }
+                                    Item {
+                                        id: rpmHammer
+                                        objectName: "libraryAppRpmHammer"
+                                        anchors.fill: parent
+                                        property real swing: 0
+                                        transform: Rotation {
+                                            origin.x: rpmHammer.width * 26.1 / 48
+                                            origin.y: rpmHammer.height * 24.9 / 48
+                                            angle: rpmHammer.swing
+                                        }
+                                        Canvas {
+                                            anchors.fill: parent
+                                            property color strokeColor: palette.primaryColor
+                                            onStrokeColorChanged: requestPaint()
+                                            onPaint: {
+                                                var ctx = getContext("2d")
+                                                ctx.clearRect(0, 0, width, height)
+                                                ctx.save()
+                                                ctx.scale(width / 48, height / 48)
+                                                ctx.strokeStyle = strokeColor
+                                                ctx.lineWidth = 2.5
+                                                ctx.lineCap = "round"
+                                                ctx.lineJoin = "round"
+                                                ctx.translate(36, 15)
+                                                ctx.rotate(Math.PI / 4)
+                                                ctx.translate(-36, -15)
+                                                ctx.beginPath()
+                                                ctx.rect(29, 8, 15, 6)
+                                                ctx.moveTo(34, 14)
+                                                ctx.lineTo(34, 25)
+                                                ctx.lineTo(36, 29)
+                                                ctx.lineTo(38, 25)
+                                                ctx.lineTo(38, 14)
+                                                ctx.stroke()
+                                                ctx.restore()
+                                            }
+                                        }
+                                        SequentialAnimation on swing {
+                                            objectName: "libraryAppRpmHammerAnimation"
+                                            running: rpmBuildIcon.visible
+                                            loops: Animation.Infinite
+                                            NumberAnimation { from: 0; to: -45; duration: 220; easing.type: Easing.InCubic }
+                                            PauseAnimation { duration: 100 }
+                                            NumberAnimation { from: -45; to: 0; duration: 350; easing.type: Easing.OutQuad }
+                                            PauseAnimation { duration: 430 }
+                                        }
+                                    }
+                                }
+                            }
+                            Flow {
+                                id: cardActions
+                                visible: modelData.nativeDownload ||
+                                         (!appItem.downloading && (appItem.updateAvailable || appItem.updating))
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: modelData.nativeDownload ? Theme.itemSizeExtraSmall :
+                                       visible ? Theme.itemSizeExtraSmall : 0
+                                property string primaryActionName: appItem.buildingRpm ? qsTr("Building RPM...") :
+                                                                   appItem.standaloneState === 2 ? qsTr("Launch") :
+                                                                   appItem.standaloneState !== 1 ? qsTr("Status unavailable") :
+                                                                   qsTr("Install")
+                                property url primaryActionIcon: appItem.standaloneState === 2 ? "image://theme/icon-m-play" :
+                                                                appItem.standaloneState !== 1 ? "image://theme/icon-m-warning" :
+                                                                "image://theme/icon-m-add-to-grid"
+                                DownloadIndicator {
+                                    visible: !!modelData.nativeDownload
+                                    paused: probe.playStoreDownloadPaused
+                                }
+                                Button {
+                                    id: updateButton
+                                    objectName: "libraryAppUpdate"
+                                    visible: !modelData.nativeDownload && appItem.updateAvailable && !appItem.updating
+                                    width: Theme.itemSizeExtraSmall
+                                    preferredWidth: Theme.itemSizeExtraSmall
+                                    backgroundColor: "transparent"
+                                    text: ""
+                                    icon.source: "image://theme/icon-m-sync"
+                                    Accessible.name: qsTr("Update")
+                                    enabled: !probe.playStoreBusy && !probe.standaloneRpmBusy &&
+                                             !probe.standaloneLaunchBusy
+                                    function activate() {
+                                        if (enabled) probe.downloadPlayStoreUpdate(modelData.package)
+                                    }
+                                    onClicked: activate()
+                                }
+                                Item {
+                                    objectName: "libraryAppUpdating"
+                                    visible: !modelData.nativeDownload && appItem.updating
+                                    width: Theme.itemSizeExtraSmall
+                                    height: width
+                                    Accessible.name: qsTr("Downloading update...")
+                                    Image {
+                                        objectName: "libraryAppUpdateAnimationIcon"
+                                        anchors.fill: parent
+                                        source: "image://theme/icon-m-sync"
+                                        fillMode: Image.PreserveAspectFit
+                                        NumberAnimation on rotation {
+                                            objectName: "libraryAppUpdateAnimation"
+                                            running: appItem.updating && !probe.playStoreUpdatePaused
+                                            from: 0
+                                            to: 360
+                                            duration: 1200
+                                            loops: Animation.Infinite
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        Label {
-                            width: parent.width
-                            text: modelData.package
-                            textFormat: Text.PlainText
-                            truncationMode: TruncationMode.Fade
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            color: palette.secondaryColor
+                    }
+                    MouseArea {
+                        id: cardTouch
+                        objectName: "libraryAppTouchArea"
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        height: appItem.cardHeight
+                        enabled: !modelData.nativeDownload || probe.playStoreCanPauseDownload ||
+                                 probe.playStoreCanCancelDownload
+                        Accessible.role: Accessible.Button
+                        Accessible.name: modelData.nativeDownload
+                                         ? (probe.playStoreDownloadPaused ? qsTr("Resume download") : qsTr("Pause download"))
+                                         : primaryAction.Accessible.name
+                        property bool held: false
+                        onPressed: {
+                            held = mouse.button === Qt.RightButton
+                            if (held) appItem.openContextMenu()
                         }
-                        Label {
-                            width: parent.width
-                            text: qsTr("In library")
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            color: palette.secondaryColor
+                        onPressAndHold: {
+                            if (held) return
+                            held = true
+                            appItem.openContextMenu()
+                        }
+                        onClicked: {
+                            if (held) return
+                            if (modelData.nativeDownload) {
+                                if (probe.playStoreCanPauseDownload) probe.togglePlayStoreDownloadPause()
+                                return
+                            }
+                            if (appItem.updating) {
+                                if (probe.playStoreCanPauseUpdate) probe.togglePlayStoreUpdatePause()
+                                return
+                            }
+                            var point = cardActions.mapFromItem(cardTouch, mouse.x, mouse.y)
+                            if (cardActions.visible && point.x >= 0 && point.x < cardActions.width &&
+                                    point.y >= 0 && point.y < cardActions.height) {
+                                if (updateButton.visible) updateButton.activate()
+                            } else {
+                                primaryAction.activate()
+                            }
                         }
                     }
                 }
@@ -998,88 +2681,38 @@ ApplicationWindow {
 
             Component {
                 id: appPage
-                Page {
+                Item {
                     id: detailsPage
                     objectName: "appDetailsPage"
-                    backgroundColor: window.pageBackground
-                    property string appName
                     property string appPackage
                     property var appInfo: ({})
-                    property var permissionGroups: []
-                    property bool removed: false
-                    allowedOrientations: window.auroraOrientations()
-                    Component.onCompleted: permissionGroups = probe.appPermissionGroups(appPackage, appInfo)
-                    onStatusChanged: if (status === PageStatus.Active && removed)
-                                         pageStack.pop(launcher, PageStackAction.Immediate)
+                    readonly property bool activeInSplitView: window.currentManagerPage() === detailsPage
+                    property int standaloneState: 0
+                    function refreshStandaloneState() {
+                        standaloneState = probe.standaloneInstallState(appPackage)
+                    }
+                    Component.onCompleted: refreshStandaloneState()
+                    onActiveInSplitViewChanged: if (activeInSplitView) refreshStandaloneState()
+                    Timer {
+                        interval: 2000
+                        repeat: true
+                        running: detailsPage.activeInSplitView && Qt.application.state === Qt.ApplicationActive
+                        onTriggered: detailsPage.refreshStandaloneState()
+                    }
 
                     SilicaFlickable {
                         objectName: "appDetailsScroll"
                         anchors.fill: parent
                         contentHeight: appContent.height + Theme.paddingLarge
                         VerticalScrollDecorator {}
-                        PullDownMenu {
-                            objectName: "appDetailsPulleyMenu"
-                            MenuItem {
-                                objectName: "installAsRpm"
-                                text: qsTr("Install as RPM")
-                                enabled: !probe.standaloneRpmBusy
-                                onClicked: probe.installStandaloneRpm(detailsPage.appPackage)
-                            }
-                            MenuItem {
-                                objectName: "removeFromLibrary"
-                                text: qsTr("Remove from library")
-                                enabled: !probe.standaloneRpmBusy && (!probe.previewRunning || !probe.isAppRunning(detailsPage.appPackage))
-                                onClicked: pageStack.push(removeFromLibrary, {
-                                    "appName": detailsPage.appName,
-                                    "appPackage": detailsPage.appPackage,
-                                    "detailsPage": detailsPage
-                                })
-                            }
-                        }
                         Column {
                             id: appContent
                             width: parent.width
                             spacing: Theme.paddingMedium
 
-                            PageHeader { title: qsTr("App") }
-                            Row {
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
-                                spacing: Theme.paddingMedium
-                                Image {
-                                    width: Theme.iconSizeLarge
-                                    height: width
-                                    fillMode: Image.PreserveAspectFit
-                                    source: appInfo.icon || "image://theme/icon-m-file-apk"
-                                    onStatusChanged: {
-                                        if (status === Image.Error && source.toString() !== "image://theme/icon-m-file-apk")
-                                            source = "image://theme/icon-m-file-apk"
-                                    }
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-                                Column {
-                                    width: parent.width - Theme.iconSizeLarge - Theme.paddingMedium
-                                    Label {
-                                        width: parent.width
-                                        text: appName
-                                        font.pixelSize: Theme.fontSizeLarge
-                                        textFormat: Text.PlainText
-                                        truncationMode: TruncationMode.Fade
-                                    }
-                                    Label {
-                                        width: parent.width
-                                        text: appPackage
-                                        textFormat: Text.PlainText
-                                        truncationMode: TruncationMode.Fade
-                                        font.pixelSize: Theme.fontSizeExtraSmall
-                                        color: palette.secondaryColor
-                                    }
-                                    Label {
-                                        text: qsTr("In library")
-                                        font.pixelSize: Theme.fontSizeExtraSmall
-                                        color: palette.highlightColor
-                                    }
-                                }
+                            PageHeader {
+                                objectName: "appDetailsHeader"
+                                title: qsTr("About")
                             }
                             ProgressBar {
                                 objectName: "detailRpmProgress"
@@ -1097,39 +2730,18 @@ ApplicationWindow {
                                 wrapMode: Text.Wrap
                                 color: palette.secondaryColor
                             }
-                            SectionHeader { text: qsTr("App permissions") }
-                            Label {
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
-                                wrapMode: Text.Wrap
-                                color: palette.secondaryColor
-                                text: qsTr("These choices apply to newly created RPMs, not apps already installed. They control supported Android permission checks and selected device bridges; they are not a security sandbox.")
+                            DetailItem {
+                                objectName: "standaloneInstallStatus"
+                                label: qsTr("Status")
+                                value: detailsPage.standaloneState === 2 ? qsTr("Installed") :
+                                       detailsPage.standaloneState === 1 ? qsTr("Not installed") :
+                                                                          qsTr("Status unavailable")
                             }
-                            Repeater {
-                                objectName: "permissionsRepeater"
-                                model: detailsPage.permissionGroups
-                                TextSwitch {
-                                    objectName: "permissionSwitch"
-                                    width: parent.width
-                                    text: modelData.title
-                                    checked: modelData.allowed
-                                    automaticCheck: false
-                                    enabled: !probe.standaloneRpmBusy
-                                    onClicked: {
-                                        var allowed = !checked
-                                        if (probe.setAppPermission(detailsPage.appPackage, modelData.group, allowed))
-                                            checked = allowed
-                                    }
-                                }
+                            DetailItem {
+                                objectName: "appDetailsPackageId"
+                                label: qsTr("Package ID")
+                                value: detailsPage.appPackage
                             }
-                            Label {
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
-                                visible: detailsPage.permissionGroups.length === 0 && !probe.appResult.length
-                                text: qsTr("No supported dangerous permissions requested.")
-                                wrapMode: Text.Wrap
-                            }
-                            SectionHeader { text: qsTr("About") }
                             DetailItem {
                                 label: qsTr("Version")
                                 visible: !!appInfo.versionName
@@ -1153,14 +2765,6 @@ ApplicationWindow {
                             Label {
                                 x: Theme.horizontalPageMargin
                                 width: parent.width - 2 * x
-                                color: palette.secondaryColor
-                                font.pixelSize: Theme.fontSizeExtraSmall
-                                wrapMode: Text.Wrap
-                                text: qsTr("Removing the saved APK does not remove installed standalone RPMs or their data.")
-                            }
-                            Label {
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
                                 visible: probe.appResult.length > 0
                                 text: probe.appResult
                                 textFormat: Text.PlainText
@@ -1175,511 +2779,403 @@ ApplicationWindow {
             SilicaFlickable {
                 id: scroll
                 objectName: "mainScroll"
-                anchors.top: parent.top
+                parent: libraryPane
+                anchors.top: managerAppBar.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.bottom: navigation.top
+                anchors.bottom: parent.bottom
                 clip: true
+                onContentYChanged: {
+                    if (nativeCardAnimation.running) launcher.cancelNativeArrival()
+                }
                 contentHeight: content.height + Theme.paddingLarge
                 VerticalScrollDecorator {}
-                PullDownMenu {
-                    objectName: "mainPulleyMenu"
-                    visible: launcher.section === 0 || launcher.section === 1
-                    MenuItem {
-                        objectName: "openOfficialStore"
-                        visible: launcher.section === 0
-                        enabled: !probe.officialStoreBusy
-                        text: qsTr("Open Aurora Store")
-                        onClicked: probe.openOfficialStore()
-                    }
-                    MenuItem {
-                        objectName: "installApk"
-                        visible: launcher.section === 0
-                        enabled: !launcher.busy
-                        text: qsTr("Add APK or bundle")
-                        onClicked: launcher.openApkPicker()
-                    }
-                    MenuItem {
-                        objectName: "toggleDetailedLog"
-                        visible: launcher.section === 1
-                        text: probe.detailedLogEnabled ? qsTr("Disable and clear logs") : qsTr("Enable logs")
-                        onClicked: {
-                            if (probe.detailedLogEnabled)
-                                probe.setDetailedLogEnabled(false)
-                            else
-                                pageStack.push(detailedLogDialog)
-                        }
-                    }
-                    MenuItem {
-                        objectName: "holdDetailedLog"
-                        visible: launcher.section === 1 && probe.detailedLogEnabled
-                        text: probe.detailedLogPaused ? qsTr("Resume logs") : qsTr("Hold logs")
-                        onClicked: probe.setDetailedLogPaused(!probe.detailedLogPaused)
-                    }
-                    MenuItem {
-                        objectName: "clearLogFolder"
-                        visible: launcher.section === 1 && probe.detailedLogEnabled
-                        text: qsTr("Clear log folder")
-                        onClicked: pageStack.push(clearLogFolderDialog)
-                    }
-                    MenuItem {
-                        objectName: "reportToYandex"
-                        visible: launcher.section === 1 && probe.detailedLogEnabled
-                        text: qsTr("Send to developer")
-                        onClicked: logActions.openYandexForm()
-                    }
-                    MenuItem {
-                        objectName: "saveLog"
-                        visible: launcher.section === 1 && probe.detailedLogEnabled
-                        enabled: logActions.canAct
-                        text: qsTr("Save to file")
-                        onClicked: logActions.saveLog()
-                    }
-                }
 
                 Column {
                     id: content
                     width: parent.width
                     spacing: Theme.paddingMedium
                     Column {
+                        id: libraryBody
                         width: parent.width
                         spacing: Theme.paddingMedium
-                        visible: launcher.section === 0
                         Item { width: parent.width; height: Theme.paddingMedium }
                         Label {
                             x: Theme.horizontalPageMargin
                             width: parent.width - 2 * x
                             visible: launcher.apps.length === 0 && window.storeDownloadCards.length === 0 &&
+                                     !probe.playStoreDownloadPackage &&
                                      !probe.libraryImportActive
                             wrapMode: Text.Wrap
                             color: palette.secondaryColor
-                            text: qsTr("No Apps Yet\nPick an Android app's APK to add it to the library.")
+                            text: qsTr("No Apps Yet")
                         }
-                        Grid {
+                        Label {
+                            id: importWidthLabel
+                            visible: false
+                            text: qsTr("Adding application to library...")
+                        }
+                        Column {
                             id: libraryGrid
                             objectName: "libraryGrid"
                             x: Theme.horizontalPageMargin
                             width: parent.width - 2 * x
-                            columns: Screen.sizeCategory >= Screen.Large ? 2 : 1
-                            spacing: Theme.paddingMedium
+                            spacing: 2 * Theme.paddingLarge
+                            // Every card has this fixed width regardless of the panel width.
+                            property real minimumCardWidth: (Theme.iconSizeMedium + Theme.paddingMedium +
+                                                             importWidthLabel.implicitWidth +
+                                                             3 * Theme.itemSizeExtraSmall +
+                                                             5 * Theme.paddingSmall) / (1.75 * 1.25)
+                            readonly property int columns: Math.max(1, Math.floor(
+                                (width + spacing) / (minimumCardWidth + spacing)))
+                            readonly property real cellWidth: minimumCardWidth
                             Repeater {
-                                objectName: "storeDownloadsRepeater"
-                                model: window.storeDownloadCards
-                                delegate: libraryDownload
-                            }
-                            Repeater {
-                                objectName: "libraryImportRepeater"
-                                model: probe.libraryImportActive && !window.libraryImportCompleted &&
-                                       window.storeDownloadCards.length === 0
-                                       ? [{ "title": qsTr("Adding application to library..."), "text": "",
-                                            "max": 0, "progress": 0, "indeterminate": true }] : []
-                                delegate: libraryDownload
-                            }
-                            Repeater {
-                                objectName: "installedAppsRepeater"
-                                model: launcher.apps
-                                delegate: libraryApp
+                                id: libraryGroups
+                                objectName: "libraryGroupsRepeater"
+                                model: launcher.appGroups
+                                delegate: Column {
+                                    id: groupSection
+                                    objectName: "libraryGroup"
+                                    readonly property var groupData: modelData
+                                    readonly property string letter: groupData.letter
+                                    width: libraryGrid.width
+                                    spacing: Theme.paddingMedium
+                                    function capturePositions(positions) {
+                                        positions["heading:" + letter] = groupHeading.mapToItem(libraryPane, 0, 0)
+                                        positions["headingAppearance:" + letter] = groupHeading.appearance
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (card) {
+                                                positions["app:" + card.appPackage] = card.mapToItem(libraryPane, 0, 0)
+                                                positions["appAppearance:" + card.appPackage] = card.appearance
+                                            }
+                                        }
+                                    }
+                                    function restorePositions(positions) {
+                                        groupHeading.prepareMotion(positions["heading:" + letter])
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (card) card.prepareMotion(positions["app:" + card.appPackage])
+                                        }
+                                    }
+                                    function prepareNewItems(positions) {
+                                        if (!positions["heading:" + letter]) groupHeading.prepareAppearance()
+                                        else if (positions["headingAppearance:" + letter] < 1)
+                                            groupHeading.appearance = positions["headingAppearance:" + letter]
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (!card) continue
+                                            if (!positions["app:" + card.appPackage]) card.prepareAppearance()
+                                            else if (positions["appAppearance:" + card.appPackage] < 1)
+                                                card.appearance = positions["appAppearance:" + card.appPackage]
+                                        }
+                                    }
+                                    function animateNewItems() {
+                                        if (groupHeading.appearance < 1) groupHeading.animateAppearance()
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (card && card.appearance < 1) card.animateAppearance()
+                                        }
+                                    }
+                                    function animatePositions() {
+                                        groupHeading.animateMotion()
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (card) card.animateMotion()
+                                        }
+                                    }
+                                    function resetPositions() {
+                                        groupHeading.resetMotion()
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (card) card.resetMotion()
+                                        }
+                                    }
+                                    function findCard(packageName) {
+                                        for (var i = 0; i < groupItems.count; ++i) {
+                                            var card = groupItems.itemAt(i)
+                                            if (card && card.appPackage === packageName) return card
+                                        }
+                                        return null
+                                    }
+                                    BackgroundItem {
+                                        id: groupHeading
+                                        objectName: "libraryGroupHeading"
+                                        width: parent.width
+                                        height: Theme.itemSizeSmall
+                                        property real motionX: 0
+                                        property real motionY: 0
+                                        property real appearance: 1
+                                        opacity: appearance
+                                        transform: Translate { x: groupHeading.motionX; y: groupHeading.motionY }
+                                        function prepareMotion(position) {
+                                            if (!position) return
+                                            var current = mapToItem(libraryPane, 0, 0)
+                                            motionX = position.x - current.x
+                                            motionY = position.y - current.y
+                                        }
+                                        function animateMotion() { headingMotion.start() }
+                                        function prepareAppearance() { appearance = 0 }
+                                        function animateAppearance() { headingAppearance.start() }
+                                        function resetMotion() {
+                                            headingMotion.stop()
+                                            motionX = 0
+                                            motionY = 0
+                                        }
+                                        ParallelAnimation {
+                                            id: headingMotion
+                                            NumberAnimation { target: groupHeading; property: "motionX"; to: 0; duration: 900; easing.type: Easing.OutCubic }
+                                            NumberAnimation { target: groupHeading; property: "motionY"; to: 0; duration: 900; easing.type: Easing.OutCubic }
+                                        }
+                                        NumberAnimation {
+                                            id: headingAppearance
+                                            target: groupHeading
+                                            property: "appearance"
+                                            to: 1
+                                            duration: 450
+                                            easing.type: Easing.OutCubic
+                                        }
+                                        Accessible.name: groupSection.letter
+                                        Accessible.role: Accessible.Button
+                                        onClicked: launcher.openAlphabet()
+                                        Label {
+                                            anchors.left: parent.left
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: groupSection.letter
+                                            color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                                            font.pixelSize: Theme.fontSizeLarge
+                                        }
+                                    }
+                                    Grid {
+                                        id: groupGrid
+                                        objectName: "libraryGroupGrid"
+                                        width: parent.width
+                                        columns: libraryGrid.columns
+                                        spacing: libraryGrid.spacing
+                                        Repeater {
+                                            id: groupItems
+                                            objectName: "installedAppsRepeater"
+                                            model: groupSection.groupData.apps
+                                            delegate: libraryApp
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    Label {
+                    ErrorNotice {
                         objectName: "detailedLogError"
-                        x: Theme.horizontalPageMargin
-                        width: parent.width - 2 * x
-                        visible: launcher.section === 1 && probe.detailedLogError.length > 0
                         text: probe.detailedLogError
-                        wrapMode: Text.Wrap
-                        color: palette.highlightColor
                     }
-                    Column {
-                        id: logContent
-                        objectName: "logContent"
+                    ErrorNotice {
+                        objectName: "logStorageError"
+                        text: probe.logStorageError.length > 0
+                              ? qsTr("Automatic log storage failed: %1").arg(probe.logStorageError) : ""
+                    }
+                    LogActions {
+                        id: logActions
                         width: parent.width
-                        visible: launcher.section === 1 && probe.detailedLogEnabled
-                        spacing: Theme.paddingMedium
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: probe.detailedLogPaused
-                            text: qsTr("Detailed logging is paused. Other processes may take a moment to stop recording. Logging resumes when the manager restarts.")
-                            wrapMode: Text.Wrap
-                            color: palette.highlightColor
-                        }
-                        Item { width: parent.width; height: Theme.paddingMedium }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            text: qsTr("How to send a log")
-                            font.bold: true
-                            wrapMode: Text.Wrap
-                        }
-                        Repeater {
-                            model: [
-                                qsTr("1. With logging enabled, reproduce the error in the app."),
-                                qsTr("2. In the manager, select “Save to file”. This saves the manager log and available standalone app logs as one .txt file in Documents."),
-                                qsTr("3. Select “Send to developer” to open the Yandex form, then attach the saved file and select “Submit”.")
-                            ]
-                            delegate: Label {
-                                x: Theme.horizontalPageMargin
-                                width: parent.width - 2 * x
-                                text: modelData
-                                wrapMode: Text.Wrap
-                            }
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: probe.logStorageError.length > 0
-                            text: qsTr("Automatic log storage failed: %1").arg(probe.logStorageError)
-                            wrapMode: Text.Wrap
-                            color: palette.highlightColor
-                        }
-                        LogActions {
-                            id: logActions
-                            width: parent.width
-                            logAvailable: probe.detailedLogEnabled && probe.coreLogAvailable
-                            logText: probe.coreLog
-                            onLogAvailableChanged: if (!logAvailable) message = ""
-                            onOpenYandexFormRequested: window.openYandexFormPage()
-                        }
-                        Rectangle {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            height: 1
-                            color: Theme.secondaryColor
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: !probe.coreLogAvailable
-                            wrapMode: Text.Wrap
-                            color: palette.highlightColor
-                            text: qsTr("Log capture could not be started.")
-                        }
-                        TextField {
-                            id: logSearch
-                            objectName: "logSearch"
-                            width: parent.width
-                            label: qsTr("Search log")
-                            placeholderText: qsTr("Search log")
-                            property string submitted: ""
-                            EnterKey.iconSource: "image://theme/icon-m-search"
-                            EnterKey.onClicked: {
-                                submitted = text
-                                probe.setLogQuery(text)
-                            }
-                            onTextChanged: if (!text && submitted) {
-                                submitted = ""
-                                probe.setLogQuery("")
-                            }
-                        }
-                        Label {
-                            objectName: "coreLogText"
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            wrapMode: Text.WrapAnywhere
-                            textFormat: Text.PlainText
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            text: probe.coreLog
-                                  ? probe.coreLog
-                                  : (logSearch.submitted ? qsTr("No matching log lines.") : qsTr("No core messages yet."))
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: probe.coreLogHasMore
-                            text: qsTr("Scroll down to load older entries.")
-                            color: palette.secondaryColor
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            wrapMode: Text.Wrap
-                        }
-                        Connections {
-                            target: scroll
-                            onAtYEndChanged: {
-                                if (scroll.atYEnd && logContent.visible && probe.coreLogHasMore)
-                                    probe.loadMoreLog()
-                            }
+                        visible: logActions.message.length > 0
+                        logAvailable: probe.detailedLogEnabled && probe.coreLogAvailable
+                        logText: probe.coreLog
+                        onLogAvailableChanged: if (!logAvailable) { message = ""; lastError = "" }
+                        onOpenYandexFormRequested: window.openYandexFormPage()
+                        onLogSaved: {
+                            coverActionBanner.previewBody = result
+                            coverActionBanner.replacesId = 0
+                            coverActionBanner.publish()
                         }
                     }
-                    Column {
-                        id: settingsContent
-                        objectName: "settingsContent"
-                        property string linkError: ""
-                        width: parent.width
-                        visible: launcher.section === 2
-                        Item { width: parent.width; height: Theme.paddingMedium }
-                        TextSwitch {
-                            objectName: "autoInstallRpm"
-                            text: qsTr("Automatically install apps as RPM")
-                            description: qsTr("Create an RPM when an app is added to the library. The system installer may ask for confirmation.")
-                            checked: probe.autoInstallRpm
-                            automaticCheck: false
-                            onClicked: probe.setAutoInstallRpm(!checked)
-                        }
-                        TextSwitch {
-                            objectName: "nativeUiEnabled"
-                            text: qsTr("Additional Aurora elements")
-                            description: qsTr("Use additional Aurora controls, dialogs and menus in Android apps. Applies when an app is next opened; recreate standalone RPMs.")
-                            checked: probe.nativeUiEnabled
-                            automaticCheck: false
-                            onClicked: probe.setNativeUiEnabled(!checked)
-                        }
-                        SectionHeader { objectName: "managerUpdateHeading"; text: qsTr("Updates") }
-                        TextSwitch {
-                            objectName: "autoCheckManagerUpdate"
-                            text: qsTr("Check at startup")
-                            description: qsTr("Check GitHub at most once every six hours. Download and installation remain manual.")
-                            checked: probe.autoCheckManagerUpdate
-                            automaticCheck: false
-                            onClicked: probe.setAutoCheckManagerUpdate(!checked)
-                        }
-                        BackgroundItem {
-                            objectName: "checkManagerUpdate"
+                    Component {
+                        id: settingsContentComponent
+                        Column {
+                            id: settingsContent
+                            objectName: "settingsContent"
+                            property var navigationView
                             width: parent.width
-                            enabled: !probe.managerUpdateBusy
-                            onClicked: probe.checkManagerUpdate()
-                            Icon {
-                                id: updateIcon
-                                x: Theme.horizontalPageMargin
-                                anchors.verticalCenter: parent.verticalCenter
-                                source: "image://theme/icon-m-refresh"
+                            Item { width: parent.width; height: Theme.paddingMedium }
+                            TextSwitch {
+                                objectName: "enableDetailedLog"
+                                width: parent.width
+                                text: qsTr("Enable logs")
+                                description: qsTr("Logs may contain passwords and private data; other apps in the organization can access shared logs. Turning logging off clears current and shared logs, but keeps exports in Documents.")
+                                checked: probe.detailedLogEnabled
+                                automaticCheck: false
+                                onClicked: probe.setDetailedLogEnabled(!checked)
                             }
-                            Label {
-                                anchors.left: updateIcon.right
-                                anchors.leftMargin: Theme.paddingMedium
-                                anchors.right: parent.right
-                                anchors.rightMargin: Theme.horizontalPageMargin
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: qsTr("Check now")
-                                truncationMode: TruncationMode.Fade
-                                color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                            TextSwitch {
+                                objectName: "autoInstallRpm"
+                                text: qsTr("Automatically install apps as RPM")
+                                description: qsTr("RPM packages are prepared automatically. Open the system installer after preparation; confirmation may be required.")
+                                checked: probe.autoInstallRpm
+                                automaticCheck: false
+                                onClicked: probe.setAutoInstallRpm(!checked)
                             }
-                        }
-                        ProgressBar {
-                            objectName: "managerUpdateProgress"
-                            width: parent.width
-                            visible: probe.managerUpdateBusy
-                            indeterminate: probe.managerUpdateProgress < 0
-                            value: Math.max(0, probe.managerUpdateProgress) / 100
-                            valueText: indeterminate ? "" : qsTr("%1%").arg(probe.managerUpdateProgress)
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            text: probe.managerUpdateStatus
-                            visible: text.length > 0
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: palette.secondaryColor
-                        }
-                        Label {
-                            objectName: "managerUpdateDescription"
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            wrapMode: Text.Wrap
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                            color: palette.secondaryColor
-                            text: qsTr("New manager versions come from GitHub releases, including prereleases. The RPM is checked before the system installer opens.")
-                        }
-                        GoogleServicesSettings {
-                            objectName: "googleServicesSettings"
-                            width: parent.width
-                            pageStack: window.pageStack
-                            pageBackground: window.pageBackground
-                        }
-                        OfficialStoreSettings {
-                            width: parent.width
-                            pageStack: window.pageStack
-                            pageBackground: window.pageBackground
-                        }
-                        SectionHeader { objectName: "managerAboutHeading"; text: qsTr("About") }
-                        Item {
-                            id: aboutHeader
-                            objectName: "managerAboutHeader"
-                            width: parent.width
-                            height: Math.max(aboutIcon.height, aboutText.height)
-                            Image {
-                                id: aboutIcon
-                                objectName: "managerAboutIcon"
-                                x: Theme.horizontalPageMargin
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: Math.min(2 * Theme.iconSizeLarge,
-                                                Math.max(0, parent.width - 2 * Theme.horizontalPageMargin - Theme.paddingMedium) * 0.35)
-                                height: width
-                                source: "icons/manager-about.png"
-                                fillMode: Image.PreserveAspectFit
+                            TextSwitch {
+                                objectName: "nativeUiEnabled"
+                                text: qsTr("Additional Aurora elements")
+                                description: qsTr("Use additional Aurora controls, dialogs and menus in Android apps. Applies when an app is next opened; recreate standalone RPMs.")
+                                checked: probe.nativeUiEnabled
+                                automaticCheck: false
+                                onClicked: probe.setNativeUiEnabled(!checked)
                             }
+                            GoogleServicesSettings {
+                                objectName: "googleServicesSettings"
+                                width: parent.width
+                                navigationView: settingsContent.navigationView
+                                allowedOrientations: window.auroraOrientations()
+                                pageBackground: window.pageBackground
+                            }
+                            SectionHeader { objectName: "managerAboutHeading"; text: qsTr("About") }
                             Item {
-                                id: aboutText
-                                x: aboutIcon.x + aboutIcon.width + Theme.paddingMedium
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: Math.max(0, parent.width - x - Theme.horizontalPageMargin)
-                                height: aboutVersion.height + Theme.paddingSmall + aboutDescription.height
-                                Label {
-                                    id: aboutVersion
-                                    objectName: "managerAboutVersion"
-                                    width: parent.width
-                                    text: qsTr("Android App Manager %1").arg(probe.managerVersion)
-                                    wrapMode: Text.Wrap
+                                id: aboutHeader
+                                objectName: "managerAboutHeader"
+                                width: parent.width
+                                height: Math.max(aboutIcon.height, aboutText.height)
+                                Image {
+                                    id: aboutIcon
+                                    objectName: "managerAboutIcon"
+                                    x: Theme.horizontalPageMargin
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.min(2 * Theme.iconSizeLarge,
+                                                    Math.max(0, parent.width - 2 * Theme.horizontalPageMargin - Theme.paddingMedium) * 0.35)
+                                    height: width
+                                    source: "icons/manager-about.png"
+                                    fillMode: Image.PreserveAspectFit
                                 }
-                                Label {
-                                    id: aboutDescription
-                                    objectName: "managerAboutDescription"
-                                    anchors.top: aboutVersion.bottom
-                                    anchors.topMargin: Theme.paddingSmall
-                                    width: parent.width
-                                    text: qsTr("Add Android APKs to a library, launch compatible apps, and create standalone RPMs. Compatibility is experimental.")
-                                    wrapMode: Text.Wrap
-                                    color: palette.secondaryColor
-                                    font.pixelSize: Theme.fontSizeExtraSmall
+                                Item {
+                                    id: aboutText
+                                    x: aboutIcon.x + aboutIcon.width + Theme.paddingMedium
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(0, parent.width - x - Theme.horizontalPageMargin)
+                                    height: aboutVersion.height + Theme.paddingSmall + aboutDescription.height
+                                    Label {
+                                        id: aboutVersion
+                                        objectName: "managerAboutVersion"
+                                        width: parent.width
+                                        text: qsTr("Android App Manager %1").arg(probe.managerVersion)
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Label {
+                                        id: aboutDescription
+                                        objectName: "managerAboutDescription"
+                                        anchors.top: aboutVersion.bottom
+                                        anchors.topMargin: Theme.paddingSmall
+                                        width: parent.width
+                                        text: qsTr("Add Android APKs to a library, launch compatible apps, and create standalone RPMs. Compatibility is experimental.")
+                                        wrapMode: Text.Wrap
+                                        color: palette.secondaryColor
+                                        font.pixelSize: Theme.fontSizeExtraSmall
+                                    }
                                 }
                             }
-                        }
-                        BackgroundItem {
-                            objectName: "managerProjectLink"
-                            width: parent.width
-                            onClicked: settingsContent.linkError = Qt.openUrlExternally("https://github.com/Arpolend2/AndroidCompatibilityLayer")
-                                ? "" : qsTr("Could not open the link.")
+                            BackgroundItem {
+                                objectName: "managerProjectLink"
+                                width: parent.width
+                                onClicked: { if (!Qt.openUrlExternally("https://github.com/Arpolend2/AndroidCompatibilityLayer")) settingsLinkError.show(qsTr("Could not open the link.")) }
+                                Label {
+                                    x: Theme.horizontalPageMargin
+                                    width: parent.width - 2 * x
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: qsTr("Project on GitHub")
+                                    color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                                }
+                            }
+                            SectionHeader {
+                                text: qsTr("What's new in this build")
+                            }
                             Label {
+                                objectName: "managerReleaseNotes"
                                 x: Theme.horizontalPageMargin
                                 width: parent.width - 2 * x
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: qsTr("Project on GitHub")
-                                color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                                readonly property string releaseNotes: qsTr("- added a built-in store: search and download apps from Google Play🛒\n- a completely new design💅\n- update and remove apps without reinstalling .rpm packages🥳\n- seems faster (c)")
+                                function emojiImage(fileName) {
+                                    var size = Math.ceil(font.pixelSize * 1.15)
+                                    return '<img src="' + Qt.resolvedUrl("icons/release-notes/" + fileName) +
+                                           '" width="' + size + '" height="' + size + '"/>'
+                                }
+                                text: releaseNotes.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                      .replace(/>/g, "&gt;").replace(/🛒/g, emojiImage("emoji_u1f6d2.png"))
+                                      .replace(/💅/g, emojiImage("emoji_u1f485.png"))
+                                      .replace(/🥳/g, emojiImage("emoji_u1f973.png"))
+                                      .replace(/\n/g, "<br/>")
+                                textFormat: Text.RichText
+                                wrapMode: Text.Wrap
+                                color: palette.secondaryColor
+                                font.pixelSize: Theme.fontSizeExtraSmall
                             }
-                        }
-                        SectionHeader {
-                            text: qsTr("What's new in this build")
-                        }
-                        Label {
-                            objectName: "managerReleaseNotes"
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            text: qsTr("- games work!!!1!;\n- integrated Megler updates: IPC, accounts, camera, audio and MediaCodec;\n- updated GPU surface and WebView handling;\n- moved the runtime into a shared library;\n- removed unnecessary directories and font files from the package;\n- reduced the package size by about 5 times")
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: palette.secondaryColor
-                            font.pixelSize: Theme.fontSizeExtraSmall
-                        }
-                        SectionHeader { text: qsTr("Used projects") }
-                        Repeater {
-                            model: [
-                                { name: "Megler", url: "https://github.com/Computershik73/megler-w10m" },
-                                { name: "Husk", url: "https://github.com/Leviidev/Husk" },
-                                { name: "Android Open Source Project", url: "https://source.android.com/" },
-                                { name: "OpenJDK", url: "https://openjdk.org/" },
-                                { name: "Apache Harmony", url: "https://harmony.apache.org/" },
-                                { name: "Apache Xalan", url: "https://xalan.apache.org/" },
-                                { name: "Apache HttpComponents", url: "https://hc.apache.org/" },
-                                { name: "Bouncy Castle", url: "https://www.bouncycastle.org/" },
-                                { name: "OkHttp", url: "https://github.com/square/okhttp" },
-                                { name: "Netty", url: "https://netty.io/" },
-                                { name: "zlib", url: "https://zlib.net/" },
-                                { name: "SQLite", url: "https://sqlite.org/" },
-                                { name: "stb_vorbis", url: "https://github.com/nothings/stb" },
-                                { name: "minimp3", url: "https://github.com/lieff/minimp3" },
-                                { name: "Qt", url: "https://www.qt.io/" },
-                                { name: "Mozilla CA certificates", url: "https://curl.se/docs/caextract.html" }
-                            ]
-                            delegate: BackgroundItem {
-                                objectName: "usedProjectLink"
-                                width: parent.width
-                                onClicked: settingsContent.linkError = Qt.openUrlExternally(modelData.url)
-                                    ? "" : qsTr("Could not open the link.")
-                                Label {
-                                    x: Theme.horizontalPageMargin
-                                    width: parent.width - 2 * x
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: modelData.name
-                                    truncationMode: TruncationMode.Fade
-                                    color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                            SectionHeader { text: qsTr("Used projects") }
+                            Repeater {
+                                model: [
+                                    { name: "Megler", url: "https://github.com/Computershik73/megler-w10m" },
+                                    { name: "Husk", url: "https://github.com/Leviidev/Husk" },
+                                    { name: "Android Open Source Project", url: "https://source.android.com/" },
+                                    { name: "OpenJDK", url: "https://openjdk.org/" },
+                                    { name: "Apache Harmony", url: "https://harmony.apache.org/" },
+                                    { name: "Apache Xalan", url: "https://xalan.apache.org/" },
+                                    { name: "Apache HttpComponents", url: "https://hc.apache.org/" },
+                                    { name: "Bouncy Castle", url: "https://www.bouncycastle.org/" },
+                                    { name: "OkHttp", url: "https://github.com/square/okhttp" },
+                                    { name: "Netty", url: "https://netty.io/" },
+                                    { name: "OpenSSL", url: "https://www.openssl.org/" },
+                                    { name: "zlib", url: "https://zlib.net/" },
+                                    { name: "SQLite", url: "https://sqlite.org/" },
+                                    { name: "FFmpeg", url: "https://ffmpeg.org/" },
+                                    { name: "ffmpeg_aurora", url: "https://gitflic.ru/project/timosh/ffmpeg_aurora" },
+                                    { name: "libxaac", url: "https://android.googlesource.com/platform/external/libxaac" },
+                                    { name: "stb_vorbis", url: "https://github.com/nothings/stb" },
+                                    { name: "minimp3", url: "https://github.com/lieff/minimp3" },
+                                    { name: "Qt", url: "https://www.qt.io/" },
+                                    { name: "Noto Emoji", url: "https://github.com/googlefonts/noto-emoji" },
+                                    { name: "Mozilla CA certificates", url: "https://curl.se/docs/caextract.html" }
+                                ]
+                                delegate: BackgroundItem {
+                                    objectName: "usedProjectLink"
+                                    width: parent.width
+                                    onClicked: { if (!Qt.openUrlExternally(modelData.url)) settingsLinkError.show(qsTr("Could not open the link.")) }
+                                    Label {
+                                        x: Theme.horizontalPageMargin
+                                        width: parent.width - 2 * x
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: modelData.name
+                                        truncationMode: TruncationMode.Fade
+                                        color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                                    }
                                 }
                             }
-                        }
-                        SectionHeader { text: qsTr("Optional integrations") }
-                        Repeater {
-                            model: [
-                                { name: "Aurora Store", url: "https://gitlab.com/AuroraOSS/AuroraStore" },
-                                { name: "microG", url: "https://github.com/microg/GmsCore" }
-                            ]
-                            delegate: BackgroundItem {
-                                objectName: "optionalProjectLink"
-                                width: parent.width
-                                onClicked: settingsContent.linkError = Qt.openUrlExternally(modelData.url)
-                                    ? "" : qsTr("Could not open the link.")
-                                Label {
-                                    x: Theme.horizontalPageMargin
-                                    width: parent.width - 2 * x
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: modelData.name
-                                    color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                            SectionHeader { text: qsTr("Optional integrations") }
+                            Repeater {
+                                model: [
+                                    { name: "Aurora Store", url: "https://gitlab.com/AuroraOSS/AuroraStore" },
+                                    { name: "microG", url: "https://github.com/microg/GmsCore" }
+                                ]
+                                delegate: BackgroundItem {
+                                    objectName: "optionalProjectLink"
+                                    width: parent.width
+                                    onClicked: { if (!Qt.openUrlExternally(modelData.url)) settingsLinkError.show(qsTr("Could not open the link.")) }
+                                    Label {
+                                        x: Theme.horizontalPageMargin
+                                        width: parent.width - 2 * x
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: modelData.name
+                                        color: parent.highlighted ? palette.highlightColor : palette.primaryColor
+                                    }
                                 }
                             }
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: settingsContent.linkError.length > 0
-                            text: settingsContent.linkError
-                            wrapMode: Text.Wrap
-                            color: palette.highlightColor
-                        }
-                        Label {
-                            x: Theme.horizontalPageMargin
-                            width: parent.width - 2 * x
-                            visible: probe.runtimeSettingsError.length > 0
-                            text: probe.runtimeSettingsError
-                            textFormat: Text.PlainText
-                            color: palette.highlightColor
-                            wrapMode: Text.Wrap
+                            ErrorNotice {
+                                id: settingsLinkError
+                                objectName: "settingsLinkError"
+                            }
+                            ErrorNotice {
+                                objectName: "runtimeSettingsError"
+                                text: probe.runtimeSettingsError
+                            }
                         }
                     }
                 }
             }
 
-            Rectangle {
-                objectName: "navigationBackground"
-                anchors.fill: navigation
-                color: window.palette.overlayBackgroundColor
-            }
-            Row {
-                id: navigation
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: Theme.itemSizeLarge
-                Repeater {
-                    model: [
-                        { "title": qsTr("Library"), "icon": "icon-m-file-apk" },
-                        { "title": qsTr("Log"), "icon": "icon-m-document" },
-                        { "title": qsTr("Settings"), "icon": "icon-m-setting" }
-                    ]
-                    BackgroundItem {
-                        width: navigation.width / 3
-                        height: navigation.height
-                        onClicked: {
-                            launcher.section = index
-                            scroll.contentY = 0
-                        }
-                        Column {
-                            anchors.centerIn: parent
-                            spacing: Theme.paddingSmall
-                            Icon {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                source: "image://theme/" + modelData.icon
-                                opacity: launcher.section === index ? 1 : 0.6
-                            }
-                            Label {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: modelData.title
-                                font.pixelSize: Theme.fontSizeExtraSmall
-                                color: launcher.section === index ? palette.highlightColor : palette.secondaryColor
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

@@ -41,6 +41,10 @@ void mg_java_gfx_set_present_part(void (*fn)(const i32 part[4]));
 /* Apply pending surface placements immediately before a direct scene submission. */
 void mg_java_gfx_set_scene_present_prepare(void (*fn)(void));
 void mg_java_gfx_take_scene_record_timing(u64 *nanos, u64 *count);
+/* Applied surface revision, captured on the Java thread and read by the host
+ * only while its frame presentation callback is executing. Zero is unknown. */
+void mg_java_gfx_set_surface_sequence(u64 sequence);
+u64 mg_java_gfx_presented_surface_sequence(void);
 /* Raw, bounded slow-frame samples; normally drained by RenderThread. No formatting or allocation.
    A background host consumer can also drain these when frames run synchronously. dropped is cumulative. */
 bool mg_java_gfx_take_frame_probe(mg_gfx_frame_sample *sample, u64 *dropped);

@@ -1,4 +1,5 @@
 #include "../aurora/shared_microg_client.h"
+#include "../aurora/shared_microg_apk_metadata.h"
 extern "C" {
 #include "../core/src/drivers/mg_java.h"
 #include "../core/src/apk/mg_apk.h"
@@ -87,7 +88,9 @@ int main(int argc, char **argv)
     mg_apk_info_free(&info);
     SharedMicrogClientChannel channel;
     QString error;
-    if (!channel.openClient(package, &error)) {
+    const QByteArray metadata = readSharedMicrogApkMetadata(
+        QString::fromLocal8Bit(argv[1]), package, &error);
+    if (metadata.isEmpty() || !channel.openClientWithMetadata(package, metadata, &error)) {
         std::fprintf(stderr, "SharedMicrogStartup: channel open failed: %s\n", qPrintable(error));
         return 1;
     }

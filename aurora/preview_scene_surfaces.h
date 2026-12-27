@@ -7,6 +7,29 @@
 
 namespace PreviewSceneSurfaces {
 
+inline bool orientationTracked(const QVector<PreviewGpuState::SceneLayer> &layers,
+                               int width, int height)
+{
+    const QRect viewport(0, 0, width, height);
+    for (const PreviewGpuState::SceneLayer &layer : layers) {
+        if (layer.rect.intersects(viewport) && layer.frame && layer.opaqueFrame &&
+            !layer.surfaceSequence) return false;
+    }
+    return true;
+}
+
+inline bool orientationReady(const QVector<PreviewGpuState::SceneLayer> &layers,
+                             int width, int height, quint64 sequence)
+{
+    if (!sequence) return false;
+    const QRect viewport(0, 0, width, height);
+    for (const PreviewGpuState::SceneLayer &layer : layers) {
+        if (!layer.rect.intersects(viewport)) continue;
+        if (!layer.frame || !layer.opaqueFrame || layer.surfaceSequence != sequence) return false;
+    }
+    return true;
+}
+
 inline QPainterPath clipPath(const PreviewSceneCommand &command)
 {
     QPainterPath bounds;

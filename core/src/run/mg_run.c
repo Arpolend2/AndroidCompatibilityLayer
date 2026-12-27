@@ -106,6 +106,16 @@ void mg_run_set_surface(int width, int height, int density_dpi, int rotation)
     if (g_active && g_driver && g_driver->resize) g_driver->resize();
 }
 
+bool mg_run_request_surface_frame(void)
+{
+    if (!g_active || !g_driver) return false;
+    mg_lock_acquire(&g_surface_lock);
+    g_surface.seq++;
+    mg_lock_release(&g_surface_lock);
+    if (g_driver->resize) g_driver->resize();
+    return true;
+}
+
 void mg_run_orientation_requested(int requested)
 {
     const megler_display_host *d = &g_config.display;

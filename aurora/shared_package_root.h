@@ -21,9 +21,10 @@ inline bool validPackageId(const std::string &id)
 
 inline std::string forPackage(const std::string &id, const std::string &appRoot,
                               const std::string &commonRoot, std::string *error,
-                              std::istream *mountInfo = nullptr)
+                              std::istream *mountInfo = nullptr, std::string *certificateId = nullptr)
 {
     if (error) error->clear();
+    if (certificateId) certificateId->clear();
     const auto fail = [error](const char *message) -> std::string {
         if (error) *error = message;
         return {};
@@ -80,11 +81,13 @@ inline std::string forPackage(const std::string &id, const std::string &appRoot,
             }
         }
     }
+    if (certificateId) *certificateId = certificate;
     return (projected ? commonRoot : certificateRoot) + "/appmanager";
 }
 
-inline std::string current(std::string *error)
+inline std::string current(std::string *error, std::string *certificateId = nullptr)
 {
+    if (certificateId) certificateId->clear();
     char executable[4096];
     const ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable));
     if (length <= 0 || static_cast<size_t>(length) == sizeof(executable)) {
@@ -96,7 +99,7 @@ inline std::string current(std::string *error)
     const std::string id = slash == std::string::npos ? path : path.substr(slash + 1);
     std::ifstream mountInfo("/proc/self/mountinfo");
     return forPackage(id, "/opt/app", "/usr/share/common/ru.androidcompatibilitylayer",
-                      error, mountInfo ? &mountInfo : nullptr);
+                      error, mountInfo ? &mountInfo : nullptr, certificateId);
 }
 
 }

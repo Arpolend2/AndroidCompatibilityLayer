@@ -2,6 +2,7 @@
 
 #include "../core/src/apk/mg_apk.h"
 #include "external_apk_path.h"
+#include "shared_microg_module.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -21,6 +22,14 @@ bool fail(QString *error, const QString &message)
 {
     if (error) *error = message;
     return false;
+}
+
+bool supportedMicrog(const QByteArray &path, mg_apk_info *info)
+{
+    return mg_apk_read_info(path.constData(), info) &&
+        QByteArray(info->package) == "com.google.android.gms" &&
+        !info->split[0] && !info->config_for_split[0] && !info->feature_split &&
+        !info->split_required && !info->required_split_types[0] && mg_apk_is_microg(path.constData());
 }
 }
 
@@ -85,6 +94,13 @@ MicrogInstall::MicrogInstall(const QString &destination, QObject *parent)
     connect(&m_timeout, &QTimer::timeout, this, [this]() {
         finish(false, tr("The microG download timed out."));
     });
+}
+
+bool MicrogInstall::setDestination(const QString &destination)
+{
+    if (m_busy || destination.isEmpty()) return false;
+    m_destination = destination;
+    return true;
 }
 
 bool MicrogInstall::start(const QString &localPath, const std::function<bool()> &canPublish, QString *error)
@@ -185,10 +201,35 @@ void MicrogInstall::replyFinished()
             finish(false, error);
             return;
         }
-        beginPayload();
+        if (!useInstalledRelease()) beginPayload();
     } else {
         publish();
     }
+}
+
+bool MicrogInstall::useInstalledRelease()
+{
+    const QFileInfo target(m_destination);
+    if (target.isSymLink() || !target.isFile() || target.size() != m_release.size) return false;
+
+    emit validatingDownload();
+    QFile installed(m_destination);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!installed.open(QIODevice::ReadOnly) || installed.size() != m_release.size ||
+        !hash.addData(&installed) || hash.result() != m_release.sha256)
+        return false;
+
+    const QByteArray existing = QByteArray("/proc/self/fd/") + QByteArray::number(installed.handle());
+    mg_apk_info info = {};
+    if (!supportedMicrog(existing, &info)) {
+        finish(false, tr("The release APK is not a supported standalone microG package."));
+    } else if (!m_canPublish()) {
+        finish(false, tr("Close all Android apps before updating microG."));
+    } else {
+        qInfo("microG: verified the installed APK against the official release; no replacement needed.");
+        saveInstallation(m_release.sha256);
+    }
+    return true;
 }
 
 void MicrogInstall::beginPayload()
@@ -265,10 +306,7 @@ void MicrogInstall::publish()
     }
     const QByteArray staged = QByteArray("/proc/self/fd/") + QByteArray::number(m_output->handle());
     mg_apk_info info = {};
-    if (!mg_apk_read_info(staged.constData(), &info) ||
-        QByteArray(info.package) != "com.google.android.gms" ||
-        info.split[0] || info.config_for_split[0] || info.feature_split || info.split_required ||
-        info.required_split_types[0] || !mg_apk_is_microg(staged.constData())) {
+    if (!supportedMicrog(staged, &info)) {
         finish(false, tr("The release APK is not a supported standalone microG package."));
         return;
     }
@@ -299,11 +337,17 @@ void MicrogInstall::publish()
         finish(false, tr("Cannot install the microG APK: %1").arg(m_output->errorString()));
         return;
     }
+    saveInstallation(digest);
+}
+
+void MicrogInstall::saveInstallation(const QByteArray &digest)
+{
     QSettings settings;
     settings.setValue(QStringLiteral("googleServices/managedSha256"), digest.toHex());
+    settings.setValue(QStringLiteral("googleServices/gmsApkPath"), m_destination);
     settings.sync();
     if (settings.status() != QSettings::NoError) {
-        finish(false, tr("microG was installed, but its update record could not be saved."));
+        finish(false, tr("microG was installed, but its update record or path could not be saved."));
         return;
     }
     finish(true, tr("microG installed. Compatibility is not guaranteed."));

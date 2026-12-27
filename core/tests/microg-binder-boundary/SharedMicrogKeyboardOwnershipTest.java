@@ -95,7 +95,12 @@ public final class SharedMicrogKeyboardOwnershipTest {
         scheduled.setAccessible(true);
         scheduled.setBoolean(null, true);
         window((Activity) current.getContext(), 2);
-        SharedMicrogWorker.dismissUi(11, 2);
+        SharedMicrogWorker.closeUiIfCurrent(11, 1);
+        SharedMicrogWorker.closeUiIfCurrent(12, 2);
+        check(SharedMicrogWorker.frameChannel() == 11 &&
+              !((Activity) current.getContext()).isDestroyed(),
+            "stale close requests cannot cancel the current sign-in");
+        SharedMicrogWorker.closeUiIfCurrent(11, 2);
         check(((Activity) current.getContext()).isDestroyed(), "dismiss destroys the current activity");
         check(ViewRoot.roots().isEmpty(), "dismiss removes the activity and secondary windows");
         check(SharedMicrogWorker.frameChannel() == 0, "reservation is released after window removal");

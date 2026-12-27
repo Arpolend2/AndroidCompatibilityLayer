@@ -55,6 +55,10 @@ int main()
     std::string error;
     check(first.capture(root, apk, "app.apk", 100, &error), "capture");
     check(second.capture(root, apk, "app.apk", 100, &error), "parallel snapshot");
+    std::atomic<bool> canceled{true};
+    InstallRequestSnapshot stopped;
+    check(!stopped.capture(root, apk, "app.apk", 100, &error, false, &canceled) &&
+          stopped.path().empty(), "canceled snapshot stops without publishing data");
     QFile qtSnapshot(QString::fromStdString(first.path()));
     check(qtSnapshot.open(QIODevice::ReadOnly) && qtSnapshot.readAll() == QByteArray("first"),
           "Qt can read snapshot");

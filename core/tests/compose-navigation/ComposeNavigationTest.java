@@ -25,6 +25,16 @@ public final class ComposeNavigationTest {
 
     public static void main(String[] args) throws Exception {
         testDiscovery();
+        if (args.length != 0 && args[0].equals("store-root")) {
+            testStoreRoot();
+            System.out.println("Store root detection tests passed");
+            return;
+        }
+        if (args.length != 0 && args[0].equals("microg-root")) {
+            testMicrogRoot();
+            System.out.println("microG root detection tests passed");
+            return;
+        }
         if (args.length != 0 && args[0].equals("failure")) {
             Hooks.failClass = NavBackStack.class;
             ComposeNavigation.install(ComposeNavigationTest.class.getClassLoader());
@@ -137,6 +147,55 @@ public final class ComposeNavigationTest {
         controller.replace(Arrays.asList(home));
         ComposeNavigation.beforeFrame(activity);
         expect();
+    }
+
+    private static void testStoreRoot() throws Exception {
+        Native.currentPackage = "com.aurora.store";
+        installAdapter("installNavigation3");
+        NavBackStack.Backing backing = new NavBackStack.Backing();
+        backing.add(new com.aurora.store.compose.navigation.Screen.Main());
+        NavBackStack stack = new NavBackStack(backing);
+        register(NavBackStack.class, stack, backing);
+        Activity activity = new Activity();
+        ComposeNavigation.beforeFrame(activity);
+        require(Native.backRootState == 2, "Store Main is a confirmed root");
+        backing.add(new com.aurora.store.compose.navigation.Screen.Details());
+        ComposeNavigation.beforeFrame(activity);
+        require(Native.backRootState == 1, "known Store destination above Main is not root");
+        backing.clear();
+        backing.add(new Object());
+        ComposeNavigation.beforeFrame(activity);
+        require(Native.backRootState == 0, "unknown single Store entry is not classified");
+    }
+
+    private static void testMicrogRoot() throws Exception {
+        Native.currentPackage = "com.google.android.gms";
+        installAdapter("installNavigation2");
+        Context context = new Context();
+        NavController controller = new NavController(context);
+        register(NavController.class, controller, context);
+        controller.replace(Arrays.asList(new Object()));
+        controller.setCurrentDestination(new Destination("org.microg.gms.ui.SettingsFragment"));
+        ComposeNavigation.beforeFrame(new Activity());
+        require(Native.backRootState == 2, "microG SettingsFragment is a confirmed root");
+        controller.setCurrentDestination(new Destination("org.microg.gms.ui.OtherFragment"));
+        ComposeNavigation.beforeFrame(new Activity());
+        require(Native.backRootState == 1, "known microG destination is not root");
+        controller.setCurrentDestination(null);
+        ComposeNavigation.beforeFrame(new Activity());
+        require(Native.backRootState == 0, "missing microG destination remains unknown");
+    }
+
+    public static final class Destination {
+        private final String className;
+        Destination(String className) { this.className = className; }
+        public String getClassName() { return className; }
+    }
+
+    private static void installAdapter(String name) throws Exception {
+        Method method = ComposeNavigation.class.getDeclaredMethod(name, ClassLoader.class);
+        method.setAccessible(true);
+        method.invoke(null, ComposeNavigationTest.class.getClassLoader());
     }
 
     private static void testTracker() {

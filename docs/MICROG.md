@@ -24,7 +24,14 @@ stopped and live cross-client provider state remain unfinished. A successful Goo
 verdict is not established. Opt-in compatibility profiles, synthetic error
 callbacks and external-keybox attestation are described in the progress report.
 
-On Aurora, select **Google services → microG → Choose microG Companion APK**
+On Aurora, ACL uses the shared `microg/GmsCore.apk` if no APK is selected or the
+selected file is gone. It does not look for a bundled GmsCore. The online
+installer can reuse the shared APK when its size and SHA-256 match the current
+official release. It restores the selected
+APK path and update record without downloading or replacing the APK or changing
+account data. A different APK without a valid update record is not replaced.
+
+To import microG Companion, select **Google services → microG → Choose microG Companion APK**
 to import a trusted, single-APK `com.android.vending` release. ACL checks the
 package name and split requirements; this is not publisher verification. The
 manager keeps a separate copy beside the shared GmsCore APK. **Remove imported
@@ -197,10 +204,9 @@ implementation remains; it is still a shared file and must not be mounted as a
 way to provide worker credentials. The shared worker now uses the manager's
 existing microG settings data root (`services/data`), so its
 `/data/megler-services` mount and account database are shared with the settings
-preview too. To
-avoid concurrent access, the manager refuses to open settings while app
-channels are active, blocks new channels, stops the worker for the preview,
-then resumes it after the preview process exits. Existing data in the older
+screen too. Settings open in the existing worker. Returning from the manager
+page closes the matching worker UI session without stopping the worker.
+Existing data in the older
 `services/shared-microg-worker` worker root is not automatically merged.
 Failed account-file writes do not publish or report the attempted change.
 
@@ -254,8 +260,17 @@ screen.
 The worker's Android WebView requests now use the existing native UI host over
 the generation-bound manager socket. The manager reuses
 `AndroidWebViewHost.qml` and `NativeSceneWebView.qml` for open, update, close,
-profile and JavaScript bridge requests. JavaScript calls return through the
-same worker channel while its control loop remains responsive. The WebView item
+profile and JavaScript bridge requests. The manager-owned sign-in page routes
+touches inside the native browser directly through Aurora's `TouchInput`.
+Only resumed Android WebViews are visible and have a keyboard extension on
+that page. Detached WebViews may still load pages without covering the form
+or handling input. Only the focused WebView editor requests the system keyboard.
+The sign-in page shrinks around the keyboard, but removes that inset from
+the Android display calculation so opening the keyboard does not recreate
+`LoginActivity`. Real orientation changes still reach the worker.
+Ordinary Android previews still give Android the first hit-test. JavaScript
+calls return through the same worker channel while its control loop remains
+responsive. The WebView item
 is attached only when the accelerated-rendering check passes; the worker reads
 the runtime's actual engine version for Android's User-Agent without
 initializing the legacy Chromium browser path. WebView control payloads are
@@ -1855,17 +1870,15 @@ APK's signature or certificate trust. This is intentional: an APK that claims a
 Google package name can supply an untrusted certificate and may consequently be
 accepted by microG as that package. This is not APK attestation and does not
 grant other Android permissions or bypass unrelated framework checks.
-The earlier `OpenClientChannelWithApk` path method remains available to old clients when the
-manager can read the exact supplied APK. Old standalone binaries that use that
-method must be rebuilt to use metadata transport when their APK is inaccessible
-to the manager; the manager never substitutes the library's possibly different
-APK or silently drops metadata on a path error.
+Older standalone binaries using path-based or metadata-free client channel
+methods must be rebuilt to use metadata transport.
 
-The manager validates the selected standalone microG APK and atomically publishes
-an ordinary copy at `microg/GmsCore.apk` under the organization common directory.
-It compares contents before replacing the copy, including when an already
-installed microG is first selected. The worker opens the installed APK; clients
-open the common copy directly and mount it read-only. No APK is sent over D-Bus.
+The manager prepares the selected microG APK asynchronously and atomically publishes
+the managed APK at `microg/GmsCore.apk` under the organization common directory.
+The worker and standalone clients use this same path; clients mount it read-only.
+The old manager-owned `services/GmsCore.apk` is not migrated or removed.
+Other user-selected source files are retained.
+No APK is sent over D-Bus.
 The common directory is shared and the copy is not immutable: another process
 with write access may replace or modify it, and this mechanism does not attest
 the APK publisher or guarantee that the worker and client see identical bytes.

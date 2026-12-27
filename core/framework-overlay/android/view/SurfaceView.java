@@ -108,6 +108,8 @@ public class SurfaceView extends View {
     }
     /** What onDraw draws by: mGL as the view's own thread last took it (meglerSetGL). */
     private boolean mGLHole;
+    private long mScreenSequence;
+    protected void meglerScreenSequenceChanged(long sequence) {}
     public void setZOrderOnTop(boolean onTop) { meglerSubLayer(onTop ? 1 : -2); }
     public void setZOrderMediaOverlay(boolean o) { meglerSubLayer(o ? -1 : -2); }
     public boolean isZOrderedOnTop() { return mSubLayer > 0; }
@@ -302,6 +304,16 @@ public class SurfaceView extends View {
         // nothing has drawn yet -- a GLSurfaceView whose renderer never started, a software one before its first frame -- is no
         // hole, as on Android: the views behind it are seen. One on top of the window makes no hole: its frame is over the views.
         if (mGLHole) {
+            int width = mFixed ? mFixedW : getWidth(), height = mFixed ? mFixedH : getHeight();
+            if (mCreated && width == mSurfaceW && height == mSurfaceH) {
+                long sequence = megler.Screen.appliedSurfaceSequence();
+                if (sequence != mScreenSequence) {
+                    mScreenSequence = sequence;
+                    meglerScreenSequenceChanged(sequence);
+                }
+            } else {
+                invalidate();
+            }
             if (mSubLayer < 0) c.drawRect(0, 0, getWidth(), getHeight(), mClear);
             // And the core is told where it is, as this picture of the views has it, and how: the frame goes there.
             getLocationOnScreen(mPlace);

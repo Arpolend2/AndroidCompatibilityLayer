@@ -4,6 +4,7 @@ Item {
     id: parking
     visible: false
     property var host
+    property bool directTouchInput: false
     property var browsers: ({})
     property var factory: null
 

@@ -1,5 +1,7 @@
+import ctypes
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -75,6 +77,35 @@ class SplitRuntimeDebugTests(unittest.TestCase):
         self.assertIn("Could not strip runtime debug symbols", result.stderr)
         self.assertEqual(self.output.read_bytes(), b"existing output")
 
+    def test_shared_webview_bridge_load_and_failures(self):
+        source_dir = SCRIPT.parents[2] / "aurora"
+        fixture = self.root / "bridge.cpp"
+        probe = self.root / "bridge-probe.cpp"
+        good = self.root / "bridge.so"
+        bad = self.root / "missing-entry.so"
+        fixture.write_text('extern "C" int acl_webview_bridge_abi1() { return 42; }\n')
+        subprocess.run(["g++", "-shared", "-fPIC", str(fixture), "-o", str(good)], check=True)
+        good.chmod(0o644)
+        fixture.write_text('extern "C" int unrelated() { return 0; }\n')
+        subprocess.run(["g++", "-shared", "-fPIC", str(fixture), "-o", str(bad)], check=True)
+        probe.write_text(
+            '#include "native_runtime_load.h"\n'
+            '#include <dlfcn.h>\n#include <iostream>\n'
+            'int main(int argc, char **argv) { '
+            'auto result = loadNativeWebViewBridge(argv[1]); '
+            'if (!result.entry) { std::cerr << result.error; return 1; } '
+            'auto f = reinterpret_cast<int (*)()>(result.entry); '
+            'return f() == 42 && dlsym(RTLD_DEFAULT, "acl_webview_bridge_abi1") ? 0 : 2; }\n'
+        )
+        subprocess.run(["g++", "-std=c++11", "-I", str(source_dir), str(probe),
+                        str(source_dir / "native_runtime_load.cpp"), "-ldl", "-o", str(self.binary)],
+                       check=True)
+        subprocess.run([str(self.binary), str(good)], check=True)
+        for path, error in ((bad, "entry is unavailable"), (self.root / "absent.so", "could not be loaded")):
+            result = subprocess.run([str(self.binary), str(path)], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+
     def test_cmake_build_and_install_use_split_payload(self):
         project = (SCRIPT.parents[2] / "CMakeLists.txt").read_text()
         start = project.index('set_target_properties(${APP_ID} acl-runtime PROPERTIES AUTOMOC OFF)')
@@ -106,6 +137,8 @@ class SplitRuntimeDebugTests(unittest.TestCase):
             "set_target_properties(acl_ffmpeg8 PROPERTIES POSITION_INDEPENDENT_CODE ON)\n"
             "add_custom_target(android_compatibility_layer_translations)\n"
             "add_executable(acl-runtime fixture.c)\n"
+            "add_executable(acl-webview-runtime fixture.c)\n"
+            "add_library(acl-webview-bridge SHARED helper.c)\n"
             "add_executable(${APP_ID} fixture.c)\n"
             + project[start:end]
             + project[install_start:install_end]
@@ -119,13 +152,20 @@ class SplitRuntimeDebugTests(unittest.TestCase):
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        env=dict(os.environ, DESTDIR=str(stage)))
         installed = stage / "usr" / "share" / "fixture" / "fixture.runtime"
+        webview_installed = stage / "usr" / "share" / "fixture" / "fixture.webview-runtime"
         library = stage / "usr" / "share" / "common" / "ru.androidcompatibilitylayer" / "appmanager" / "native" / "libacl-runtime-abi1.so"
+        bridge = library.parent / "libacl-webview-bridge.so"
         self.assertTrue(library.is_file())
+        self.assertEqual(bridge.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(ctypes.CDLL(str(bridge)).helper(), 3)
         sections = subprocess.check_output(["readelf", "-SW", str(installed)], text=True)
         self.assertIn(".gnu_debuglink", sections)
         self.assertNotIn(".debug_info", sections)
+        webview_sections = subprocess.check_output(["readelf", "-SW", str(webview_installed)], text=True)
+        self.assertIn(".gnu_debuglink", webview_sections)
+        self.assertNotIn(".debug_info", webview_sections)
         debug_files = list((build / "debug-symbols").glob("*.debug"))
-        self.assertEqual(len(debug_files), 2)
+        self.assertEqual(len(debug_files), 3)
         for debug_file in debug_files:
             self.assertIn(".debug_info", subprocess.check_output(
                 ["readelf", "-SW", str(debug_file)], text=True, stderr=subprocess.DEVNULL))
@@ -156,6 +196,46 @@ class SplitRuntimeDebugTests(unittest.TestCase):
                     ["readelf", "-h", str(executable)], text=True))
                 self.assertNotIn("[libacl-runtime-abi1.so]", subprocess.check_output(
                     ["readelf", "-d", str(executable)], text=True))
+
+    def test_rpm_filters_only_private_library_provides(self):
+        spec = (SCRIPT.parents[2] / "rpm" / "ru.androidcompatibilitylayer.appmanager.spec").read_text()
+        pattern = next(line.split(None, 2)[2] for line in spec.splitlines()
+                       if line.startswith("%global __provides_exclude "))
+        for provide in ("libacl-webview-bridge-abi1.so()(64bit)", "libacl-runtime-abi3.so()(64bit)",
+                        "libavcodec-acl.so.62()(64bit)"):
+            self.assertRegex(provide, pattern)
+        for provide in ("libaurorawebview.so()(64bit)", "libacl-webview-bridge-abi2.so()(64bit)"):
+            self.assertIsNone(re.search(pattern, provide))
+
+    @unittest.skipUnless(shutil.which("rpmbuild") and shutil.which("rpm"), "RPM build tools required")
+    def test_rpm_dependency_generator_excludes_webview_bridge(self):
+        project_spec = (SCRIPT.parents[2] / "rpm" / "ru.androidcompatibilitylayer.appmanager.spec").read_text()
+        macro = next(line for line in project_spec.splitlines()
+                     if line.startswith("%global __provides_exclude "))
+        for directory in ("BUILD", "BUILDROOT", "RPMS", "SOURCES", "SPECS", "SRPMS"):
+            (self.root / directory).mkdir()
+        for version in (1, 2):
+            name = "libacl-webview-bridge-abi%d.so" % version
+            subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname," + name,
+                            "-x", "c", "-", "-o", str(self.root / "SOURCES" / name)],
+                           input="int fixture(void) { return 1; }\n", text=True, check=True)
+        spec = self.root / "SPECS" / "fixture.spec"
+        spec.write_text(
+            macro + "\n"
+            "Name: acl-bridge-fixture\nVersion: 1\nRelease: 1\n"
+            "Summary: RPM dependency fixture\nLicense: MIT\n"
+            "%description\nRPM dependency fixture\n"
+            "%install\n"
+            "mkdir -p %{buildroot}%{_datadir}/acl-fixture\n"
+            "install -m 644 %{_sourcedir}/libacl-webview-bridge-abi*.so %{buildroot}%{_datadir}/acl-fixture/\n"
+            "%files\n%{_datadir}/acl-fixture\n"
+        )
+        subprocess.run(["rpmbuild", "--define", "_topdir " + str(self.root), "-bb", str(spec)],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        package = next((self.root / "RPMS").rglob("*.rpm"))
+        provides = subprocess.check_output(["rpm", "-qp", "--provides", str(package)], text=True)
+        self.assertNotIn("libacl-webview-bridge-abi1.so", provides)
+        self.assertIn("libacl-webview-bridge-abi2.so", provides)
 
     def test_webview_hook_is_shared_between_launcher_and_library(self):
         header_dir = SCRIPT.parents[2] / "aurora"

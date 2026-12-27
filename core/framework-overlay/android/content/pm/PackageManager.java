@@ -622,12 +622,19 @@ public class PackageManager {
     public List<PackageInfo> getInstalledPackages(int flags) {
         ArrayList<PackageInfo> l = new ArrayList<>();
         try { l.add(getPackageInfo(megler.Native.packageName(), flags)); } catch (NameNotFoundException e) {}
+        String gms = megler.GooglePackages.GMS;
+        if (!mine(gms) && megler.MicroG.installed()) {
+            try { l.add(getPackageInfo(gms, flags)); } catch (NameNotFoundException e) {
+                android.util.Log.w("Megler", "Cannot list installed Google services", e);
+            }
+        }
         if (megler.VendingCompanion.mounted(megler.GooglePackages.VENDING)) {
             try { l.add(megler.VendingCompanion.packageInfo(flags)); }
             catch (NameNotFoundException e) { android.util.Log.w("Megler", "Cannot list Companion", e); }
         }
         for (megler.PhoneApps.App a : megler.PhoneApps.all())
-            if (!megler.VendingCompanion.mounted(a.packageName)) l.add(megler.PhoneApps.packageInfo(a, flags));
+            if (!megler.VendingCompanion.mounted(a.packageName) && !gms.equals(a.packageName))
+                l.add(megler.PhoneApps.packageInfo(a, flags));
         return l;
     }
     public List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) { return getInstalledPackages((int) flags.getValue()); }
@@ -635,12 +642,19 @@ public class PackageManager {
     public List<ApplicationInfo> getInstalledApplications(int flags) {
         ArrayList<ApplicationInfo> l = new ArrayList<>();
         l.add(ApplicationInfo.self());
+        String gms = megler.GooglePackages.GMS;
+        if (!mine(gms) && megler.MicroG.installed()) {
+            try { l.add(getApplicationInfo(gms, flags)); } catch (NameNotFoundException e) {
+                android.util.Log.w("Megler", "Cannot list installed Google services", e);
+            }
+        }
         if (megler.VendingCompanion.mounted(megler.GooglePackages.VENDING)) {
             try { l.add(megler.VendingCompanion.applicationInfo(flags)); }
             catch (NameNotFoundException e) { android.util.Log.w("Megler", "Cannot list Companion", e); }
         }
         for (megler.PhoneApps.App a : megler.PhoneApps.all())
-            if (!megler.VendingCompanion.mounted(a.packageName)) l.add(megler.PhoneApps.applicationInfo(a));
+            if (!megler.VendingCompanion.mounted(a.packageName) && !gms.equals(a.packageName))
+                l.add(megler.PhoneApps.applicationInfo(a));
         return l;
     }
     /*
@@ -1380,7 +1394,9 @@ public class PackageManager {
     public int[] getPackageGids(java.lang.String p0) { return null; }
     public int[] getPackageGids(java.lang.String p0, int p1) { return null; }
     public int[] getPackageGids(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return null; }
-    public android.content.pm.PackageInfo getPackageInfo(android.content.pm.VersionedPackage p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return null; }
+    public android.content.pm.PackageInfo getPackageInfo(android.content.pm.VersionedPackage p0, android.content.pm.PackageManager.PackageInfoFlags p1) throws NameNotFoundException {
+        return getPackageInfo(p0, (int) p1.getValue());
+    }
     public android.content.pm.PackageInfo getPackageInfoAsUser(java.lang.String p0, int p1, int p2) throws NameNotFoundException {
         return getPackageInfo(p0, p1);
     }

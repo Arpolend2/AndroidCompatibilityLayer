@@ -82,6 +82,7 @@ bool PreviewSessions::start(const QString &key, const QString &androidRoot, cons
         emit logChanged(session->instance, session->key, session->log.text());
     });
     connect(&session->install, &InstallRequestCoordinator::installed, this, &PreviewSessions::installed);
+    connect(&session->install, &InstallRequestCoordinator::versionBlocked, this, &PreviewSessions::versionBlocked);
     connect(&session->activation, &PreviewActivationServer::completed, this,
             [this, session](bool activated, const QString &error) {
         emit activationFinished(session->instance, session->key, activated, error);

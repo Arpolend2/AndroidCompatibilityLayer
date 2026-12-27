@@ -1,6 +1,7 @@
 #include "standalone_background.h"
 #include "standalone_background_finish.h"
 #include "standalone_paths.h"
+#include "app_storage_lock.h"
 #include "shared_runtime.h"
 #include "shared_microg_client.h"
 #include "shared_microg_apk_metadata.h"
@@ -106,18 +107,22 @@ int runStandaloneBackground(int argc, char **argv)
     app.setApplicationName(id.mid(prefix.size()));
     QString error;
     StandalonePaths paths;
+    const QString sharedRoot = Aurora::Application::organizationFilesDir(false).path();
+    if (sharedRoot.isEmpty()) {
+        qWarning("ACL background: company shared storage unavailable");
+        return 1;
+    }
     if (!standalonePaths(id, QFileInfo(app.applicationFilePath()).fileName(),
             QFileInfo(Aurora::Application::pathTo(QStringLiteral("standalone.json")).toLocalFile()).absolutePath(),
             QStandardPaths::writableLocation(QStandardPaths::AppDataLocation), &paths, &error,
-            SharedRuntime::root())) {
+            SharedRuntime::root(), nullptr, QDir(sharedRoot).filePath(QStringLiteral("apps")))) {
         qWarning("ACL background: standalone setup failed: %s", qPrintable(error));
         return 1;
     }
     app.setApplicationDisplayName(paths.displayName);
     if (!ErrorLog::initialize(paths.displayName, &error))
         qWarning("ACL background: error log unavailable: %s", qPrintable(error));
-    const QString sharedRoot = Aurora::Application::organizationFilesDir(false).path();
-    if (paths.standaloneSnapshots && !ErrorLog::startStandaloneSnapshots(sharedRoot, id, &error))
+    if (!ErrorLog::startStandaloneSnapshots(sharedRoot, id, &error))
         qWarning("ACL background: snapshots unavailable: %s", qPrintable(error));
     if (!QDir().mkpath(QFileInfo(paths.lock).absolutePath())) {
         qWarning("ACL background: app data directory unavailable");
@@ -129,6 +134,10 @@ int runStandaloneBackground(int argc, char **argv)
         qWarning("ACL background: task deferred; app data locked, pending retained");
         return 1;
     }
+    if (appStorageHasPendingUpdate(QFileInfo(QFileInfo(paths.apk).absolutePath()).dir().absolutePath())) {
+        qWarning("ACL background: task deferred; app update is unfinished");
+        return 1;
+    }
     const QRawFont font = QRawFont::fromFont(QFont());
     if (!font.isValid() || font.pathForGlyph(font.glyphIndexesForString(QStringLiteral("I")).value(0)).isEmpty()) {
         qWarning("ACL background: no usable system font");
@@ -137,10 +146,12 @@ int runStandaloneBackground(int argc, char **argv)
     Delivery delivery{&app, paths.deniedPermissions};
     delivery.denied << QStringLiteral("camera") << QStringLiteral("microphone");
     const QByteArray data = paths.data.toUtf8(), root = paths.androidRoot.toUtf8(), apk = paths.apk.toUtf8();
+    const QByteArray storage = sharedRoot.toUtf8();
     const QByteArray splits = paths.splits.toUtf8();
     const QByteArray locale = paths.locale.toUtf8();
     megler_config config = {};
     config.data_dir = data.constData();
+    config.storage_dir = storage.constData();
     config.package_dir = root.constData();
     config.log = Delivery::log;
     if (!megler_init(&config)) { qWarning("ACL background: runtime initialization failed"); return 1; }

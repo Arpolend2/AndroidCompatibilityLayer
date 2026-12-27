@@ -26,11 +26,13 @@ const int HeaderSize = 28;
 const int MaxPackageBytes = 255;
 const int MaxInputBytes = 4096;
 const int MaxWebViewBytes = 128 * 1024;
-const int FrameHeaderSize = 56;
+const int FrameHeaderSize = 64;
 const int MaxFrameChunkBytes = 60 * 1024;
 const int MaxFrameBytes = 16 * 1024 * 1024;
+const int MaxSceneBytes = 32 * 1024 * 1024;
 const int StartupTimeoutMs = 15000;
 const int RequestTimeoutMs = 5000;
+const quint64 AccountRequestChannel = 0x7fffffffffffffffULL;
 
 void write32(char *buffer, quint32 value)
 {
@@ -88,11 +90,37 @@ SharedMicrogSupervisor::SharedMicrogSupervisor(QObject *parent)
 {
     m_reaper.setInterval(250);
     connect(&m_reaper, &QTimer::timeout, this, &SharedMicrogSupervisor::reapChild);
+    m_startupTimer.setSingleShot(true);
+    connect(&m_startupTimer, &QTimer::timeout, this, [this]() {
+        qWarning("Shared microG worker startup timed out.");
+        failWorker();
+    });
+    m_settingsRequestTimer.setSingleShot(true);
+    connect(&m_settingsRequestTimer, &QTimer::timeout, this, [this]() {
+        qWarning("Shared microG settings request timed out.");
+        failWorker();
+    });
 #if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
     m_gpuTransport.setFrameHandler([this](AuroraDmaBufFrame &&frame) {
         const quint64 id = frame.id;
         // UI_STARTED is sent before drawing, but its socket may be dispatched after GPU.
         readUnsolicited();
+        if (frame.sceneResource && frame.channel && frame.generation &&
+            frame.generation <= m_lastUiGeneration &&
+            (frame.channel != m_authUiChannel || frame.generation != m_authUiGeneration)) {
+            m_gpuTransport.sendReply(id, true);
+            return;
+        }
+        if (frame.sceneResource && frame.channel == m_authUiChannel && frame.channel &&
+            frame.generation == m_authUiGeneration && id > m_lastGpuFrameId) {
+            QString error;
+            const bool accepted = m_sceneResources.add(std::move(frame), &error);
+            if (accepted) m_lastGpuFrameId = id;
+            else qWarning("Shared microG scene resource rejected: %s", qPrintable(error));
+            if (!m_gpuTransport.sendReply(id, accepted))
+                qWarning("Shared microG scene resource acknowledgement failed.");
+            return;
+        }
         if (frame.probeOnly || !frame.channel || frame.channel != m_authUiChannel ||
             frame.generation != m_authUiGeneration || id <= m_lastGpuFrameId || !m_gpuFrameHandler) {
             m_gpuTransport.sendReply(id, false);
@@ -145,6 +173,10 @@ bool SharedMicrogSupervisor::configure(const QString &program, const QStringList
 bool SharedMicrogSupervisor::start(QString *error)
 {
     if (m_pid > 0 && m_ready && checkChild(true)) return true;
+    if (m_asyncMode) {
+        setError(error, QStringLiteral("The shared microG worker is not ready."));
+        return false;
+    }
     if (hasWaylandSocket()) {
         QString gpuError;
         if (startAttempt(true, &gpuError)) return true;
@@ -154,7 +186,7 @@ bool SharedMicrogSupervisor::start(QString *error)
     return startAttempt(false, error);
 }
 
-bool SharedMicrogSupervisor::startAttempt(bool gpu, QString *error)
+bool SharedMicrogSupervisor::startAttempt(bool gpu, QString *error, bool asynchronous)
 {
     if (!isConfigured()) {
         setError(error, QStringLiteral("The shared microG worker is not configured."));
@@ -267,11 +299,13 @@ bool SharedMicrogSupervisor::startAttempt(bool gpu, QString *error)
         failWorker(!gpu);
         return false;
     }
-    if (!waitForReply(Ready, 0, error, nullptr, nullptr, !gpu)) {
-        failWorker(!gpu);
-        return false;
+    if (!asynchronous) {
+        if (!waitForReply(Ready, 0, error, nullptr, nullptr, !gpu)) {
+            failWorker(!gpu);
+            return false;
+        }
+        m_ready = true;
     }
-    m_ready = true;
     if (m_socketNotifier) delete m_socketNotifier;
     m_socketNotifier = new QSocketNotifier(m_controlFd, QSocketNotifier::Read, this);
     connect(m_socketNotifier, &QSocketNotifier::activated, this,
@@ -280,7 +314,41 @@ bool SharedMicrogSupervisor::startAttempt(bool gpu, QString *error)
     connect(m_frameNotifier, &QSocketNotifier::activated, this,
             [this](int) { readFrames(); });
     m_reaper.start();
+    if (asynchronous) {
+        m_starting = true;
+        m_startingGpu = gpu;
+        m_startupTimer.start(StartupTimeoutMs);
+    }
     return true;
+}
+
+bool SharedMicrogSupervisor::startRetainedAsync(QString *error)
+{
+    m_retainWithoutClients = true;
+    return startAsync(error);
+}
+
+bool SharedMicrogSupervisor::startAsync(QString *error)
+{
+    if (error) error->clear();
+    m_asyncMode = true;
+    if (m_pid > 0 && (m_ready || m_starting) && checkChild(true)) return true;
+    if (hasWaylandSocket()) {
+        QString gpuError;
+        if (startAttempt(true, &gpuError, true)) return true;
+        qWarning("Shared microG: native EGL worker unavailable (%s); retrying with software graphics",
+                 qPrintable(gpuError));
+    }
+    return startAttempt(false, error, true);
+}
+
+void SharedMicrogSupervisor::finishAsyncStartup()
+{
+    m_startupTimer.stop();
+    m_starting = false;
+    m_ready = true;
+    qWarning("Shared microG worker is ready.");
+    emit workerReady();
 }
 
 bool SharedMicrogSupervisor::startRetained(QString *error)
@@ -302,14 +370,17 @@ bool SharedMicrogSupervisor::sendMessage(MessageType type, quint64 channelId, qu
     const bool open = type == Open;
     const bool close = type == Close && channelId != 0;
     const bool stop = type == Stop && channelId == 0;
-    const bool input = type == Touch || type == Back || type == TextCommit ||
+    const bool accountRequest = type == RequestGoogleAccount || type == RequestSettings;
+    const bool input = type == Touch || type == Back || type == CloseAuthenticationUi || type == TextCommit ||
                        type == TextKey || type == KeyboardClosed || type == KeyboardHeight ||
                        type == UiResize;
-    if (m_controlFd < 0 || (!open && !close && !stop && !input) ||
+    if (m_controlFd < 0 || (!open && !close && !stop && !input && !accountRequest) ||
         package.size() > (input ? MaxInputBytes : MaxPackageBytes) ||
         (open ? (channelId == 0 || fd < 0 || package.isEmpty() || uid == 0 || pid == 0)
               : (fd >= 0 || (!input && !package.isEmpty()) ||
-                 (!open && !input && (uid != 0 || pid != 0)))) ||
+                 (!open && !input && !accountRequest && (uid != 0 || pid != 0)))) ||
+        (accountRequest && (channelId != AccountRequestChannel || uid || pid || fd >= 0 ||
+                            !package.isEmpty())) ||
         (input && ((!m_channels.contains(channelId) &&
                     !(type == UiResize && m_openingChannels.contains(channelId))) ||
                    !channelId || fd >= 0 || channelId != m_authUiChannel ||
@@ -321,7 +392,7 @@ bool SharedMicrogSupervisor::sendMessage(MessageType type, quint64 channelId, qu
         setError(error, QStringLiteral("Invalid shared microG touch event."));
         return false;
     }
-    if (type == Back && (uid || pid || !package.isEmpty())) {
+    if ((type == Back || type == CloseAuthenticationUi) && (uid || pid || !package.isEmpty())) {
         setError(error, QStringLiteral("Invalid shared microG Back event."));
         return false;
     }
@@ -342,7 +413,7 @@ bool SharedMicrogSupervisor::sendMessage(MessageType type, quint64 channelId, qu
         return false;
     }
     if (type == UiResize && (!uid || uid > 2048 || !pid || pid > 2048 ||
-                             package.size() != 8 || !read32(package.constData()) ||
+                             package.size() != 16 || !read32(package.constData()) ||
                              read32(package.constData()) > 8192 ||
                              read32(package.constData() + 4) > 3)) {
         setError(error, QStringLiteral("Invalid shared microG UI size."));
@@ -402,6 +473,11 @@ bool SharedMicrogSupervisor::sendBack(quint64 channelId)
     return sendMessage(Back, channelId, 0, 0, QByteArray(), -1, nullptr);
 }
 
+bool SharedMicrogSupervisor::closeAuthenticationUi(quint64 channelId)
+{
+    return sendMessage(CloseAuthenticationUi, channelId, 0, 0, QByteArray(), -1, nullptr);
+}
+
 bool SharedMicrogSupervisor::sendText(quint64 channelId, const QByteArray &text)
 {
     return !text.isEmpty() && text.size() <= MaxInputBytes &&
@@ -427,15 +503,16 @@ bool SharedMicrogSupervisor::sendKeyboardHeight(quint64 channelId, int height)
 }
 
 bool SharedMicrogSupervisor::sendUiResize(quint64 channelId, int width, int height,
-                                         int density, int rotation)
+                                         int density, int rotation, quint64 surfaceEpoch)
 {
     if (channelId != m_authUiChannel || width <= 0 || width > 2048 ||
         height <= 0 || height > 2048 || density <= 0 || density > 8192 ||
         rotation < 0 || rotation > 3)
         return false;
-    QByteArray dimensions(8, '\0');
+    QByteArray dimensions(16, '\0');
     write32(dimensions.data(), static_cast<quint32>(density));
     write32(dimensions.data() + 4, static_cast<quint32>(rotation));
+    write64(dimensions.data() + 8, surfaceEpoch);
     return sendMessage(UiResize, channelId, static_cast<quint32>(width),
                        static_cast<quint32>(height), dimensions, -1, nullptr);
 }
@@ -629,7 +706,7 @@ bool SharedMicrogSupervisor::receiveMessage(Message *message, QString *error, bo
     return true;
 }
 
-bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, quint64 *generation,
+bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, quint64 *generation, quint64 *surfaceEpoch,
                                           QString *error, bool *wouldBlock)
 {
     if (wouldBlock) *wouldBlock = false;
@@ -640,9 +717,11 @@ bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, qui
         if (wouldBlock) *wouldBlock = true;
         return false;
     }
+    const bool scene = count >= FrameHeaderSize &&
+                       std::memcmp(packet.constData(), "MGSC", 4) == 0;
     if (count < FrameHeaderSize || count > packet.size() ||
-        std::memcmp(packet.constData(), "MGUI", 4) != 0 ||
-        read32(packet.constData() + 4) != 2) {
+        (!scene && std::memcmp(packet.constData(), "MGUI", 4) != 0) ||
+        read32(packet.constData() + 4) != (scene ? 2u : 3u)) {
         setError(error, QStringLiteral("Invalid shared microG UI frame packet."));
         return false;
     }
@@ -655,9 +734,12 @@ bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, qui
     const quint32 offset = read32(packet.constData() + 40);
     const quint32 chunk = read32(packet.constData() + 44);
     const quint64 frameGeneration = read64(packet.constData() + 48);
-    if (!channel || !sequence || !frameGeneration || width == 0 || width > 2048 || height == 0 || height > 2048 ||
-        stride < width * 4 || stride > width * 4 + 4096 ||
-        total != stride * height || total > MaxFrameBytes ||
+    const quint64 frameSurfaceEpoch = read64(packet.constData() + 56);
+    if (!channel || !sequence || !frameGeneration ||
+        (scene ? (width || height || stride || !total || total > MaxSceneBytes)
+               : (width == 0 || width > 2048 || height == 0 || height > 2048 ||
+                  stride < width * 4 || stride > width * 4 + 4096 ||
+                  total != stride * height || total > MaxFrameBytes)) ||
         chunk == 0 || chunk > MaxFrameChunkBytes ||
         static_cast<quint32>(count) != FrameHeaderSize + chunk ||
         offset > total || chunk > total - offset) {
@@ -665,20 +747,25 @@ bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, qui
         return false;
     }
     if (offset == 0) {
-        if (sequence <= m_frameSequence) {
+        if (sequence <= m_frameSequence || m_frameOffset) {
             setError(error, QStringLiteral("Out-of-order shared microG UI frame."));
             return false;
         }
         m_frameSequence = sequence;
         m_frameChannel = channel;
         m_frameGeneration = frameGeneration;
+        m_frameSurfaceEpoch = frameSurfaceEpoch;
         m_frameWidth = static_cast<int>(width);
         m_frameHeight = static_cast<int>(height);
         m_frameStride = static_cast<int>(stride);
+        m_frameIsScene = scene;
         m_frameOffset = 0;
         m_frameBuffer.resize(static_cast<int>(total));
     }
     if (sequence != m_frameSequence || channel != m_frameChannel || frameGeneration != m_frameGeneration ||
+        frameSurfaceEpoch != m_frameSurfaceEpoch ||
+        scene != m_frameIsScene ||
+        total != static_cast<quint32>(m_frameBuffer.size()) ||
         width != static_cast<quint32>(m_frameWidth) ||
         height != static_cast<quint32>(m_frameHeight) ||
         stride != static_cast<quint32>(m_frameStride) || offset != m_frameOffset) {
@@ -690,6 +777,39 @@ bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, qui
     std::memcpy(m_frameBuffer.data() + offset, packet.constData() + FrameHeaderSize, chunk);
     m_frameOffset += chunk;
     if (m_frameOffset != total) return true;
+    if (scene) {
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+        readUnsolicited();
+        bool accepted = false;
+        if (m_frameFd >= 0 && frameGeneration <= m_lastUiGeneration &&
+            (channel != m_authUiChannel || frameGeneration != m_authUiGeneration)) {
+            accepted = true;
+        } else if (channel == m_authUiChannel && channel && frameGeneration == m_authUiGeneration) {
+            PreviewSceneFrame commands;
+            int sceneWidth = 0, sceneHeight = 0;
+            accepted = m_sceneResources.takeScene(m_frameBuffer, &commands, &sceneWidth, &sceneHeight, error);
+            if (accepted) emit authenticationSceneChanged(channel, frameGeneration, commands, sceneWidth, sceneHeight, frameSurfaceEpoch);
+        } else {
+            setError(error, QStringLiteral("Unexpected shared microG scene owner."));
+        }
+        char reply[16];
+        std::memcpy(reply, "MGSA", 4);
+        write64(reply + 4, sequence);
+        write32(reply + 12, accepted ? 1 : 0);
+        const ssize_t sent = m_frameFd >= 0
+            ? ::send(m_frameFd, reply, sizeof(reply), MSG_DONTWAIT | MSG_NOSIGNAL) : -1;
+        m_frameBuffer.clear();
+        m_frameOffset = 0;
+        if (sent != sizeof(reply)) {
+            setError(error, QStringLiteral("Cannot acknowledge shared microG scene."));
+            return false;
+        }
+        return accepted;
+#else
+        setError(error, QStringLiteral("Native scene transport is unavailable."));
+        return false;
+#endif
+    }
     QImage decoded(static_cast<int>(width), static_cast<int>(height), QImage::Format_ARGB32_Premultiplied);
     if (decoded.isNull()) {
         m_frameBuffer.clear();
@@ -705,6 +825,7 @@ bool SharedMicrogSupervisor::receiveFrame(QImage *frame, quint64 *channelId, qui
     *frame = decoded;
     *channelId = channel;
     *generation = frameGeneration;
+    *surfaceEpoch = frameSurfaceEpoch;
     if (sequence == 1 || sequence % 300 == 0)
         qInfo("Shared microG UI frame assembled: %dx%d, stride=%d, sequence=%llu",
               width, height, stride, static_cast<unsigned long long>(sequence));
@@ -762,10 +883,15 @@ void SharedMicrogSupervisor::handleWorkerEvent(const Message &message)
                 if (pending->loop) pending->loop->quit();
             }
         }
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+        m_sceneResources.setOwner(m_authUiChannel, m_authUiGeneration);
+#endif
         emit authenticationUiChanged(message.channelId, active);
+        if (!active && message.channelId == AccountRequestChannel)
+            m_channels.remove(AccountRequestChannel);
         if (active && m_lastFrameChannel == message.channelId &&
             m_lastFrameGeneration == generation && !m_lastFrame.isNull())
-            emit authenticationFrameChanged(message.channelId, m_lastFrame);
+            emit authenticationFrameChanged(message.channelId, m_lastFrame, m_lastFrameSurfaceEpoch);
         if (!active && m_lastFrameChannel == message.channelId && m_lastFrameGeneration == generation) {
             m_lastFrameChannel = 0;
             m_lastFrameGeneration = 0;
@@ -820,6 +946,7 @@ bool SharedMicrogSupervisor::waitForReply(MessageType expected, quint64 channelI
         if (ready == 0) continue;
         Message reply;
         if (!receiveMessage(&reply, error)) return false;
+        if (handleSettingsReply(reply)) continue;
         if (reply.type == Disconnected) {
             if (reply.channelId == 0) {
                 setError(error, QStringLiteral("Invalid shared microG DISCONNECTED message."));
@@ -907,6 +1034,75 @@ bool SharedMicrogSupervisor::openChannel(const QString &package, int uid, int pi
     return true;
 }
 
+bool SharedMicrogSupervisor::requestGoogleAccount(QString *error)
+{
+    if (error) error->clear();
+    if (m_authUiChannel || m_channels.contains(AccountRequestChannel) ||
+        m_openingChannels.contains(AccountRequestChannel)) {
+        setError(error, QStringLiteral("A Google sign-in screen is already active."));
+        return false;
+    }
+    if (!startRetained(error)) return false;
+    m_channels.insert(AccountRequestChannel);
+    if (!sendMessage(RequestGoogleAccount, AccountRequestChannel, 0, 0, QByteArray(), -1, error)) {
+        m_channels.remove(AccountRequestChannel);
+        failWorker();
+        return false;
+    }
+    bool rejected = false;
+    bool disconnected = false;
+    if (!waitForReply(Ack, AccountRequestChannel, error, &rejected, &disconnected)) {
+        m_channels.remove(AccountRequestChannel);
+        if (!rejected && !disconnected) failWorker();
+        return false;
+    }
+    return true;
+}
+
+bool SharedMicrogSupervisor::requestSettingsAsync(
+    const std::function<void(bool, const QString &)> &completion, QString *error)
+{
+    if (error) error->clear();
+    if (!completion || !m_ready || m_authUiChannel || m_settingsRequest ||
+        m_channels.contains(AccountRequestChannel) || m_openingChannels.contains(AccountRequestChannel)) {
+        setError(error, QStringLiteral("The shared microG settings screen is unavailable."));
+        return false;
+    }
+    m_channels.insert(AccountRequestChannel);
+    m_settingsRequest = completion;
+    m_settingsRequestTimer.start(RequestTimeoutMs);
+    if (!sendMessage(RequestSettings, AccountRequestChannel, 0, 0, QByteArray(), -1, error)) {
+        m_settingsRequestTimer.stop();
+        m_settingsRequest = {};
+        m_channels.remove(AccountRequestChannel);
+        failWorker();
+        return false;
+    }
+    qInfo("Shared microG settings: requested in the running worker.");
+    return true;
+}
+
+void SharedMicrogSupervisor::finishSettingsRequest(bool success, const QString &error)
+{
+    if (!m_settingsRequest) return;
+    m_settingsRequestTimer.stop();
+    const auto completion = m_settingsRequest;
+    m_settingsRequest = {};
+    completion(success, error);
+}
+
+bool SharedMicrogSupervisor::handleSettingsReply(const Message &message)
+{
+    if (!m_settingsRequest || message.channelId != AccountRequestChannel ||
+        (message.type != Ack && message.type != Nack)) return false;
+    const bool accepted = message.type == Ack;
+    if (!accepted && m_authUiChannel != AccountRequestChannel)
+        m_channels.remove(AccountRequestChannel);
+    finishSettingsRequest(accepted, accepted ? QString() :
+        QStringLiteral("The shared microG worker rejected the settings request."));
+    return true;
+}
+
 void SharedMicrogSupervisor::closeChannel(quint64 channelId)
 {
     if (!m_channels.contains(channelId)) return;
@@ -927,6 +1123,9 @@ void SharedMicrogSupervisor::closeChannel(quint64 channelId)
 
 void SharedMicrogSupervisor::stop()
 {
+    finishSettingsRequest(false, QStringLiteral("The shared microG worker stopped."));
+    m_startupTimer.stop();
+    m_starting = false;
     if (m_pid <= 0) {
         if (m_authUiChannel) {
             const quint64 channel = m_authUiChannel;
@@ -1024,8 +1223,11 @@ bool SharedMicrogSupervisor::checkChild(bool reportDeath)
     const pid_t result = ::waitpid(m_pid, &status, WNOHANG);
     if (result == 0) return true;
     if (result < 0 && errno != ECHILD) return true;
+    const bool retrySoftware = m_starting && m_startingGpu && !m_stopping && reportDeath;
     m_pid = -1;
     m_ready = false;
+    m_starting = false;
+    m_startupTimer.stop();
     m_channels.clear();
     m_usedChannelIds.clear();
     m_closedChannelIds.clear();
@@ -1045,12 +1247,19 @@ bool SharedMicrogSupervisor::checkChild(bool reportDeath)
     }
     closeControlSocket();
     closeFrameSocket();
+    finishSettingsRequest(false, QStringLiteral("The shared microG worker exited."));
+    if (retrySoftware) {
+        QString error;
+        if (startAttempt(false, &error, true)) return true;
+        qWarning("Shared microG software worker startup failed: %s", qPrintable(error));
+    }
     if (reportDeath && !m_stopping) emit workerDied();
     return false;
 }
 
 void SharedMicrogSupervisor::failWorker(bool notify)
 {
+    const bool retrySoftware = m_starting && m_startingGpu && !m_stopping && notify;
     const bool wasActive = m_pid > 0 || m_ready || !m_channels.isEmpty() ||
                            !m_openingChannels.isEmpty();
     if (m_pid > 0) {
@@ -1060,6 +1269,8 @@ void SharedMicrogSupervisor::failWorker(bool notify)
         m_pid = -1;
     }
     m_ready = false;
+    m_starting = false;
+    m_startupTimer.stop();
     m_channels.clear();
     m_usedChannelIds.clear();
     m_closedChannelIds.clear();
@@ -1079,6 +1290,12 @@ void SharedMicrogSupervisor::failWorker(bool notify)
     }
     closeControlSocket();
     closeFrameSocket();
+    finishSettingsRequest(false, QStringLiteral("The shared microG worker failed."));
+    if (retrySoftware) {
+        QString error;
+        if (startAttempt(false, &error, true)) return;
+        qWarning("Shared microG software worker startup failed: %s", qPrintable(error));
+    }
     if (wasActive && !m_stopping && notify) emit workerDied();
 }
 
@@ -1102,14 +1319,20 @@ void SharedMicrogSupervisor::closeFrameSocket()
     m_frameFd = -1;
     m_frameBuffer.clear();
     m_frameOffset = 0;
+    m_frameIsScene = false;
     m_frameSequence = 0;
     m_frameChannel = 0;
     m_frameGeneration = 0;
+    m_frameSurfaceEpoch = 0;
     m_authUiChannel = 0;
     m_authUiGeneration = 0;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+    m_sceneResources.setOwner(0, 0);
+#endif
     m_lastUiGeneration = 0;
     m_lastFrameChannel = 0;
     m_lastFrameGeneration = 0;
+    m_lastFrameSurfaceEpoch = 0;
     m_lastFrame = QImage();
 }
 
@@ -1123,6 +1346,23 @@ void SharedMicrogSupervisor::readUnsolicited()
             if (wouldBlock) return;
             failWorker();
             return;
+        }
+        if (handleSettingsReply(message)) continue;
+        if (m_starting && message.type == Ready && message.channelId == 0) {
+            finishAsyncStartup();
+            if (m_controlFd < 0) return;
+            continue;
+        }
+        if (m_starting) {
+            if (message.type != UiStarted && message.type != UiFinished &&
+                message.type != KeyboardShow && message.type != KeyboardHide &&
+                message.type != FrameDelivered && message.type != FrameSuppressed &&
+                message.type != FrameSendFailed && message.type != WebViewRequest &&
+                message.type != WebViewCallResult && message.type != Disconnected) {
+                qWarning("Shared microG worker returned an unexpected startup message.");
+                failWorker();
+                return;
+            }
         }
         if (message.type == UiStarted || message.type == UiFinished ||
             message.type == KeyboardShow || message.type == KeyboardHide ||
@@ -1146,10 +1386,10 @@ void SharedMicrogSupervisor::readFrames()
     const int maxPacketsPerDispatch = 16;
     for (int packets = 0; m_frameFd >= 0 && packets < maxPacketsPerDispatch; ++packets) {
         QImage frame;
-        quint64 channel = 0, generation = 0;
+        quint64 channel = 0, generation = 0, surfaceEpoch = 0;
         QString error;
         bool wouldBlock = false;
-        if (!receiveFrame(&frame, &channel, &generation, &error, &wouldBlock)) {
+        if (!receiveFrame(&frame, &channel, &generation, &surfaceEpoch, &error, &wouldBlock)) {
             if (wouldBlock) return;
             qWarning("Shared microG UI frame rejected: %s", qPrintable(error));
             failWorker();
@@ -1168,9 +1408,10 @@ void SharedMicrogSupervisor::readFrames()
             continue;
         m_lastFrameChannel = channel;
         m_lastFrameGeneration = generation;
+        m_lastFrameSurfaceEpoch = surfaceEpoch;
         m_lastFrame = frame;
         if (m_authUiChannel == channel && m_authUiGeneration == generation)
-            emit authenticationFrameChanged(channel, frame);
+            emit authenticationFrameChanged(channel, frame, surfaceEpoch);
     }
 }
 
@@ -1187,6 +1428,9 @@ void SharedMicrogSupervisor::handleDisconnected(quint64 channelId)
     if (m_authUiChannel == channelId) {
         m_authUiChannel = 0;
         m_authUiGeneration = 0;
+#if defined(MG_EXPERIMENTAL_GPU_COMPOSITION) && defined(MG_EXPERIMENTAL_GPU_CANVAS)
+        m_sceneResources.setOwner(0, 0);
+#endif
         if (m_lastFrameChannel == channelId && m_lastFrameGeneration <= m_lastUiGeneration) {
             m_lastFrameChannel = 0;
             m_lastFrameGeneration = 0;

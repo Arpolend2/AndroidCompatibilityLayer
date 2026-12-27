@@ -919,7 +919,18 @@ public final class AppRunner {
 
     static void startSharedMicrogActivity(Intent i, long channel, long generation, ComponentName caller,
                                          SharedMicrogSignIn.Completion completion) {
-        final Manifest.Component component = Manifest.resolve(i);
+        startSharedMicrogActivity(i, channel, generation, caller, completion, null);
+    }
+
+    static void startSharedMicrogActivity(Intent i, long channel, long generation, ComponentName caller,
+                                         SharedMicrogSignIn.Completion completion,
+                                         java.util.function.Consumer<Boolean> launchedCallback) {
+        Manifest.Component resolved = Manifest.resolve(i);
+        if (resolved == null) {
+            String systemScreen = SystemScreens.screenFor(i);
+            if (systemScreen != null) resolved = SystemScreens.component(systemScreen);
+        }
+        final Manifest.Component component = resolved;
         if (component == null) throw new IllegalArgumentException("Shared microG activity not found");
         if (completion != null && (!SharedMicrogSignIn.SCREEN.equals(component.name) || !component.exported ||
                 component.permission != null && !component.permission.isEmpty() || !MicroG.enabled(component)))
@@ -930,6 +941,7 @@ public final class AppRunner {
         if (!sHandler.post(() -> {
             if (!SharedMicrogWorker.activateOnMain(channel, generation)) {
                 if (completion != null) completion.finish(Activity.RESULT_CANCELED, null);
+                if (launchedCallback != null) launchedCallback.accept(false);
                 return;
             }
             try {
@@ -938,6 +950,7 @@ public final class AppRunner {
                     sWorkerSignInActivity = launched;
                     sWorkerSignInResult = completion;
                 }
+                if (launchedCallback != null) launchedCallback.accept(true);
             }
             catch (Throwable t) {
                 if (completion == null) {
@@ -947,6 +960,7 @@ public final class AppRunner {
                     android.util.Log.w("ACL", "Could not launch shared Google Sign-In activity");
                     completion.finish(Activity.RESULT_CANCELED, null);
                 }
+                if (launchedCallback != null) launchedCallback.accept(false);
             }
         })) throw new IllegalStateException("Shared microG activity could not be scheduled");
     }
@@ -1005,9 +1019,12 @@ public final class AppRunner {
         // An app to uninstall (ACTION_DELETE of package:<name>), likewise: Megler asks the user.
         if (megler.Installs.isUninstall(i)) {
             android.util.Log.d("Megler", "startActivity " + i + " -> Megler's uninstaller");
-            megler.Installs.uninstall(i.getData().getSchemeSpecificPart(), (android.content.IntentSender) null);
             final Activity caller = from instanceof Activity ? (Activity) from : top();
-            if (request >= 0 && caller != null) sHandler.post(() -> caller.meglerActivityResult(request, Activity.RESULT_OK, null));
+            megler.Installs.uninstall(i.getData().getSchemeSpecificPart(), (code, message) -> {
+                if (request >= 0 && caller != null)
+                    sHandler.post(() -> caller.meglerActivityResult(request,
+                        code == 0 ? Activity.RESULT_OK : Activity.RESULT_CANCELED, null));
+            });
             return;
         }
         if (megler.Installs.isInstall(from, i)) {
@@ -1420,7 +1437,16 @@ public final class AppRunner {
     private static void exitWhenLast() { exitWhenLast(false); }
 
     private static void exitWhenLast(boolean defer) {
-        if (sHeadless || !sStack.isEmpty() || (sExitQueued && (defer || sExitImmediate))) return;
+        if (sHeadless) {
+            if (sStack.isEmpty()) {
+                final Runnable finishedSettings = SharedMicrogWorker.settingsActivityStackEmpty();
+                sHandler.postDelayed(() -> {
+                    if (sStack.isEmpty()) finishedSettings.run();
+                }, EXIT_GRACE_MS);
+            }
+            return;
+        }
+        if (!sStack.isEmpty() || (sExitQueued && (defer || sExitImmediate))) return;
         if (sExitQueued) sHandler.removeCallbacks(sExitIfEmpty);
         sExitQueued = true;
         sExitImmediate = !defer;

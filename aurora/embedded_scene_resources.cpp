@@ -14,9 +14,21 @@ bool fail(QString *error, const char *reason)
 }
 }
 
+bool EmbeddedSceneResources::setOwner(quint64 channel, quint64 generation)
+{
+    if (bool(channel) != bool(generation)) return false;
+    if (m_channel != channel || m_generation != generation) {
+        clear();
+        m_channel = channel;
+        m_generation = generation;
+    }
+    return true;
+}
+
 bool EmbeddedSceneResources::add(AuroraDmaBufFrame &&frame, QString *error)
 {
-    if (!frame.sceneResource || frame.probeOnly || !frame.id || frame.channel || frame.generation ||
+    if (!frame.sceneResource || frame.probeOnly || !frame.id ||
+        frame.channel != m_channel || frame.generation != m_generation ||
         frame.width <= 0 || frame.height <= 0 || frame.width > 4096 || frame.height > 4096 ||
         frame.fourcc <= 0 || frame.planeCount <= 0 || frame.planeCount > 4)
         return fail(error, "Invalid native scene resource.");

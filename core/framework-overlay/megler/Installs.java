@@ -24,11 +24,9 @@
 //
 // And an app uninstalled, as Android's package installer uninstalls one: PackageInstaller.uninstall (Google Play's
 // Uninstall), or an intent, ACTION_DELETE or ACTION_UNINSTALL_PACKAGE of package:<name>. Megler is asked
-// (Native.uninstallApp), and asks the user; the app is gone when the phone's apps no longer have it (ACTION_PACKAGE_REMOVED
-// from megler.PhoneApps, then STATUS_SUCCESS), and the user's no is installs/<package>.uninstall.txt
-// (STATUS_FAILURE_ABORTED). Google Play showed "Uninstalling..." for ever: the call did nothing. Google Play itself asks
-// through PackageManager.deletePackage, with an IPackageDeleteObserver of its own (deleteObserved), which is told
-// packageDeleted as Android tells it: DELETE_SUCCEEDED, DELETE_FAILED_ABORTED for the user's no.
+// (Native.uninstallApp). On Aurora the host asks the user to remove the standalone application and publishes a result
+// after the instructions close; only a verified removal reports STATUS_SUCCESS. Other hosts retain the phone-app
+// list and uninstall-result protocol. PackageManager.deletePackage reports the corresponding delete observer result.
 //
 // A session not yet committed outlives the process that made it, as Android's do (they are the system's, not the app's): its
 // folder keeps what it is (RECORD), and the next run of the app has it again (restore) -- getMySessions lists it,
@@ -64,6 +62,7 @@ import org.json.JSONObject;
 
 public final class Installs {
     static final String APK_TYPE = "application/vnd.android.package-archive";
+    private static final int MAX_SESSION_APKS = 97; // Base plus MG_APK_MAX_SPLITS.
     private Installs() {}
 
     public static boolean hasInstallStatusProtocol() {
@@ -577,10 +576,10 @@ public final class Installs {
         android.content.pm.PackageInfo apk = base != null ? ArchiveInfo.read(base.getPath()) : null;
         String pkg = s.packageName != null ? s.packageName : apk != null ? apk.packageName : null;
         if (hasInstallStatusProtocol()) {
-            if (files.length > 1) {
+            if (files.length > 1 || (s.inherit && files.length == 1)) {
                 final File[] parts = files;
                 new Thread(() -> {
-                    if (parts.length > 11 || apk == null || apk.packageName == null ||
+                    if (parts.length > MAX_SESSION_APKS || apk == null || apk.packageName == null ||
                         (s.packageName != null && !s.packageName.equals(apk.packageName))) {
                         finish(s, status, pkg, 7, "The split APK session is invalid");
                         return;
@@ -597,7 +596,7 @@ public final class Installs {
                     File output = new File(s.dir.getParentFile(), s.dir.getName() + ".apks");
                     String name = requestName(apk.packageName, version, true);
                     try {
-                        bundle(parts, output, true);
+                        bundle(parts, output, true, s.inherit);
                     } catch (java.io.IOException e) {
                         android.util.Log.w("Megler", "install: cannot package split APK session: " + e);
                         finish(s, status, pkg, 1, "Could not package the split APK session");
@@ -607,7 +606,7 @@ public final class Installs {
                         finish(s, status, pkg, 1, "Megler could not take the request");
                         return;
                     }
-                    awaitStatus(name, apk.packageName, version,
+                    awaitStatus(name, s.inherit ? null : apk.packageName, version,
                                 (code, message) -> finish(s, status, pkg, code, message));
                 }, "Megler split install " + id).start();
                 return;
@@ -650,7 +649,7 @@ public final class Installs {
         else if (files.length > 1) {
             File bundle = new File(s.dir.getParentFile(), s.dir.getName() + ".apks");
             try {
-                bundle(files, bundle, false);
+                bundle(files, bundle, false, false);
                 handed = Native.installApk(bundle.getPath(), name);
             } catch (java.io.IOException e) {
                 android.util.Log.w("Megler", "install: session " + id + "'s files could not be put in one bundle: " + e);
@@ -732,7 +731,8 @@ public final class Installs {
 
     /** The app `pkg` uninstalled by Megler, once the user says yes; then its outcome to `done`. */
     public static void uninstall(String pkg, Uninstalled done) {
-        if (pkg == null || PhoneApps.find(pkg) == null) {
+        boolean known = pkg != null && PhoneApps.find(pkg) != null;
+        if (pkg == null || (!known && !hasInstallStatusProtocol())) {
             android.util.Log.i("Megler", "uninstall: " + pkg + " is not one of the phone's apps");
             done.done(1 /* STATUS_FAILURE */, "Not installed");
             return;
@@ -741,6 +741,15 @@ public final class Installs {
         String told = outcome(name);
         if (!Native.uninstallApp(pkg)) {
             done.done(1 /* STATUS_FAILURE */, "Megler could not be asked");
+            return;
+        }
+        String manual = outcome(name);
+        if (manual != null && manual.startsWith("ACL_UNINSTALL_V1\t")) {
+            awaitManualUninstall(name, manual, done);
+            return;
+        }
+        if (!known) {
+            done.done(1 /* STATUS_FAILURE */, "Not installed");
             return;
         }
         android.util.Log.i("Megler", "uninstall: " + pkg + " asked of Megler");
@@ -768,6 +777,45 @@ public final class Installs {
             }
             done.done(1 /* STATUS_FAILURE */, "Megler did not uninstall it in " + AWAIT_MS / 60000 + " minutes");
         }, "Megler uninstall " + pkg).start();
+    }
+
+    private static void awaitManualUninstall(String name, String initial, Uninstalled done) {
+        String[] fields = initial.split("\t", -1);
+        if (fields.length != 3 || !fields[1].matches("request_[0-9a-f]{32}")) {
+            done.done(1 /* STATUS_FAILURE */, "Invalid manual uninstall result");
+            return;
+        }
+        final String token = fields[1];
+        Thread waiter = new Thread(() -> {
+            for (;;) {
+                String result = outcome(name);
+                String[] parts = result == null ? new String[0] : result.split("\t", -1);
+                if (parts.length != 3 || !"ACL_UNINSTALL_V1".equals(parts[0]) || !token.equals(parts[1])) {
+                    done.done(1 /* STATUS_FAILURE */, "Manual uninstall result unavailable");
+                    return;
+                }
+                if (!"pending".equals(parts[2])) {
+                    int code = "removed".equals(parts[2]) ? 0 :
+                               "declined".equals(parts[2]) ? 3 : 1;
+                    done.done(code, code == 0 ? "Application removed" :
+                              code == 3 ? "Application was not removed" : "Removal could not be verified");
+                    if (!new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                        if (!Native.acknowledgeInstall(token))
+                            android.util.Log.w("Megler", "uninstall: could not acknowledge the result");
+                    })) android.util.Log.w("Megler", "uninstall: could not schedule result acknowledgement");
+                    return;
+                }
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    done.done(1 /* STATUS_FAILURE */, "Manual uninstall was interrupted");
+                    return;
+                }
+            }
+        }, "Megler manual uninstall");
+        waiter.setDaemon(true);
+        waiter.start();
     }
 
     /* What Megler last wrote of the APK by that name, or null. */
@@ -849,11 +897,20 @@ public final class Installs {
     }
 
     /* The APKs into one .apks file: a ZIP of them, each stored as it is (an APK is compressed inside already). */
-    private static void bundle(File[] files, File into, boolean limited) throws java.io.IOException {
+    private static void bundle(File[] files, File into, boolean limited, boolean inherit) throws java.io.IOException {
         byte[] chunk = new byte[1 << 16];
         long total = 0;
         java.util.HashSet<String> names = new java.util.HashSet<>();
         try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(new java.io.BufferedOutputStream(new FileOutputStream(into), 1 << 16))) {
+            if (limited) {
+                java.util.zip.ZipEntry marker = new java.util.zip.ZipEntry(inherit ? "acl-inherit" : "acl-session");
+                marker.setMethod(java.util.zip.ZipEntry.STORED);
+                marker.setSize(0);
+                marker.setCompressedSize(0);
+                marker.setCrc(0);
+                zip.putNextEntry(marker);
+                zip.closeEntry();
+            }
             for (int i = 0; i < files.length; i++) {
                 File f = files[i];
                 long length = f.length();
@@ -869,9 +926,7 @@ public final class Installs {
                     }
                     if (read != length) throw new java.io.IOException("split APK changed");
                 }
-                String name = f.getName();
-                if (limited && (!name.matches("[A-Za-z0-9._-]{1,200}\\.apk") || names.contains(name)))
-                    name = "part_" + i + ".apk";
+                String name = limited ? "part_" + i + ".apk" : f.getName();
                 if (!names.add(name)) throw new java.io.IOException("duplicate split APK name");
                 java.util.zip.ZipEntry e = new java.util.zip.ZipEntry(name);
                 e.setMethod(java.util.zip.ZipEntry.STORED);

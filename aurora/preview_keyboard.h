@@ -11,6 +11,8 @@
 class QInputMethodEvent;
 class QKeyEvent;
 
+int previewKeyboardInset(QQuickItem *surface, const QSize &pixels, const QRectF &keyboardSceneRect);
+
 class PreviewKeyboard : public QQuickItem
 {
     Q_OBJECT

@@ -116,7 +116,32 @@ static bool checkSceneSurfaceCommands()
         layers[i].opaqueFrame = std::make_shared<PreviewSceneEglFrame>();
         layers[i].frame->frame.width = layers[i].opaqueFrame->frame.width = 8;
         layers[i].frame->frame.height = layers[i].opaqueFrame->frame.height = 8;
+        layers[i].surfaceSequence = 12;
     }
+    if (!PreviewSceneSurfaces::orientationReady(layers, 100, 100, 12) ||
+        PreviewSceneSurfaces::orientationReady(layers, 100, 100, 0) ||
+        PreviewSceneSurfaces::orientationReady(layers, 100, 100, 11)) return false;
+    layers[1].surfaceSequence = 11;
+    if (PreviewSceneSurfaces::orientationReady(layers, 100, 100, 12)) return false;
+    layers[1].rect = QRect(101, 0, 10, 10);
+    if (!PreviewSceneSurfaces::orientationReady(layers, 100, 100, 12)) return false;
+    layers[1].rect = QRect(1, 1, 50, 50);
+    layers[1].surfaceSequence = 0;
+    if (PreviewSceneSurfaces::orientationTracked(layers, 100, 100)) return false;
+    const auto untrackedFrame = layers[1].frame;
+    layers[1].frame.reset();
+    if (!PreviewSceneSurfaces::orientationTracked(layers, 100, 100) ||
+        PreviewSceneSurfaces::orientationReady(layers, 100, 100, 12)) return false;
+    layers[1].frame = untrackedFrame;
+    layers[1].rect = QRect(101, 0, 10, 10);
+    if (!PreviewSceneSurfaces::orientationTracked(layers, 100, 100)) return false;
+    layers[1].rect = QRect(1, 1, 50, 50);
+    layers[1].surfaceSequence = 12;
+    if (!PreviewSceneSurfaces::orientationTracked(layers, 100, 100)) return false;
+    layers[1].frame.reset();
+    if (PreviewSceneSurfaces::orientationReady(layers, 100, 100, 12)) return false;
+    layers[1].frame = std::make_shared<PreviewSceneEglFrame>();
+    layers[1].frame->frame.width = layers[1].frame->frame.height = 8;
     layers[1].flags = MEGLER_GL_OVERLAY | MEGLER_GL_TRANSLUCENT;
     layers[2].flags = MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT;
     bool unsupported = false;
@@ -273,10 +298,10 @@ static bool checkNativeSceneContext()
                          pass == 2 ? 0.5f : 0, pass == 2 ? 0.5f : 1);
             glClear(GL_COLOR_BUFFER_BIT);
             glFinish();
-            ok = state->submitScene(display, surface, 8, 8, 0) == 1;
+            ok = state->submitScene(display, surface, 8, 8, 0, 17) == 1;
             const auto layers = state->sceneLayers();
             ok = ok && layers.size() == 8 && layers[0].rect == QRect(3, 5, 24, 20) &&
-                 layers[0].frame && layers[0].opaqueFrame;
+                 layers[0].frame && layers[0].opaqueFrame && layers[0].surfaceSequence == 17;
             if (!ok) break;
             if (!pass) first = layers[0].frame;
             else ok = first != layers[0].frame;

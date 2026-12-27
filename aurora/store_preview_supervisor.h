@@ -19,6 +19,7 @@ public:
                            const QStringList &arguments, QObject *parent = nullptr);
     bool start(QString *error);
     void stop();
+    void cancelDownload();
 signals:
     void processCreated(QProcess *process);
     void finished(int code, bool crashed);

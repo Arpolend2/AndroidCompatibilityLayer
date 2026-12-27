@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,34 @@ class PrebuiltCacheTest(unittest.TestCase):
         os.chdir(self.old_cwd)
         cache.ROOT, cache.CACHE = self.old_root, self.old_cache
         self.temp.cleanup()
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX shell")
+    def test_sqlite_launcher_preserves_other_compiler_launchers(self):
+        wrapper = self.root / "wrapper"
+        wrapper.write_text('#!/bin/sh\nprintf "wrapper\\n" >> "$CALLS"\nshift\nexec "$@"\n')
+        wrapper.chmod(0o755)
+        compiler = self.root / "compiler"
+        compiler.write_text('#!/bin/sh\nprintf "compiler %s\\n" "$*" >> "$CALLS"\n')
+        compiler.chmod(0o755)
+        python = self.root / "python"
+        python.write_text('#!/bin/sh\nprintf "sqlite %s\\n" "$*" >> "$CALLS"\n')
+        python.chmod(0o755)
+        calls = self.root / "calls"
+        env = dict(os.environ, CALLS=str(calls))
+        launcher = path.with_name("sqlite-cache-launcher.sh")
+
+        def run(prefix, source):
+            calls.write_text("")
+            subprocess.run(["sh", str(launcher), str(python), "cache.py",
+                            str(len(prefix)), *prefix, str(compiler), "-c", source],
+                           env=env, check=True)
+            return calls.read_text()
+
+        ordinary = run([str(wrapper), "--option"], "core/src/example.c")
+        self.assertIn("wrapper\ncompiler -c core/src/example.c", ordinary)
+        sqlite = run([str(wrapper), "--option"], "core/src/sqlite/mg_sqlite3.c")
+        self.assertEqual(sqlite, f"sqlite cache.py sqlite {compiler} -c core/src/sqlite/mg_sqlite3.c\n")
+        self.assertEqual(run([], "core/src/example.c"), "compiler -c core/src/example.c\n")
 
     def test_sqlite_hit_invalidation_and_corruption(self):
         compiler = shutil.which("cc")

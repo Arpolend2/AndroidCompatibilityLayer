@@ -57,7 +57,8 @@ bool StandaloneStart::submit(const QString &appId, const QJsonObject &params, QS
     hints.insert(QStringLiteral("preferredHandler"), appId);
     hints.insert(QStringLiteral("onlyPreferred"), true);
     m_timeout->start(30000);
-    m_invoker->invoke(QStringLiteral("Start"), hints, params);
+    m_invoker->invoke(m_activity ? QStringLiteral("X-ACLStartActivity") : QStringLiteral("Start"),
+                      hints, params);
     return true;
 }
 

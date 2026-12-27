@@ -64,6 +64,7 @@ static const char FullGpuSummary[] =
 class Identity : public QDBusVirtualObject
 {
 public:
+    bool managerChild = false;
     QString introspect(const QString &) const override { return QString(); }
     bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override
     {
@@ -73,7 +74,7 @@ public:
         const bool isManager = manager.isValid() && message.arguments().size() == 1 &&
             message.arguments().first().toString() == manager.value();
         connection.send(message.createReply(QVariantList()
-            << (isManager ? QStringLiteral("/usr/bin/ru.androidcompatibilitylayer.appmanager")
+            << (isManager || managerChild ? QStringLiteral("/usr/bin/ru.androidcompatibilitylayer.appmanager")
                           : QStringLiteral("/usr/bin/ru.androidcompatibilitylayer.Android0123456789abcdef01234567"))
             << QStringLiteral("test-key")));
         return true;
@@ -88,6 +89,21 @@ int main(int argc, char **argv)
         check(ErrorLog::initialize(QStringLiteral("Android App Manager"), &error) &&
               ErrorLog::setDetailedEnabled(true, &error), "initialize overlay rules");
         const char *events[][2] = {
+            {"Store helper: browsing cancellation requested", "Store: stop browsing requested"},
+            {"Store helper: browsing canceled", "Store: browsing stopped"},
+            {"Store helper: download cancellation requested", "Store: cancel requested"},
+            {"Store helper: forcing canceled download to stop", "Store: forcing download to stop"},
+            {"Store helper: download canceled", "Store: download canceled"},
+            {"Store helper: canceled download cleanup failed", "Store: cleanup failed"},
+            {"Store helper: update check cancellation requested", "Store: stop check requested"},
+            {"Store helper: update check canceled", "Store: update check stopped"},
+            {"Store helper: download pause requested", "Store: download pause requested"},
+            {"Store helper: download resume requested", "Store: download resume requested"},
+            {"Store helper: popular cache reused", "Store: popular cache reused"},
+            {"Store helper: popular refresh requested", "Store: popular refresh requested"},
+            {"Store helper: search replaces popular", "Store: search replaces popular"},
+            {"Store helper: browsing during download", "Store: browsing during download"},
+            {"Store helper: checking updates during download", "Store: checking updates during download"},
             {"Google services provider: none", "Google services: provider none"},
             {"Google services provider: microg", "Google services: provider microG"},
             {"Native WebView: Android User-Agent selected", "Android WebView: Android User-Agent"},
@@ -109,6 +125,7 @@ int main(int argc, char **argv)
             {"ACL NFC: reader available", "NFC: reader available"},
             {"Native WebView: waiting for browser startup", "Android WebView: waiting for browser"},
             {"Native WebView: startup ready", "Android WebView: browser ready"},
+            {"Native WebView: sign-in browser resumed", "Google sign-in: foreground WebView resumed"},
             {"Native WebView: startup timed out", "Android WebView: startup failed"},
             {"Native WebView: per-view setting ignored: JavaScriptEnabled", "Android WebView: system profile retained"},
             {"Native WebView: system profile unavailable", "Android WebView: system profile unavailable"},
@@ -123,6 +140,8 @@ int main(int argc, char **argv)
             {"Native WebView: CEF cookie setCookie accepted after 300 ms retry", "Android WebView: cookie retry succeeded"},
             {"Native WebView: CEF cookie store refused setCookie for 4000 ms", "Android WebView: cookie/profile operation failed"},
             {"Native WebView: native IME editor connected", "Android WebView: native keyboard connected"},
+            {"Native WebView: system keyboard requested after focus", "Android WebView: keyboard requested after focus"},
+            {"Native WebView: system keyboard visible", "Android WebView: system keyboard visible"},
             {"Native WebView: editor input rejected", "Android WebView: input rejected"},
             {"Native WebView: navigation callback failed or timed out", "Android WebView: navigation callback failed"},
             {"Native WebView: POST form submit observed", "Android WebView: POST form submit observed"},
@@ -177,6 +196,8 @@ int main(int argc, char **argv)
             {"Splash icon: APK rendering failed; using installed icon", "Splash icon: installed fallback"},
             {"Splash icon: library icon rendered", "Splash icon: library rendered"},
             {"Splash icon: library icon rendering failed; using installed icon", "Splash icon: installed fallback"},
+            {"Library icons: Aurora filter applied", "Library: Aurora icon filter applied"},
+            {"Library icons: Aurora filter failed; showing original", "Library: icon filter failed"},
             {"Embedded native scene: ordered commands received", "Embedded scene: commands received"},
             {"Embedded native scene: GPU texture copied to a GBM resource", "Embedded scene: GPU GBM copy active"},
             {"gfx: scene snapshots and bitmap copy-on-write active", "Scene: frame snapshots and bitmap COW active"},
@@ -370,7 +391,7 @@ int main(int argc, char **argv)
             {"ACL system-font: font link manifest unavailable", "Aurora fonts: manifest unavailable"},
             {"Overscroll edge visuals suppressed", "Aurora: overscroll visuals off"},
             {"System foreground and control roles use neutral palettes", "Aurora style: neutral system roles"},
-            {"Back preview: frosted glass active", "Back preview: frosted glass active"},
+            {"Back preview: current CPU frame", "Back preview: current CPU frame"},
             {"Back preview: history push", "Back preview: history push"},
             {"Back preview: history pop", "Back preview: history pop"},
             {"Back preview: Compose navigation observer ready", "Back preview: Compose observer ready"},
@@ -381,7 +402,8 @@ int main(int argc, char **argv)
             {"Back preview: Compose navigation ambiguous", "Back preview: multiple Compose stacks"},
             {"Back preview: synthetic glass fallback", "Back preview: synthetic glass fallback"},
             {"Back preview: synthetic glass fade started", "Back preview: glass fade started"},
-            {"Back preview: blur fade started", "Back preview: blur fade started"},
+            {"Orientation transition: waiting for new frame", "Orientation: waiting for new frame"},
+            {"Orientation transition: new frame ready", "Orientation: new frame ready"},
             {"Back gesture: app requested background", "Back gesture: app requested background"},
             {"Back gesture: minimize requested", "Back gesture: minimize requested"},
             {"Back gesture: window deactivated", "Back gesture: window deactivated"},
@@ -1572,8 +1594,9 @@ int main(int argc, char **argv)
         "Back preview: previous native scene saved",
         "Back preview: native scene frame after Back",
         "Back preview: previous frame unavailable",
-        "Back preview: blurred current CPU frame",
-        "Back preview: blurred current GPU frame",
+        "Back preview: current CPU frame",
+        "Back preview: current GPU frame",
+        "Back preview: current native scene",
         "Back preview: unable to capture current GPU frame",
         "Back preview reason: frame not current",
         "Back preview reason: external frame pending",
@@ -1868,6 +1891,11 @@ int main(int argc, char **argv)
         const QString directory = rotationRoot.path() +
             QStringLiteral("/AndroidCompatibilityLayer-Standalone-Logs");
         check(rotationRoot.isValid() && QDir().mkdir(directory), "create snapshot rotation directory");
+        QFile captureState(QDir(directory).filePath(QStringLiteral(".capture-state")));
+        const QByteArray generation("100000000000000000000000000000000");
+        check(captureState.open(QIODevice::WriteOnly) &&
+              captureState.write(generation) == generation.size(), "initialize rotation capture state");
+        captureState.close();
         QStringList paths;
         for (int i = 0; i < 32; ++i) {
             const QString instance = QStringLiteral("%1").arg(i, 32, 16, QLatin1Char('0'));
@@ -1933,20 +1961,28 @@ int main(int argc, char **argv)
               !QFileInfo::exists(paths.at(4)) && QFileInfo::exists(unrelated.fileName()),
               "rotation preserves symlinks and invalid snapshot files");
     }
+    identity.managerChild = true;
     child.start(app.applicationFilePath(), QStringList() << QStringLiteral("child"));
     timeout.start(5000);
     loop.exec();
-    check(child.state() == QProcess::NotRunning && child.exitCode() == 0, "standalone process completed");
+    check(child.state() == QProcess::NotRunning && child.exitCode() == 0, "manager child process completed");
+    identity.managerChild = false;
     check(ErrorLog::report().contains(QStringLiteral("Android runtime error: SecurityException")) &&
           !ErrorLog::report().contains(QStringLiteral("remote private secret")), "remote safe report redacted");
+    const QString snapshotDirectory = sharedLogRoot.path() +
+        QStringLiteral("/AndroidCompatibilityLayer-Standalone-Logs");
+    check(QDir().mkdir(snapshotDirectory), "create shared snapshot directory");
+    QFile captureState(QDir(snapshotDirectory).filePath(QStringLiteral(".capture-state")));
+    const QByteArray generation("100000000000000000000000000000000");
+    check(captureState.open(QIODevice::WriteOnly) &&
+          captureState.write(generation) == generation.size(), "initialize shared capture state");
+    captureState.close();
     child.start(app.applicationFilePath(), QStringList() << QStringLiteral("--standalone-snapshot")
                 << sharedLogRoot.path());
     timeout.start(5000);
     loop.exec();
     check(child.state() == QProcess::NotRunning && child.exitCode() == 0,
           "snapshot-only standalone process completed");
-    const QString snapshotDirectory = sharedLogRoot.path() +
-        QStringLiteral("/AndroidCompatibilityLayer-Standalone-Logs");
     const QStringList snapshotNames = QDir(snapshotDirectory).entryList(
         QStringList() << QStringLiteral("standalone-*.log"), QDir::Files);
     check(snapshotNames.size() == 1, "standalone publishes one per-instance snapshot");

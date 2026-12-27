@@ -366,6 +366,36 @@ struct OverlayRule {
     const char *display;
 };
 const OverlayRule overlayRules[] = {
+    {"install-worker-exit", "ACL install worker: exit observed", "Install worker: exit observed"},
+    {"install-worker-exit-error", "ACL install worker: exit status unavailable", "Install worker: exit unavailable"},
+    {"store-import-start", "Store helper: starting library import", "Store: importing APK"},
+    {"store-import-success", "Store helper: library import completed", "Store: import completed"},
+    {"store-import-failed", "Store helper: library import failed", "Store: import failed"},
+    {"store-import-invalid-path", "Store helper: invalid bundle path", "Store: invalid bundle path"},
+    {"store-browsing-cancel-request", "Store helper: browsing cancellation requested", "Store: stop browsing requested"},
+    {"store-browsing-cancel-done", "Store helper: browsing canceled", "Store: browsing stopped"},
+    {"store-cancel-request", "Store helper: download cancellation requested", "Store: cancel requested"},
+    {"store-cancel-forced", "Store helper: forcing canceled download to stop", "Store: forcing download to stop"},
+    {"store-cancel-done", "Store helper: download canceled", "Store: download canceled"},
+    {"store-cancel-cleanup-failed", "Store helper: canceled download cleanup failed", "Store: cleanup failed"},
+    {"store-updates-start", "Store helper: checking app updates", "Store: checking updates"},
+    {"store-updates-cancel-request", "Store helper: update check cancellation requested", "Store: stop check requested"},
+    {"store-updates-cancel-done", "Store helper: update check canceled", "Store: update check stopped"},
+    {"store-updates-done", "Store helper: app update check completed", "Store: update check completed"},
+    {"store-updates-failed", "Store helper: app update check failed", "Store: update check failed"},
+    {"store-updates-download", "Store helper: downloading app update", "Store: downloading update"},
+    {"store-update-pause", "Store helper: update pause requested", "Store: update pause requested"},
+    {"store-update-resume", "Store helper: update resume requested", "Store: update resume requested"},
+    {"store-popular-cached", "Store helper: popular cache reused", "Store: popular cache reused"},
+    {"store-popular-refresh", "Store helper: popular refresh requested", "Store: popular refresh requested"},
+    {"store-search-replaces-popular", "Store helper: search replaces popular", "Store: search replaces popular"},
+    {"store-browse-parallel", "Store helper: browsing during download", "Store: browsing during download"},
+    {"store-updates-parallel", "Store helper: checking updates during download", "Store: checking updates during download"},
+    {"store-download-pause", "Store helper: download pause requested", "Store: download pause requested"},
+    {"store-download-resume", "Store helper: download resume requested", "Store: download resume requested"},
+    {"standalone-status-installed", "ACL standalone status: installed", "Standalone: installed"},
+    {"standalone-status-absent", "ACL standalone status: absent", "Standalone: not detected"},
+    {"standalone-status-unavailable", "ACL standalone status: unavailable", "Standalone: status unavailable"},
     {"native-runtime-load", "ACL native runtime: marker verified and dlopen succeeded",
      "Native runtime: ABI verified; dlopen succeeded"},
     {"interapp-result", "ACL interapp: activity result channel unavailable", "Interapp: result channel unavailable"},
@@ -510,12 +540,27 @@ const OverlayRule overlayRules[] = {
     {"surface-scene-error", "Native scene SurfaceView:", "SurfaceView: scene error"},
     {"standalone-api", "Standalone API: incompatible", "Standalone API: incompatible"},
     {"standalone-api", "Standalone API: unavailable", "Standalone API: unavailable"},
+    {"standalone-qml", "Standalone shared QML: manager resources selected", "Standalone: shared QML"},
+    {"standalone-qml-error", "Standalone shared QML: manager resources unavailable", "Standalone: shared QML unavailable"},
+    {"standalone-qml-error", "Standalone shared QML: Preview.qml unavailable", "Standalone: shared QML unavailable"},
+    {"standalone-webview-bridge", "Standalone WebView: shared bridge loaded", "Standalone: shared WebView bridge"},
+    {"standalone-cleanup", "Standalone cleanup: removed shared APK files", "Standalone: shared APK removed"},
+    {"standalone-cleanup-detached", "Standalone cleanup: detached shared APK set", "Standalone: removed from library"},
+    {"standalone-library-removed", "Standalone library: uninstall detected", "Standalone: uninstall detected"},
+    {"standalone-library-restored", "Standalone library: installation detected again", "Standalone: installation detected"},
+    {"standalone-cleanup-observed", "Standalone cleanup: installation observed", "Standalone: installation observed"},
+    {"standalone-cleanup-error", "Standalone cleanup:", "Standalone: cleanup unavailable"},
+    {"uninstall-instructions", "ACL uninstall: removal instructions displayed", "Uninstall: manual removal instructions displayed"},
+    {"uninstall-result", "ACL uninstall: checked manual removal:", "Uninstall: manual removal checked"},
+    {"uninstall-error", "ACL uninstall:.*(cannot|invalid|closed|too many)", "Uninstall: instructions unavailable"},
     {"standalone-splash", "Standalone splash: waiting for the first scene frame", "Splash: waiting for scene"},
     {"standalone-splash", "Standalone splash: first scene frame presented", "Splash: scene presented"},
     {"splash-icon", "Splash icon: library icon rendered", "Splash icon: library rendered"},
     {"splash-icon", "Splash icon: library icon rendering failed; using installed icon", "Splash icon: installed fallback"},
     {"splash-icon", "Splash icon: APK icon rendered", "Splash icon: APK rendered"},
     {"splash-icon", "Splash icon: APK rendering failed; using installed icon", "Splash icon: installed fallback"},
+    {"library-icon", "Library icons: Aurora filter applied", "Library: Aurora icon filter applied"},
+    {"library-icon-error", "Library icons: Aurora filter failed; showing original", "Library: icon filter failed"},
     {"embedded-splash", "Embedded splash: waiting for the first scene frame", "Embedded splash: waiting for scene"},
     {"embedded-splash", "Embedded splash: first scene frame presented", "Embedded splash: scene presented"},
     {"aurora-style", "Overscroll edge visuals suppressed", "Aurora: overscroll visuals off"},
@@ -647,17 +692,23 @@ const OverlayRule overlayRules[] = {
     {"aurora-style", "ACL aurora-style: background icon recognition unavailable", "Aurora style: background icon recognition unavailable"},
     {"aurora-style", "ACL aurora-style: background icon priority unavailable", "Aurora style: background icon priority unavailable"},
     {"aurora-style", "gfx: Aurora Canvas preserves application colors", "Aurora Canvas: original colors"},
+    {"orientation-frame", "Orientation transition: waiting for new frame", "Orientation: waiting for new frame"},
+    {"orientation-frame", "Orientation transition: new frame ready", "Orientation: new frame ready"},
+    {"orientation-frame", "Orientation transition: waiting for SurfaceView frames", "Orientation: waiting for SurfaceView frames"},
+    {"orientation-unity", "unity: orientation surface update", "Orientation: Unity surface update"},
+    {"orientation-unity", "unity: orientation EGL surface tagged", "Orientation: Unity EGL surface tagged"},
+    {"orientation-unity", "unity: orientation native window tagged", "Orientation: Unity native window tagged"},
+    {"orientation-unity", "unity: EGL surface has no orientation scope", "Orientation: Unity EGL surface untracked"},
     {"back-preview", "Back preview: previous CPU frame saved", "Back preview: previous CPU frame saved"},
     {"back-preview", "Back preview: previous GPU frame saved", "Back preview: previous GPU frame saved"},
     {"back-preview", "Back preview: previous native scene saved", "Back preview: previous native scene saved"},
     {"back-preview", "Back preview: asynchronous native scene capture started", "Back preview: asynchronous scene capture started"},
     {"back-preview", "Back preview: native scene frame after Back", "Back preview: native scene frame after Back"},
-    {"back-preview", "Back preview: blur fade started", "Back preview: blur fade started"},
     {"back-preview", "Back preview: synthetic glass fade started", "Back preview: glass fade started"},
     {"back-preview", "Back preview: previous frame unavailable", "Back preview: previous frame unavailable"},
-    {"back-preview", "Back preview: blurred current CPU frame", "Back preview: blurred current CPU frame"},
-    {"back-preview", "Back preview: blurred current GPU frame", "Back preview: blurred current GPU frame"},
-    {"back-preview", "Back preview: frosted glass active", "Back preview: frosted glass active"},
+    {"back-preview", "Back preview: current CPU frame", "Back preview: current CPU frame"},
+    {"back-preview", "Back preview: current GPU frame", "Back preview: current GPU frame"},
+    {"back-preview", "Back preview: current native scene", "Back preview: current native scene"},
     {"back-preview", "Back preview: history push", "Back preview: history push"},
     {"back-preview", "Back preview: history pop", "Back preview: history pop"},
     {"back-preview", "Back preview: Compose navigation observer ready", "Back preview: Compose observer ready"},
@@ -789,6 +840,7 @@ const OverlayRule overlayRules[] = {
     {"native-webview", "Native WebView: Android User-Agent selected", "Android WebView: Android User-Agent"},
     {"native-webview", "Native WebView: waiting for browser startup", "Android WebView: waiting for browser"},
     {"native-webview", "Native WebView: startup ready", "Android WebView: browser ready"},
+    {"native-webview-signin", "Native WebView: sign-in browser resumed", "Google sign-in: foreground WebView resumed"},
     {"native-webview", "Native WebView: startup (?:timed out|command queue full)", "Android WebView: startup failed"},
     {"native-webview", "Native WebView: User-Agent rejected", "Android WebView: User-Agent rejected"},
     {"native-webview", "Native WebView: per-view setting ignored:", "Android WebView: system profile retained"},
@@ -802,6 +854,8 @@ const OverlayRule overlayRules[] = {
     {"native-webview-cookie", "Native WebView: CEF cookie store not accepting [A-Za-z]+ yet", "Android WebView: cookie store busy, retrying"},
     {"native-webview-cookie", "Native WebView: CEF cookie [A-Za-z]+ accepted after [0-9]+ ms retry", "Android WebView: cookie retry succeeded"},
     {"native-webview-ime", "Native WebView: native IME editor connected", "Android WebView: native keyboard connected"},
+    {"native-webview-ime", "Native WebView: system keyboard requested after focus", "Android WebView: keyboard requested after focus"},
+    {"native-webview-ime", "Native WebView: system keyboard visible", "Android WebView: system keyboard visible"},
     {"native-webview-ime", "Native WebView: (?:input|editor input).*?(?:rejected|failed|stopped)", "Android WebView: input rejected"},
     {"native-webview-bridge", "Native WebView: navigation callback (?:unavailable|failed|interrupted)", "Android WebView: navigation callback failed"},
     {"native-webview-bridge", "Native WebView: POST form submit observed", "Android WebView: POST form submit observed"},
@@ -826,6 +880,7 @@ const OverlayRule overlayRules[] = {
     {"native-webview-bridge", "Native WebView: diag after click \\+15s loading=1", "Android WebView: still loading 15 s after click"},
     {"google-login-gpu", "WebView GPU: native EGL texture capture unavailable; software fallback", "WebView GPU: software fallback"},
     {"google-login-frames", "Shared microG UI frame ready:", "Shared microG UI frame ready"},
+    {"google-login-android-ui", "Shared microG UI: Android elements", "microG: Android UI"},
     {"google-login-frames", "Shared microG frame suppressed: window ownership is unavailable", "Shared microG frame suppressed: window ownership is unavailable"},
     {"google-login-frames", "Shared microG UI cleanup is blocked; sign-in remains reserved", "Shared microG UI cleanup is blocked; sign-in remains reserved"},
     {"ordered-broadcasts", "Shared microG client ordered broadcast received", "Shared microG client ordered broadcast received"},
@@ -900,6 +955,8 @@ const OverlayRule overlayRules[] = {
     {"runtime", "ACL runtime: app process inherited shared libraries", "Runtime: process inherited shared libraries"},
     {"runtime", "ACL display: built-in display category resolved", "Display: built-in category exposes main screen"},
     {"runtime", "ACL display: main display type is internal", "Display: main screen is internal"},
+    {"runtime", "ACL display: Android window keep-screen-on requested", "Display: screen-on requested"},
+    {"runtime", "ACL display: Android window keep-screen-on released", "Display: screen-on released"},
     {"runtime", "ACL NFC: NDEF message parsed", "NFC: NDEF message parsed"},
     {"runtime", "ACL NFC: tag metadata available", "NFC: tag metadata available"},
     {"runtime", "ACL NFC: reader available", "NFC: reader available"},
@@ -949,6 +1006,11 @@ const OverlayRule overlayRules[] = {
     {"runtime", "ACL install: restored open guest install sessions", "Installer: restored unfinished downloads"},
     {"runtime", "ACL install: inherited guest install session created", "Installer: inherited session created"},
     {"runtime", "ACL install: preapproval unavailable before commit", "Installer: confirmation still required at commit"},
+    {"runtime", "APK update: stage=building-rpm", "APK update: building RPM"},
+    {"runtime", "APK update: stage=staging", "APK update: staging APK"},
+    {"runtime", "APK update: stage=waiting-rpm", "APK update: waiting for RPM"},
+    {"runtime", "APK update: stage=published", "APK update: published"},
+    {"runtime", "APK update: stage=timeout", "APK update: confirmation timed out"},
     {"runtime", "ACL text selection: built entity configuration", "Text classifier: configured entity types"},
     {"runtime", "ACL text selection: fallback has no link or language model", "Text classifier: empty link and language suggestions"},
     {"runtime", "ACL resources: inflated a drawable at its current XML tag", "Resources: child drawable inflated"},
@@ -1643,13 +1705,14 @@ QString safeEvent(const QString &source, const QString &message, bool error)
         "^(?:APK path validation: rejected reason=(?:malformed-url|missing-scheme|content-uri|web-url|"
         "unsupported-scheme|file-url-has-host|file-url-has-query-or-fragment|not-local-file-url|nul-character|"
         "not-absolute|network-path|unclean-path|root-directory|unsupported-extension)"
-        "|APK request: source=(?:runtime-open-uri|activation|direct|legacy-open-file) count=[0-9]{1,6}"
+        "|APK request: source=(?:runtime-open-uri|activation|direct) count=[0-9]{1,6}"
         "|APK request: source=runtime-open-uri rejected=missing-uri"
         "|APK request: rejected=argument-count-or-length"
         "|APK import: source=(?:external|manager)"
         "|APK import: format=(?:single|bundle)"
         "|APK library import: stage=(?:open|copy|inspect|install)"
         "|APK library import: result=(?:success|failed)"
+        "|APK update: stage=(?:building-rpm|staging|waiting-rpm|published|timeout)"
         "|Standalone RPM: requested"
         "|Standalone RPM: preflight failed"
         "|Standalone RPM: builder finished exit=-?[0-9]{1,10} normal=[01] timed-out=[01]"
@@ -2395,10 +2458,6 @@ bool readStandaloneCaptureState(int directoryFd, QByteArray *state, QString *err
     state->clear();
     const int fd = ::openat(directoryFd, ".capture-state", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
-        if (errno == ENOENT) {
-            *state = QByteArray("legacy");
-            return true;
-        }
         *error = QString::fromLocal8Bit(std::strerror(errno));
         return false;
     }
@@ -2840,7 +2899,7 @@ bool loadSnapshot(const QString &path, Snapshot *state, QString *error)
     quint8 enabled = 0;
     stream >> magic >> version >> enabled >> state->rejected >> count;
     if (stream.status() != QDataStream::Ok || magic != SnapshotMagic ||
-        (version != 1 && version != SnapshotVersion) ||
+        version != SnapshotVersion ||
         enabled > 1 || count > MaxRemoteClients ||
         !readString(stream, &state->history, MaxJournalBytes / int(sizeof(QChar))) ||
         !readString(stream, &state->detailed, MaxDetailedBytes / int(sizeof(QChar)))) {
@@ -2859,7 +2918,7 @@ bool loadSnapshot(const QString &path, Snapshot *state, QString *error)
         }
         state->remote.insert(key, history);
     }
-    if (version >= 2) {
+    {
         quint32 cursorCount = 0;
         stream >> cursorCount;
         if (stream.status() != QDataStream::Ok || cursorCount > MaxStandaloneExportCursors) {
@@ -3526,7 +3585,7 @@ bool ErrorLog::detailedReport(QString *text, QString *error)
             return false;
         }
         managerText = reportHeader() + MemoryLogBus::statistics() +
-            QStringLiteral("\nManager log section (local and legacy remote sources):\n"
+            QStringLiteral("\nManager log section (local and preview sources):\n"
                            "Detailed log: may contain private data.\n\n") + memoryDetailed;
         if (!storageError.isEmpty())
             managerText.prepend(QStringLiteral("[Automatic log storage failed; recent events may be lost.]\n"));
@@ -3569,7 +3628,7 @@ bool ErrorLog::saveDetailedReport(QString *path, QString *error, bool *partial,
             return false;
         }
         managerText = reportHeader() + MemoryLogBus::statistics() +
-            QStringLiteral("\nManager log section (local and legacy remote sources):\n"
+            QStringLiteral("\nManager log section (local and preview sources):\n"
                            "Detailed log: may contain private data.\n\n") + memoryDetailed;
         if (!storageError.isEmpty())
             managerText.prepend(QStringLiteral("[Automatic log storage failed; recent events may be lost.]\n"));

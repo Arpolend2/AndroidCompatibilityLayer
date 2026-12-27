@@ -266,7 +266,3 @@ bool ExternalApkReceiver::submitFrom(const QStringList &arguments, const char *s
     return true;
 }
 
-void ExternalApkReceiver::openFile(const QStringList &arguments)
-{
-    submitFrom(arguments, "legacy-open-file");
-}

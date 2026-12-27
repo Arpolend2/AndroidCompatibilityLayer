@@ -1,4 +1,5 @@
 #include "../preview.h"
+#include "../back_preview_size.h"
 #include "../preview_orientation.h"
 #include "../audio_output.h"
 #include "../camera_host.h"
@@ -14,6 +15,7 @@
 #include "../log_channel.h"
 #include "../cef_cookie_store.h"
 #include "../../core/src/apk/mg_apk.h"
+#include "../../core/src/run/mg_run.h"
 #include "preview_shortcuts_stubs.h"
 
 #include <QGuiApplication>
@@ -21,10 +23,13 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFocusEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QQmlComponent>
+#include <QQmlEngine>
 #include <QQuickWindow>
 #include <QThread>
 #include <QTemporaryDir>
@@ -32,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
@@ -119,6 +125,14 @@ public:
     using PreviewSurface::mouseMoveEvent;
     using PreviewSurface::mouseReleaseEvent;
     using PreviewSurface::mouseUngrabEvent;
+};
+
+class OrientationTestPlayer : public PreviewPlayer
+{
+public:
+    using PreviewPlayer::PreviewPlayer;
+    bool scene = false;
+    bool usesNativeSceneRenderer() const override { return scene; }
 };
 
 static bool checkPhysicalMouseButtons(PreviewPlayer &player)
@@ -356,12 +370,29 @@ extern "C" int megler_back(unsigned, unsigned)
     while (!releaseBack.load()) QThread::msleep(1);
     return backAnswer.load();
 }
-extern "C" void megler_set_surface(int width, int height, int, int rotation)
+static mg_surface testSurface = {};
+static quint64 testPresentedSurfaceSequence = 0;
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+static quint64 testPresentedEglSequence = 0;
+#endif
+extern "C" void mg_run_surface(mg_surface *out) { *out = testSurface; }
+extern "C" bool mg_run_request_surface_frame() { ++testSurface.seq; return true; }
+extern "C" uint64_t mg_java_gfx_presented_surface_sequence() { return testPresentedSurfaceSequence; }
+extern "C" uint64_t mg_java_gl_presented_surface_sequence() { return 0; }
+extern "C" void megler_set_surface(int width, int height, int density, int rotation)
 {
     ++surfaceCalls;
     surfaceWidth = width;
     surfaceHeight = height;
     surfaceRotation = rotation;
+    if (testSurface.width != width || testSurface.height != height ||
+        testSurface.density_dpi != density || testSurface.rotation != rotation) {
+        testSurface.width = width;
+        testSurface.height = height;
+        testSurface.density_dpi = density;
+        testSurface.rotation = rotation;
+        ++testSurface.seq;
+    }
 }
 extern "C" void megler_stop() { ++stops; runIsActive = false; }
 megler_gfx_host previewGraphics() { return {}; }
@@ -419,6 +450,7 @@ void PreviewGpuCanvasHost::setNativeTypedSceneFrameCallback(const NativeTypedSce
 }
 megler_gfx_host previewGraphics(PreviewGpuCanvasHost *) { return {}; }
 extern "C" bool mg_egl_set_native_display(void *) { return true; }
+extern "C" uint64_t mg_egl_presented_surface_sequence() { return testPresentedEglSequence; }
 extern "C" void mg_java_gfx_take_scene_record_timing(uint64_t *nanos, uint64_t *count)
 {
     *nanos = 0;
@@ -430,6 +462,7 @@ static bool checkNativeSceneSurface(int width, int height)
     QQuickWindow window;
     window.setGeometry(0, 0, width, height);
     PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
+    player.setNativeUi(true);
     PreviewSceneComposition *composition = new PreviewSceneComposition(window.contentItem());
     composition->setSize(QSizeF(width, height));
     player.attachNativeSceneComposition(composition);
@@ -507,8 +540,8 @@ static bool checkNativeSceneSurface(int width, int height)
         QThread::msleep(1);
     }
     const QImage previous = player.backPreview();
-    if (!captured.load() || previous.size() != QSize(runConfig.width, runConfig.height) ||
-        previous.pixelColor(width / 2, height / 2) != QColor(Qt::blue)) {
+    if (!captured.load() || previous.size() != QSize(runConfig.width / 2, runConfig.height / 2) ||
+        previous.pixelColor(previous.width() / 2, previous.height() / 2) != QColor(Qt::blue)) {
         std::fprintf(stderr, "Native scene previous-frame capture failed\n");
         return false;
     }
@@ -621,6 +654,7 @@ static bool checkGpuBackPreview(int width, int height)
     QQuickWindow window;
     window.setGeometry(0, 0, width, height);
     GpuCanvasPreviewPlayer player;
+    player.setNativeUi(true);
     PreviewSurface *surface = new PreviewSurface(window.contentItem());
     surface->setSize(QSizeF(width, height));
     surface->setPlayer(&player);
@@ -679,21 +713,21 @@ static bool checkGpuBackPreview(int width, int height)
         });
     };
     activityFrameObserver(activityFrameUser, 1, false);
-    if (!present(1, false) || !waitFor([&]() { return player.hasBlurredCurrentFrame(); })) return false;
-    const QImage blurred = player.blurredCurrentFrame();
-    if (blurred.size() != QSize(width, height).scaled(QSize(48, 48), Qt::KeepAspectRatio) || blurred.pixelColor(0, 1).red() < 240 ||
-        blurred.pixelColor(blurred.width() - 1, 1).green() < 240 ||
-        blurred.pixelColor(blurred.width() / 2, blurred.height() / 2).red() < 40 ||
-        blurred.pixelColor(blurred.width() / 2, blurred.height() / 2).green() < 40) return false;
-    if (!gpuRelease(gpuPresentUser, 0xfffffffeU) || !player.hasBlurredCurrentFrame()) {
+    if (!present(1, false) || !waitFor([&]() { return player.hasCurrentBackFrame(); })) return false;
+    const QImage current = player.currentBackFrame();
+    if (current.size() != backPreviewSize(QSize(width, height)) ||
+        current.pixelColor(current.width() / 4, current.height() / 2).red() < 240 ||
+        current.pixelColor(current.width() * 3 / 4, current.height() / 2).green() < 240) return false;
+    if (!gpuRelease(gpuPresentUser, 0xfffffffeU) || !player.hasCurrentBackFrame()) {
         std::fprintf(stderr, "Freeing an unrelated GPU bitmap discarded the current GPU frame\n");
         return false;
     }
     if (!onWorker([&]() { activityFrameObserver(activityFrameUser, 2, true); return true; }) ||
         !waitFor([&]() { return player.hasBackPreview(); })) return false;
     const QImage previous = player.backPreview();
-    if (previous.size() != QSize(width, height) || previous.pixelColor(width / 4, height / 2).red() < 240 ||
-        previous.pixelColor(width * 3 / 4, height / 2).green() < 240) return false;
+    if (previous.size() != QSize(width / 2, height / 2) ||
+        previous.pixelColor(previous.width() / 4, previous.height() / 2).red() < 240 ||
+        previous.pixelColor(previous.width() * 3 / 4, previous.height() / 2).green() < 240) return false;
     if (!player.gpuState()->holdCanvasFrame() || !present(2, true)) {
         std::fprintf(stderr, "GPU Canvas frame could not be staged behind the Back snapshot\n");
         return false;
@@ -717,36 +751,36 @@ static bool checkGpuBackPreview(int width, int height)
     }
     if (!onWorker([&]() { activityFrameObserver(activityFrameUser, 3, true); return true; }) ||
         !waitFor([&]() { return player.hasBackPreview(); }) ||
-        player.backPreview().pixelColor(width / 2, height / 2).blue() < 240) return false;
+        player.backPreview().pixelColor(width / 4, height / 4).blue() < 240) return false;
     if (!player.gestureBack() || !player.hasBackPreview()) return false;
     activityFrameObserver(activityFrameUser, 4, -1);
     player.endGestureFrameWait();
-    if (!player.hasBackPreview() || player.backPreview().pixelColor(width / 4, height / 2).red() < 240 ||
-        player.backPreview().pixelColor(width * 3 / 4, height / 2).green() < 240) return false;
+    if (!player.hasBackPreview() || player.backPreview().pixelColor(width / 8, height / 4).red() < 240 ||
+        player.backPreview().pixelColor(width * 3 / 8, height / 4).green() < 240) return false;
     if (!player.gestureBack()) return false;
     activityFrameObserver(activityFrameUser, 5, -1);
     player.endGestureFrameWait();
     if (player.hasBackPreview()) return false;
     activityFrameObserver(activityFrameUser, 6, true);
-    if (player.hasBackPreview() || player.hasBlurredCurrentFrame()) return false;
+    if (player.hasBackPreview() || player.hasCurrentBackFrame()) return false;
     QThread::msleep(260);
-    if (!present(6, true) || !waitFor([&]() { return player.hasBlurredCurrentFrame(); }) ||
-        player.blurredCurrentFrame().pixelColor(1, 1).blue() < 240) return false;
+    if (!present(6, true) || !waitFor([&]() { return player.hasCurrentBackFrame(); }) ||
+        player.currentBackFrame().pixelColor(1, 1).blue() < 240) return false;
     if (!onWorker([&]() { return gpuRelease(gpuPresentUser, presentedTexture); }) ||
-        player.hasBlurredCurrentFrame() || !player.blurredCurrentFrame().isNull()) {
+        player.hasCurrentBackFrame() || !player.currentBackFrame().isNull()) {
         std::fprintf(stderr, "Freeing the presented GPU texture retained its fallback frame\n");
         return false;
     }
     QThread::msleep(260);
-    if (!present(6, true) || !waitFor([&]() { return player.hasBlurredCurrentFrame(); })) {
+    if (!present(6, true) || !waitFor([&]() { return player.hasCurrentBackFrame(); })) {
         std::fprintf(stderr, "GPU fallback did not recover after presented texture release\n");
         return false;
     }
     runConfig.place_egl_layer(runConfig.user, 0, 0, 0, width, height, 0);
-    if (player.hasBlurredCurrentFrame()) return false;
+    if (player.hasCurrentBackFrame()) return false;
     if (!present(6, true)) return false;
     QCoreApplication::processEvents();
-    if (player.hasBlurredCurrentFrame()) return false;
+    if (player.hasCurrentBackFrame()) return false;
     diagnosticMessages.clear();
     const QtMessageHandler previousHandler = qInstallMessageHandler(captureDiagnostic);
     const bool transitioned = onWorker([&]() { activityFrameObserver(activityFrameUser, 7, true); return true; });
@@ -754,12 +788,12 @@ static bool checkGpuBackPreview(int width, int height)
     if (!transitioned || player.hasBackPreview() ||
         !diagnosticMessages.contains(QStringLiteral("Back preview reason: GPU layers present"))) return false;
     player.setDisplayRotation(1);
-    if (player.hasBackPreview() || player.hasBlurredCurrentFrame()) return false;
+    if (player.hasBackPreview() || player.hasCurrentBackFrame()) return false;
     std::vector<unsigned int> cpuPixels(width * height, 0xff2468ac);
     activityFrameGeneration = 7;
     runConfig.window.present_pixels(runConfig.window.user, cpuPixels.data(), width, height, width * 4);
     activityFrameGeneration = 0;
-    if (!gpuRelease(gpuPresentUser, 0xfffffffeU) || !player.hasBlurredCurrentFrame()) {
+    if (!gpuRelease(gpuPresentUser, 0xfffffffeU) || !player.hasCurrentBackFrame()) {
         std::fprintf(stderr, "Freeing an unrelated GPU bitmap discarded the current CPU frame\n");
         return false;
     }
@@ -768,8 +802,117 @@ static bool checkGpuBackPreview(int width, int height)
 }
 #endif
 
+static bool verifyDisplayedOrientationCover()
+{
+    QString coverPath = QString::fromLocal8Bit(qgetenv("ACL_ORIENTATION_COVER_QML"));
+    if (coverPath.isEmpty())
+        coverPath = QFileInfo(QString::fromUtf8(__FILE__)).dir().absoluteFilePath(
+            QStringLiteral("../../qml/OrientationFrameCover.qml"));
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl::fromLocalFile(coverPath));
+    std::unique_ptr<QObject> object(component.create());
+    QQuickItem *cover = qobject_cast<QQuickItem *>(object.get());
+    if (!cover) {
+        std::fprintf(stderr, "Cannot create orientation cover: %s\n", qPrintable(component.errorString()));
+        return false;
+    }
+    QQuickWindow window;
+    window.resize(100, 200);
+    class DisplayTestPlayer : public PreviewPlayer {
+    public:
+        DisplayTestPlayer() : PreviewPlayer(QStringLiteral("."), QStringLiteral(".")) {}
+        bool usesGpuSurface() const override { return false; }
+    } player;
+    player.setCpuPresentationOnly(true);
+    PreviewSurface surface(window.contentItem());
+    surface.setProperty("width", 100);
+    surface.setProperty("height", 200);
+    surface.setPlayer(&player);
+    cover->setParentItem(window.contentItem());
+    cover->setProperty("player", QVariant::fromValue(static_cast<QObject *>(&player)));
+    window.show();
+    player.setViewport(100, 200, 1, 0);
+    if (!startTestPlayer(player) || !runConfig.window.present_pixels) return false;
+
+    auto present = [&](quint64 sequence, unsigned int pixel) {
+        std::vector<unsigned int> pixels(100 * 200, pixel);
+        testPresentedSurfaceSequence = sequence;
+        runConfig.window.present_pixels(runConfig.window.user, pixels.data(), 100, 200, 100 * 4);
+    };
+    auto waitForColor = [&](const QColor &expected) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 4000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            const QImage image = window.grabWindow();
+            if (!image.isNull() && image.pixelColor(image.width() / 2, image.height() / 2) == expected)
+                return true;
+            QThread::msleep(10);
+        }
+        return false;
+    };
+
+    present(10, 0xffff0000);
+    if (!waitForColor(QColor(Qt::red))) {
+        std::fprintf(stderr, "Initial Android frame was not displayed\n");
+        return false;
+    }
+    player.beginOrientationFrameWait();
+    player.expectOrientationFrame(12);
+    if (!waitForColor(QColor(Qt::black))) {
+        std::fprintf(stderr, "Orientation cover did not hide the old frame\n");
+        return false;
+    }
+    present(11, 0xff0000ff);
+    QElapsedTimer staleTimer;
+    staleTimer.start();
+    while (staleTimer.elapsed() < 250) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        const QImage image = window.grabWindow();
+        if (!player.orientationFramePending() || image.isNull() ||
+            image.pixelColor(image.width() / 2, image.height() / 2) != QColor(Qt::black)) {
+            std::fprintf(stderr, "Stale frame removed the orientation cover\n");
+            return false;
+        }
+        QThread::msleep(10);
+    }
+    present(12, 0xff00ff00);
+    if (!waitForColor(QColor(Qt::green)) || player.orientationFramePending()) {
+        std::fprintf(stderr, "New frame did not appear after orientation fade\n");
+        return false;
+    }
+    testPresentedSurfaceSequence = 0;
+    return notifyGuestExit();
+}
+
 int main(int argc, char **argv)
 {
+    const bool orientationOnly = argc == 2 && QByteArray(argv[1]) == "--orientation-only";
+    const bool orientationRealOnly = argc == 2 && QByteArray(argv[1]) == "--orientation-real-only";
+    if (backPreviewSize(QSize(1, 1)) != QSize(1, 1) ||
+        backPreviewSize(QSize(1, 101)) != QSize(1, 50) ||
+        backPreviewSize(QSize(443, 960)) != QSize(221, 480) ||
+        backPreviewSize(QSize(960, 443)) != QSize(480, 221)) return 1;
+    {
+        QVector<int> images;
+        QVector<QSize> sizes;
+        QVector<quint64> requests;
+        qint64 discarded = 0;
+        for (int i = 1; i <= 10; ++i) {
+            images.append(i);
+            sizes.append(QSize(i, i + 1));
+            requests.append(quint64(i));
+            trimBackPreviewHistory(images, sizes, &requests, discarded);
+        }
+        if (images.size() != 8 || discarded != 2 || images.first() != 3 ||
+            sizes.first() != QSize(3, 4) || requests.indexOf(1) != -1 || requests.first() != 3)
+            return 1;
+        popBackPreviewHistory(images, sizes, &requests, discarded, 3);
+        if (images.size() != 5 || sizes.size() != 5 || requests.size() != 5 ||
+            images.last() != 7 || requests.last() != 7 || discarded != 2) return 1;
+        popBackPreviewHistory(images, sizes, &requests, discarded, 100);
+        if (!images.isEmpty() || !sizes.isEmpty() || !requests.isEmpty() || discarded != 0) return 1;
+    }
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     QSurfaceFormat format;
     format.setRenderableType(QSurfaceFormat::OpenGLES);
@@ -795,6 +938,99 @@ int main(int argc, char **argv)
     LogChannel log;
     if (!log.available()) return 1;
     qputenv("ANDROID_COMPATIBILITY_LAYER_CORE_LOG_SOCKET", log.path().toLocal8Bit());
+    {
+        QQuickWindow window;
+        window.resize(100, 200);
+        if (!orientationOnly) window.show();
+        OrientationTestPlayer orientation(QStringLiteral("."), QStringLiteral("."));
+        PreviewSurface surface(window.contentItem());
+        orientation.setSurface(&surface);
+        orientation.setViewport(100, 200, 1, 0);
+        orientation.beginOrientationFrameWait();
+        orientation.expectOrientationFrame(11);
+        orientation.acceptOrientationFrame(10, 100, 200);
+        orientation.acceptOrientationFrame(11, 200, 100);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.beginOrientationFrameWait();
+        orientation.acceptOrientationFrame(11, 100, 200);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.expectOrientationFrame(12);
+        orientation.acceptOrientationFrame(11, 100, 200);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.acceptOrientationFrame(12, 100, 200);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.acceptOrientationFrame(11, 100, 200);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.scene = true;
+        orientation.acceptOrientationFrame(12, 100, 200);
+        if (!QMetaObject::invokeMethod(&window, "beforeSynchronizing", Qt::DirectConnection) ||
+            !QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection)) return 1;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.scene = false;
+        orientation.acceptOrientationFrame(12, 100, 200, true);
+        if (!QMetaObject::invokeMethod(&window, "beforeSynchronizing", Qt::DirectConnection) ||
+            !QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection)) return 1;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.acceptOrientationFrame(12, 100, 200);
+        orientation.scene = true;
+        if (!QMetaObject::invokeMethod(&window, "beforeSynchronizing", Qt::DirectConnection) ||
+            !QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection)) return 1;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (!orientation.orientationFramePending()) return 1;
+        orientation.acceptOrientationFrame(12, 100, 200, true);
+        if (orientationOnly) {
+            if (!QMetaObject::invokeMethod(&window, "beforeSynchronizing", Qt::DirectConnection) ||
+                !QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection)) return 1;
+        }
+        QElapsedTimer timer;
+        timer.start();
+        while (orientation.orientationFramePending() && timer.elapsed() < 2000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (orientation.orientationFramePending()) return 1;
+    }
+    if (orientationRealOnly && !verifyDisplayedOrientationCover()) return 1;
+    if (orientationOnly || orientationRealOnly) {
+#ifdef MG_EXPERIMENTAL_GPU_COMPOSITION
+        PreviewPlayer stale(QStringLiteral("."), QStringLiteral("."));
+        if (!startTestPlayer(stale) || !runConfig.present_egl_window) return 1;
+        testSurface.seq = 20;
+        testPresentedEglSequence = 20;
+        if (runConfig.present_egl_window(runConfig.window.user, nullptr, nullptr, 100, 200) != 1 ||
+            !stale.frame().isNull()) return 1;
+        testPresentedEglSequence = 0;
+#endif
+        return 0;
+    }
+    {
+        class BackGeometryPlayer : public PreviewPlayer {
+        public:
+            BackGeometryPlayer() : PreviewPlayer(QStringLiteral("."), QStringLiteral(".")),
+                                   image(1, 1, QImage::Format_RGB32) { image.fill(Qt::red); }
+            QImage backPreview() const override { return image; }
+            QSize backPreviewSourceSize() const override { return QSize(1, 3); }
+            QImage image;
+        } geometryPlayer;
+        PreviewSurface surface;
+        surface.setSize(QSizeF(30, 30));
+        surface.setBackPreview(true);
+        surface.setPlayer(&geometryPlayer);
+        auto paint = [&]() {
+            QImage result(30, 30, QImage::Format_RGB32);
+            QPainter painter(&result);
+            surface.paint(&painter);
+            return result;
+        };
+        geometryPlayer.setNativeUi(true);
+        const QImage native = paint();
+        geometryPlayer.setNativeUi(false);
+        const QImage androidOnly = paint();
+        if (native.pixelColor(0, 15) != QColor(Qt::black) ||
+            native.pixelColor(15, 15) != QColor(Qt::red) ||
+            androidOnly.pixelColor(0, 15) != QColor(Qt::red)) return 1;
+    }
     if (app.arguments().contains(QStringLiteral("--mouse-buttons"))) {
         PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
         if (!startTestPlayer(player)) return 1;
@@ -829,7 +1065,7 @@ int main(int argc, char **argv)
     }
     if (app.arguments().contains(QStringLiteral("--gpu-back"))) {
         const bool passed = checkGpuBackPreview(96, 48) && checkGpuBackPreview(48, 96);
-        std::fprintf(passed ? stdout : stderr, "GPU previous frame, low-resolution blur and layered fallback: %s\n",
+        std::fprintf(passed ? stdout : stderr, "GPU previous and current frame and layered fallback: %s\n",
                      passed ? "passed" : "FAILED");
         return passed ? 0 : 1;
     }
@@ -873,10 +1109,20 @@ int main(int argc, char **argv)
         PreviewPlayer worker(QStringLiteral("."), QStringLiteral("."));
         worker.setCpuPresentationOnly(true);
         if (!startTestPlayer(worker)) return 1;
-        if (runConfig.display.orientation || runConfig.display.user) {
+        if (runConfig.display.orientation || runConfig.display.user != &worker ||
+            !runConfig.display.window_awake) {
             std::fprintf(stderr, "CPU-only embedded worker must not register a window orientation callback\n");
             return 1;
         }
+        runConfig.display.window_awake(runConfig.display.user, true);
+        app.processEvents();
+        if (!worker.screenAwakeRequested()) return 1;
+        if (!notifyGuestExit()) return 1;
+        app.processEvents();
+        if (worker.screenAwakeRequested()) return 1;
+        runConfig.display.window_awake(runConfig.display.user, true);
+        app.processEvents();
+        if (worker.screenAwakeRequested()) return 1;
     }
     {
         int delivered = 0;
@@ -899,6 +1145,7 @@ int main(int argc, char **argv)
         if (delivered != 0) return 1;
     }
     PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
+    player.setNativeUi(true);
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
     if (player.gpuState()->backCaptureStatus() != PreviewGpuState::BackCaptureNoCanvas) return 1;
     player.gpuState()->place(0, 0, 0, 8, 8, 0, &player);
@@ -999,10 +1246,30 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "Runtime settings were not passed to Megler\n");
         return 1;
     }
-    if (runConfig.display.orientation || runConfig.display.user || player.orientationMask() != -1) {
+    if (runConfig.display.orientation || runConfig.display.user != &player ||
+        !runConfig.display.window_awake || player.orientationMask() != -1) {
         std::fprintf(stderr, "Android orientation requests must remain controlled by Aurora\n");
         return 1;
     }
+    runConfig.display.window_awake(runConfig.display.user, true);
+    app.processEvents();
+    if (!player.screenAwakeRequested()) return 1;
+    runConfig.display.window_awake(runConfig.display.user, false);
+    app.processEvents();
+    if (player.screenAwakeRequested()) return 1;
+    player.setViewport(1070, 2340, 1);
+    if (testSurface.width != 439 || testSurface.height != 960 ||
+        testSurface.density_dpi != runConfig.density_dpi) {
+        std::fprintf(stderr, "Window resize changed the running Android display density\n");
+        return 1;
+    }
+    player.setViewport(2340, 1080, 1, 1);
+    if (testSurface.width != 960 || testSurface.height != 443 ||
+        testSurface.density_dpi != runConfig.density_dpi) {
+        std::fprintf(stderr, "Rotation changed the running Android display density\n");
+        return 1;
+    }
+    player.setViewport(1080, 2340, 1, 1);
     const int previousSurfaceCalls = surfaceCalls;
     player.setDisplayRotation(3);
     if (surfaceCalls != previousSurfaceCalls + 1 || surfaceWidth != 443 ||
@@ -1061,6 +1328,34 @@ int main(int argc, char **argv)
     }
     activityFrameObserver(activityFrameUser, 108, MEGLER_FRAME_RESET);
     if (player.hasBackPreview()) return 1;
+    auto checkHistoryLimit = [&](bool androidOnly, int generation) {
+        player.setNativeUi(!androidOnly);
+        activityFrameObserver(activityFrameUser, generation, MEGLER_FRAME_RESET);
+        for (int i = 0; i < 10; ++i) {
+            chainFrame(generation, 0xff000000U | unsigned(i + 1));
+            activityFrameObserver(activityFrameUser, ++generation, MEGLER_FRAME_PUSH);
+        }
+        if (!player.hasBackPreview() || player.backPreview().pixel(0, 0) != 0xff00000aU) return false;
+        activityFrameObserver(activityFrameUser, ++generation, -7);
+        if (!player.hasBackPreview() || player.backPreview().pixel(0, 0) != 0xff000003U) return false;
+        activityFrameObserver(activityFrameUser, ++generation, -1);
+        if (androidOnly) {
+            if (!player.hasBackPreview() || player.backPreview().pixel(0, 0) != 0xff000002U) return false;
+        } else if (player.hasBackPreview()) {
+            return false;
+        }
+        activityFrameObserver(activityFrameUser, ++generation, -100);
+        if (player.hasBackPreview()) return false;
+        chainFrame(generation, 0xff345678U);
+        activityFrameObserver(activityFrameUser, ++generation, MEGLER_FRAME_PUSH);
+        return player.hasBackPreview() && player.backPreview().pixel(0, 0) == 0xff345678U;
+    };
+    if (!checkHistoryLimit(false, 1000) || !checkHistoryLimit(true, 2000)) {
+        std::fprintf(stderr, "Back history limit or pop alignment failed\n");
+        return 1;
+    }
+    player.setNativeUi(true);
+    activityFrameObserver(activityFrameUser, 3000, MEGLER_FRAME_RESET);
     keys.clear();
     activityFrameObserver(activityFrameUser, 1, false);
     std::vector<unsigned int> previousPixels(443 * 960, 0xff2468ac);
@@ -1068,7 +1363,8 @@ int main(int argc, char **argv)
     runConfig.window.present_pixels(runConfig.window.user, previousPixels.data(), 443, 960, 443 * 4);
     activityFrameGeneration = 0;
     activityFrameObserver(activityFrameUser, 2, true);
-    if (!player.hasBackPreview() || player.backPreview().pixel(0, 0) != 0xff2468ac) {
+    if (!player.hasBackPreview() || player.backPreview().size() != QSize(221, 480) ||
+        player.backPreview().pixel(0, 0) != 0xff2468ac) {
         std::fprintf(stderr, "Activity transition did not retain its previous CPU frame\n");
         return 1;
     }
@@ -1081,7 +1377,8 @@ int main(int argc, char **argv)
         QPainter painter(&painted);
         previousSurface.paint(&painter);
         painter.end();
-        if (painted.pixel(221, 480) != 0xff2468ac) {
+        if (painted.pixel(221, 480) != 0xff2468ac ||
+            painted.pixel(0, 0) != 0xff2468ac || painted.pixel(442, 959) != 0xff2468ac) {
             std::fprintf(stderr, "Previous frame must not receive the frosted effect\n");
             return 1;
         }
@@ -1099,22 +1396,15 @@ int main(int argc, char **argv)
     std::vector<unsigned int> stripedPixels(443 * 960);
     for (int y = 0; y < 960; ++y)
         for (int x = 0; x < 443; ++x)
-            stripedPixels[y * 443 + x] = x % 2 ? 0xffffffff : 0xff000000;
+            stripedPixels[y * 443 + x] = (x / 16) % 2 ? 0xffffffff : 0xff000000;
     runConfig.window.present_pixels(runConfig.window.user, stripedPixels.data(), 443, 960, 443 * 4);
     activityFrameGeneration = 0;
-    const QImage blurred = player.blurredCurrentFrame();
-    if (!player.hasBlurredCurrentFrame() || blurred.isNull() ||
-        blurred.width() >= 443 || blurred.height() >= 960 ||
-        blurred.pixelColor(blurred.width() / 2, blurred.height() / 2).red() < 90 ||
-        blurred.pixelColor(blurred.width() / 2, blurred.height() / 2).red() > 165) {
-        std::fprintf(stderr, "Current CPU frame was not blurred for the fallback\n");
+    const QImage current = player.currentBackFrame();
+    if (!player.hasCurrentBackFrame() || current.size() != QSize(221, 480) ||
+        current.pixelColor(2, 0).red() != 0 || current.pixelColor(10, 0).red() != 255) {
+        std::fprintf(stderr, "Current CPU frame lost its detail\n");
         return 1;
     }
-    if (!player.captureBackBlurFade() || player.backBlurFadeFrame() != blurred) {
-        std::fprintf(stderr, "Could not freeze the blurred fallback\n");
-        return 1;
-    }
-    QColor frozenExpected;
     {
         TestSurface fallback;
         fallback.setBackPreview(true);
@@ -1125,54 +1415,27 @@ int main(int argc, char **argv)
         QPainter painter(&painted);
         fallback.paint(&painter);
         painter.end();
-        const QColor frosted = painted.pixelColor(221, 480);
-        frozenExpected = frosted;
-        if (frosted.red() < 140 || frosted.red() > 155 ||
-            frosted.green() <= frosted.red() || frosted.blue() < frosted.green()) {
-            std::fprintf(stderr, "Frosted fallback was not painted with the expected light tint\n");
+        if (painted.pixelColor(4, 480) != QColor(Qt::black) ||
+            painted.pixelColor(20, 480) != QColor(Qt::white)) {
+            std::fprintf(stderr, "Current-frame preview was blurred or tinted\n");
             return 1;
         }
     }
+    if (!player.gestureBack()) return 1;
     for (int y = 0; y < 960; ++y)
         for (int x = 0; x < 443; ++x)
             stripedPixels[y * 443 + x] = x < 221 ? 0xff000000 : 0xffffffff;
     activityFrameGeneration = 3;
     runConfig.window.present_pixels(runConfig.window.user, stripedPixels.data(), 443, 960, 443 * 4);
     activityFrameGeneration = 0;
-    const QImage edge = player.blurredCurrentFrame();
-    if (player.backBlurFadeFrame() != blurred || player.backBlurFadeFrame() == edge) {
-        std::fprintf(stderr, "Frozen Back blur changed with the current frame\n");
+    if (!player.hasCurrentBackFrame() || player.currentBackFrame() != current) {
+        std::fprintf(stderr, "Back gesture did not retain the current preview until release\n");
         return 1;
     }
-    {
-        TestSurface frozen;
-        frozen.setBackPreview(true);
-        frozen.setFrozenBackBlur(true);
-        frozen.setPlayer(&player);
-        frozen.setWidth(443);
-        frozen.setHeight(960);
-        QImage painted(443, 960, QImage::Format_ARGB32_Premultiplied);
-        QPainter painter(&painted);
-        frozen.paint(&painter);
-        painter.end();
-        if (painted.pixelColor(221, 480) != frozenExpected) {
-            std::fprintf(stderr, "Fade surface did not retain the original blurred frame\n");
-            return 1;
-        }
-    }
-    player.clearBackBlurFade();
-    const int edgeValue = edge.pixelColor(edge.width() / 2, edge.height() / 2).red();
-    if (edgeValue <= 40 || edgeValue >= 215 || edge.pixelColor(0, 0).red() != 0 ||
-        edge.pixelColor(edge.width() - 1, 0).red() != 255) {
-        std::fprintf(stderr, "Frosted blur must smoothly blend edges without flattening solid areas\n");
-        return 1;
-    }
+    player.endGestureFrameWait();
+    keys.clear();
     activityFrameObserver(activityFrameUser, 4, true);
     if (!player.hasBackPreview()) return 1;
-    if (player.captureBackBlurFade() || player.hasBackBlurFade()) {
-        std::fprintf(stderr, "A previous screen must not be captured as a blurred fallback\n");
-        return 1;
-    }
     if (!player.gestureBack() || !player.hasBackPreview()) return 1;
     activityFrameObserver(activityFrameUser, 5, -1);
     if (!player.hasBackPreview()) {
@@ -1191,7 +1454,7 @@ int main(int argc, char **argv)
     activityFrameObserver(activityFrameUser, 6, true);
     if (!player.hasBackPreview()) return 1;
     player.setDisplayRotation(2);
-    if (player.hasBackPreview() || player.hasBlurredCurrentFrame()) {
+    if (player.hasBackPreview() || player.hasCurrentBackFrame()) {
         std::fprintf(stderr, "Orientation change did not discard the back preview\n");
         return 1;
     }
@@ -1199,11 +1462,10 @@ int main(int argc, char **argv)
     activityFrameGeneration = 6;
     runConfig.window.present_pixels(runConfig.window.user, stripedPixels.data(), 960, 443, 960 * 4);
     activityFrameGeneration = 0;
-    if (!player.hasBlurredCurrentFrame() || player.blurredCurrentFrame().width() <= player.blurredCurrentFrame().height()) {
-        std::fprintf(stderr, "Landscape CPU frame was not available for the blurred fallback\n");
+    if (!player.hasCurrentBackFrame() || player.currentBackFrame().width() <= player.currentBackFrame().height()) {
+        std::fprintf(stderr, "Landscape CPU frame was not available for the fallback\n");
         return 1;
     }
-    if (!player.captureBackBlurFade() || !player.hasBackBlurFade()) return 1;
     activityFrameGeneration = 6;
     runConfig.window.present_pixels(runConfig.window.user, stripedPixels.data(), 443, 960, 443 * 4);
     activityFrameGeneration = 0;
@@ -1225,7 +1487,7 @@ int main(int argc, char **argv)
         return 1;
     }
     player.setDisplayRotation(3);
-    if (player.hasBackPreview() || player.hasBlurredCurrentFrame() || player.hasBackBlurFade()) {
+    if (player.hasBackPreview() || player.hasCurrentBackFrame()) {
         std::fprintf(stderr, "Rotation during gesture retained a stale back preview\n");
         return 1;
     }
@@ -1242,6 +1504,16 @@ int main(int argc, char **argv)
     activityFrameObserver(activityFrameUser, 10, -1);
     player.endGestureFrameWait();
     if (player.hasBackPreview() || player.hasFrameAfterGestureBack()) return 1;
+    player.setNativeUi(false);
+    activityFrameObserver(activityFrameUser, 11, MEGLER_FRAME_RESET);
+    activityFrameGeneration = 11;
+    runConfig.window.present_pixels(runConfig.window.user, stripedPixels.data(), 960, 443, 960 * 4);
+    activityFrameGeneration = 0;
+    if (player.currentBackFrame().size() != QSize(480, 221)) return 1;
+    activityFrameObserver(activityFrameUser, 12, MEGLER_FRAME_PUSH);
+    if (player.backPreview().size() != QSize(480, 221)) return 1;
+    player.setNativeUi(true);
+    activityFrameObserver(activityFrameUser, 13, MEGLER_FRAME_RESET);
     keys.clear();
     if (!log.text().contains(QStringLiteral("core integration test"))) {
         std::fprintf(stderr, "Core messages were not delivered to the Log page\n");

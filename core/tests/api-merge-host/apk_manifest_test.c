@@ -1,6 +1,25 @@
 #include <assert.h>
+#include <stdarg.h>
 
 #include "../../src/apk/mg_apk.c"
+#include "../../src/apk/mg_apk_splits_path.h"
+
+char *mg_sprintf(const char *fmt, ...)
+{
+    char *result;
+    int size;
+    va_list args, copy;
+    va_start(args, fmt);
+    va_copy(copy, args);
+    size = vsnprintf(NULL, 0, fmt, copy);
+    va_end(copy);
+    assert(size >= 0);
+    result = malloc((size_t)size + 1);
+    assert(result);
+    vsnprintf(result, (size_t)size + 1, fmt, args);
+    va_end(args);
+    return result;
+}
 
 size_t mg_strlcpy(char *dst, const char *src, size_t cap)
 {
@@ -19,6 +38,18 @@ int main(void)
     manifest_ctx ctx = {0};
     attr a = {0};
     split_dependency deps[3] = {0};
+    const char *sharedBase = "/shared/apps/org.example/active/base.apk";
+    char *splits;
+    assert(mg_apk_shared_splits("description 3\n", 14, sharedBase));
+    assert(!mg_apk_shared_splits("description 2\n", 14, sharedBase));
+    assert(!mg_apk_shared_splits("description 3\n", 13, sharedBase));
+    assert(!mg_apk_shared_splits("description 3\n", 14, "/other/base.apk"));
+    splits = mg_apk_splits_path(sharedBase, true);
+    assert(!strcmp(splits, "/shared/apps/org.example/active/splits"));
+    free(splits);
+    splits = mg_apk_splits_path("/other/base.apk", false);
+    assert(!strcmp(splits, "/other/base.apk.splits"));
+    free(splits);
     ctx.info = &info;
     ctx.depth = 2;
     a.id = ATTR_NAME;
@@ -55,5 +86,18 @@ int main(void)
     assert(!resolve_split_graph(&info, deps) && strstr(info.error, "cyclic dependency"));
     strcpy(info.splits[2], "child");
     assert(!resolve_split_graph(&info, deps) && strstr(info.error, "more than once"));
+    {
+        int i;
+        char permission[32];
+        for (i = 0; i < MG_APK_MAX_PERMISSIONS; ++i) {
+            snprintf(permission, sizeof(permission), "permission.%d", i);
+            assert(add_permission(&info, permission, 0));
+        }
+        assert(add_permission(&info, "permission.1", 0));
+        assert(!add_permission(&info, "permission.overflow", 0));
+        strcpy(a.text, "permission.overflow");
+        start_element(&ctx, "uses-permission", &a, 1);
+        assert(ctx.invalid_permissions);
+    }
     return 0;
 }

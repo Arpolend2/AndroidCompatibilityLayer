@@ -2,6 +2,8 @@
 #include "../core/src/apk/mg_apk.h"
 #include "../core/src/bionic/mg_net.h"
 #include "../core/src/drivers/mg_java.h"
+#include "../core/src/drivers/mg_java_gfx.h"
+#include "../core/src/run/mg_run.h"
 #include "../core/src/dvm/mg_dvm.h"
 #include "shared_microg_worker.h"
 
@@ -26,11 +28,13 @@ enum { READY = 1, OPEN = 2, CLOSE = 3, STOP = 4, ACK = 5, NACK = 6, DISCONNECTED
        FRAME_DELIVERED = 18, FRAME_SUPPRESSED = 19, FRAME_SEND_FAILED = 20,
        UI_RESIZE = 21, WEBVIEW_REQUEST = 22, WEBVIEW_CALL = 23,
        WEBVIEW_CALL_RESULT = 24, WEBVIEW_ACTION = 25, WEBVIEW_TEXT = 26,
-       WEBVIEW_PROFILE_RESULT = 27, WEBVIEW_NOOP = 28 };
+       WEBVIEW_PROFILE_RESULT = 27, WEBVIEW_NOOP = 28, REQUEST_GOOGLE_ACCOUNT = 29,
+       REQUEST_SETTINGS = 30, CLOSE_AUTHENTICATION_UI = 31 };
 enum { HEADER_SIZE = 28, MAX_PACKAGE = 255, MAX_CONTROL_INPUT = 4096,
        MAX_WEBVIEW_INPUT = 128 * 1024,
-       FRAME_HEADER_SIZE = 56, FRAME_CHUNK = 60 * 1024, MAX_FRAME_BYTES = 16 * 1024 * 1024,
-       FRAME_SEND_TIMEOUT_MS = 1000 };
+       FRAME_HEADER_SIZE = 64, FRAME_CHUNK = 60 * 1024, MAX_FRAME_BYTES = 16 * 1024 * 1024,
+       FRAME_SEND_TIMEOUT_MS = 1000, MAX_SCENE_BYTES = 32 * 1024 * 1024,
+       SCENE_TIMEOUT_MS = 5000 };
 static int control_fd = -1;
 static int frame_fd = -1;
 static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -42,6 +46,7 @@ static int exited, exit_status;
 static uint64_t active_ui_channel, ui_generation, frame_sequence;
 static uint64_t pending_ui_channel, pending_ui_generation;
 static uint64_t frame_owner_channel, frame_owner_generation;
+static uint64_t ui_surface_sequence, ui_surface_epoch;
 /* Guarded by frame_lock; one best-effort diagnostic of each kind per UI. */
 static uint64_t diagnostic_generation;
 static unsigned frame_diagnostics;
@@ -290,7 +295,7 @@ static void worker_receive(mg_jcall *call)
         if (type >= TOUCH && type <= KEYBOARD_HEIGHT) {
             if (package_size < 8 || (size_t)n != HEADER_SIZE + package_size) invalid = 1;
             else generation = read64(packet + HEADER_SIZE);
-        } else if (type == UI_RESIZE || type == WEBVIEW_ACTION ||
+        } else if (type == UI_RESIZE || type == CLOSE_AUTHENTICATION_UI || type == WEBVIEW_ACTION ||
                    type == WEBVIEW_TEXT || type == WEBVIEW_PROFILE_RESULT ||
                    type == WEBVIEW_CALL) {
             if (package_size < 8 || (size_t)n != HEADER_SIZE + package_size) invalid = 1;
@@ -303,12 +308,15 @@ static void worker_receive(mg_jcall *call)
         } else if (type == CLOSE || type == STOP) {
             if ((type == CLOSE && !channel) || (type == STOP && channel) ||
                 uid || pid || package_size || n != HEADER_SIZE || count) invalid = 1;
+        } else if (type == REQUEST_GOOGLE_ACCOUNT || type == REQUEST_SETTINGS) {
+            if (channel != INT64_MAX || uid || pid || package_size ||
+                n != HEADER_SIZE || count) invalid = 1;
         } else if (type == TOUCH) {
             if (!channel || !generation || uid > 2 || pid > 15 || package_size != 16 ||
                 n != HEADER_SIZE + 16 || count ||
                 read32(packet + HEADER_SIZE + 8) > 8192 ||
                 read32(packet + HEADER_SIZE + 12) > 8192) invalid = 1;
-        } else if (type == BACK || type == KEYBOARD_CLOSED) {
+        } else if (type == BACK || type == KEYBOARD_CLOSED || type == CLOSE_AUTHENTICATION_UI) {
             if (!channel || !generation || uid || pid || package_size != 8 ||
                 n != HEADER_SIZE + 8 || count) invalid = 1;
         } else if (type == TEXT_COMMIT) {
@@ -321,7 +329,7 @@ static void worker_receive(mg_jcall *call)
                 (type == KEYBOARD_HEIGHT && uid > 8192)) invalid = 1;
         } else if (type == UI_RESIZE) {
             if (!channel || !generation || !uid || uid > 2048 || !pid || pid > 2048 ||
-                package_size != 16 || n != HEADER_SIZE + 16 || count ||
+                package_size != 24 || n != HEADER_SIZE + 24 || count ||
                 !read32(packet + HEADER_SIZE + 8) || read32(packet + HEADER_SIZE + 8) > 8192 ||
                 read32(packet + HEADER_SIZE + 12) > 3) invalid = 1;
         } else if (type == WEBVIEW_ACTION) {
@@ -404,7 +412,12 @@ static void worker_receive(mg_jcall *call)
         snprintf(text, sizeof(text), "%u %016llx %u %u %d %.*s", type,
                  (unsigned long long)channel, uid, pid, guest_fd, (int)package_size,
                  (const char *)(packet + HEADER_SIZE));
-    } else if (type == TOUCH || type == UI_RESIZE) {
+    } else if (type == UI_RESIZE) {
+        snprintf(text, sizeof(text), "%u %016llx %016llx %u %u %u %u %llu", type,
+                 (unsigned long long)channel, (unsigned long long)generation, uid, pid,
+                 read32(packet + HEADER_SIZE + 8), read32(packet + HEADER_SIZE + 12),
+                 (unsigned long long)read64(packet + HEADER_SIZE + 16));
+    } else if (type == TOUCH) {
         snprintf(text, sizeof(text), "%u %016llx %016llx %u %u %u %u", type,
                  (unsigned long long)channel, (unsigned long long)generation, uid, pid,
                  read32(packet + HEADER_SIZE + 8), read32(packet + HEADER_SIZE + 12));
@@ -415,7 +428,7 @@ static void worker_receive(mg_jcall *call)
     } else if (type == TEXT_KEY || type == KEYBOARD_HEIGHT) {
         snprintf(text, sizeof(text), "%u %016llx %016llx %u", type,
                  (unsigned long long)channel, (unsigned long long)generation, uid);
-    } else if (type == BACK || type == KEYBOARD_CLOSED) {
+    } else if (type == BACK || type == KEYBOARD_CLOSED || type == CLOSE_AUTHENTICATION_UI) {
         snprintf(text, sizeof(text), "%u %016llx %016llx", type,
                  (unsigned long long)channel, (unsigned long long)generation);
     } else {
@@ -564,10 +577,32 @@ static void worker_resize(mg_jcall *call)
 {
     const int width = call->args[2].i, height = call->args[3].i;
     const int density = call->args[4].i, rotation = call->args[5].i;
-    if (ui_matches((uint64_t)call->args[0].j, (uint64_t)call->args[1].j) &&
-        width > 0 && width <= 2048 && height > 0 && height <= 2048 &&
-        density > 0 && density <= 8192 && rotation >= 0 && rotation <= 3)
+    const uint64_t channel = (uint64_t)call->args[0].j, generation = (uint64_t)call->args[1].j;
+    const uint64_t epoch = (uint64_t)call->args[6].j;
+    mg_surface before, after;
+    if (width <= 0 || width > 2048 || height <= 0 || height > 2048 ||
+        density <= 0 || density > 8192 || rotation < 0 || rotation > 3) return;
+    pthread_mutex_lock(&ui_lock);
+    if (channel && generation && active_ui_channel == channel && ui_generation == generation) {
+        mg_run_surface(&before);
         megler_set_surface(width, height, density, rotation);
+        mg_run_surface(&after);
+        if (epoch && before.seq == after.seq && mg_run_request_surface_frame())
+            mg_run_surface(&after);
+        ui_surface_sequence = (uint64_t)after.seq + 1;
+        ui_surface_epoch = epoch;
+    }
+    pthread_mutex_unlock(&ui_lock);
+}
+
+uint64_t shared_microg_surface_epoch(void)
+{
+    const uint64_t sequence = mg_java_gfx_presented_surface_sequence();
+    uint64_t epoch;
+    pthread_mutex_lock(&ui_lock);
+    epoch = sequence && sequence == ui_surface_sequence ? ui_surface_epoch : 0;
+    pthread_mutex_unlock(&ui_lock);
+    return epoch;
 }
 
 static void MEGLER_CB worker_keyboard_show(void *user, int kind, int flags, int enter)
@@ -597,6 +632,7 @@ static int worker_send_pixels(const void *pixels, int width, int height, int str
     unsigned char packet[FRAME_HEADER_SIZE + FRAME_CHUNK];
     const unsigned char *source = (const unsigned char *)pixels;
     uint64_t channel, generation, sequence;
+    const uint64_t surface_epoch = shared_microg_surface_epoch();
     uint32_t total, offset = 0;
     struct timespec deadline;
     if (!pixels || frame_fd < 0 || width <= 0 || width > 2048 || height <= 0 || height > 2048 ||
@@ -644,7 +680,7 @@ static int worker_send_pixels(const void *pixels, int width, int height, int str
         int send_error = 0;
         if (chunk > FRAME_CHUNK) chunk = FRAME_CHUNK;
         memcpy(packet, "MGUI", 4);
-        write32(packet + 4, 2);
+        write32(packet + 4, 3);
         write64(packet + 8, channel);
         write64(packet + 16, sequence);
         write32(packet + 24, (uint32_t)width);
@@ -654,6 +690,7 @@ static int worker_send_pixels(const void *pixels, int width, int height, int str
         write32(packet + 40, offset);
         write32(packet + 44, chunk);
         write64(packet + 48, generation);
+        write64(packet + 56, surface_epoch);
         memcpy(packet + FRAME_HEADER_SIZE, source + offset, chunk);
         int polledWritable = 0;
         for (;;) {
@@ -757,9 +794,102 @@ bool shared_microg_gpu_frame_owner(uint64_t *channel, uint64_t *generation)
     return valid;
 }
 
-static void configure_worker_graphics(megler_run_config *run, const megler_gfx_host *graphics)
+static int scene_wait(int fd, short events, const struct timespec *deadline)
+{
+    for (;;) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+        int64_t ns = (int64_t)(deadline->tv_sec - now.tv_sec) * 1000000000LL +
+                     deadline->tv_nsec - now.tv_nsec;
+        if (ns <= 0) { errno = ETIMEDOUT; return 0; }
+        struct pollfd descriptor = { fd, events, 0 };
+        int result = poll(&descriptor, 1, (int)((ns + 999999LL) / 1000000LL));
+        if (result < 0 && errno == EINTR) continue;
+        if (result == 0) { errno = ETIMEDOUT; return 0; }
+        if (result < 0) return 0;
+        if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) { errno = EPIPE; return 0; }
+        if (descriptor.revents & events) return 1;
+    }
+}
+
+void shared_microg_fail_scene(void)
+{
+    pthread_mutex_lock(&frame_lock);
+    if (frame_fd >= 0) shutdown(frame_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&frame_lock);
+}
+
+bool shared_microg_send_scene(const void *data, size_t size, uint64_t channel, uint64_t generation,
+                              uint64_t surface_epoch)
+{
+    unsigned char packet[FRAME_HEADER_SIZE + FRAME_CHUNK];
+    struct timespec deadline;
+    uint64_t current_channel, current_generation, sequence;
+    size_t offset = 0;
+    int ok = 0;
+    if (!data || !size || size > MAX_SCENE_BYTES || !channel || !generation) return false;
+    pthread_mutex_lock(&frame_lock);
+    if (!shared_microg_gpu_frame_owner(&current_channel, &current_generation) ||
+        current_channel != channel || current_generation != generation) {
+        pthread_mutex_unlock(&frame_lock);
+        return true;
+    }
+    if (frame_fd < 0 || clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) goto done;
+    deadline.tv_sec += SCENE_TIMEOUT_MS / 1000;
+    sequence = ++frame_sequence;
+    if (!sequence) sequence = ++frame_sequence;
+    while (offset < size) {
+        size_t chunk = size - offset;
+        if (chunk > FRAME_CHUNK) chunk = FRAME_CHUNK;
+        memcpy(packet, "MGSC", 4);
+        write32(packet + 4, 2);
+        write64(packet + 8, channel);
+        write64(packet + 16, sequence);
+        write32(packet + 24, 0);
+        write32(packet + 28, 0);
+        write32(packet + 32, 0);
+        write32(packet + 36, (uint32_t)size);
+        write32(packet + 40, (uint32_t)offset);
+        write32(packet + 44, (uint32_t)chunk);
+        write64(packet + 48, generation);
+        write64(packet + 56, surface_epoch);
+        memcpy(packet + FRAME_HEADER_SIZE, (const unsigned char *)data + offset, chunk);
+        for (;;) {
+            ssize_t sent = send(frame_fd, packet, FRAME_HEADER_SIZE + chunk, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (sent == (ssize_t)(FRAME_HEADER_SIZE + chunk)) break;
+            if (sent < 0 && errno == EINTR) continue;
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                scene_wait(frame_fd, POLLOUT, &deadline)) continue;
+            goto failed;
+        }
+        offset += chunk;
+    }
+    for (;;) {
+        ssize_t received = recv(frame_fd, packet, sizeof(packet), MSG_DONTWAIT | MSG_TRUNC);
+        if (received == 16 && !memcmp(packet, "MGSA", 4) &&
+            read64(packet + 4) == sequence && read32(packet + 12) == 1) {
+            ok = 1;
+            break;
+        }
+        if (received < 0 && errno == EINTR) continue;
+        if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            scene_wait(frame_fd, POLLIN, &deadline)) continue;
+        if (received >= 0) errno = EPROTO;
+        goto failed;
+    }
+    goto done;
+failed:
+    fprintf(stderr, "shared microG: native scene transport failed: %s\n", strerror(errno));
+    shutdown(frame_fd, SHUT_RDWR);
+done:
+    pthread_mutex_unlock(&frame_lock);
+    return ok != 0;
+}
+
+static void configure_worker_graphics(megler_run_config *run, const megler_gfx_host *graphics, int gpu)
 {
     run->gfx = *graphics;
+    if (!gpu) shared_microg_worker_disable_native_scene(&run->gfx);
     run->window.present_pixels = worker_present_pixels;
     run->block_unowned_egl_layers = true;
 }
@@ -775,7 +905,7 @@ static const mg_jhle worker_natives[] = {
     { "megler/SharedMicrogWorker", "currentUiGeneration", "(J)J", worker_current_ui_generation },
     { "megler/SharedMicrogWorker", "authorizeFrame", "(JJ)Z", worker_authorize_frame },
     { "megler/SharedMicrogWorker", "keyboardHeight", "(JJI)V", worker_keyboard_height },
-    { "megler/SharedMicrogWorker", "resize", "(JJIIII)V", worker_resize },
+    { "megler/SharedMicrogWorker", "resize", "(JJIIIIJ)V", worker_resize },
     { NULL, NULL, NULL, NULL }
 };
 
@@ -883,7 +1013,7 @@ int shared_microg_worker_main(int argc, char **argv, const megler_gfx_host *grap
     run.width = 800;
     run.height = 480;
     run.density_dpi = 160;
-    configure_worker_graphics(&run, graphics);
+    configure_worker_graphics(&run, graphics, gpu);
     run.keyboard.show = worker_keyboard_show;
     run.keyboard.hide = worker_keyboard_hide;
     run.on_exit = worker_exit;
@@ -897,7 +1027,11 @@ int shared_microg_worker_main(int argc, char **argv, const megler_gfx_host *grap
     pthread_mutex_unlock(&exit_lock);
     megler_set_ui_host(NULL, NULL);
     close(control_fd);
+    shutdown(frame_fd, SHUT_RDWR);
+    pthread_mutex_lock(&frame_lock);
     close(frame_fd);
+    frame_fd = -1;
+    pthread_mutex_unlock(&frame_lock);
     return exit_status == 0 ? 0 : 1;
 }
 

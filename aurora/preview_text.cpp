@@ -536,4 +536,10 @@ void destroySharedMicrogGpuCanvas(SharedMicrogGpuCanvas *canvas)
 {
     delete canvas;
 }
+
+void setSharedMicrogNativeSceneCallback(SharedMicrogGpuCanvas *canvas,
+    const std::function<bool(const PreviewSceneFrame &, int, int)> &callback)
+{
+    if (canvas) canvas->canvas.setNativeTypedSceneFrameCallback(callback);
+}
 #endif

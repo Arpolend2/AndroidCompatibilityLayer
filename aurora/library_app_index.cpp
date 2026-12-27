@@ -95,17 +95,20 @@ void LibraryAppIndex::run()
     for (const QFileInfo &directory : directories) {
         const QString package = directory.fileName();
         if (package.size() > 159 || !packageName.match(package).hasMatch()) continue;
-        const QString path = QDir(directory.filePath()).filePath(QStringLiteral("base.apk"));
+        const QFileInfo active(QDir(directory.filePath()).filePath(QStringLiteral("active")));
+        if (!active.exists() && !active.isSymLink()) continue;
+        const QString path = QDir(directory.filePath()).filePath(QStringLiteral("active/base.apk"));
         const QFileInfo apk(path);
         mg_apk_info info = {};
-        if (!apk.isFile() || apk.isSymLink() || !mg_apk_read_info(QFile::encodeName(path).constData(), &info) ||
+        if (!active.isDir() || active.isSymLink() || !apk.isFile() || apk.isSymLink() ||
+            !mg_apk_read_info(QFile::encodeName(path).constData(), &info) ||
             QString::fromUtf8(info.package) != package) {
             error = tr("Cannot inspect app %1 in the library.").arg(package);
             return;
         }
         if (!m_sharedRoot.isEmpty()) {
             const QString described = QDir(m_sharedRoot).filePath(package);
-            const QString sharedApk = QDir(described).filePath(QStringLiteral("base.apk"));
+            const QString sharedApk = path;
             const QByteArray source = (QStringLiteral("description 3\n") + sharedApk + QLatin1Char('\n') +
                 QString::number(apk.size()) + QLatin1Char('\n') + QString::number(info.version_code) + QLatin1Char('\n') +
                 path + QLatin1Char('\n') + QString::number(apk.lastModified().toMSecsSinceEpoch()) + QLatin1Char('\n')).toUtf8();
@@ -113,13 +116,17 @@ void LibraryAppIndex::run()
             const bool current = previous.open(QIODevice::ReadOnly) && previous.readAll() == source &&
                 QFileInfo(sharedApk).isFile() && QFileInfo(QDir(described).filePath(QStringLiteral("activities.json"))).isFile();
             if (QFileInfo(m_sharedRoot).isSymLink() || QFileInfo(described).isSymLink() || !QDir().mkpath(described) ||
-                    (!current && (!copyFile(path, sharedApk) ||
-                     !megler_apk_describe_activities(QFile::encodeName(path).constData(),
-                         QDir(directory.filePath()).exists(QStringLiteral("splits"))
-                             ? QFile::encodeName(QDir(directory.filePath()).filePath(QStringLiteral("splits"))).constData() : nullptr,
+                    (!current && (!megler_apk_describe_activities(QFile::encodeName(path).constData(),
+                         QDir(QFileInfo(path).absolutePath()).exists(QStringLiteral("splits"))
+                             ? QFile::encodeName(QDir(QFileInfo(path).absolutePath()).filePath(QStringLiteral("splits"))).constData() : nullptr,
                          QFile::encodeName(described).constData()) ||
                      !writeFile(QDir(described).filePath(QStringLiteral("source.txt")), source)))) {
                 error = tr("Cannot publish the shared APK and components of %1.").arg(package);
+                return;
+            }
+            const QString duplicate = QDir(described).filePath(QStringLiteral("base.apk"));
+            if (QFileInfo(duplicate).isSymLink() || (QFileInfo(duplicate).exists() && !QFile::remove(duplicate))) {
+                error = tr("Cannot remove the obsolete APK copy for %1.").arg(package);
                 return;
             }
         }

@@ -1,4 +1,5 @@
 #include "../embedded_preview.h"
+#include "../../core/src/run/mg_run.h"
 #include "../store_preview_supervisor.h"
 #include "../standalone_apk_export.h"
 #include "../audio_output.h"
@@ -165,9 +166,9 @@ static bool testSharedFrames()
     for (const QSize &size : {QSize(3, 5), QSize(9, 2)}) {
         QImage pixels(size, QImage::Format_RGB32);
         pixels.fill(qRgb(size.width(), 2, 3));
-        if (!sender.sendFrame(pixels) || QFile(path).size() != pixels.byteCount()) return false;
+        if (!sender.sendFrame(pixels, 42) || QFile(path).size() != pixels.byteCount()) return false;
         receive();
-        if (failed || received != pixels) return false;
+        if (failed || received != pixels || receiver.receivedFrameSurfaceEpoch() != 42) return false;
     }
 
     QImage pixels(5, 5, QImage::Format_RGB32);
@@ -178,9 +179,10 @@ static bool testSharedFrames()
     if (failed || !retry || !received.isNull()) return false;
 
     sender.disableSharedFrames();
-    if (!sender.sendFrame(pixels)) return false;
+    if (!sender.sendFrame(pixels, 73)) return false;
     receive();
-    if (failed || received != pixels || QFile(path).size() != 0) return false;
+    if (failed || received != pixels || receiver.receivedFrameSurfaceEpoch() != 73 ||
+        QFile(path).size() != 0) return false;
 
     QJsonObject ui;
     QObject::connect(&receiver, &EmbeddedChannel::message, &loop, [&](const QJsonObject &message) {
@@ -212,12 +214,12 @@ static bool testSharedFrames()
     QByteArray sentScene;
     QString error;
     if (!PreviewSceneWire::encode(source, 480, 800, {}, &sentScene, &error)) return false;
-    if (!sender.sendScene(sentScene)) return false;
+    if (!sender.sendScene(sentScene, 99)) return false;
     receive();
     PreviewSceneFrame decoded;
     QVector<quint64> tokens;
     int width = 0, height = 0;
-    return !failed && scene == sentScene &&
+    return !failed && scene == sentScene && receiver.receivedSceneSurfaceEpoch() == 99 &&
         PreviewSceneWire::decode(scene, &decoded, &width, &height, &tokens, &error) &&
         width == 480 && height == 800 && decoded.size() == 1 &&
         decoded[0].type == command.type && decoded[0].rect == command.rect &&
@@ -623,6 +625,7 @@ extern "C" const megler_gfx_host *mg_gfx_standin()
 }
 
 extern "C" bool mg_egl_set_native_display(void *) { return true; }
+extern "C" uint64_t mg_egl_presented_surface_sequence() { return 0; }
 extern "C" bool mg_java_gfx_retains_thread_context(void) { return false; }
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
 extern "C" bool mg_java_gfx_defer_frame_end(void (MEGLER_CB *)(void *), void *) { return false; }
@@ -676,6 +679,7 @@ extern "C" void megler_set_paused(bool paused)
 extern "C" bool megler_set_camera_storage_alias(const char *, bool) { return true; }
 extern "C" bool megler_set_camera_capture_host(const megler_camera_capture_host *) { return true; }
 extern "C" void megler_nfc_set_host(const megler_nfc_host *) {}
+extern "C" bool megler_set_back_navigation_root_observer(void *, megler_back_navigation_root_observer) { return true; }
 extern "C" bool megler_set_activity_frame_observer(void *user, megler_activity_frame_observer observer)
 {
     historyObserverUser = user;
@@ -739,11 +743,13 @@ extern "C" void megler_touch(int phase, int, float x, float)
             const unsigned int colors[] = {0xffff0000, 0xff00ff00, 0xff0000ff};
             std::vector<unsigned int> pixels(size_t(config.width) * config.height, colors[action - 20]);
             config.window.present_pixels(config.window.user, pixels.data(), config.width, config.height, config.width * 4);
-        } else if (action >= 1 && action <= 9 && historyObserver) {
+        } else if (((action >= 1 && action <= 9) || (action >= 30 && action <= 42) || action == 49) && historyObserver) {
             const int transitions[] = {0, MEGLER_FRAME_RESET, MEGLER_FRAME_PUSH, MEGLER_FRAME_PUSH,
                 -1, MEGLER_FRAME_PUSH_UNAVAILABLE, -1, MEGLER_FRAME_PUSH, MEGLER_FRAME_PUSH,
                 MEGLER_FRAME_RESET};
-            const int transition = transitions[action];
+            const int transition = action <= 9 ? transitions[action]
+                : action <= 39 ? MEGLER_FRAME_PUSH : action == 40 ? -7
+                : action == 41 ? -1 : action == 42 ? -100 : MEGLER_FRAME_RESET;
             std::thread([action, transition]() {
                 const QByteArray start = QStringLiteral("history-start:%1").arg(action).toLatin1();
                 output(start.constData());
@@ -771,8 +777,21 @@ extern "C" int megler_back(unsigned, unsigned)
     return ++gestureIpcCalls == 1 ? MEGLER_BACK_TAKEN : MEGLER_BACK_LEAVE;
 }
 extern "C" bool megler_running() { return true; }
-extern "C" void megler_set_surface(int width, int height, int, int rotation)
+static mg_surface testSurface = {};
+extern "C" void mg_run_surface(mg_surface *out) { *out = testSurface; }
+extern "C" bool mg_run_request_surface_frame() { ++testSurface.seq; return true; }
+extern "C" uint64_t mg_java_gfx_presented_surface_sequence() { return 0; }
+extern "C" uint64_t mg_java_gl_presented_surface_sequence() { return 0; }
+extern "C" void megler_set_surface(int width, int height, int density, int rotation)
 {
+    if (testSurface.width != width || testSurface.height != height ||
+        testSurface.density_dpi != density || testSurface.rotation != rotation) {
+        testSurface.width = width;
+        testSurface.height = height;
+        testSurface.density_dpi = density;
+        testSurface.rotation = rotation;
+        ++testSurface.seq;
+    }
     const QByteArray size = QStringLiteral("surface:%1x%2:%3").arg(width).arg(height).arg(rotation).toLatin1();
     output(size.constData());
     if (rotation == 3) output("rotation3");
@@ -1071,6 +1090,7 @@ int main(int argc, char **argv)
         const int height = portrait ? 96 : 48;
         QProcess process;
         EmbeddedPreview preview;
+        preview.setNativeUi(true);
         QQuickWindow window;
         window.setGeometry(0, 0, width, height);
         PreviewSceneComposition composition(window.contentItem());
@@ -1110,8 +1130,8 @@ int main(int argc, char **argv)
                   send(22) && waitFor([&]() { return saw("scene-history:2"); }) &&
                   sceneIs(Qt::red) && preview.splashPresented() &&
                   preview.hasBackPreview() &&
-                  preview.backPreview().size() == QSize(width, height) &&
-                  preview.backPreview().pixelColor(width / 2, height / 2) == QColor(Qt::red) &&
+                  preview.backPreview().size() == QSize(width / 2, height / 2) &&
+                  preview.backPreview().pixelColor(width / 4, height / 4) == QColor(Qt::red) &&
                   send(21) && waitFor([&]() { return sceneIs(Qt::blue); });
         if (ok) {
             preview.beginBackFrameWait();
@@ -1239,6 +1259,55 @@ int main(int argc, char **argv)
         return 0;
     }
 #endif
+    if (argc == 3 && QByteArray(argv[1]) == "--uninstall-instructions-ipc-child") {
+        PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
+        AuroraPickerHost picker;
+        QTemporaryDir results;
+        if (!results.isValid() || !QDir().mkpath(results.path() + QStringLiteral("/installs"))) return 1;
+        picker.setUninstallContext(results.path(), QString(), QByteArray());
+        EmbeddedPreviewChild bridge(&player, &picker);
+        QString error;
+        if (!bridge.connectTo(QString::fromLocal8Bit(argv[2]), &error)) return 1;
+        QTimer::singleShot(500, &picker, [&]() {
+            picker.setUiReady(true);
+            const megler_system_host host = picker.host();
+            if (!host.uninstall_app || !host.uninstall_app(host.user, "org.example.app"))
+                app.exit(1);
+        });
+        QTimer::singleShot(1500, &app, [&]() {
+            QFile result(results.path() + QStringLiteral("/installs/org.example.app.uninstall.txt"));
+            if (!result.open(QIODevice::ReadOnly) || !result.readAll().endsWith("\tunknown"))
+                app.exit(1);
+            else app.quit();
+        });
+        return app.exec();
+    }
+    if (argc == 2 && QByteArray(argv[1]) == "--uninstall-instructions-ipc-test") {
+        QProcess process;
+        EmbeddedPreview preview;
+        QString error;
+        if (!preview.listen(&process, &error)) return 1;
+        QString packageName;
+        QObject::connect(&preview, &EmbeddedPreview::showUninstallInstructions,
+                         [&](const QString &name) {
+            packageName = name;
+            preview.completeUninstall(name);
+        });
+        QEventLoop loop;
+        QObject::connect(&process, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
+                         &loop, &QEventLoop::quit);
+        process.start(QCoreApplication::applicationFilePath(),
+                      {QStringLiteral("--uninstall-instructions-ipc-child"), preview.endpoint()});
+        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+        loop.exec();
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished();
+            return 1;
+        }
+        return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 &&
+               packageName == QLatin1String("org.example.app") ? 0 : 1;
+    }
     if (argc == 3 && QByteArray(argv[1]) == "--gesture-back-ipc-child") {
         gestureIpcMode = true;
         PreviewPlayer player(QStringLiteral("."), QStringLiteral("."));
@@ -1359,8 +1428,11 @@ int main(int argc, char **argv)
     if (argc == 2 && QByteArray(argv[1]) == "--back-history-ipc-test") {
         QProcess process;
         EmbeddedPreview preview;
+        preview.setNativeUi(true);
         int frames = 0;
+        int historyChanges = 0;
         QObject::connect(&preview, &PreviewPlayer::frameChanged, [&]() { ++frames; });
+        QObject::connect(&preview, &PreviewPlayer::backPreviewChanged, [&]() { ++historyChanges; });
         preview.setCpuFrameTransportOnly();
         QString error;
         if (!preview.listen(&process, &error)) return 1;
@@ -1386,7 +1458,8 @@ int main(int argc, char **argv)
             return !preview.frame().isNull() && preview.frame().pixelColor(0, 0) == color;
         };
         auto previousIs = [&](const QColor &color) {
-            return preview.hasBackPreview() && preview.backPreview().pixelColor(0, 0) == color;
+            return preview.hasBackPreview() && preview.backPreview().size() == QSize(100, 100) &&
+                   preview.backPreview().pixelColor(0, 0) == color;
         };
         bool ok = waitFor([&]() { return saw("history-ready\n"); }) &&
                   send(1) && waitFor([&]() { return saw("history-done:1\n"); }) &&
@@ -1415,6 +1488,35 @@ int main(int argc, char **argv)
             ok = waitFor([&]() { return saw("history-done:7\n") && !preview.hasBackPreview(); }) &&
                  send(20) && waitFor([&]() { return frameIs(Qt::red); }) &&
                  send(8) && waitFor([&]() { return saw("history-done:8\n") && previousIs(Qt::red); });
+        }
+        if (ok) {
+            int previousChanges = historyChanges;
+            ok = send(49) && waitFor([&]() { return saw("history-done:49\n") && historyChanges > previousChanges; });
+            for (int i = 0; ok && i < 10; ++i) {
+                const int previousFrames = frames;
+                previousChanges = historyChanges;
+                const QByteArray done = QStringLiteral("history-done:%1\n").arg(30 + i).toLatin1();
+                ok = send(20 + i % 3) && waitFor([&]() { return frames > previousFrames; }) &&
+                     send(30 + i) && waitFor([&]() { return childOutput.contains(done) && historyChanges > previousChanges; });
+            }
+            if (ok) {
+                previousChanges = historyChanges;
+                ok = previousIs(Qt::red) && send(40) &&
+                     waitFor([&]() { return saw("history-done:40\n") && historyChanges > previousChanges; }) &&
+                     previousIs(Qt::blue);
+            }
+            if (ok) {
+                previousChanges = historyChanges;
+                ok = send(41) &&
+                     waitFor([&]() { return saw("history-done:41\n") && historyChanges > previousChanges; }) &&
+                     !preview.hasBackPreview();
+            }
+            if (ok) {
+                previousChanges = historyChanges;
+                ok = send(42) &&
+                     waitFor([&]() { return saw("history-done:42\n") && historyChanges > previousChanges; }) &&
+                     !preview.hasBackPreview();
+            }
         }
         if (ok) {
             preview.setViewport(120, 100, 1, 1);
@@ -1641,7 +1743,7 @@ int main(int argc, char **argv)
             if (mode == "teardown-hang") QThread::sleep(30);
             return result;
         }
-        if (mode == "restart" || mode == "hang" || mode == "hang-close" ||
+        if (mode == "restart" || mode == "hang" || mode == "hang-close" || mode == "hang-cancel-download" ||
                 mode == "hang-preview-close" || mode == "stale-watchdog" || mode == "rate" ||
                 mode == "requested-crash" || mode == "close" || mode == "other") {
             if ((mode != "restart" && mode != "hang" && mode != "stale-watchdog") || n == 1) {
@@ -1649,7 +1751,8 @@ int main(int argc, char **argv)
                 if (accepted != !(mode == "other" || (mode == "rate" && n == 4))) return 6;
             }
         }
-        if ((mode == "hang" && n == 1) || mode == "hang-close" || mode == "hang-preview-close")
+        if ((mode == "hang" && n == 1) || mode == "hang-close" || mode == "hang-preview-close" ||
+            mode == "hang-cancel-download")
             QThread::sleep(30);
         if (mode == "stale-watchdog" && n == 2) QThread::msleep(1500);
         if (mode == "close") QThread::msleep(600);
@@ -1661,11 +1764,11 @@ int main(int argc, char **argv)
         QTemporaryDir directory;
         if (!directory.isValid()) return 1;
         const bool storeGpu = qEnvironmentVariableIntValue("ACL_TEST_STORE_GPU") == 1;
-        const QByteArray modes[] = {"restart", "hang", "hang-close", "hang-preview-close",
+        const QByteArray modes[] = {"restart", "hang", "hang-close", "hang-preview-close", "hang-cancel-download",
                                     "stale-watchdog", "normal", "error", "crash",
                                     "requested-crash", "close", "rate", "other", "frames",
                                     "teardown-hang", "teardown-normal"};
-        const int expected[] = {2, 2, 1, 1, 2, 1, 1, 1, 1, 1, 4, 1, 2, 1, 1};
+        const int expected[] = {2, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 4, 1, 2, 1, 1};
         for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
             const QString countName = directory.path() + QLatin1Char('/') + QString::fromLatin1(modes[i]);
             EmbeddedPreview preview;
@@ -1733,6 +1836,8 @@ int main(int argc, char **argv)
                 QTimer::singleShot(200, &supervisor, &StorePreviewSupervisor::stop);
             if (modes[i] == "hang-preview-close")
                 QTimer::singleShot(200, &preview, &EmbeddedPreview::close);
+            if (modes[i] == "hang-cancel-download")
+                QTimer::singleShot(200, &supervisor, &StorePreviewSupervisor::cancelDownload);
             QTimer::singleShot(12000, &loop, &QEventLoop::quit);
             loop.exec();
             const qint64 teardownMs = elapsed.elapsed() - confirmedAt;
@@ -1743,7 +1848,8 @@ int main(int argc, char **argv)
                              static_cast<long long>(confirmedAt), static_cast<long long>(teardownMs));
                 return 1;
             }
-            if (modes[i] == "hang" && elapsed.elapsed() >= 4000) {
+            if ((modes[i] == "hang" || modes[i] == "hang-cancel-download") &&
+                elapsed.elapsed() >= 4000) {
                 std::fprintf(stderr, "expected a prompt restart of the unresponsive Store worker\n");
                 return 1;
             }
@@ -1763,7 +1869,7 @@ int main(int argc, char **argv)
                     (modes[i] == "frames" && (frames < 2 || !sawFirstCpuFrame || !sawSecondCpuFrame || sawUnexpectedFrame)) ||
                     (modes[i] == "error" && code != 7) ||
                     ((modes[i] == "crash" || modes[i] == "requested-crash" ||
-                      modes[i] == "hang-close" || modes[i] == "hang-preview-close" ||
+                      modes[i] == "hang-close" || modes[i] == "hang-preview-close" || modes[i] == "hang-cancel-download" ||
                       modes[i] == "teardown-hang") != crashed)) {
                 std::fprintf(stderr, "supervisor %s: runs=%d code=%d crashed=%d done=%d\n",
                              modes[i].constData(), runs, code, crashed, done);

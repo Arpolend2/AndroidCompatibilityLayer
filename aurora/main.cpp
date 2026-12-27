@@ -23,8 +23,10 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QSet>
+#include <QHash>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 #include <QTranslator>
 #include <QtQml>
@@ -34,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <signal.h>
@@ -54,6 +57,7 @@
 #include "microg_watchdog_schedule.h"
 #include "single_instance_lock.h"
 #include "library_app_index.h"
+#include "library_icon_provider.h"
 #include "sensor_host.h"
 #include "location_host.h"
 #include "side_mouse_buttons.h"
@@ -67,6 +71,7 @@
 #include "network_host.h"
 #include "input_devices.h"
 #include "microg_preview_paths.h"
+#include "app_storage_lock.h"
 #include "apk_store.h"
 #include "preview.h"
 #include "preview_scene_transform.h"
@@ -82,6 +87,7 @@
 #include "preview_keyboard.h"
 #include "probe.h"
 #include "standalone_paths.h"
+#include "standalone_cleanup.h"
 #include "standalone_background.h"
 #include "standalone_alarm_wake_schedule.h"
 #include "standalone_alarm_wake_stop.h"
@@ -92,7 +98,6 @@
 #include <QEventLoop>
 #endif
 #include "shared_runtime.h"
-#include "shared_microg_apk_metadata.h"
 #include "shared_microg_module.h"
 #include "rpm_standalone.h"
 #include "rpm_signers.h"
@@ -116,16 +121,26 @@ public:
                const std::function<void(const QString &)> &logChanged,
                const std::function<void()> &logUnavailable, QString *error) override
     {
-        const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        if (base.isEmpty()) {
+        const QString sharedRoot = Aurora::Application::organizationFilesDir(false).path();
+        if (sharedRoot.isEmpty()) {
             if (error) *error = tr("Manager storage is unavailable.");
             return false;
         }
-        const ApkStore store(QDir(base).filePath(QStringLiteral("apps")));
-        m_lock.reset(new QLockFile(store.lockPath(QStringLiteral("com.aurora.store"))));
+        const ApkStore store(QDir(sharedRoot).filePath(QStringLiteral("apps")));
+        const QString package = !arguments.isEmpty() &&
+                arguments.first() == QLatin1String("--store-helper-preview")
+            ? QStringLiteral("ru.androidcompatibilitylayer.storehelper")
+            : QStringLiteral("com.aurora.store");
+        const bool helper = package == QLatin1String("ru.androidcompatibilitylayer.storehelper");
+        m_lock.reset(new QLockFile(store.lockPath(package)));
         m_lock->setStaleLockTime(0);
         if (!m_lock->tryLock(0)) {
             if (error) *error = tr("Aurora Store data is already in use, or its lock cannot be acquired.");
+            m_lock.reset();
+            return false;
+        }
+        if (!helper && appStorageHasPendingUpdate(store.appPath(package))) {
+            if (error) *error = tr("The app has an unfinished update.");
             m_lock.reset();
             return false;
         }
@@ -136,12 +151,12 @@ public:
         });
         auto *supervisor = new StorePreviewSupervisor(m_preview, ApplicationExecutables::worker(),
                                                       arguments, this);
-        connect(supervisor, &StorePreviewSupervisor::processCreated, this, [this, log](QProcess *process) {
+        connect(supervisor, &StorePreviewSupervisor::processCreated, this, [this, log, package](QProcess *process) {
             QProcessEnvironment environment = process->processEnvironment();
             if (log && log->available()) {
                 environment.remove(QStringLiteral("ANDROID_COMPATIBILITY_LAYER_CORE_LOG_SOCKET"));
                 process->setProcessChannelMode(QProcess::SeparateChannels);
-                log->watch(process, QStringLiteral("com.aurora.store"));
+                log->watch(process, package);
             } else if (m_log->available()) {
                 environment.insert(QStringLiteral("ANDROID_COMPATIBILITY_LAYER_CORE_LOG_SOCKET"), m_log->path());
             } else {
@@ -150,15 +165,22 @@ public:
             process->setProcessEnvironment(environment);
         });
         connect(supervisor, &StorePreviewSupervisor::finished, this,
-                [this, supervisor, finished](int code, bool crashed) {
+                [this, supervisor, finished, helper](int code, bool crashed) {
             if (m_supervisor != supervisor) return;
             m_supervisor = nullptr;
             supervisor->deleteLater();
             m_lock.reset();
+            if (helper) m_preview->setUiReady(false);
             finished(code, crashed);
         });
         m_supervisor = supervisor;
+        if (helper) {
+            m_preview->setViewport(540, 960, 1);
+            m_preview->setUiReady(true);
+            ErrorLog::record(QStringLiteral("Android"), QStringLiteral("Store helper: runtime starting"), false);
+        }
         if (supervisor->start(error)) return true;
+        if (helper) m_preview->setUiReady(false);
         m_supervisor = nullptr;
         delete supervisor;
         m_lock.reset();
@@ -167,6 +189,7 @@ public:
 
     bool stopping() const override { return m_preview->stopping(); }
     void stop() override { if (m_supervisor) m_supervisor->stop(); }
+    void cancelDownload() override { if (m_supervisor) m_supervisor->cancelDownload(); }
 
 private:
     EmbeddedPreview *m_preview;
@@ -191,7 +214,8 @@ static void loadTranslations(QCoreApplication *app, QTranslator *translator)
 }
 
 static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
-                                      QString *identityDirectory, QByteArray *apkDigest, QString *error)
+                                      QString *identityDirectory, QByteArray *apkDigest, QString *error,
+                                      const std::function<bool()> &current)
 {
     if (error) error->clear();
     const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
@@ -202,8 +226,9 @@ static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
     }
 
     QSettings settings;
-    QString apk = settings.value(QStringLiteral("googleServices/gmsApkPath")).toString();
-    if (apk.isEmpty()) apk = QDir(androidRoot).filePath(QStringLiteral("services/GmsCore.apk"));
+    const QString sharedRoot = Aurora::Application::organizationFilesDir(false).path();
+    QString apk;
+    if (!GoogleServicesProvider::read(settings, nullptr, error, sharedRoot, &apk)) return false;
     const QFileInfo apkInfo(apk);
     if (!apkInfo.isAbsolute() || !apkInfo.isFile() || !apkInfo.isReadable() || apkInfo.isSymLink()) {
         if (error) *error = QStringLiteral("The selected microG APK is unavailable.");
@@ -225,9 +250,14 @@ static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
         if (error) *error = QStringLiteral("The worker requires a standalone com.google.android.gms microG APK.");
         return false;
     }
-    if (!SharedMicrogModule::publish(apkInfo.absoluteFilePath(),
-            Aurora::Application::organizationFilesDir(false).path(), error, apkDigest))
+    if (apkInfo.absoluteFilePath() == QDir(appData).filePath(QStringLiteral("services/GmsCore.apk"))) {
+        if (error) *error = QStringLiteral("The old microG storage is unsupported; select or install microG again.");
         return false;
+    }
+    if (!SharedMicrogModule::prepare(apkInfo.absoluteFilePath(), sharedRoot,
+                                     settings, error, apkDigest, current))
+        return false;
+    const QByteArray sharedApk = QFile::encodeName(SharedMicrogModule::path(sharedRoot));
 
     const QString servicesDirectory = QDir(appData).filePath(QStringLiteral("services"));
     const QString dataDirectory = QDir(servicesDirectory).filePath(QStringLiteral("data"));
@@ -248,7 +278,7 @@ static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
     }
     *program = executableInfo.absoluteFilePath();
     *arguments = QStringList()
-        << QStringLiteral("--apk=") + QString::fromLocal8Bit(apkBytes)
+        << QStringLiteral("--apk=") + QString::fromLocal8Bit(sharedApk)
         << QStringLiteral("--data-dir=") + QDir(dataDirectory).absolutePath()
         << QStringLiteral("--android-root=") + QFileInfo(androidRoot).absoluteFilePath()
         << QStringLiteral("--apps-dir=") + QDir(appsDirectory).absolutePath();
@@ -256,34 +286,66 @@ static bool prepareSharedMicrogWorker(QString *program, QStringList *arguments,
     return true;
 }
 
-static SharedMicrogProviderObject::ApkMetadataResolver sharedMicrogApkMetadataResolver()
+class SharedMicrogPreparation : public QThread
 {
-    return readSharedMicrogApkMetadata;
-}
+public:
+    explicit SharedMicrogPreparation(QObject *parent) : QThread(parent) {}
+    ~SharedMicrogPreparation() override
+    {
+        requestInterruption();
+        wait();
+    }
+    QString program;
+    QStringList arguments;
+    QString identityDirectory;
+    QByteArray apkDigest;
+    QString error;
+    bool succeeded = false;
 
-static bool validateStoreBundle(const QString &path, int *splitCount, QString *error)
+protected:
+    void run() override
+    {
+        succeeded = prepareSharedMicrogWorker(&program, &arguments, &identityDirectory,
+            &apkDigest, &error, [this]() { return !isInterruptionRequested(); });
+    }
+};
+
+static bool validateStoreBundle(const QString &path, const QString &basePath, const QString &splitDirectory,
+                                int *splitCount, QJsonObject *session, QString *error)
 {
     const QByteArray source = QFile::encodeName(path);
     char why[256] = {};
     mg_zip zip;
-    if (!mg_zip_open_limited(&zip, source.constData(), 32, 2u * 1024 * 1024, why, sizeof(why))) {
+    if (!mg_zip_open_limited(&zip, source.constData(), MG_APK_MAX_SPLITS + 2,
+                             2u * 1024 * 1024, why, sizeof(why))) {
         *error = QString::fromUtf8(why);
         return false;
     }
     QTemporaryDir temporary(QFileInfo(path).absolutePath() + QStringLiteral("/.verify-XXXXXX"));
-    bool ok = temporary.isValid() && zip.count >= 2 && zip.count <= 11;
+    bool ok = temporary.isValid() && zip.count >= 1;
+    const mg_zip_entry *inherit = mg_zip_find(&zip, "acl-inherit");
+    const mg_zip_entry *full = mg_zip_find(&zip, "acl-session");
+    const mg_zip_entry *marker = inherit ? inherit : full;
+    const bool inheritSession = inherit != nullptr;
+    const bool explicitSession = marker != nullptr;
+    if ((inherit && full) ||
+        (marker && (marker->usize || marker->csize || marker->crc || marker->method || (marker->flags & 1))))
+        ok = false;
     quint64 total = 0;
     QString package;
+    QString base;
     int version = 0;
     int bases = 0;
     QSet<QString> names;
     QSet<QString> splits;
+    QJsonArray sessionSplits;
     const QRegularExpression safeName(QStringLiteral("^[A-Za-z0-9._-]{1,200}\\.apk$"),
                                       QRegularExpression::CaseInsensitiveOption);
     for (u32 i = 0; ok && i < zip.count; ++i) {
         const mg_zip_entry &entry = zip.entries[i];
+        if (&entry == marker) continue;
         const QString name = QString::fromLatin1(entry.name);
-        if (!safeName.match(name).hasMatch() || names.contains(name) ||
+        if (!safeName.match(name).hasMatch() || names.contains(name) || entry.usize == 0 ||
             entry.usize > 512u * 1024 * 1024 ||
             entry.usize > 512u * 1024 * 1024 - total) {
             ok = false;
@@ -311,23 +373,50 @@ static bool validateStoreBundle(const QString &path, int *splitCount, QString *e
             break;
         }
         const QString split = QString::fromUtf8(info.split);
-        if (split.isEmpty()) ++bases;
-        else if (splits.contains(split)) ok = false;
-        else splits.insert(split);
-        if (!QFile::remove(part)) ok = false;
+        if (split.isEmpty()) {
+            ++bases;
+            base = part;
+        } else if (splits.contains(split)) {
+            ok = false;
+        } else {
+            splits.insert(split);
+            if (marker) {
+                const QString file = QStringLiteral("split_%1.apk").arg(split);
+                if (!ApkStore::validSplitName(split) || !QFile::rename(part, QDir(temporary.path()).filePath(file)))
+                    ok = false;
+                else
+                    sessionSplits.append(QJsonObject{{QStringLiteral("name"), split}, {QStringLiteral("from"), name},
+                                                     {QStringLiteral("file"), file}});
+            }
+        }
+        if (!marker && !QFile::remove(part)) ok = false;
     }
     mg_zip_close(&zip);
-    if (!ok || bases != 1 || splits.isEmpty()) {
+    if (!ok || splits.size() > MG_APK_MAX_SPLITS ||
+        (bases != 1 && !(inheritSession && bases == 0 && !splits.isEmpty()))) {
         *error = QCoreApplication::translate("RpmBuilder",
             "The store bundle is invalid, too large, or its APK packages or versions do not match.");
         return false;
     }
     *splitCount = splits.size();
+    if (explicitSession) {
+        if ((bases == 1 && !QFile::rename(base, basePath)) || !QDir().rename(temporary.path(), splitDirectory)) {
+            *error = QCoreApplication::translate("RpmBuilder", "Could not stage the APK components.");
+            return false;
+        }
+        temporary.setAutoRemove(false);
+        session->insert(QStringLiteral("ok"), true);
+        session->insert(QStringLiteral("inheritSplits"), bases == 0);
+        session->insert(QStringLiteral("package"), package);
+        session->insert(QStringLiteral("versionCode"), version);
+        session->insert(QStringLiteral("splits"), sessionSplits);
+    }
     return true;
 }
 
 static bool safeStoreExpansionPath(QString path, const QString &package, bool directory = false)
 {
+    if (path.toUtf8().size() >= 300) return false;
     if (path.startsWith(QLatin1Char('/'))) path.remove(0, 1);
     if (path.endsWith(QLatin1Char('/'))) path.chop(1);
     const QStringList parts = path.split(QLatin1Char('/'));
@@ -340,6 +429,19 @@ static bool safeStoreExpansionPath(QString path, const QString &package, bool di
     if (!package.isEmpty() && parts.at(2) != package) return false;
     if (!directory && parts.size() < 4) return false;
     for (const QString &part : parts) {
+        if (part == QLatin1String(".") || part == QLatin1String("..") || !safePart.match(part).hasMatch())
+            return false;
+    }
+    return true;
+}
+
+static bool safeStoreArchivePath(QString path, bool directory = false)
+{
+    if (directory && path.endsWith(QLatin1Char('/'))) path.chop(1);
+    if (path.isEmpty() || path.toUtf8().size() >= 300 || path.startsWith(QLatin1Char('/')))
+        return false;
+    static const QRegularExpression safePart(QStringLiteral("^[A-Za-z0-9._-]{1,200}$"));
+    for (const QString &part : path.split(QLatin1Char('/'))) {
         if (part == QLatin1String(".") || part == QLatin1String("..") || !safePart.match(part).hasMatch())
             return false;
     }
@@ -369,7 +471,9 @@ static bool validateStoreXapk(const QString &path, QString *package, int *expans
     QSet<QString> names;
     QSet<QString> splits;
     QSet<QString> expansionEntries;
+    QSet<QString> otherEntries;
     QStringList expansionDirectories;
+    QStringList otherDirectories;
     const QRegularExpression safeApkName(QStringLiteral("^[A-Za-z0-9._-]{1,200}\\.apk$"),
                                          QRegularExpression::CaseInsensitiveOption);
     for (u32 i = 0; ok && i < zip.count; ++i) {
@@ -387,13 +491,18 @@ static bool validateStoreXapk(const QString &path, QString *package, int *expans
         names.insert(name);
         total += entry.usize;
         if (name.endsWith(QLatin1Char('/'))) {
-            if (!safeStoreExpansionPath(name, QString(), true))
+            if (name.startsWith(QLatin1String("Android/"))) {
+                if (!safeStoreExpansionPath(name, QString(), true)) ok = false;
+                else expansionDirectories.append(name);
+            } else if (safeStoreArchivePath(name, true)) {
+                otherDirectories.append(name);
+            } else {
                 ok = false;
-            else expansionDirectories.append(name);
+            }
             continue;
         }
         if (name.endsWith(QLatin1String(".apk"), Qt::CaseInsensitive)) {
-            if (!safeApkName.match(name).hasMatch() || ++apkCount > 11) {
+            if (!safeApkName.match(name).hasMatch() || ++apkCount > MG_APK_MAX_SPLITS + 1) {
                 ok = false;
                 break;
             }
@@ -455,6 +564,8 @@ static bool validateStoreXapk(const QString &path, QString *package, int *expans
         } else if (name.startsWith(QLatin1String("Android/obb/")) ||
                    name.startsWith(QLatin1String("Android/data/"))) {
             expansionEntries.insert(name);
+        } else if (safeStoreArchivePath(name)) {
+            otherEntries.insert(name);
         } else {
             ok = false;
         }
@@ -462,6 +573,9 @@ static bool validateStoreXapk(const QString &path, QString *package, int *expans
     mg_zip_close(&zip);
 
     QSet<QString> expansions = expansionEntries;
+    QSet<QString> manifestEntries;
+    QHash<QString, QString> destinations;
+    for (const QString &entry : expansionEntries) destinations.insert(entry, entry);
     if (ok && sawManifest && manifest.contains(QStringLiteral("expansions"))) {
         const QJsonValue value = manifest.value(QStringLiteral("expansions"));
         if (!value.isArray()) ok = false;
@@ -472,13 +586,20 @@ static bool validateStoreXapk(const QString &path, QString *package, int *expans
                 const QJsonObject expansion = item.toObject();
                 const QJsonValue fileValue = expansion.value(QStringLiteral("file"));
                 const QJsonValue installValue = expansion.value(QStringLiteral("install_path"));
+                const QString file = fileValue.toString();
+                QString destination = installValue.toString();
                 if (!fileValue.isString() || !installValue.isString() ||
-                    !safeStoreExpansionPath(installValue.toString(), parsedPackage) ||
-                    !expansionEntries.contains(fileValue.toString())) {
+                    !safeStoreArchivePath(file) || destination.toUtf8().size() >= 300 ||
+                    !safeStoreExpansionPath(destination, parsedPackage) ||
+                    (!expansionEntries.contains(file) && !otherEntries.contains(file)) ||
+                    manifestEntries.contains(file)) {
                     ok = false;
                     break;
                 }
-                expansions.insert(fileValue.toString());
+                if (destination.startsWith(QLatin1Char('/'))) destination.remove(0, 1);
+                manifestEntries.insert(file);
+                expansions.insert(file);
+                destinations.insert(file, destination);
             }
         }
     }
@@ -487,6 +608,19 @@ static bool validateStoreXapk(const QString &path, QString *package, int *expans
         if (!safeStoreExpansionPath(directory, parsedPackage, true)) ok = false;
     for (const QString &entry : expansionEntries)
         if (!safeStoreExpansionPath(entry, parsedPackage)) ok = false;
+    for (const QString &entry : otherEntries)
+        if (!manifestEntries.contains(entry)) ok = false;
+    for (const QString &directory : otherDirectories) {
+        bool used = false;
+        for (const QString &entry : otherEntries)
+            if (entry.startsWith(directory) && manifestEntries.contains(entry)) used = true;
+        if (!used) ok = false;
+    }
+    QSet<QString> targets;
+    for (const QString &target : destinations) {
+        if (targets.contains(target)) ok = false;
+        targets.insert(target);
+    }
     static const QRegularExpression safePackage(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+$"));
     if (apkCount == 0 || bases != 1 || parsedPackage.size() > 159 || !safePackage.match(parsedPackage).hasMatch() ||
         (!manifestPackage.isEmpty() && manifestPackage != parsedPackage) ||
@@ -550,9 +684,11 @@ static int unpackBundle(int argc, char *argv[], bool storeBundle, bool storeXapk
     int expectedSplits = 0;
     int expectedExpansions = 0;
     QString expectedPackage;
+    QJsonObject session;
     if (storeBundle) {
         QString error;
-        if (!validateStoreBundle(snapshot, &expectedSplits, &error)) {
+        if (!validateStoreBundle(snapshot, QString::fromLocal8Bit(argv[6]), QString::fromLocal8Bit(argv[7]),
+                                 &expectedSplits, &session, &error)) {
             std::fprintf(stderr, "%s\n", qPrintable(error));
             return 1;
         }
@@ -564,16 +700,23 @@ static int unpackBundle(int argc, char *argv[], bool storeBundle, bool storeXapk
         }
     }
 
-    char *result = megler_bundle_unpack(argv[5], argv[6], argv[7], density, argv[9], nullptr, nullptr);
-    if (!result) {
-        std::fprintf(stderr, "Not enough memory to unpack the APK bundle.\n");
-        return 1;
+    QByteArray resultBytes;
+    if (session.isEmpty()) {
+        char *result = megler_bundle_unpack(argv[5], argv[6], argv[7], density, argv[9], nullptr, nullptr);
+        if (!result) {
+            std::fprintf(stderr, "Not enough memory to unpack the APK bundle.\n");
+            return 1;
+        }
+        resultBytes = QByteArray(result);
+        megler_free(result);
+    } else {
+        resultBytes = QJsonDocument(session).toJson(QJsonDocument::Compact);
     }
 
-    QByteArray resultBytes(result);
     QJsonParseError parseError;
     QJsonDocument bundle = QJsonDocument::fromJson(resultBytes, &parseError);
-    if (parseError.error == QJsonParseError::NoError && bundle.isObject() &&
+    if (!session.value(QStringLiteral("inheritSplits")).toBool() &&
+        parseError.error == QJsonParseError::NoError && bundle.isObject() &&
         bundle.object().value(QStringLiteral("ok")).toBool()) {
         const QByteArray apk = QFile::encodeName(QString::fromLocal8Bit(argv[6]));
         const QByteArray splits = QFile::encodeName(QString::fromLocal8Bit(argv[7]));
@@ -583,7 +726,7 @@ static int unpackBundle(int argc, char *argv[], bool storeBundle, bool storeXapk
             ? QJsonDocument::fromJson(QByteArray(inspection), &inspectionError) : QJsonDocument();
         if (inspection) megler_free(inspection);
         QString error;
-        if (storeBundle && bundle.object().value(QStringLiteral("splits")).toArray().size() != expectedSplits) {
+        if (storeBundle && report.object().value(QStringLiteral("splits")).toArray().size() != expectedSplits) {
             error = QCoreApplication::translate("RpmBuilder", "The runtime cannot retain every split APK in this session.");
         } else if (storeXapk && bundle.object().value(QStringLiteral("package")).toString() != expectedPackage) {
             error = QCoreApplication::translate("RpmBuilder", "The unpacked XAPK package does not match the archive.");
@@ -601,16 +744,17 @@ static int unpackBundle(int argc, char *argv[], bool storeBundle, bool storeXapk
             }
             if (error.isEmpty() && copiedExpansions != expectedExpansions)
                 error = QCoreApplication::translate("RpmBuilder", "Not every XAPK expansion file could be imported.");
-        } else if (inspectionError.error != QJsonParseError::NoError || !report.isObject() ||
-            !report.object().value(QStringLiteral("ok")).toBool()) {
+        }
+        if (error.isEmpty() && (inspectionError.error != QJsonParseError::NoError || !report.isObject() ||
+            !report.object().value(QStringLiteral("ok")).toBool())) {
             error = report.isObject()
                 ? report.object().value(QStringLiteral("error")).toString()
                 : QString();
             if (error.isEmpty()) error = QCoreApplication::translate("RpmBuilder", "Could not inspect the unpacked APK bundle.");
-        } else if (report.object().value(QStringLiteral("package")).toString() !=
+        } else if (error.isEmpty() && report.object().value(QStringLiteral("package")).toString() !=
                    bundle.object().value(QStringLiteral("package")).toString()) {
             error = QCoreApplication::translate("RpmBuilder", "The unpacked APK package does not match the bundle.");
-        } else if (!report.object().value(QStringLiteral("runnable")).toBool()) {
+        } else if (error.isEmpty() && !report.object().value(QStringLiteral("runnable")).toBool()) {
             error = report.object().value(QStringLiteral("reason")).toString();
             if (error.isEmpty()) error = QCoreApplication::translate("RpmBuilder", "The selected APK bundle cannot be started.");
         }
@@ -633,21 +777,22 @@ static int unpackBundle(int argc, char *argv[], bool storeBundle, bool storeXapk
     const QJsonDocument finalResult = QJsonDocument::fromJson(resultBytes, &resultError);
     const bool success = resultError.error == QJsonParseError::NoError && finalResult.isObject() &&
                          finalResult.object().value(QStringLiteral("ok")).toBool();
-    megler_free(result);
     return success ? 0 : 1;
 }
 
-static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
+static int buildStandaloneRpm(const QString &package, bool fileDiagnostics, bool fresh = false,
+                              const QString &snapshot = QString(), const QString &splitDirectory = QString())
 {
     std::fputs("ANDROID_COMPATIBILITY_LAYER_RPM_STAGE:inspect\n", stderr);
     std::fflush(stderr);
     const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    const QString storeRoot = QDir(base).filePath(QStringLiteral("apps"));
+    const QString sharedRoot = Aurora::Application::organizationFilesDir(false).path();
+    const QString storeRoot = QDir(sharedRoot).filePath(QStringLiteral("apps"));
     QString error;
     QString output;
     QVariantMap selected;
-    if (!base.isEmpty()) {
-        for (const QVariant &item : ApkStore(storeRoot).apps()) {
+    if (!base.isEmpty() && !package.isEmpty()) {
+        for (const QVariant &item : ApkStore(storeRoot).apps(package)) {
             const QVariantMap app = item.toMap();
             if (app.value(QStringLiteral("package")).toString() == package) {
                 selected = app;
@@ -664,20 +809,25 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
     const QString runtimeRoot = SharedRuntime::root();
     const QString qmlRoot = Aurora::Application::pathTo(QStringLiteral("qml")).toLocalFile();
     const QString executable = ApplicationExecutables::standalonePayload(QFileInfo(qmlRoot).absolutePath());
-    const QString webViewExecutable = ApplicationExecutables::manager();
+    const QString webViewExecutable = ApplicationExecutables::standaloneWebViewPayload(QFileInfo(qmlRoot).absolutePath());
     const ApkStore store(storeRoot);
     const QString apkPath = store.apkPath(package);
-    const QString publishedDir = QDir(QFileInfo(apkPath).absolutePath()).filePath(QStringLiteral("standalone-rpm"));
+    const QString publishedDir = QDir(store.appPath(package)).filePath(QStringLiteral("standalone-rpm"));
     QByteArray fingerprint;
+    QScopedPointer<QTemporaryDir> staging;
     bool cacheHit = false;
     bool ok = !base.isEmpty() && !selected.isEmpty();
     if (!ok) {
         error = QCoreApplication::translate("RpmBuilder", "The app or RPM output directory is unavailable.");
+    } else if (!StandaloneDiagnosticRegistry::reserve(base, RpmStandalone::appIdForPackage(package), package)) {
+        ok = false;
+        error = QCoreApplication::translate("RpmBuilder", "Could not reserve the standalone app identity; it may already belong to another package.");
     } else {
         ok = RpmStandalone::reuseOrGenerate([&]() {
+            if (fresh || !snapshot.isEmpty()) return QString();
             QLockFile lock(store.lockPath(package));
             lock.setStaleLockTime(0);
-            if (!lock.tryLock(0)) return QString();
+            if (!lock.tryLock(0) || appStorageHasPendingUpdate(store.appPath(package))) return QString();
             fingerprint = RpmStandalone::cacheFingerprint(package, label, icon, storeRoot, runtimeRoot,
                                                             qmlRoot, executable, webViewExecutable, fileDiagnostics,
                                                             QStringLiteral(ACL_MANAGER_BUILD_VERSION));
@@ -685,10 +835,24 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
         }, [&](QString *path) {
             std::fputs("ANDROID_COMPATIBILITY_LAYER_RPM_STAGE:build\n", stderr);
             std::fflush(stderr);
+            const QString stagingRoot = QDir(base).filePath(QStringLiteral("standalone-rpm-staging"));
+            if (QFileInfo(stagingRoot).isSymLink() || !QDir().mkpath(stagingRoot)) {
+                error = QCoreApplication::translate("RpmBuilder", "The app or RPM output directory is unavailable.");
+                return false;
+            }
+            staging.reset(new QTemporaryDir(QDir(stagingRoot).filePath(QStringLiteral("build-XXXXXX"))));
+            if (!staging->isValid()) {
+                error = QCoreApplication::translate("RpmBuilder", "The app or RPM output directory is unavailable.");
+                return false;
+            }
+            if (!snapshot.isEmpty()) {
+                return RpmStandalone::createUnsignedFromSnapshot(
+                    package, label, icon, storeRoot, runtimeRoot, qmlRoot, executable, webViewExecutable,
+                    snapshot, staging->path(), path, &error, fileDiagnostics, splitDirectory);
+            }
             return RpmStandalone::createUnsigned(
                 package, label, icon, storeRoot, runtimeRoot, qmlRoot, executable, webViewExecutable,
-                QDir(base).filePath(QStringLiteral("standalone-rpm-staging")), path, &error,
-                fileDiagnostics);
+                staging->path(), path, &error, fileDiagnostics);
         }, &output, &cacheHit);
         if (cacheHit) qInfo("Standalone RPM: using cached package");
     }
@@ -704,7 +868,7 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
                 error += QCoreApplication::translate("RpmBuilder", " Could not remove the unsigned RPM: %1").arg(output);
         }
     }
-    if (ok && !cacheHit) {
+    if (ok && !cacheHit && snapshot.isEmpty()) {
         std::fputs("ANDROID_COMPATIBILITY_LAYER_RPM_STAGE:save\n", stderr);
         std::fflush(stderr);
         QLockFile lock(store.lockPath(package));
@@ -712,7 +876,7 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
         const QString published = QDir(publishedDir).filePath(QFileInfo(output).fileName());
         QFile input(output);
         QSaveFile destination(published);
-        if (apkPath.isEmpty() || !lock.tryLock(0) ||
+        if (apkPath.isEmpty() || !lock.tryLock(0) || appStorageHasPendingUpdate(store.appPath(package)) ||
             QFileInfo(QFileInfo(apkPath).absolutePath()).isSymLink() || !QFileInfo(apkPath).isFile() ||
             QFileInfo(publishedDir).isSymLink() || !QDir().mkpath(publishedDir) || !input.open(QIODevice::ReadOnly) ||
             !destination.open(QIODevice::WriteOnly)) {
@@ -747,10 +911,11 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
                     qWarning("Standalone RPM: could not save cache metadata");
                 }
                 if (ok && !previous.isEmpty()) {
-                    for (const QString &arch : {QStringLiteral("aarch64"), QStringLiteral("armv7hl"), QStringLiteral("x86_64")}) {
-                        const QString old = QDir(publishedDir).filePath(previous + QStringLiteral("-1.0.0-1.") +
-                                                                        arch + QStringLiteral(".rpm"));
-                        if (old != published && QFileInfo(old).exists() && !QFile::remove(old))
+                    const QDir directory(publishedDir);
+                    for (const QString &name : directory.entryList(QDir::Files | QDir::Hidden | QDir::System)) {
+                        if (!StandaloneAppMapping::validRpmFilename(name, previous)) continue;
+                        const QString old = directory.filePath(name);
+                        if (old != published && (QFileInfo(old).isSymLink() || !QFile::remove(old)))
                             qWarning("Standalone RPM: could not remove obsolete cached package");
                     }
                 }
@@ -761,12 +926,13 @@ static int buildStandaloneRpm(const QString &package, bool fileDiagnostics)
             qWarning("Could not remove the temporary signed RPM: %s", qPrintable(output));
         if (ok) output = published;
     }
-    if (ok && !StandaloneDiagnosticRegistry::save(base, output, package))
+    if (ok && !snapshot.isEmpty() && staging) staging->setAutoRemove(false);
+    if (ok && snapshot.isEmpty() && !StandaloneDiagnosticRegistry::save(base, output, package))
         qWarning("Standalone identity: could not register exported app; caller identification will be denied.");
     QJsonObject result;
     result.insert(QStringLiteral("ok"), ok);
-    if (ok) result.insert(QStringLiteral("path"), output);
-    else result.insert(QStringLiteral("error"), error);
+    if (ok && !output.isEmpty()) result.insert(QStringLiteral("path"), output);
+    if (!ok) result.insert(QStringLiteral("error"), error);
     const QByteArray json = QJsonDocument(result).toJson(QJsonDocument::Compact);
     std::fputs(json.constData(), stdout);
     std::fputc('\n', stdout);
@@ -797,7 +963,9 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         return unpackBundle(argc, argv, mode == "--unpack-store-bundle", mode == "--unpack-store-xapk");
     }
     const bool standalone = mode == "--standalone";
-    const bool child = mode == "--preview" || standalone || mode == "--build-standalone";
+    const bool storeHelperMode = mode == "--store-helper-preview";
+    const bool child = mode == "--preview" || storeHelperMode || standalone ||
+                       mode == "--build-standalone";
     const bool backgroundManager = mode == "--microg-service";
     if (backgroundManager && argc != 2) {
         std::fprintf(stderr, "Invalid background manager arguments.\n");
@@ -835,10 +1003,19 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     app->setApplicationName(standalone && standaloneId.startsWith(standalonePrefix)
         ? standaloneId.mid(standalonePrefix.size()) : QStringLiteral("appmanager"));
     const QString sharedLogRoot = Aurora::Application::organizationFilesDir(false).path();
+    if (!standalone && !storeHelperMode && mode != "--build-standalone") {
+        QString migrationError;
+        const QString sharedStore = QDir(sharedLogRoot).filePath(QStringLiteral("apps"));
+        if (!ApkStore::prepareSharedStore(sharedStore, &migrationError)) {
+            qWarning("Could not prepare shared APK storage: %s", qPrintable(migrationError));
+            return 1;
+        }
+    }
     if (mode != "--build-standalone") {
         QString errorLogError;
         const QString label = standalone ? app->applicationName()
-            : mode == "--preview" && argc >= 5 ? QFileInfo(QString::fromLocal8Bit(argv[4])).completeBaseName()
+            : (mode == "--preview" || storeHelperMode) && argc >= 5
+                ? QFileInfo(QString::fromLocal8Bit(argv[4])).completeBaseName()
             : QStringLiteral("Android App Manager");
         if (!ErrorLog::initialize(label, &errorLogError))
             qWarning().noquote() << "Error log unavailable:" << errorLogError;
@@ -847,18 +1024,20 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     nativeRuntimeDiagnostic.setInterval(500);
     const QSharedPointer<bool> nativeRuntimeRecorded = QSharedPointer<bool>::create(false);
     QObject::connect(&nativeRuntimeDiagnostic, &QTimer::timeout, app.data(),
-                     [nativeRuntimeRecorded]() {
+                     [nativeRuntimeRecorded, standalone]() {
         if (!ErrorLog::detailedCaptureEnabled()) {
             *nativeRuntimeRecorded = false;
         } else if (!*nativeRuntimeRecorded) {
             ErrorLog::record(QStringLiteral("Runtime"),
                 QStringLiteral("ACL native runtime: marker verified and dlopen succeeded"), false);
+            if (standalone && dlsym(RTLD_DEFAULT, "acl_webview_bridge_abi1"))
+                ErrorLog::record(QStringLiteral("Standalone"),
+                    QStringLiteral("Standalone WebView: shared bridge loaded"), false);
             *nativeRuntimeRecorded = true;
         }
     });
     nativeRuntimeDiagnostic.start();
     StandalonePaths standalonePathsValue;
-    QString standaloneFilePath;
     if (standalone) {
         QString pathError;
         StandaloneRuntimeError runtimeError = StandaloneRuntimeError::None;
@@ -868,7 +1047,8 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 QStandardPaths::writableLocation(QStandardPaths::AppDataLocation),
                 &standalonePathsValue, &pathError,
                 SharedRuntime::root(),
-                &runtimeError)) {
+                &runtimeError,
+                QDir(sharedLogRoot).filePath(QStringLiteral("apps")))) {
             qWarning("Standalone app setup failed: %s", qPrintable(pathError));
             if (runtimeError != StandaloneRuntimeError::None) {
                 QString logError;
@@ -903,15 +1083,9 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             }
             return 1;
         }
-        if (standalonePathsValue.standaloneSnapshots) {
-            QString error;
-            if (!ErrorLog::startStandaloneSnapshots(sharedLogRoot, standaloneId, &error))
-                qWarning().noquote() << "Standalone log snapshots unavailable:" << error;
-        } else if (standalonePathsValue.fileDiagnostics) {
-            QString error;
-            if (!ErrorLog::startStandaloneDiagnosticFile(&standaloneFilePath, &error))
-                qWarning().noquote() << "Standalone diagnostic file unavailable:" << error;
-        }
+        QString error;
+        if (!ErrorLog::startStandaloneSnapshots(sharedLogRoot, standaloneId, &error))
+            qWarning().noquote() << "Standalone log snapshots unavailable:" << error;
 #ifdef ACL_STANDALONE_MICROG_DIAGNOSTIC
         const StandaloneMicrogDiagnostic::Result diagnostic =
             StandaloneMicrogDiagnostic::run(QDBusConnection::sessionBus());
@@ -944,19 +1118,33 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     }
 
     if (mode == "--build-standalone") {
-        if (argc != 3 && !(argc == 4 && QByteArray(argv[3]) == "--file-diagnostics")) {
+        const bool snapshotMode = (argc == 5 || argc == 7) && QByteArray(argv[3]) == "--snapshot-fd";
+        bool validFd = false;
+        const int snapshotFd = snapshotMode ? QByteArray(argv[4]).toInt(&validFd) : -1;
+        const bool splitMode = argc == 7 && QByteArray(argv[5]) == "--splits-dir";
+        if ((snapshotMode && (!validFd || snapshotFd < 3)) ||
+            (argc == 7 && (!splitMode || QByteArray(argv[3]) != "--snapshot-fd")) ||
+            (!snapshotMode && argc != 3 && !(argc == 4 && (QByteArray(argv[3]) == "--file-diagnostics" ||
+                                                            QByteArray(argv[3]) == "--fresh")))) {
             qWarning("Invalid standalone RPM builder arguments.");
             return 2;
         }
-        return buildStandaloneRpm(QString::fromLocal8Bit(argv[2]), argc == 4);
+        return buildStandaloneRpm(QString::fromLocal8Bit(argv[2]),
+                                  argc == 4 && QByteArray(argv[3]) == "--file-diagnostics",
+                                  argc == 4 && QByteArray(argv[3]) == "--fresh",
+                                  snapshotMode ? QStringLiteral("/proc/self/fd/") + QString::number(snapshotFd)
+                                               : QString(),
+                                  splitMode ? QString::fromLocal8Bit(argv[6]) : QString());
     }
 
-    if (mode == "--preview" && argc != 5 && argc != 7 && argc != 8 && argc != 9) {
-        qWarning("Invalid microG preview arguments.");
+    if ((mode == "--preview" && argc != 5 && argc != 7 && argc != 8 && argc != 9) ||
+        (storeHelperMode && argc != 9)) {
+        qWarning(storeHelperMode ? "Invalid native store helper preview arguments."
+                                 : "Invalid microG preview arguments.");
         return 2;
     }
 
-    if (standalone || mode == "--preview") {
+    if (standalone || mode == "--preview" || storeHelperMode) {
         app->setQuitOnLastWindowClosed(false);
         const QString androidRoot = standalone ? standalonePathsValue.androidRoot : QString::fromLocal8Bit(argv[2]);
         if (standalone) {
@@ -973,6 +1161,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         const QString selected = QSettings().value(QStringLiteral("googleServices/gmsApkPath")).toString();
         QString lockPath;
         bool storePreview = false;
+        bool storeHelperPreview = false;
         if (standalone) {
             lockPath = standalonePathsValue.lock;
             if (!QDir().mkpath(QFileInfo(lockPath).absolutePath())) {
@@ -981,44 +1170,64 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             }
         } else {
             const QString expectedRoot = SharedRuntime::root();
-            const ApkStore store(QDir(base).filePath(QStringLiteral("apps")));
+            const ApkStore store(QDir(sharedLogRoot).filePath(QStringLiteral("apps")));
             const QString package = QStringLiteral("com.aurora.store");
+            const QString helperPackage = QStringLiteral("ru.androidcompatibilitylayer.storehelper");
+            const QString helperApk =
+                Aurora::Application::pathTo(QStringLiteral("native-store-helper.apk")).toLocalFile();
             storePreview = !base.isEmpty() &&
                 QDir::cleanPath(apk) == QDir::cleanPath(store.apkPath(package)) &&
                 QDir::cleanPath(data) == QDir::cleanPath(store.dataPath(package));
+            storeHelperPreview = storeHelperMode && !base.isEmpty() &&
+                QDir::cleanPath(apk) == QDir::cleanPath(helperApk) &&
+                QDir::cleanPath(data) == QDir::cleanPath(store.dataPath(helperPackage));
             if (QDir::cleanPath(androidRoot) != QDir::cleanPath(expectedRoot) ||
-                (!storePreview && !microgPreviewPaths(base, expectedRoot, selected, apk, data))) {
+                (!storePreview && !storeHelperPreview &&
+                 !microgPreviewPaths(base, expectedRoot, selected, apk, data))) {
                 qWarning("Invalid preview paths.");
                 return 1;
             }
             mg_apk_info info = {};
             const QByteArray apkBytes = apk.toUtf8();
-            if (!mg_apk_read_info(apkBytes.constData(), &info) ||
+            const bool invalidPreviewApk = !mg_apk_read_info(apkBytes.constData(), &info) ||
                 (storePreview ? (QFileInfo(QFileInfo(apk).absolutePath()).isSymLink() ||
                                  QFileInfo(apk).isSymLink() || QFileInfo(data).isSymLink() ||
                                  QString::fromUtf8(info.package) != package)
+                              : storeHelperPreview
+                                  ? (QFileInfo(apk).isSymLink() || QFileInfo(data).isSymLink() ||
+                                     QString::fromUtf8(info.package) != helperPackage)
                               : (!mg_apk_gms_name(info.package) || !mg_apk_is_microg(apkBytes.constData()))) ||
                 info.split[0] || info.config_for_split[0] ||
                 info.feature_split || info.split_required || info.required_split_types[0] ||
-                (!storePreview && !QDir().mkpath(QDir(base).filePath(QStringLiteral("services"))))) {
+                (!storePreview && !storeHelperPreview &&
+                 !QDir().mkpath(QDir(base).filePath(QStringLiteral("services"))));
+            mg_apk_info_free(&info);
+            if (invalidPreviewApk) {
                 qWarning("Invalid preview APK or storage directory.");
                 return 1;
             }
-            lockPath = storePreview ? store.lockPath(package)
-                                    : QDir(base).filePath(QStringLiteral("services/GmsCore.apk.lock"));
+            lockPath = (storePreview || storeHelperPreview)
+                ? store.lockPath(storePreview ? package : helperPackage)
+                : SharedMicrogModule::path(sharedLogRoot) + QStringLiteral(".lock");
+            if (!storePreview && !storeHelperPreview &&
+                !QDir().mkpath(QFileInfo(lockPath).absolutePath())) {
+                qWarning("Cannot create the shared microG lock directory.");
+                return 1;
+            }
         }
         const bool embedded = !standalone && argc == 9;
+        const bool managedPreview = storePreview || storeHelperPreview;
         QLockFile appLock(lockPath);
         appLock.setStaleLockTime(0);
         qint64 lockOwner = 0;
-        const bool parentOwnsStoreLock = storePreview && embedded &&
+        const bool parentOwnsStoreLock = managedPreview && embedded &&
                 appLock.getLockInfo(&lockOwner, nullptr, nullptr) && lockOwner == getppid();
-        if (storePreview && embedded && !parentOwnsStoreLock) {
-            qWarning("Aurora Store worker requires its parent to hold the app data lock.");
+        if (managedPreview && embedded && !parentOwnsStoreLock) {
+            qWarning("Embedded store worker requires its parent to hold the app data lock.");
             return 1;
         }
         if (parentOwnsStoreLock && (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != lockOwner)) {
-            qWarning("Cannot bind Aurora Store to its window process.");
+            qWarning("Cannot bind the embedded store worker to its manager process.");
             return 1;
         }
         bool appDataLocked = parentOwnsStoreLock || appLock.tryLock(0);
@@ -1053,6 +1262,11 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         }
         if (!appDataLocked) {
             qWarning("Android app data is already in use, or its lock cannot be acquired.");
+            return 1;
+        }
+        if ((standalone || storePreview) &&
+            appStorageHasPendingUpdate(QFileInfo(QFileInfo(apk).absolutePath()).dir().absolutePath())) {
+            qWarning("The app has an unfinished update.");
             return 1;
         }
         if (!QFileInfo(apk).isFile() || !QDir().mkpath(data)) {
@@ -1176,7 +1390,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         }
         const StoreWorkerTeardownMarker previewDestroyed{traceStoreWorkerExit, "preview player destroyed"};
         PreviewPlayer preview(androidRoot, data, apk);
-        preview.setCloseOnExit(standalone || storePreview);
+        preview.setCloseOnExit(standalone || storePreview || storeHelperPreview);
         preview.setSharedMicrogRoot(sharedLogRoot);
         if (embedded) {
             preview.setCpuPresentationOnly(true);
@@ -1191,8 +1405,9 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                     return 1;
                 }
                 preview.setSystemHost(exporter->host(), exporter->appsDir());
+                picker->setUninstallContext(exporter->appsDir());
                 storeExporter = exporter;
-            } else {
+            } else if (!storeHelperPreview) {
                 InstallRequestHost *install = new InstallRequestHost(QString::fromLocal8Bit(argv[5]),
                                                                      QString::fromLocal8Bit(argv[6]), picker->host());
                 if (!install->error().isEmpty()) {
@@ -1200,6 +1415,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                     return 1;
                 }
                 preview.setInstallHost(install);
+                picker->setUninstallContext(install->appsDir());
             }
             EmbeddedPreviewChild *bridge = new EmbeddedPreviewChild(&preview, picker);
             if (storeExporter) bridge->setStoreExporter(storeExporter);
@@ -1314,6 +1530,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 return 1;
             }
             preview.setSystemHost(exporter->host(), exporter->appsDir());
+            picker->setUninstallContext(exporter->appsDir());
         }
         if (argc >= 7 && !storePreview) {
             InstallRequestHost *install = new InstallRequestHost(QString::fromLocal8Bit(argv[5]),
@@ -1323,6 +1540,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 return 1;
             }
             preview.setInstallHost(install);
+            if (!standalone) picker->setUninstallContext(install->appsDir());
         }
         view->rootContext()->setContextProperty(QStringLiteral("pickerHost"), picker);
         view->rootContext()->setContextProperty(QStringLiteral("preview"), &preview);
@@ -1379,8 +1597,37 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         view->rootContext()->setContextProperty(QStringLiteral("standaloneSplash"), splashGate);
         view->rootContext()->setContextProperty(QStringLiteral("standaloneSplashStart"), splashStart);
         view->rootContext()->setContextProperty(QStringLiteral("standaloneSplashEnd"), splashEnd);
-        view->setSource(Aurora::Application::pathTo(QStringLiteral("qml/Preview.qml")));
-        if (view->status() == QQuickView::Error) return 1;
+        QUrl previewQml = Aurora::Application::pathTo(QStringLiteral("qml/Preview.qml"));
+        if (standalone) {
+            const QString sharedPackage = SharedRuntime::packageRoot();
+            const QString sharedPreview = sharedPackage.isEmpty() ? QString()
+                : QDir(sharedPackage).filePath(QStringLiteral("qml/Preview.qml"));
+            if (sharedPreview.isEmpty() || !QFileInfo(sharedPreview).isFile()) {
+                const QString message = QStringLiteral("Standalone shared QML: manager resources unavailable");
+                qWarning("%s", qPrintable(message));
+                ErrorLog::record(QStringLiteral("Standalone"), message, true);
+                view->rootContext()->setContextProperty(QStringLiteral("nativeRuntimeDiagnostic"), message);
+                view->setSource(Aurora::Application::pathTo(QStringLiteral("qml/NativeRuntimeError.qml")));
+                if (view->status() == QQuickView::Error) return 1;
+                view->showFullScreen();
+                return app->exec();
+            }
+            ErrorLog::record(QStringLiteral("Standalone"),
+                             QStringLiteral("Standalone shared QML: manager resources selected"), false);
+            previewQml = QUrl::fromLocalFile(sharedPreview);
+        }
+        view->setSource(previewQml);
+        if (view->status() == QQuickView::Error) {
+            if (!standalone) return 1;
+            const QString message = QStringLiteral("Standalone shared QML: Preview.qml unavailable");
+            qWarning("%s", qPrintable(message));
+            ErrorLog::record(QStringLiteral("Standalone"), message, true);
+            view->rootContext()->setContextProperty(QStringLiteral("nativeRuntimeDiagnostic"), message);
+            view->setSource(Aurora::Application::pathTo(QStringLiteral("qml/NativeRuntimeError.qml")));
+            if (view->status() == QQuickView::Error) return 1;
+            view->showFullScreen();
+            return app->exec();
+        }
         preview.setSystemTheme(view->rootObject()->property("systemDark").toBool(),
                                view->rootObject()->property("systemAccent").value<QColor>());
         // The core's mixer can call the host until the preview process exits.
@@ -1392,7 +1639,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         bool standaloneRuntimeStarted = false;
         if (standalone) {
             standaloneDispatcher = RuntimeManager::RuntimeDispatcher::instance();
-            standaloneDispatcher->registerIntent(QStringLiteral("Start"),
+            const auto handleStart =
                 [&preview, &view](const QJsonObject &params, const RuntimeManager::RuntimeDispatcher::HandlerCb &reply) {
                     QJsonObject result;
                     if (params.contains(QStringLiteral("activity"))) {
@@ -1415,11 +1662,14 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                         }
                         preview.resumeFromBackground();
                     });
-                });
+                };
+            standaloneDispatcher->registerIntent(QStringLiteral("Start"), handleStart);
+            standaloneDispatcher->registerIntent(QStringLiteral("X-ACLStartActivity"), handleStart);
             const RuntimeManager::Error runtimeError = standaloneDispatcher->startService();
             standaloneRuntimeStarted = !runtimeError;
             if (!standaloneRuntimeStarted) {
                 standaloneDispatcher->unregisterIntent(QStringLiteral("Start"));
+                standaloneDispatcher->unregisterIntent(QStringLiteral("X-ACLStartActivity"));
                 qWarning("RuntimeManager Start service unavailable for standalone app: %s",
                          qPrintable(runtimeError.message()));
             }
@@ -1432,6 +1682,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         const int result = app->exec();
         if (standaloneDispatcher) {
             standaloneDispatcher->unregisterIntent(QStringLiteral("Start"));
+            standaloneDispatcher->unregisterIntent(QStringLiteral("X-ACLStartActivity"));
             if (standaloneRuntimeStarted) standaloneDispatcher->stopService();
         }
         auroraLocationShutdown();
@@ -1479,12 +1730,15 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     QPointer<ManagerLifecycle> activeLifecycle;
     QScopedPointer<EmbeddedPreview> embeddedStore;
     QScopedPointer<ManagerStoreEndpoint> storeEndpoint;
+    QScopedPointer<EmbeddedPreview> embeddedStoreHelper;
+    QScopedPointer<ManagerStoreEndpoint> storeHelperEndpoint;
     QScopedPointer<Probe> probe;
     QScopedPointer<EmbeddedPreview> embeddedPreview;
     QScopedPointer<QQuickView> view;
     QObject::connect(app.data(), &QGuiApplication::lastWindowClosed, app.data(), [&]() {
         if (embeddedPreview) embeddedPreview->stop();
         if (storeEndpoint) storeEndpoint->stop();
+        if (storeHelperEndpoint && probe && !probe->playStoreBusy()) storeHelperEndpoint->stop();
     });
     std::function<bool()> showManager;
     std::function<void()> configureSharedMicrog;
@@ -1550,9 +1804,17 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             QObject::connect(embeddedStore.data(), &EmbeddedPreview::channelError,
                              [](const QString &error) { qWarning().noquote() << "Store preview:" << error; });
         }
+        if (!embeddedStoreHelper) {
+            embeddedStoreHelper.reset(new EmbeddedPreview);
+            storeHelperEndpoint.reset(new ManagerStoreEndpoint(embeddedStoreHelper.data()));
+            QObject::connect(embeddedStoreHelper.data(), &EmbeddedPreview::channelError,
+                             [](const QString &error) { qWarning().noquote() << "Store helper:" << error; });
+        }
         probe->setEmbeddedMicrog(embeddedPreview.data());
         probe->setEmbeddedStore(storeEndpoint.data());
+        probe->setEmbeddedStoreHelper(storeHelperEndpoint.data());
         view.reset(Aurora::Application::createView());
+        view->engine()->addImageProvider(QStringLiteral("library-aurora"), new LibraryIconProvider);
         PreviewKeyboard *keyboard = new PreviewKeyboard(view->contentItem());
         embeddedPreview->setRemoteKeyboard(keyboard);
         PreviewKeyboard *storeKeyboard = new PreviewKeyboard(view->contentItem());
@@ -1588,8 +1850,7 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         return true;
     };
     ManagerLifecycle lifecycle(showManager);
-    lifecycle.setSharedMicrogAndroidRoot(
-        SharedRuntime::root());
+    lifecycle.setSharedMicrogRoot(sharedLogRoot);
     activeLifecycle = &lifecycle;
     lifecycle.setKeepAlive(true);
     QString configuredWorkerProgram;
@@ -1597,6 +1858,8 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     QString configuredIdentityDirectory;
     QByteArray configuredWorkerApkDigest;
     bool sharedMicrogConfigured = false;
+    SharedMicrogPreparation *microgPreparation = nullptr;
+    bool microgReconfigurePending = false;
     RuntimeManager::Task microgWatchdog(QStringLiteral("MicrogWatchdog"));
     MicrogWatchdogSchedule watchdogSchedule(
         [&microgWatchdog](bool enabled, const MicrogWatchdogSchedule::Completion &complete) {
@@ -1622,13 +1885,18 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         QString provider;
         const bool validProvider = GoogleServicesProvider::read(
             settings, &provider, &providerError,
-            SharedRuntime::root());
+            sharedLogRoot);
         const bool useMicrog = validProvider && provider == QLatin1String("microg");
         if (!validProvider)
             qWarning("Cannot configure microG: %s", qPrintable(providerError));
         if (!backgroundManager || (view && view->isVisible()))
             watchdogSchedule.setEnabled(useMicrog);
+        if (microgPreparation) {
+            microgReconfigurePending = true;
+            microgPreparation->requestInterruption();
+        }
         if (!useMicrog) {
+            lifecycle.setSharedMicrogPreparing(false, QStringLiteral("The shared microG worker is disabled."));
             if (sharedMicrogConfigured) {
                 lifecycle.disableSharedMicrogWorker();
                 sharedMicrogConfigured = false;
@@ -1639,43 +1907,70 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
             }
             return;
         }
-
-        QString program, identityDirectory, error;
-        QStringList arguments;
-        QByteArray apkDigest;
-        if (!prepareSharedMicrogWorker(&program, &arguments, &identityDirectory, &apkDigest, &error)) {
+        if (microgPreparation) return;
+        microgReconfigurePending = false;
+        SharedMicrogPreparation *task = new SharedMicrogPreparation(&lifecycle);
+        microgPreparation = task;
+        lifecycle.setSharedMicrogPreparing(true);
+        qInfo("Shared microG preparation started in the background.");
+        QObject::connect(task, &QThread::finished, &lifecycle, [&, task]() {
+            microgPreparation = nullptr;
+            const bool superseded = microgReconfigurePending || task->isInterruptionRequested();
+            if (superseded) {
+                task->deleteLater();
+                if (microgReconfigurePending) configureSharedMicrog();
+                return;
+            }
+            if (!task->succeeded) {
+                lifecycle.setSharedMicrogPreparing(false, task->error.isEmpty()
+                    ? QStringLiteral("The shared microG preparation failed.") : task->error);
+                if (sharedMicrogConfigured) {
+                    lifecycle.disableSharedMicrogWorker();
+                    sharedMicrogConfigured = false;
+                    configuredWorkerProgram.clear();
+                    configuredWorkerArguments.clear();
+                    configuredIdentityDirectory.clear();
+                    configuredWorkerApkDigest.clear();
+                }
+                qWarning().noquote() << "Shared microG backend unavailable:" << task->error;
+                task->deleteLater();
+                return;
+            }
+            if (sharedMicrogConfigured && configuredWorkerProgram == task->program &&
+                configuredWorkerArguments == task->arguments &&
+                configuredIdentityDirectory == task->identityDirectory &&
+                configuredWorkerApkDigest == task->apkDigest) {
+                lifecycle.setSharedMicrogPreparing(false);
+                task->deleteLater();
+                return;
+            }
             if (sharedMicrogConfigured) {
                 lifecycle.disableSharedMicrogWorker();
                 sharedMicrogConfigured = false;
-                configuredWorkerProgram.clear();
-                configuredWorkerArguments.clear();
-                configuredIdentityDirectory.clear();
-                configuredWorkerApkDigest.clear();
             }
-            qWarning().noquote() << "Shared microG backend unavailable:" << error;
-            return;
-        }
-        if (sharedMicrogConfigured && configuredWorkerProgram == program &&
-            configuredWorkerArguments == arguments &&
-            configuredIdentityDirectory == identityDirectory &&
-            configuredWorkerApkDigest == apkDigest) return;
-        if (sharedMicrogConfigured) {
-            lifecycle.disableSharedMicrogWorker();
-            sharedMicrogConfigured = false;
-        }
-        if (!lifecycle.configureSharedMicrogWorker(
-                program, arguments, ManagerLifecycle::registryPackageResolver(identityDirectory),
-                sharedMicrogApkMetadataResolver(), &error)) {
-            lifecycle.disableSharedMicrogWorker();
-            qWarning().noquote() << "Shared microG backend unavailable:" << error;
-            return;
-        }
-        configuredWorkerProgram = program;
-        configuredWorkerArguments = arguments;
-        configuredIdentityDirectory = identityDirectory;
-        configuredWorkerApkDigest = apkDigest;
-        sharedMicrogConfigured = true;
-        lifecycle.enableSharedMicrogBackground();
+            QString error;
+            if (!lifecycle.configureSharedMicrogWorker(
+                    task->program, task->arguments,
+                    ManagerLifecycle::registryPackageResolver(task->identityDirectory),
+                    &error)) {
+                lifecycle.setSharedMicrogPreparing(false, error);
+                lifecycle.disableSharedMicrogWorker();
+                qWarning().noquote() << "Shared microG backend unavailable:" << error;
+                task->deleteLater();
+                return;
+            }
+            configuredWorkerProgram = task->program;
+            configuredWorkerArguments = task->arguments;
+            configuredIdentityDirectory = task->identityDirectory;
+            configuredWorkerApkDigest = task->apkDigest;
+            sharedMicrogConfigured = true;
+            lifecycle.setSharedMicrogPreparing(false);
+            if (probe) emit probe->runtimeSettingsChanged();
+            qInfo("Shared microG preparation finished; starting worker.");
+            lifecycle.enableSharedMicrogBackground();
+            task->deleteLater();
+        });
+        task->start();
     };
     configureSharedMicrog();
     QObject::connect(&lifecycle, &ManagerLifecycle::standaloneLaunchFailed, &lifecycle,
@@ -1684,41 +1979,45 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
         else qWarning("Cannot show the app installation offer: %s", qPrintable(message));
     });
     const auto launchStandalone = [&](const QString &package, const QString &activity, const std::function<void(const QString &)> &reply) {
-        const auto fail = [&](const QString &error) {
-            emit lifecycle.standaloneLaunchFailed(package, error);
+        const auto fail = [&, package, reply](const QString &error, bool offerInstall) {
+            qWarning("Standalone launch failed: %s", qPrintable(error));
+            if (offerInstall) emit lifecycle.standaloneLaunchFailed(package, error);
             reply(QStringLiteral("error:") + error);
         };
-        const QString root = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        const QString root = sharedLogRoot;
         const QString appDir = QDir(root).filePath(QStringLiteral("apps/") + package);
-        const QString apkPath = QDir(appDir).filePath(QStringLiteral("base.apk"));
-        const QString rpmDir = QDir(appDir).filePath(QStringLiteral("standalone-rpm"));
+        const ApkStore store(QDir(root).filePath(QStringLiteral("apps")));
+        const QString apkPath = store.apkPath(package);
         mg_apk_info info = {};
         if (root.isEmpty() || QFileInfo(appDir).isSymLink() || !QFileInfo(appDir).isDir() ||
             QFileInfo(apkPath).isSymLink() || !QFileInfo(apkPath).isFile() ||
             !mg_apk_read_info(QFile::encodeName(apkPath).constData(), &info) ||
             QString::fromUtf8(info.package) != package) {
-            fail(QObject::tr("The app was not found in the manager library."));
+            fail(QObject::tr("The app was not found in the manager library."), false);
             return;
         }
-        const QString appId = StandaloneAppMapping::read(rpmDir);
+        ensureProbe();
+        const int installed = probe->standaloneInstallState(package);
+        if (installed == static_cast<int>(StandaloneInstallStatus::State::Absent)) {
+            fail(QObject::tr("The standalone app is not installed."), true);
+            return;
+        }
+        const QString appId = StandaloneDiagnosticRegistry::idForPackage(package);
         if (appId.isEmpty()) {
-            fail(QObject::tr("No standalone app was created for this library entry."));
+            fail(QObject::tr("The app identifier is invalid."), false);
             return;
         }
         auto *start = new StandaloneStart(&lifecycle);
         QObject::connect(start, &StandaloneStart::finished, &lifecycle,
-                         [&, start, package, reply](bool accepted, const QString &error) {
+                         [start, reply, fail](bool accepted, const QString &error) {
             if (accepted) reply(QStringLiteral("ok"));
-            else {
-                emit lifecycle.standaloneLaunchFailed(package, error);
-                reply(QStringLiteral("error:") + error);
-            }
+            else fail(error, false);
             start->deleteLater();
         });
         QString error;
         if (!(activity.isEmpty() ? start->start(appId, &error) : start->startActivity(appId, activity, &error))) {
             start->deleteLater();
-            fail(error);
+            fail(error, false);
         }
     };
     lifecycle.setLaunchHandler([launchStandalone](const QString &package, const std::function<void(const QString &)> &reply) {
@@ -1753,26 +2052,71 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
     QTimer handoffTimer;
     QTimer libraryTimer;
     LibraryAppIndex *libraryWorker = nullptr;
+    StandaloneCleanup *cleanupWorker = nullptr;
+    bool cleanupUnavailable = false;
     QString claimedHandoff;
     bool handoffFinishing = false;
     QMetaObject::Connection handoffConnection;
     if (receiverStarted) {
         libraryTimer.setInterval(5000);
         QObject::connect(&libraryTimer, &QTimer::timeout, &lifecycle, [&]() {
-            if (libraryWorker) return;
-            const QString dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-            libraryWorker = new LibraryAppIndex(dataRoot.isEmpty() ? QString() : QDir(dataRoot).filePath(QStringLiteral("apps")),
-                                               QDir(sharedLogRoot).filePath(QStringLiteral("phone-apps")));
-            LibraryAppIndex *worker = libraryWorker;
-            QObject::connect(worker, &QThread::finished, &lifecycle, [&lifecycle, &libraryWorker, worker]() {
-                libraryWorker = nullptr;
-                if (!worker->error.isEmpty()) qWarning().noquote() << "Cannot update the app library list:" << worker->error;
-                else lifecycle.setLibraryApps(worker->contents);
-                worker->deleteLater();
+            if (probe) probe->refreshUninstalledStandaloneStates();
+            if (libraryWorker || cleanupWorker) return;
+            std::string rootError, certificate;
+            const std::string packageRoot = SharedPackageRoot::current(&rootError, &certificate);
+            const QString orgRoot = packageRoot.empty() ? QString()
+                : QFileInfo(QString::fromStdString(packageRoot)).dir().path();
+            cleanupWorker = new StandaloneCleanup(
+                sharedLogRoot.isEmpty() ? QString() : QDir(sharedLogRoot).filePath(QStringLiteral("apps")),
+                sharedLogRoot.isEmpty() ? QString() : QDir(sharedLogRoot).filePath(QStringLiteral("phone-apps")),
+                QStandardPaths::writableLocation(QStandardPaths::AppDataLocation),
+                orgRoot, QByteArray::fromStdString(certificate),
+                [&lifecycle, &probe](const QString &) {
+                    QTimer::singleShot(0, &lifecycle, [&probe]() {
+                        qInfo("Standalone cleanup: detached shared APK set");
+                        if (probe) probe->refreshAfterStandaloneCleanup();
+                    });
+                });
+            StandaloneCleanup *cleanup = cleanupWorker;
+            QObject::connect(cleanup, &QThread::finished, &lifecycle, [&, cleanup]() {
+                cleanupWorker = nullptr;
+                for (const QString &error : cleanup->errors)
+                    qWarning().noquote() << "Standalone cleanup:" << error;
+                if (cleanup->unavailable != cleanupUnavailable) {
+                    cleanupUnavailable = cleanup->unavailable;
+                    if (cleanupUnavailable)
+                        qWarning("Standalone cleanup: installation status unavailable");
+                    else
+                        qInfo("Standalone cleanup: installation status available");
+                }
+                if (cleanup->observed)
+                    qInfo("Standalone cleanup: installation observed");
+                if (!cleanup->removed.isEmpty()) {
+                    qInfo("Standalone cleanup: removed shared APK files");
+                }
+                if (probe && (!cleanup->removed.isEmpty() || !cleanup->errors.isEmpty()))
+                    probe->refreshAfterStandaloneCleanup(cleanup->removed);
+                cleanup->deleteLater();
+                libraryWorker = new LibraryAppIndex(sharedLogRoot.isEmpty() ? QString()
+                                                            : QDir(sharedLogRoot).filePath(QStringLiteral("apps")),
+                                                   QDir(sharedLogRoot).filePath(QStringLiteral("phone-apps")));
+                LibraryAppIndex *worker = libraryWorker;
+                QObject::connect(worker, &QThread::finished, &lifecycle, [&lifecycle, &libraryWorker, worker]() {
+                    libraryWorker = nullptr;
+                    if (!worker->error.isEmpty()) qWarning().noquote() << "Cannot update the app library list:" << worker->error;
+                    else lifecycle.setLibraryApps(worker->contents);
+                    worker->deleteLater();
+                });
+                worker->start();
             });
-            worker->start();
+            cleanup->start();
         });
         QObject::connect(app.data(), &QCoreApplication::aboutToQuit, &lifecycle, [&]() {
+            if (cleanupWorker) {
+                cleanupWorker->wait();
+                delete cleanupWorker;
+                cleanupWorker = nullptr;
+            }
             if (libraryWorker) {
                 libraryWorker->wait();
                 delete libraryWorker;
@@ -1793,17 +2137,13 @@ int runApplication(int argc, char *argv[], bool reportWebViewAvailable)
                 claimedHandoff.clear();
                 handoffFinishing = false;
             }
-            if (!claimedHandoff.isEmpty() || (probe && (probe->externalInstallBusy() || probe->officialStoreBusy())))
+            if (!claimedHandoff.isEmpty() || (probe && probe->externalInstallBusy()))
                 return;
             QString error;
             const QString path = StandaloneApkExport::takeNext(sharedRoot, &error);
             if (!error.isEmpty()) qWarning().noquote() << "Cannot inspect shared APK requests:" << error;
             if (path.isEmpty()) return;
             ensureProbe();
-            if (!probe->autoInstallRpm() && !showManager()) {
-                qWarning("Cannot show the manager for the shared APK request.");
-                return;
-            }
             claimedHandoff = path;
             handoffConnection = QObject::connect(probe.data(), &Probe::storeHandoffFinished, &lifecycle,
                                                   [&](bool retry, bool installed, const QByteArray &fingerprint) {

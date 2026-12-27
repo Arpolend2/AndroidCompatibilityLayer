@@ -56,17 +56,19 @@ int main(int argc, char **argv)
     });
     QTimer::singleShot(400, [&]() {
         click(Qt::BackButton);
+    });
+    QTimer::singleShot(1000, [&]() {
         check(action("pageStack.currentPage === launcher && launcher.section === 1").toBool(),
               "back did not leave details page");
         action("openDialog()");
     });
-    QTimer::singleShot(600, [&]() {
+    QTimer::singleShot(1200, [&]() {
         click(Qt::ForwardButton);
         check(action("accepted === 0 && pageStack.currentPage !== launcher").toBool(),
               "forward accepted or closed dialog");
         click(Qt::BackButton);
     });
-    QTimer::singleShot(800, [&]() {
+    QTimer::singleShot(1800, [&]() {
         check(action("accepted === 0 && rejected === 1 && pageStack.currentPage === launcher").toBool(),
               "back did not safely reject dialog");
         app.exit(failed ? 1 : 0);

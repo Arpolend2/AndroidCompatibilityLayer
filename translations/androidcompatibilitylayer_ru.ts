@@ -2,20 +2,8 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="ru_RU">
 <context>
-    <name>ManagerUpdate</name>
-    <message><source>The update download timed out.</source><translation>Время ожидания загрузки обновления истекло.</translation></message>
-    <message><source>The update check is unavailable or already running.</source><translation>Проверка обновлений недоступна или уже выполняется.</translation></message>
-    <message><source>The update server redirected to an untrusted address.</source><translation>Сервер обновлений перенаправил запрос на недоверенный адрес.</translation></message>
-    <message><source>The GitHub release list is too large.</source><translation>Список выпусков GitHub слишком велик.</translation></message>
-    <message><source>Cannot save the update RPM or its size exceeds the release metadata.</source><translation>Не удалось сохранить RPM обновления или его размер превышает указанный в выпуске.</translation></message>
-    <message><source>Cannot download the update: %1 (HTTP %2).</source><translation>Не удалось скачать обновление: %1 (HTTP %2).</translation></message>
-    <message><source>Cannot create the temporary update RPM.</source><translation>Не удалось создать временный RPM обновления.</translation></message>
-    <message><source>The update RPM does not match the GitHub release checksum or size.</source><translation>Размер или контрольная сумма RPM не совпадает с данными выпуска GitHub.</translation></message>
-</context>
-<context>
-    <name>StandaloneRpmNotification</name>
-    <message><source>Android App Manager</source><translation>Менеджер приложений Android</translation></message>
-    <message><source>Creating RPM for %1</source><translation>Создание RPM для %1</translation></message>
+    <name>SplitActionBar</name>
+    <message><source>Cancel</source><translation>Отменить</translation></message>
 </context>
 <context>
     <name>EmbeddedChannel</name>
@@ -50,6 +38,9 @@
 </context>
 <context>
     <name>ApkBundleInstall</name>
+    <message><source>The app has an unfinished update.</source><translation>Обновление приложения не завершено.</translation></message>
+    <message><source>The APK update is unavailable.</source><translation>Обновление APK недоступно.</translation></message>
+    <message><source>Installation was canceled.</source><translation>Установка отменена.</translation></message>
     <message>
         <source>Bundle installation is unavailable or busy.</source>
         <translation>Установка пакета недоступна или уже выполняется.</translation>
@@ -57,6 +48,10 @@
     <message>
         <source>Only .apks and .xapk bundles are supported.</source>
         <translation>Поддерживаются только пакеты .apks и .xapk.</translation>
+    </message>
+    <message>
+        <source>The downloaded app package does not match the requested package.</source>
+        <translation>Пакет загруженного приложения не совпадает с запрошенным.</translation>
     </message>
     <message>
         <source>Cannot read the selected APK bundle.</source>
@@ -166,6 +161,17 @@
     </message>
 </context>
 <context>
+    <name>ErrorNotice</name>
+    <message>
+        <source>Android App Manager</source>
+        <translation>Менеджер Android-приложений</translation>
+    </message>
+    <message>
+        <source>Error</source>
+        <translation>Ошибка</translation>
+    </message>
+</context>
+<context>
     <name>DownloadNotification</name>
     <message>
         <source>Download interrupted because Android App Manager closed.</source>
@@ -220,6 +226,8 @@
 </context>
 <context>
     <name>ExternalApkInstall</name>
+    <message><source>Could not create the standalone RPM.</source><translation>Не удалось создать RPM автономного приложения.</translation></message>
+    <message><source>The request was canceled, but the APK remains blocked because the RPM may still be installed.</source><translation>Запрос отменён, но приложение останется заблокированным: установка RPM ещё может завершиться.</translation></message>
     <message>
         <source>Installation is unavailable or busy.</source>
         <translation>Установка недоступна или уже выполняется.</translation>
@@ -286,6 +294,9 @@
 </context>
 <context>
     <name>GoogleServicesSettings</name>
+    <message><source>Remove</source><translation>Удалить</translation></message>
+    <message><source>Remove microG?</source><translation>Удалить microG?</translation></message>
+    <message><source>The managed microG APK will be removed. Account data and the original APK are kept.</source><translation>Управляемая копия APK microG будет удалена. Данные аккаунтов и исходный APK сохранятся.</translation></message>
     <message><source>Select microG or Companion APK</source><translation>Выберите APK microG или Companion</translation></message>
     <message><source>Import microG or Companion</source><translation>Импорт microG или Companion</translation></message>
     <message><source>Import</source><translation>Импортировать</translation></message>
@@ -293,6 +304,8 @@
         <source>Google services</source>
         <translation>Сервисы Google</translation>
     </message>
+    <message><source>Add Google account</source><translation>Добавить аккаунт Google</translation></message>
+    <message><source>Google account</source><translation>Аккаунт Google</translation></message>
     <message>
         <source>Provider</source>
         <translation>Поставщик</translation>
@@ -458,30 +471,34 @@
 </context>
 <context>
     <name>AndroidCompatibilityLayer</name>
+    <message><source>Cancel download</source><translation>Отменить</translation></message>
+    <message><source>Pause download</source><translation>Приостановить загрузку</translation></message>
+    <message><source>Resume download</source><translation>Возобновить загрузку</translation></message>
+    <message><source>Cancel update</source><translation>Отменить обновление</translation></message>
+    <message><source>Check updates</source><translation>Проверить обновления</translation></message>
+    <message><source>Downloading update...</source><translation>Загрузка обновления...</translation></message>
+    <message><source>Logs may contain passwords and private data; other apps in the organization can access shared logs. Turning logging off clears current and shared logs, but keeps exports in Documents.</source><translation>Журналы могут содержать пароли и личные данные; общие журналы доступны другим приложениям организации. При выключении текущий и общие журналы очищаются, но ранее экспортированные файлы в «Документах» сохраняются.</translation></message>
+    <message><source>microG settings</source><translation>Настройки microG</translation></message>
+    <message><source>Could not close microG settings.</source><translation>Не удалось закрыть настройки microG.</translation></message>
+    <message><source>Could not cancel sign-in.</source><translation>Не удалось отменить вход.</translation></message>
+    <message><source>Select letter</source><translation>Выберите букву</translation></message>
     <message><source>Downloading...</source><translation>Загрузка...</translation></message>
     <message><source>Google sign-in</source><translation>Вход в Google</translation></message>
     <message><source>Waiting for the Google sign-in screen...</source><translation>Ожидание экрана входа в Google...</translation></message>
     <message><source>Cancel sign-in</source><translation>Отменить вход</translation></message>
     <message><source>What's new in this build</source><translation>Что нового в этой сборке</translation></message>
-    <message><source>- games work!!!1!;&#10;- integrated Megler updates: IPC, accounts, camera, audio and MediaCodec;&#10;- updated GPU surface and WebView handling;&#10;- moved the runtime into a shared library;&#10;- removed unnecessary directories and font files from the package;&#10;- reduced the package size by about 5 times</source><translation>- работают игры!!!1!;&#10;- интегрировали обновления Megler: IPC, аккаунты, камеру, аудио и MediaCodec;&#10;- обновили обработку GPU-поверхностей и WebView;&#10;- вынесли runtime в общую библиотеку;&#10;- убрали лишние каталоги и файлы шрифтов из пакета;&#10;- уменьшили пакет в ~5 раз</translation></message>
+    <message><source>- added a built-in store: search and download apps from Google Play🛒&#10;- a completely new design💅&#10;- update and remove apps without reinstalling .rpm packages🥳&#10;- seems faster (c)</source><translation>- добавлен встроенный магазин: поиск и загрузка приложений из Google Play🛒&#10;- полностью новый дизайн💅&#10;- обновление и удаление приложений, больше не нужно переустанавливать пакеты .rpm🥳&#10;- seems faster (c)</translation></message>
     <message><source>Adding application to library...</source><translation>Добавление приложения в библиотеку...</translation></message>
     <message><source>Could not open the link.</source><translation>Не удалось открыть ссылку.</translation></message>
-    <message><source>Disable and clear logs</source><translation>Выключить и очистить журнал</translation></message>
     <message><source>Detailed logs may contain passwords, tokens, app data, paths and network addresses. Standalone snapshots are stored in a shared organization folder. Turning logging off clears the current and shared logs, but keeps files exported to Documents. Running apps may briefly recreate snapshots. Review logs before sharing.</source><translation>Подробный журнал может содержать пароли, токены, данные приложений, пути и сетевые адреса. Снимки отдельных приложений хранятся в общей папке организации. Выключение записи очищает текущий и общие журналы, но сохраняет файлы, экспортированные в «Документы». Запущенные приложения могут ненадолго создать снимки снова. Проверяйте журнал перед отправкой.</translation></message>
     <message><source>This clears the current manager log and deletes saved manager and standalone files in Documents and shared organization snapshots. Close running diagnostic apps first; active apps may recreate snapshot files.</source><translation>Текущий журнал менеджера будет очищен, а сохранённые файлы в «Документах» и общие снимки удалены. Сначала закройте диагностические приложения: запущенные приложения могут снова создать снимки.</translation></message>
     <message><source>Hold logs</source><translation>Приостановить журнал</translation></message>
     <message><source>Resume logs</source><translation>Продолжить запись</translation></message>
-    <message><source>Detailed logging is paused. Other processes may take a moment to stop recording. Logging resumes when the manager restarts.</source><translation>Подробная запись приостановлена. Другие процессы могут прекратить запись не сразу. После перезапуска менеджера запись возобновится.</translation></message>
     <message><source>Add Android APKs to a library, launch compatible apps, and create standalone RPMs. Compatibility is experimental.</source><translation>Добавляйте APK в библиотеку, запускайте совместимые Android-приложения и создавайте самостоятельные RPM. Совместимость экспериментальная.</translation></message>
     <message><source>Android App Manager %1</source><translation>Менеджер приложений Android %1</translation></message>
     <message><source>Project on GitHub</source><translation>Проект на GitHub</translation></message>
     <message><source>Used projects</source><translation>Используемые проекты</translation></message>
     <message><source>Optional integrations</source><translation>Дополнительные интеграции</translation></message>
-    <message><source>Updates</source><translation>Обновления</translation></message>
-    <message><source>Check at startup</source><translation>Проверять при запуске</translation></message>
-    <message><source>Check GitHub at most once every six hours. Download and installation remain manual.</source><translation>Проверять GitHub не чаще одного раза в шесть часов. Загрузка и установка выполняются вручную.</translation></message>
-    <message><source>Check now</source><translation>Проверить сейчас</translation></message>
-    <message><source>New manager versions come from GitHub releases, including prereleases. The RPM is checked before the system installer opens.</source><translation>Новые версии менеджера поступают из выпусков GitHub, включая предварительные. RPM проверяется перед открытием системного установщика.</translation></message>
     <message><source>No Apps Yet</source><translation>Пока нет приложений</translation></message>
     <message><source>No log available to save.</source><translation>Нет журнала для сохранения.</translation></message>
     <message><source>Aurora WebView is unavailable.</source><translation>Aurora WebView недоступен.</translation></message>
@@ -507,12 +524,8 @@
         <translation>Использовать дополнительные элементы управления, диалоги и меню Авроры в Android-приложениях. Применяется при следующем открытии приложения; отдельные RPM нужно пересоздать.</translation>
     </message>
     <message>
-        <source>Create an RPM when an app is added to the library. The system installer may ask for confirmation.</source>
-        <translation>Создавать RPM при добавлении приложения в библиотеку. Системный установщик может запросить подтверждение.</translation>
-    </message>
-    <message>
-        <source>Added %1 to the library.</source>
-        <translation>%1 добавлено в библиотеку.</translation>
+        <source>RPM packages are prepared automatically. Open the system installer after preparation; confirmation may be required.</source>
+        <translation>RPM-пакеты подготавливаются автоматически. Открывать системный установщик после подготовки; может потребоваться подтверждение.</translation>
     </message>
     <message>
         <source>Detailed log</source>
@@ -595,6 +608,10 @@
         <translation>Aurora Store</translation>
     </message>
     <message>
+        <source>Store</source>
+        <translation>Магазин</translation>
+    </message>
+    <message>
         <source>Update this app?</source>
         <translation>Обновить приложение?</translation>
     </message>
@@ -667,12 +684,24 @@
         <translation>Удалить</translation>
     </message>
     <message>
-        <source>Remove the saved APK, cached RPMs and manager data for %1? Installed standalone RPMs are not removed. This cannot be undone.</source>
-        <translation>Удалить сохранённый APK, кэшированные RPM и данные менеджера для %1? Установленные самостоятельные RPM не удаляются. Это действие необратимо.</translation>
+        <source>Remove the saved APK, cached RPMs and manager data for %1? This cannot be undone.</source>
+        <translation>Удалить сохранённый APK, кэшированные RPM и данные менеджера для %1? Это действие необратимо.</translation>
     </message>
     <message>
         <source>In library</source>
         <translation>В библиотеке</translation>
+    </message>
+    <message>
+        <source>Standalone installed</source>
+        <translation>Самостоятельное приложение установлено</translation>
+    </message>
+    <message>
+        <source>Standalone not detected</source>
+        <translation>Самостоятельное приложение не обнаружено</translation>
+    </message>
+    <message>
+        <source>Standalone status unavailable</source>
+        <translation>Статус самостоятельного приложения недоступен</translation>
     </message>
     <message>
         <source>App permissions</source>
@@ -691,6 +720,34 @@
         <translation>Приложение</translation>
     </message>
     <message>
+        <source>App info</source>
+        <translation>Сведения</translation>
+    </message>
+    <message>
+        <source>Build RPM</source>
+        <translation>Собрать RPM</translation>
+    </message>
+    <message>
+        <source>Building RPM...</source>
+        <translation>Сборка RPM...</translation>
+    </message>
+    <message>
+        <source>Launch</source>
+        <translation>Запустить</translation>
+    </message>
+    <message>
+        <source>Status unavailable</source>
+        <translation>Статус недоступен</translation>
+    </message>
+    <message>
+        <source>Checking...</source>
+        <translation>Проверка...</translation>
+    </message>
+    <message>
+        <source>Retry</source>
+        <translation>Повторить</translation>
+    </message>
+    <message>
         <source>Install as RPM</source>
         <translation>Установить как RPM</translation>
     </message>
@@ -698,6 +755,10 @@
         <source>About</source>
         <translation>О приложении</translation>
     </message>
+    <message><source>Status</source><translation>Статус</translation></message>
+    <message><source>Installed</source><translation>Установлено</translation></message>
+    <message><source>Not installed</source><translation>Не установлено</translation></message>
+    <message><source>Package ID</source><translation>ИД пакета</translation></message>
     <message>
         <source>Version</source>
         <translation>Версия</translation>
@@ -719,13 +780,18 @@
         <translation>Удалить из библиотеки</translation>
     </message>
     <message>
-        <source>Removing the saved APK does not remove installed standalone RPMs or their data.</source>
-        <translation>Удаление сохранённого APK не удаляет установленные самостоятельные RPM и их данные.</translation>
+        <source>Uninstall the standalone RPM before deleting its APK and cached RPM.</source>
+        <translation>Перед удалением APK и кэшированного RPM удалите установленный самостоятельный RPM.</translation>
     </message>
     <message>
-        <source>Add APK or bundle</source>
-        <translation>Добавить установочный пакет</translation>
+        <source>Standalone status is unavailable; removal is disabled for safety.</source>
+        <translation>Статус самостоятельного приложения недоступен; удаление отключено в целях безопасности.</translation>
     </message>
+    <message>
+        <source>Add APK</source>
+        <translation>Добавить APK</translation>
+    </message>
+    <message><source>Stop import</source><translation>Остановить импорт</translation></message>
     <message>
         <source>Hold</source>
         <translation>Приостановить</translation>
@@ -741,10 +807,6 @@
     <message>
         <source>Share</source>
         <translation>Поделиться</translation>
-    </message>
-    <message>
-        <source>Only add apps you trust. APK signatures are not verified.</source>
-        <translation>Добавляйте только приложения, которым доверяете. Подписи APK не проверяются.</translation>
     </message>
     <message>
         <source>No Apps Yet
@@ -974,37 +1036,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
         <source>The Aurora Store response has an incorrect length.</source>
         <translation>Ответ Aurora Store имеет некорректную длину.</translation>
     </message>
-    <message>
-        <source>Could not create a temporary Aurora Store APK.</source>
-        <translation>Не удалось создать временный APK Aurora Store.</translation>
-    </message>
-</context>
-<context>
-    <name>OfficialStoreSettings</name>
-    <message>
-        <source>Aurora Store</source>
-        <translation>Aurora Store</translation>
-    </message>
-    <message>
-        <source>Download from GitLab</source>
-        <translation>Загрузить с GitLab</translation>
-    </message>
-    <message>
-        <source>Choose APK file</source>
-        <translation>Выбрать файл APK</translation>
-    </message>
-    <message>
-        <source>Local APK signatures are not checked. Only choose files you trust.</source>
-        <translation>Подписи локальных APK не проверяются. Выбирайте только файлы, которым доверяете.</translation>
-    </message>
-    <message>
-        <source>%1%</source>
-        <translation>%1%</translation>
-    </message>
-    <message>
-        <source>Select Aurora Store APK</source>
-        <translation>Выберите APK Aurora Store</translation>
-    </message>
 </context>
 <context>
     <name>PermissionSettings</name>
@@ -1071,6 +1102,18 @@ Pick an Android app&apos;s APK to add it to the library.</source>
 </context>
 <context>
     <name>Preview</name>
+    <message>
+        <source>Remove application</source>
+        <translation>Удаление приложения</translation>
+    </message>
+    <message>
+        <source>To remove %1, delete it from the Aurora application screen, then return here and tap Close.</source>
+        <translation>Удалите %1 с экрана приложений Авроры, затем вернитесь сюда и нажмите «Закрыть».</translation>
+    </message>
+    <message>
+        <source>Could not check removal. Please try again.</source>
+        <translation>Не удалось проверить удаление. Попробуйте ещё раз.</translation>
+    </message>
     <message>
         <source>Diagnostic file could not be saved: %1</source>
         <translation>Не удалось сохранить диагностический файл: %1</translation>
@@ -1233,6 +1276,46 @@ Pick an Android app&apos;s APK to add it to the library.</source>
 </context>
 <context>
     <name>Probe</name>
+    <message><source>The APK update is waiting for its RPM. Retry installation to finish it.</source><translation>Обновление APK ожидает установки RPM. Повторите установку, чтобы завершить обновление.</translation></message>
+    <message><source>The pending RPM is unavailable or cannot be installed.</source><translation>Ожидающий RPM недоступен или не может быть установлен.</translation></message>
+    <message><source>Installation is unavailable or busy.</source><translation>Установка недоступна или уже выполняется.</translation></message>
+    <message><source>The APK update completed.</source><translation>Обновление APK завершено.</translation></message>
+    <message><source>The RPM update has not completed within 30 seconds. The APK remains blocked until the update finishes.</source><translation>Обновление RPM не завершилось за 30 секунд. Приложение останется заблокированным до завершения обновления.</translation></message>
+    <message><source>Could not recover the APK update for %1: %2</source><translation>Не удалось восстановить обновление APK для %1: %2</translation></message>
+    <message><source>APK import was canceled.</source><translation>Импорт APK отменён.</translation></message>
+    <message><source>APK was already added; RPM preparation was canceled.</source><translation>APK уже добавлен; подготовка RPM отменена.</translation></message>
+    <message><source>RPM preparation was canceled.</source><translation>Подготовка RPM отменена.</translation></message>
+    <message><source>Could not stop the APK import.</source><translation>Не удалось остановить импорт APK.</translation></message>
+    <message><source>Could not stop the store request.</source><translation>Не удалось остановить запрос магазина.</translation></message>
+    <message><source>Could not stop the update check.</source><translation>Не удалось остановить проверку обновлений.</translation></message>
+    <message><source>Could not change the update download state.</source><translation>Не удалось изменить состояние загрузки обновления.</translation></message>
+    <message><source>Could not change the download state.</source><translation>Не удалось изменить состояние загрузки.</translation></message>
+    <message><source>Canceling download...</source><translation>Отмена загрузки...</translation></message>
+    <message><source>Could not remove the canceled download's temporary files.</source><translation>Не удалось удалить временные файлы отменённой загрузки.</translation></message>
+    <message><source>Could not allocate a temporary download name.</source><translation>Не удалось создать имя временного файла загрузки.</translation></message>
+    <message><source>Close all Android apps before removing microG.</source><translation>Закройте все Android-приложения перед удалением microG.</translation></message>
+    <message><source>Could not stop microG before removal.</source><translation>Не удалось остановить microG перед удалением.</translation></message>
+    <message><source>Could not stop microG: %1</source><translation>Не удалось остановить microG: %1</translation></message>
+    <message><source>Could not remove microG: %1</source><translation>Не удалось удалить microG: %1</translation></message>
+    <message><source>There are no installed standalone apps to check.</source><translation>Нет установленных standalone-приложений для проверки.</translation></message>
+    <message><source>Check for updates again before downloading.</source><translation>Перед загрузкой повторите проверку обновлений.</translation></message>
+    <message><source>The app changed. Check for updates again.</source><translation>Приложение изменилось. Повторите проверку обновлений.</translation></message>
+    <message><source>Could not check app updates.</source><translation>Не удалось проверить обновления приложений.</translation></message>
+    <message><source>Invalid update check response.</source><translation>Получен некорректный ответ при проверке обновлений.</translation></message>
+    <message><source>Could not check apps: %1.</source><translation>Не удалось проверить приложений: %1.</translation></message>
+    <message><source>Standalone status is unavailable; the update was not downloaded.</source><translation>Состояние standalone-приложения недоступно; обновление не загружено.</translation></message>
+    <message><source>Could not prepare the RPM for the system installer: %1</source><translation>Не удалось подготовить RPM для системного установщика: %1</translation></message>
+    <message><source>The Downloads directory is unavailable.</source><translation>Папка «Загрузки» недоступна.</translation></message>
+    <message><source>The destination is a symbolic link.</source><translation>Путь назначения является символической ссылкой.</translation></message>
+    <message><source>No current RPM is available. Build it before installing.</source><translation>Актуальный RPM не найден. Сначала соберите его.</translation></message>
+    <message><source>Could not open the cached RPM: %1</source><translation>Не удалось открыть сохранённый RPM: %1</translation></message>
+    <message><source>RPM is available at %1, but the installer could not be opened.</source><translation>RPM сохранён: %1, но открыть установщик не удалось.</translation></message>
+    <message><source>Confirm installation in the system installer.</source><translation>Подтвердите установку в системном установщике.</translation></message>
+    <message><source>Preparing the RPM for the system installer...</source><translation>Подготовка RPM для системного установщика...</translation></message>
+    <message><source>This app is already being removed.</source><translation>Это приложение уже удаляется.</translation></message>
+    <message><source>Checking the cached RPM...</source><translation>Проверка сохранённого RPM...</translation></message>
+    <message><source>Could not read microG account list.</source><translation>Не удалось прочитать список аккаунтов microG.</translation></message>
+    <message><source>microG account data is invalid.</source><translation>Данные аккаунтов microG повреждены.</translation></message>
     <message><source>Wait for the current microG operation to finish.</source><translation>Дождитесь завершения текущей операции microG.</translation></message>
     <message><source>microG Companion imported. It will be available when apps next start.</source><translation>microG Companion импортирован. Он будет доступен при следующем запуске приложений.</translation></message>
     <message><source>Could not import the selected APK: %1</source><translation>Не удалось импортировать выбранный APK: %1</translation></message>
@@ -1252,14 +1335,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message><source>Could not clear the current log or all saved files. Files deleted: %1.</source><translation>Не удалось полностью очистить текущий журнал или сохранённые файлы. Удалено файлов: %1.</translation></message>
     <message><source>Current log cleared. Files deleted: %1.</source><translation>Текущий журнал очищен. Удалено файлов: %1.</translation></message>
     <message><source>Cannot pause logging while it is disabled.</source><translation>Нельзя приостановить запись выключенного журнала.</translation></message>
-    <message><source>Manager update %1 is available. Select Check now to download it.</source><translation>Доступно обновление менеджера %1. Выберите «Проверить сейчас», чтобы скачать его.</translation></message>
-    <message><source>Could not save automatic update checking.</source><translation>Не удалось сохранить настройку автоматической проверки обновлений.</translation></message>
-    <message><source>Could not save the update check time.</source><translation>Не удалось сохранить время проверки обновлений.</translation></message>
-    <message><source>Downloading the manager update...</source><translation>Загрузка обновления менеджера...</translation></message>
-    <message><source>No newer manager update is available.</source><translation>Более новых обновлений менеджера нет.</translation></message>
-    <message><source>Update %1 downloaded. Confirm installation in the system installer.</source><translation>Обновление %1 скачано. Подтвердите установку в системном установщике.</translation></message>
-    <message><source>Update %1 was saved to %2, but the system installer could not be opened.</source><translation>Обновление %1 сохранено в %2, но открыть системный установщик не удалось.</translation></message>
-    <message><source>Checking GitHub for a manager update...</source><translation>Поиск обновления менеджера на GitHub...</translation></message>
     <message>
         <source>Could not clear the log folder completely. Files deleted: %1.</source>
         <translation>Не удалось полностью очистить папку журналов. Удалено файлов: %1.</translation>
@@ -1275,6 +1350,7 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message><source>Could not switch to Aurora Store: %1</source><translation>Не удалось переключиться на Aurora Store: %1</translation></message>
     <message><source>Switching to Aurora Store...</source><translation>Переключение на Aurora Store...</translation></message>
     <message><source>Could not start Aurora Store: %1</source><translation>Не удалось запустить Aurora Store: %1</translation></message>
+    <message><source>Aurora Store is not installed. Add its APK to open it.</source><translation>Aurora Store не установлен. Добавьте его APK, чтобы открыть магазин.</translation></message>
     <message>
         <source>Cannot determine the detailed logging state: %1</source>
         <translation>Не удалось определить состояние подробного журнала: %1</translation>
@@ -1324,14 +1400,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
         <translation>Не удалось запустить создание RPM: %1</translation>
     </message>
     <message>
-        <source>Inspecting the Aurora Store APK...</source>
-        <translation>Проверка APK Aurora Store...</translation>
-    </message>
-    <message>
-        <source>Downloading the Aurora Store APK from GitLab...</source>
-        <translation>Загрузка APK Aurora Store с GitLab...</translation>
-    </message>
-    <message>
         <source>Downloading the microG APK from GitHub...</source>
         <translation>Загрузка APK microG с GitHub...</translation>
     </message>
@@ -1346,10 +1414,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message>
         <source>microG was downloaded, but could not be enabled.</source>
         <translation>microG загружен, но включить его не удалось.</translation>
-    </message>
-    <message>
-        <source>Adding the Aurora Store APK to the library...</source>
-        <translation>Добавление APK Aurora Store в библиотеку...</translation>
     </message>
     <message>
         <source>%1 is open.</source>
@@ -1382,10 +1446,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message>
         <source>microG failed to start or exited with an error. See the app log.</source>
         <translation>microG не запустился или завершился с ошибкой. См. журнал приложения.</translation>
-    </message>
-    <message>
-        <source>microG closed.</source>
-        <translation>microG закрыт.</translation>
     </message>
     <message>
         <source>Could not start microG: %1</source>
@@ -1422,6 +1482,34 @@ Pick an Android app&apos;s APK to add it to the library.</source>
     <message>
         <source>The installed APK was not found.</source>
         <translation>Установленный APK не найден.</translation>
+    </message>
+    <message>
+        <source>Uninstall the standalone RPM before deleting this app.</source>
+        <translation>Перед удалением этого приложения удалите установленный самостоятельный RPM.</translation>
+    </message>
+    <message>
+        <source>Standalone status is unavailable; this app was not deleted.</source>
+        <translation>Статус самостоятельного приложения недоступен; приложение не удалено.</translation>
+    </message>
+    <message>
+        <source>The standalone app is not installed.</source>
+        <translation>Самостоятельное приложение не установлено.</translation>
+    </message>
+    <message>
+        <source>Standalone status is unavailable; the app was not started.</source>
+        <translation>Статус самостоятельного приложения недоступен; приложение не запущено.</translation>
+    </message>
+    <message>
+        <source>The standalone app mapping was not found.</source>
+        <translation>Не найдена связь с самостоятельным приложением.</translation>
+    </message>
+    <message>
+        <source>Could not start the standalone app: %1</source>
+        <translation>Не удалось запустить самостоятельное приложение: %1</translation>
+    </message>
+    <message>
+        <source>Standalone RPM is ready to install.</source>
+        <translation>Самостоятельный RPM готов к установке.</translation>
     </message>
     <message>
         <source>Preparing to create the RPM...</source>
@@ -1540,14 +1628,6 @@ Pick an Android app&apos;s APK to add it to the library.</source>
         <translation>Сохранение RPM в библиотеке...</translation>
     </message>
     <message>
-        <source>%1 Install Aurora Store as a standalone RPM from the app library.</source>
-        <translation>%1 Установите Aurora Store как самостоятельный RPM из библиотеки.</translation>
-    </message>
-    <message>
-        <source>Checking the latest Aurora Store release on GitLab...</source>
-        <translation>Проверка последнего выпуска Aurora Store на GitLab...</translation>
-    </message>
-    <message>
         <source>Checking the latest microG release...</source>
         <translation>Проверка последнего выпуска microG...</translation>
     </message>
@@ -1599,20 +1679,74 @@ Pick an Android app&apos;s APK to add it to the library.</source>
         <source>The export is partial: some standalone snapshots were unavailable and remain in the organization folder.</source>
         <translation>Экспорт неполный: некоторые снимки журналов standalone-приложений недоступны и остаются в папке организации.</translation>
     </message>
+    <message><source>Enter a search query of 1-128 characters.</source><translation>Введите поисковый запрос длиной от 1 до 128 символов.</translation></message>
+    <message><source>Another installation or store request is in progress.</source><translation>Уже выполняется установка или запрос к магазину.</translation></message>
+    <message><source>Select an app from the current search results.</source><translation>Выберите приложение из текущих результатов поиска.</translation></message>
+    <message><source>The app name is unavailable. Refresh the store and try again.</source><translation>Название приложения недоступно. Обновите магазин и попробуйте снова.</translation></message>
+    <message><source>The Android runtime helper is unavailable.</source><translation>Вспомогательный компонент среды Android недоступен.</translation></message>
+    <message><source>The native store helper APK is unavailable or invalid.</source><translation>APK встроенного магазина недоступен или некорректен.</translation></message>
+    <message><source>Cannot access the native store helper storage.</source><translation>Не удалось получить доступ к хранилищу встроенного магазина.</translation></message>
+    <message><source>Cannot clear stale native store helper state.</source><translation>Не удалось очистить устаревшее состояние встроенного магазина.</translation></message>
+    <message><source>Could not start the native store helper: %1</source><translation>Не удалось запустить встроенный магазин: %1</translation></message>
+    <message><source>Could not send a request to the native store helper.</source><translation>Не удалось отправить запрос встроенному магазину.</translation></message>
+    <message><source>No apps were found.</source><translation>Приложения не найдены.</translation></message>
+    <message><source>No popular apps are available.</source><translation>Популярные приложения недоступны.</translation></message>
+    <message><source>The native store helper returned an invalid app bundle.</source><translation>Встроенный магазин вернул некорректный пакет приложения.</translation></message>
+    <message><source>Checking and installing the downloaded app...</source><translation>Проверка и установка загруженного приложения...</translation></message>
+    <message><source>The app was added to the library.</source><translation>Приложение добавлено в библиотеку.</translation></message>
+    <message><source>The native store request failed.</source><translation>Не удалось выполнить запрос встроенного магазина.</translation></message>
+    <message><source>The native store helper stopped unexpectedly.</source><translation>Вспомогательный компонент встроенного магазина неожиданно завершил работу.</translation></message>
+    <message><source>The native store helper closed.</source><translation>Встроенный магазин закрыт.</translation></message>
+    <message><source>Could not load app screenshots.</source><translation>Не удалось загрузить скриншоты приложения.</translation></message>
+</context>
+<context>
+    <name>ManagerLifecycle</name>
+    <message><source>The shared microG worker is paused.</source><translation>Общий процесс microG приостановлен.</translation></message>
+    <message><source>The shared microG worker is not configured.</source><translation>Общий процесс microG не настроен.</translation></message>
+    <message><source>Finish the current Google services screen first.</source><translation>Сначала закройте текущий экран сервисов Google.</translation></message>
+    <message><source>Could not open microG settings: %1</source><translation>Не удалось открыть настройки microG: %1</translation></message>
+    <message><source>Finish the current sign-in before adding another Google account.</source><translation>Завершите текущий вход, прежде чем добавлять другой аккаунт Google.</translation></message>
+    <message><source>Could not open Google account sign-in: %1</source><translation>Не удалось открыть вход в аккаунт Google: %1</translation></message>
+</context>
+<context>
+    <name>AndroidCompatibilityLayer</name>
+    <message><source>App catalog</source><translation>Каталог приложений</translation></message>
+</context>
+<context>
+    <name>PlayStorePage</name>
+    <message><source>App catalog</source><translation>Каталог приложений</translation></message>
+    <message><source>App</source><translation>Приложение</translation></message>
+    <message><source>Back to search</source><translation>К поиску</translation></message>
+    <message><source>Close</source><translation>Закрыть</translation></message>
+    <message><source>About this app</source><translation>О приложении</translation></message>
+    <message><source>Could not load app screenshots.</source><translation>Не удалось загрузить скриншоты приложения.</translation></message>
+    <message><source>No description available.</source><translation>Описание недоступно.</translation></message>
+    <message><source>Search Google Play</source><translation>Поиск в Google Play</translation></message>
+    <message><source>Popular free apps</source><translation>Популярные бесплатные приложения</translation></message>
+    <message><source>Search</source><translation>Найти</translation></message>
+    <message><source>%1%</source><translation>%1%</translation></message>
+    <message><source>%1 · %2</source><translation>%1 · %2</translation></message>
+    <message><source>Download</source><translation>Загрузить</translation></message>
 </context>
 <context>
     <name>QObject</name>
-    <message><source>The installed version or device architecture is unsupported.</source><translation>Установленная версия или архитектура устройства не поддерживается.</translation></message>
-    <message><source>Cannot read the GitHub release list.</source><translation>Не удалось прочитать список выпусков GitHub.</translation></message>
-    <message><source>The GitHub release list is too large.</source><translation>Список выпусков GitHub слишком велик.</translation></message>
-    <message><source>Invalid GitHub release metadata.</source><translation>Некорректные данные выпуска GitHub.</translation></message>
-    <message><source>GitHub contains ambiguous release versions.</source><translation>На GitHub найдены выпуски с одинаковыми версиями.</translation></message>
-    <message><source>No published GitHub release was found.</source><translation>Опубликованные выпуски на GitHub не найдены.</translation></message>
-    <message><source>The latest release has no RPM for this device.</source><translation>В последнем выпуске нет RPM для этого устройства.</translation></message>
-    <message><source>Invalid GitHub release asset.</source><translation>Некорректные данные файла выпуска GitHub.</translation></message>
-    <message><source>The release RPM has invalid metadata or checksum.</source><translation>Некорректные данные или контрольная сумма RPM выпуска.</translation></message>
-    <message><source>The release RPM version is invalid.</source><translation>Недопустимая версия RPM выпуска.</translation></message>
-    <message><source>The latest release does not contain exactly one RPM for this device.</source><translation>В последнем выпуске нет единственного RPM для этого устройства.</translation></message>
+    <message><source>Cannot save the RPM for the pending APK update.</source><translation>Не удалось сохранить RPM для ожидающего обновления APK.</translation></message>
+    <message><source>The pending RPM is unavailable or cannot be installed.</source><translation>Ожидающий RPM недоступен или не может быть установлен.</translation></message>
+    <message><source>The app storage is unavailable.</source><translation>Хранилище приложения недоступно.</translation></message>
+    <message><source>A newer version of this app is already installed.</source><translation>Уже установлена более новая версия этого приложения.</translation></message>
+    <message><source>The same version of this app is already installed.</source><translation>Уже установлена эта версия приложения.</translation></message>
+    <message><source>Cannot inspect the APK version; the APK was not updated.</source><translation>Не удалось проверить версию APK; APK не обновлён.</translation></message>
+    <message><source>The standalone RPM installation was not confirmed; the APK was not updated.</source><translation>Установка автономного RPM не подтверждена; APK не обновлён.</translation></message>
+    <message><source>The app has an unfinished update.</source><translation>Обновление приложения не завершено.</translation></message>
+    <message><source>The APK update could not be completed safely.</source><translation>Не удалось безопасно завершить обновление APK.</translation></message>
+    <message><source>The APK update could not be canceled safely.</source><translation>Не удалось безопасно отменить обновление APK.</translation></message>
+    <message><source>The interrupted APK update could not be removed safely.</source><translation>Не удалось безопасно удалить прерванное обновление APK.</translation></message>
+    <message><source>The interrupted APK update was removed. Please try again.</source><translation>Прерванное обновление APK удалено. Попробуйте ещё раз.</translation></message>
+    <message><source>The standalone RPM must be updated before updating this APK. Standalone RPM updates are not available yet.</source><translation>Перед обновлением APK необходимо обновить его автономный RPM. Обновление автономных RPM пока недоступно.</translation></message>
+    <message><source>Cannot verify the standalone installation; the APK was not updated.</source><translation>Не удалось проверить установку автономного приложения; APK не обновлён.</translation></message>
+    <message><source>The APK update is unavailable.</source><translation>Обновление APK недоступно.</translation></message>
+    <message><source>The app library changed while the APK was being prepared.</source><translation>Библиотека приложений изменилась во время подготовки APK.</translation></message>
+    <message><source>The previous APK set must be migrated before installation.</source><translation>Перед установкой необходимо перенести предыдущий набор APK.</translation></message>
     <message>
         <source>Cannot inspect the app's permissions.</source>
         <translation>Не удалось проверить разрешения приложения.</translation>
@@ -1901,6 +2035,14 @@ Pick an Android app&apos;s APK to add it to the library.</source>
         <translation>Приложение или каталог для сохранения RPM недоступны.</translation>
     </message>
     <message>
+        <source>Could not inspect the standalone RPM cache.</source>
+        <translation>Не удалось проверить кэш самостоятельных RPM.</translation>
+    </message>
+    <message>
+        <source>Could not reserve the standalone app identity; it may already belong to another package.</source>
+        <translation>Не удалось зарезервировать идентификатор самостоятельного приложения: возможно, он уже принадлежит другому пакету.</translation>
+    </message>
+    <message>
         <source>Could not sign the standalone RPM: %1</source>
         <translation>Не удалось подписать самостоятельный RPM: %1</translation>
     </message>
@@ -1923,6 +2065,11 @@ Pick an Android app&apos;s APK to add it to the library.</source>
 </context>
 <context>
     <name>RpmStandalone</name>
+    <message><source>The app has an unfinished update.</source><translation>Обновление приложения не завершено.</translation></message>
+    <message><source>The APK snapshot is not sealed.</source><translation>Снимок APK не защищён от изменений.</translation></message>
+    <message><source>The APK snapshot is not a complete standalone APK for this app.</source><translation>Снимок не содержит полный APK этого приложения.</translation></message>
+    <message><source>Cannot inspect the APK version.</source><translation>Не удалось определить версию APK.</translation></message>
+    <message><source>The APK version is too long for an RPM.</source><translation>Версия APK слишком длинная для RPM.</translation></message>
     <message>
         <source>Required directory is missing or inaccessible: %1</source>
         <translation>Необходимый каталог отсутствует или недоступен: %1</translation>

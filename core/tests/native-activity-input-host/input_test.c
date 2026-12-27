@@ -10,6 +10,43 @@ static int last_scroll_meta, last_hover_meta;
 static bool last_leaving;
 static u64 now;
 static int java_request, java_arg1, java_arg2;
+static mg_surface test_surface;
+static mg_nwindow test_windows[8];
+static int window_count, destroyed_count, created_count, configuration_count;
+static int last_rotation;
+
+void mg_run_surface(mg_surface *out) { *out = test_surface; }
+void mg_jni_android_set_screen(int width, int height, int density, int rotation)
+{
+    assert(width == test_surface.width && height == test_surface.height && density == test_surface.density_dpi);
+    last_rotation = rotation;
+}
+mg_nwindow *mg_nwindow_create(int width, int height)
+{
+    mg_nwindow *window = &test_windows[window_count++];
+    memset(window, 0, sizeof(*window));
+    window->width = width;
+    window->height = height;
+    return window;
+}
+void mg_nwindow_release(mg_nwindow *window) { assert(window != NULL); }
+mg_addr mg_code_entry(mg_addr fn) { return fn; }
+static void window_destroyed(g_activity *activity, void *window)
+{
+    assert(activity == &N.activity && window == N.window);
+    ++destroyed_count;
+}
+static void window_created(g_activity *activity, void *window)
+{
+    assert(activity == &N.activity && window == N.window);
+    assert(N.window->surface_sequence == (u64)test_surface.seq + 1);
+    ++created_count;
+}
+static void configuration_changed(g_activity *activity)
+{
+    assert(activity == &N.activity);
+    ++configuration_count;
+}
 
 void mg_lock_acquire(mg_lock *lock) { (void)lock; }
 void mg_lock_release(mg_lock *lock) { (void)lock; }
@@ -45,6 +82,7 @@ void mg_input_queue_end_hover(mg_input_queue *q) { (void)q; end_hover_calls++; }
 int main(void)
 {
     g_activity java_activity = {0};
+    mg_nwindow *old;
     na_scroll(1, 2, -3, 4, 7);
     assert(scroll_calls == 1 && last_vertical == -3 && last_horizontal == 4 && last_scroll_meta == 7);
     na_hover(true, 1, 2, 9);
@@ -70,6 +108,36 @@ int main(void)
     assert(java_request == MG_NA_FINISH && N.nrequests == 2 && !N.finishing);
     g_na_finish(&N.activity);
     assert(N.finishing && N.nrequests == 3 && N.requests[2] == REQ_STOP);
+
+    test_surface.width = 480;
+    test_surface.height = 800;
+    test_surface.density_dpi = 160;
+    N.window = mg_nwindow_create(480, 800);
+    N.window->surface_sequence = N.surface_sequence = 1;
+    N.density = 160;
+    N.callbacks.onNativeWindowDestroyed = (mg_addr)window_destroyed;
+    N.callbacks.onNativeWindowCreated = (mg_addr)window_created;
+    N.callbacks.onConfigurationChanged = (mg_addr)configuration_changed;
+    resized();
+    assert(window_count == 1 && !destroyed_count && !created_count);
+    old = N.window;
+    test_surface.seq = 1;
+    test_surface.rotation = 2;
+    resized();
+    assert(N.window != old && old->surface_sequence == 1 && N.window->surface_sequence == 2);
+    assert(destroyed_count == 1 && created_count == 1 && configuration_count == 0 && last_rotation == 2);
+    test_surface.seq = 2;
+    test_surface.width = 800;
+    test_surface.height = 480;
+    test_surface.rotation = 1;
+    resized();
+    assert(N.window->surface_sequence == 3 && N.window->width == 800 && N.window->height == 480);
+    assert(destroyed_count == 2 && created_count == 2 && configuration_count == 1);
+    old = N.window;
+    test_surface.seq = 4;
+    resized();
+    assert(N.window != old && old->surface_sequence == 3 && N.window->surface_sequence == 5);
+    assert(destroyed_count == 3 && created_count == 3 && configuration_count == 1);
     puts("NativeActivity input host checks passed");
     return 0;
 }

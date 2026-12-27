@@ -1,8 +1,8 @@
 Name:       ru.androidcompatibilitylayer.appmanager
 Summary:    AndroidCompatibilityLayer for Aurora OS
-Version:    0.4.2
-Release:    14
-License:    GPL-3.0-only AND LGPL-2.1-or-later
+Version:    0.5.0
+Release:    20
+License:    GPL-3.0-only AND GPL-3.0-or-later AND LGPL-2.1-or-later
 URL:        https://github.com/Arpolend2/AndroidCompatibilityLayer
 Source0:    %{name}-%{version}.tar.bz2
 
@@ -10,11 +10,12 @@ Source0:    %{name}-%{version}.tar.bz2
 
 %global __provides_exclude_from ^%{_datadir}/(%{name}/fixtures|common/ru.androidcompatibilitylayer/appmanager/android-runtime)/.*$
 %global __requires_exclude_from ^%{_datadir}/common/ru.androidcompatibilitylayer/appmanager/android-runtime/.*$
-%global __provides_exclude ^(libav(codec|format|util)-acl[.]so[.]|libacl-runtime-abi[0-9]+[.]so)
+%global __provides_exclude ^(libav(codec|format|util)-acl[.]so[.]|libacl-runtime-abi[0-9]+[.]so|libacl-webview-bridge-abi1[.]so)
 %global __requires_exclude ^(libav(codec|format|util)-acl[.]so[.]|libacl-runtime-abi[0-9]+[.]so)
 
 Requires:       sailfishsilica-qt5 >= 0.10.9
 Requires:       qt5-plugin-imageformat-jpeg
+Requires:       qt5-plugin-sqldriver-sqlite
 Requires:       nemo-qml-plugin-notifications-qt5
 Requires:       ru.auroraos.webview
 Requires:       /usr/share/fonts/sail-sans-pro/SailSansPro-ExtraLight.ttf
@@ -47,6 +48,7 @@ BuildRequires:  pkgconfig(Qt5Quick)
 BuildRequires:  pkgconfig(Qt5Multimedia)
 BuildRequires:  pkgconfig(Qt5Sensors)
 BuildRequires:  pkgconfig(Qt5Positioning)
+BuildRequires:  pkgconfig(Qt5Sql)
 
 %description
 An experimental Megler port for Aurora OS. It can import and attempt to run

@@ -10,6 +10,8 @@
 class EmbeddedSceneResources
 {
 public:
+    // Changing owner also discards pending resources and the per-stream image cache.
+    bool setOwner(quint64 channel, quint64 generation);
     bool add(AuroraDmaBufFrame &&frame, QString *error);
     bool takeScene(const QByteArray &data, PreviewSceneFrame *commands,
                    int *width, int *height, QString *error,
@@ -24,6 +26,8 @@ private:
     void releaseFrameResources();
     QHash<quint64, PreviewSceneEglFramePtr> m_resources;
     quint64 m_pixels = 0;
+    quint64 m_channel = 0;
+    quint64 m_generation = 0;
     PreviewSceneWire::DecoderImages m_images;
 };
 

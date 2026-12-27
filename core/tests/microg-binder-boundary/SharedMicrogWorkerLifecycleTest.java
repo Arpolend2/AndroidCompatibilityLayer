@@ -15,6 +15,22 @@ public final class SharedMicrogWorkerLifecycleTest {
     }
 
     public static void main(String[] args) throws Exception {
+        String resize = "21 0000000000000028 0000000000000001 800 480 160 1 73";
+        String[] resizeFields = resize.split(" ", -1);
+        check(SharedMicrogWorker.validInputArguments(21, resizeFields),
+            "resize accepts the surface epoch");
+        check(!SharedMicrogWorker.validInputArguments(21,
+            "21 0000000000000028 0000000000000001 800 480 160 1".split(" ", -1)),
+            "resize rejects a missing epoch");
+        check(!SharedMicrogWorker.validInputArguments(21,
+            (resize + " 0").split(" ", -1)), "resize rejects extra fields");
+        check(SharedMicrogWorker.validInputArguments(12,
+            "12 0000000000000028 0000000000000001 1 0 100 200".split(" ", -1)),
+            "touch keeps its seven-field format");
+        check(SharedMicrogWorker.inputSurfaceEpoch(resizeFields) == 73, "resize epoch survives parsing");
+        resizeFields[7] = "18446744073709551615";
+        check(SharedMicrogWorker.inputSurfaceEpoch(resizeFields) == -1L, "unsigned epoch preserves all bits");
+
         setActive();
         org.microg.gms.auth.login.LoginActivity login =
             new org.microg.gms.auth.login.LoginActivity();

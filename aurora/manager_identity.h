@@ -15,15 +15,4 @@ inline bool isTrustedAppManagerExecutable(const QString &executable)
            installedPath.match(executable).hasMatch();
 }
 
-inline bool isTrustedLogSenderExecutable(const QString &executable)
-{
-    if (isTrustedAppManagerExecutable(executable))
-        return true;
-    static const QRegularExpression standalonePath(QStringLiteral(
-        "\\A(?:/usr/bin/ru\\.androidcompatibilitylayer\\.Android[0-9a-f]{24}"
-        "|/opt/app/(ru\\.androidcompatibilitylayer\\.Android[0-9a-f]{24})/"
-        "[A-Za-z0-9][A-Za-z0-9.+~_-]*/bin/\\1)\\z"));
-    return standalonePath.match(executable).hasMatch();
-}
-
 #endif

@@ -54,6 +54,17 @@ int main(int argc, char **argv)
     const std::string sharedRoot = SharedPackageRoot::current(&pathError);
     if (sharedRoot.empty()) return reportNativeRuntimeError(argc, argv, pathError);
     const std::string nativeRoot = sharedRoot + "/native";
+#ifdef ACL_DYNAMIC_STANDALONE_WEBVIEW
+    const std::string bridgePath = nativeRoot + "/libacl-webview-bridge-abi1.so";
+    const NativeRuntimeLoadResult bridge = loadNativeWebViewBridge(bridgePath.c_str());
+    if (!bridge.entry) return reportNativeRuntimeError(argc, argv, bridge.error);
+    using WebViewBridge = const NativeRuntimeWebView *(*)();
+    const auto bridgeEntry = reinterpret_cast<WebViewBridge>(bridge.entry);
+    const NativeRuntimeWebView *dynamicWebView = bridgeEntry();
+    if (!dynamicWebView || !dynamicWebView->initialize || !dynamicWebView->installHooks ||
+        !dynamicWebView->version)
+        return reportNativeRuntimeError(argc, argv, "Shared WebView bridge is invalid");
+#endif
     const std::string marker = nativeRoot + "/.native-abi";
     const std::string library = nativeRoot + "/libacl-runtime-abi" ACL_NATIVE_RUNTIME_ABI ".so";
     const NativeRuntimeLoadResult runtime = loadNativeRuntime(
@@ -63,6 +74,8 @@ int main(int argc, char **argv)
 #ifdef ACL_WITH_REPORT_WEBVIEW
     const NativeRuntimeWebView webView{initReportWebView, installNativeWebViewGpuCheck, cef_version_info};
     const NativeRuntimeWebView *webViewPtr = &webView;
+#elif defined(ACL_DYNAMIC_STANDALONE_WEBVIEW)
+    const NativeRuntimeWebView *webViewPtr = dynamicWebView;
 #else
     const NativeRuntimeWebView *webViewPtr = nullptr;
 #endif

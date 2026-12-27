@@ -11,8 +11,12 @@ SharedMicrogGpuCanvas *createSharedMicrogGpuCanvas(
     bool (MEGLER_CB *presentTexture)(void *, uint32_t, int, int), void *user);
 void destroySharedMicrogGpuCanvas(SharedMicrogGpuCanvas *canvas);
 #ifdef MG_EXPERIMENTAL_GPU_CANVAS
+#include "preview_scene_frame.h"
+#include <functional>
 class PreviewGpuCanvasHost;
 megler_gfx_host previewGraphics(PreviewGpuCanvasHost *gpuCanvas);
+void setSharedMicrogNativeSceneCallback(SharedMicrogGpuCanvas *canvas,
+    const std::function<bool(const PreviewSceneFrame &, int, int)> &callback);
 #endif
 
 #endif

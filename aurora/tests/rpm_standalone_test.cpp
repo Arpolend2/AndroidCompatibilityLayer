@@ -8,8 +8,10 @@
 #include <QSettings>
 
 #include "../apk_store.h"
+#include "../install_request_snapshot.h"
 #include "../permission_settings.h"
 #include "../standalone_app_mapping.h"
+#include "../../core/src/apk/mg_apk.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -18,11 +20,60 @@
 #include <unistd.h>
 #endif
 
-static QByteArray apkReport = R"({"ok":true,"package":"org.example.app","targetSdk":28,"permissions":["android.permission.INTERNET","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.BLUETOOTH_CONNECT","android.permission.NFC"],"permissionMaxSdk":[0,0,0,0,0]})";
+static QByteArray apkReport = R"({"ok":true,"package":"org.example.app","versionName":"1.0.0","versionCode":1,"targetSdk":28,"permissions":["android.permission.INTERNET","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.BLUETOOTH_CONNECT","android.permission.NFC"],"permissionMaxSdk":[0,0,0,0,0]})";
 static int splitReportCalls;
-extern "C" char *megler_apk_report(const char *) {
-    char *result = static_cast<char *>(std::malloc(size_t(apkReport.size()) + 1));
-    if (result) std::memcpy(result, apkReport.constData(), size_t(apkReport.size()) + 1);
+static QByteArray lastReportPath;
+static bool snapshotNeedsSplit;
+extern "C" bool mg_apk_read_info(const char *path, mg_apk_info *info) {
+    std::memset(info, 0, sizeof(*info));
+    std::strcpy(info->package, "org.example.app");
+    info->version_code = 1;
+    info->runnable = true;
+    info->split_required = snapshotNeedsSplit;
+    QFile input(QString::fromLocal8Bit(path));
+    if (input.open(QIODevice::ReadOnly) && input.readAll() == "split content")
+        std::strcpy(info->split, "config.test");
+    return true;
+}
+extern "C" int mg_apk_list_splits(const char *directory, char ***paths) {
+    const QFileInfo info(QString::fromLocal8Bit(directory));
+    if (!info.isDir() || info.isSymLink() || !paths) return -1;
+    const QFileInfoList entries = QDir(info.filePath()).entryInfoList(
+        QStringList() << QStringLiteral("*.apk"), QDir::Files | QDir::NoSymLinks, QDir::Name);
+    *paths = entries.isEmpty() ? nullptr : static_cast<char **>(
+        std::calloc(size_t(entries.size()), sizeof(char *)));
+    if (!entries.isEmpty() && !*paths) return -1;
+    for (int i = 0; i < entries.size(); ++i) {
+        const QByteArray path = QFile::encodeName(entries.at(i).filePath());
+        (*paths)[i] = static_cast<char *>(std::malloc(size_t(path.size()) + 1));
+        if (!(*paths)[i]) {
+            for (int j = 0; j < i; ++j) std::free((*paths)[j]);
+            std::free(*paths);
+            *paths = nullptr;
+            return -1;
+        }
+        std::memcpy((*paths)[i], path.constData(), size_t(path.size()) + 1);
+    }
+    return entries.size();
+}
+extern "C" void mg_apk_free_list(char **paths, int count) {
+    for (int i = 0; i < count; ++i) std::free(paths[i]);
+    std::free(paths);
+}
+extern "C" bool mg_apk_read_app(const char *path, const char *const *, int splitCount,
+                                 const char *, mg_apk_info *info) {
+    if (!mg_apk_read_info(path, info)) return false;
+    info->nsplits = splitCount;
+    return true;
+}
+extern "C" char *megler_apk_report(const char *path) {
+    lastReportPath = path;
+    QByteArray report = apkReport;
+    if (!report.contains("\"versionName\""))
+        report.replace("\"package\":\"org.example.app\"",
+                       "\"package\":\"org.example.app\",\"versionName\":\"1.0.0\",\"versionCode\":1");
+    char *result = static_cast<char *>(std::malloc(size_t(report.size()) + 1));
+    if (result) std::memcpy(result, report.constData(), size_t(report.size()) + 1);
     return result;
 }
 extern "C" char *megler_apk_report_splits(const char *path, const char *) {
@@ -49,6 +100,12 @@ static bool write(const QString &path, const QByteArray &bytes)
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    const QString expectedId = QStringLiteral("ru.androidcompatibilitylayer.Androidc208d0f96092618e46ecb9cd");
+    if (RpmStandalone::appIdForPackage(QStringLiteral("org.example.app")) != expectedId ||
+        RpmStandalone::appIdForPackage(QStringLiteral("org.example.App")) == expectedId ||
+        RpmStandalone::appIdForPackage(QStringLiteral("org.example_app")) == expectedId ||
+        !RpmStandalone::appIdForPackage(QStringLiteral("../bad")).isEmpty() ||
+        !RpmStandalone::appIdForPackage(QString(256, QLatin1Char('a')) + QStringLiteral(".b")).isEmpty()) return 1;
     const bool fingerprintOnly = argc == 3 && QByteArray(argv[2]) == "--fingerprint-only";
     if (argc != 2 && !fingerprintOnly) return 2;
     const QDir root(QString::fromLocal8Bit(argv[1]));
@@ -65,15 +122,19 @@ int main(int argc, char **argv)
     const QString runtime = root.filePath(QStringLiteral("runtime"));
     const QString qml = root.filePath(QStringLiteral("qml"));
     const QString appDir = QDir(store).filePath(QStringLiteral("org.example.app"));
-    for (const QString &path : {appDir + QStringLiteral("/splits"), appDir + QStringLiteral("/data"), runtime, qml})
+    const QString activeDir = QDir(appDir).filePath(QStringLiteral("active"));
+    for (const QString &path : {activeDir + QStringLiteral("/splits"), appDir + QStringLiteral("/data"), runtime, qml})
         if (!QDir().mkpath(path)) return 1;
     if (!write(root.filePath(QStringLiteral("source.apk")), "apk content") ||
-        !QFile::link(root.filePath(QStringLiteral("source.apk")), appDir + QStringLiteral("/base.apk")) ||
-        !write(appDir + QStringLiteral("/splits/config.apk"), "split content") ||
+        !QFile::link(root.filePath(QStringLiteral("source.apk")), activeDir + QStringLiteral("/base.apk")) ||
+        !write(activeDir + QStringLiteral("/splits/config.apk"), "split content") ||
         !write(appDir + QStringLiteral("/data/secret"), "private data must stay private") ||
         !write(runtime + QStringLiteral("/runtime.dex"), "runtime content") ||
         !write(runtime + QStringLiteral("/.standalone-abi"), QByteArray(STANDALONE_RUNTIME_ABI) + "\n") ||
         !write(qml + QStringLiteral("/androidcompatibilitylayer_ru.qm"), "translation catalog content") ||
+        !write(qml + QStringLiteral("/NativeRuntimeError.qml"), "native error screen") ||
+        !write(qml + QStringLiteral("/StandaloneRuntimeError.qml"), "standalone error screen") ||
+        !write(qml + QStringLiteral("/AuroraOrientation.js"), "error screen orientation") ||
         !write(root.filePath(QStringLiteral("qml-source.qml")), "linked qml content") ||
         !write(root.filePath(QStringLiteral("binary-source")), "binary content") ||
         !write(root.filePath(QStringLiteral("webview-binary")), "cef launcher content") ||
@@ -85,7 +146,7 @@ int main(int argc, char **argv)
         !QFile::link(root.filePath(QStringLiteral("qml-source.qml")),
                      qml + QStringLiteral("/AndroidFilePicker.qml")) ||
         !QFile::link(root.filePath(QStringLiteral("font-source.xml")),
-                     appDir + QStringLiteral("/splits/linked.apk")) ||
+                     activeDir + QStringLiteral("/splits/linked.apk")) ||
         !QFile::link(runtime + QStringLiteral("/etc"), runtime + QStringLiteral("/linked-dir")) ||
         !QFile::link(runtime + QStringLiteral("/etc"), qml + QStringLiteral("/linked-dir")) ||
         !QFile::link(runtime, root.filePath(QStringLiteral("runtime-link"))) ||
@@ -124,8 +185,79 @@ int main(int argc, char **argv)
         if (local.isEmpty() || shared.isEmpty() || local != shared || fingerprint() != local) return 1;
         return write(root.filePath(QStringLiteral("fingerprint.txt")), local + '\n') ? 0 : 1;
     }
+    const QString linkedSplit = activeDir + QStringLiteral("/splits/linked.apk");
+    if (!QFile::remove(linkedSplit)) return 1;
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
             store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || output.isEmpty()) return 1;
+    if (!QFileInfo(output).fileName().startsWith(expectedId + QLatin1Char('-'))) return 1;
+    const QString defaultOutput = output;
+    const QByteArray defaultReport = apkReport;
+    InstallRequestSnapshot snapshot;
+    std::string snapshotError;
+    if (!snapshot.capture(root.path().toStdString(),
+                          root.filePath(QStringLiteral("source.apk")).toStdString(),
+                          "update.apk", 1024, &snapshotError)) return 1;
+    apkReport = R"({"ok":true,"package":"org.example.app","versionName":"7.2","versionCode":37,"permissions":["android.permission.NFC"],"permissionMaxSdk":[0]})";
+    if (!RpmStandalone::createUnsignedFromSnapshot(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, QString::fromStdString(snapshot.path()),
+            out, &output, &error) ||
+        !QFileInfo(output).fileName().startsWith(expectedId + QStringLiteral("-7.2-37.")) ||
+        !lastReportPath.startsWith("/proc/self/fd/")) return 1;
+    QFile snapshotRpm(output), activeApk(activeDir + QStringLiteral("/base.apk"));
+    if (!snapshotRpm.open(QIODevice::ReadOnly)) return 1;
+    const QByteArray snapshotRpmBytes = snapshotRpm.readAll();
+    if (!snapshotRpmBytes.contains("org.example.app\n7.2\n37\n") ||
+        !snapshotRpmBytes.contains(";NFC\n") ||
+        !activeApk.open(QIODevice::ReadOnly) || activeApk.readAll() != "apk content") return 1;
+    const QByteArray singleSnapshotReport = apkReport;
+    apkReport.replace("\"versionName\":\"7.2\",\"versionCode\":37",
+                      "\"versionName\":\"8.2\",\"versionCode\":38");
+    const QString splitDirectory = root.filePath(QStringLiteral("snapshot-splits"));
+    if (!QDir().mkpath(splitDirectory) ||
+        !write(QDir(splitDirectory).filePath(QStringLiteral("feature.apk")), "split content") ||
+        !RpmStandalone::createUnsignedFromSnapshot(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, QString::fromStdString(snapshot.path()),
+            out, &output, &error, false, splitDirectory) ||
+        !QFileInfo(output).fileName().startsWith(expectedId + QStringLiteral("-8.2-38."))) return 1;
+    QFile splitRpm(output);
+    if (!splitRpm.open(QIODevice::ReadOnly) ||
+        !splitRpm.readAll().contains("org.example.app\n8.2\n38\n") || splitReportCalls == 0) return 1;
+    apkReport = singleSnapshotReport;
+    QFile unsealed(root.filePath(QStringLiteral("source.apk")));
+    if (!unsealed.open(QIODevice::ReadOnly)) return 1;
+    if (RpmStandalone::createUnsignedFromSnapshot(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary,
+            QStringLiteral("/proc/self/fd/") + QString::number(unsealed.handle()), out, &output, &error) ||
+        error.isEmpty()) return 1;
+    unsealed.close();
+    snapshotNeedsSplit = true;
+    if (RpmStandalone::createUnsignedFromSnapshot(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, QString::fromStdString(snapshot.path()),
+            out, &output, &error) || error.isEmpty()) return 1;
+    snapshotNeedsSplit = false;
+    snapshot.clear();
+    apkReport = defaultReport;
+    apkReport.replace("\"versionName\":\"1.0.0\",\"versionCode\":1",
+                      "\"versionName\":\" v2/3 beta \",\"versionCode\":19");
+    if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
+        !QFileInfo(output).fileName().startsWith(expectedId + QStringLiteral("-v2.3.beta-19."))) return 1;
+    QFile versionedRpm(output);
+    if (!versionedRpm.open(QIODevice::ReadOnly) ||
+        !versionedRpm.readAll().contains("org.example.app\nv2.3.beta\n19\n")) return 1;
+    apkReport = defaultReport;
+    apkReport.replace("\"versionName\":\"1.0.0\",\"versionCode\":1",
+                      "\"versionName\":\"/\",\"versionCode\":23");
+    if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
+        !QFileInfo(output).fileName().startsWith(expectedId + QStringLiteral("-23-23."))) return 1;
+    apkReport = defaultReport;
+    apkReport.replace("\"versionCode\":1", "\"versionCode\":1.5");
+    if (RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
+    apkReport = defaultReport;
+    output = defaultOutput;
+    if (!QFile::link(root.filePath(QStringLiteral("font-source.xml")), linkedSplit)) return 1;
     const QString cacheDir = appDir + QStringLiteral("/standalone-rpm");
     if (!QDir().mkpath(cacheDir)) return 1;
     const QString cached = QDir(cacheDir).filePath(QFileInfo(output).fileName());
@@ -200,9 +332,9 @@ int main(int argc, char **argv)
         RpmStandalone::cachedRpm(cacheDir, fingerprint()) == cached ||
         !write(webViewBinary, "cef launcher content") ||
         RpmStandalone::cachedRpm(cacheDir, fingerprint()) != cached ||
-        !write(appDir + QStringLiteral("/splits/config.apk"), "split contenT") ||
+        !write(activeDir + QStringLiteral("/splits/config.apk"), "split contenT") ||
         RpmStandalone::cachedRpm(cacheDir, fingerprint()) == cached ||
-        !write(appDir + QStringLiteral("/splits/config.apk"), "split content") ||
+        !write(activeDir + QStringLiteral("/splits/config.apk"), "split content") ||
         !write(root.filePath(QStringLiteral("qml-source.qml")), "changed qml content") ||
         !RpmStandalone::cachedRpm(cacheDir, fingerprint()).isEmpty() ||
         !write(root.filePath(QStringLiteral("qml-source.qml")), "linked qml content") ||
@@ -211,16 +343,33 @@ int main(int argc, char **argv)
         !write(runtime + QStringLiteral("/.standalone-abi"), QByteArray(STANDALONE_RUNTIME_ABI) + "\n") ||
         RpmStandalone::cachedRpm(cacheDir, fingerprint()) != cached ||
         !write(cached, "corrupt") || !RpmStandalone::cachedRpm(cacheDir, fingerprint()).isEmpty()) return 1;
+    if (!QFile::remove(linkedSplit)) return 1;
     QFile rpm(output);
     if (!rpm.open(QIODevice::ReadOnly)) return 1;
     const QByteArray contents = rpm.readAll();
     if (contents.contains("private data must stay private") ||
+        !contents.contains(QByteArray("\"appId\":\"") + expectedId.toLatin1() + '"') ||
+        !contents.contains(QByteArray("/usr/bin/") + expectedId.toLatin1()) ||
+        !contents.contains(QByteArray("/usr/share/") + expectedId.toLatin1() + "/standalone.json") ||
+        !contents.contains(QByteArray("/usr/share/applications/") + expectedId.toLatin1() + ".desktop") ||
+        !contents.contains(QByteArray("/usr/share/common/ru.androidcompatibilitylayer/") +
+                           expectedId.mid(29).toLatin1() + "/installed") ||
+        contents.contains(QByteArray("/usr/share/common/ru.androidcompatibilitylayer/") +
+                          expectedId.mid(29).toLatin1() + "/installed-version") ||
+        !contents.contains("org.example.app\n1.0.0\n1\n") ||
+        !contents.contains("org.example.app\n") ||
+        !contents.contains(QByteArray("ApplicationName=") + expectedId.mid(29).toLatin1() + '\n') ||
         contents.contains("runtime content") ||
         contents.contains("/android-runtime/") ||
         contents.contains("ru.androidcompatibilitylayer.runtime-abi") ||
         !contents.contains(QByteArray("\"sharedRuntimeAbi\":\"") + STANDALONE_RUNTIME_ABI + "\"") ||
         !contents.contains("translation catalog content") ||
         !contents.contains("\"standaloneSnapshots\":true") ||
+        !contents.contains("\"sharedApps\":true") ||
+        !contents.contains("\"sharedQml\":true") ||
+        !contents.contains("native error screen") || !contents.contains("standalone error screen") ||
+        !contents.contains("error screen orientation") || contents.contains("linked qml content") ||
+        contents.contains("apk content") || contents.contains("split content") ||
         !contents.contains("\"fileDiagnostics\":false") ||
         !contents.contains("\"webView\":false") || !webViewScanSplits.endsWith("/splits") ||
         !contents.contains("binary content") || contents.contains("cef launcher content") ||
@@ -230,7 +379,8 @@ int main(int argc, char **argv)
         !contents.contains("OrganizationName=ru.androidcompatibilitylayer\nApplicationName=Android") ||
         !contents.contains("\"deniedPermissions\":[\"camera\",\"location\"]") ||
         !contents.contains("Permissions=Internet;Audio;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am;NFC;Bluetooth\n")) return 1;
-    if (!contents.contains("[X-Task BackgroundDelivery]\nType=periodic\nExec=") ||
+    if (!contents.contains("Intents=Start;X-ACLStartActivity\n") ||
+        !contents.contains("[X-Task BackgroundDelivery]\nType=periodic\nExec=") ||
         !contents.contains("[X-Task BackgroundAlarm]\nType=worker\nExec=") ||
         !contents.contains("--standalone-background\nPermissions=org.freedesktop.Notifications@org.freedesktop.Notifications;Internet;ru.androidcompatibilitylayer.appmanager.log@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager@ru.androidcompatibilitylayer.appmanager;ru.androidcompatibilitylayer.appmanager.microg@ru.androidcompatibilitylayer.appmanager;ru.omp.am.Identify@ru.omp.am\n")) return 1;
     const QString first = output;
@@ -253,7 +403,8 @@ int main(int argc, char **argv)
     const QString singleStore = root.filePath(QStringLiteral("single-store"));
     const QString singleApp = QDir(singleStore).filePath(QStringLiteral("org.example.app"));
     const int previousSplitReportCalls = splitReportCalls;
-    if (!QDir().mkpath(singleApp) || !write(singleApp + QStringLiteral("/base.apk"), "single-camera-fixture") ||
+    if (!QDir().mkpath(singleApp + QStringLiteral("/active")) ||
+        !write(singleApp + QStringLiteral("/active/base.apk"), "single-camera-fixture") ||
         !RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
             singleStore, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         splitReportCalls != previousSplitReportCalls) return 1;
@@ -326,17 +477,16 @@ int main(int argc, char **argv)
             store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || error.isEmpty()) return 1;
     apkReport = R"({"ok":true,"package":"org.example.app","permissions":[],"permissionMaxSdk":[]})";
     if (!RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || output == first) return 1;
-    const QString cycle = qml + QStringLiteral("/cycle");
-    if (!QFile::link(qml, cycle) ||
+            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) || output != first) return 1;
+    const QString errorPage = qml + QStringLiteral("/NativeRuntimeError.qml");
+    if (!QFile::remove(errorPage) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
             store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
-        !error.contains(QStringLiteral("cycle")) || !QFile::remove(cycle)) return 1;
-    const QString dataLink = qml + QStringLiteral("/private");
-    if (!QFile::link(appDir + QStringLiteral("/data"), dataLink) ||
+        error.isEmpty() || !QFile::link(appDir + QStringLiteral("/data/secret"), errorPage) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
             store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
-        !error.contains(QStringLiteral("private app data")) || !QFile::remove(dataLink)) return 1;
+        error.isEmpty() || !QFile::remove(errorPage) ||
+        !write(errorPage, "native error screen")) return 1;
     if (!QFile::remove(runtime + QStringLiteral("/.standalone-abi")) ||
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
             store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
@@ -346,13 +496,6 @@ int main(int argc, char **argv)
         RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
             store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
         !error.contains(QStringLiteral("incompatible"))) return 1;
-#ifdef Q_OS_UNIX
-    const QString broken = qml + QStringLiteral("/broken");
-    if (::symlink("missing-target", QFile::encodeName(broken).constData()) != 0 ||
-        RpmStandalone::createUnsigned(QStringLiteral("org.example.app"), QStringLiteral("Example"), icon,
-            store, runtimeLink, qmlLink, binary, webViewBinary, out, &output, &error) ||
-        error.isEmpty() || !QFile::remove(broken)) return 1;
-#endif
     ApkStore appStore(store);
     QLockFile lock(appStore.lockPath(QStringLiteral("org.example.app")));
     lock.setStaleLockTime(0);

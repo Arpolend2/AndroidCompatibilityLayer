@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSettings>
@@ -48,7 +49,7 @@ void sendIdentificationReply(const QDBusConnection &connection, const QDBusMessa
 bool SharedMicrogProviderObject::readProviderSetting(QString *provider, QString *error) const
 {
     QSettings settings;
-    return GoogleServicesProvider::read(settings, provider, error, m_androidRoot);
+    return GoogleServicesProvider::read(settings, provider, error, m_sharedRoot);
 }
 
 SharedMicrogProviderObject::SharedMicrogProviderObject(const QDBusConnection &bus, QObject *parent,
@@ -106,18 +107,6 @@ bool SharedMicrogProviderObject::setPackageResolver(const PackageResolver &packa
     return true;
 }
 
-bool SharedMicrogProviderObject::setApkMetadataResolver(const ApkMetadataResolver &metadataResolver,
-                                                        QString *error)
-{
-    if (error) error->clear();
-    if (!m_channels.isEmpty() || !metadataResolver) {
-        if (error) *error = QStringLiteral("Cannot configure shared microG APK metadata.");
-        return false;
-    }
-    m_apkMetadataResolver = metadataResolver;
-    return true;
-}
-
 bool SharedMicrogProviderObject::clearBackend(QString *error)
 {
     if (error) error->clear();
@@ -128,7 +117,6 @@ bool SharedMicrogProviderObject::clearBackend(QString *error)
     m_channelHandler = ChannelHandler();
     m_channelReleaseHandler = ChannelReleaseHandler();
     m_packageResolver = PackageResolver();
-    m_apkMetadataResolver = ApkMetadataResolver();
     return true;
 }
 
@@ -182,13 +170,6 @@ QString SharedMicrogProviderObject::introspect(const QString &path) const
                           "</method>");
     if (m_channelHandler)
         result += QStringLiteral("<method name=\"OpenChannel\"><arg type=\"h\" direction=\"out\"/></method>"
-                                 "<method name=\"OpenClientChannel\"><arg type=\"h\" direction=\"out\"/>"
-                                 "<arg type=\"i\" direction=\"out\"/><arg type=\"i\" direction=\"out\"/>"
-                                 "<arg type=\"s\" direction=\"out\"/></method>"
-                                 "<method name=\"OpenClientChannelWithApk\"><arg type=\"s\" direction=\"in\"/>"
-                                 "<arg type=\"h\" direction=\"out\"/><arg type=\"i\" direction=\"out\"/>"
-                                 "<arg type=\"i\" direction=\"out\"/><arg type=\"s\" direction=\"out\"/>"
-                                 "</method>"
                                  "<method name=\"OpenClientChannelWithMetadata\"><arg type=\"ay\" direction=\"in\"/>"
                                  "<arg type=\"h\" direction=\"out\"/><arg type=\"i\" direction=\"out\"/>"
                                  "<arg type=\"i\" direction=\"out\"/><arg type=\"s\" direction=\"out\"/>"
@@ -246,9 +227,32 @@ void SharedMicrogProviderObject::revokeAllChannels()
 void SharedMicrogProviderObject::openChannel(const QDBusMessage &message, const QDBusConnection &connection,
                                             const QString &sender, const QString &package,
                                             const QByteArray &appMetadata, int uid, int pid,
-                                            bool withIdentity)
+                                            bool withIdentity, bool ready)
 {
-    if (!m_channelRequestsEnabled) {
+    if (!ready && m_workerReadyHandler) {
+        if (m_pendingWorkerRequests >= maxPendingIdentifications) {
+            sendIdentificationReply(connection, message.createErrorReply(QDBusError::LimitsExceeded,
+                QStringLiteral("Too many pending microG requests.")));
+            return;
+        }
+        ++m_pendingWorkerRequests;
+        QPointer<SharedMicrogProviderObject> self(this);
+        m_workerReadyHandler([this, self, message, connection, sender, package, appMetadata,
+                              uid, pid, withIdentity](bool started, const QString &error) {
+            if (!self) return;
+            --m_pendingWorkerRequests;
+            if (!started) {
+                sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed, error));
+            } else if (m_virtualPids.value(sender, -1) != pid) {
+                sendIdentificationReply(connection, message.createErrorReply(QDBusError::AccessDenied,
+                    QStringLiteral("Caller disconnected.")));
+            } else {
+                openChannel(message, connection, sender, package, appMetadata, uid, pid, withIdentity, true);
+            }
+        });
+        return;
+    }
+    if (!m_channelHandler || !m_channelRequestsEnabled) {
         sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed,
             QStringLiteral("The shared microG vault is temporarily in use by its settings screen.")));
         return;
@@ -311,33 +315,23 @@ bool SharedMicrogProviderObject::handleMessage(const QDBusMessage &message, cons
          message.member() != QLatin1String("InspectCaller") &&
          message.member() != QLatin1String("ResolveCaller") &&
          message.member() != QLatin1String("OpenChannel") &&
-         message.member() != QLatin1String("OpenClientChannel") &&
-         message.member() != QLatin1String("OpenClientChannelWithApk") &&
          message.member() != QLatin1String("OpenClientChannelWithMetadata")))
         return false;
-    const bool withApk = message.member() == QLatin1String("OpenClientChannelWithApk");
     const bool withMetadata = message.member() == QLatin1String("OpenClientChannelWithMetadata");
-    QString apkPath;
     QByteArray suppliedMetadata;
-    if (withApk && message.arguments().size() == 1 &&
-        message.arguments().first().type() == QVariant::String) {
-        apkPath = message.arguments().first().toString();
-    }
     if (withMetadata && message.arguments().size() == 1 &&
         message.arguments().first().type() == QVariant::ByteArray)
         suppliedMetadata = message.arguments().first().toByteArray();
-    if ((!withApk && !withMetadata && !message.arguments().isEmpty()) ||
-        (withApk && (apkPath.isEmpty() || apkPath.size() > 4096)) ||
+    if ((!withMetadata && !message.arguments().isEmpty()) ||
         (withMetadata && (suppliedMetadata.isEmpty() || suppliedMetadata.size() > 1024 * 1024))) {
         connection.send(message.createErrorReply(QDBusError::InvalidArgs,
             withMetadata ? QStringLiteral("Bounded APK metadata is required.")
-                : withApk ? QStringLiteral("A bounded APK path is required.")
-                    : QStringLiteral("This method accepts no arguments.")));
+                         : QStringLiteral("This method accepts no arguments.")));
         return true;
     }
-    const bool withIdentity = message.member() == QLatin1String("OpenClientChannel") || withApk || withMetadata;
+    const bool withIdentity = withMetadata;
     const bool open = withIdentity || message.member() == QLatin1String("OpenChannel");
-    if (open && !m_channelHandler) {
+    if (open && !m_channelHandler && (!m_workerReadyHandler || !m_workerPreparationPending)) {
         sendIdentificationReply(connection, message.createErrorReply(QDBusError::NotSupported,
             QStringLiteral("The shared microG server is not available.")));
         return true;
@@ -346,11 +340,50 @@ bool SharedMicrogProviderObject::handleMessage(const QDBusMessage &message, cons
         qWarning("Shared microG: channel requests require a reply.");
         return true;
     }
+    if (open && !m_packageResolver && m_workerReadyHandler) {
+        if (m_pendingWorkerRequests >= maxPendingIdentifications) {
+            sendIdentificationReply(connection, message.createErrorReply(QDBusError::LimitsExceeded,
+                QStringLiteral("Too many pending microG requests.")));
+            return true;
+        }
+        ++m_pendingWorkerRequests;
+        message.setDelayedReply(true);
+        QPointer<SharedMicrogProviderObject> self(this);
+        m_workerReadyHandler([this, self, message, connection](bool ready, const QString &error) {
+            if (!self) return;
+            --m_pendingWorkerRequests;
+            if (ready && m_packageResolver) handleMessage(message, connection);
+            else sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed,
+                error.isEmpty() ? QStringLiteral("The shared microG worker is unavailable.") : error));
+        });
+        return true;
+    }
     if (message.member() == QLatin1String("EnsureWorker")) {
         QString provider, error;
         if (!m_channelRequestsEnabled ||
-            !readProviderSetting(&provider, &error) || provider != QLatin1String("microg") ||
-            !m_workerCheckHandler || !m_workerCheckHandler(&error)) {
+            !readProviderSetting(&provider, &error) || provider != QLatin1String("microg")) {
+            if (error.isEmpty()) error = QStringLiteral("The shared microG worker is unavailable.");
+            connection.send(message.createErrorReply(QDBusError::Failed, error));
+        } else if (m_workerReadyHandler) {
+            if (m_pendingWorkerRequests >= maxPendingIdentifications) {
+                connection.send(message.createErrorReply(QDBusError::LimitsExceeded,
+                    QStringLiteral("Too many pending microG requests.")));
+                return true;
+            }
+            ++m_pendingWorkerRequests;
+            message.setDelayedReply(true);
+            QPointer<SharedMicrogProviderObject> self(this);
+            m_workerReadyHandler([this, self, message, connection](bool started, const QString &reason) {
+                if (!self) return;
+                --m_pendingWorkerRequests;
+                QString current, error;
+                if (started && m_channelRequestsEnabled &&
+                    readProviderSetting(&current, &error) && current == QLatin1String("microg"))
+                    connection.send(message.createReply(QVariantList() << true));
+                else connection.send(message.createErrorReply(QDBusError::Failed,
+                    reason.isEmpty() ? QStringLiteral("The shared microG worker is unavailable.") : reason));
+            });
+        } else if (!m_workerCheckHandler || !m_workerCheckHandler(&error)) {
             if (error.isEmpty()) error = QStringLiteral("The shared microG worker is unavailable.");
             connection.send(message.createErrorReply(QDBusError::Failed, error));
         } else {
@@ -383,7 +416,7 @@ bool SharedMicrogProviderObject::handleMessage(const QDBusMessage &message, cons
             connection.asyncCall(identify, 5000), this);
         connect(watcher, &QDBusPendingCallWatcher::finished, this,
                 [this, watcher, connection, message, sender, resolve, open, withIdentity,
-                 withApk, apkPath, suppliedMetadata]() {
+                 suppliedMetadata]() {
             --m_pendingIdentifications;
             const QDBusMessage reply = watcher->reply();
             if (reply.type() == QDBusMessage::ErrorMessage) {
@@ -414,53 +447,32 @@ bool SharedMicrogProviderObject::handleMessage(const QDBusMessage &message, cons
                         sendIdentificationReply(connection, message.createErrorReply(QDBusError::AccessDenied,
                             resolutionError.isEmpty() ? QStringLiteral("Unknown standalone caller.")
                                                       : resolutionError));
+                    } else if (!m_virtualPids.contains(sender) &&
+                               (m_virtualPids.size() >= 1024 || m_nextVirtualPid > 99999)) {
+                        sendIdentificationReply(connection, message.createErrorReply(QDBusError::LimitsExceeded,
+                            QStringLiteral("Virtual process identity limit reached.")));
                     } else {
-                        QByteArray appMetadata = suppliedMetadata;
-                        bool metadataReady = !withApk;
-                        if (withApk) {
-                            QString metadataError;
-                            if (!m_apkMetadataResolver)
-                                metadataError = QStringLiteral("The manager cannot inspect this client's APK.");
-                            else {
-                                appMetadata = m_apkMetadataResolver(apkPath, package, &metadataError);
-                                metadataReady = !appMetadata.isEmpty() && metadataError.isEmpty();
-                            }
-                            if (metadataError.isEmpty() && appMetadata.isEmpty())
-                                metadataError = QStringLiteral("The client's APK metadata is unavailable.");
-                            if (!metadataError.isEmpty()) {
-                                sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed,
-                                    metadataError));
-                            }
-                        }
-                        if (metadataReady) {
-                            if (!m_virtualPids.contains(sender) &&
-                                (m_virtualPids.size() >= 1024 || m_nextVirtualPid > 99999)) {
-                                sendIdentificationReply(connection, message.createErrorReply(QDBusError::LimitsExceeded,
-                                    QStringLiteral("Virtual process identity limit reached.")));
-                            } else {
-                                const bool existing = m_virtualPids.contains(sender);
-                                if (!existing) m_senderWatcher->addWatchedService(sender);
-                                const QDBusReply<bool> alive = connection.interface()->isServiceRegistered(sender);
-                                int uid = -1;
-                                QString error;
-                                if (!alive.isValid() || !alive.value()) {
-                                    if (!existing) m_senderWatcher->removeWatchedService(sender);
-                                    sendIdentificationReply(connection, message.createErrorReply(QDBusError::AccessDenied,
-                                        QStringLiteral("Caller disconnected.")));
-                                } else if (!sharedMicrogUidForPackage(m_identityDirectory, package, &uid, &error)) {
-                                    if (!existing) m_senderWatcher->removeWatchedService(sender);
-                                    sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed, error));
-                                } else {
-                                    if (!existing)
-                                        m_virtualPids.insert(sender, m_nextVirtualPid++);
-                                    const int pid = m_virtualPids.value(sender);
-                                    if (open) openChannel(message, connection, sender, package, appMetadata,
-                                                          uid, pid, withIdentity);
-                                    else sendIdentificationReply(connection, message.createReply(QVariantList() <<
-                                        (QStringList() << sender << package << QString::number(uid)
-                                         << QString::number(pid))));
-                                }
-                            }
+                        const bool existing = m_virtualPids.contains(sender);
+                        if (!existing) m_senderWatcher->addWatchedService(sender);
+                        const QDBusReply<bool> alive = connection.interface()->isServiceRegistered(sender);
+                        int uid = -1;
+                        QString error;
+                        if (!alive.isValid() || !alive.value()) {
+                            if (!existing) m_senderWatcher->removeWatchedService(sender);
+                            sendIdentificationReply(connection, message.createErrorReply(QDBusError::AccessDenied,
+                                QStringLiteral("Caller disconnected.")));
+                        } else if (!sharedMicrogUidForPackage(m_identityDirectory, package, &uid, &error)) {
+                            if (!existing) m_senderWatcher->removeWatchedService(sender);
+                            sendIdentificationReply(connection, message.createErrorReply(QDBusError::Failed, error));
+                        } else {
+                            if (!existing)
+                                m_virtualPids.insert(sender, m_nextVirtualPid++);
+                            const int pid = m_virtualPids.value(sender);
+                            if (open) openChannel(message, connection, sender, package, suppliedMetadata,
+                                                  uid, pid, withIdentity);
+                            else sendIdentificationReply(connection, message.createReply(QVariantList() <<
+                                (QStringList() << sender << package << QString::number(uid)
+                                 << QString::number(pid))));
                         }
                     }
                 }

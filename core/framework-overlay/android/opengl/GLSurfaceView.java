@@ -41,6 +41,9 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
     private GLWrapper wrapper;
     private volatile boolean dirty = true, started, paused, hasSurface, exit;
     private volatile int surfaceW, surfaceH, generation;
+    private final Object frameLock = new Object();
+    private long surfaceSequence;
+    private final ThreadLocal<long[]> frameSequence = new ThreadLocal<>();
     private final ArrayList<Runnable> queue = new ArrayList<>();
     /* Which start a GL thread belongs to: one that was left behind by a detach and a quick attach ends all the same. */
     private final ThreadLocal<Integer> threadGeneration = new ThreadLocal<>();
@@ -48,7 +51,10 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
     public GLSurfaceView(android.content.Context c) { this(c, null); }
     public GLSurfaceView(android.content.Context c, android.util.AttributeSet a) { super(c, a); getHolder().addCallback(this); }
     public void surfaceCreated(android.view.SurfaceHolder h) { hasSurface = true; start(); wake(); }
-    public void surfaceChanged(android.view.SurfaceHolder h, int format, int w, int ht) { surfaceW = w; surfaceH = ht; hasSurface = true; dirty = true; wake(); }
+    public void surfaceChanged(android.view.SurfaceHolder h, int format, int w, int ht) {
+        synchronized (frameLock) { surfaceW = w; surfaceH = ht; hasSurface = true; dirty = true; }
+        wake();
+    }
     public void surfaceDestroyed(android.view.SurfaceHolder h) { hasSurface = false; wake(); }
     public void surfaceRedrawNeeded(android.view.SurfaceHolder h) { requestRender(); }
     public void surfaceRedrawNeededAsync(android.view.SurfaceHolder h, Runnable done) { requestRender(); done.run(); }
@@ -68,11 +74,15 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
     public int getDebugFlags() { return debugFlags; }
     public void setPreserveEGLContextOnPause(boolean b) { preserve = b; }
     public boolean getPreserveEGLContextOnPause() { return preserve; }
-    public void setRenderMode(int m) { renderMode = m; dirty = true; wake(); }
+    public void setRenderMode(int m) { synchronized (frameLock) { renderMode = m; dirty = true; } wake(); }
     public int getRenderMode() { return renderMode; }
-    public void requestRender() { dirty = true; wake(); }
+    public void requestRender() { synchronized (frameLock) { dirty = true; } wake(); }
+    @Override protected void meglerScreenSequenceChanged(long sequence) {
+        synchronized (frameLock) { surfaceSequence = sequence; dirty = true; }
+        wake();
+    }
     public void onPause() { paused = true; wake(); }
-    public void onResume() { paused = false; dirty = true; wake(); }
+    public void onResume() { paused = false; requestRender(); }
     public void queueEvent(Runnable r) {
         if (r == null) throw new IllegalArgumentException("r must not be null");
         synchronized (queue) { queue.add(r); }
@@ -147,9 +157,19 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
         int flags = preserve ? FRAME_PRESERVE : 0;
         if (exit) return FRAME_EXIT;
         if (paused) return flags | FRAME_PAUSED;
-        int w = surfaceW, h = surfaceH;
-        if (!hasSurface || w <= 0 || h <= 0) return flags | FRAME_NO_SURFACE;
-        if (renderMode == RENDERMODE_CONTINUOUSLY || dirty) { dirty = false; flags |= FRAME_DRAW; }
-        return ((long) (w & 0xFFFF) << 32) | ((long) (h & 0xFFFF) << 16) | flags;
+        synchronized (frameLock) {
+            int w = surfaceW, h = surfaceH;
+            if (!hasSurface || w <= 0 || h <= 0) return flags | FRAME_NO_SURFACE;
+            long[] sequence = frameSequence.get();
+            if (sequence == null) { sequence = new long[1]; frameSequence.set(sequence); }
+            sequence[0] = surfaceSequence;
+            if (renderMode == RENDERMODE_CONTINUOUSLY || dirty) { dirty = false; flags |= FRAME_DRAW; }
+            return ((long) (w & 0xFFFF) << 32) | ((long) (h & 0xFFFF) << 16) | flags;
+        }
+    }
+    /** @hide The sequence captured for this GL thread's most recent frame decision. */
+    public final long meglerFrameSequence() {
+        long[] sequence = frameSequence.get();
+        return sequence != null ? sequence[0] : 0;
     }
 }

@@ -6,6 +6,8 @@
 #include <memory>
 #include <cstdio>
 
+static int keyboardRequests = 0;
+
 static void check(bool result, const char *reason)
 {
     if (!result) qFatal("WebView input: %s", reason);
@@ -14,6 +16,8 @@ static void check(bool result, const char *reason)
 int main(int argc, char **argv)
 {
     qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &message) {
+        if (message == QLatin1String("Native WebView: system keyboard requested after focus"))
+            ++keyboardRequests;
         std::fprintf(stderr, "%s\n", qPrintable(message));
     });
     QGuiApplication app(argc, argv);
@@ -27,12 +31,23 @@ int main(int argc, char **argv)
     QQuickItem *editor = browser->findChild<QQuickItem *>(QStringLiteral("editor"));
     QQuickWindow window;
     browser->setParentItem(window.contentItem());
-    editor->forceActiveFocus();
+    QQuickItem other(window.contentItem());
+    other.forceActiveFocus();
     QJsonObject state;
     NativeWebViewInput input(browser, [&](const QJsonObject &value) { state = value; });
+    const QJsonObject show = {{"operation", "keyboard"}, {"visible", true}};
     input.setVisible(true);
     app.processEvents();
-    check(state.value(QStringLiteral("editable")).toBool(), "focused Qt editor was not discovered");
+    check(!state.value("editable").toBool() && keyboardRequests == 0 && !input.send(show),
+          "keyboard opened for another item's focus");
+    input.setVisible(false);
+    editor->forceActiveFocus();
+    app.processEvents();
+    check(keyboardRequests == 0 && !input.send(show), "a cancelled keyboard request survived focus change");
+    input.setVisible(true);
+    app.processEvents();
+    check(state.value("editable").toBool() && keyboardRequests == 1,
+          "keyboard was not requested for the focused Qt editor");
     int sequence = 0;
     auto send = [&](QJsonObject command) {
         command.insert(QStringLiteral("generation"), state.value(QStringLiteral("generation")));
@@ -53,6 +68,7 @@ int main(int argc, char **argv)
     check(send({{"operation", "selection"}, {"start", 1}, {"end", 3}}), "selected range");
     check(send({{"operation", "delete"}, {"before", 1}, {"after", 1}}) && text() == QLatin1String("bc"),
           "delete must preserve selected text");
+    check(keyboardRequests == 1, "editing reopened the keyboard");
     const int oldGeneration = state.value("generation").toInt();
     input.setVisible(true);
     app.processEvents();

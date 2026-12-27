@@ -1664,6 +1664,7 @@ typedef struct mesa_ring {
 typedef struct surface {
     EGLSurface handle;                 /* what the app was given: EGL's own surface, or this entry for a window's own */
     mg_nwindow *window;
+    u64 surface_sequence;
     int width, height;
     bool from_host;                    /* its texture is the shell's */
     mesa_ring *ring;                   /* a NativeActivity's window on Mesa, shown from the pbuffers' textures; then native is it too */
@@ -1684,6 +1685,60 @@ static surface *g_host_target_owner;
 static MG_THREAD_LOCAL surface *t_draw, *t_read;
 static MG_THREAD_LOCAL i64 t_presentation_time;
 static MG_THREAD_LOCAL bool t_has_presentation_time;
+static MG_THREAD_LOCAL u64 t_presented_surface_sequence;
+static MG_THREAD_LOCAL mg_egl_window_scope t_window_scope;
+
+u64 mg_egl_presented_surface_sequence(void) { return t_presented_surface_sequence; }
+
+mg_egl_window_scope mg_egl_window_scope_enter(mg_nwindow *window, u64 sequence)
+{
+    mg_egl_window_scope previous = t_window_scope;
+    t_window_scope.window = window;
+    t_window_scope.snapshot = NULL;
+    t_window_scope.sequence = sequence;
+    return previous;
+}
+
+void mg_egl_window_scope_leave(mg_egl_window_scope previous)
+{
+    mg_nwindow_release(t_window_scope.snapshot);
+    t_window_scope = previous;
+}
+
+mg_nwindow *mg_egl_window_scope_acquire(mg_nwindow *window)
+{
+    mg_nwindow *snapshot;
+    if (!window) return NULL;
+    if (!window->scoped_surface_sequence || window->ops ||
+        t_window_scope.window != window || !t_window_scope.sequence) {
+        mg_nwindow_acquire(window);
+        return window;
+    }
+    snapshot = t_window_scope.snapshot;
+    if (!snapshot) {
+        snapshot = mg_nwindow_create(window->width, window->height);
+        snapshot->buffer_width = window->buffer_width;
+        snapshot->buffer_height = window->buffer_height;
+        snapshot->format = window->format;
+        snapshot->dataspace = window->dataspace;
+        snapshot->surface_sequence = t_window_scope.sequence;
+        t_window_scope.snapshot = snapshot;
+        mg_info("unity: orientation native window tagged");
+    }
+    mg_nwindow_acquire(snapshot);
+    return snapshot;
+}
+
+static u64 window_surface_sequence(const mg_nwindow *window)
+{
+    if (!window->scoped_surface_sequence) return window->surface_sequence;
+    if (t_window_scope.window != window || !t_window_scope.sequence) {
+        mg_note_once("unity: EGL surface has no orientation scope");
+        return 0;
+    }
+    mg_info("unity: orientation EGL surface tagged");
+    return t_window_scope.sequence;
+}
 
 bool mg_egl_surface_presentation_time(i64 *timestamp)
 {
@@ -3003,6 +3058,7 @@ static EGLSurface g_eglCreateWindowSurface(EGLDisplay d, EGLConfig config, mg_nw
                 mg_nwindow_acquire(window);
                 mg_lock_acquire(&g_surfaces_lock);
                 s->window = window;
+                s->surface_sequence = window_surface_sequence(window);
                 s->width = width;
                 s->height = height;
                 s->ring = ring;
@@ -3028,6 +3084,7 @@ static EGLSurface g_eglCreateWindowSurface(EGLDisplay d, EGLConfig config, mg_nw
         mg_nwindow_acquire(window);
         mg_lock_acquire(&g_surfaces_lock);
         s->window = window;
+        s->surface_sequence = window_surface_sequence(window);
         s->width = width;
         s->height = height;
         s->from_host = from_host;
@@ -5391,6 +5448,15 @@ failed:
     return false;
 }
 
+static bool window_surface_sequence_current(const surface *s)
+{
+    mg_surface current;
+    if (!s->window || !s->surface_sequence)
+        return true;
+    mg_run_surface(&current);
+    return s->surface_sequence == (u64)current.seq + 1;
+}
+
 static EGLBoolean g_eglSwapBuffers(EGLDisplay d, EGLSurface handle)
 {
     surface *w = window_surface(handle), *s;
@@ -5402,7 +5468,19 @@ static EGLBoolean g_eglSwapBuffers(EGLDisplay d, EGLSurface handle)
         mg_egl_lost_refused("eglSwapBuffers: EGL_CONTEXT_LOST");
         return 0;
     }
-    if (w) return window_swap(d, w);
+    if (w) {
+        EGLBoolean result;
+        u64 previous;
+        if (!window_surface_sequence_current(w)) {
+            mg_run_count_frame();
+            return 1;
+        }
+        previous = t_presented_surface_sequence;
+        t_presented_surface_sequence = w->surface_sequence;
+        result = window_swap(d, w);
+        t_presented_surface_sequence = previous;
+        return result;
+    }
 #if MG_MOBILE_GRAPHICS
     s = surface_of(handle);
     if (!s) {
@@ -5416,8 +5494,17 @@ static EGLBoolean g_eglSwapBuffers(EGLDisplay d, EGLSurface handle)
         if (run->window.present) run->window.present(run->window.user);
     } else if (native_egl() && s->window) {
         const megler_run_config *run = mg_run_config();
-        int accepted = run->present_egl_window ?
+        const u64 sequence = s->surface_sequence;
+        int accepted;
+        if (!window_surface_sequence_current(s)) {
+            /* The old surface's buffer is discarded, as after a window replacement. */
+            mg_run_count_frame();
+            return 1;
+        }
+        t_presented_surface_sequence = sequence;
+        accepted = run->present_egl_window ?
             run->present_egl_window(run->window.user, d, handle, s->width, s->height) : 0;
+        t_presented_surface_sequence = 0;
         if (accepted <= 0) {
             mg_err("egl: native window frame could not be presented by the GPU");
             g_error = accepted < 0 ? EGL_BAD_CONTEXT : EGL_BAD_SURFACE;

@@ -75,6 +75,7 @@ int main(int argc, char **argv)
     outgoing.id = 42;
     outgoing.channel = 0x123456789ULL;
     outgoing.generation = 0xabcdef012ULL;
+    outgoing.surfaceEpoch = 0x12345678abcdefULL;
     outgoing.width = 32;
     outgoing.height = 16;
     outgoing.fourcc = 0x34325241;
@@ -89,7 +90,8 @@ int main(int argc, char **argv)
     AuroraDmaBufFrame incoming;
     if (!EmbeddedGpuTransport::receiveFramePacket(sockets[1], &incoming) ||
         incoming.id != outgoing.id || incoming.channel != outgoing.channel ||
-        incoming.generation != outgoing.generation || incoming.width != 32 || incoming.height != 16 ||
+        incoming.generation != outgoing.generation || incoming.surfaceEpoch != outgoing.surfaceEpoch ||
+        incoming.width != 32 || incoming.height != 16 ||
         incoming.fourcc != outgoing.fourcc || incoming.planeCount != 1 ||
         incoming.modifier != outgoing.modifier || incoming.strides[0] != 128 ||
         incoming.offsets[0] != 0 || incoming.fds[0] < 0 || incoming.fds[0] == source)

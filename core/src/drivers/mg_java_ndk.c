@@ -877,9 +877,7 @@ static mg_nwindow *g_window_from_surface(void *env, mg_jobj *surface)
     if (!surface) return NULL;
     if (!MG_RUNTIME_OBJ(surface)) {
         /* A Surface a driver made carries its window (drivers/mg_unity.c); the caller owns a reference, as on Android. */
-        mg_nwindow *w = (mg_nwindow *)surface->native;
-        if (w) mg_nwindow_acquire(w);
-        return w;
+        return mg_egl_window_scope_acquire((mg_nwindow *)surface->native);
     }
     v.j = 0;
     if (!mg_dvm_get_field(surface, "meglerView", &v)) mg_dvm_clear_pending();

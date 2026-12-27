@@ -69,6 +69,80 @@ int main(int argc, char **argv)
 
     AuroraPickerHost picker;
     megler_system_host host = picker.host();
+    const QString installs = temporary.path() + QStringLiteral("/installs");
+    const QString runtime = temporary.path() + QStringLiteral("/appmanager/android-runtime");
+    const QString packageName = QStringLiteral("org.example.app");
+    const QString markerDir = temporary.path() + QLatin1Char('/') +
+        StandaloneDiagnosticRegistry::idForPackage(packageName).mid(29);
+    check(QDir().mkpath(installs) && QDir().mkpath(runtime) && QDir().mkpath(markerDir),
+          "uninstall test directories failed");
+    const auto writeText = [](const QString &path, const QByteArray &contents) {
+        QFile out(path);
+        return out.open(QIODevice::WriteOnly) && out.write(contents) == contents.size();
+    };
+    const QString marker = markerDir + QStringLiteral("/installed");
+    check(writeText(runtime + QStringLiteral("/.standalone-abi"), "2\n") &&
+          writeText(marker, "org.example.app\n"), "uninstall marker setup failed");
+    picker.setUninstallContext(temporary.path(), temporary.path(),
+                               QByteArray("1d8521d0b43315e104e30ed29c4a668343d6b3421438e21a3275139644b61e10"));
+    const QString resultPath = installs + QStringLiteral("/org.example.app.uninstall.txt");
+    const auto readResult = [&]() {
+        QFile input(resultPath);
+        return input.open(QIODevice::ReadOnly) ? input.readAll() : QByteArray();
+    };
+    const auto acknowledge = [&]() {
+        const QList<QByteArray> fields = readResult().split('\t');
+        return fields.size() == 3 && writeText(installs + QLatin1Char('/') +
+                                              QString::fromLatin1(fields[1]) + QStringLiteral(".ack"), "1");
+    };
+    int uninstallNotices = 0;
+    QString uninstallPackage;
+    QObject::connect(&picker, &AuroraPickerHost::showUninstallInstructions,
+                     [&](const QString &name) { uninstallPackage = name; ++uninstallNotices; });
+    check(host.uninstall_app && !host.uninstall_app(host.user, "org.example.app"),
+          "uninstall should not claim success without a UI");
+    QCoreApplication::processEvents();
+    check(uninstallNotices == 0, "uninstall notice shown without a UI");
+    picker.setUiReady(true);
+    check(!host.uninstall_app(host.user, "../invalid"), "invalid uninstall request accepted");
+    check(host.uninstall_app(host.user, "org.example.app"), "uninstall request rejected");
+    check(picker.hasPendingUninstall(), "uninstall request did not keep the host active");
+    QCoreApplication::processEvents();
+    check(uninstallNotices == 1 && uninstallPackage == QStringLiteral("org.example.app"),
+          "uninstall instructions not dispatched");
+    check(readResult().endsWith("\tpending") && QFile::remove(marker) &&
+          readResult().endsWith("\tpending"), "uninstall completed before closing the dialog");
+    check(!picker.completeUninstall(QStringLiteral("org.example.other")) &&
+          readResult().endsWith("\tpending"), "wrong dialog completed the request");
+    check(picker.completeUninstall(packageName) && readResult().endsWith("\tremoved"),
+          "confirmed removal not reported");
+    check(picker.hasPendingUninstall(), "result was released before acknowledgement");
+    check(!host.uninstall_app(host.user, "org.example.app"), "unacknowledged result overwritten");
+    check(acknowledge() && !picker.hasPendingUninstall() && writeText(marker, "org.example.app\n") &&
+          host.uninstall_app(host.user, "org.example.app"), "second uninstall request rejected");
+    QCoreApplication::processEvents();
+    check(picker.completeUninstall(packageName) && readResult().endsWith("\tdeclined"),
+          "remaining application not reported");
+    check(acknowledge() && QFile::remove(marker) &&
+          host.uninstall_app(host.user, "org.example.app"), "unknown-state request rejected");
+    QCoreApplication::processEvents();
+    check(picker.completeUninstall(packageName) && readResult().endsWith("\tunknown"),
+          "unverified prior installation reported as removed");
+    check(acknowledge() && writeText(marker, "org.example.app\n") &&
+          host.uninstall_app(host.user, "org.example.app"), "unavailable-state request rejected");
+    QCoreApplication::processEvents();
+    check(QFile::remove(runtime + QStringLiteral("/.standalone-abi")) &&
+          picker.completeUninstall(packageName) && readResult().endsWith("\tunknown"),
+          "unavailable status reported as removed");
+    check(acknowledge() && host.uninstall_app(host.user, "org.example.app"),
+          "request before UI close rejected");
+    const int noticesBeforeClose = uninstallNotices;
+    picker.setUiReady(false);
+    picker.setUiReady(true);
+    QCoreApplication::processEvents();
+    check(uninstallNotices == noticesBeforeClose && readResult().endsWith("\tfailed"),
+          "closed UI did not fail the pending request");
+    picker.setUiReady(false);
     check(host.permission && host.permission(host.user, "camera", false) == MEGLER_PERMISSION_GRANTED,
           "default permission changed");
     picker.setDeniedPermissions(QStringList() << QStringLiteral("camera"));

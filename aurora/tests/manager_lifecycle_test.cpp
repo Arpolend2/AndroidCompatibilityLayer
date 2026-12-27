@@ -1,4 +1,5 @@
 #include "../manager_lifecycle.h"
+#include "../cef_cookie_store.h"
 #include "../single_instance_lock.h"
 #include "../standalone_diagnostic_registry.h"
 #include "../standalone_microg_diagnostic.h"
@@ -177,10 +178,12 @@ void sendOpenFile(const QDBusConnection &bus, const QString &value)
 {
     QDBusMessage message = QDBusMessage::createMethodCall(
         QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
-        QStringLiteral("/ru/androidcompatibilitylayer/appmanager"),
-        QStringLiteral("ru.androidcompatibilitylayer.appmanager"), QStringLiteral("openFile"));
-    message << (QStringList() << value);
-    check(bus.send(message), "send openFile");
+        QStringLiteral("/ru/omp/RuntimeManager/IntentHandler1"),
+        QStringLiteral("ru.omp.RuntimeManager.IntentHandler1"), QStringLiteral("HandleIntent"));
+    QVariantMap params;
+    params.insert(QStringLiteral("uri"), value);
+    message << QStringLiteral("OpenURI") << params;
+    check(bus.send(message), "send OpenURI");
 }
 
 bool waitForOwner(const QDBusConnection &bus, bool expected)
@@ -329,7 +332,9 @@ int actualManager(const QString &binary, bool transition)
     QDBusMessage openClient = QDBusMessage::createMethodCall(
         QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
         QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
-        QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"), QStringLiteral("OpenClientChannel"));
+        QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
+        QStringLiteral("OpenClientChannelWithMetadata"));
+    openClient << QByteArray("{\"package\":\"org.example.app\"}");
     QDBusPendingReply<> clientUnavailable(waitFor(bus.asyncCall(openClient)));
     check(clientUnavailable.isError() && clientUnavailable.error().type() == QDBusError::NotSupported,
           "manager without a microG backend rejects identity channel requests");
@@ -435,37 +440,17 @@ int sharedMicrogWorkerIntegration(const QString &workerExecutable, const QString
         << QStringLiteral("--apps-dir=") + appsDirectory;
     QString error;
     check(lifecycle.start(true, &error), "start manager integration service before opt-in");
+    check(lifecycle.pauseSharedMicrogForVaultPreview(&error), "pause microG for vault preview");
+    check(lifecycle.requestGoogleAccount().contains(QStringLiteral("paused")),
+          "reject sign-in while microG is paused");
+    lifecycle.resumeSharedMicrogAfterVaultPreview();
     settings.setValue(QStringLiteral("googleServices/provider"), QStringLiteral("microg"));
     settings.sync();
     check(settings.status() == QSettings::NoError, "opt in to microG after manager startup");
     lifecycle.refreshSharedMicrogProvider();
     check(lifecycle.configureSharedMicrogWorker(
               QFileInfo(workerExecutable).absoluteFilePath(), workerArguments,
-              ManagerLifecycle::registryPackageResolver(identityDirectory),
-              [](const QString &apkPath, const QString &package, QString *metadataError) {
-                  if (metadataError) metadataError->clear();
-                  if (package != QLatin1String("example.client1")) {
-                      if (metadataError) *metadataError = QStringLiteral("unexpected package");
-                      return QByteArray();
-                  }
-                  if (apkPath == QLatin1String("/fixture/mismatch.apk"))
-                      return QByteArray("{\"package\":\"example.other\",\"activity\":\"\",\"label\":\"Other\","
-                                        "\"versionName\":\"1\",\"versionCode\":\"1\",\"activities\":{"
-                                        "\"package\":\"example.other\",\"activities\":[],\"certificates\":[\"3000\"]}}");
-                  if (apkPath == QLatin1String("/fixture/client-v2.apk"))
-                      return QByteArray("{\"package\":\"example.client1\",\"activity\":\"\",\"label\":\"Client v2\","
-                                        "\"versionName\":\"2.0\",\"versionCode\":\"2\",\"activities\":{"
-                                        "\"package\":\"example.client1\",\"activities\":[],\"certificates\":[\"3000\"]}}");
-                  if (apkPath == QLatin1String("/fixture/missing.apk")) {
-                      if (metadataError) *metadataError = QStringLiteral("APK unavailable");
-                      return QByteArray();
-                  }
-                  if (apkPath == QLatin1String("/fixture/oversize.apk"))
-                      return QByteArray(1024 * 1024 + 1, 'x');
-                  return QByteArray("{\"package\":\"example.client1\",\"activity\":\"\",\"label\":\"Client live\","
-                                    "\"versionName\":\"1.0\",\"versionCode\":\"1\",\"activities\":{"
-                                    "\"package\":\"example.client1\",\"activities\":[],\"certificates\":[\"3000\"]}}");
-              }, &error),
+              ManagerLifecycle::registryPackageResolver(identityDirectory), &error),
           "configure manager-derived resolver and production worker after opt-in");
 
     int stream = -1;
@@ -485,42 +470,52 @@ int sharedMicrogWorkerIntegration(const QString &workerExecutable, const QString
               identityReply.value().at(3).toInt() >= 50000,
               "resolve fixture caller through IdentifyByBusName and export registry");
 
-        QDBusMessage missingPath = QDBusMessage::createMethodCall(
+        QDBusMessage missingMetadata = QDBusMessage::createMethodCall(
             QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
-            QStringLiteral("OpenClientChannelWithApk"));
-        QDBusPendingReply<> rejectedMissingPath(waitFor(client.asyncCall(missingPath, 120000), 120000));
-        check(rejectedMissingPath.isError() &&
-              rejectedMissingPath.error().type() == QDBusError::InvalidArgs,
-              "reject a client APK request without a path");
+            QStringLiteral("OpenClientChannelWithMetadata"));
+        QDBusPendingReply<> rejectedMissingMetadata(waitFor(client.asyncCall(missingMetadata, 120000), 120000));
+        check(rejectedMissingMetadata.isError() &&
+              rejectedMissingMetadata.error().type() == QDBusError::InvalidArgs,
+              "reject a client request without metadata");
 
-        QDBusMessage missingApk = QDBusMessage::createMethodCall(
+        QDBusMessage oldMethod = QDBusMessage::createMethodCall(
+            QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
+            QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
+            QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
+            QStringLiteral("OpenClientChannel"));
+        QDBusPendingReply<> rejectedOldMethod(waitFor(client.asyncCall(oldMethod, 120000), 120000));
+        check(rejectedOldMethod.isError() && rejectedOldMethod.error().type() == QDBusError::UnknownMethod,
+              "reject metadata-free legacy client method");
+        QDBusMessage oldPathMethod = QDBusMessage::createMethodCall(
             QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
             QStringLiteral("OpenClientChannelWithApk"));
-        missingApk << QStringLiteral("/fixture/missing.apk");
-        QDBusPendingReply<> rejectedMissingApk(waitFor(client.asyncCall(missingApk, 120000), 120000));
-        check(rejectedMissingApk.isError() && rejectedMissingApk.error().type() == QDBusError::Failed,
-              "report a missing client APK instead of opening a metadata-free channel");
+        oldPathMethod << QStringLiteral("/fixture/client.apk");
+        QDBusPendingReply<> rejectedPathMethod(waitFor(client.asyncCall(oldPathMethod, 120000), 120000));
+        check(rejectedPathMethod.isError() && rejectedPathMethod.error().type() == QDBusError::UnknownMethod,
+              "reject path-based legacy client method");
 
         QDBusMessage oversize = QDBusMessage::createMethodCall(
             QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
-            QStringLiteral("OpenClientChannelWithApk"));
-        oversize << QStringLiteral("/fixture/oversize.apk");
+            QStringLiteral("OpenClientChannelWithMetadata"));
+        oversize << QByteArray(1024 * 1024 + 1, 'x');
         QDBusPendingReply<> rejectedOversize(waitFor(client.asyncCall(oversize, 120000), 120000));
-        check(rejectedOversize.isError() && rejectedOversize.error().type() == QDBusError::Failed,
+        check(rejectedOversize.isError() && rejectedOversize.error().type() == QDBusError::InvalidArgs,
               "reject oversized APK metadata before opening a worker channel");
 
         QDBusMessage mismatch = QDBusMessage::createMethodCall(
             QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
-            QStringLiteral("OpenClientChannelWithApk"));
-        mismatch << QStringLiteral("/fixture/mismatch.apk");
+            QStringLiteral("OpenClientChannelWithMetadata"));
+        mismatch << QByteArray("{\"package\":\"example.other\",\"activity\":\"\",\"label\":\"Other\","
+                               "\"versionName\":\"1\",\"versionCode\":\"1\",\"activities\":{"
+                               "\"package\":\"example.other\",\"activities\":[],\"certificates\":[\"3000\"]}}");
         QDBusPendingReply<QDBusUnixFileDescriptor, int, int, QString> rejectedMetadata(
             waitFor(client.asyncCall(mismatch, 120000), 120000));
         check(rejectedMetadata.isError() && rejectedMetadata.error().type() == QDBusError::Failed,
@@ -530,8 +525,10 @@ int sharedMicrogWorkerIntegration(const QString &workerExecutable, const QString
             QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
-            QStringLiteral("OpenClientChannelWithApk"));
-        open << QStringLiteral("/fixture/client.apk");
+            QStringLiteral("OpenClientChannelWithMetadata"));
+        open << QByteArray("{\"package\":\"example.client1\",\"activity\":\"\",\"label\":\"Client live\","
+                           "\"versionName\":\"1.0\",\"versionCode\":\"1\",\"activities\":{"
+                           "\"package\":\"example.client1\",\"activities\":[],\"certificates\":[\"3000\"]}}");
         const QDBusMessage opened = QDBusPendingCallWatcher(
             waitFor(client.asyncCall(open, 120000), 120000)).reply();
         const QList<QVariant> values = opened.arguments();
@@ -566,8 +563,10 @@ int sharedMicrogWorkerIntegration(const QString &workerExecutable, const QString
             QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
             QStringLiteral("/ru/androidcompatibilitylayer/appmanager/microg"),
             QStringLiteral("ru.androidcompatibilitylayer.appmanager.microg"),
-            QStringLiteral("OpenClientChannelWithApk"));
-        conflict << QStringLiteral("/fixture/client-v2.apk");
+            QStringLiteral("OpenClientChannelWithMetadata"));
+        conflict << QByteArray("{\"package\":\"example.client1\",\"activity\":\"\",\"label\":\"Client v2\","
+                               "\"versionName\":\"2.0\",\"versionCode\":\"2\",\"activities\":{"
+                               "\"package\":\"example.client1\",\"activities\":[],\"certificates\":[\"3000\"]}}");
         QDBusPendingReply<QDBusUnixFileDescriptor, int, int, QString> rejectedVersion(
             waitFor(secondClient.asyncCall(conflict, 120000), 120000));
         check(rejectedVersion.isError() && rejectedVersion.error().type() == QDBusError::Failed,
@@ -856,6 +855,30 @@ static bool fakeSendControl(int fd, quint32 type, quint64 channel)
            static_cast<ssize_t>(sizeof(packet));
 }
 
+static bool fakeSendProfileRequest(quint64 channel, quint32 id)
+{
+    const QByteArray payload("{\"action\":\"hasCookies\"}");
+    QByteArray packet(36 + payload.size(), '\0');
+    std::memcpy(packet.data(), "MGR1", 4);
+    fake32Write(packet.data() + 4, 22);
+    fake64Write(packet.data() + 8, channel);
+    fake32Write(packet.data() + 16, id);
+    fake32Write(packet.data() + 20, 12);
+    fake32Write(packet.data() + 24, 8 + payload.size());
+    fake64Write(packet.data() + 28, 1);
+    std::memcpy(packet.data() + 36, payload.constData(), payload.size());
+    return ::send(3, packet.constData(), packet.size(), MSG_NOSIGNAL) == packet.size();
+}
+
+static void fakeProfileHandler(const QJsonObject &,
+                               const std::function<void(const QJsonObject &)> &completion)
+{
+    QTimer::singleShot(0, [completion]() {
+        completion(QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("value"), true}});
+    });
+}
+
 static quint32 fake32Read(const char *data)
 {
     return (quint32(static_cast<unsigned char>(data[0])) << 24) |
@@ -864,14 +887,23 @@ static quint32 fake32Read(const char *data)
            quint32(static_cast<unsigned char>(data[3]));
 }
 
-static bool fakeSizedFrame(quint64 channel, quint64 sequence, quint32 width, quint32 height)
+static quint64 fake64Read(const char *data)
+{
+    quint64 value = 0;
+    for (int i = 0; i < 8; ++i)
+        value = (value << 8) | static_cast<unsigned char>(data[i]);
+    return value;
+}
+
+static bool fakeSizedFrame(quint64 channel, quint64 sequence, quint32 width, quint32 height,
+                           quint64 surfaceEpoch)
 {
     const quint32 total = width * height * 4;
-    QByteArray packet(56 + 60 * 1024, char(0xff));
+    QByteArray packet(64 + 60 * 1024, char(0xff));
     for (quint32 offset = 0; offset < total;) {
         const quint32 length = qMin(quint32(60 * 1024), total - offset);
         std::memcpy(packet.data(), "MGUI", 4);
-        fake32Write(packet.data() + 4, 2);
+        fake32Write(packet.data() + 4, 3);
         fake64Write(packet.data() + 8, channel);
         fake64Write(packet.data() + 16, sequence);
         fake32Write(packet.data() + 24, width);
@@ -881,8 +913,9 @@ static bool fakeSizedFrame(quint64 channel, quint64 sequence, quint32 width, qui
         fake32Write(packet.data() + 40, offset);
         fake32Write(packet.data() + 44, length);
         fake64Write(packet.data() + 48, 1);
-        if (::send(4, packet.constData(), 56 + length, MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(56 + length)) return false;
+        fake64Write(packet.data() + 56, surfaceEpoch);
+        if (::send(4, packet.constData(), 64 + length, MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(64 + length)) return false;
         offset += length;
     }
     return true;
@@ -891,6 +924,7 @@ static bool fakeSizedFrame(quint64 channel, quint64 sequence, quint32 width, qui
 int fakeMicrogQmlWorker()
 {
     const QString geometryLog = QString::fromLocal8Bit(qgetenv("ACL_MICROG_GEOMETRY_FILE"));
+    const QString profileLog = QString::fromLocal8Bit(qgetenv("ACL_MICROG_PROFILE_FILE"));
     quint64 sequence = 1;
     char ready[28] = {'M','G','R','1'};
     fake32Write(ready + 4, 1);
@@ -920,9 +954,9 @@ int fakeMicrogQmlWorker()
         for (int i = 0; i < 8; ++i)
             channel = (channel << 8) | static_cast<unsigned char>(packet[8 + i]);
         if (type == 2) {
-            char frame[56 + 16];
+            char frame[64 + 16];
             std::memcpy(frame, "MGUI", 4);
-            fake32Write(frame + 4, 2);
+            fake32Write(frame + 4, 3);
             fake64Write(frame + 8, channel);
             fake64Write(frame + 16, 1);
             fake32Write(frame + 24, 2);
@@ -932,12 +966,16 @@ int fakeMicrogQmlWorker()
             fake32Write(frame + 40, 0);
             fake32Write(frame + 44, 16);
             fake64Write(frame + 48, 1);
+            fake64Write(frame + 56, 0);
             for (int i = 0; i < 16; ++i)
-                frame[56 + i] = static_cast<char>(i + 1);
+                frame[64 + i] = static_cast<char>(i + 1);
             if (::send(4, frame, sizeof(frame), MSG_NOSIGNAL) !=
                 static_cast<ssize_t>(sizeof(frame))) return 3;
             if (!fakeSendControl(3, 8, channel)) return 4;
             if (!fakeSendControl(3, 5, channel)) return 5;
+            if (!profileLog.isEmpty() &&
+                (!fakeSendProfileRequest(channel, 91) || !fakeSendProfileRequest(channel, 92)))
+                return 8;
             continue;
         }
         if (type == 4) {
@@ -948,12 +986,18 @@ int fakeMicrogQmlWorker()
             fakeSendControl(3, 5, channel);
             continue;
         }
-        if (!geometryLog.isEmpty() && type == 21 && count == 44) {
+        if (!profileLog.isEmpty() && type == 27 && count > 36) {
+            if (fake64Read(packet + 28) != 1) return 9;
+            append(profileLog, QByteArray::number(fake32Read(packet + 16)) + ' ' +
+                   QByteArray(packet + 36, count - 36) + '\n');
+            continue;
+        }
+        if (!geometryLog.isEmpty() && type == 21 && count == 52) {
             if (fake32Read(packet + 28) != 0 || fake32Read(packet + 32) != 1) return 6;
             const quint32 width = fake32Read(packet + 16), height = fake32Read(packet + 20);
             if (!width || width > 2048 || !height || height > 2048) return 6;
             if (qgetenv("ACL_MICROG_SKIP_RESIZE_FRAME").isEmpty() &&
-                !fakeSizedFrame(channel, ++sequence, width, height)) return 7;
+                !fakeSizedFrame(channel, ++sequence, width, height, fake64Read(packet + 44))) return 7;
             continue;
         }
         if (!geometryLog.isEmpty() && type == 12 && count == 44) {
@@ -992,8 +1036,9 @@ int managerMicrogQmlClient(int argc, char **argv)
 
 int managerMicrogQmlFrameFixture(int argc, char **argv)
 {
+    const bool profile = argc == 2 && QByteArray(argv[1]) == "--manager-microg-profile-fixture";
     const bool matching = argc == 2 && QByteArray(argv[1]) == "--manager-microg-matching-frame-fixture";
-    const bool geometry = matching || (argc == 2 && QByteArray(argv[1]) == "--manager-microg-geometry-fixture");
+    const bool geometry = profile || matching || (argc == 2 && QByteArray(argv[1]) == "--manager-microg-geometry-fixture");
     qputenv("QT_QPA_PLATFORM", "minimal");
     QGuiApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("ru.androidcompatibilitylayer"));
@@ -1002,7 +1047,9 @@ int managerMicrogQmlFrameFixture(int argc, char **argv)
     QTemporaryDir directory;
     if (!directory.isValid()) return 10;
     const QString geometryLog = QDir(directory.path()).filePath(QStringLiteral("geometry-events"));
+    const QString profileLog = QDir(directory.path()).filePath(QStringLiteral("profile-events"));
     if (geometry) qputenv("ACL_MICROG_GEOMETRY_FILE", geometryLog.toLocal8Bit());
+    if (profile) qputenv("ACL_MICROG_PROFILE_FILE", profileLog.toLocal8Bit());
     if (matching) qputenv("ACL_MICROG_SKIP_RESIZE_FRAME", "1");
     qputenv("XDG_CONFIG_HOME", directory.path().toLocal8Bit());
     qputenv("XDG_DATA_HOME", directory.path().toLocal8Bit());
@@ -1021,6 +1068,20 @@ int managerMicrogQmlFrameFixture(int argc, char **argv)
         !bus.registerService(QStringLiteral("ru.omp.am"))) return 12;
 
     ManagerLifecycle lifecycle([]() { return true; });
+    bool profileRequestAccepted = false, profileFallbackAccepted = false;
+    if (profile) {
+        nativeWebViewProfileHandler() = fakeProfileHandler;
+        QObject::connect(&lifecycle, &ManagerLifecycle::authenticationWebViewRequest,
+                         &lifecycle, [&](quint64, quint64, int operation, int id, const QString &payload) {
+            if (operation != 12) return;
+            if (id == 91) profileRequestAccepted = lifecycle.nativeWebViewProfileRequest(id, payload);
+            if (id == 92) {
+                profileFallbackAccepted = !lifecycle.nativeWebViewProfileRequest(id, QStringLiteral("invalid")) &&
+                        lifecycle.nativeWebViewProfileResult(id, QStringLiteral("{\"ok\":false}")) &&
+                        !lifecycle.nativeWebViewProfileResult(id, QStringLiteral("{\"ok\":false}"));
+            }
+        });
+    }
     QString error;
     if (!lifecycle.start(true, &error)) {
         std::fprintf(stderr, "manager start failed: %s\n", qPrintable(error));
@@ -1113,7 +1174,26 @@ int managerMicrogQmlFrameFixture(int argc, char **argv)
         delete rootPointer.data();
         return 20;
     }
-    if (matching) {
+    if (profile) {
+        QElapsedTimer timer;
+        timer.start();
+        QByteArray events;
+        do {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            events = read(profileLog);
+            if (events.count('\n') >= 2) break;
+            QThread::msleep(1);
+        } while (timer.elapsed() < 5000);
+        if (!profileRequestAccepted || !profileFallbackAccepted ||
+            !events.contains("91 {\"ok\":true,\"value\":true}\n") ||
+            !events.contains("92 {\"ok\":false}\n") ||
+            lifecycle.nativeWebViewProfileResult(93, QStringLiteral("{\"ok\":true}"))) return 36;
+        nativeWebViewProfileHandler() = nullptr;
+        client.write("x\n");
+        client.closeWriteChannel();
+        if (!client.waitForFinished(5000) || client.exitCode() != 0) return 37;
+        std::puts("Manager profile request IDs and replies passed");
+    } else if (matching) {
         if (lifecycle.authenticationFrame().size() != QSize(2, 2)) return 28;
         client.write("x\n");
         client.closeWriteChannel();
@@ -1171,6 +1251,39 @@ int managerMicrogQmlFrameFixture(int argc, char **argv)
         } while (timer.elapsed() < 3000);
         if (events != "0 240 400\n2 240 400\n0 400 240\n2 400 240\n0 400 150\n2 400 150\n")
             return 26;
+        SharedMicrogAuthSurface *surface = qobject_cast<SharedMicrogAuthSurface *>(authSurface);
+        if (!surface) return 30;
+        surface->setPageOrientation(Qt::PortraitOrientation);
+        surface->setPageOrientation(Qt::InvertedPortraitOrientation);
+        if (!surface->orientationFramePending()) return 31;
+        QElapsedTimer orientationTimer;
+        orientationTimer.start();
+        while (lifecycle.authenticationFrameSurfaceEpoch() != lifecycle.authenticationOrientationEpoch() &&
+               orientationTimer.elapsed() < 5000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+        }
+        const quint64 firstEpoch = lifecycle.authenticationOrientationEpoch();
+        if (!firstEpoch || lifecycle.authenticationFrameSurfaceEpoch() != firstEpoch ||
+            !surface->orientationFramePending()) return 32;
+        QMetaObject::invokeMethod(&window, "beforeSynchronizing", Qt::DirectConnection);
+        QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection);
+        surface->setPageOrientation(Qt::PortraitOrientation);
+        QCoreApplication::processEvents();
+        if (!surface->orientationFramePending() ||
+            lifecycle.authenticationOrientationEpoch() == firstEpoch) return 33;
+        orientationTimer.restart();
+        while (lifecycle.authenticationFrameSurfaceEpoch() != lifecycle.authenticationOrientationEpoch() &&
+               orientationTimer.elapsed() < 5000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+        }
+        if (lifecycle.authenticationFrameSurfaceEpoch() != lifecycle.authenticationOrientationEpoch())
+            return 34;
+        QMetaObject::invokeMethod(&window, "beforeSynchronizing", Qt::DirectConnection);
+        QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection);
+        QCoreApplication::processEvents();
+        if (surface->orientationFramePending()) return 35;
         client.write("x\n");
         client.closeWriteChannel();
         if (!client.waitForFinished(5000) || client.exitCode() != 0) return 27;
@@ -1194,6 +1307,8 @@ int main(int argc, char **argv)
     if (argc == 2 && QByteArray(argv[1]) == "--manager-microg-geometry-fixture")
         return managerMicrogQmlFrameFixture(argc, argv);
     if (argc == 2 && QByteArray(argv[1]) == "--manager-microg-matching-frame-fixture")
+        return managerMicrogQmlFrameFixture(argc, argv);
+    if (argc == 2 && QByteArray(argv[1]) == "--manager-microg-profile-fixture")
         return managerMicrogQmlFrameFixture(argc, argv);
     QCoreApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("ru.androidcompatibilitylayer"));
@@ -1307,10 +1422,24 @@ int main(int argc, char **argv)
               "save exported mapping");
         check(StandaloneDiagnosticRegistry::save(root, rpm, QStringLiteral("org.example.app")),
               "repeat cached export");
+        const QString versionedRpm = directory.path() + QLatin1Char('/') + id +
+                                     QStringLiteral("-2.4.0-42.x86_64.rpm");
+        QFile versionedFixture(versionedRpm);
+        check(versionedFixture.open(QIODevice::WriteOnly), "create versioned RPM fixture");
+        versionedFixture.close();
+        check(StandaloneDiagnosticRegistry::save(root, versionedRpm, QStringLiteral("org.example.app")),
+              "register versioned exported RPM");
+        check(StandaloneDiagnosticRegistry::reserve(root, id, QStringLiteral("org.example.app")) &&
+              !StandaloneDiagnosticRegistry::reserve(root, id, QStringLiteral("org.example.other")),
+              "reserve stable identity and reject collisions before export");
         check(!StandaloneDiagnosticRegistry::save(root, rpm, QStringLiteral("org.example.other")),
               "reject conflicting mapping");
         check(StandaloneDiagnosticRegistry::lookup(root, id) == QLatin1String("org.example.app") &&
               StandaloneDiagnosticRegistry::lookup(root, second).isEmpty(), "lookup exact exported ID");
+        check(StandaloneDiagnosticRegistry::reserve(root, second, QStringLiteral("org.example.second")) &&
+              StandaloneDiagnosticRegistry::lookup(root, second).isEmpty() &&
+              !StandaloneDiagnosticRegistry::reserve(root, second, QStringLiteral("org.example.other")),
+              "reservation does not grant exported-app identity and rejects conflicts");
         const QString armId = QStringLiteral("ru.androidcompatibilitylayer.Android2123456789abcdef01234567");
         const QString armRpm = directory.path() + QLatin1Char('/') + armId + QStringLiteral("-1.0.0-1.armv7hl.rpm");
         QFile armFixture(armRpm);

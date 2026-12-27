@@ -1,9 +1,15 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Nemo.KeepAlive 1.2
 import AndroidCompatibilityLayer.Preview 1.0
 
 Page {
     id: page
+    DisplayBlanking {
+        objectName: "androidDisplayBlanking"
+        preventBlanking: Qt.application.active && page.status === PageStatus.Active &&
+                         !!page.player && page.player.screenAwakeRequested
+    }
     property var player
     property var stack
     property bool storeMode: false
@@ -90,6 +96,7 @@ Page {
             }
         }
     }
+    OrientationFrameCover { player: page.player }
     Loader {
         objectName: "embeddedSplashLoader"
         anchors.fill: parent
@@ -101,7 +108,6 @@ Page {
                                      ? "icons/cover-aurora-store-light.svg"
                                      : "icons/cover-aurora-store-dark.svg")
                     : ""
-                statusText: page.player && page.player.showStatus ? page.player.status : ""
             }
         }
     }

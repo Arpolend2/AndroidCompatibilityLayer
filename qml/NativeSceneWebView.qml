@@ -7,6 +7,8 @@ WebView {
     property int requestId: 0
     property Item parking
     property var eventHost: null
+    readonly property bool directPresentation: parking !== null && parking.directTouchInput
+    property bool renderRequested: false
     property var pressed: ({})
     property bool startupPending: false
     property string startupUserAgent: ""
@@ -17,6 +19,7 @@ WebView {
     property string appNavigation: ""
     property bool finding: false
     property bool posting: false
+    property string pendingFragmentUrl: ""
     property int traceBudget: 400
     property int clickWatchStep: 0
     property bool thirdPartyCookiePolicyReported: false
@@ -37,7 +40,15 @@ WebView {
         onThirdPartyCookiesAllowedChanged: browser.enforceThirdPartyCookiePolicy()
     }
     anchors.fill: parent
-    dpr: parent && parent !== parking && parent.browserDpr ? parent.browserDpr : 1
+    // The sign-in page has no scene marker to keep detached Android WebViews offscreen.
+    visible: !directPresentation || (parent !== null && parent !== parking && renderRequested)
+    Binding {
+        target: browser
+        property: "dpr"
+        when: !browser.directPresentation
+        value: browser.parent && browser.parent !== browser.parking && browser.parent.browserDpr
+               ? browser.parent.browserDpr : 1
+    }
     renderRect: Qt.rect(0, 0, width, height)
 
     Timer {
@@ -47,13 +58,23 @@ WebView {
         onTriggered: browser.parking.startBrowser(browser.requestId)
     }
 
-    // PreviewSurface gives Android first hit-test, including views drawn above this one.
-    TouchInput { enabled: true; visible: false }
-    KeyboardInput { enabled: true }
+    // PreviewSurface gives Android first hit-test; the separate sign-in page has no PreviewSurface.
+    TouchInput {
+        objectName: "nativeWebViewTouchInput"
+        enabled: true
+        visible: browser.directPresentation
+    }
+    KeyboardInput {
+        objectName: "nativeWebViewKeyboardInput"
+        // The SDK's hideKeyboard handler hides the global panel even without focus.
+        parent: !browser.directPresentation || browser.visible ? browser : null
+        enabled: true
+    }
     Connections {
         target: browser.eventHost && typeof browser.eventHost.nativeWebViewInputSourceFor === "function"
                 ? browser.eventHost.nativeWebViewInputSourceFor(browser.requestId) : null
-        onShowKeyboard: browser.eventHost.nativeWebViewInputState(browser.requestId, true)
+        onShowKeyboard: if (!browser.directPresentation || browser.visible)
+            browser.eventHost.nativeWebViewInputState(browser.requestId, true)
         onHideKeyboard: browser.eventHost.nativeWebViewInputState(browser.requestId, false)
         onKeyboardTextChanged: browser.eventHost.nativeWebViewInputRefresh(browser.requestId)
         onKeyboardCursorPositionChanged: browser.eventHost.nativeWebViewInputRefresh(browser.requestId)
@@ -98,7 +119,7 @@ WebView {
     }
     JavaScriptHandler {
         function invokeAndroidBridge(data) {
-            return browser.dispatchJavascriptInterface(data)
+            return JSON.stringify(browser.dispatchJavascriptInterface(data))
         }
         function observePageDiagnostic(data) {
             var event
@@ -119,6 +140,16 @@ WebView {
             case "click":
                 console.info("Native WebView: trusted page click observed")
                 browser.startClickWatch()
+                break
+            case "fragment-navigation":
+                if (typeof event.oldUrl !== "string" || typeof event.newUrl !== "string" ||
+                        event.oldUrl === event.newUrl ||
+                        event.oldUrl.split("#")[0] !== event.newUrl.split("#")[0] || browser.posting)
+                    return
+                if (event.newUrl === String(browser.url))
+                    browser.reportFragmentNavigation(event.newUrl)
+                else if (event.oldUrl === String(browser.url))
+                    browser.pendingFragmentUrl = event.newUrl
                 break
             case "trace":
                 browser.trace(event.text)
@@ -332,6 +363,10 @@ WebView {
         failSession()
     }
 
+    function reportFragmentNavigation(address) {
+        report("loadFinished", {url: address, statusCode: 0, back: canGoBack(), forward: canGoForward()})
+    }
+
     function handleDownload(item) {
         if (!eventHost || !item || !parking || typeof parking.downloadTarget !== "function" ||
                 parking.downloadTarget() !== browser) return
@@ -438,6 +473,8 @@ WebView {
         "trace('csp '+clip(e.violatedDirective,40)+' blocked='+(/^[a-z]+:/i.test(b)?san(b):clip(b,24))+' disposition='+e.disposition);},true);",
         "window.addEventListener('beforeunload',function(){trace('beforeunload');},true);",
         "window.addEventListener('pagehide',function(e){trace('pagehide persisted='+(e.persisted?1:0));},true);",
+        "window.addEventListener('hashchange',function(e){if(e.isTrusted)send({type:'fragment-navigation',",
+        "oldUrl:e.oldURL,newUrl:e.newURL});},true);",
         "document.addEventListener('visibilitychange',function(){trace('visibility '+document.visibilityState);},true);",
         "window.addEventListener('submit',function(e){var f=e.target,s=e.submitter;",
         "var m=s&&s.hasAttribute&&s.hasAttribute('formmethod')?s.formMethod:f.method;",
@@ -586,7 +623,8 @@ WebView {
                 source += "Object.defineProperty(bridge," + methodLiteral + ",{enumerable:true,value:function(){"
                         + "var call=JSON.parse(" + JSON.stringify(request) + ");"
                         + "call.args=Array.prototype.slice.call(arguments);"
-                        + "var result=executeNative('invokeAndroidBridge',JSON.stringify(call));"
+                        + "var result;try{result=JSON.parse(executeNative('invokeAndroidBridge',JSON.stringify(call)));}"
+                        + "catch(error){throw new Error('Android WebView interface response invalid');}"
                         + "if(!result||!result.ok)throw new Error('Android WebView interface call failed');"
                         + "return result.value;}});"
             }
@@ -710,8 +748,12 @@ WebView {
         case "forward": posting = false; goForward(); break
         case "reload": posting = false; appNavigation = url; reload(); break
         case "stop": posting = false; stopLoad(); break
-        case "pause": stopRender(); break
-        case "resume": startRender(); break
+        case "pause": renderRequested = false; stopRender(); break
+        case "resume":
+            renderRequested = true
+            startRender()
+            if (directPresentation) console.info("Native WebView: sign-in browser resumed")
+            break
         case "input":
             if (!eventHost || typeof eventHost.nativeWebViewInput !== "function") return false
             if (!eventHost.nativeWebViewInput(requestId, command))
@@ -839,12 +881,18 @@ WebView {
     onUrlChanged: {
         console.info("Native WebView: diag url changed " + safeUrl(url))
         if (!postingEvent()) report("urlChanged", {url: url, back: canGoBack(), forward: canGoForward()})
+        if (pendingFragmentUrl) {
+            var pending = pendingFragmentUrl
+            pendingFragmentUrl = ""
+            if (pending === String(url) && !posting) reportFragmentNavigation(pending)
+        }
     }
     onTitleChanged: if (!postingEvent()) report("titleChanged", {title: title})
     onLoadingChanged: console.info("Native WebView: diag loading=" + (loading ? 1 : 0))
     onDocumentAvailable: console.info("Native WebView: diag document available " + safeUrl(url))
     onLoadStart: {
         appNavigation = ""
+        pendingFragmentUrl = ""
         traceBudget = 400
         console.info("Native WebView: main document load started")
         console.info("Native WebView: diag load start " + safeUrl(url) + " userAgent=" + String(userAgent || "default"))
@@ -862,6 +910,7 @@ WebView {
     }
     onLoadError: {
         posting = false
+        pendingFragmentUrl = ""
         console.warn("Native WebView: main document load failed " + errorCode)
         console.warn("Native WebView: diag load error " + safeUrl(url) + " code=" + errorCode)
         report("loadError", {url: url, code: errorCode})

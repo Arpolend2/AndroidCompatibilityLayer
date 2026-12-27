@@ -35,14 +35,7 @@ int main(int argc, char **argv)
     }
 
     QDBusConnection bus = QDBusConnection::sessionBus();
-    QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
-        QStringLiteral("/ru/androidcompatibilitylayer/appmanager"), QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
-        QStringLiteral("openFile"));
-    call << (QStringList() << QStringLiteral("file:///home/user/My%20app.apk"));
-    if (!bus.send(call)) return 1;
-    timeout.start(5000);
-    if (path.isEmpty() && rejection.isEmpty()) loop.exec();
-    timeout.stop();
+    if (!receiver.submit(QStringList() << QStringLiteral("file:///home/user/My%20app.apk"))) return 1;
     if (path != QLatin1String("/home/user/My app.apk") || !rejection.isEmpty()) return 1;
 
     QDBusMessage introspect = QDBusMessage::createMethodCall(QStringLiteral("ru.androidcompatibilitylayer.appmanager"),
@@ -92,7 +85,7 @@ int main(int argc, char **argv)
     }
 
     path.clear();
-    receiver.openFile(QStringList() << QStringLiteral("file:///home/user/a.XAPK"));
+    receiver.submit(QStringList() << QStringLiteral("file:///home/user/a.XAPK"));
     if (path != QLatin1String("/home/user/a.XAPK") || !rejection.isEmpty()) return 1;
     const QByteArray xapkFingerprint(64, 'a');
     const QString xapkResult = QStringLiteral("claimed_0123456789abcdef0123456789abcdef.xapk");
@@ -105,8 +98,8 @@ int main(int argc, char **argv)
     receiver.submit(QStringList() << QStringLiteral("file:///home/user/b.apks"));
     if (path != QLatin1String("/home/user/b.apks") || !rejection.isEmpty()) return 1;
     path.clear();
-    receiver.openFile(QStringList() << QStringLiteral("file:///home/user/a.apk")
-                                    << QStringLiteral("file:///home/user/b.apk"));
+    receiver.submit(QStringList() << QStringLiteral("file:///home/user/a.apk")
+                                  << QStringLiteral("file:///home/user/b.apk"));
     if (!path.isEmpty() || rejection.isEmpty()) return 1;
     std::puts("External APK D-Bus receiver OK");
     return 0;

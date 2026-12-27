@@ -334,7 +334,7 @@ int main(int argc, char **argv)
                 return true;
             }, packageResolver);
         providerObject = &object;
-        object.setAndroidRoot(temporary.path());
+        object.setSharedRoot(temporary.path());
         check(object.start(&error), "register provider object");
         check(!object.start(&error) && !error.isEmpty(), "reject duplicate object registration");
         {

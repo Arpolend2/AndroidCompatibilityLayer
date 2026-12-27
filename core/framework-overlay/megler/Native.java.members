@@ -95,6 +95,16 @@
         }
     }
     private static native void activityFrameStepNative(int generation, int transition);
+    private static volatile boolean sBackNavigationRootBridgeAvailable = true;
+    public static void backNavigationRoot(int state) {
+        if (!sBackNavigationRootBridgeAvailable) return;
+        try { backNavigationRootNative(state); }
+        catch (UnsatisfiedLinkError e) {
+            sBackNavigationRootBridgeAvailable = false;
+            android.util.Log.w("Megler", "Back navigation root reporting is unavailable.", e);
+        }
+    }
+    private static native void backNavigationRootNative(int state);
     /**
      * The app's main thread begins to run the app (megler.AppRunner.run, first): the Java driver's sampler watches it from now
      * on, where its time goes and what it waits on (core/src/drivers/mg_java.c, hot_main), not only from its first frame.

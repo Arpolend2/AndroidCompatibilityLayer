@@ -12,7 +12,8 @@ struct PreviewViewport
     int density;
 };
 
-inline PreviewViewport previewViewport(qreal width, qreal height, qreal pixelRatio, int cap = 0)
+inline PreviewViewport previewViewport(qreal width, qreal height, qreal pixelRatio, int cap = 0,
+                                       int displayDensity = 0)
 {
     int w = qMax(1, qRound(width * pixelRatio));
     int h = qMax(1, qRound(height * pixelRatio));
@@ -23,7 +24,14 @@ inline PreviewViewport previewViewport(qreal width, qreal height, qreal pixelRat
         h = qMax(1, qRound(h * factor));
     }
     const qreal scale = qMin(qreal(qMin(w, h)) / 480, qreal(qMax(w, h)) / 800);
-    return {QSize(w, h), qMax(1, qRound(160 * scale))};
+    return {QSize(w, h), displayDensity > 0 ? displayDensity : qMax(1, qRound(160 * scale))};
+}
+
+inline PreviewViewport authenticationViewport(qreal width, qreal visibleHeight, qreal keyboardInset,
+                                               qreal pixelRatio)
+{
+    // Keep Android's display configuration independent of the IME's visible area.
+    return previewViewport(width, visibleHeight + keyboardInset, pixelRatio, 2048);
 }
 
 inline QRectF previewSceneTarget(qreal surfaceWidth, qreal surfaceHeight, int sceneWidth, int sceneHeight)

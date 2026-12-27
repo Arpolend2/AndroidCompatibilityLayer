@@ -22,8 +22,8 @@ SDK. `AURORA_HOST_TOOLS` is the directory containing runnable **host** `moc`,
 Qt and runtime-manager libraries are checked for the selected ELF ABI;
 metadata selecting host `libcef.so` is rejected rather than rewritten.
 
-By default, the IDE and these recipes select `aurora/android-runtime` for
-ARM64 and `build/android9/root-armeabi-v7a` for ARMv7. CMake's `ANDROID_ROOT`
+By default, the IDE and these recipes select `aurora/android-runtime`
+for ARM64 and `build/android9/root` for ARMv7. CMake's `ANDROID_ROOT`
 cache entry is empty by default, so the default follows the target architecture;
 an explicit non-empty path overrides it. Clear an old cached `ANDROID_ROOT`
 value in IDE build settings if it was set by an earlier configuration.
@@ -85,6 +85,57 @@ source trees, compiler and SDK inputs and scripts, and verified before reuse.
 The framework DEX in the prepared Aurora runtime must still be updated from
 the build output before packaging when Java sources change.
 
+### Native compiler cache
+
+When `ccache` is available on the build host's `PATH`, CMake uses it for C
+and C++ compilation unless a compiler launcher was explicitly configured.
+The existing SQLite cache remains separate and takes precedence for its
+translation unit. If `ccache` is unavailable, CMake reports that compilation
+will proceed without it. A changed compiler, flags or inputs can require a
+rebuild; for example, removing the ICU 68 compiler definition correctly
+invalidated the SQLite cache.
+
+The Build Tools image does not include `ccache`. On this Windows host, the
+verified upstream x86-64 static release is installed under
+`.prebuilt-cache/tools/ccache-4.14.4/ccache-4.14.4-linux-x86_64-musl-static`.
+For Docker builds mounting the checkout at `/src`, add that directory to
+`PATH` inside the container and set `CCACHE_DIR=/src/.prebuilt-cache/ccache`.
+Both the tool and its cache then persist outside the disposable container.
+Configure again after changing the launcher. Inspect hits and misses with
+`ccache --show-stats`; do not rely on the presence of the directory as proof
+that a build used the cache.
+
+On Windows, `powershell -File tools\aurora\build-rpm-cached.ps1` provides
+an ARM64 RPM build with those settings and six parallel jobs. This is a
+conservative choice, not a measured optimum. It locks its dedicated build directory,
+refuses to overwrite a leftover `RPMS` or `installroot`, and moves each
+successfully built unsigned RPM into a separate results directory. It checks
+package identity, not its signature or validator result. Build the Native
+Store helper APK with Gradle first when its inputs change; the script refuses
+to use an APK older than those inputs. The SDK image and the tool above must
+already be present. To restore the pinned tool, download
+the upstream ccache 4.14.4 Linux x86-64 musl-static archive, verify its SHA-256
+`fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b`,
+and unpack it into `.prebuilt-cache/tools/ccache-4.14.4`.
+
+An existing CMake build directory may be reused with the same source mount
+paths, SDK, target architecture and build configuration. Do not run builds
+concurrently in the same directory; use an exclusive lock or separate
+directories. **`apptool build` deletes `RPMS` in its working directory even
+when invoked with `--configure`.** Preserve previous packages outside that
+directory before invoking it. RPM installation staging must also be fresh;
+do not package an old or merged staging tree. These constraints do not replace
+signing, content checks or validation of a resulting RPM.
+
+## Prepare the Android runtime for Aurora
+
+Supply a complete Android 9 root for the target ABI. It must include the
+original guest ICU 60 libraries in `lib` and `usr/icu/icudt60l.dat`. The ARM64
+root is `aurora/android-runtime`. To produce the ARMv7 root, use the standard
+`tools/android9-natives.sh armeabi-v7a` and `tools/dvm-android-root.sh` flow with
+the Android 9 and NDK inputs documented in those scripts. Pass `ANDROID_ROOT`
+only to select another complete root for the same ABI.
+
 ## ARMv7 status
 
 The SDK must actually contain ARM hard-float Qt, Aurora WebView and CEF.
@@ -92,12 +143,9 @@ Their presence alone does not establish a working ARMv7 application: the
 checked-in Android runtime is ARM64 and **must not** be reused. With it, ARMv7
 configuration fails explicitly before compilation or installation.
 
-Provide a complete Android 9 `armeabi-v7a` runtime, including the matching
-native libcore/crypto/ICU libraries and framework data. The existing
-`tools/android9-natives.sh armeabi-v7a` describes how to build its native part,
-but that output alone is not a complete runtime. A locally prepared complete
-root at `build/android9/root-armeabi-v7a` has passed the SDK/runtime checks,
-full ARMv7 cross build, and stock CMake installation:
+Provide a complete Android 9 `armeabi-v7a` base root, including matching
+native libcore/crypto libraries and framework data, and prepare it for Aurora
+as above before running the ARMv7 build or staging checks:
 
 ```sh
 bash tools/aurora/armv7hl/build.sh check

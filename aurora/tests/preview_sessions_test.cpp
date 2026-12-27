@@ -258,8 +258,8 @@ int main(int argc, char **argv)
           activationInstances.size() == 3 &&
           activationInstances.value(QStringLiteral("first")) != activationInstances.value(QStringLiteral("second")),
           "all children finished and independent activations were reported");
-    check(installed && QFile::exists(store + QStringLiteral("/org.example.first/base.apk")) &&
-          !QFile::exists(store + QStringLiteral("/org.example.second/base.apk")), "only approved app installed");
+    check(installed && QFile::exists(store + QStringLiteral("/org.example.first/active/base.apk")) &&
+          !QFile::exists(store + QStringLiteral("/org.example.second/active/base.apk")), "only approved app installed");
     check(logs.value(QStringLiteral("first")).contains(QStringLiteral("first")) &&
           !logs.value(QStringLiteral("first")).contains(QStringLiteral("second")) &&
           logs.value(QStringLiteral("second")).contains(QStringLiteral("second")), "separate logs");

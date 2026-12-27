@@ -10,6 +10,7 @@ Item {
     property var events: []
     property int lost: 0
     property var bridgeCalls: []
+    property string bridgeResponse: '{"ok":true,"value":"bridge-result"}'
     property bool allowGpu: true
     property bool rejectResult: false
     property real browserDpr: 2
@@ -37,7 +38,7 @@ Item {
         bridgeCalls.push([id, payload])
         var call = JSON.parse(payload)
         if (call.kind === "navigation") return JSON.stringify({ok: true, value: call.url === "test:auth"})
-        return '{"ok":true,"value":"bridge-result"}'
+        return bridgeResponse
     }
     function nativeWebViewInput(id, command) { inputRequests.push([id, command]); return true }
     function nativeWebViewTouch(id, phase, pointer, x, y) {
@@ -63,7 +64,16 @@ Item {
         return true
     }
     function check(ok, reason) { if (!ok) throw new Error(reason) }
+    function browserExtension(browser, name) {
+        for (var i = 0; i < browser.children.length; ++i)
+            if (browser.children[i].objectName === name) return browser.children[i]
+        return null
+    }
+    function touchInput(browser) { return browserExtension(browser, "nativeWebViewTouchInput") }
+    function keyboardInput(browser) { return browserExtension(browser, "nativeWebViewKeyboardInput") }
     Production.AndroidWebViewHost { id: bridge; host: test }
+    Production.AndroidWebViewHost { id: signInBridge; host: test; directTouchInput: true }
+    SDK.WebView { id: standardWebView }
     Timer {
         interval: 1
         running: true
@@ -81,6 +91,7 @@ Item {
                 check(a.lastInjectedScript.indexOf("observePageDiagnostic") >= 0 &&
                       a.lastInjectedScript.indexOf("unhandledrejection") >= 0 &&
                       a.lastInjectedScript.indexOf("navigation.addEventListener('navigate'") >= 0 &&
+                      a.lastInjectedScript.indexOf("window.addEventListener('hashchange'") >= 0 &&
                       a.lastInjectedScript.indexOf("XMLHttpRequest.prototype.send") >= 0,
                       "page interaction diagnostics missing")
                 bridge.receive(10, 41, '{"action":"loadUrl","url":"https://example.test/first"}')
@@ -108,9 +119,40 @@ Item {
                         nativeHandler = a.children[childIndex]
                 check(nativeHandler, "JavaScriptHandler extension missing")
                 var bridgeReply = nativeHandler.invokeAndroidBridge('{"sessionId":41}')
-                check(bridgeReply.ok && bridgeReply.value === "bridge-result" &&
+                check(typeof bridgeReply === "string" && JSON.parse(bridgeReply).ok &&
+                      JSON.parse(bridgeReply).value === "bridge-result" &&
                       bridgeCalls.length === 1 && bridgeCalls[0][0] === 41,
                       "JavaScriptHandler did not synchronously call the Android bridge")
+                check(!JSON.parse(nativeHandler.invokeAndroidBridge('{"sessionId":42}')).ok &&
+                      bridgeCalls.length === 1, "bridge accepted another session")
+                var start = a.interfaceScript.indexOf("var bridge=Object.create(null);")
+                check(start >= 0, "interface script missing")
+                var install = new Function("window", "executeNative",
+                                           a.interfaceScript.slice(start, -5))
+                var page = {}
+                install(page, function(name, data) {
+                    check(name === "invokeAndroidBridge", "wrong native bridge method")
+                    return nativeHandler.invokeAndroidBridge(data)
+                })
+                check(page.testBridge.ping("argument") === "bridge-result" &&
+                      JSON.parse(bridgeCalls[bridgeCalls.length - 1][1]).args[0] === "argument",
+                      "page could not decode the bridge response")
+                bridgeResponse = '{"ok":true,"value":null}'
+                check(page.testBridge.ping() === null, "null bridge result changed")
+                bridgeResponse = '{"ok":false}'
+                var rejected = false
+                try { page.testBridge.ping() } catch (error) { rejected = true }
+                check(rejected, "failed Android bridge call was accepted")
+                bridgeResponse = 'not-json'
+                rejected = false
+                try { page.testBridge.ping() } catch (error) { rejected = true }
+                check(rejected, "invalid Android bridge response was accepted")
+                bridgeResponse = '{"ok":true,"value":"bridge-result"}'
+                var invalidPage = {}
+                install(invalidPage, function() { return "not-json" })
+                rejected = false
+                try { invalidPage.testBridge.ping() } catch (error) { rejected = true }
+                check(rejected, "invalid native response was accepted")
                 bridge.receive(10, 41, '{"action":"removeJavascriptInterface","name":"testBridge"}')
                 check(a.lastInjectedScript.indexOf("testBridge") < 0, "removed interface remained in future page script")
                 check(a.lastInjectedScript.indexOf("observeFormSubmission") >= 0,
@@ -221,6 +263,30 @@ Item {
                 bHandler.observePageDiagnostic(JSON.stringify({type: "resource-error"}))
                 bHandler.observePageDiagnostic(JSON.stringify({type: "resource-observer-unavailable"}))
                 bHandler.observePageDiagnostic('{"type":"request-error","source":"bad","status":999}')
+                var previousEvents = events.length
+                var previousUrl = b.url
+                b.url = "https://example.test/login#close"
+                var fragmentEvents = events.length
+                bHandler.observePageDiagnostic(JSON.stringify({type: "fragment-navigation",
+                    oldUrl: "https://example.test/login#terms", newUrl: b.url}))
+                check(events.length === fragmentEvents + 1 &&
+                      events[fragmentEvents].type === "loadFinished" &&
+                      events[fragmentEvents].url === b.url && events[fragmentEvents].statusCode === 0,
+                      "fragment navigation did not finish in Android")
+                bHandler.observePageDiagnostic(JSON.stringify({type: "fragment-navigation",
+                    oldUrl: "https://example.test/other", newUrl: b.url}))
+                bHandler.observePageDiagnostic(JSON.stringify({type: "fragment-navigation",
+                    oldUrl: b.url, newUrl: "https://example.test/login#forged"}))
+                check(events.length === fragmentEvents + 1, "invalid fragment navigation was delivered")
+                bHandler.observePageDiagnostic(JSON.stringify({type: "fragment-navigation",
+                    oldUrl: b.url, newUrl: "https://example.test/login#next"}))
+                check(events.length === fragmentEvents + 1, "fragment completed before URL changed")
+                b.url = "https://example.test/login#next"
+                check(events.length === fragmentEvents + 3 &&
+                      events[fragmentEvents + 2].type === "loadFinished" &&
+                      events[fragmentEvents + 2].url === b.url, "early fragment event was lost")
+                b.url = previousUrl
+                events.length = previousEvents
                 var budget = b.traceBudget
                 bHandler.observePageDiagnostic(JSON.stringify({type: "trace", text: "navigate type=push\nforged"}))
                 bHandler.observePageDiagnostic(JSON.stringify({type: "trace", text: 42}))
@@ -296,6 +362,51 @@ Item {
                 bridge.browsers[47].startupDeadline = Date.now() - 1
                 bridge.startBrowser(47)
                 check(!bridge.browsers[47] && lost === 3, "startup timeout did not fail the session")
+                SDK.PreferenceManager.isReady = true
+                open(48)
+                signInBridge.receive(9, 49, JSON.stringify({userAgent: androidUa}))
+                var previewBrowser = bridge.browsers[48]
+                var signInBrowser = signInBridge.browsers[49]
+                check(previewBrowser && signInBrowser, "touch routing browsers did not open")
+                check(!touchInput(signInBrowser).visible, "parked sign-in browser accepted direct touch")
+                test.width = 800
+                test.height = 480
+                previewBrowser.parent = test
+                signInBrowser.parent = test
+                check(signInBrowser.dpr === standardWebView.dpr,
+                      "sign-in browser did not use standard WebView density in landscape")
+                check(!signInBrowser.visible && !touchInput(signInBrowser).visible && !keyboardInput(signInBrowser),
+                      "mounted sign-in browser took over before Android resumed it")
+                signInBridge.receive(10, 49, '{"action":"resume"}')
+                check(touchInput(signInBrowser).enabled && touchInput(signInBrowser).visible &&
+                      keyboardInput(signInBrowser),
+                      "attached sign-in browser did not enable direct touch in landscape")
+                check(!touchInput(previewBrowser).visible && keyboardInput(previewBrowser),
+                      "preview lost its Android hit-test or keyboard route")
+                signInBridge.receive(9, 50, JSON.stringify({userAgent: androidUa}))
+                var backgroundBrowser = signInBridge.browsers[50]
+                backgroundBrowser.parent = test
+                signInBridge.receive(10, 50, '{"action":"loadUrl","url":"https://example.test/background"}')
+                check(signInBrowser.visible && !backgroundBrowser.visible &&
+                      !keyboardInput(backgroundBrowser) && !touchInput(backgroundBrowser).visible &&
+                      backgroundBrowser.url === "https://example.test/background",
+                      "background navigation covered the sign-in form or took its input")
+                test.width = 480
+                test.height = 800
+                check(signInBrowser.dpr === standardWebView.dpr &&
+                       signInBrowser.width === 480 && signInBrowser.height === 800 &&
+                      touchInput(signInBrowser).enabled && touchInput(signInBrowser).visible,
+                      "sign-in browser lost direct touch after rotating to portrait")
+                signInBridge.receive(10, 49, '{"action":"pause"}')
+                check(!signInBrowser.visible && signInBrowser.renderStopped && !keyboardInput(signInBrowser),
+                      "paused sign-in browser retained presentation or input")
+                signInBridge.receive(10, 49, '{"action":"resume"}')
+                check(signInBrowser.visible && !signInBrowser.renderStopped && keyboardInput(signInBrowser),
+                      "resumed sign-in browser did not recover presentation and input")
+                signInBridge.receive(11, 50, "")
+                signInBridge.receive(11, 49, "")
+                bridge.receive(11, 48, "")
+                console.info("WebView host smoke passed")
             } catch (error) {
                 console.error("WebView host:", error.message)
                 test.failed = true

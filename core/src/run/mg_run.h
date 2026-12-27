@@ -221,6 +221,8 @@ void mg_run_surface(mg_surface *out);
 void mg_run_surface_start(int width, int height, int density_dpi, int rotation);
 /* megler_set_surface: kept, and the running driver told (mg_driver.resize). */
 void mg_run_set_surface(int width, int height, int density_dpi, int rotation);
+/* Ask the driver to redraw the current surface under a new sequence. */
+bool mg_run_request_surface_frame(void);
 /* How a game wants its screen held, from setRequestedOrientation through its JNI (megler_display_host.orientation): told when it changes. */
 void mg_run_orientation_requested(int requested);
 void mg_run_count_frame(void);

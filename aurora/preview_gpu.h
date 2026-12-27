@@ -37,6 +37,7 @@ public:
     struct SceneLayer {
         QRect rect;
         int flags = 0;
+        quint64 surfaceSequence = 0;
         PreviewSceneEglFramePtr frame;
         PreviewSceneEglFramePtr opaqueFrame;
     };
@@ -44,7 +45,8 @@ public:
     // submitScene returns 1 when published, SceneFrameDropped when a racing placement made the
     // frame stale (composition continues), 0 on failure and -1 when the context is lost.
     enum { SceneFrameDropped = 2 };
-    int submitScene(EGLDisplay display, EGLSurface surface, int width, int height, int layer);
+    int submitScene(EGLDisplay display, EGLSurface surface, int width, int height, int layer,
+                    quint64 surfaceSequence = 0);
     int submit(EGLDisplay display, EGLSurface surface, int width, int height, QObject *notifier, int layer = -1);
     bool submitDmaBuf(AuroraDmaBufFrame &&frame, QObject *notifier,
                       const std::function<void(quint64, bool)> &completion);
@@ -89,6 +91,7 @@ private:
         QRect rect;
         int flags = 0;
         quint64 generation = 0;
+        quint64 surfaceSequence = 0;
         PreviewSceneEglFramePtr sceneFrame;
         PreviewSceneEglFramePtr sceneOpaqueFrame;
     } layers[8];

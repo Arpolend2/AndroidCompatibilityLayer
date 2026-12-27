@@ -557,7 +557,7 @@ static void remove_folder(const char *dir)
     mg_path_rmdir(dir, NULL);
 }
 
-/* A split, unpacked into the work folder and its manifest read; false only when it could not be written. */
+/* A split unpacked into the work folder and checked against the base APK. */
 static bool take_split(ctx *c, item *it, int index)
 {
     char *tmp = mg_sprintf("%s/%d.part", c->work, index), *final;
@@ -571,6 +571,11 @@ static bool take_split(ctx *c, item *it, int index)
         if (!c->part->package[0]) mg_strlcpy(it->why, "not an APK that can be read", sizeof(it->why));
         else if (strcmp(c->part->package, c->package)) snprintf(it->why, sizeof(it->why), "a part of another app (%s)", c->part->package);
         else mg_strlcpy(it->why, "a second base APK of the same app", sizeof(it->why));
+    } else if (c->part->version_code != c->base->version_code) {
+        snprintf(c->error, sizeof(c->error), "the split APK %s has a different version than the base APK",
+                 last_part(it->e->name));
+        free(tmp);
+        return false;
     } else {
         /* The name its manifest gives is the one that counts: chosen again if it says otherwise than the file's name did. */
         int named = it->kind, k;

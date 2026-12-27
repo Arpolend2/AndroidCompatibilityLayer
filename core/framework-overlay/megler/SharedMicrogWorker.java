@@ -1,6 +1,7 @@
 package megler;
 
 import android.content.Context;
+import android.content.Intent;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.app.Activity;
@@ -28,7 +29,7 @@ public final class SharedMicrogWorker {
     private static native boolean authorizeFrame(long channel, long generation);
     private static native boolean finishUi(long channel, long generation);
     private static native void keyboardHeight(long channel, long generation, int height);
-    private static native void resize(long channel, long generation, int width, int height, int density, int rotation);
+    private static native void resize(long channel, long generation, int width, int height, int density, int rotation, long surfaceEpoch);
     private static final Object replies = new Object();
     private static final ScheduledExecutorService cleanupWatchdog = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "megler-microg-ui-cleanup-watchdog");
@@ -36,6 +37,8 @@ public final class SharedMicrogWorker {
         return thread;
     });
     private static boolean active;
+    private static volatile long settingsChannel;
+    private static volatile long settingsGeneration;
     private static long failedCleanupChannel;
     private static long failedCleanupGeneration;
     private static final Set<Activity> advancedLoginActivities =
@@ -54,6 +57,54 @@ public final class SharedMicrogWorker {
     private SharedMicrogWorker() {}
 
     static long showUi(long channel) { return startUi(channel); }
+    private static boolean requestGoogleAccount(long channel) {
+        if (!active || channel == 0) return false;
+        long generation = showUi(channel);
+        if (generation == 0) return false;
+        Intent intent = new Intent(SystemScreens.ADD_ACCOUNT_ACTION)
+            .putExtra(SystemScreens.ADD_ACCOUNT_CHANNEL, channel)
+            .putExtra(SystemScreens.ADD_ACCOUNT_GENERATION, generation);
+        try {
+            AppRunner.startSharedMicrogActivity(intent, channel, generation, null, null);
+            return true;
+        } catch (RuntimeException e) {
+            dismissUi(channel, generation);
+            return false;
+        }
+    }
+
+    private static boolean requestSettings(long channel) {
+        if (!active || channel == 0) return false;
+        long generation = showUi(channel);
+        if (generation == 0) return false;
+        settingsChannel = channel;
+        settingsGeneration = generation;
+        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage(Native.packageName());
+        try {
+            AppRunner.startSharedMicrogActivity(intent, channel, generation, null, null, success -> {
+                synchronized (replies) {
+                    if (!send(success ? 5 : 6, channel))
+                        System.err.println("Shared microG settings: could not report launch result");
+                }
+            });
+            System.err.println("Shared microG settings: opening in the existing worker");
+            return true;
+        } catch (RuntimeException e) {
+            dismissUi(channel, generation);
+            return false;
+        }
+    }
+
+    static Runnable settingsActivityStackEmpty() {
+        final long channel = settingsChannel, generation = settingsGeneration;
+        return () -> {
+            if (channel != 0 && generation != 0 &&
+                    settingsChannel == channel && settingsGeneration == generation &&
+                    uiMatches(channel, generation))
+                dismissUi(channel, generation);
+        };
+    }
     static boolean activateOnMain(long channel, long generation) {
         if (!activateUi(channel, generation)) return false;
         AppRunner.resetSharedMicrogInput();
@@ -62,6 +113,10 @@ public final class SharedMicrogWorker {
         return true;
     }
     static void dismissUi(long channel, long generation) {
+        if (settingsChannel == channel && settingsGeneration == generation) {
+            settingsChannel = 0;
+            settingsGeneration = 0;
+        }
         if (cancelPendingUi(channel, generation)) return;
         Runnable finish = () -> {
             if (uiMatches(channel, generation)) {
@@ -100,12 +155,16 @@ public final class SharedMicrogWorker {
         return active && channel != 0 && generation != 0 && currentUiGeneration(channel) == generation;
     }
 
+    static void closeUiIfCurrent(long channel, long generation) {
+        if (uiMatches(channel, generation)) dismissUi(channel, generation);
+    }
+
     static void deliverInput(int type, long channel, long generation, String[] arguments) {
         if (!uiMatches(channel, generation)) return;
         if (type == 21) {
             resize(channel, generation, Integer.parseInt(arguments[3]),
                 Integer.parseInt(arguments[4]), Integer.parseInt(arguments[5]),
-                Integer.parseInt(arguments[6]));
+                Integer.parseInt(arguments[6]), inputSurfaceEpoch(arguments));
         } else if (type == 17) {
             int height = Integer.parseInt(arguments[3]);
             keyboardHeight(channel, generation, height);
@@ -178,6 +237,18 @@ public final class SharedMicrogWorker {
         control.start();
     }
 
+    static long inputSurfaceEpoch(String[] arguments) {
+        return Long.parseUnsignedLong(arguments[7]);
+    }
+
+    static boolean validInputArguments(int type, String[] arguments) {
+        if (type == 12) return arguments.length == 7;
+        if (type == 21) return arguments.length == 8;
+        if (type == 13 || type == 16) return arguments.length == 3;
+        if (type == 15 || type == 17) return arguments.length == 4;
+        return type == 14 && arguments.length == 4 && !arguments[3].isEmpty();
+    }
+
     private static void run(Context context) {
         SharedMicrogConnections connections = new SharedMicrogConnections(context, channel -> {
             synchronized (replies) {
@@ -215,6 +286,21 @@ public final class SharedMicrogWorker {
                         connections.closeChannel(channel);
                         if (!send(5, channel)) throw new IOException("Cannot acknowledge channel close");
                     }
+                } else if (type == 29) {
+                    synchronized (replies) {
+                        if (!send(requestGoogleAccount(channel) ? 5 : 6, channel))
+                            throw new IOException("Cannot acknowledge Google account request");
+                    }
+                } else if (type == 30) {
+                    synchronized (replies) {
+                        if (!requestSettings(channel) && !send(6, channel))
+                            throw new IOException("Cannot acknowledge microG settings request");
+                    }
+                } else if (type == 31) {
+                    if (fields.length != 3) throw new IOException("Invalid microG UI close request");
+                    long generation = Long.parseUnsignedLong(fields[2], 16);
+                    if (!AppRunner.postSharedMicrog(() -> closeUiIfCurrent(channel, generation)))
+                        throw new IOException("Cannot schedule microG UI close");
                 } else if (type == 4) {
                     connections.close();
                     if (!send(5, 0)) throw new IOException("Cannot acknowledge worker stop");
@@ -223,10 +309,7 @@ public final class SharedMicrogWorker {
                     if (fields.length < 3) throw new IOException("Invalid worker input");
                     long generation = Long.parseUnsignedLong(fields[2], 16);
                     String[] arguments = type == 14 ? message.split(" ", 4) : fields;
-                    if ((type == 12 || type == 21) && arguments.length != 7 ||
-                            (type == 13 || type == 16) && arguments.length != 3 ||
-                            (type == 15 || type == 17) && arguments.length != 4 ||
-                            type == 14 && (arguments.length != 4 || arguments[3].isEmpty()))
+                    if (!validInputArguments(type, arguments))
                         throw new IOException("Invalid worker input");
                     if (!AppRunner.postSharedMicrog(() -> deliverInput(type, channel, generation, arguments)))
                         throw new IOException("Cannot schedule shared microG input");

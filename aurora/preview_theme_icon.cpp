@@ -182,6 +182,28 @@ bool MEGLER_CB readThemeIcon(void *, const char *requested, megler_gfx_write wri
 
 }
 
+bool previewSystemTheme(bool *dark, quint32 *accent)
+{
+    if (!dark || !accent || !qobject_cast<QGuiApplication *>(QCoreApplication::instance()) ||
+        QCoreApplication::instance()->thread() != QThread::currentThread()) {
+        qWarning("System theme requires the Qt GUI thread");
+        return false;
+    }
+    Silica::Theme *theme = Silica::Theme::instance();
+    if (!theme) {
+        qWarning("System theme is unavailable");
+        return false;
+    }
+    const QColor highlight = theme->highlightColor();
+    if (!highlight.isValid()) {
+        qWarning("System theme highlight color is unavailable");
+        return false;
+    }
+    *dark = theme->colorScheme() == Silica::Theme::LightOnDark;
+    *accent = highlight.rgba();
+    return true;
+}
+
 void previewInstallThemeIcons()
 {
     QCoreApplication *app = QCoreApplication::instance();

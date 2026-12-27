@@ -90,7 +90,7 @@ int main(int argc, char **argv)
                       QStringList() << QStringLiteral("--child") << coordinator.endpoint() << apk << mode);
         loop.exec();
         check(process.state() == QProcess::NotRunning, "process finished");
-        const bool present = QFile::exists(root + QStringLiteral("/megler.test.hello/base.apk"));
+        const bool present = QFile::exists(root + QStringLiteral("/megler.test.hello/active/base.apk"));
         check(present == (mode == QLatin1String("accept")) && present == installed,
               "only confirmed request committed");
     }

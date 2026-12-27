@@ -109,14 +109,9 @@ Page {
         }
     }
 
-    Label {
-        anchors.centerIn: parent
-        width: parent.width - 2 * Theme.horizontalPageMargin
-        visible: root.loadError.length > 0
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.Wrap
+    ErrorNotice {
+        objectName: "yandexFormLoadError"
         text: root.loadError
-        color: palette.highlightColor
     }
 
     Component {

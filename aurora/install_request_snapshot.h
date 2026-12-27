@@ -2,6 +2,7 @@
 #define ANDROID_COMPATIBILITY_LAYER_AURORA_INSTALL_REQUEST_SNAPSHOT_H
 
 #include <cstdint>
+#include <atomic>
 #include <string>
 
 // Parent-side, one-request snapshot. The root must be the sender's own trusted
@@ -22,9 +23,10 @@ public:
     // files exceeding maxBytes. Bundles require explicit opt-in.
     bool capture(const std::string &root, const std::string &source,
                  const std::string &displayName, uint64_t maxBytes, std::string *error,
-                 bool allowBundle = false);
+                 bool allowBundle = false, const std::atomic<bool> *canceled = nullptr);
     // Valid only while this object lives; suitable as ApkStore::install source.
     std::string path() const;
+    int descriptor() const { return m_fd; }
     void clear();
 
 private:

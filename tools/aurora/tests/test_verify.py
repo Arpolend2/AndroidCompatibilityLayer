@@ -30,7 +30,8 @@ class RuntimeAbiTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name) / "runtime"
+        self.root.mkdir()
         for name in verify.NATIVE_LIBS:
             write_elf(self.root / "lib" / name, "armv7hl")
         for name in verify.RUNTIME_DATA:
@@ -52,6 +53,14 @@ class RuntimeAbiTests(unittest.TestCase):
         spec.write_text("%global acl_native_runtime_abi %{version}\n")
         with self.assertRaisesRegex(ValueError, "exactly one"):
             verify.native_runtime_abi(spec)
+
+    def test_webview_dependencies_require_both_cef_libraries(self):
+        cef = "(NEEDED) [libcef.so]\n(NEEDED) [libaurorawebview.so]\n"
+        self.assertEqual(len(verify.check_webview_dependencies("webview", cef, True)), 2)
+        verify.check_webview_dependencies("plain", "", False)
+        for dynamic, expected in (("", True), ("(NEEDED) [libcef.so]", True), (cef, False)):
+            with self.assertRaisesRegex(ValueError, "CEF dependency separation"):
+                verify.check_webview_dependencies("fixture", dynamic, expected)
 
     def test_complete_armv7_and_text_native_stubs(self):
         (self.root / "lib/libEGL.so").write_text("Natives are supplied by the core.\n")
@@ -77,6 +86,11 @@ class RuntimeAbiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runtime is incomplete"):
             verify.check_runtime(self.root, "armv7hl")
 
+    def test_runtime_requires_bundled_icu_data(self):
+        (self.root / "usr/icu/icudt60l.dat").unlink()
+        with self.assertRaisesRegex(ValueError, "icudt60l.dat"):
+            verify.check_runtime(self.root, "armv7hl")
+
     def test_apk_cannot_carry_foreign_native_abi(self):
         with zipfile.ZipFile(str(self.root / "webview.apk"), "w") as apk:
             apk.writestr("lib/arm64-v8a/libwebview.so", b"native")
@@ -94,12 +108,15 @@ class RuntimeAbiTests(unittest.TestCase):
         prefix = self.root / "stage"
         manager = prefix / "bin" / verify.APP_ID
         payload = prefix / "share" / verify.APP_ID / (verify.APP_ID + ".runtime")
+        webview_payload = prefix / "share" / verify.APP_ID / (verify.APP_ID + ".webview-runtime")
         library = prefix / "share/common/ru.androidcompatibilitylayer/appmanager/native/libacl-runtime-abi1.so"
-        for path in (manager, payload, library):
+        bridge = library.parent / "libacl-webview-bridge-abi1.so"
+        for path in (manager, payload, webview_payload, library, bridge):
             write_elf(path, "armv7hl")
         (library.parent / ".native-abi").write_text("1\n")
         manager.chmod(0o755)
         payload.chmod(0o644)
+        webview_payload.chmod(0o644)
         shared = prefix / "share/common/ru.androidcompatibilitylayer/appmanager/android-runtime"
         shutil.copytree(self.root / "lib", shared / "lib")
         shutil.copytree(self.root / "framework", shared / "framework")
@@ -115,27 +132,46 @@ class RuntimeAbiTests(unittest.TestCase):
         (shared / ".standalone-abi").write_text("test")
         runtime = "(NEEDED) [libacl-runtime-abi1.so]"
         entry = "1: 0 0 FUNC GLOBAL DEFAULT 1 acl_runtime_entry_abi1"
-        needed = ["", "", "(NEEDED) libcef.so\n(NEEDED) libaurorawebview.so\n",
-                  "", "", entry]
-        with mock.patch.object(verify.subprocess, "check_output", side_effect=needed):
+        cef = "(NEEDED) [libcef.so]\n(NEEDED) [libaurorawebview.so]\n"
+        bridge_entry = "1: 0 0 FUNC GLOBAL DEFAULT 1 acl_webview_bridge_abi1"
+
+        def readelf(args, **kwargs):
+            path = Path(args[-1])
+            if args[1] == "-d":
+                return cef if path in (manager, webview_payload, bridge) else ""
+            if path == library:
+                return entry
+            if path == bridge:
+                return bridge_entry
+            return ""
+
+        with mock.patch.object(verify.subprocess, "check_output", side_effect=readelf):
             verify.check_stage(prefix, "armv7hl", marker, "readelf", "1")
-        with mock.patch.object(verify.subprocess, "check_output",
-                               side_effect=["", "", needed[2], runtime]):
+        def direct_runtime(args, **kwargs):
+            return runtime if args[1] == "-d" and Path(args[-1]) == payload else readelf(args, **kwargs)
+        with mock.patch.object(verify.subprocess, "check_output", side_effect=direct_runtime):
             with self.assertRaisesRegex(ValueError, "directly depends on the shared ACL runtime"):
                 verify.check_stage(prefix, "armv7hl", marker, "readelf", "1")
-        with mock.patch.object(verify.subprocess, "check_output",
-                               side_effect=needed[:4] + ["(NEEDED) [libcef.so]"]):
+        def cef_runtime(args, **kwargs):
+            return "(NEEDED) [libcef.so]" if args[1] == "-d" and Path(args[-1]) == library else readelf(args, **kwargs)
+        with mock.patch.object(verify.subprocess, "check_output", side_effect=cef_runtime):
             with self.assertRaisesRegex(ValueError, "must not depend on CEF"):
                 verify.check_stage(prefix, "armv7hl", marker, "readelf", "1")
-        with mock.patch.object(verify.subprocess, "check_output",
-                               side_effect=needed[:-1] + [""]):
+        def no_runtime_entry(args, **kwargs):
+            return "" if args[1] == "--dyn-syms" and Path(args[-1]) == library else readelf(args, **kwargs)
+        with mock.patch.object(verify.subprocess, "check_output", side_effect=no_runtime_entry):
             with self.assertRaisesRegex(ValueError, "missing its ABI-specific entry point"):
+                verify.check_stage(prefix, "armv7hl", marker, "readelf", "1")
+        def no_bridge_entry(args, **kwargs):
+            return "" if args[1] == "--dyn-syms" and Path(args[-1]) == bridge else readelf(args, **kwargs)
+        with mock.patch.object(verify.subprocess, "check_output", side_effect=no_bridge_entry):
+            with self.assertRaisesRegex(ValueError, "WebView bridge is missing"):
                 verify.check_stage(prefix, "armv7hl", marker, "readelf", "1")
         webview = shared / "app/webview/webview.apk"
         webview.parent.mkdir(parents=True)
         with zipfile.ZipFile(str(webview), "w") as apk:
             apk.writestr("lib/armeabi-v7a/libwebview.so", b"native")
-        with mock.patch.object(verify.subprocess, "check_output", side_effect=needed):
+        with mock.patch.object(verify.subprocess, "check_output", side_effect=readelf):
             with self.assertRaisesRegex(ValueError, "Android Chromium WebView APK must not be staged"):
                 verify.check_stage(prefix, "armv7hl", marker, "readelf", "1")
 

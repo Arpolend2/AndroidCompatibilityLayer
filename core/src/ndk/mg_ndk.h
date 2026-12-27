@@ -33,6 +33,8 @@ typedef struct mg_nwindow {
     int format;
     const mg_nwindow_ops *ops;     /* a window that is not a driver's (a SurfaceView's: drivers/mg_java_ndk.c); NULL for a driver's */
     i32 dataspace;                 /* what ANativeWindow_setBuffersDataSpace said (ADataSpace); 0, UNKNOWN, before */
+    u64 surface_sequence;          /* configuration of this driver's window; 0 when untracked */
+    bool scoped_surface_sequence;  /* reused window: its update scope identifies the current configuration */
 } mg_nwindow;
 
 /*

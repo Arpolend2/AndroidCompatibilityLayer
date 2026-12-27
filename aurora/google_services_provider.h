@@ -1,7 +1,8 @@
 #ifndef ANDROID_COMPATIBILITY_LAYER_AURORA_GOOGLE_SERVICES_PROVIDER_H
 #define ANDROID_COMPATIBILITY_LAYER_AURORA_GOOGLE_SERVICES_PROVIDER_H
 
-#include <QDir>
+#include "shared_microg_module.h"
+
 #include <QFile>
 #include <QFileInfo>
 #include <QSettings>
@@ -14,7 +15,7 @@
 
 namespace GoogleServicesProvider {
 inline bool read(QSettings &settings, QString *provider, QString *error,
-                 const QString &androidRoot = QString(), QString *apkPath = nullptr)
+                 const QString &sharedRoot = QString(), QString *apkPath = nullptr)
 {
     settings.sync();
     if (settings.status() != QSettings::NoError) {
@@ -31,13 +32,12 @@ inline bool read(QSettings &settings, QString *provider, QString *error,
         if (error) *error = QStringLiteral("Invalid Google services provider setting.");
         return false;
     }
-    QString path = settings.value(QStringLiteral("googleServices/gmsApkPath")).toString();
+    const QString selected = settings.value(QStringLiteral("googleServices/gmsApkPath")).toString();
     if (settings.status() != QSettings::NoError) {
         if (error) *error = QStringLiteral("Cannot read the manager settings.");
         return false;
     }
-    if (path.isEmpty() && !androidRoot.isEmpty())
-        path = QDir(androidRoot).filePath(QStringLiteral("services/GmsCore.apk"));
+    const QString path = SharedMicrogModule::selectedGmsCore(selected, sharedRoot);
     if (apkPath) *apkPath = path;
     if (!path.isEmpty()) {
 #ifndef Q_OS_WIN
@@ -59,7 +59,9 @@ inline bool read(QSettings &settings, QString *provider, QString *error,
         }
 #endif
         const QFileInfo file(path);
-        if (!file.isFile() || !file.isReadable()) {
+        if (!file.isFile() || !file.isReadable() ||
+            (path == SharedMicrogModule::path(sharedRoot) &&
+             (file.isSymLink() || QFileInfo(file.absolutePath()).isSymLink()))) {
             if (error) *error = QStringLiteral("The selected microG APK is not a readable file.");
             return false;
         }

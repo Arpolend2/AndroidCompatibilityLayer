@@ -31,6 +31,7 @@ public:
                        const std::function<void()> &logUnavailable, QString *error) = 0;
     virtual bool stopping() const = 0;
     virtual void stop() = 0;
+    virtual void cancelDownload() = 0;
 };
 
 // The owner must remain alive until all children have exited.
@@ -58,6 +59,7 @@ signals:
     void finished(const QString &instance, const QString &key, int exitCode, bool crashed, const QString &error);
     void activationFinished(const QString &instance, const QString &key, bool activated, const QString &error);
     void installed(const QString &package);
+    void versionBlocked(const QString &message);
     void logChanged(const QString &instance, const QString &key, const QString &text);
     void logUnavailable(const QString &key);
     void confirmationRequested(const QString &token, const QString &label,

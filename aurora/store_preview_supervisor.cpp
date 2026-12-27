@@ -1,5 +1,6 @@
 #include "store_preview_supervisor.h"
 #include "embedded_preview.h"
+#include "error_log.h"
 
 #include <QLocalSocket>
 #include <QProcessEnvironment>
@@ -145,4 +146,16 @@ void StorePreviewSupervisor::stop()
     m_stopping = true;
     qInfo("Aurora Store preview stop requested; pending restart=%d.", m_requested);
     m_preview->stop();
+}
+
+void StorePreviewSupervisor::cancelDownload()
+{
+    stop();
+    QPointer<QProcess> process = m_process;
+    QTimer::singleShot(1000, Qt::PreciseTimer, this, [this, process]() {
+        if (!process || process != m_process || process->state() == QProcess::NotRunning) return;
+        ErrorLog::record(QStringLiteral("Android"),
+                         QStringLiteral("Store helper: forcing canceled download to stop"), false);
+        process->kill();
+    });
 }

@@ -7,7 +7,7 @@ ARCH="${1:?Use the aarch64/build.sh or armv7hl/build.sh wrapper}"
 STEP="${2:-check}"
 case "$ARCH" in
     aarch64) TRIPLET=aarch64-meego-linux-gnu; DEFAULT_RUNTIME="$SRC/aurora/android-runtime" ;;
-    armv7hl) TRIPLET=armv7hl-meego-linux-gnueabi; DEFAULT_RUNTIME="$SRC/build/android9/root-armeabi-v7a" ;;
+    armv7hl) TRIPLET=armv7hl-meego-linux-gnueabi; DEFAULT_RUNTIME="$SRC/build/android9/root" ;;
     *) echo "Unsupported Aurora architecture: $ARCH" >&2; exit 2 ;;
 esac
 case "$STEP" in

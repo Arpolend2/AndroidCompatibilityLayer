@@ -4,9 +4,9 @@ import Sailfish.Silica 1.0
 Item {
     id: root
     property url iconSource
+    property url fallbackIconSource
     property color startColor: Theme.highlightColor
     property color endColor: Theme.overlayBackgroundColor
-    property string statusText
     property var diagnosticLog
     clip: true
 
@@ -27,33 +27,53 @@ Item {
         }
         opacity: 0.8
     }
-    Image {
-        id: appIcon
-        objectName: "standaloneSplashIcon"
+    Item {
+        id: iconFrame
         anchors.centerIn: parent
         width: Math.min(Theme.iconSizeExtraLarge, root.width * 0.45, root.height * 0.35)
         height: width
-        fillMode: Image.PreserveAspectFit
-        asynchronous: true
-        sourceSize.width: Math.max(1, Math.ceil(width))
-        sourceSize.height: Math.max(1, Math.ceil(height))
-        source: root.iconSource
-    }
-    Image {
-        anchors.fill: appIcon
-        fillMode: Image.PreserveAspectFit
-        visible: appIcon.status === Image.Error || appIcon.status === Image.Null
-        source: "image://theme/icon-m-file-apk"
-    }
-    Label {
-        objectName: "standaloneSplashStatus"
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: appIcon.bottom
-        anchors.topMargin: Theme.paddingSmall
-        width: Math.max(0, root.width - 2 * Theme.horizontalPageMargin)
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.Wrap
-        text: root.statusText
+        layer.enabled: true
+        layer.effect: ShaderEffect {
+            property variant source
+            property real cornerRadius: 0.20
+            fragmentShader: "
+                varying highp vec2 qt_TexCoord0;
+                uniform sampler2D source;
+                uniform lowp float qt_Opacity;
+                uniform highp float cornerRadius;
+                void main() {
+                    highp vec2 edgeDistance = abs(qt_TexCoord0 - vec2(0.5)) * 2.0;
+                    highp vec2 cornerOffset = max(edgeDistance - vec2(1.0 - cornerRadius), vec2(0.0));
+                    highp float distanceToCorner = length(cornerOffset) - cornerRadius;
+                    highp float mask = 1.0 - smoothstep(-0.012, 0.012, distanceToCorner);
+                    gl_FragColor = texture2D(source, qt_TexCoord0) * mask * qt_Opacity;
+                }"
+        }
+        Image {
+            id: appIcon
+            objectName: "standaloneSplashIcon"
+            anchors.fill: parent
+            fillMode: Image.PreserveAspectFit
+            asynchronous: true
+            sourceSize.width: Math.max(1, Math.ceil(width))
+            sourceSize.height: Math.max(1, Math.ceil(height))
+            source: root.iconSource
+        }
+        Image {
+            id: installedIcon
+            objectName: "standaloneSplashInstalledIcon"
+            anchors.fill: parent
+            fillMode: Image.PreserveAspectFit
+            visible: appIcon.status !== Image.Ready
+            source: root.fallbackIconSource
+        }
+        Image {
+            objectName: "standaloneSplashGenericIcon"
+            anchors.fill: parent
+            fillMode: Image.PreserveAspectFit
+            visible: appIcon.status !== Image.Ready && installedIcon.status !== Image.Ready
+            source: "image://theme/icon-m-file-apk"
+        }
     }
     Rectangle {
         anchors.top: parent.top

@@ -10,8 +10,12 @@ int main(int argc, char **argv)
     if (argc != 2) return 2;
     QTranslator translator;
     if (!translator.load(QString::fromLocal8Bit(argv[1])) || !app.installTranslator(&translator)) return 1;
-    if (QCoreApplication::translate("AndroidCompatibilityLayer", "Add APK or bundle") !=
-            QString::fromUtf8("Добавить установочный пакет") ||
+    if (QCoreApplication::translate("AndroidCompatibilityLayer", "Add APK") !=
+            QString::fromUtf8("Добавить APK") ||
+        QCoreApplication::translate("AndroidCompatibilityLayer", "Store") !=
+            QString::fromUtf8("Магазин") ||
+        QCoreApplication::translate("GoogleServicesSettings", "Add Google account") !=
+            QString::fromUtf8("Добавить аккаунт Google") ||
         QCoreApplication::translate("Preview", "Close") != QString::fromUtf8("Закрыть") ||
         QCoreApplication::translate("AndroidCompatibilityLayer", "About") != QString::fromUtf8("О приложении") ||
         QCoreApplication::translate("AndroidCompatibilityLayer", "Resolution") != QString::fromUtf8("Разрешение") ||
@@ -37,14 +41,21 @@ int main(int argc, char **argv)
         QCoreApplication::translate("Probe",
             "The export is partial: some standalone snapshots were unavailable and remain in the organization folder.") !=
             QString::fromUtf8("Экспорт неполный: некоторые снимки журналов standalone-приложений недоступны и остаются в папке организации.") ||
+        QCoreApplication::translate("Probe",
+            "Aurora Store is not installed. Add its APK to open it.") !=
+            QString::fromUtf8("Aurora Store не установлен. Добавьте его APK, чтобы открыть магазин.") ||
         QCoreApplication::translate("ErrorLog",
             "Export succeeded, but some organization snapshots could not be removed.") !=
             QString::fromUtf8("Экспорт выполнен, но некоторые снимки журналов в папке организации не удалось удалить.") ||
         !QCoreApplication::translate("Probe", "Could not start %1: %2").arg("a", "b")
             .contains(QStringLiteral("a: b"))) return 1;
     app.removeTranslator(&translator);
-    if (QCoreApplication::translate("AndroidCompatibilityLayer", "Add APK or bundle") !=
-        QStringLiteral("Add APK or bundle")) return 1;
+    if (QCoreApplication::translate("AndroidCompatibilityLayer", "Add APK") !=
+            QStringLiteral("Add APK") ||
+        QCoreApplication::translate("AndroidCompatibilityLayer", "Store") !=
+            QStringLiteral("Store") ||
+        QCoreApplication::translate("GoogleServicesSettings", "Add Google account") !=
+            QStringLiteral("Add Google account")) return 1;
     std::puts("Translations OK");
     return 0;
 }

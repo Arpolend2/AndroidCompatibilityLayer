@@ -2,6 +2,7 @@
 #include "../rpm_icon.h"
 #include "../rpm_icon_source.h"
 #include "../splash_icon_provider.h"
+#include "../library_icon_provider.h"
 
 #include <QImage>
 #include <QTemporaryDir>
@@ -74,10 +75,19 @@ int main(int argc, char **argv)
     size_t librarySize = 0;
     check(megler_apk_icon_splits(argv[1], nullptr, &library, &librarySize), "raster library icon extracted");
     const QImage libraryIcon = QImage::fromData(library, int(librarySize));
+    const QByteArray libraryBytes(reinterpret_cast<const char *>(library), int(librarySize));
     megler_free(library);
     check(!libraryIcon.isNull() && rasterStyled.size() == QSize(384, 384) &&
           rasterStyled == QImage::fromData(RpmIcon::png(libraryIcon, 384), "PNG"),
           "raster splash uses the same library icon and style as the appgrid at requested size");
+    LibraryIconProvider libraryProvider;
+    const QString libraryId = QString::fromLatin1(libraryBytes.toBase64(
+        QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+    const QImage libraryStyled = libraryProvider.requestImage(libraryId, &returnedSize, QSize(64, 64));
+    check(libraryStyled == QImage::fromData(RpmIcon::png(libraryIcon, 172), "PNG") &&
+          returnedSize == QSize(172, 172), "library uses the RPM icon filter");
+    check(libraryProvider.requestImage(QStringLiteral("invalid"), &returnedSize, QSize(64, 64)).isNull(),
+          "invalid library icon fails rather than returning a styled image");
     check(!megler_apk_splash_icon_splits(argv[1], nullptr, 2048, &splash, &splashSize) &&
           !splash && splashSize == 0, "invalid render size rejected");
     QTemporaryDir fallbackDirectory;

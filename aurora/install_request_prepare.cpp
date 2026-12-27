@@ -12,13 +12,14 @@ public:
     void run() override
     {
         candidate.reset(new InstallRequestCandidate);
-        if (!candidate->prepare(root, source, name, maxBytes, &error, fingerprint)) candidate.reset();
+        if (!candidate->prepare(root, source, name, maxBytes, &error, fingerprint, &canceled)) candidate.reset();
     }
 
     quint64 id;
     QString root, source, name, error;
     quint64 maxBytes;
     bool fingerprint;
+    std::atomic<bool> canceled{false};
     std::unique_ptr<InstallRequestCandidate> candidate;
 };
 
@@ -48,6 +49,7 @@ void InstallRequestPrepare::cancel(quint64 id)
 {
     if (!id || id != m_active) return;
     m_active = 0;
+    if (m_worker) m_worker->canceled.store(true);
     m_candidate.reset();
     if (!m_worker) emit available();
 }

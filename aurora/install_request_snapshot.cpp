@@ -71,7 +71,7 @@ std::string InstallRequestSnapshot::path() const
 
 bool InstallRequestSnapshot::capture(const std::string &root, const std::string &source,
                                      const std::string &displayName, uint64_t maxBytes, std::string *error,
-                                     bool allowBundle)
+                                     bool allowBundle, const std::atomic<bool> *canceled)
 {
     clear();
     if (error) error->clear();
@@ -120,6 +120,7 @@ bool InstallRequestSnapshot::capture(const std::string &root, const std::string 
     char buffer[65536];
     uint64_t total = 0;
     for (;;) {
+        if (canceled && canceled->load()) return fail(error, "Installation was canceled.");
         ssize_t n = read(input.value, buffer, sizeof(buffer));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return fail(error, "Cannot read the requested APK.");

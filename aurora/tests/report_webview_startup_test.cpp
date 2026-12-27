@@ -15,6 +15,8 @@ void initReportWebView(int argc, char **argv);
 
 namespace {
 int engineCalls, applicationCalls, workerCalls, webViewFlagCalls, engineVersionCalls;
+int nativeUiCalls;
+int localeCalls, themeCalls;
 int graphicsSentinel;
 int expectedArgc;
 char **expectedArgv;
@@ -37,6 +39,18 @@ void installNativeWebViewGpuCheck(NativeWebViewHooks *hooks)
 void standalone_background_natives(bool enabled, void *, standalone_background_completion) { assert(!enabled); }
 int runStandaloneBackground(int, char **) { ++workerCalls; return 0; }
 void previewInstallThemeIcons() {}
+bool previewSystemTheme(bool *dark, quint32 *accent) { *dark = true; *accent = 0xff123456; return true; }
+void megler_set_locale(const char *locale)
+{
+    assert(QString::fromUtf8(locale) == RuntimeSettings::systemLocaleTag(QLocale::system()));
+    ++localeCalls;
+}
+void megler_set_theme(uint32_t accent, bool dark)
+{
+    assert(accent == 0xff123456 && dark);
+    ++themeCalls;
+}
+void megler_set_native_ui(bool enabled) { assert(!enabled); ++nativeUiCalls; }
 
 extern "C" int cef_version_info(int entry) { assert(entry >= 4 && entry <= 7); return 40 + entry; }
 void megler_set_webview_engine_version(int major, int minor, int build, int patch)
@@ -75,8 +89,10 @@ SharedMicrogGpuCanvas *createSharedMicrogGpuCanvas(
 void destroySharedMicrogGpuCanvas(SharedMicrogGpuCanvas *) {}
 bool MEGLER_CB shared_microg_gpu_present_pixels(void *, const void *, int, int, int) { return false; }
 bool shared_microg_gpu_frame_owner(uint64_t *, uint64_t *) { return false; }
+uint64_t shared_microg_surface_epoch() { return 0; }
 int shared_microg_worker_main(int, char **, const megler_gfx_host *graphics)
 {
+    assert(nativeUiCalls == 1 && localeCalls == 1 && themeCalls == 1);
     assert(qobject_cast<QGuiApplication *>(QCoreApplication::instance()));
     assert(QGuiApplication::platformName() == QLatin1String("minimal"));
     assert(QGuiApplication::allWindows().isEmpty());
@@ -111,16 +127,23 @@ int main()
         expectedAvailable = !*mode || std::strcmp(mode, "--microg-service") == 0;
         // A standalone app whose RPM got this CEF-linked binary starts the engine for its android.webkit.WebView.
         expectedEngine = expectedAvailable || std::strcmp(mode, "--standalone") == 0;
-        expectedWebView = std::strcmp(mode, "--standalone") == 0 || std::strcmp(mode, "--preview") == 0;
-        engineCalls = applicationCalls = workerCalls = webViewFlagCalls = engineVersionCalls = 0;
+        const bool sharedMicrog = std::strcmp(mode, "--shared-microg-worker") == 0;
+        expectedWebView = std::strcmp(mode, "--standalone") == 0 || std::strcmp(mode, "--preview") == 0 ||
+                          sharedMicrog;
+        engineCalls = applicationCalls = workerCalls = webViewFlagCalls = engineVersionCalls = nativeUiCalls = 0;
+        localeCalls = themeCalls = 0;
         try {
             const NativeRuntimeWebView webView{initReportWebView, installNativeWebViewGpuCheck, cef_version_info};
             assert(applicationEntry(expectedArgc, argv, &webView) == 0);
             if (std::strcmp(mode, "--standalone-background") == 0 || std::strcmp(mode, "--shared-microg-worker") == 0 ||
                 std::strcmp(mode, "--microg-watchdog") == 0)
-                assert(workerCalls == 1 && engineCalls == 0 && applicationCalls == 0 && webViewFlagCalls == 0);
+                assert(workerCalls == 1 && engineCalls == 0 && applicationCalls == 0 &&
+                       webViewFlagCalls == (sharedMicrog ? 1 : 0) &&
+                       engineVersionCalls == (sharedMicrog ? 1 : 0));
             else
                 assert(applicationCalls == 1);
+            assert(nativeUiCalls == (std::strcmp(mode, "--shared-microg-worker") == 0 ? 1 : 0));
+            assert(localeCalls == (sharedMicrog ? 1 : 0) && themeCalls == (sharedMicrog ? 1 : 0));
         } catch (const CefSubprocessExit &) {
             assert(std::strcmp(mode, "--type=renderer") == 0);
             assert(engineCalls == 1 && applicationCalls == 0 && workerCalls == 0 && webViewFlagCalls == 0);

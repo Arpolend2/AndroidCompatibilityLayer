@@ -39,9 +39,10 @@ Item {
         property bool busy: false
         property int backCount: 0
         property int forwardCount: 0
+        property int backArguments: -1
         function previousPage() { return previous }
         function nextPage() { return next }
-        function navigateBack(action) { backCount++; currentPage = previous }
+        function navigateBack(action) { backArguments = arguments.length; backCount++; currentPage = previous }
         function navigateForward(action) { forwardCount++; currentPage = next }
     }
     Astoria.SideMouseNavigation {

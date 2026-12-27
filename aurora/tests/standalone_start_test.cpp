@@ -68,7 +68,10 @@ int main(int argc, char **argv)
     CHECK(!activity.startActivity(id, QString(200, QLatin1Char('x')), &error));
     CHECK(!activity.startActivity(id, QStringLiteral("target") + QChar(0), &error));
     CHECK(activity.startActivity(id, request, &error));
-    CHECK(activityInvoker->intentParams.value(QStringLiteral("activity")).toString() == request);
+    CHECK(activityInvoker->intentName == QLatin1String("X-ACLStartActivity") &&
+          activityInvoker->intentHints.value(QStringLiteral("preferredHandler")).toString() == id &&
+          activityInvoker->intentHints.value(QStringLiteral("onlyPreferred")).toBool() &&
+          activityInvoker->intentParams.value(QStringLiteral("activity")).toString() == request);
     activityInvoker->completeWithReply(QJsonObject{{QStringLiteral("activityAccepted"), true}});
     CHECK(calls == 4 && accepted && result.isEmpty());
 

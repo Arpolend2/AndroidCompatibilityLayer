@@ -24,9 +24,8 @@ public:
     using ChannelReleaseHandler = std::function<void(const QString &sender, quint64 channelId)>;
     using PackageResolver = std::function<QString(const QString &executable,
                                                    const QString &identityKey, QString *error)>;
-    using ApkMetadataResolver = std::function<QByteArray(const QString &apkPath,
-                                                         const QString &expectedPackage,
-                                                         QString *error)>;
+    using WorkerReadyCompletion = std::function<void(bool, const QString &)>;
+    using WorkerReadyHandler = std::function<void(const WorkerReadyCompletion &)>;
     explicit SharedMicrogProviderObject(const QDBusConnection &bus, QObject *parent = nullptr,
                                        const std::function<void()> &onRequest = {},
                                        const QString &identityDirectory = QString(),
@@ -38,10 +37,12 @@ public:
     bool setChannelHandlers(const ChannelHandler &channelHandler,
                             const ChannelReleaseHandler &releaseHandler, QString *error);
     bool setPackageResolver(const PackageResolver &packageResolver, QString *error);
-    bool setApkMetadataResolver(const ApkMetadataResolver &metadataResolver, QString *error);
     void setWorkerCheckHandler(const std::function<bool(QString *)> &handler)
     { m_workerCheckHandler = handler; }
-    void setAndroidRoot(const QString &path) { m_androidRoot = path; }
+    void setWorkerReadyHandler(const WorkerReadyHandler &handler)
+    { m_workerReadyHandler = handler; }
+    void setWorkerPreparationPending(bool pending) { m_workerPreparationPending = pending; }
+    void setSharedRoot(const QString &path) { m_sharedRoot = path; }
     bool clearBackend(QString *error);
     QString introspect(const QString &path) const override;
     bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override;
@@ -63,12 +64,14 @@ private:
     void openChannel(const QDBusMessage &message, const QDBusConnection &connection,
                      const QString &sender, const QString &package, const QByteArray &appMetadata,
                      int uid, int pid,
-                     bool withIdentity);
+                     bool withIdentity, bool ready = false);
 
     QDBusConnection m_bus;
     bool m_registered = false;
     bool m_channelRequestsEnabled = true;
+    bool m_workerPreparationPending = false;
     int m_pendingIdentifications = 0;
+    int m_pendingWorkerRequests = 0;
     int m_nextVirtualPid = 50000;
     QHash<QString, int> m_virtualPids;
     quint64 m_nextChannelId = 1;
@@ -76,13 +79,13 @@ private:
     QTimer m_providerCheck;
     QDBusServiceWatcher *m_senderWatcher;
     QString m_identityDirectory;
-    QString m_androidRoot;
+    QString m_sharedRoot;
     std::function<void()> m_onRequest;
     ChannelHandler m_channelHandler;
     ChannelReleaseHandler m_channelReleaseHandler;
     PackageResolver m_packageResolver;
-    ApkMetadataResolver m_apkMetadataResolver;
     std::function<bool(QString *)> m_workerCheckHandler;
+    WorkerReadyHandler m_workerReadyHandler;
 };
 
 QDBusPendingReply<QString> requestSharedMicrogProvider(const QDBusConnection &bus, bool autoStart = true);

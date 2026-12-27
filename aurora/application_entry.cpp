@@ -3,8 +3,12 @@
 #include "preview_text.h"
 #include "preview_theme_icon.h"
 #include "embedded_gpu_transport.h"
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+#include "embedded_scene_sender.h"
+#endif
 #include "standalone_background.h"
 #include "native_runtime_api.h"
+#include "runtime_settings.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -46,10 +50,11 @@ struct SharedMicrogPresentation {
         if (self->failed.load()) return false;
         uint64_t channel = 0, generation = 0;
         if (!shared_microg_gpu_frame_owner(&channel, &generation)) return true;
+        const uint64_t surfaceEpoch = shared_microg_surface_epoch();
         QString error;
         const bool ok = EmbeddedGpuTransport::canExportDmaBuf(nullptr)
-            ? self->transport.presentTexture(texture, width, height, &error, channel, generation)
-            : self->transport.presentGbmTexture(texture, width, height, &error, channel, generation);
+            ? self->transport.presentTexture(texture, width, height, &error, channel, generation, surfaceEpoch)
+            : self->transport.presentGbmTexture(texture, width, height, &error, channel, generation, surfaceEpoch);
         if (ok) {
             if (!self->reported.exchange(true))
                 qInfo("Shared microG frame path: GPU");
@@ -120,6 +125,16 @@ int ACL_RUNTIME_ENTRY(int argc, char **argv, const NativeRuntimeWebView *webView
         }
         megler_gfx_host graphics = previewGraphics();
         previewInstallThemeIcons();
+        const QByteArray locale = RuntimeSettings::systemLocaleTag(QLocale::system()).toUtf8();
+        megler_set_locale(locale.constData());
+        bool dark = false;
+        quint32 accent = 0;
+        if (previewSystemTheme(&dark, &accent)) {
+            megler_set_theme(accent, dark);
+            qInfo("Shared microG appearance: locale=%s theme=%s", locale.constData(), dark ? "dark" : "light");
+        } else {
+            qWarning("Shared microG appearance: system theme unavailable; the default theme will be used");
+        }
         SharedMicrogPresentation presentation;
         bool gpuTransport = false;
         if (gpu) {
@@ -138,7 +153,33 @@ int ACL_RUNTIME_ENTRY(int argc, char **argv, const NativeRuntimeWebView *webView
             std::fputs("shared microG: native EGL Canvas unavailable\n", stderr);
             return 1;
         }
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        std::unique_ptr<EmbeddedSceneSender> sceneSender;
+        if (gpuCanvas && gpuTransport) {
+            sceneSender.reset(new EmbeddedSceneSender(&presentation.transport, nullptr,
+                [](const QByteArray &data, quint64 channel, quint64 generation, quint64 surfaceEpoch, QString *error) {
+                    if (shared_microg_send_scene(data.constData(), size_t(data.size()), channel, generation, surfaceEpoch))
+                        return true;
+                    if (error) *error = QStringLiteral("Shared microG scene delivery failed.");
+                    return false;
+                }, [](const QString &) { shared_microg_fail_scene(); }));
+            setSharedMicrogNativeSceneCallback(gpuCanvas,
+                [&sceneSender](const PreviewSceneFrame &commands, int width, int height) {
+                    uint64_t channel = 0, generation = 0;
+                    if (!shared_microg_gpu_frame_owner(&channel, &generation)) return true;
+                    return sceneSender->submit(commands, width, height, channel, generation,
+                                               shared_microg_surface_epoch());
+                });
+            qInfo("Shared microG native scene transport enabled");
+        }
+#endif
+        megler_set_native_ui(false);
+        qInfo("Shared microG UI: Android elements");
         const int status = shared_microg_worker_main(argc, argv, &graphics);
+#ifdef MG_EXPERIMENTAL_GPU_CANVAS
+        setSharedMicrogNativeSceneCallback(gpuCanvas, {});
+        if (sceneSender) sceneSender->stop();
+#endif
         destroySharedMicrogGpuCanvas(gpuCanvas);
         return status;
     }

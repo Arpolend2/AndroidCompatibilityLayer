@@ -4,7 +4,7 @@
 # or arm64-v8a, x86_64 or x86 (desktop Windows on ARM64, x64 and x86) into
 # build/android9/lib-<abi>.
 #
-#   tools/android9-natives.sh [abi] [clean]          (from Git Bash)
+#   tools/android9-natives.sh [abi] [clean]  (from Git Bash)
 #
 #   abi   armeabi-v7a (the default), arm64-v8a, x86_64 or x86
 #
@@ -33,7 +33,8 @@
 #   libexpat.so                  the XML parser under org.apache.harmony.xml
 #   libbase.a, libfdlibm.a       static, linked into the two below as
 #                                libcore/NativeCode.bp says
-#   libjavacore.so               libcore/luni/src/main/native
+#   libjavacore.so               libcore/luni/src/main/native; Expat's UTF-8 conversion
+#                                uses ICU's C API rather than a C++ UnicodeString
 #   libopenjdk.so                libcore/ojluni/src/main/native
 #   libjavacrypto.so             conscrypt's native half (external/conscrypt,
 #                                common/src/jni): NativeCrypto's methods over
@@ -296,8 +297,7 @@ mkdir -p "$OBJ" "$LIB" "$UNSTRIPPED" "$STUBS"
 bp() { python "$SHIM/bp.py" "$@" "$SOONG_ARCH" | tr -d '\r'; }
 # Below, bp is read through process substitution, where a failure would pass for an empty list. So every question
 # is asked once here, where a failure stops the script.
-for q in "external/icu/icu4c/source/common/Android.bp libicuuc" "external/icu/icu4c/source/i18n/Android.bp libicui18n" \
-         "libnativehelper/Android.bp libnativehelper" "external/expat/Android.bp libexpat" "system/core/base/Android.bp libbase" \
+for q in "external/icu/icu4c/source/common/Android.bp libicuuc" "external/icu/icu4c/source/i18n/Android.bp libicui18n" "libnativehelper/Android.bp libnativehelper" "external/expat/Android.bp libexpat" "system/core/base/Android.bp libbase" \
          "external/fdlibm/Android.bp libfdlibm" "libcore/NativeCode.bp libjavacore" "libcore/NativeCode.bp libopenjdk" \
          "libcore/luni/src/main/native/Android.bp luni_native_srcs" "libcore/ojluni/src/main/native/Android.bp libopenjdk_native_srcs" \
          "external/conscrypt/Android.bp libjavacrypto" \
@@ -400,7 +400,7 @@ archive() {       # archive MODULE: $OBJ/MODULE/libMODULE.a from its objects
 # ------------------------------------------------------------------ linking
 
 LDFLAGS=(-shared -fuse-ld=lld -nodefaultlibs
-         -Wl,--no-undefined -Wl,--gc-sections -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,-z,max-page-size=4096
+         -Wl,--gc-sections -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,-z,max-page-size=4096
          -Wl,--hash-style=both -Wl,--pack-dyn-relocs=none -Wl,--build-id=sha1 -Wl,--warn-shared-textrel -Wl,--fatal-warnings
          -Wl,--exclude-libs,libunwind.a -Wl,--exclude-libs,libcompiler_rt-extras.a -Wl,--exclude-libs,libgcc_real.a
          -Wl,--exclude-libs,libatomic.a -Wl,--exclude-libs,libc++_static.a -Wl,--exclude-libs,libc++abi.a)
@@ -481,7 +481,7 @@ link() {
   fi
   DIRTY=1
   if [ "$lang" = c++ ]; then driver="$CXX"; rt=("${CXXRT[@]}" "${COMPILER_RT[@]}"); fi
-  "$driver" "${ARCH[@]}" "${LDFLAGS[@]}" "-Wl,-soname,$so" -o "$out" "@$OBJ/$module/objects.rsp" "${rt[@]}" "$@" "${SYSTEM[@]}" \
+  "$driver" "${ARCH[@]}" "${LDFLAGS[@]}" -Wl,--no-undefined "-Wl,-soname,$so" -o "$out" "@$OBJ/$module/objects.rsp" "${rt[@]}" "$@" "${SYSTEM[@]}" \
       "-L$STUBS" "-L$UNSTRIPPED" > "$OBJ/link-$so.log" 2>&1 || {
     echo "android9-natives: $so did not link; the first lines (all of it: $OBJ/link-$so.log):" >&2
     head -40 "$OBJ/link-$so.log" >&2
@@ -665,7 +665,7 @@ D=$A/libcore
 L=$D/luni/src/main/native
 mapfile -t SRCS < <(bp $L/Android.bp luni_native_srcs srcs | sed "s|^|$L/|"; bp $D/NativeCode.bp libjavacore srcs | grep -v '^:' | sed "s|^|$D/|")
 mapfile -t MOD_CXX < <(bp_flags $D/NativeCode.bp libjavacore cflags; bp_flags $D/NativeCode.bp libjavacore cppflags)
-MOD_CXX+=(-fno-rtti "${I_CORE[@]}")
+MOD_CXX+=(-fno-rtti "${I_CORE[@]}" -I$L)
 MOD_C=()
 objects javacore
 link libjavacore.so c++ javacore $OBJ/base/libbase.a $OBJ/fdlibm/libfdlibm.a \

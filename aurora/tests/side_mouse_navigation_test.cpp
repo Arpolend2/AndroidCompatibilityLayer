@@ -85,7 +85,7 @@ int main(int argc, char **argv)
 
     eval("stack.currentPage = page; stack.previous = launcher; stack.next = null");
     click(Qt::BackButton);
-    check(eval("stack.currentPage === launcher && stack.backCount === 1 && section === 2").toBool(),
+    check(eval("stack.currentPage === launcher && stack.backCount === 1 && stack.backArguments === 0 && section === 2").toBool(),
           "back did not navigate the page stack");
     eval("stack.next = page");
     click(Qt::ForwardButton);

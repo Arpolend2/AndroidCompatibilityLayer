@@ -1,27 +1,22 @@
 import QtQuick 2.0
-import AndroidCompatibilityLayer.Preview 1.0
 
 Item {
     id: fade
     objectName: "backBlurFade"
     property var player
     property bool fading: false
-    property bool syntheticGlass: false
+    property bool syntheticGlass: true
     property bool darkTheme: false
     property color accentColor: "steelblue"
     anchors.fill: parent
     visible: false
 
     function start(kind) {
-        fading = false
-        visible = false
-        animation.stop()
-        syntheticGlass = kind === "glass"
+        cancel()
         opacity = 1
         fading = true
         visible = true
-        console.info(syntheticGlass ? "Back preview: synthetic glass fade started"
-                                    : "Back preview: blur fade started")
+        console.info("Back preview: synthetic glass fade started")
         animation.start()
     }
 
@@ -29,32 +24,13 @@ Item {
         fading = false
         visible = false
         animation.stop()
-        if (player) player.clearBackBlurFade()
     }
 
-    Connections {
-        target: fade.player
-        onBackPreviewChanged: {
-            if (fade.fading && !fade.syntheticGlass && !fade.player.hasBackBlurFade())
-                fade.cancel()
-        }
-    }
     BackFallbackGlass {
         anchors.fill: parent
-        requested: fade.visible && fade.syntheticGlass
+        requested: fade.visible
         darkTheme: fade.darkTheme
         accentColor: fade.accentColor
-    }
-    Loader {
-        anchors.fill: parent
-        active: fade.visible && !fade.syntheticGlass
-        sourceComponent: Component {
-            PreviewSurface {
-                backPreview: true
-                frozenBackBlur: true
-                Component.onCompleted: player = fade.player
-            }
-        }
     }
     NumberAnimation {
         id: animation

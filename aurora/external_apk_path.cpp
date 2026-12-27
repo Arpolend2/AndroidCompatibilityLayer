@@ -2,8 +2,10 @@
 
 #include <QDir>
 #include <QDebug>
+#include <QFile>
 #include <QFileInfo>
 #include <QObject>
+#include <QRegularExpression>
 #include <QUrl>
 
 namespace {
@@ -44,6 +46,48 @@ void logMalformedArgument(const QString &argument)
     qInfo("APK path validation: malformed shape=%s whitespace=%d invalid-escape=%d non-ascii=%d",
           shape, int(whitespace), int(badEscape), int(nonAscii));
 }
+}
+
+bool nativeStoreHelperArchivePath(const QString &guestPath, const QString &archiveType,
+                                  const QString &outputDirectory, QString *hostPath)
+{
+    if (hostPath) hostPath->clear();
+    const QString prefix = QStringLiteral(
+        "/storage/emulated/0/Android/data/ru.androidcompatibilitylayer.storehelper/files/native-store/output/");
+    static const QRegularExpression fileNamePattern(QStringLiteral(
+        "\\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(apks|xapk)\\z"));
+    if (!hostPath || !guestPath.startsWith(prefix) ||
+        (archiveType != QLatin1String("apks") && archiveType != QLatin1String("xapk")))
+        return false;
+    const QString fileName = guestPath.mid(prefix.size());
+    const QRegularExpressionMatch match = fileNamePattern.match(fileName);
+    if (!match.hasMatch() || match.captured(1) != archiveType) return false;
+    const QFileInfo output(outputDirectory);
+    const QString canonicalOutput = output.canonicalFilePath();
+    if (output.isSymLink() || !output.isDir() || canonicalOutput.isEmpty()) return false;
+    const QFileInfo file(QDir(outputDirectory).filePath(fileName));
+    if (file.isSymLink() || !file.isFile() || file.canonicalPath() != canonicalOutput)
+        return false;
+    *hostPath = file.absoluteFilePath();
+    return true;
+}
+
+bool removeNativeStoreDownloadFiles(const QString &outputDirectory, const QString &requestId)
+{
+    static const QRegularExpression idPattern(QStringLiteral(
+        "\\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z"));
+    const QFileInfo output(outputDirectory);
+    if (!idPattern.match(requestId).hasMatch() || output.isSymLink() || !output.isDir() ||
+        output.canonicalFilePath().isEmpty())
+        return false;
+    bool success = true;
+    for (const QString &suffix : {QStringLiteral(".apks"), QStringLiteral(".apks.part"),
+                                  QStringLiteral(".xapk"), QStringLiteral(".xapk.part")}) {
+        const QFileInfo file(QDir(outputDirectory).filePath(requestId + suffix));
+        if (file.isSymLink() || (file.exists() && (!file.isFile() || !QFile::remove(file.absoluteFilePath()))))
+            success = false;
+    }
+    return success;
 }
 
 bool externalApkPath(const QString &argument, QString *path, QString *error, bool allowBundles)

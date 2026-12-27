@@ -11,6 +11,34 @@ static int worker_test_poll(struct pollfd *fds, nfds_t count, int timeout);
 
 #include <assert.h>
 
+bool megler_ui_action(int id, int action, int value)
+{
+    (void)id; (void)action; (void)value;
+    assert(!"unexpected WebView action");
+    return false;
+}
+
+bool megler_ui_text_action(int id, const char *payload)
+{
+    (void)id; (void)payload;
+    assert(!"unexpected WebView text action");
+    return false;
+}
+
+bool megler_webview_profile_result(int id, const char *reply)
+{
+    (void)id; (void)reply;
+    assert(!"unexpected WebView profile result");
+    return false;
+}
+
+bool megler_webview_call(const char *request, unsigned timeout, megler_webview_reply reply, void *user)
+{
+    (void)request; (void)timeout; (void)reply; (void)user;
+    assert(!"unexpected WebView call");
+    return false;
+}
+
 static int worker_test_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
     if (fake_frame_writable && count == 1 && fds[0].fd == frame_fd && fds[0].events == POLLOUT) {
@@ -553,7 +581,7 @@ int main(int argc, char **argv)
     unsigned char reply[HEADER_SIZE];
     megler_run_config run = {0};
     megler_gfx_host graphics = {0};
-    configure_worker_graphics(&run, &graphics);
+    configure_worker_graphics(&run, &graphics, 0);
     assert(run.block_unowned_egl_layers && run.window.present_pixels == worker_present_pixels);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, control) == 0);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, stream) == 0);
@@ -629,6 +657,9 @@ int main(int argc, char **argv)
     send_payload(control[0], BACK, UINT64_MAX, 0, 0, input, 8, NULL, 0);
     worker_receive(&call);
     assert(call.ret.l && !strcmp(result, "13 ffffffffffffffff 0000000000000001"));
+    send_payload(control[0], CLOSE_AUTHENTICATION_UI, UINT64_MAX, 0, 0, input, 8, NULL, 0);
+    worker_receive(&call);
+    assert(call.ret.l && !strcmp(result, "31 ffffffffffffffff 0000000000000001"));
     memcpy(input + 8, "private input", 13);
     send_payload(control[0], TEXT_COMMIT, UINT64_MAX, 0, 0, input, 21, NULL, 0);
     worker_receive(&call);
@@ -677,6 +708,18 @@ int main(int argc, char **argv)
     send_request(control[0], STOP, 0, 0, 0, NULL, NULL, 0);
     worker_receive(&call);
     assert(call.ret.l && !strcmp(result, "4 0000000000000000"));
+    close(control[0]);
+    close(control[1]);
+
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, control) == 0);
+    control_fd = control[1];
+    {
+        unsigned char invalid_generation[8] = {0};
+        send_payload(control[0], CLOSE_AUTHENTICATION_UI, 1, 0, 0, invalid_generation,
+                     sizeof(invalid_generation), NULL, 0);
+        worker_receive(&call);
+        assert(!call.ret.l);
+    }
     close(control[0]);
     close(control[1]);
 

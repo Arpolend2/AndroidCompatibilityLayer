@@ -27,7 +27,7 @@
 
 namespace {
 const quint32 wireMagic = 0x41434c47;
-const quint16 wireVersion = 2;
+const quint16 wireVersion = 3;
 const int maxPlanes = 4;
 const int maxDimension = 4096;
 const quint64 maxFramePixels = (32 * 1024 * 1024) / 4;
@@ -55,6 +55,7 @@ struct WirePacket {
     quint64 id;
     quint64 channel;
     quint64 generation;
+    quint64 surfaceEpoch;
     qint32 width;
     qint32 height;
     qint32 fourcc;
@@ -336,6 +337,7 @@ AuroraDmaBufFrame &AuroraDmaBufFrame::operator=(AuroraDmaBufFrame &&other) noexc
     id = other.id;
     channel = other.channel;
     generation = other.generation;
+    surfaceEpoch = other.surfaceEpoch;
     probeOnly = other.probeOnly;
     sceneResource = other.sceneResource;
     width = other.width;
@@ -351,6 +353,7 @@ AuroraDmaBufFrame &AuroraDmaBufFrame::operator=(AuroraDmaBufFrame &&other) noexc
     }
     other.id = 0;
     other.channel = other.generation = 0;
+    other.surfaceEpoch = 0;
     other.sceneResource = false;
     other.planeCount = 0;
     return *this;
@@ -621,6 +624,7 @@ bool EmbeddedGpuTransport::sendFramePacket(int socket, const AuroraDmaBufFrame &
     packet.id = frame.id;
     packet.channel = frame.channel;
     packet.generation = frame.generation;
+    packet.surfaceEpoch = frame.surfaceEpoch;
     packet.width = frame.width;
     packet.height = frame.height;
     packet.fourcc = frame.fourcc;
@@ -651,6 +655,7 @@ bool EmbeddedGpuTransport::receiveFramePacket(int socket, AuroraDmaBufFrame *fra
     incoming.id = packet.id;
     incoming.channel = packet.channel;
     incoming.generation = packet.generation;
+    incoming.surfaceEpoch = packet.surfaceEpoch;
     incoming.probeOnly = packet.type == ProbePacket;
     incoming.sceneResource = packet.type == SceneResourcePacket;
     incoming.width = packet.width;
@@ -917,7 +922,7 @@ bool aurora_copy_gpu_texture(GLuint source, GLuint target, int width, int height
 
 static QString processGbmRenderTarget(int width, int height, GLuint source,
     const std::function<bool(const AuroraDmaBufFrame &, QString *)> &consume, bool *success,
-    quint64 channel = 0, quint64 generation = 0)
+    quint64 channel = 0, quint64 generation = 0, quint64 surfaceEpoch = 0)
 {
     if (success) *success = false;
     if (width <= 0 || height <= 0 || width > maxDimension || height > maxDimension ||
@@ -936,6 +941,7 @@ static QString processGbmRenderTarget(int width, int height, GLuint source,
     Q_UNUSED(consume)
     Q_UNUSED(channel)
     Q_UNUSED(generation)
+    Q_UNUSED(surfaceEpoch)
     return QStringLiteral("unavailable: build SDK lacks the GBM API header");
 #else
     QLibrary gbm(QStringLiteral("libgbm.so.1"));
@@ -1064,6 +1070,7 @@ static QString processGbmRenderTarget(int width, int height, GLuint source,
                     frame.id = nextFrameId();
                     frame.channel = channel;
                     frame.generation = generation;
+                    frame.surfaceEpoch = surfaceEpoch;
                     frame.probeOnly = !source;
                     QString parentError;
                     if (!consume(frame, &parentError))
@@ -1125,7 +1132,7 @@ bool EmbeddedGpuTransport::copySceneTextureToGbm(GLuint texture, int width, int 
 }
 
 bool EmbeddedGpuTransport::presentGbmTexture(GLuint texture, int width, int height, QString *error,
-                                             quint64 channel, quint64 generation)
+                                             quint64 channel, quint64 generation, quint64 surfaceEpoch)
 {
     if (!texture || bool(channel) != bool(generation)) {
         setError(error, tr("The GPU source texture is invalid."));
@@ -1135,13 +1142,13 @@ bool EmbeddedGpuTransport::presentGbmTexture(GLuint texture, int width, int heig
     const QString result = processGbmRenderTarget(width, height, texture,
         [this](const AuroraDmaBufFrame &frame, QString *reason) {
             return sendFrame(frame, reason);
-        }, &success, channel, generation);
+        }, &success, channel, generation, surfaceEpoch);
     if (!success) setError(error, result);
     return success;
 }
 
 bool EmbeddedGpuTransport::presentTexture(GLuint texture, int width, int height, QString *error,
-                                          quint64 channel, quint64 generation)
+                                          quint64 channel, quint64 generation, quint64 surfaceEpoch)
 {
     if (!texture || width <= 0 || height <= 0 || width > maxDimension || height > maxDimension ||
         quint64(width) * quint64(height) > maxFramePixels || bool(channel) != bool(generation)) {
@@ -1178,6 +1185,7 @@ bool EmbeddedGpuTransport::presentTexture(GLuint texture, int width, int height,
     exported.id = nextFrameId();
     exported.channel = channel;
     exported.generation = generation;
+    exported.surfaceEpoch = surfaceEpoch;
     exported.width = width;
     exported.height = height;
     exported.fourcc = fourcc;

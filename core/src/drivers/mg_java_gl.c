@@ -64,6 +64,9 @@ enum {
  * then), 0 for none: a context lost with Mesa's device (ndk/mg_egl.c, "a lost device") is EGL_CONTEXT_LOST, as on Android.
  */
 static MG_THREAD_LOCAL i32 t_error;
+static MG_THREAD_LOCAL u64 t_presented_layer_sequence;
+
+u64 mg_java_gl_presented_surface_sequence(void) { return t_presented_layer_sequence; }
 
 /* ------------------------------------------- for mg_java_gles.c's natives */
 
@@ -3044,13 +3047,25 @@ static MG_HOSTCB void gl_main(void *arg)
             changed = false;
         }
         if (owed) {
+            u64 frame_sequence = 0;
+            bool swapped;
+            v.j = 0;
+            if (mg_dvm_call_virtual(g->view, "meglerFrameSequence", "()J", NULL, &v))
+                frame_sequence = (u64)v.j;
+            else {
+                mg_dvm_clear_pending();
+                mg_note_once("java: GLSurfaceView frame sequence is unavailable");
+            }
 #if MG_MOBILE_GRAPHICS
             owed = false;
             args[0].l = g->gl10;
             if (!mg_dvm_call_virtual(g->renderer, "onDrawFrame", "(Ljavax/microedition/khronos/opengles/GL10;)V", args, NULL)) break;
             /* (The renderer may have made another context current: the frame is this one's.) */
             make_current(s, x);
-            if (!swap(s, x) && mg_egl_lost()) {
+            t_presented_layer_sequence = frame_sequence;
+            swapped = swap(s, x);
+            t_presented_layer_sequence = 0;
+            if (!swapped && mg_egl_lost()) {
                 /*
                  * EGL_CONTEXT_LOST: Mesa's device is lost (ndk/mg_egl.c, "a lost device"). As Android's GLThread then, the
                  * surface and the context go and a new context is asked for at the next turn -- which is refused, the
@@ -3073,7 +3088,9 @@ static MG_HOSTCB void gl_main(void *arg)
             }
             /* (The renderer may have made another context current: the frame is this one's.) */
             make_current(s, x);
-            const bool swapped = swap(s, x);
+            t_presented_layer_sequence = frame_sequence;
+            swapped = swap(s, x);
+            t_presented_layer_sequence = 0;
             if (first_draw) {
                 const double ms = (mg_time_monotonic_ns() - started) / 1000000.0;
                 if (swapped)

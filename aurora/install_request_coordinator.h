@@ -21,6 +21,7 @@ public:
 
 signals:
     void installed(const QString &package);
+    void versionBlocked(const QString &message);
     void confirmationRequested(quint64 id, const QString &label, const QString &packageName, quint32 version);
     void confirmationCanceled(quint64 id);
 
@@ -38,6 +39,7 @@ private:
     quint64 m_active;
     quint64 m_commitId;
     bool m_prompting;
+    bool m_updating = false;
 };
 
 #endif

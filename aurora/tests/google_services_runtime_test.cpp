@@ -100,46 +100,53 @@ int main(int argc, char **argv)
     setProvider(QStringLiteral("microg"), QString());
     if (runtime.apply(run, &error, &notInstalled) || !notInstalled || error.isEmpty() || run.gms_apk_path) return 1;
 
-    if (!temp.mkpath(QStringLiteral("services"))) return 1;
+    if (!temp.mkpath(QStringLiteral("services")) || !temp.mkpath(QStringLiteral("common/microg"))) return 1;
     const QString bundled = temp.filePath(QStringLiteral("services/GmsCore.apk"));
-    if (!QDir().mkdir(bundled) || runtime.apply(run, &error, &notInstalled) ||
-        notInstalled || error.isEmpty() || !QDir().rmdir(bundled)) return 1;
-    const QString target = temp.filePath(QStringLiteral("link-target.apk"));
-    if (!writeFile(target) || !QFile::link(target, bundled) || !QFile::remove(target) ||
-        runtime.apply(run, &error, &notInstalled) || notInstalled || error.isEmpty() ||
-        !QFile::remove(bundled)) return 1;
     if (!writeFile(bundled)) return 1;
+    apks[bundled.toStdString()] = {"com.google.android.gms", true, true, false};
+    if (runtime.apply(run, &error, &notInstalled) || !notInstalled || run.gms_apk_path) return 1;
+
+    const QString shared = SharedMicrogModule::path(common);
+    if (!QDir().mkdir(shared) || runtime.apply(run, &error, &notInstalled) ||
+        notInstalled || error.isEmpty() || !QDir().rmdir(shared)) return 1;
+    apks[shared.toStdString()] = apks[bundled.toStdString()];
+    if (!QFile::link(bundled, shared) ||
+        runtime.apply(run, &error, &notInstalled) || notInstalled || error.isEmpty() ||
+        !QFile::remove(shared)) return 1;
+    apks.erase(shared.toStdString());
+    if (!writeFile(shared)) return 1;
     if (runtime.apply(run, &error) || error.isEmpty() || run.gms_apk_path) return 1;
-    apks[bundled.toStdString()] = {"com.google.android.gms", true, true, true};
+    apks[shared.toStdString()] = {"com.google.android.gms", true, true, true};
     if (runtime.apply(run, &error) || error.isEmpty() || run.gms_apk_path) return 1;
-    apks[bundled.toStdString()].split = false;
-    if (!runtime.apply(run, &error) || !run.gms_apk_path || bundled.toUtf8() != run.gms_apk_path ||
+    apks[shared.toStdString()].split = false;
+    if (!runtime.apply(run, &error) || !run.gms_apk_path || shared.toUtf8() != run.gms_apk_path ||
         run.gms_package || !error.isEmpty())
         return 1;
 
     setProvider(QStringLiteral("microg"), temp.filePath(QStringLiteral("missing.apk")));
-    if (runtime.apply(run, &error, &notInstalled) || !notInstalled || error.isEmpty() || run.gms_apk_path) return 1;
+    if (!runtime.apply(run, &error, &notInstalled) || notInstalled || shared.toUtf8() != run.gms_apk_path ||
+        !error.isEmpty()) return 1;
 
     setProvider(QStringLiteral("microg"), microG);
     if (!runtime.apply(run, &error) || !run.gms_apk_path || microG.toUtf8() != run.gms_apk_path ||
         run.vending_apk_path || run.gsf_apk_path || run.gms_package)
         return 1;
+    if (!QFile::remove(shared)) return 1;
     QSettings settings;
     QString provider;
-    if (!GoogleServicesProvider::read(settings, &provider, &error, directory.path()) ||
+    if (!GoogleServicesProvider::read(settings, &provider, &error, common) ||
         provider != QLatin1String("microg")) return 1;
     if (!QFile::remove(microG) ||
-        !GoogleServicesProvider::read(settings, &provider, &error, directory.path()) ||
+        !GoogleServicesProvider::read(settings, &provider, &error, common) ||
         provider != QLatin1String("none") ||
         runtime.apply(run, &error, &notInstalled) || !notInstalled || run.gms_apk_path ||
         !writeFile(microG) ||
-        !GoogleServicesProvider::read(settings, &provider, &error, directory.path()) ||
+        !GoogleServicesProvider::read(settings, &provider, &error, common) ||
         provider != QLatin1String("microg")) return 1;
 
     const QString bundledCompanion = temp.filePath(QStringLiteral("services/Companion.apk"));
     const QString imported = SharedMicrogModule::path(common, SharedMicrogModule::Module::Companion);
-    if (!writeFile(bundledCompanion) || !temp.mkpath(QStringLiteral("common/microg")) ||
-        !writeFile(imported)) return 1;
+    if (!writeFile(bundledCompanion) || !writeFile(imported)) return 1;
     apks[bundledCompanion.toStdString()] = {"com.android.vending", false, true, false};
     if (GoogleServicesRuntime::selectedApk(bundledCompanion, &error) !=
             GoogleServicesRuntime::SelectedApk::Companion || !error.isEmpty()) return 1;

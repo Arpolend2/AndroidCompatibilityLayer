@@ -10,3 +10,4 @@ struct NativeRuntimeLoadResult {
 
 NativeRuntimeLoadResult loadNativeRuntime(const char *marker, const char *library,
                                          const char *abi, const char *entry);
+NativeRuntimeLoadResult loadNativeWebViewBridge(const char *library);

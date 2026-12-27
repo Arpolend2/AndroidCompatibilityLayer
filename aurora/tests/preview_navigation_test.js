@@ -13,17 +13,15 @@ var managerReturns = 0
 var newFrame = false
 var canBack = true
 var failures = []
-var blurCaptured = false
-var blurStarted = 0
 var glassStarted = 0
+var otherFadeStarted = 0
 var playerMock = {
     closeOnBackGesture: false,
+    androidUiOnly: false,
+    backNavigationRootState: 0,
     backLeaveToManager: false,
     hasBackPreview: false,
-    hasBlurredCurrentFrame: false,
-    captureBackBlurFade: function() { blurCaptured = true; return true },
-    hasBackBlurFade: function() { return blurCaptured },
-    clearBackBlurFade: function() { blurCaptured = false },
+    hasCurrentBackFrame: false,
     requestGestureBack: function() {
         ++backs
         newFrame = false
@@ -48,27 +46,26 @@ var timerMock = {
         if (this.running && this.now >= this.deadline) {
             this.running = false
             frameTimeout()
-            if (fadeOverlayMock.lastKind === "blur")
-                playerMock.clearBackBlurFade()
         }
     }
 }
 var hostMock = { showFailed: function(token) { failures.push(token) } }
 var fadeOverlayMock = {
     lastKind: "",
-    cancel: function() { this.lastKind = "" },
+    visible: false,
+    cancel: function() {
+        this.lastKind = ""
+        this.visible = false
+    },
     start: function(kind) {
         this.lastKind = kind
+        this.visible = true
         if (kind === "glass") ++glassStarted
-        else ++blurStarted
+        else ++otherFadeStarted
     }
 }
 var base = { status: 1 }
-var guest = {
-    status: 0,
-    startBackBlurFade: function() { ++blurStarted },
-    cancelBackBlurFade: function() { playerMock.clearBackBlurFade() }
-}
+var guest = { status: 0 }
 var pushed = []
 var failPush = false
 var stackMock = {
@@ -377,79 +374,95 @@ frameChanged()
 check(stackMock.currentPage === guest && !timerMock.running,
       "a late frame must not restart the wait")
 
+
 guestReady()
-playerMock.hasBlurredCurrentFrame = true
+playerMock.hasCurrentBackFrame = true
+var oldFadeStarts = otherFadeStarted
 backFinished()
-check(blurCaptured && blurStarted === 0 && stackMock.currentPage === base,
-      "blur is frozen before Back while its preview remains visible")
+check(!fadeOverlayMock.visible && stackMock.currentPage === base && timerMock.interval === 5000,
+      "current frame remains visible without capturing blur")
 gestureBackResult(0)
-check(blurStarted === 1 && blurCaptured && stackMock.currentPage === guest &&
-      timerMock.running && timerMock.interval === 500 && fadeOverlayMock.lastKind === "blur",
-      "handled Back fades the blur over the live guest page during the full 500 ms wait")
-guestReady()
-check(timerMock.running && !armed, "Back stays disarmed while the 500 ms fade runs")
-timerMock.advance(500)
-check(!timerMock.running && stackMock.currentPage === guest && armed,
-      "the guest page is armed after the 500 ms fade")
-check(!blurCaptured, "completed fade releases the frozen blur")
+check(timerMock.running && timerMock.interval === 5000 && stackMock.currentPage === base,
+      "current frame waits for the actual new frame rather than a fixed delay")
+newFrame = true
+frameChanged()
+check(!timerMock.running && stackMock.currentPage === guest && otherFadeStarted === oldFadeStarts,
+      "new frame immediately replaces current preview without blur")
 guestReady()
 backFinished()
 newFrame = true
 frameChanged()
-check(stackMock.currentPage === base, "a frame before the result waits for Back")
 gestureBackResult(0)
-check(blurStarted === 2 && stackMock.currentPage === guest && timerMock.running &&
-      timerMock.interval === 500,
-      "blur fades over the guest page for 500 ms even when the frame arrived first")
-backFinished()
-check(stackMock.currentPage === base && timerMock.running,
-      "a Back swipe during the fade waits for the 500 ms deadline")
-var backsBeforeQueuedBack = backs
-timerMock.advance(500)
-check(backs === backsBeforeQueuedBack + 1 && blurStarted === 2 && timerMock.interval === 5000,
-      "a Back swipe during the fade is sent after the 500 ms deadline")
-gestureBackResult(0)
-check(blurStarted === 3 && stackMock.currentPage === guest, "the queued Back fades too")
-timerMock.advance(500)
+check(!timerMock.running && stackMock.currentPage === guest,
+      "a frame that arrives before the result is released immediately")
 guestReady()
-playerMock.hasBlurredCurrentFrame = false
-var glassCountBeforeFallback = glassStarted
-backFinished()
-gestureBackResult(0)
-check(glassStarted === glassCountBeforeFallback + 1 && blurStarted === 3 && fadeOverlayMock.lastKind === "glass" &&
-      stackMock.currentPage === guest && timerMock.running && timerMock.interval === 500,
-      "synthetic glass fallback fades over the guest page when no blurred frame exists")
-timerMock.advance(500)
-guestReady()
+playerMock.hasCurrentBackFrame = false
 playerMock.hasBackPreview = true
 backFinished()
 gestureBackResult(0)
-check(!blurCaptured && blurStarted === 3 && stackMock.currentPage === base &&
-      timerMock.running && timerMock.interval === 500 &&
-      glassStarted === glassCountBeforeFallback + 1,
-      "a real previous-screen preview is not faded but still waits 500 ms")
-timerMock.advance(500)
+check(timerMock.running && timerMock.interval === 5000 && stackMock.currentPage === base,
+      "previous screen waits for a new frame without a blur animation")
 newFrame = true
 frameChanged()
+check(!timerMock.running && stackMock.currentPage === guest &&
+      otherFadeStarted === oldFadeStarts,
+      "previous screen is replaced immediately on the new frame")
+guestReady()
+backFinished()
+newFrame = true
+frameChanged()
+gestureBackResult(0)
+check(!timerMock.running && stackMock.currentPage === guest,
+      "previous preview handles a frame arriving before the Back result")
+guestReady()
+backFinished()
+gestureBackResult(0)
+frameTimeout()
+check(!timerMock.running && stackMock.currentPage === guest,
+      "a missing new frame still times out")
 guestReady()
 playerMock.hasBackPreview = false
-playerMock.hasBlurredCurrentFrame = true
+
+
+source = fs.OpenTextFile(WScript.Arguments(0), 1)
+eval(source.ReadAll())
+source.Close()
+base.status = 1
+base.navigationError = false
+guest.status = 0
+stackMock.busy = false
+stackMock.currentPage = base
+
+playerMock.androidUiOnly = true
+playerMock.hasBackPreview = true
+initialize(stackMock, base, component, playerMock, hostMock, 2, 1, timerMock,
+           null, null, fadeOverlayMock)
+update()
+guestReady()
 backFinished()
-blurCaptured = false
-gestureBackResult(0)
-check(blurStarted === 3 && glassStarted === glassCountBeforeFallback + 1 &&
-      stackMock.currentPage === base && timerMock.running,
-      "an invalidated blur must not start a fade but still waits 500 ms")
-timerMock.advance(500)
 newFrame = true
 frameChanged()
+gestureBackResult(0)
+check(stackMock.currentPage === guest && !timerMock.running,
+      "Android-only mode releases the previous frame immediately")
 guestReady()
-backFinished()
-gestureBackResult(1)
-check(!blurCaptured && blurStarted === 3,
-      "backgrounding discards the frozen blur without animation")
-guestReady()
-playerMock.hasBlurredCurrentFrame = false
+playerMock.hasBackPreview = false
+playerMock.backNavigationRootState = 2
+var managerReturnsBeforeRoot = managerReturns
+stackMock.currentPage = base
+initialize(stackMock, base, component, playerMock, hostMock, 2, 1, timerMock,
+           null, function() { ++managerReturns }, fadeOverlayMock)
+guestPage = guest
+armed = true
+moving = false
+stackMock.busy = false
+base.status = 1
+guest.status = 0
+update()
+gestureBackResult(0)
+check(managerReturns === managerReturnsBeforeRoot + 1 && !timerMock.running && closing,
+      "confirmed root Back returns directly to the manager from Android-only mode")
+playerMock.backNavigationRootState = 0
 
 source = fs.OpenTextFile(WScript.Arguments(0), 1)
 eval(source.ReadAll())

@@ -1,4 +1,5 @@
 #include "preview_keyboard.h"
+#include "system_clipboard_host.h"
 
 #include <QDebug>
 #include <QGuiApplication>
@@ -62,6 +63,20 @@ int scalarCount(const QString &text)
 
 }
 
+int previewKeyboardInset(QQuickItem *surface, const QSize &pixels, const QRectF &keyboardSceneRect)
+{
+    if (!surface || pixels.isEmpty() || surface->width() <= 0 || surface->height() <= 0)
+        return 0;
+    const QSizeF size = QSizeF(pixels).scaled(QSizeF(surface->width(), surface->height()),
+                                             Qt::KeepAspectRatio);
+    const QRectF target(QPointF((surface->width() - size.width()) / 2,
+                                (surface->height() - size.height()) / 2), size);
+    const QRectF overlap = target.intersected(surface->mapRectFromScene(keyboardSceneRect));
+    if (overlap.isEmpty() || overlap.bottom() < target.bottom() - 1)
+        return 0;
+    return qBound(0, qRound(overlap.height() * pixels.height() / size.height()), pixels.height());
+}
+
 PreviewKeyboard::PreviewKeyboard(QQuickItem *parent) : QQuickItem(parent)
 {
     setFlag(ItemAcceptsInputMethod, true);
@@ -78,6 +93,7 @@ megler_keyboard_host PreviewKeyboard::host()
     result.user = this;
     result.show = requestShow;
     result.hide = requestHide;
+    SystemClipboardHost::attach(&result);
     return result;
 }
 
@@ -158,8 +174,10 @@ void PreviewKeyboard::dismiss(bool notifyAndroid)
     m_requested = false;
     m_seenVisible = false;
     m_tail.clear();
-    QGuiApplication::inputMethod()->reset();
-    QGuiApplication::inputMethod()->hide();
+    if (wasRequested && hasActiveFocus()) {
+        QGuiApplication::inputMethod()->reset();
+        QGuiApplication::inputMethod()->hide();
+    }
     setFocus(false);
     if (m_active && wasRequested && notifyAndroid) {
         if (m_remote) emit keyboardClosed(); else megler_keyboard_closed();
@@ -184,19 +202,10 @@ void PreviewKeyboard::visibilityChanged()
 void PreviewKeyboard::updateHeight()
 {
     if (!m_active || !m_requested) return;
-    int height = 0;
-    if (m_surface && !m_surfacePixels.isEmpty() && m_surface->width() > 0 && m_surface->height() > 0) {
-        const QSizeF size = QSizeF(m_surfacePixels).scaled(QSizeF(m_surface->width(), m_surface->height()),
-                                                          Qt::KeepAspectRatio);
-        const QPointF topLeft = m_surface->mapToScene(QPointF((m_surface->width() - size.width()) / 2,
-                                                             (m_surface->height() - size.height()) / 2));
-        const QRectF target(topLeft, size);
-        const QRectF keyboard = QGuiApplication::inputMethod()->keyboardRectangle();
-        const QRectF overlap = target.intersected(keyboard);
-        if (!overlap.isEmpty() && overlap.bottom() >= target.bottom() - 1)
-            height = qBound(0, qRound(overlap.height() * m_surfacePixels.height() / size.height()), m_surfacePixels.height());
-    }
+    const int height = previewKeyboardInset(m_surface, m_surfacePixels,
+                                            QGuiApplication::inputMethod()->keyboardRectangle());
     if (height != m_lastHeight) {
+        qInfo("Android keyboard inset: %d px", height);
         sendHeight(height);
         m_lastHeight = height;
     }

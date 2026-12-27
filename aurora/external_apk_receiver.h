@@ -29,7 +29,6 @@ public:
     void setActivityLaunchHandler(const ActivityLaunchHandler &handler) { m_activityLaunchHandler = handler; }
 
 public slots:
-    Q_SCRIPTABLE Q_NOREPLY void openFile(const QStringList &arguments);
     Q_SCRIPTABLE bool activate(const QStringList &arguments);
     Q_SCRIPTABLE QString storeResult(const QString &id);
     Q_SCRIPTABLE QString libraryApps();
