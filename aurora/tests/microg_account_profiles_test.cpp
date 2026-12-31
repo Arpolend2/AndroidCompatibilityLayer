@@ -2,7 +2,6 @@
 
 #include <QCoreApplication>
 #include <QFile>
-#include <QSqlQuery>
 #include <QTemporaryDir>
 
 #include <cstdio>
@@ -27,18 +26,25 @@ int main(int argc, char **argv)
           root.mkpath(services + QStringLiteral("/cache/a")), "profile directories");
     const QString database = root.filePath(services + QStringLiteral("/databases/pluscontacts.db"));
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("fixture"));
-        db.setDatabaseName(database);
-        check(db.open(), "create database");
-        QSqlQuery query(db);
-        check(query.exec(QStringLiteral("CREATE TABLE owners (_id INTEGER, account_name TEXT, display_name TEXT, avatar TEXT)")),
-              "create table");
-        check(query.exec(QStringLiteral("INSERT INTO owners VALUES "
-              "(1,'a@example.test','Alice','https://lh3.googleusercontent.com/photo=s96-c'),"
-              "(2,'b@example.test','Bob','https://example.test/other'),"
-              "(3,'unrelated@example.test','Other',NULL)")), "insert profiles");
+        QLibrary library(QStringLiteral("libsqlite3.so.0"));
+        const auto openDb = reinterpret_cast<decltype(&sqlite3_open_v2)>(library.resolve("sqlite3_open_v2"));
+        const auto execute = reinterpret_cast<decltype(&sqlite3_exec)>(library.resolve("sqlite3_exec"));
+        const auto closeDb = reinterpret_cast<decltype(&sqlite3_close)>(library.resolve("sqlite3_close"));
+        check(openDb && execute && closeDb, "load SQLite");
+        sqlite3 *db = nullptr;
+        check(openDb(QFile::encodeName(database).constData(), &db,
+                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK, "create database");
+        check(execute(db, "CREATE TABLE owners (_id INTEGER, account_name TEXT, display_name TEXT, avatar TEXT)",
+                      nullptr, nullptr, nullptr) == SQLITE_OK, "create table");
+        check(execute(db, "INSERT INTO owners VALUES "
+              "(1,'a@example.test','Old',NULL),"
+              "(2,'a@example.test','Alice','https://lh3.googleusercontent.com/photo=s96-c'),"
+              "(3,'b@example.test','Bob','https://example.test/other'),"
+              "(4,'unrelated@example.test','Other',NULL),"
+              "(5,'nul@example.test','Unsafe' || char(0) || 'name',NULL)", nullptr, nullptr, nullptr) == SQLITE_OK,
+              "insert profiles");
+        check(closeDb(db) == SQLITE_OK, "close fixture database");
     }
-    QSqlDatabase::removeDatabase(QStringLiteral("fixture"));
     const QString image = root.filePath(services + QStringLiteral("/cache/a/photo=s96-c"));
     QFile file(image);
     check(file.open(QIODevice::WriteOnly) && file.write("image") == 5, "create cached image");
@@ -59,6 +65,10 @@ int main(int argc, char **argv)
     check(missing.value(QStringLiteral("email")).toString() == accounts.at(2) &&
           missing.value(QStringLiteral("displayName")).toString().isEmpty() &&
           missing.value(QStringLiteral("photo")).toUrl().isEmpty(), "missing profile fallback");
+    const QVariantList invalidName = MicrogAccountProfiles::read(root.absolutePath(),
+        {QStringLiteral("nul@example.test")}, &failed);
+    check(!failed && invalidName.at(0).toMap().value(QStringLiteral("displayName")).toString().isEmpty(),
+          "reject control characters after embedded NUL");
     check(QFile::remove(image), "remove cached photo");
     profiles = MicrogAccountProfiles::read(root.absolutePath(), accounts, &failed);
     check(!failed && profiles.at(0).toMap().value(QStringLiteral("photo")).toUrl().isEmpty(),

@@ -580,7 +580,7 @@ if(ANDROID_COMPATIBILITY_LAYER_BUILD_TEST_TARGETS)
 find_package(Qt5 COMPONENTS Test REQUIRED)
 add_executable(android_compatibility_layer_microg_account_profiles_test EXCLUDE_FROM_ALL
     aurora/tests/microg_account_profiles_test.cpp aurora/microg_account_profiles.h)
-target_link_libraries(android_compatibility_layer_microg_account_profiles_test PRIVATE Qt5::Core Qt5::Sql)
+target_link_libraries(android_compatibility_layer_microg_account_profiles_test PRIVATE Qt5::Core)
 if(UNIX AND NOT CMAKE_CROSSCOMPILING AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_library(android_compatibility_layer_sqlite_coexistence_runtime SHARED EXCLUDE_FROM_ALL
         aurora/tests/sqlite_coexistence_runtime.c aurora/native_runtime_tls.c core/src/sqlite/mg_sqlite3.c

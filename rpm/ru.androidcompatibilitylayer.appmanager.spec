@@ -1,7 +1,7 @@
 Name:       ru.androidcompatibilitylayer.appmanager
 Summary:    AndroidCompatibilityLayer for Aurora OS
 Version:    0.5.0
-Release:    20
+Release:    21
 License:    GPL-3.0-only AND GPL-3.0-or-later AND LGPL-2.1-or-later
 URL:        https://github.com/Arpolend2/AndroidCompatibilityLayer
 Source0:    %{name}-%{version}.tar.bz2
@@ -15,7 +15,7 @@ Source0:    %{name}-%{version}.tar.bz2
 
 Requires:       sailfishsilica-qt5 >= 0.10.9
 Requires:       qt5-plugin-imageformat-jpeg
-Requires:       qt5-plugin-sqldriver-sqlite
+Requires:       libsqlite3.so.0
 Requires:       nemo-qml-plugin-notifications-qt5
 Requires:       ru.auroraos.webview
 Requires:       /usr/share/fonts/sail-sans-pro/SailSansPro-ExtraLight.ttf
