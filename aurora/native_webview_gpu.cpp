@@ -54,7 +54,10 @@ static void configureRendering(QQuickItem *item, Aurora::WebView::IRendering *re
 
 static Aurora::WebView::IInputExtension *inputExtension(QObject *item)
 {
-    auto *view = item->property("webViewImpl").value<Aurora::WebView::WebView *>();
+    // Avoid importing WebView::staticMetaObject from the SDK into the manager binary.
+    auto *object = item ? item->property("webViewImpl").value<QObject *>() : nullptr;
+    auto *view = object && object->inherits("Aurora::WebView::WebView")
+            ? static_cast<Aurora::WebView::WebView *>(object) : nullptr;
     return view && view->isValid() ? view->inputExtension() : nullptr;
 }
 
@@ -100,7 +103,10 @@ void installNativeWebViewGpuCheck(NativeWebViewHooks *hooks)
         return inputExtension(item);
     };
     *hooks->gpuCheck = [](QObject *item) {
-        auto *view = item->property("webViewImpl").value<Aurora::WebView::WebView *>();
+        // Keep lookup through QObject: converting QVariant directly to WebView* pulls in its static metaobject.
+        auto *object = item ? item->property("webViewImpl").value<QObject *>() : nullptr;
+        auto *view = object && object->inherits("Aurora::WebView::WebView")
+                ? static_cast<Aurora::WebView::WebView *>(object) : nullptr;
         auto *rendering = view ? view->renderingExtension() : nullptr;
         auto *quickItem = qobject_cast<QQuickItem *>(item);
         if (!quickItem || !rendering || !rendering->isAccelerated()) return false;

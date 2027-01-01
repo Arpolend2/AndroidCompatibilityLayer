@@ -20,6 +20,7 @@ else:
 
 APP_ID = "ru.androidcompatibilitylayer.appmanager"
 IRENDERING_METAOBJECT = "_ZN6Aurora7WebView10IRendering16staticMetaObjectE"
+WEBVIEW_METAOBJECT = "_ZN6Aurora7WebView7WebView16staticMetaObjectE"
 ARCHES = {
     "aarch64": (2, 183, "arm64-v8a"),
     "armv7hl": (1, 40, "armeabi-v7a"),
@@ -230,10 +231,16 @@ def check_stage_resources(shared):
 def check_manager_symbols(manager, readelf):
     symbols = subprocess.check_output(
         [readelf, "--dyn-syms", "--wide", str(manager)], universal_newlines=True)
+    forbidden = {
+        IRENDERING_METAOBJECT: "IRendering::staticMetaObject",
+        WEBVIEW_METAOBJECT: "WebView::staticMetaObject",
+    }
     for line in symbols.splitlines():
         fields = line.split()
-        if len(fields) >= 8 and fields[6] == "UND" and fields[7].split("@")[0] == IRENDERING_METAOBJECT:
-            raise ValueError("{} imports IRendering::staticMetaObject".format(manager))
+        if len(fields) >= 8 and fields[6] == "UND":
+            name = fields[7].split("@")[0]
+            if name in forbidden:
+                raise ValueError("{} imports {}".format(manager, forbidden[name]))
 
 
 def main():

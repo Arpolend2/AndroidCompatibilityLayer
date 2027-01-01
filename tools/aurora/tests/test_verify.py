@@ -207,6 +207,13 @@ class RuntimeAbiTests(unittest.TestCase):
         with mock.patch.object(verify.subprocess, "check_output", return_value=line.replace("UND", "12")):
             verify.check_manager_symbols("manager", "readelf")
 
+    def test_manager_rejects_missing_webview_class_metaobject(self):
+        line = "224: 00000000 0 OBJECT GLOBAL DEFAULT UND {}\n".format(
+            verify.WEBVIEW_METAOBJECT)
+        with mock.patch.object(verify.subprocess, "check_output", return_value=line):
+            with self.assertRaisesRegex(ValueError, "imports WebView::staticMetaObject"):
+                verify.check_manager_symbols("manager", "readelf")
+
     def test_android_softfp_is_not_an_aurora_hardfloat_sdk(self):
         path = self.root / "lib/libjavacore.so"
         verify.check_elf(path, "armv7hl")
